@@ -24,18 +24,37 @@ use std::time::{Duration, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 
 use mires_config::{EnvKnob, EnvScope};
+use mires_jir_ssa::repr::{AbiRewritten, Func, PreAbi, VerifiedFunc};
+use mires_jsast::jsast;
 use mires_object::jir::hash::Hash128;
+use mires_object::jir::interns::Interns;
+use mires_object::jir::origin::OriginTable;
+use mires_object::jir::semantic::ItemId;
+use mires_object::jir::summary::ItemSummary;
+use mires_object::jir::types::TypeId;
 use mires_object::manifest::{Manifest, MANIFEST_VERSION};
 
+use crate::analysis::heap::partition_facts::{PartitionHeapFacts, ScannedItemHeapFact};
+use crate::analysis::str_provenance::StrProvSnapshot;
+use crate::fast_hash::LookupMap;
 use crate::item::{
-    extract_rlib_mires_members, read_object_shared_lazy, Header, JsName, LinkItem, RawRlibMember,
-    ReadObject, RlibReadError,
+    extract_rlib_mires_members, read_object_shared_lazy, FnBodyHeader, Header, ItemMap, JsName,
+    LinkItem, RawRlibMember, ReadObject, RlibReadError, Zombie,
 };
+use crate::jir::decline::Decline;
 use crate::link::partition::cache::{
-    CachedPartition, ContentKey, FullKey, PartitionMeta, ProgramB1Key, ProgramB1Meta,
-    ProgramStrProvHint, StrProvProgramKey,
+    CachedPartition, ContentKey, ErasedCastFactsKey, FullKey, HeapFactsKey, ItemLexFacts,
+    PartitionMeta, ProgramB1Key, ProgramB1Meta, ProgramStrProvHint, ReprFactsKey,
+    StrProvProgramKey,
 };
-use crate::link::partition::CguPartitionMap;
+use crate::link::partition::{CguPartitionMap, PartitionId};
+use crate::lower::js::ptr::cast_partition_facts::PartitionErasedCastFacts;
+use crate::opt::devirtualize::DevirtStats;
+use crate::opt::inline::InlineStats;
+use crate::opt::OptStats;
+use crate::opts::Opts;
+use crate::plan::abi_flat::AbiPlan;
+use crate::plan::enum_repr::partition_facts::PartitionReprFacts;
 use crate::plan_api::ManifestCliArgs;
 
 /// Environment variable pointing client `mires-link` invocations at a running daemon socket.
@@ -55,6 +74,28 @@ pub(crate) const DEFAULT_MAX_OBJECT_FILES: usize = 1024;
 
 /// Default total memory budget (512 MiB) for lowered partitions held in [`PartitionMemCache`].
 pub(crate) const DEFAULT_MAX_PARTITION_MEM_BYTES: usize = 512 * 1024 * 1024;
+
+/// Default total memory budget (512 MiB) for pre-ABI SSA functions held in [`PreAbiFuncMemCache`].
+pub(crate) const DEFAULT_MAX_PRE_ABI_FN_MEM_BYTES: usize = 512 * 1024 * 1024;
+
+/// Default total memory budget (1 GiB) for post-Phase-O partitions held in [`PhaseOMemCache`].
+pub(crate) const DEFAULT_MAX_PHASE_O_MEM_BYTES: usize = 1024 * 1024 * 1024;
+
+/// Maximum number of per-partition [`AbiPlan`] entries retained in [`PartitionAbiMemCache`].
+pub(crate) const DEFAULT_MAX_PART_ABI_ENTRIES: usize = 4_096;
+
+/// Default total memory budget (256 MiB) for per-partition [`AbiPlan`]s in [`PartitionAbiMemCache`].
+pub(crate) const DEFAULT_MAX_PART_ABI_MEM_BYTES: usize = 256 * 1024 * 1024;
+
+/// Default total memory budget (512 MiB) for post-opt SSA functions in [`OptFuncMemCache`].
+pub(crate) const DEFAULT_MAX_OPT_FN_MEM_BYTES: usize = 512 * 1024 * 1024;
+
+/// Default total memory budget (768 MiB) for lowered functions in [`FnLowerMemCache`].
+pub(crate) const DEFAULT_MAX_FN_LOWER_MEM_BYTES: usize = 768 * 1024 * 1024;
+
+/// Default total memory budget (384 MiB) for rendered `prepare_apply` payloads in
+/// [`PrepareApplyMemCache`].
+pub(crate) const DEFAULT_MAX_PREPARE_APPLY_MEM_BYTES: usize = 384 * 1024 * 1024;
 
 /// Maximum number of pre-deduped `.rlib` base snapshots held in [`RlibBaseCache`].
 const MAX_RLIB_BASE_ENTRIES: usize = 2;
@@ -599,7 +640,31 @@ impl<K: Ord + Clone, V> BoundedLru<K, V> {
         Some(old.value)
     }
 
-    #[cfg(test)]
+    /// Refreshes LRU recency for `key` without modifying hit/miss counters.
+    pub(crate) fn touch_peek(&mut self, key: &K) -> Option<&V> {
+        let old_tick = self.entries.get(key)?.last_used;
+        let owned_key = key.clone();
+        self.lru.remove(&(old_tick, owned_key.clone()));
+        self.clock = self.clock.saturating_add(1);
+        let next_tick = self.clock;
+        self.lru.insert((next_tick, owned_key), ());
+        let slot = self
+            .entries
+            .get_mut(key)
+            .expect("invariant: entry present after lookup");
+        slot.last_used = next_tick;
+        Some(&slot.value)
+    }
+
+    /// Evicts the single least-recently-used entry, returning its key if non-empty.
+    pub(crate) fn evict_oldest(&mut self) -> Option<K> {
+        let ((_, oldest_key), ()) = self.lru.pop_first()?;
+        if let Some(evicted) = self.entries.remove(&oldest_key) {
+            self.total_weight = self.total_weight.saturating_sub(evicted.weight);
+        }
+        Some(oldest_key)
+    }
+
     pub(crate) fn clear(&mut self) {
         self.entries.clear();
         self.lru.clear();
@@ -691,7 +756,10 @@ impl ObjectFileCache {
         }
     }
 
-    #[cfg(test)]
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "used by LinkCaches::clear and unit tests")
+    )]
     pub(crate) fn clear(&self) {
         self.inner
             .lock()
@@ -1135,7 +1203,10 @@ impl PartitionMemCache {
         }
     }
 
-    #[cfg(test)]
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "used by LinkCaches::clear and unit tests")
+    )]
     pub(crate) fn clear(&self) {
         let mut guard = self
             .inner
@@ -1203,6 +1274,17 @@ impl DevEsmWrittenCache {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let _ = guard.remove(&key);
+    }
+
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "used by LinkCaches::clear and unit tests")
+    )]
+    pub(crate) fn clear(&self) {
+        self.inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear();
     }
 
     #[cfg(test)]
@@ -1310,6 +1392,17 @@ impl RlibBaseCache {
             .insert_unit(key, base);
     }
 
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "used by LinkCaches::clear and unit tests")
+    )]
+    pub(crate) fn clear(&self) {
+        self.inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear();
+    }
+
     #[cfg(test)]
     pub(crate) fn stats(&self) -> CacheStats {
         let guard = self
@@ -1324,6 +1417,2171 @@ impl RlibBaseCache {
     }
 }
 
+// -------------------------------------------------------------------------------------------
+// Daemon-RAM IR caches (`PreAbiFuncMemCache`, `PhaseOMemCache`, `PartitionAbiMemCache`)
+// -------------------------------------------------------------------------------------------
+
+/// Fail-closed gate controlling whether in-RAM Stage-2 IR caches (`pre_abi_fns`,
+/// `phase_o_parts`, `part_abis`, `opt_fns`, `fn_lowers`, `prepare_applies`) may be read or
+/// populated for `opts`.
+///
+/// Unlike disk partition caching, `MIRES_WITNESS_STRICT=1` and `MIRES_WITNESS_CHECK=1` remain
+/// cacheable (with `witness::enabled()` hashed into keys and zero-failure gating on inserts) so
+/// CI and strict verification runs stay both fast and sound. Any fault-injection, telemetry,
+/// debug-func, report, or cache-disable flag fails closed immediately.
+pub(crate) fn ram_ir_cache_enabled(opts: &Opts) -> bool {
+    !opts.needs_lane_telemetry()
+        && opts.optimization_report().is_none()
+        && opts.jir_dump_conflicts().is_none()
+        && crate::env::read_bool_knob(EnvKnob::CacheDisable) != Some(true)
+        && !crate::opt::dynamic_witness::enabled()
+        && crate::opt::witness::env_witness_fault().is_none()
+        && !crate::env::knob_enabled(EnvKnob::JirAbiFault)
+        && !crate::env::knob_enabled(EnvKnob::JirSelfcheck)
+        && !crate::env::knob_enabled(EnvKnob::OptDebugFunc)
+        && !crate::env::knob_enabled(EnvKnob::ODebugFunc)
+        && !crate::env::knob_enabled(EnvKnob::SummaryReport)
+        && !crate::env::knob_enabled(EnvKnob::ReactReport)
+}
+
+/// Records one daemon-RAM cache hit into `MIRES_COST_PROFILE=1` phase counters
+/// (`phase.<name>.calls`), with a single relaxed atomic check when profiling is disabled.
+#[inline]
+pub(crate) fn record_daemon_profile_hit(name: &'static str) {
+    let _hit = crate::profile::scope(name);
+}
+
+fn estimate_func_bytes(func: &Func) -> usize {
+    let mut total = std::mem::size_of::<Func>()
+        .saturating_add(
+            func.values
+                .len()
+                .saturating_mul(std::mem::size_of::<mires_jir_ssa::repr::ValueDef>()),
+        )
+        .saturating_add(
+            func.cells
+                .len()
+                .saturating_mul(std::mem::size_of::<mires_jir_ssa::repr::CellDef>()),
+        );
+    for block in &func.blocks {
+        total = total
+            .saturating_add(std::mem::size_of::<mires_jir_ssa::repr::RBlock>())
+            .saturating_add(block.params.len().saturating_mul(4))
+            .saturating_add(
+                block
+                    .op_count()
+                    .saturating_mul(std::mem::size_of::<mires_jir_ssa::repr::Op>()),
+            );
+    }
+    total
+}
+
+fn estimate_origins_bytes(origins: &OriginTable) -> usize {
+    std::mem::size_of::<OriginTable>()
+        .saturating_add(
+            origins
+                .origins
+                .len()
+                .saturating_mul(std::mem::size_of::<mires_object::jir::origin::Origin>()),
+        )
+        .saturating_add(origins.statements.len().saturating_mul(4))
+        .saturating_add(origins.terminators.len().saturating_mul(4))
+        .saturating_add(origins.locals.len().saturating_mul(4))
+}
+
+fn estimate_interns_bytes(interns: &Interns) -> usize {
+    let mut total = std::mem::size_of::<Interns>()
+        .saturating_add(interns.strings.len().saturating_mul(24))
+        .saturating_add(interns.bytes.len().saturating_mul(32))
+        .saturating_add(interns.sigs.len().saturating_mul(32))
+        .saturating_add(interns.source_facts.len().saturating_mul(24))
+        .saturating_add(interns.types.len().saturating_mul(96));
+    for s in interns.strings.iter() {
+        total = total.saturating_add(s.len());
+    }
+    for b in interns.bytes.iter() {
+        total = total.saturating_add(b.len());
+    }
+    total
+}
+
+/// 128-bit content key for [`PreAbiFuncMemCache`].
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub(crate) struct PreAbiFnKey {
+    hash: Hash128,
+    requires_origins: bool,
+}
+
+impl PreAbiFnKey {
+    #[cfg(test)]
+    #[inline]
+    pub(crate) const fn from_hash(hash: Hash128) -> Self {
+        Self {
+            hash,
+            requires_origins: false,
+        }
+    }
+
+    #[inline]
+    pub(crate) const fn from_hash_with_origins_required(
+        hash: Hash128,
+        requires_origins: bool,
+    ) -> Self {
+        Self {
+            hash,
+            requires_origins,
+        }
+    }
+
+    #[inline]
+    pub(crate) const fn requires_origins(self) -> bool {
+        self.requires_origins
+    }
+
+    #[cfg(test)]
+    #[inline]
+    pub(crate) const fn as_hash(self) -> Hash128 {
+        self.hash
+    }
+}
+
+/// Boundary types recorded for one direct call inside a cached pre-ABI function so
+/// `LinkJir::EvictedFn` hits reconstruct exact link-specific `boundary_call_tys`.
+#[derive(Clone, Debug)]
+pub(crate) struct DirectCallBoundaryTys {
+    pub(crate) item: ItemId,
+    pub(crate) link_name: Option<JsName>,
+    pub(crate) tys: Vec<TypeId>,
+}
+
+/// Cached pre-ABI SSA function paired with its exact matching `Arc<Interns>`, optional
+/// `OriginTable`, `FnBodyHeader` metadata (with direct-call boundary types separated so current
+/// link liveness determines final `boundary_call_tys`), and semantic JIR link dependencies.
+#[derive(Debug)]
+pub(crate) struct CachedPreAbiFn {
+    pub(crate) func: VerifiedFunc<PreAbi>,
+    pub(crate) interns: Arc<Interns>,
+    pub(crate) origins: Option<Arc<OriginTable>>,
+    pub(crate) base_header: FnBodyHeader,
+    pub(crate) direct_call_boundary_tys: Vec<DirectCallBoundaryTys>,
+    pub(crate) jir_link_deps: Vec<JsName>,
+}
+
+fn estimate_pre_abi_fn_bytes(entry: &CachedPreAbiFn) -> usize {
+    let mut total = std::mem::size_of::<CachedPreAbiFn>()
+        .saturating_add(estimate_func_bytes(entry.func.as_func()))
+        .saturating_add(std::mem::size_of::<FnBodyHeader>())
+        .saturating_add(
+            entry
+                .base_header
+                .signature
+                .arguments
+                .len()
+                .saturating_mul(16),
+        )
+        .saturating_add(
+            entry
+                .base_header
+                .caller_location_tys
+                .len()
+                .saturating_mul(16),
+        )
+        .saturating_add(entry.base_header.boundary_call_tys.len().saturating_mul(16))
+        .saturating_add(
+            entry
+                .base_header
+                .boundary_host_helpers
+                .len()
+                .saturating_mul(std::mem::size_of::<ItemId>()),
+        )
+        .saturating_add(entry.base_header.std_call_crates.len().saturating_mul(16))
+        .saturating_add(512);
+    if let Some(origins) = entry.origins.as_deref() {
+        total = total.saturating_add(estimate_origins_bytes(origins));
+    }
+    for call in &entry.direct_call_boundary_tys {
+        total = total
+            .saturating_add(std::mem::size_of::<ItemId>())
+            .saturating_add(call.link_name.as_ref().map_or(0, |n| n.as_str().len()))
+            .saturating_add(call.tys.len().saturating_mul(16));
+    }
+    for dep in &entry.jir_link_deps {
+        total = total.saturating_add(dep.as_str().len() + std::mem::size_of::<JsName>());
+    }
+    total.max(1)
+}
+
+/// Thread-safe, byte-bounded in-RAM cache of pre-ABI `VerifiedFunc<PreAbi>` functions (128 MiB
+/// default budget) so 1-line edits inside a multi-function CGU skip S3 decoding and `build_func`
+/// for unchanged functions.
+#[derive(Debug)]
+pub(crate) struct PreAbiFuncMemCache {
+    inner: Mutex<BoundedLru<PreAbiFnKey, Arc<CachedPreAbiFn>>>,
+}
+
+impl Default for PreAbiFuncMemCache {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl PreAbiFuncMemCache {
+    pub(crate) fn new() -> Self {
+        Self::with_max_bytes(DEFAULT_MAX_PRE_ABI_FN_MEM_BYTES)
+    }
+
+    pub(crate) fn with_max_bytes(max_bytes: usize) -> Self {
+        Self {
+            inner: Mutex::new(BoundedLru::new(max_bytes)),
+        }
+    }
+
+    pub(crate) fn get(&self, key: PreAbiFnKey) -> Option<Arc<CachedPreAbiFn>> {
+        let hit = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get_if(&key, |entry| {
+                !key.requires_origins() || entry.origins.is_some()
+            })
+            .map(Arc::clone);
+        if hit.is_some() {
+            record_daemon_profile_hit("daemon.pre_abi_hit");
+        }
+        hit
+    }
+
+    pub(crate) fn insert(&self, key: PreAbiFnKey, entry: Arc<CachedPreAbiFn>) {
+        // Fail closed: never cache (or overwrite a valid cached entry with) an entry missing
+        // its CGU-matched `OriginTable` when `MAY_READ_ORIGIN_SPANS` requires origins across CGUs.
+        if key.requires_origins() && entry.origins.is_none() {
+            return;
+        }
+        let bytes = estimate_pre_abi_fn_bytes(&entry);
+        self.inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(key, entry, bytes);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        self.inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn total_bytes(&self) -> usize {
+        self.inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .total_weight()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn stats(&self) -> CacheStats {
+        let guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        CacheStats {
+            entries: guard.len(),
+            hits: guard.hits(),
+            misses: guard.misses(),
+        }
+    }
+
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "used by LinkCaches::clear and unit tests")
+    )]
+    pub(crate) fn clear(&self) {
+        self.inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear();
+    }
+}
+
+/// 128-bit content key for [`PhaseOMemCache`].
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub(crate) struct PhaseOKey(Hash128);
+
+impl PhaseOKey {
+    #[inline]
+    pub(crate) const fn from_hash(hash: Hash128) -> Self {
+        Self(hash)
+    }
+
+    #[cfg(test)]
+    #[inline]
+    pub(crate) const fn as_hash(self) -> Hash128 {
+        self.0
+    }
+}
+
+/// Compact bitflags recording fail-closed dirty-closure eligibility properties of a cached
+/// Phase-O partition snapshot.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) struct PhaseODirtyFlags(u8);
+
+impl PhaseODirtyFlags {
+    pub(crate) const INLINE_BUDGET_REJECTED: Self = Self(1 << 0);
+    pub(crate) const MULTI_ROUND_INLINE: Self = Self(1 << 1);
+    pub(crate) const HAS_TYPE_ID: Self = Self(1 << 2);
+    pub(crate) const HAS_RELEVANT_CHA: Self = Self(1 << 3);
+    pub(crate) const HAS_DECLINED_OR_REPR_BODY: Self = Self(1 << 4);
+    pub(crate) const PRE_INLINE_PRUNE_INVOKE: Self = Self(1 << 5);
+
+    #[inline]
+    pub(crate) const fn empty() -> Self {
+        Self(0)
+    }
+
+    #[inline]
+    pub(crate) const fn contains(self, flag: Self) -> bool {
+        (self.0 & flag.0) == flag.0
+    }
+
+    #[inline]
+    pub(crate) fn set(&mut self, flag: Self, value: bool) {
+        if value {
+            self.0 |= flag.0;
+        } else {
+            self.0 &= !flag.0;
+        }
+    }
+}
+
+/// Chronological Phase-O checkpoints after outer-round-0 inner-round-0.
+///
+/// A snapshot is stored at `boundary_snapshots[b][name]` ONLY when `name` is mutated in interval
+/// `I_b` (between boundary `b` and boundary `b + 1`), so querying `name` at boundary `b` scans
+/// forward `b..COUNT` and falls back to `CachedPartitionPhaseO::funcs` (`Final`) for 100% exact
+/// reconstruction with minimal RAM footprint.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub(crate) enum PhaseOBoundary {
+    /// Immediately after outer-round-0 inner-round-0 (interval: outer-0 inner-round-1).
+    PostR0I0 = 0,
+    /// Immediately after outer-round-0 inner-round-1 (interval: outer-0 inner-round-2).
+    PostR0I1 = 1,
+    /// Immediately after outer-round-0 `run_partition_inline` (interval: outer-0 Pass 6a/6b).
+    PostR0Inline = 2,
+    /// Immediately before outer-round-0 Pass 6c `drop_inline` (interval: outer-0 Pass 6c).
+    PreR0P6c = 3,
+    /// Immediately before outer-round-0 Pass 7 `projection` (interval: outer-0 Pass 7).
+    PreR0P7 = 4,
+    /// Immediately after outer-round-0 Pass 7 / entering outer-round-1 (interval: outer-1 inner-0).
+    PreR1 = 5,
+    /// Immediately after outer-round-1 inner-round-0 (interval: outer-1 inner-round-1).
+    PostR1I0 = 6,
+    /// Immediately after outer-round-1 inner-round-1 (interval: outer-1 inner-round-2).
+    PostR1I1 = 7,
+    /// Immediately after outer-round-1 `run_partition_inline` (interval: outer-1 Pass 6a/6b).
+    PostR1Inline = 8,
+    /// Immediately before outer-round-1 Pass 6c `drop_inline` (interval: outer-1 Pass 6c).
+    PreR1P6c = 9,
+    /// Immediately before outer-round-1 Pass 7 `projection` (interval: outer-1 Pass 7).
+    PreR1P7 = 10,
+    /// Immediately after `run_inline_devirt_rounds` / before Pass 8/9 (interval: Pass 8/9).
+    PrePostPass = 11,
+}
+
+impl PhaseOBoundary {
+    pub(crate) const COUNT: usize = 12;
+
+    #[inline]
+    pub(crate) const fn index(self) -> usize {
+        self as usize
+    }
+}
+
+/// Snapshot of one function's IR and metadata at an intermediate [`PhaseOBoundary`], stored ONLY
+/// for the small subset of items mutated in the interval immediately following that boundary.
+#[derive(Clone, Debug)]
+pub(crate) struct CachedPhaseOSnapshot {
+    pub(crate) func: Arc<VerifiedFunc<PreAbi>>,
+    /// Index into [`CachedPartitionPhaseO::interns_pool`].
+    pub(crate) interns_idx: u32,
+    pub(crate) origins: Option<Arc<OriginTable>>,
+    pub(crate) summary: Option<ItemSummary>,
+}
+
+/// Cached post-Phase-O partition snapshot plus exact dirty-closure incremental Phase-O metadata.
+#[derive(Debug)]
+pub(crate) struct CachedPartitionPhaseO {
+    pub(crate) funcs: BTreeMap<JsName, Result<Arc<VerifiedFunc<PreAbi>>, Decline>>,
+    /// Deduplicated `Arc<Interns>` pool covering every offered item (and any intermediate
+    /// snapshot interns) in this partition.
+    pub(crate) interns_pool: Vec<Arc<Interns>>,
+    /// Index into `interns_pool` for each offered item in this partition.
+    pub(crate) item_interns: BTreeMap<JsName, u32>,
+    /// Loaded or inline-modified `OriginTable`s for offered items in this partition.
+    pub(crate) origins: BTreeMap<JsName, Arc<OriginTable>>,
+    /// Inline-modified `ItemSummary`s for offered items in this partition.
+    pub(crate) summaries: BTreeMap<JsName, ItemSummary>,
+    pub(crate) inline_stats: InlineStats,
+    pub(crate) devirt_stats: DevirtStats,
+    pub(crate) dce_items: BTreeSet<JsName>,
+    pub(crate) fmt_touched: BTreeSet<JsName>,
+    pub(crate) witnesses_recorded: u32,
+    pub(crate) witnesses_failed: u32,
+
+    // Dirty-closure incremental Phase-O metadata.
+    pub(crate) env_key: Hash128,
+    pub(crate) item_fn_keys: BTreeMap<JsName, Hash128>,
+    pub(crate) import_fn_keys: BTreeMap<JsName, Hash128>,
+    pub(crate) ext_dep_keys: BTreeMap<JsName, Hash128>,
+    pub(crate) local_only_callees: BTreeSet<JsName>,
+    pub(crate) imported_sole_callers: BTreeMap<JsName, JsName>,
+    pub(crate) item_local_referrers: BTreeMap<JsName, Option<JsName>>,
+    pub(crate) item_pre_inline_bytes: BTreeMap<JsName, u64>,
+    /// Post-outer0-inner0 byte sizes (stored ONLY where `post != pre`).
+    pub(crate) item_post_inline_bytes: BTreeMap<JsName, u64>,
+    /// Outer-round-1 entering byte sizes of `own_fn_set` items (stored ONLY where differing from
+    /// `item_pre_inline_bytes`, populated when outer round 1 executed).
+    pub(crate) item_r1_pre_inline_bytes: BTreeMap<JsName, u64>,
+    /// Post-outer1-inner0 byte sizes of `own_fn_set` items (stored ONLY where differing from their
+    /// outer-round-1 entering byte size).
+    pub(crate) item_r1_post_inline_bytes: BTreeMap<JsName, u64>,
+    /// Pre-inline byte sizes of `slice.inline_imports` entering outer round 0.
+    pub(crate) import_pre_inline_bytes: BTreeMap<JsName, u64>,
+    /// Outer-round-1 entering byte sizes of `slice.inline_imports` (stored ONLY where differing
+    /// from `import_pre_inline_bytes`).
+    pub(crate) import_r1_inline_bytes: BTreeMap<JsName, u64>,
+    /// Splice-invariant pre-lowering JIR dependency names for each `slice.inline_imports` entry
+    /// (scanned from `built_funcs` + `interns` instead of mutable `LinkItem::refs`).
+    pub(crate) import_jir_deps: BTreeMap<JsName, Arc<BTreeSet<JsName>>>,
+    pub(crate) item_pre_inline_refs: BTreeMap<JsName, Arc<BTreeSet<JsName>>>,
+    pub(crate) item_post_inline_refs: BTreeMap<JsName, Arc<BTreeSet<JsName>>>,
+    pub(crate) item_pre_o_callees: BTreeMap<JsName, Arc<BTreeSet<JsName>>>,
+    /// Direct calls/drops observed right after devirtualization (keeps `rev_callers` closed
+    /// across devirt-introduced edges).
+    pub(crate) item_devirt_callees: BTreeMap<JsName, Arc<BTreeSet<JsName>>>,
+    pub(crate) item_vec_drop_callees: BTreeMap<JsName, Arc<BTreeSet<JsName>>>,
+    /// Under `ReleaseSpeed`, per-item set of `Vec<NeedsDrop, Global>` drop glues `g != item`
+    /// directly dropped by `item` at every `drop_inline` invocation (Pass 4b and Pass 6c) during
+    /// `prev`, proving `drop_counts[g] >= 3` inside `keep_set` without coupling co-callers.
+    pub(crate) item_live_vec_drops: BTreeMap<JsName, Arc<BTreeSet<JsName>>>,
+    pub(crate) modified_items: BTreeSet<JsName>,
+    /// Forward-scan delta snapshots indexed by [`PhaseOBoundary::index`], storing ONLY items
+    /// actually mutated in each boundary's immediately following interval.
+    pub(crate) boundary_snapshots: [BTreeMap<JsName, CachedPhaseOSnapshot>; PhaseOBoundary::COUNT],
+    pub(crate) r0_inline_items: BTreeSet<JsName>,
+    pub(crate) r0_trigger_items: BTreeSet<JsName>,
+    pub(crate) r1_modified_items: BTreeSet<JsName>,
+    pub(crate) pre_devirt_items: BTreeSet<JsName>,
+    pub(crate) r0_post_devirt_items: BTreeSet<JsName>,
+    /// Per-(outer_round `0..2`, inner_round `0..3`) topological-level growth ledgers for exact
+    /// incremental budget replay under saturated budgets (`ReleaseSize`).
+    pub(crate) inline_round_traces: [[Option<crate::opt::inline::InlineBudgetTrace>; 3]; 2],
+    /// Direct callgraph callees entering outer round `r` inner round 0 (stored ONLY where
+    /// differing from `item_pre_o_callees`, verifying Tarjan SCC order under saturated budgets).
+    pub(crate) item_round_direct_callees: [BTreeMap<JsName, Arc<BTreeSet<JsName>>>; 2],
+    /// Direct callgraph callees entering outer round `r` inner round `1` or `2`, populated ONLY
+    /// when that inner round actually hit the program budget (`hit_program_budget == true`).
+    pub(crate) item_inner_round_direct_callees: [[BTreeMap<JsName, Arc<BTreeSet<JsName>>>; 2]; 2],
+    pub(crate) part_budget: u64,
+    /// Outer-round-1 program budget when outer round 1 executed in this cached run (`None` when
+    /// outer round 1 was skipped).
+    pub(crate) r1_part_budget: Option<u64>,
+    pub(crate) max_site_charge: i64,
+    pub(crate) inline_growth: i64,
+    pub(crate) dirty_flags: PhaseODirtyFlags,
+}
+
+fn estimate_phase_o_bytes(entry: &CachedPartitionPhaseO) -> usize {
+    let mut total = std::mem::size_of::<CachedPartitionPhaseO>();
+    for (name, res) in &entry.funcs {
+        total = total.saturating_add(name.as_str().len() + 32);
+        if let Ok(vf) = res {
+            total = total.saturating_add(estimate_func_bytes(vf.as_func()));
+        }
+    }
+    for (name, snap) in entry.boundary_snapshots.iter().flatten() {
+        total = total
+            .saturating_add(name.as_str().len() + 64)
+            .saturating_add(estimate_func_bytes(snap.func.as_func()));
+        if let Some(orig) = &snap.origins {
+            total = total.saturating_add(estimate_origins_bytes(orig));
+        }
+    }
+    for interns in &entry.interns_pool {
+        total = total.saturating_add(estimate_interns_bytes(interns));
+    }
+    for (name, origins) in &entry.origins {
+        total = total
+            .saturating_add(name.as_str().len())
+            .saturating_add(estimate_origins_bytes(origins));
+    }
+    for name in entry.summaries.keys() {
+        total = total.saturating_add(name.as_str().len() + std::mem::size_of::<ItemSummary>());
+    }
+    for trace in entry.inline_round_traces.iter().flatten().flatten() {
+        let wave_items: usize = trace.level_items.iter().map(Vec::len).sum();
+        total = total
+            .saturating_add(trace.level_growth.len().saturating_mul(16))
+            .saturating_add(wave_items.saturating_mul(64))
+            .saturating_add(trace.item_callees_hash.len().saturating_mul(48))
+            .saturating_add(trace.item_hard_edges_hash.len().saturating_mul(48))
+            .saturating_add(trace.item_fn_ptrs_hash.len().saturating_mul(48))
+            .saturating_add(trace.level_max_accepted.len().saturating_mul(24))
+            .saturating_add(trace.level_min_rejected.len().saturating_mul(24))
+            .saturating_add(trace.item_level.len().saturating_mul(40))
+            .saturating_add(trace.item_growth_delta.len().saturating_mul(48))
+            .saturating_add(trace.fixup_callers.len().saturating_mul(32))
+            .saturating_add(trace.fixup_shrunk_callees.len().saturating_mul(32));
+    }
+    total = total
+        .saturating_add(entry.item_fn_keys.len().saturating_mul(64))
+        .saturating_add(entry.import_fn_keys.len().saturating_mul(64))
+        .saturating_add(entry.ext_dep_keys.len().saturating_mul(64))
+        .saturating_add(entry.item_pre_inline_bytes.len().saturating_mul(48))
+        .saturating_add(entry.item_post_inline_bytes.len().saturating_mul(48))
+        .saturating_add(entry.item_r1_pre_inline_bytes.len().saturating_mul(48))
+        .saturating_add(entry.item_r1_post_inline_bytes.len().saturating_mul(48))
+        .saturating_add(entry.import_pre_inline_bytes.len().saturating_mul(48))
+        .saturating_add(entry.import_r1_inline_bytes.len().saturating_mul(48))
+        .saturating_add(entry.import_jir_deps.len().saturating_mul(48))
+        .saturating_add(entry.item_live_vec_drops.len().saturating_mul(48));
+    total.max(1)
+}
+
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) struct PhaseOCacheStats {
+    pub(crate) entries: usize,
+    pub(crate) hits: u64,
+    pub(crate) misses: u64,
+    pub(crate) partial_hits: u64,
+}
+
+#[derive(Debug)]
+struct PhaseOMemInner {
+    entries: BoundedLru<PhaseOKey, Arc<CachedPartitionPhaseO>>,
+    latest_by_pid: BTreeMap<PartitionId, PhaseOKey>,
+    partial_hits: u64,
+}
+
+/// Thread-safe, byte-bounded in-RAM cache for post-Phase-O partition IR (256 MiB default budget),
+/// retaining `latest_by_pid` for sound dirty-closure incremental Phase-O inside edited partitions.
+#[derive(Debug)]
+pub(crate) struct PhaseOMemCache {
+    inner: Mutex<PhaseOMemInner>,
+}
+
+impl Default for PhaseOMemCache {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl PhaseOMemCache {
+    pub(crate) fn new() -> Self {
+        Self::with_max_bytes(DEFAULT_MAX_PHASE_O_MEM_BYTES)
+    }
+
+    pub(crate) fn with_max_bytes(max_bytes: usize) -> Self {
+        Self {
+            inner: Mutex::new(PhaseOMemInner {
+                entries: BoundedLru::new(max_bytes),
+                latest_by_pid: BTreeMap::new(),
+                partial_hits: 0,
+            }),
+        }
+    }
+
+    pub(crate) fn get(&self, key: PhaseOKey) -> Option<Arc<CachedPartitionPhaseO>> {
+        let hit = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .entries
+            .get(&key)
+            .map(Arc::clone);
+        if hit.is_some() {
+            record_daemon_profile_hit("daemon.phase_o_hit");
+        }
+        hit
+    }
+
+    pub(crate) fn get_latest_for_partition(
+        &self,
+        pid: &PartitionId,
+    ) -> Option<Arc<CachedPartitionPhaseO>> {
+        let mut guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let key = *guard.latest_by_pid.get(pid)?;
+        if let Some(entry) = guard.entries.touch_peek(&key).map(Arc::clone) {
+            Some(entry)
+        } else {
+            guard.latest_by_pid.remove(pid);
+            None
+        }
+    }
+
+    pub(crate) fn record_partial_hit(&self) {
+        let mut guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.partial_hits = guard.partial_hits.saturating_add(1);
+        drop(guard);
+        record_daemon_profile_hit("daemon.phase_o_partial_hit");
+    }
+
+    pub(crate) fn insert(
+        &self,
+        pid: PartitionId,
+        key: PhaseOKey,
+        entry: Arc<CachedPartitionPhaseO>,
+    ) {
+        // Fail closed: never cache a partition with failed witnesses.
+        if entry.witnesses_failed > 0 {
+            return;
+        }
+        let bytes = estimate_phase_o_bytes(&entry);
+        let mut guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if guard.entries.insert(key, entry, bytes) {
+            guard.latest_by_pid.insert(pid, key);
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        self.inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .entries
+            .len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn total_bytes(&self) -> usize {
+        self.inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .entries
+            .total_weight()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn stats(&self) -> PhaseOCacheStats {
+        let guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        PhaseOCacheStats {
+            entries: guard.entries.len(),
+            hits: guard.entries.hits(),
+            misses: guard.entries.misses(),
+            partial_hits: guard.partial_hits,
+        }
+    }
+
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "used by LinkCaches::clear and unit tests")
+    )]
+    pub(crate) fn clear(&self) {
+        let mut guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.entries.clear();
+        guard.latest_by_pid.clear();
+    }
+}
+
+/// 128-bit content key for [`PartitionAbiMemCache`].
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub(crate) struct PartitionAbiKey(Hash128);
+
+impl PartitionAbiKey {
+    #[inline]
+    pub(crate) const fn from_hash(hash: Hash128) -> Self {
+        Self(hash)
+    }
+
+    #[cfg(test)]
+    #[inline]
+    pub(crate) const fn as_hash(self) -> Hash128 {
+        self.0
+    }
+}
+
+fn estimate_abi_plan_bytes(plan: &AbiPlan) -> usize {
+    let mut total = std::mem::size_of::<AbiPlan>()
+        .saturating_add(plan.flat_map().len().saturating_mul(160))
+        .saturating_add(plan.touched_names().len().saturating_mul(48))
+        .saturating_add(plan.clones().len().saturating_mul(96))
+        .saturating_add(plan.spill_names().len().saturating_mul(32));
+    for name in plan.touched_names() {
+        total = total.saturating_add(name.as_str().len());
+    }
+    for (clone, source) in plan.clones() {
+        total = total
+            .saturating_add(clone.as_str().len())
+            .saturating_add(source.as_str().len());
+    }
+    total.max(1)
+}
+
+/// Compact per-item local facts proving whether an edited function altered any input to
+/// partition-local `effects`, `abi_flat`, `bstr_abi`, `zero_offset`, or `screen_partition_abi`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct ItemAbiSnapshotFacts {
+    /// Canonical hash of metadata + `item.refs` + signature + parameter carriers + `host_str`
+    /// + `abi_excluded` + `<name>$n1*` collision names + aggregate/candidate classification
+    /// + `returns_baseline`.
+    pub(crate) meta_and_sig_hash: Hash128,
+    /// Hash of `scan_one_func` outputs (`named`, `dropped`, `callees`, `excluded`,
+    /// `result_used`, `invoke_call_sites`, `unmodeled_refs`, `caller_location`).
+    pub(crate) scan_facts_hash: Hash128,
+    /// Deterministic hash of `(direct_calls, loop_calls)` matching `abi_screen::compute_hot_items`.
+    pub(crate) hot_calls_hash: Hash128,
+    /// Exact op count matching `zero_offset::func_zero_offset_op_count` for `max_cloned_ops` checks.
+    pub(crate) zero_offset_ops: usize,
+    /// Digest of `caller_accepts_result` + `MutRef` `store_view_ty` checks (present ONLY for
+    /// non-candidate callers of items with potential flat results or `MutRef` params).
+    pub(crate) caller_result_hash: Option<Hash128>,
+    /// Sorted deduplicated direct `ItemId` callees observed by `scan_one_func`.
+    pub(crate) direct_callee_ids: Vec<ItemId>,
+    /// Compact encoding of `effects::Summaries::usable(name)` (`0` = Top/absent, non-zero =
+    /// `(purity, may_unwind, may_abort)`).
+    pub(crate) summary_bits: u8,
+    /// Cached per-function `LocalEffectsSummary` enabling sub-millisecond incremental
+    /// `effects::compute_from_local_summaries` verification when an edited function's local
+    /// effects change.
+    pub(crate) local_effects: Option<crate::analysis::effects::LocalEffectsSummary>,
+    /// Whether `part_funcs.get(name)` was `Ok(_)`.
+    pub(crate) is_ok: bool,
+}
+
+/// Strongly retained owner of an immutable [`Interns`] table, enabling ABA-free `Arc::ptr_eq`
+/// identity checks across daemon links without raw pointer keys across drops.
+#[derive(Clone, Debug)]
+pub(crate) enum RetainedInternsOwner {
+    Interns(Arc<Interns>),
+    Object(Arc<mires_object::object::Object>),
+}
+
+impl RetainedInternsOwner {
+    #[inline]
+    pub(crate) fn same_owner(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Interns(a), Self::Interns(b)) => Arc::ptr_eq(a, b),
+            (Self::Object(a), Self::Object(b)) => Arc::ptr_eq(a, b),
+            _ => false,
+        }
+    }
+}
+
+/// Cached partition-local [`AbiPlan`] plus per-item canonical hashes, pre-screening candidate
+/// plan, and caller-only verification facts enabling O(|changed|) incremental reuse on edited
+/// partitions (including edits to callers of flattened callees).
+#[derive(Debug)]
+pub(crate) struct CachedPartitionAbiSnapshot {
+    pub(crate) env_key: Hash128,
+    /// Screened final [`AbiPlan`] for this partition.
+    pub(crate) plan: Arc<AbiPlan>,
+    /// Pre-screening candidate [`AbiPlan`] enabling targeted re-screening of ONLY the economic
+    /// groups touched by edited caller-only functions.
+    pub(crate) candidate: Arc<AbiPlan>,
+    pub(crate) item_hashes: BTreeMap<JsName, Hash128>,
+    pub(crate) item_facts: BTreeMap<JsName, Arc<ItemAbiSnapshotFacts>>,
+    /// Owned items that are themselves flattened targets/clones/candidates, `SliceSort*`,
+    /// `bstr_abi` candidates, or `site_retargeted_callers` (editing any of these fails closed).
+    pub(crate) planned_or_candidate_names: Arc<BTreeSet<JsName>>,
+    /// `ItemId`s of every item in `planned_or_candidate_names` (plus uncalled candidates).
+    pub(crate) planned_or_candidate_item_ids: Arc<BTreeSet<ItemId>>,
+    /// Partition-level caller-only verification state (`bstr_abi`, `caller_accepts_result`,
+    /// `MutRef` `store_view_ty`, and `zero_offset` GFP/mixed-clone state).
+    pub(crate) caller_check: Arc<crate::plan::abi_flat::PartitionAbiCallerCheck>,
+    /// Strongly retained `Arc` owners for every `Ok` item's `Interns` in this partition,
+    /// guarding `fast_key` against ABA reuse and `Interns` renumbering.
+    pub(crate) fast_interns_pool: Vec<RetainedInternsOwner>,
+    /// Exhaustive raw-IR + metadata + env key valid iff every `Ok` item's `RetainedInternsOwner`
+    /// matches `fast_interns_pool` via `Arc::ptr_eq`, bypassing `hash_func_canonical` and
+    /// `TypeId` Merkle closure hashing on unchanged partitions.
+    pub(crate) fast_key: Option<PartitionAbiKey>,
+}
+
+fn estimate_abi_snapshot_bytes(snap: &CachedPartitionAbiSnapshot) -> usize {
+    let mut total = estimate_abi_plan_bytes(&snap.plan)
+        .saturating_add(estimate_abi_plan_bytes(&snap.candidate))
+        .saturating_add(snap.item_hashes.len().saturating_mul(64))
+        .saturating_add(snap.item_facts.len().saturating_mul(160))
+        .saturating_add(snap.planned_or_candidate_names.len().saturating_mul(48))
+        .saturating_add(snap.planned_or_candidate_item_ids.len().saturating_mul(32))
+        .saturating_add(snap.caller_check.potential_params.len().saturating_mul(128))
+        .saturating_add(snap.caller_check.potential_results.len().saturating_mul(96))
+        .saturating_add(snap.caller_check.mut_ref_shapes.len().saturating_mul(96));
+    if let Some(zo) = &snap.caller_check.zero_offset_state {
+        total = total
+            .saturating_add(zo.final_param_zero.len().saturating_mul(48))
+            .saturating_add(zo.killing_callers.len().saturating_mul(48))
+            .saturating_add(zo.mixed_zero_callers.len().saturating_mul(48))
+            .saturating_add(zo.mixed_cand_slots.len().saturating_mul(48));
+    }
+    for fact in snap.item_facts.values() {
+        total = total.saturating_add(
+            fact.direct_callee_ids
+                .len()
+                .saturating_mul(std::mem::size_of::<ItemId>()),
+        );
+        if let Some(le) = &fact.local_effects {
+            total = total
+                .saturating_add(std::mem::size_of::<
+                    crate::analysis::effects::LocalEffectsSummary,
+                >())
+                .saturating_add(
+                    le.direct_deps
+                        .len()
+                        .saturating_add(le.extra_graph_callees.len())
+                        .saturating_mul(32),
+                )
+                .saturating_add(
+                    le.indirect_sig_tys
+                        .len()
+                        .saturating_add(le.extra_graph_indirect_sigs.len())
+                        .saturating_add(le.reified_cast_fn_ptr_tys.len())
+                        .saturating_mul(8),
+                )
+                .saturating_add(le.reified_fn_ptrs.len().saturating_mul(32));
+        }
+    }
+    total.max(1)
+}
+
+const MAX_CACHED_ABI_TY_CLOSURE_OWNERS: usize = 256;
+
+#[derive(Debug)]
+struct CachedAbiTypeClosures {
+    owner: RetainedInternsOwner,
+    opaque_hash: Hash128,
+    digests: Arc<LookupMap<TypeId, Hash128>>,
+}
+
+#[derive(Debug)]
+struct PartitionAbiMemInner {
+    max_entries: usize,
+    entries: BoundedLru<PartitionAbiKey, Arc<AbiPlan>>,
+    latest_by_pid: BTreeMap<PartitionId, Arc<CachedPartitionAbiSnapshot>>,
+    latest_bytes: usize,
+    incremental_hits: u64,
+    fast_hits: u64,
+    ty_closures: Vec<CachedAbiTypeClosures>,
+}
+
+/// Thread-safe, entry- and byte-bounded in-RAM cache for screened per-partition [`AbiPlan`]s
+/// (4,096 entries / 64 MiB default budget), plus per-partition incremental snapshots.
+#[derive(Debug)]
+pub(crate) struct PartitionAbiMemCache {
+    inner: Mutex<PartitionAbiMemInner>,
+}
+
+impl Default for PartitionAbiMemCache {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl PartitionAbiMemCache {
+    pub(crate) fn new() -> Self {
+        Self::with_limits(DEFAULT_MAX_PART_ABI_ENTRIES, DEFAULT_MAX_PART_ABI_MEM_BYTES)
+    }
+
+    pub(crate) fn with_limits(max_entries: usize, max_bytes: usize) -> Self {
+        Self {
+            inner: Mutex::new(PartitionAbiMemInner {
+                max_entries,
+                entries: BoundedLru::new(max_bytes),
+                latest_by_pid: BTreeMap::new(),
+                latest_bytes: 0,
+                incremental_hits: 0,
+                fast_hits: 0,
+                ty_closures: Vec::new(),
+            }),
+        }
+    }
+
+    pub(crate) fn lookup_type_digests(
+        &self,
+        owner: &RetainedInternsOwner,
+        opaque_hash: Hash128,
+    ) -> Option<Arc<LookupMap<TypeId, Hash128>>> {
+        let mut guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let pos = guard
+            .ty_closures
+            .iter()
+            .position(|e| e.opaque_hash == opaque_hash && e.owner.same_owner(owner))?;
+        let last = guard.ty_closures.len() - 1;
+        if pos != last {
+            let entry = guard.ty_closures.remove(pos);
+            guard.ty_closures.push(entry);
+        }
+        Some(Arc::clone(&guard.ty_closures[last].digests))
+    }
+
+    pub(crate) fn merge_type_digests(
+        &self,
+        owner: RetainedInternsOwner,
+        opaque_hash: Hash128,
+        new_digests: LookupMap<TypeId, Hash128>,
+    ) -> Arc<LookupMap<TypeId, Hash128>> {
+        let mut guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(pos) = guard
+            .ty_closures
+            .iter()
+            .position(|e| e.opaque_hash == opaque_hash && e.owner.same_owner(&owner))
+        {
+            let mut merged = (*guard.ty_closures[pos].digests).clone();
+            merged.extend(new_digests.into_sorted_vec());
+            let arc = Arc::new(merged);
+            let mut entry = guard.ty_closures.remove(pos);
+            entry.digests = Arc::clone(&arc);
+            guard.ty_closures.push(entry);
+            return arc;
+        }
+        let arc = Arc::new(new_digests);
+        if guard.ty_closures.len() >= MAX_CACHED_ABI_TY_CLOSURE_OWNERS {
+            guard.ty_closures.remove(0);
+        }
+        guard.ty_closures.push(CachedAbiTypeClosures {
+            owner,
+            opaque_hash,
+            digests: Arc::clone(&arc),
+        });
+        arc
+    }
+
+    pub(crate) fn record_fast_hit(&self) {
+        let mut guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.fast_hits = guard.fast_hits.saturating_add(1);
+        drop(guard);
+        record_daemon_profile_hit("daemon.part_abi_hit");
+        record_daemon_profile_hit("daemon.part_abi_fast_hit");
+    }
+
+    pub(crate) fn get(&self, key: PartitionAbiKey) -> Option<Arc<AbiPlan>> {
+        let hit = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .entries
+            .get(&key)
+            .map(Arc::clone);
+        if hit.is_some() {
+            record_daemon_profile_hit("daemon.part_abi_hit");
+        }
+        hit
+    }
+
+    pub(crate) fn get_latest_for_partition(
+        &self,
+        pid: &PartitionId,
+    ) -> Option<Arc<CachedPartitionAbiSnapshot>> {
+        self.inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .latest_by_pid
+            .get(pid)
+            .map(Arc::clone)
+    }
+
+    pub(crate) fn record_incremental_hit(&self) {
+        let mut guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.incremental_hits = guard.incremental_hits.saturating_add(1);
+        drop(guard);
+        record_daemon_profile_hit("daemon.part_abi_inc_hit");
+    }
+
+    pub(crate) fn insert(&self, key: PartitionAbiKey, plan: Arc<AbiPlan>) {
+        let bytes = estimate_abi_plan_bytes(&plan);
+        let mut guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if guard.max_entries == 0 {
+            let _ = guard.entries.remove(&key);
+            return;
+        }
+        if guard.entries.touch_peek(&key).is_none() {
+            while guard.entries.len() >= guard.max_entries {
+                if guard.entries.evict_oldest().is_none() {
+                    break;
+                }
+            }
+        }
+        guard.entries.insert(key, plan, bytes);
+    }
+
+    pub(crate) fn insert_with_snapshot(
+        &self,
+        pid: PartitionId,
+        key: PartitionAbiKey,
+        snapshot: Arc<CachedPartitionAbiSnapshot>,
+    ) {
+        let plan_bytes = estimate_abi_plan_bytes(&snapshot.plan);
+        let snap_bytes = estimate_abi_snapshot_bytes(&snapshot);
+        let mut guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if guard.max_entries == 0 {
+            let _ = guard.entries.remove(&key);
+            guard.latest_by_pid.clear();
+            guard.latest_bytes = 0;
+            return;
+        }
+        if guard.entries.touch_peek(&key).is_none() {
+            while guard.entries.len() >= guard.max_entries {
+                if guard.entries.evict_oldest().is_none() {
+                    break;
+                }
+            }
+        }
+        guard
+            .entries
+            .insert(key, Arc::clone(&snapshot.plan), plan_bytes);
+        if let Some(old) = guard.latest_by_pid.remove(&pid) {
+            guard.latest_bytes = guard
+                .latest_bytes
+                .saturating_sub(estimate_abi_snapshot_bytes(&old));
+        }
+        let max_snap_bytes = DEFAULT_MAX_PART_ABI_MEM_BYTES;
+        if snap_bytes <= max_snap_bytes {
+            while guard.latest_by_pid.len() >= guard.max_entries
+                || guard.latest_bytes.saturating_add(snap_bytes) > max_snap_bytes
+            {
+                let Some((_, evicted)) = guard.latest_by_pid.pop_first() else {
+                    break;
+                };
+                guard.latest_bytes = guard
+                    .latest_bytes
+                    .saturating_sub(estimate_abi_snapshot_bytes(&evicted));
+            }
+            guard.latest_bytes = guard.latest_bytes.saturating_add(snap_bytes);
+            guard.latest_by_pid.insert(pid, snapshot);
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn incremental_hits(&self) -> u64 {
+        self.inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .incremental_hits
+    }
+
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        self.inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .entries
+            .len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn total_bytes(&self) -> usize {
+        self.inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .entries
+            .total_weight()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn stats(&self) -> CacheStats {
+        let guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        CacheStats {
+            entries: guard.entries.len(),
+            hits: guard.entries.hits().saturating_add(guard.fast_hits),
+            misses: guard.entries.misses(),
+        }
+    }
+
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "used by LinkCaches::clear and unit tests")
+    )]
+    pub(crate) fn clear(&self) {
+        let mut guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.entries.clear();
+        guard.latest_by_pid.clear();
+        guard.latest_bytes = 0;
+        guard.ty_closures.clear();
+    }
+}
+
+/// 128-bit content key for [`OptFuncMemCache`].
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub(crate) struct OptFuncKey(Hash128);
+
+impl OptFuncKey {
+    #[inline]
+    pub(crate) const fn from_hash(hash: Hash128) -> Self {
+        Self(hash)
+    }
+
+    #[cfg(test)]
+    #[inline]
+    pub(crate) const fn as_hash(self) -> Hash128 {
+        self.0
+    }
+}
+
+/// Cached post-optimizer verified SSA function and exact [`OptStats`] shared across
+/// `b1_field_effects.opt` and `prepare_opt_func`.
+#[derive(Debug)]
+pub(crate) struct CachedOptFunc {
+    pub(crate) func: VerifiedFunc<AbiRewritten>,
+    pub(crate) stats: OptStats,
+}
+
+fn estimate_opt_func_bytes(entry: &CachedOptFunc) -> usize {
+    std::mem::size_of::<CachedOptFunc>()
+        .saturating_add(estimate_func_bytes(entry.func.as_func()))
+        .max(1)
+}
+
+/// Thread-safe, byte-bounded in-RAM cache for post-`opt` `VerifiedFunc<AbiRewritten>` functions
+/// (128 MiB default budget).
+#[derive(Debug)]
+pub(crate) struct OptFuncMemCache {
+    inner: Mutex<BoundedLru<OptFuncKey, Arc<CachedOptFunc>>>,
+}
+
+impl Default for OptFuncMemCache {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl OptFuncMemCache {
+    pub(crate) fn new() -> Self {
+        Self::with_max_bytes(DEFAULT_MAX_OPT_FN_MEM_BYTES)
+    }
+
+    pub(crate) fn with_max_bytes(max_bytes: usize) -> Self {
+        Self {
+            inner: Mutex::new(BoundedLru::new(max_bytes)),
+        }
+    }
+
+    pub(crate) fn get(&self, key: OptFuncKey) -> Option<Arc<CachedOptFunc>> {
+        let hit = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&key)
+            .map(Arc::clone);
+        if hit.is_some() {
+            record_daemon_profile_hit("daemon.opt_fn_hit");
+        }
+        hit
+    }
+
+    pub(crate) fn insert(&self, key: OptFuncKey, entry: Arc<CachedOptFunc>) {
+        if entry.stats.witnesses_failed > 0 {
+            return;
+        }
+        let bytes = estimate_opt_func_bytes(&entry);
+        self.inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(key, entry, bytes);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        self.inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn total_bytes(&self) -> usize {
+        self.inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .total_weight()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn stats(&self) -> CacheStats {
+        let guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        CacheStats {
+            entries: guard.len(),
+            hits: guard.hits(),
+            misses: guard.misses(),
+        }
+    }
+
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "used by LinkCaches::clear and unit tests")
+    )]
+    pub(crate) fn clear(&self) {
+        self.inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear();
+    }
+}
+
+/// 128-bit content key for [`PrepareApplyMemCache`].
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub(crate) struct PrepareApplyKey(Hash128);
+
+impl PrepareApplyKey {
+    #[inline]
+    pub(crate) const fn from_hash(hash: Hash128) -> Self {
+        Self(hash)
+    }
+
+    #[cfg(test)]
+    #[inline]
+    pub(crate) const fn as_hash(self) -> Hash128 {
+        self.0
+    }
+}
+
+/// Cached post-`prepare_apply` JS payload and [`ItemLexFacts`] reused by both
+/// [`PrepareApplyMemCache`] and [`CachedFnLower::Streamed`].
+#[derive(Clone, Debug)]
+pub(crate) struct CachedPrepareApply {
+    pub(crate) js: String,
+    pub(crate) refs: BTreeSet<JsName>,
+    pub(crate) map: ItemMap,
+    pub(crate) dts: Option<crate::dts::Dts>,
+    pub(crate) zombies: Vec<Zombie>,
+    pub(crate) lex_facts: ItemLexFacts,
+    /// Subset of `refs` present in `VerifyConfig::known_globals` when cached.
+    pub(crate) defined_deps: Vec<JsName>,
+    /// Subset of `refs` present in `VerifyConfig::spills` when cached.
+    pub(crate) spill_deps: Vec<JsName>,
+    /// Whether `refs` contained `VerifyConfig::sentinel_err` when cached.
+    pub(crate) uses_sentinel_err: bool,
+}
+
+fn estimate_item_map_bytes(map: &ItemMap) -> usize {
+    let mut total = std::mem::size_of::<ItemMap>().saturating_add(
+        map.segments
+            .len()
+            .saturating_mul(std::mem::size_of::<mires_object::object::MapSegment>()),
+    );
+    for s in &map.sources {
+        total = total.saturating_add(s.len() + std::mem::size_of::<String>());
+    }
+    for n in &map.names {
+        total = total.saturating_add(n.len() + std::mem::size_of::<String>());
+    }
+    total
+}
+
+fn estimate_lex_facts_bytes(lex: &ItemLexFacts) -> usize {
+    let mut total = std::mem::size_of::<ItemLexFacts>();
+    for m in &lex.rt_members {
+        total = total.saturating_add(m.len() + std::mem::size_of::<String>());
+    }
+    for m in &lex.unknown_rt_members {
+        total = total.saturating_add(m.len() + std::mem::size_of::<String>());
+    }
+    for r in &lex.mutated_refs {
+        total = total.saturating_add(r.as_str().len() + std::mem::size_of::<JsName>());
+    }
+    total
+}
+
+fn estimate_prepare_apply_bytes(entry: &CachedPrepareApply) -> usize {
+    let mut total = std::mem::size_of::<CachedPrepareApply>()
+        .saturating_add(entry.js.len())
+        .saturating_add(estimate_item_map_bytes(&entry.map))
+        .saturating_add(estimate_lex_facts_bytes(&entry.lex_facts));
+    for r in &entry.refs {
+        total = total.saturating_add(r.as_str().len() + std::mem::size_of::<JsName>());
+    }
+    for z in &entry.zombies {
+        total = total
+            .saturating_add(z.loc.len())
+            .saturating_add(z.message.len())
+            .saturating_add(std::mem::size_of::<Zombie>());
+    }
+    for d in &entry.defined_deps {
+        total = total.saturating_add(d.as_str().len() + std::mem::size_of::<JsName>());
+    }
+    for s in &entry.spill_deps {
+        total = total.saturating_add(s.as_str().len() + std::mem::size_of::<JsName>());
+    }
+    if entry.dts.is_some() {
+        total = total.saturating_add(256);
+    }
+    total.max(1)
+}
+
+#[derive(Debug)]
+struct PrepareApplyMemInner {
+    entries: BoundedLru<PrepareApplyKey, Arc<CachedPrepareApply>>,
+    validated_hits: u64,
+    validated_misses: u64,
+}
+
+/// Thread-safe, byte-bounded in-RAM cache for post-`prepare_apply` rendered JS and lex facts
+/// (128 MiB default budget).
+#[derive(Debug)]
+pub(crate) struct PrepareApplyMemCache {
+    inner: Mutex<PrepareApplyMemInner>,
+}
+
+impl Default for PrepareApplyMemCache {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl PrepareApplyMemCache {
+    pub(crate) fn new() -> Self {
+        Self::with_max_bytes(DEFAULT_MAX_PREPARE_APPLY_MEM_BYTES)
+    }
+
+    pub(crate) fn with_max_bytes(max_bytes: usize) -> Self {
+        Self {
+            inner: Mutex::new(PrepareApplyMemInner {
+                entries: BoundedLru::new(max_bytes),
+                validated_hits: 0,
+                validated_misses: 0,
+            }),
+        }
+    }
+
+    /// Touches and returns a candidate cached entry without recording a validated hit yet.
+    /// Callers MUST validate `defined_deps` + `refusal` and then call [`Self::record_hit`] or
+    /// [`Self::record_miss`].
+    pub(crate) fn peek(&self, key: PrepareApplyKey) -> Option<Arc<CachedPrepareApply>> {
+        self.inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .entries
+            .touch_peek(&key)
+            .map(Arc::clone)
+    }
+
+    pub(crate) fn record_hit(&self) {
+        let mut guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.validated_hits = guard.validated_hits.saturating_add(1);
+        drop(guard);
+        record_daemon_profile_hit("daemon.prepare_apply_hit");
+    }
+
+    pub(crate) fn record_miss(&self) {
+        let mut guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.validated_misses = guard.validated_misses.saturating_add(1);
+    }
+
+    pub(crate) fn insert(&self, key: PrepareApplyKey, entry: Arc<CachedPrepareApply>) {
+        let bytes = estimate_prepare_apply_bytes(&entry);
+        self.inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .entries
+            .insert(key, entry, bytes);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        self.inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .entries
+            .len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn total_bytes(&self) -> usize {
+        self.inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .entries
+            .total_weight()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn stats(&self) -> CacheStats {
+        let guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        CacheStats {
+            entries: guard.entries.len(),
+            hits: guard.validated_hits,
+            misses: guard.validated_misses,
+        }
+    }
+
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "used by LinkCaches::clear and unit tests")
+    )]
+    pub(crate) fn clear(&self) {
+        self.inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .entries
+            .clear();
+    }
+}
+
+/// 128-bit content key for [`FnLowerMemCache`].
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub(crate) struct FnLowerKey(Hash128);
+
+impl FnLowerKey {
+    #[inline]
+    pub(crate) const fn from_hash(hash: Hash128) -> Self {
+        Self(hash)
+    }
+
+    #[cfg(test)]
+    #[inline]
+    pub(crate) const fn as_hash(self) -> Hash128 {
+        self.0
+    }
+}
+
+/// Cloneable lowered item payload retained in [`CachedFnLower::Retained`].
+#[derive(Clone, Debug)]
+pub(crate) struct CachedLoweredBody {
+    pub(crate) decl: jsast::Stmt,
+    pub(crate) ast_verified: bool,
+    pub(crate) refs: BTreeSet<JsName>,
+    pub(crate) names: Vec<(String, String)>,
+    pub(crate) loc: Option<jsast::Loc>,
+    pub(crate) dts: Option<crate::dts::Dts>,
+    pub(crate) zombies: Vec<Zombie>,
+    pub(crate) bigints: BTreeSet<String>,
+    pub(crate) hoisted_consts: BTreeMap<JsName, jsast::Expr>,
+    /// Subset of `refs` present in `defined` when lowered (checked on hit under
+    /// `witness::enabled()` so `ast_verified` stays sound).
+    pub(crate) defined_deps: Vec<JsName>,
+}
+
+/// Cached post-lowering function payload for [`FnLowerMemCache`].
+#[derive(Debug)]
+pub(crate) enum CachedFnLower {
+    /// Hoist-free function already streamed through `prepare_apply` (its `jsast::Stmt` AST was
+    /// dropped after rendering).
+    Streamed {
+        apply_key: Hash128,
+        pre_apply_refs: BTreeSet<JsName>,
+        has_dts: bool,
+        hoist_facts: crate::link::compile::HoistSkippedItemFacts,
+        prepared: CachedPrepareApply,
+    },
+    /// Function whose full AST was retained for Stage 6 (`hoist_consts` / BigInt hoisting /
+    /// partition-scoped hoisting).
+    Retained { body: CachedLoweredBody },
+}
+
+enum AstSizeNode<'a> {
+    Stmt(&'a jsast::Stmt),
+    Expr(&'a jsast::Expr),
+}
+
+fn estimate_ast_bytes(root: AstSizeNode<'_>) -> usize {
+    let mut total = 0usize;
+    let mut stack = vec![root];
+    while let Some(node) = stack.pop() {
+        match node {
+            AstSizeNode::Stmt(stmt) => {
+                total = total.saturating_add(std::mem::size_of::<jsast::Stmt>());
+                match stmt {
+                    jsast::Stmt::ExprStmt(e) | jsast::Stmt::Throw(e) => {
+                        stack.push(AstSizeNode::Expr(e));
+                    }
+                    jsast::Stmt::Let(n, init) => {
+                        total = total.saturating_add(n.len());
+                        if let Some(e) = init {
+                            stack.push(AstSizeNode::Expr(e));
+                        }
+                    }
+                    jsast::Stmt::Lets(decls) => {
+                        for (n, init) in decls {
+                            total = total.saturating_add(n.len() + 32);
+                            if let Some(e) = init {
+                                stack.push(AstSizeNode::Expr(e));
+                            }
+                        }
+                    }
+                    jsast::Stmt::Const(n, e) => {
+                        total = total.saturating_add(n.len());
+                        stack.push(AstSizeNode::Expr(e));
+                    }
+                    jsast::Stmt::Return(opt) => {
+                        if let Some(e) = opt {
+                            stack.push(AstSizeNode::Expr(e));
+                        }
+                    }
+                    jsast::Stmt::If(c, t, e) => {
+                        stack.push(AstSizeNode::Expr(c));
+                        for s in t {
+                            stack.push(AstSizeNode::Stmt(s));
+                        }
+                        if let Some(eb) = e {
+                            for s in eb {
+                                stack.push(AstSizeNode::Stmt(s));
+                            }
+                        }
+                    }
+                    jsast::Stmt::Switch(d, cases) => {
+                        stack.push(AstSizeNode::Expr(d));
+                        for case in cases {
+                            for t in case.tests() {
+                                stack.push(AstSizeNode::Expr(t));
+                            }
+                            for s in case.body() {
+                                stack.push(AstSizeNode::Stmt(s));
+                            }
+                        }
+                    }
+                    jsast::Stmt::Labeled(l, inner) => {
+                        total = total.saturating_add(l.len());
+                        stack.push(AstSizeNode::Stmt(inner));
+                    }
+                    jsast::Stmt::LoopForever(body) | jsast::Stmt::Block(body) => {
+                        for s in body {
+                            stack.push(AstSizeNode::Stmt(s));
+                        }
+                    }
+                    jsast::Stmt::While(c, body) => {
+                        stack.push(AstSizeNode::Expr(c));
+                        for s in body {
+                            stack.push(AstSizeNode::Stmt(s));
+                        }
+                    }
+                    jsast::Stmt::TryCatch {
+                        body,
+                        binding,
+                        handler,
+                    } => {
+                        total = total.saturating_add(binding.len());
+                        for s in body {
+                            stack.push(AstSizeNode::Stmt(s));
+                        }
+                        for s in handler {
+                            stack.push(AstSizeNode::Stmt(s));
+                        }
+                    }
+                    jsast::Stmt::FunctionDecl { name, params, body } => {
+                        total = total.saturating_add(name.len());
+                        for p in params {
+                            total = total.saturating_add(p.len() + std::mem::size_of::<String>());
+                        }
+                        for s in body {
+                            stack.push(AstSizeNode::Stmt(s));
+                        }
+                    }
+                    jsast::Stmt::Continue(opt) | jsast::Stmt::Break(opt) => {
+                        if let Some(l) = opt {
+                            total = total.saturating_add(l.len());
+                        }
+                    }
+                    jsast::Stmt::Import { source, .. } | jsast::Stmt::Comment(source) => {
+                        total = total.saturating_add(source.len());
+                    }
+                    jsast::Stmt::Loc(_) => {}
+                }
+            }
+            AstSizeNode::Expr(expr) => {
+                total = total.saturating_add(std::mem::size_of::<jsast::Expr>());
+                match expr {
+                    jsast::Expr::BigInt(s)
+                    | jsast::Expr::Str(s)
+                    | jsast::Expr::Ident(s)
+                    | jsast::Expr::Raw(s) => {
+                        total = total.saturating_add(s.len());
+                    }
+                    jsast::Expr::Member(obj, prop) => {
+                        total = total.saturating_add(prop.len());
+                        stack.push(AstSizeNode::Expr(obj));
+                    }
+                    jsast::Expr::Index(a, b) | jsast::Expr::Binary(_, a, b) => {
+                        stack.push(AstSizeNode::Expr(a));
+                        stack.push(AstSizeNode::Expr(b));
+                    }
+                    jsast::Expr::Call(callee, args) | jsast::Expr::New(callee, args) => {
+                        stack.push(AstSizeNode::Expr(callee));
+                        for a in args {
+                            stack.push(AstSizeNode::Expr(a.expr()));
+                        }
+                    }
+                    jsast::Expr::Unary(_, inner) => stack.push(AstSizeNode::Expr(inner)),
+                    jsast::Expr::Assign(lhs, rhs) | jsast::Expr::CompoundAssign(_, lhs, rhs) => {
+                        match lhs {
+                            jsast::AssignTarget::Ident(n) => {
+                                total = total.saturating_add(n.len());
+                            }
+                            jsast::AssignTarget::Member { object, prop } => {
+                                total = total.saturating_add(prop.as_str().len());
+                                stack.push(AstSizeNode::Expr(object));
+                            }
+                            jsast::AssignTarget::Index(o, i) => {
+                                stack.push(AstSizeNode::Expr(o));
+                                stack.push(AstSizeNode::Expr(i));
+                            }
+                        }
+                        stack.push(AstSizeNode::Expr(rhs));
+                    }
+                    jsast::Expr::Cond(c, t, f) => {
+                        stack.push(AstSizeNode::Expr(c));
+                        stack.push(AstSizeNode::Expr(t));
+                        stack.push(AstSizeNode::Expr(f));
+                    }
+                    jsast::Expr::Object(entries) => {
+                        for (k, v) in entries {
+                            total = total.saturating_add(k.as_str().len() + 24);
+                            stack.push(AstSizeNode::Expr(v));
+                        }
+                    }
+                    jsast::Expr::Array(elems) => {
+                        for e in elems {
+                            stack.push(AstSizeNode::Expr(e.expr()));
+                        }
+                    }
+                    jsast::Expr::Arrow(params, body) => {
+                        for p in params {
+                            total = total.saturating_add(p.len() + std::mem::size_of::<String>());
+                        }
+                        match body {
+                            jsast::ArrowBody::Expr(e) => stack.push(AstSizeNode::Expr(e)),
+                            jsast::ArrowBody::Block(stmts) => {
+                                for s in stmts {
+                                    stack.push(AstSizeNode::Stmt(s));
+                                }
+                            }
+                        }
+                    }
+                    jsast::Expr::Seq(items) => {
+                        for e in items {
+                            stack.push(AstSizeNode::Expr(e));
+                        }
+                    }
+                    jsast::Expr::Num(_)
+                    | jsast::Expr::Bool(_)
+                    | jsast::Expr::Undefined
+                    | jsast::Expr::Null => {}
+                }
+            }
+        }
+    }
+    total
+}
+
+fn estimate_fn_lower_bytes(entry: &CachedFnLower) -> usize {
+    let bytes = match entry {
+        CachedFnLower::Streamed {
+            pre_apply_refs,
+            prepared,
+            ..
+        } => {
+            let mut total = std::mem::size_of::<CachedFnLower>()
+                .saturating_add(estimate_prepare_apply_bytes(prepared))
+                .saturating_add(256);
+            for r in pre_apply_refs {
+                total = total.saturating_add(r.as_str().len() + std::mem::size_of::<JsName>());
+            }
+            total
+        }
+        CachedFnLower::Retained { body } => {
+            let mut total = std::mem::size_of::<CachedFnLower>()
+                .saturating_add(estimate_ast_bytes(AstSizeNode::Stmt(&body.decl)));
+            for r in &body.refs {
+                total = total.saturating_add(r.as_str().len() + std::mem::size_of::<JsName>());
+            }
+            for (a, b) in &body.names {
+                total = total.saturating_add(a.len() + b.len() + 48);
+            }
+            for bi in &body.bigints {
+                total = total.saturating_add(bi.len() + std::mem::size_of::<String>());
+            }
+            for (k, v) in &body.hoisted_consts {
+                total = total
+                    .saturating_add(k.as_str().len() + std::mem::size_of::<JsName>())
+                    .saturating_add(estimate_ast_bytes(AstSizeNode::Expr(v)));
+            }
+            for d in &body.defined_deps {
+                total = total.saturating_add(d.as_str().len() + std::mem::size_of::<JsName>());
+            }
+            total
+        }
+    };
+    bytes.max(1)
+}
+
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) struct FnLowerCacheStats {
+    pub(crate) entries: usize,
+    pub(crate) hits: u64,
+    pub(crate) misses: u64,
+    pub(crate) streamed_hits: u64,
+    pub(crate) retained_hits: u64,
+}
+
+#[derive(Debug)]
+struct FnLowerMemInner {
+    entries: BoundedLru<FnLowerKey, Arc<CachedFnLower>>,
+    streamed_hits: u64,
+    retained_hits: u64,
+    misses: u64,
+}
+
+/// Thread-safe, byte-bounded in-RAM cache for post-lowering functions (`Streamed` & `Retained`,
+/// 256 MiB default budget).
+#[derive(Debug)]
+pub(crate) struct FnLowerMemCache {
+    inner: Mutex<FnLowerMemInner>,
+}
+
+impl Default for FnLowerMemCache {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl FnLowerMemCache {
+    pub(crate) fn new() -> Self {
+        Self::with_max_bytes(DEFAULT_MAX_FN_LOWER_MEM_BYTES)
+    }
+
+    pub(crate) fn with_max_bytes(max_bytes: usize) -> Self {
+        Self {
+            inner: Mutex::new(FnLowerMemInner {
+                entries: BoundedLru::new(max_bytes),
+                streamed_hits: 0,
+                retained_hits: 0,
+                misses: 0,
+            }),
+        }
+    }
+
+    /// Touches and returns a candidate cached entry without recording a validated hit yet.
+    /// Callers MUST validate `apply_key` / `ref_may_be_const_or_static` / `refusal` and then call
+    /// [`Self::record_streamed_hit`], [`Self::record_retained_hit`], or [`Self::record_miss`].
+    pub(crate) fn peek(&self, key: FnLowerKey) -> Option<Arc<CachedFnLower>> {
+        self.inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .entries
+            .touch_peek(&key)
+            .map(Arc::clone)
+    }
+
+    pub(crate) fn record_streamed_hit(&self) {
+        let mut guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.streamed_hits = guard.streamed_hits.saturating_add(1);
+        drop(guard);
+        record_daemon_profile_hit("daemon.fn_lower_streamed_hit");
+    }
+
+    pub(crate) fn record_retained_hit(&self) {
+        let mut guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.retained_hits = guard.retained_hits.saturating_add(1);
+        drop(guard);
+        record_daemon_profile_hit("daemon.fn_lower_retained_hit");
+    }
+
+    pub(crate) fn record_miss(&self) {
+        let mut guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.misses = guard.misses.saturating_add(1);
+    }
+
+    pub(crate) fn insert(&self, key: FnLowerKey, entry: Arc<CachedFnLower>) {
+        let bytes = estimate_fn_lower_bytes(&entry);
+        self.inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .entries
+            .insert(key, entry, bytes);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        self.inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .entries
+            .len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn total_bytes(&self) -> usize {
+        self.inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .entries
+            .total_weight()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn stats(&self) -> FnLowerCacheStats {
+        let guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        FnLowerCacheStats {
+            entries: guard.entries.len(),
+            hits: guard.streamed_hits.saturating_add(guard.retained_hits),
+            misses: guard.misses,
+            streamed_hits: guard.streamed_hits,
+            retained_hits: guard.retained_hits,
+        }
+    }
+
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "used by LinkCaches::clear and unit tests")
+    )]
+    pub(crate) fn clear(&self) {
+        self.inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .entries
+            .clear();
+    }
+}
+
+/// Default in-RAM budget for deserialized Stage 1 `repr`/`heap`/`ecast` partition facts (256 MiB).
+const DEFAULT_MAX_STAGE1_FACTS_MEM_BYTES: usize = 256 * 1024 * 1024;
+/// Default in-RAM budget for per-item Stage 1c heap scan facts (256 MiB).
+const DEFAULT_MAX_ITEM_HEAP_FACTS_MEM_BYTES: usize = 256 * 1024 * 1024;
+/// Default in-RAM budget for incremental Stage 1b `&str` provenance snapshots (128 MiB).
+const DEFAULT_MAX_STR_PROV_SNAPSHOT_MEM_BYTES: usize = 128 * 1024 * 1024;
+
+/// Thread-safe, byte-bounded in-RAM cache of deserialized Stage 1 per-partition facts
+/// (`PartitionReprFacts`, `PartitionHeapFacts`, `PartitionErasedCastFacts`) so warm daemon links
+/// skip disk reads and postcard decoding on Stage 1 hits.
+#[derive(Debug)]
+pub(crate) struct Stage1FactsMemCache {
+    repr_facts: Mutex<BoundedLru<ReprFactsKey, Arc<PartitionReprFacts>>>,
+    heap_facts: Mutex<BoundedLru<HeapFactsKey, Arc<PartitionHeapFacts>>>,
+    ecast_facts: Mutex<BoundedLru<ErasedCastFactsKey, Arc<PartitionErasedCastFacts>>>,
+}
+
+impl Default for Stage1FactsMemCache {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Stage1FactsMemCache {
+    pub(crate) fn new() -> Self {
+        Self::with_max_bytes(DEFAULT_MAX_STAGE1_FACTS_MEM_BYTES)
+    }
+
+    pub(crate) fn with_max_bytes(max_bytes: usize) -> Self {
+        let repr_budget = (max_bytes / 4).max(1);
+        let heap_budget = (max_bytes / 2).max(1);
+        let ecast_budget = (max_bytes / 4).max(1);
+        Self {
+            repr_facts: Mutex::new(BoundedLru::new(repr_budget)),
+            heap_facts: Mutex::new(BoundedLru::new(heap_budget)),
+            ecast_facts: Mutex::new(BoundedLru::new(ecast_budget)),
+        }
+    }
+
+    pub(crate) fn get_repr(&self, key: ReprFactsKey) -> Option<Arc<PartitionReprFacts>> {
+        let hit = self
+            .repr_facts
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&key)
+            .map(Arc::clone);
+        if hit.is_some() {
+            record_daemon_profile_hit("daemon.stage1_repr_hit");
+        }
+        hit
+    }
+
+    pub(crate) fn insert_repr(
+        &self,
+        key: ReprFactsKey,
+        facts: Arc<PartitionReprFacts>,
+        weight_bytes: usize,
+    ) {
+        self.repr_facts
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(key, facts, weight_bytes.max(1));
+    }
+
+    pub(crate) fn get_heap(&self, key: HeapFactsKey) -> Option<Arc<PartitionHeapFacts>> {
+        let hit = self
+            .heap_facts
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&key)
+            .map(Arc::clone);
+        if hit.is_some() {
+            record_daemon_profile_hit("daemon.stage1_heap_hit");
+        }
+        hit
+    }
+
+    pub(crate) fn insert_heap(&self, key: HeapFactsKey, facts: Arc<PartitionHeapFacts>) {
+        let weight = facts.estimated_bytes();
+        self.heap_facts
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(key, facts, weight);
+    }
+
+    pub(crate) fn get_ecast(
+        &self,
+        key: ErasedCastFactsKey,
+    ) -> Option<Arc<PartitionErasedCastFacts>> {
+        let hit = self
+            .ecast_facts
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&key)
+            .map(Arc::clone);
+        if hit.is_some() {
+            record_daemon_profile_hit("daemon.stage1_ecast_hit");
+        }
+        hit
+    }
+
+    pub(crate) fn insert_ecast(
+        &self,
+        key: ErasedCastFactsKey,
+        facts: Arc<PartitionErasedCastFacts>,
+        weight_bytes: usize,
+    ) {
+        self.ecast_facts
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(key, facts, weight_bytes.max(1));
+    }
+
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "used by LinkCaches::clear and unit tests")
+    )]
+    pub(crate) fn clear(&self) {
+        self.repr_facts
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear();
+        self.heap_facts
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear();
+        self.ecast_facts
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear();
+    }
+}
+
+/// 128-bit content key for [`ItemHeapFactsMemCache`].
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub(crate) struct ItemHeapFactKey(Hash128);
+
+impl ItemHeapFactKey {
+    #[inline]
+    pub(crate) const fn from_hash(hash: Hash128) -> Self {
+        Self(hash)
+    }
+}
+
+/// Thread-safe, byte-bounded in-RAM cache of per-item Stage 1c heap scan results so 1-line edits
+/// inside large `CrateCoalesced` partitions reuse unchanged items' heap/PtrWorld scans in RAM.
+#[derive(Debug)]
+pub(crate) struct ItemHeapFactsMemCache {
+    inner: Mutex<BoundedLru<ItemHeapFactKey, Arc<ScannedItemHeapFact>>>,
+}
+
+impl Default for ItemHeapFactsMemCache {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ItemHeapFactsMemCache {
+    pub(crate) fn new() -> Self {
+        Self::with_max_bytes(DEFAULT_MAX_ITEM_HEAP_FACTS_MEM_BYTES)
+    }
+
+    pub(crate) fn with_max_bytes(max_bytes: usize) -> Self {
+        Self {
+            inner: Mutex::new(BoundedLru::new(max_bytes)),
+        }
+    }
+
+    pub(crate) fn get(&self, key: ItemHeapFactKey) -> Option<Arc<ScannedItemHeapFact>> {
+        let hit = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&key)
+            .map(Arc::clone);
+        if hit.is_some() {
+            record_daemon_profile_hit("daemon.item_heap_hit");
+        }
+        hit
+    }
+
+    pub(crate) fn insert(&self, key: ItemHeapFactKey, fact: Arc<ScannedItemHeapFact>) {
+        let weight = fact.estimated_bytes();
+        self.inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(key, fact, weight);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        self.inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .len()
+    }
+
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "used by LinkCaches::clear and unit tests")
+    )]
+    pub(crate) fn clear(&self) {
+        self.inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear();
+    }
+}
+
+/// 128-bit context key for [`StrProvSnapshotMemCache`].
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub(crate) struct StrProvSnapshotCtxKey(Hash128);
+
+impl StrProvSnapshotCtxKey {
+    #[inline]
+    pub(crate) const fn from_hash(hash: Hash128) -> Self {
+        Self(hash)
+    }
+}
+
+/// Thread-safe, byte-bounded in-RAM cache of Stage 1b `&str` provenance snapshots enabling
+/// sound incremental verification of small edits without whole-program decoding or analysis.
+#[derive(Debug)]
+pub(crate) struct StrProvSnapshotMemCache {
+    inner: Mutex<BoundedLru<StrProvSnapshotCtxKey, Arc<StrProvSnapshot>>>,
+}
+
+impl Default for StrProvSnapshotMemCache {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl StrProvSnapshotMemCache {
+    pub(crate) fn new() -> Self {
+        Self::with_max_bytes(DEFAULT_MAX_STR_PROV_SNAPSHOT_MEM_BYTES)
+    }
+
+    pub(crate) fn with_max_bytes(max_bytes: usize) -> Self {
+        Self {
+            inner: Mutex::new(BoundedLru::new(max_bytes)),
+        }
+    }
+
+    pub(crate) fn get(&self, key: StrProvSnapshotCtxKey) -> Option<Arc<StrProvSnapshot>> {
+        let hit = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&key)
+            .map(Arc::clone);
+        if hit.is_some() {
+            record_daemon_profile_hit("daemon.strprov_snapshot_hit");
+        }
+        hit
+    }
+
+    pub(crate) fn insert(&self, key: StrProvSnapshotCtxKey, snapshot: Arc<StrProvSnapshot>) {
+        let weight = snapshot.estimated_bytes();
+        self.inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(key, snapshot, weight);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        self.inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .len()
+    }
+
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "used by LinkCaches::clear and unit tests")
+    )]
+    pub(crate) fn clear(&self) {
+        self.inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear();
+    }
+}
+
 /// Combined in-RAM caches threaded explicitly into link invocations (owned by a running daemon).
 #[derive(Debug)]
 pub(crate) struct LinkCaches {
@@ -1331,6 +3589,17 @@ pub(crate) struct LinkCaches {
     pub(crate) partitions: Arc<PartitionMemCache>,
     pub(crate) dev_esm_written: DevEsmWrittenCache,
     pub(crate) rlib_bases: RlibBaseCache,
+    pub(crate) pre_abi_fns: PreAbiFuncMemCache,
+    pub(crate) phase_o_parts: PhaseOMemCache,
+    pub(crate) part_abis: PartitionAbiMemCache,
+    pub(crate) opt_fns: OptFuncMemCache,
+    pub(crate) fn_lowers: FnLowerMemCache,
+    pub(crate) prepare_applies: PrepareApplyMemCache,
+    pub(crate) stage1_facts: Stage1FactsMemCache,
+    pub(crate) item_heap_facts: ItemHeapFactsMemCache,
+    pub(crate) str_prov_snapshots: StrProvSnapshotMemCache,
+    pub(crate) post_o_b1: crate::link::thin_lto::stage2::post_o_cache::PostOB1MemCache,
+    pub(crate) phase_c_analyses: crate::link::compile::phase_c_cache::PhaseCAnalysesMemCache,
 }
 
 impl Default for LinkCaches {
@@ -1346,11 +3615,48 @@ impl LinkCaches {
             partitions: Arc::new(PartitionMemCache::new()),
             dev_esm_written: DevEsmWrittenCache::new(),
             rlib_bases: RlibBaseCache::new(),
+            pre_abi_fns: PreAbiFuncMemCache::new(),
+            phase_o_parts: PhaseOMemCache::new(),
+            part_abis: PartitionAbiMemCache::new(),
+            opt_fns: OptFuncMemCache::new(),
+            fn_lowers: FnLowerMemCache::new(),
+            prepare_applies: PrepareApplyMemCache::new(),
+            stage1_facts: Stage1FactsMemCache::new(),
+            item_heap_facts: ItemHeapFactsMemCache::new(),
+            str_prov_snapshots: StrProvSnapshotMemCache::new(),
+            post_o_b1: crate::link::thin_lto::stage2::post_o_cache::PostOB1MemCache::new(),
+            phase_c_analyses: crate::link::compile::phase_c_cache::PhaseCAnalysesMemCache::new(),
         }
     }
 
     pub(crate) fn partitions_arc(&self) -> Arc<PartitionMemCache> {
         Arc::clone(&self.partitions)
+    }
+
+    /// Clears every in-RAM cache held by this [`LinkCaches`] instance.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "exposed for daemon cache invalidation and unit tests"
+        )
+    )]
+    pub(crate) fn clear(&self) {
+        self.objects.clear();
+        self.partitions.clear();
+        self.dev_esm_written.clear();
+        self.rlib_bases.clear();
+        self.pre_abi_fns.clear();
+        self.phase_o_parts.clear();
+        self.part_abis.clear();
+        self.opt_fns.clear();
+        self.fn_lowers.clear();
+        self.prepare_applies.clear();
+        self.stage1_facts.clear();
+        self.item_heap_facts.clear();
+        self.str_prov_snapshots.clear();
+        self.post_o_b1.clear();
+        self.phase_c_analyses.clear();
     }
 }
 
@@ -3212,5 +5518,528 @@ mod tests {
         if fs::remove_dir_all(&dir).is_err() {
             // Best-effort temp cleanup in test.
         }
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "multi-cache budget, LRU, latest-by-pid, and clear integration test"
+    )]
+    fn daemon_ram_ir_caches_enforce_budgets_lru_latest_by_pid_and_clear() {
+        use mires_jir_ssa::repr::{FuncBuilder, RBlockId, RTerm};
+        use mires_object::jir::semantic::{AbiSignature, BodySemantic, DefinitionId, Signature};
+        use mires_object::jir::types::{JsFacts, LayoutFacts, TypeDescriptor, TypeKind};
+
+        let mut interns = Interns::new();
+        let unit_ty = TypeId(10);
+        interns.intern_type(TypeDescriptor {
+            id: unit_ty,
+            name: None,
+            kind: TypeKind::Tuple(Vec::new()),
+            layout: LayoutFacts::zst(),
+            js: JsFacts::plain(unit_ty),
+        });
+        let dummy_sig = Signature {
+            arguments: Vec::new(),
+            result: unit_ty,
+            abi: AbiSignature::default(),
+        };
+        let dummy_item = ItemId {
+            definition: DefinitionId {
+                crate_id: 1,
+                local_hash: 1,
+            },
+            instantiation: 1,
+        };
+        let mut fb = FuncBuilder::new(dummy_item, dummy_sig.clone());
+        fb.terminate(RBlockId(0), RTerm::Return(None));
+        let verified = fb
+            .finish()
+            .into_verified::<PreAbi>(&interns.types)
+            .expect("empty void fn verifies");
+        let interns_arc = Arc::new(interns.clone());
+        let _ = interns.intern_str("dummy");
+
+        let mk_pre_abi = || {
+            Arc::new(CachedPreAbiFn {
+                func: verified.clone(),
+                interns: Arc::clone(&interns_arc),
+                origins: None,
+                base_header: FnBodyHeader {
+                    item: dummy_item,
+                    semantic: BodySemantic::Ordinary,
+                    signature: dummy_sig.clone(),
+                    caller_location_tys: Vec::new(),
+                    has_host_block_or_extern: false,
+                    boundary_call_tys: Vec::new(),
+                    boundary_host_helpers: Vec::new(),
+                    std_call_crates: Vec::new(),
+                },
+                direct_call_boundary_tys: Vec::new(),
+                jir_link_deps: Vec::new(),
+            })
+        };
+
+        // 1. `PreAbiFuncMemCache`: byte-budget eviction + stats + `as_hash`.
+        let sample = mk_pre_abi();
+        let entry_bytes = estimate_pre_abi_fn_bytes(&sample);
+        let pre_cache = PreAbiFuncMemCache::with_max_bytes(entry_bytes * 2);
+        let k1 = PreAbiFnKey::from_hash(Hash128::of(b"fn1"));
+        let k2 = PreAbiFnKey::from_hash(Hash128::of(b"fn2"));
+        let k3 = PreAbiFnKey::from_hash(Hash128::of(b"fn3"));
+        assert_eq!(k1.as_hash(), Hash128::of(b"fn1"));
+        pre_cache.insert(k1, Arc::clone(&sample));
+        pre_cache.insert(k2, mk_pre_abi());
+        assert_eq!(pre_cache.len(), 2);
+        assert_eq!(pre_cache.total_bytes(), entry_bytes * 2);
+        assert!(pre_cache.get(k1).is_some()); // touch k1 so k2 is LRU
+        pre_cache.insert(k3, mk_pre_abi());
+        assert_eq!(pre_cache.len(), 2);
+        assert!(pre_cache.get(k2).is_none(), "LRU entry k2 must be evicted");
+        assert!(pre_cache.get(k1).is_some());
+        assert!(pre_cache.get(k3).is_some());
+        assert_eq!(pre_cache.stats().hits, 3);
+        assert_eq!(pre_cache.stats().misses, 1);
+
+        // 1b. `PreAbiFnKey::requires_origins` fails closed on `origins: None` and protects
+        //     already-cached `origins: Some(...)` entries from being overwritten.
+        let orig_key = PreAbiFnKey::from_hash_with_origins_required(Hash128::of(b"orig_fn"), true);
+        let orig_cache = PreAbiFuncMemCache::with_max_bytes(entry_bytes * 8);
+        orig_cache.insert(orig_key, mk_pre_abi());
+        assert_eq!(
+            orig_cache.len(),
+            0,
+            "origins-required key must reject insert with origins: None"
+        );
+        assert!(orig_cache.get(orig_key).is_none());
+
+        let with_origins = Arc::new(CachedPreAbiFn {
+            func: verified.clone(),
+            interns: Arc::clone(&interns_arc),
+            origins: Some(Arc::new(mires_object::jir::origin::OriginTable {
+                origins: mires_object::index_vec::IndexVec::new(),
+                statements: Vec::new(),
+                terminators: mires_object::index_vec::IndexVec::new(),
+                locals: mires_object::index_vec::IndexVec::new(),
+                item_path: mires_object::jir::StrId(0),
+                root: None,
+            })),
+            base_header: FnBodyHeader {
+                item: dummy_item,
+                semantic: BodySemantic::Ordinary,
+                signature: dummy_sig.clone(),
+                caller_location_tys: Vec::new(),
+                has_host_block_or_extern: false,
+                boundary_call_tys: Vec::new(),
+                boundary_host_helpers: Vec::new(),
+                std_call_crates: Vec::new(),
+            },
+            direct_call_boundary_tys: Vec::new(),
+            jir_link_deps: Vec::new(),
+        });
+        orig_cache.insert(orig_key, with_origins);
+        assert_eq!(orig_cache.len(), 1);
+        assert!(orig_cache
+            .get(orig_key)
+            .is_some_and(|e| e.origins.is_some()));
+        // Re-inserting an `origins: None` entry under the same key must NOT overwrite it.
+        orig_cache.insert(orig_key, mk_pre_abi());
+        assert!(
+            orig_cache
+                .get(orig_key)
+                .is_some_and(|e| e.origins.is_some()),
+            "origins: None insert must never clobber an existing origins: Some entry"
+        );
+
+        // 1c. `InlineBudgetTrace::allows_budget` enforces `[max_accepted, min_rejected)`.
+        let trace = crate::opt::inline::InlineBudgetTrace {
+            budget: 400,
+            max_accepted_budget_after: 380,
+            min_rejected_budget_after: 420,
+            final_growth: 380,
+            hit_program_budget: true,
+            ..crate::opt::inline::InlineBudgetTrace::default()
+        };
+        assert!(trace.allows_budget(380));
+        assert!(trace.allows_budget(400));
+        assert!(trace.allows_budget(419));
+        assert!(!trace.allows_budget(379), "must bail below max_accepted");
+        assert!(!trace.allows_budget(420), "must bail at min_rejected");
+        assert!(!trace.allows_budget(450), "must bail above min_rejected");
+
+        // 2. `PhaseOMemCache`: fail-closed on `witnesses_failed > 0`, `latest_by_pid`, eviction,
+        //    and `partial_hits`.
+        let mk_phase_o = |witnesses_failed: u32| {
+            Arc::new(CachedPartitionPhaseO {
+                funcs: BTreeMap::from([(
+                    JsName::new("f".to_owned()),
+                    Ok(Arc::new(verified.clone())),
+                )]),
+                interns_pool: vec![Arc::clone(&interns_arc)],
+                item_interns: BTreeMap::from([(JsName::new("f".to_owned()), 0)]),
+                origins: BTreeMap::new(),
+                summaries: BTreeMap::new(),
+                inline_stats: InlineStats::default(),
+                devirt_stats: DevirtStats::default(),
+                dce_items: BTreeSet::new(),
+                fmt_touched: BTreeSet::new(),
+                witnesses_recorded: 1,
+                witnesses_failed,
+                env_key: Hash128::of(b"env"),
+                item_fn_keys: BTreeMap::new(),
+                import_fn_keys: BTreeMap::new(),
+                ext_dep_keys: BTreeMap::new(),
+                local_only_callees: BTreeSet::new(),
+                imported_sole_callers: BTreeMap::new(),
+                item_local_referrers: BTreeMap::new(),
+                item_pre_inline_bytes: BTreeMap::new(),
+                item_post_inline_bytes: BTreeMap::new(),
+                item_r1_pre_inline_bytes: BTreeMap::new(),
+                item_r1_post_inline_bytes: BTreeMap::new(),
+                import_pre_inline_bytes: BTreeMap::new(),
+                import_r1_inline_bytes: BTreeMap::new(),
+                import_jir_deps: BTreeMap::new(),
+                item_pre_inline_refs: BTreeMap::new(),
+                item_post_inline_refs: BTreeMap::new(),
+                item_pre_o_callees: BTreeMap::new(),
+                item_devirt_callees: BTreeMap::new(),
+                item_vec_drop_callees: BTreeMap::new(),
+                item_live_vec_drops: BTreeMap::new(),
+                modified_items: BTreeSet::new(),
+                boundary_snapshots: std::array::from_fn(|_| BTreeMap::new()),
+                r0_inline_items: BTreeSet::new(),
+                r0_trigger_items: BTreeSet::new(),
+                r1_modified_items: BTreeSet::new(),
+                pre_devirt_items: BTreeSet::new(),
+                r0_post_devirt_items: BTreeSet::new(),
+                inline_round_traces: std::array::from_fn(|_| [None, None, None]),
+                item_round_direct_callees: [BTreeMap::new(), BTreeMap::new()],
+                item_inner_round_direct_callees: std::array::from_fn(|_| {
+                    [BTreeMap::new(), BTreeMap::new()]
+                }),
+                part_budget: 24_576,
+                r1_part_budget: None,
+                max_site_charge: 256,
+                inline_growth: 0,
+                dirty_flags: PhaseODirtyFlags::empty(),
+            })
+        };
+        let po_sample = mk_phase_o(0);
+        let po_bytes = estimate_phase_o_bytes(&po_sample);
+        let po_cache = PhaseOMemCache::with_max_bytes(po_bytes * 2);
+        let pid_a = PartitionId {
+            crate_name: "crate_a".to_owned(),
+            bucket: 0,
+        };
+        let pid_b = PartitionId {
+            crate_name: "crate_b".to_owned(),
+            bucket: 0,
+        };
+        let pk_bad = PhaseOKey::from_hash(Hash128::of(b"po_bad"));
+        let pk1 = PhaseOKey::from_hash(Hash128::of(b"po1"));
+        let pk2 = PhaseOKey::from_hash(Hash128::of(b"po2"));
+        let pk3 = PhaseOKey::from_hash(Hash128::of(b"po3"));
+        assert_eq!(pk1.as_hash(), Hash128::of(b"po1"));
+        po_cache.insert(pid_a.clone(), pk_bad, mk_phase_o(1));
+        assert_eq!(
+            po_cache.len(),
+            0,
+            "PhaseOMemCache must never cache entries with witnesses_failed > 0"
+        );
+        po_cache.insert(pid_a.clone(), pk1, Arc::clone(&po_sample));
+        po_cache.insert(pid_b.clone(), pk2, mk_phase_o(0));
+        assert_eq!(po_cache.total_bytes(), po_bytes * 2);
+        assert!(po_cache.get_latest_for_partition(&pid_a).is_some());
+        po_cache.record_partial_hit();
+        po_cache.insert(pid_a.clone(), pk3, mk_phase_o(0));
+        assert!(
+            po_cache.get_latest_for_partition(&pid_b).is_none(),
+            "evicted pid_b entry must clean up stale latest_by_pid"
+        );
+        assert!(po_cache.get(pk3).is_some());
+        assert_eq!(
+            po_cache.stats(),
+            PhaseOCacheStats {
+                entries: 2,
+                hits: 1,
+                misses: 0,
+                partial_hits: 1,
+            }
+        );
+
+        // 3. `PartitionAbiMemCache`: enforces BOTH entry-count cap AND byte cap.
+        let abi_plan = Arc::new(AbiPlan::default());
+        let abi_bytes = estimate_abi_plan_bytes(&abi_plan);
+        let abi_cache = PartitionAbiMemCache::with_limits(2, abi_bytes * 10);
+        let ak1 = PartitionAbiKey::from_hash(Hash128::of(b"abi1"));
+        let ak2 = PartitionAbiKey::from_hash(Hash128::of(b"abi2"));
+        let ak3 = PartitionAbiKey::from_hash(Hash128::of(b"abi3"));
+        assert_eq!(ak1.as_hash(), Hash128::of(b"abi1"));
+        abi_cache.insert(ak1, Arc::clone(&abi_plan));
+        abi_cache.insert(ak2, Arc::clone(&abi_plan));
+        assert_eq!(abi_cache.len(), 2);
+        assert_eq!(abi_cache.total_bytes(), abi_bytes * 2);
+        assert!(abi_cache.get(ak1).is_some());
+        abi_cache.insert(ak3, Arc::clone(&abi_plan));
+        assert_eq!(
+            abi_cache.len(),
+            2,
+            "entry-count cap must evict oldest even with byte headroom"
+        );
+        assert!(abi_cache.get(ak2).is_none());
+        assert!(abi_cache.get(ak1).is_some());
+        assert!(abi_cache.get(ak3).is_some());
+        assert_eq!(abi_cache.stats().hits, 3);
+        assert_eq!(abi_cache.stats().misses, 1);
+
+        // 4. `LinkCaches::clear()` clears the Wave 2B IR caches alongside existing caches.
+        let all = LinkCaches::new();
+        all.pre_abi_fns.insert(k1, Arc::clone(&sample));
+        all.phase_o_parts.insert(pid_a.clone(), pk1, po_sample);
+        all.part_abis.insert(ak1, abi_plan);
+        assert_eq!(all.pre_abi_fns.len(), 1);
+        assert_eq!(all.phase_o_parts.len(), 1);
+        assert_eq!(all.part_abis.len(), 1);
+        all.clear();
+        assert_eq!(all.pre_abi_fns.len(), 0);
+        assert_eq!(all.phase_o_parts.len(), 0);
+        assert_eq!(all.part_abis.len(), 0);
+        assert!(all.phase_o_parts.get_latest_for_partition(&pid_a).is_none());
+
+        // 5. `ram_ir_cache_enabled` fails closed on telemetry/report/conflict options.
+        let mut opts_default = Opts::default();
+        assert!(ram_ir_cache_enabled(&opts_default));
+        opts_default = opts_default.with_optimization_report(Some("/tmp/report.json".to_owned()));
+        assert!(!ram_ir_cache_enabled(&opts_default));
+    }
+
+    #[test]
+    fn daemon_wave2c_caches_enforce_budgets_fail_closed_and_clear() {
+        use mires_jir_ssa::repr::{FuncBuilder, RBlockId, RTerm};
+        use mires_object::jir::semantic::{AbiSignature, DefinitionId, Signature};
+        use mires_object::jir::types::{JsFacts, LayoutFacts, TypeDescriptor, TypeKind};
+
+        let mut interns = Interns::new();
+        let unit_ty = TypeId(0);
+        interns.intern_type(TypeDescriptor {
+            id: unit_ty,
+            name: None,
+            kind: TypeKind::Tuple(Vec::new()),
+            layout: LayoutFacts::zst(),
+            js: JsFacts::plain(unit_ty),
+        });
+        let dummy_sig = Signature {
+            arguments: Vec::new(),
+            result: unit_ty,
+            abi: AbiSignature::default(),
+        };
+        let dummy_item = ItemId {
+            definition: DefinitionId {
+                crate_id: 2,
+                local_hash: 2,
+            },
+            instantiation: 2,
+        };
+        let mut fb = FuncBuilder::new(dummy_item, dummy_sig);
+        fb.terminate(RBlockId(0), RTerm::Return(None));
+        let verified = fb
+            .finish()
+            .into_verified::<PreAbi>(&interns.types)
+            .expect("empty void fn verifies");
+
+        // 1. `OptFuncMemCache`: fail-closed witness gate + byte-bounded LRU.
+        let opt_ok = Arc::new(CachedOptFunc {
+            func: verified.clone().into_abi_rewritten_unchanged(),
+            stats: OptStats::default(),
+        });
+        let opt_bad = Arc::new(CachedOptFunc {
+            func: verified.into_abi_rewritten_unchanged(),
+            stats: OptStats {
+                witnesses_failed: 1,
+                ..OptStats::default()
+            },
+        });
+        let opt_bytes = estimate_opt_func_bytes(&opt_ok);
+        let opt_cache = OptFuncMemCache::with_max_bytes(opt_bytes * 2);
+        let ok_bad = OptFuncKey::from_hash(Hash128::of(b"opt_bad"));
+        let ok1 = OptFuncKey::from_hash(Hash128::of(b"opt1"));
+        let ok2 = OptFuncKey::from_hash(Hash128::of(b"opt2"));
+        let ok3 = OptFuncKey::from_hash(Hash128::of(b"opt3"));
+        assert_eq!(ok1.as_hash(), Hash128::of(b"opt1"));
+        opt_cache.insert(ok_bad, opt_bad);
+        assert_eq!(
+            opt_cache.len(),
+            0,
+            "OptFuncMemCache must never cache entries with witnesses_failed > 0"
+        );
+        opt_cache.insert(ok1, Arc::clone(&opt_ok));
+        opt_cache.insert(ok2, Arc::clone(&opt_ok));
+        assert_eq!(opt_cache.total_bytes(), opt_bytes * 2);
+        assert!(opt_cache.get(ok1).is_some());
+        opt_cache.insert(ok3, Arc::clone(&opt_ok));
+        assert!(opt_cache.get(ok2).is_none());
+        assert!(opt_cache.get(ok1).is_some());
+        assert!(opt_cache.get(ok3).is_some());
+        assert_eq!(opt_cache.stats().hits, 3);
+        assert_eq!(opt_cache.stats().misses, 1);
+
+        // 2. `PrepareApplyMemCache`: peek + caller-validated hit/miss accounting.
+        let pa_sample = Arc::new(CachedPrepareApply {
+            js: "function f(){}".to_owned(),
+            refs: BTreeSet::new(),
+            map: ItemMap::default(),
+            dts: None,
+            zombies: Vec::new(),
+            lex_facts: ItemLexFacts::default(),
+            defined_deps: Vec::new(),
+            spill_deps: Vec::new(),
+            uses_sentinel_err: false,
+        });
+        let pa_bytes = estimate_prepare_apply_bytes(&pa_sample);
+        let pa_cache = PrepareApplyMemCache::with_max_bytes(pa_bytes * 2);
+        let pak1 = PrepareApplyKey::from_hash(Hash128::of(b"pa1"));
+        let pak2 = PrepareApplyKey::from_hash(Hash128::of(b"pa2"));
+        assert_eq!(pak1.as_hash(), Hash128::of(b"pa1"));
+        pa_cache.insert(pak1, Arc::clone(&pa_sample));
+        assert_eq!(pa_cache.total_bytes(), pa_bytes);
+        assert!(pa_cache.peek(pak1).is_some());
+        pa_cache.record_hit();
+        assert!(pa_cache.peek(pak2).is_none());
+        pa_cache.record_miss();
+        assert_eq!(pa_cache.stats().hits, 1);
+        assert_eq!(pa_cache.stats().misses, 1);
+
+        // 3. `FnLowerMemCache`: `Streamed` and `Retained` variants + byte estimation.
+        let fl_streamed = Arc::new(CachedFnLower::Streamed {
+            apply_key: Hash128::of(b"apply"),
+            pre_apply_refs: BTreeSet::new(),
+            has_dts: false,
+            hoist_facts: crate::link::compile::HoistSkippedItemFacts::default(),
+            prepared: (*pa_sample).clone(),
+        });
+        let fl_retained = Arc::new(CachedFnLower::Retained {
+            body: CachedLoweredBody {
+                decl: jsast::function("f", Vec::new(), Vec::new()),
+                ast_verified: true,
+                refs: BTreeSet::new(),
+                names: Vec::new(),
+                loc: None,
+                dts: None,
+                zombies: Vec::new(),
+                bigints: BTreeSet::new(),
+                hoisted_consts: BTreeMap::new(),
+                defined_deps: Vec::new(),
+            },
+        });
+        let fl_cache = FnLowerMemCache::with_max_bytes(1024 * 1024);
+        let flk1 = FnLowerKey::from_hash(Hash128::of(b"fl1"));
+        let flk2 = FnLowerKey::from_hash(Hash128::of(b"fl2"));
+        assert_eq!(flk1.as_hash(), Hash128::of(b"fl1"));
+        fl_cache.insert(flk1, Arc::clone(&fl_streamed));
+        fl_cache.insert(flk2, Arc::clone(&fl_retained));
+        assert!(fl_cache.total_bytes() > 0);
+        assert!(fl_cache.peek(flk1).is_some());
+        fl_cache.record_streamed_hit();
+        assert!(fl_cache.peek(flk2).is_some());
+        fl_cache.record_retained_hit();
+        assert_eq!(
+            fl_cache.stats(),
+            FnLowerCacheStats {
+                entries: 2,
+                hits: 2,
+                misses: 0,
+                streamed_hits: 1,
+                retained_hits: 1,
+            }
+        );
+
+        // 4. `LinkCaches::clear()` clears all 3 Wave 2C caches cleanly.
+        let all = LinkCaches::new();
+        all.opt_fns.insert(ok1, opt_ok);
+        all.fn_lowers.insert(flk1, fl_streamed);
+        all.prepare_applies.insert(pak1, pa_sample);
+        assert_eq!(all.opt_fns.len(), 1);
+        assert_eq!(all.fn_lowers.len(), 1);
+        assert_eq!(all.prepare_applies.len(), 1);
+        all.clear();
+        assert_eq!(all.opt_fns.len(), 0);
+        assert_eq!(all.fn_lowers.len(), 0);
+        assert_eq!(all.prepare_applies.len(), 0);
+    }
+
+    #[test]
+    fn stage1_facts_item_heap_and_strprov_snapshot_ram_caches_round_trip_evict_and_clear() {
+        // 1. `Stage1FactsMemCache`: repr/heap/ecast insert, hit, and clear.
+        let s1 = Stage1FactsMemCache::new();
+        let rk = ReprFactsKey::from_hash(Hash128::of(b"repr1"));
+        let hk = HeapFactsKey::from_hash(Hash128::of(b"heap1"));
+        let ek = ErasedCastFactsKey::from_hash(Hash128::of(b"ecast1"));
+        let repr_val = Arc::new(PartitionReprFacts::default());
+        let heap_val = Arc::new(PartitionHeapFacts::default());
+        let ecast_val = Arc::new(PartitionErasedCastFacts::default());
+        assert!(s1.get_repr(rk).is_none());
+        assert!(s1.get_heap(hk).is_none());
+        assert!(s1.get_ecast(ek).is_none());
+        s1.insert_repr(rk, Arc::clone(&repr_val), 128);
+        s1.insert_heap(hk, Arc::clone(&heap_val));
+        s1.insert_ecast(ek, Arc::clone(&ecast_val), 64);
+        assert!(s1.get_repr(rk).is_some());
+        assert!(s1.get_heap(hk).is_some());
+        assert!(s1.get_ecast(ek).is_some());
+        s1.clear();
+        assert!(s1.get_repr(rk).is_none());
+        assert!(s1.get_heap(hk).is_none());
+        assert!(s1.get_ecast(ek).is_none());
+
+        // 2. `ItemHeapFactsMemCache`: round-trip, LRU eviction, and clear.
+        let sample_item = Arc::new(ScannedItemHeapFact::empty_for_test());
+        let item_bytes = sample_item.estimated_bytes();
+        let item_cache = ItemHeapFactsMemCache::with_max_bytes(item_bytes);
+        let ik1 = ItemHeapFactKey::from_hash(Hash128::of(b"ih1"));
+        let ik2 = ItemHeapFactKey::from_hash(Hash128::of(b"ih2"));
+        item_cache.insert(ik1, Arc::clone(&sample_item));
+        assert_eq!(item_cache.len(), 1);
+        assert!(item_cache.get(ik1).is_some());
+        item_cache.insert(ik2, Arc::clone(&sample_item));
+        assert_eq!(item_cache.len(), 1);
+        assert!(item_cache.get(ik1).is_none());
+        assert!(item_cache.get(ik2).is_some());
+        item_cache.clear();
+        assert_eq!(item_cache.len(), 0);
+
+        // 3. `StrProvSnapshotMemCache`: round-trip, LRU eviction, and clear.
+        let sample_snap = Arc::new(StrProvSnapshot {
+            plan: crate::analysis::str_provenance::StrProvenancePlan::Primitive,
+            std_crate_ids: BTreeSet::new(),
+            s2_item_keys: BTreeMap::new(),
+            reachable_records: BTreeMap::new(),
+        });
+        let snap_bytes = sample_snap.estimated_bytes();
+        let snap_cache = StrProvSnapshotMemCache::with_max_bytes(snap_bytes);
+        let sk1 = StrProvSnapshotCtxKey::from_hash(Hash128::of(b"sp1"));
+        let sk2 = StrProvSnapshotCtxKey::from_hash(Hash128::of(b"sp2"));
+        snap_cache.insert(sk1, Arc::clone(&sample_snap));
+        assert_eq!(snap_cache.len(), 1);
+        assert!(snap_cache.get(sk1).is_some());
+        snap_cache.insert(sk2, Arc::clone(&sample_snap));
+        assert_eq!(snap_cache.len(), 1);
+        assert!(snap_cache.get(sk1).is_none());
+        assert!(snap_cache.get(sk2).is_some());
+        snap_cache.clear();
+        assert_eq!(snap_cache.len(), 0);
+
+        // 4. `LinkCaches::clear()` clears all 3 new Stage 1 RAM caches.
+        let all = LinkCaches::new();
+        all.stage1_facts.insert_repr(rk, repr_val, 64);
+        all.stage1_facts.insert_heap(hk, heap_val);
+        all.stage1_facts.insert_ecast(ek, ecast_val, 64);
+        all.item_heap_facts.insert(ik1, sample_item);
+        all.str_prov_snapshots.insert(sk1, sample_snap);
+        all.clear();
+        assert!(all.stage1_facts.get_repr(rk).is_none());
+        assert!(all.stage1_facts.get_heap(hk).is_none());
+        assert!(all.stage1_facts.get_ecast(ek).is_none());
+        assert_eq!(all.item_heap_facts.len(), 0);
+        assert_eq!(all.str_prov_snapshots.len(), 0);
     }
 }

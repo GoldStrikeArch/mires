@@ -1575,7 +1575,7 @@ pub(super) fn propagate_bool_origin(
     solve_ssa_dataflow(af.func, &facts.flow, &mut transfer).into_values()
 }
 
-fn propagate_from_string(
+pub(super) fn propagate_from_string(
     af: &ActiveFunc<'_>,
     facts: &FuncFacts,
     summaries: &SummaryTable<'_>,
@@ -2002,7 +2002,7 @@ pub(super) fn check_multi_leaf_string_provenance<'a>(
     summaries: &SummaryTable<'a>,
     trigger_funcs: &BTreeSet<JsName>,
     func_from_string: &HashMap<&str, IndexVec<ValueId, bool>>,
-) -> bool {
+) -> (bool, BTreeSet<JsName>) {
     let by_name: HashMap<&'a str, &ActiveFunc<'a>> = active_funcs
         .iter()
         .map(|af| (af.name.as_str(), af))
@@ -2095,7 +2095,7 @@ pub(super) fn check_multi_leaf_string_provenance<'a>(
                 || sum.is_some_and(|s| s.param_solo_obs != 0 || !s.param_pair_obs.is_empty());
             if needs_caller {
                 if address_taken.contains(af.name.as_str()) {
-                    return true;
+                    return (true, BTreeSet::new());
                 }
                 if multi_leaf_cone.insert(af.name.as_str()) {
                     queue.push_back(af.name.as_str());
@@ -2128,7 +2128,7 @@ pub(super) fn check_multi_leaf_string_provenance<'a>(
                             if caller.interns.str(*link_name) == Some(callee_name)
                                 && args.iter().any(|&a| fs[a])
                             {
-                                return true;
+                                return (true, BTreeSet::new());
                             }
                         }
                     }
@@ -2138,7 +2138,7 @@ pub(super) fn check_multi_leaf_string_provenance<'a>(
                     || sum.is_some_and(|s| s.param_solo_obs != 0 || !s.param_pair_obs.is_empty());
                 if needs_caller {
                     if address_taken.contains(caller.name.as_str()) {
-                        return true;
+                        return (true, BTreeSet::new());
                     }
                     if multi_leaf_cone.insert(caller.name.as_str()) {
                         queue.push_back(caller.name.as_str());
@@ -2148,7 +2148,11 @@ pub(super) fn check_multi_leaf_string_provenance<'a>(
         }
     }
 
-    false
+    let owned_cone: BTreeSet<JsName> = multi_leaf_cone
+        .into_iter()
+        .filter_map(|s| by_name.get(s).map(|af| af.name.clone()))
+        .collect();
+    (false, owned_cone)
 }
 
 pub(super) fn propagate_demand_taint(

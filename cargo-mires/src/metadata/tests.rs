@@ -1616,3 +1616,209 @@ fn metadata_cache_invalidates_on_cwd_default_cargo_home_sub_targets_and_env() {
     .unwrap();
     assert_eq!(calls, 5);
 }
+
+#[test]
+fn metadata_cache_survives_atomic_saves_in_src_and_invalidates_on_auto_target_changes() {
+    use std::time::{Duration, SystemTime};
+
+    use super::cache::{load_or_run_cargo_metadata_with, MetadataCacheRequest};
+
+    let guard = crate::util::TempDirGuard::create_unique(
+        &std::env::temp_dir(),
+        "cargo-mires-meta-atomic-save",
+    )
+    .unwrap();
+    let ws = guard.path();
+    let app_dir = ws.join("app");
+    let app_src = app_dir.join("src");
+    fs::create_dir_all(&app_src).unwrap();
+
+    let app_toml = app_dir.join("Cargo.toml");
+    let lib_rs = app_src.join("lib.rs");
+    let components_rs = app_src.join("components.rs");
+    fs::write(
+        ws.join("Cargo.toml"),
+        "[workspace]\nmembers = [\"app\"]\nresolver = \"2\"\n",
+    )
+    .unwrap();
+    fs::write(
+        &app_toml,
+        "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    fs::write(&lib_rs, "pub mod components;\n").unwrap();
+    fs::write(&components_rs, "pub fn view() -> i32 { 1 }\n").unwrap();
+
+    let target_dir = ws.join("target");
+    let make_json = |tag: &str| {
+        serde_json::json!({
+            "packages": [{
+                "id": format!("app 0.1.0 ({tag})"),
+                "name": "app",
+                "version": "0.1.0",
+                "edition": "2021",
+                "manifest_path": app_toml,
+                "targets": [{ "name": "app", "kind": ["lib"], "crate_types": ["lib"] }],
+                "metadata": {}
+            }],
+            "workspace_members": [format!("app 0.1.0 ({tag})")],
+            "workspace_default_members": [format!("app 0.1.0 ({tag})")],
+            "target_directory": target_dir,
+            "workspace_root": ws
+        })
+        .to_string()
+        .into_bytes()
+    };
+
+    let no_env = std::collections::BTreeMap::new();
+    let default_home = guard.path().join("cargo-home");
+    let flags = vec!["--no-deps".to_owned()];
+    let req = MetadataCacheRequest {
+        manifest_path: Some(&app_toml),
+        target_dir_override: None,
+        flags: &flags,
+        need_dep_graph: false,
+        allow_create_target_dir: true,
+    };
+
+    let mut calls = 0usize;
+    let t0 = SystemTime::now();
+    let v1 =
+        load_or_run_cargo_metadata_with(&req, Some(ws), &no_env, Some(&default_home), t0, || {
+            calls += 1;
+            Ok(make_json("v1"))
+        })
+        .unwrap();
+    assert_eq!(calls, 1);
+
+    // Simulate real-editor atomic save of `src/lib.rs` and `src/components.rs`
+    // (create temp file in `src/` -> rename over target, bumping `src/` directory mtime!).
+    let src_mtime_before = fs::metadata(&app_src).unwrap().modified().unwrap();
+    std::thread::sleep(Duration::from_millis(30));
+    let tmp_lib = app_src.join(".lib.rs.tmp");
+    fs::write(&tmp_lib, "pub mod components;\npub fn v2() -> i32 { 2 }\n").unwrap();
+    fs::rename(&tmp_lib, &lib_rs).unwrap();
+    let tmp_comp = app_src.join(".components.rs.tmp");
+    fs::write(&tmp_comp, "pub fn view() -> i32 { 99 }\n").unwrap();
+    fs::rename(&tmp_comp, &components_rs).unwrap();
+    let src_mtime_after = fs::metadata(&app_src).unwrap().modified().unwrap();
+    assert_ne!(
+        src_mtime_before, src_mtime_after,
+        "atomic save in src/ should advance src/ directory mtime"
+    );
+
+    // Cache MUST STILL HIT despite `src/` mtime change!
+    let hit = load_or_run_cargo_metadata_with(
+        &req,
+        Some(ws),
+        &no_env,
+        Some(&default_home),
+        SystemTime::now(),
+        || {
+            calls += 1;
+            Ok(make_json("should-not-run"))
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        calls, 1,
+        "atomic save in src/ must not thrash metadata cache"
+    );
+    assert_eq!(hit, v1);
+
+    // Creating `src/main.rs` MUST invalidate immediately!
+    let main_rs = app_src.join("main.rs");
+    fs::write(&main_rs, "fn main() {}\n").unwrap();
+    let after_main = load_or_run_cargo_metadata_with(
+        &req,
+        Some(ws),
+        &no_env,
+        Some(&default_home),
+        SystemTime::now(),
+        || {
+            calls += 1;
+            Ok(make_json("v2-main"))
+        },
+    )
+    .unwrap();
+    assert_eq!(calls, 2);
+    assert!(String::from_utf8(after_main).unwrap().contains("v2-main"));
+
+    // Creating `src/bin/foo.rs` MUST invalidate immediately!
+    fs::create_dir_all(app_src.join("bin")).unwrap();
+    let foo_bin = app_src.join("bin").join("foo.rs");
+    fs::write(&foo_bin, "fn main() {}\n").unwrap();
+    let after_bin = load_or_run_cargo_metadata_with(
+        &req,
+        Some(ws),
+        &no_env,
+        Some(&default_home),
+        SystemTime::now(),
+        || {
+            calls += 1;
+            Ok(make_json("v3-bin"))
+        },
+    )
+    .unwrap();
+    assert_eq!(calls, 3);
+    assert!(String::from_utf8(after_bin).unwrap().contains("v3-bin"));
+
+    // Atomic save of `src/bin/foo.rs` MUST STILL HIT!
+    std::thread::sleep(Duration::from_millis(30));
+    let tmp_bin = app_src.join("bin").join(".foo.rs.tmp");
+    fs::write(&tmp_bin, "fn main() { println!(\"hi\"); }\n").unwrap();
+    fs::rename(&tmp_bin, &foo_bin).unwrap();
+    let hit_after_bin_edit = load_or_run_cargo_metadata_with(
+        &req,
+        Some(ws),
+        &no_env,
+        Some(&default_home),
+        SystemTime::now(),
+        || {
+            calls += 1;
+            Ok(make_json("should-not-run"))
+        },
+    )
+    .unwrap();
+    assert_eq!(calls, 3);
+    assert!(String::from_utf8(hit_after_bin_edit)
+        .unwrap()
+        .contains("v3-bin"));
+
+    // Creating `src/bin/sub/main.rs` MUST invalidate immediately!
+    fs::create_dir_all(app_src.join("bin").join("sub")).unwrap();
+    fs::write(
+        app_src.join("bin").join("sub").join("main.rs"),
+        "fn main() {}\n",
+    )
+    .unwrap();
+    let _ = load_or_run_cargo_metadata_with(
+        &req,
+        Some(ws),
+        &no_env,
+        Some(&default_home),
+        SystemTime::now(),
+        || {
+            calls += 1;
+            Ok(make_json("v4-sub-bin"))
+        },
+    )
+    .unwrap();
+    assert_eq!(calls, 4);
+
+    // Deleting `src/lib.rs` MUST invalidate immediately!
+    fs::remove_file(&lib_rs).unwrap();
+    let _ = load_or_run_cargo_metadata_with(
+        &req,
+        Some(ws),
+        &no_env,
+        Some(&default_home),
+        SystemTime::now(),
+        || {
+            calls += 1;
+            Ok(make_json("v5-no-lib"))
+        },
+    )
+    .unwrap();
+    assert_eq!(calls, 5);
+}

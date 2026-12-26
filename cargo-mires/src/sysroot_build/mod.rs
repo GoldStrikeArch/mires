@@ -675,7 +675,7 @@ fn build_sysroot_rustflags(req: &SysrootBuildRequest<'_>, normalized_args: &str)
     flags.push("-Zembed-metadata=yes".to_owned());
     flags.push(format!("-Cpanic={}", panic.as_str()));
     flags.push("-Zforce-unstable-if-unmarked".to_owned());
-    flags.push("-Ccodegen-units=1".to_owned());
+    flags.push("-Ccodegen-units=8".to_owned());
     flags.push("-Coverflow-checks=off".to_owned());
     flags.push("-Cdebug-assertions=off".to_owned());
     flags.push("-Cdebuginfo=0".to_owned());
@@ -872,7 +872,7 @@ fn compile_mires_sysroot_crate(
         .arg(format!("-Zcodegen-backend={}", dylib_abs.display()))
         .arg("-Zinline-mir")
         .arg(format!("-Cpanic={}", panic.as_str()))
-        .arg("-Ccodegen-units=1")
+        .arg("-Ccodegen-units=8")
         .arg("-Coverflow-checks=off")
         .arg("-Cdebug-assertions=off")
         .arg("-Cdebuginfo=0")

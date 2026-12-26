@@ -10,7 +10,8 @@ use crate::sysroot::{read_pinned_channel, sha256_file};
 use crate::util::TempDirGuard;
 
 use super::manage::{
-    check_checkout_binaries_freshness, clean_toolchains_in, format_toolchain_list,
+    check_checkout_binaries_freshness, check_checkout_binaries_freshness_cached,
+    clean_toolchains_in, format_toolchain_list,
 };
 use super::setup::{resolve_proxy_for_url, setup_toolchain_into};
 use super::*;
@@ -479,4 +480,95 @@ fn locates_rustup_toolchains_directly_and_rejects_date_or_traversal_collisions()
         resolve_rustup_home_from(None, None, Some(PathBuf::from(r"C:\Users\Eve")), "windows"),
         Some(PathBuf::from(r"C:\Users\Eve").join(".rustup"))
     );
+}
+
+#[test]
+fn freshness_cache_reuses_within_ttl_and_invalidates_on_expiry_or_binary_change() {
+    use std::time::{Duration, SystemTime};
+
+    let guard = unique_temp_dir("freshness-cache");
+    let root = guard.path();
+    let backend_src = root.join("backend").join("src");
+    let release_dir = root.join("target").join("release");
+    fs::create_dir_all(&backend_src).unwrap();
+    fs::create_dir_all(&release_dir).unwrap();
+
+    let src_file = backend_src.join("lib.rs");
+    let dylib = release_dir.join(current_dylib_filename());
+    let linker = release_dir.join(current_mires_link_filename());
+    fs::write(&src_file, "// v1\n").unwrap();
+    std::thread::sleep(Duration::from_millis(25));
+    fs::write(&dylib, b"dylib-v1").unwrap();
+    fs::write(&linker, b"linker-v1").unwrap();
+
+    let t0 = SystemTime::now();
+    assert_eq!(
+        check_checkout_binaries_freshness_cached(root, &dylib, &linker, t0),
+        None
+    );
+
+    // Edit backend source: within 30s TTL with unchanged binaries, cached `None` is reused.
+    std::thread::sleep(Duration::from_millis(25));
+    fs::write(&src_file, "// v2 edited\n").unwrap();
+    assert_eq!(
+        check_checkout_binaries_freshness_cached(
+            root,
+            &dylib,
+            &linker,
+            t0 + Duration::from_secs(5)
+        ),
+        None
+    );
+
+    // After TTL expires, rescanning detects the newer backend source immediately.
+    let after_ttl = check_checkout_binaries_freshness_cached(
+        root,
+        &dylib,
+        &linker,
+        t0 + Duration::from_secs(35),
+    );
+    assert!(
+        after_ttl
+            .as_deref()
+            .is_some_and(|msg| msg.contains("scripts/build.sh")),
+        "expected staleness warning after TTL expiry, got {after_ttl:?}"
+    );
+
+    // Rebuilding binaries invalidates the cached warning immediately (even within TTL).
+    std::thread::sleep(Duration::from_millis(25));
+    fs::write(&dylib, b"dylib-v2-rebuilt").unwrap();
+    fs::write(&linker, b"linker-v2-rebuilt").unwrap();
+    assert_eq!(
+        check_checkout_binaries_freshness_cached(
+            root,
+            &dylib,
+            &linker,
+            t0 + Duration::from_secs(36)
+        ),
+        None
+    );
+}
+
+#[test]
+fn cargo_command_for_channel_prefers_direct_toolchain_bin_and_falls_back_to_proxy() {
+    let guard = unique_temp_dir("direct-cargo");
+    let tc_dir = guard.path().join("nightly-2026-12-14-aarch64-apple-darwin");
+    let bin_dir = tc_dir.join("bin");
+    fs::create_dir_all(&bin_dir).unwrap();
+    let cargo_bin = bin_dir.join(current_cargo_filename());
+    let rustc_bin = bin_dir.join(current_rustc_filename());
+    fs::write(&cargo_bin, b"cargo").unwrap();
+    fs::write(&rustc_bin, b"rustc").unwrap();
+
+    let direct = cargo_command_for_channel_in(Some(&tc_dir), "nightly-2026-12-14", false);
+    assert_eq!(Path::new(direct.get_program()), cargo_bin.as_path());
+    assert_eq!(direct.get_args().count(), 0);
+
+    let fallback = cargo_command_for_channel_in(None, "nightly-2026-12-14", false);
+    assert_eq!(fallback.get_program(), "cargo");
+    let args: Vec<_> = fallback
+        .get_args()
+        .map(|a| a.to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(args, vec!["+nightly-2026-12-14".to_owned()]);
 }

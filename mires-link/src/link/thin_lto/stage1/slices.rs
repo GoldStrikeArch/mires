@@ -6,19 +6,16 @@ use mires_object::jir::hash::Hash128;
 use mires_object::jir::types::TypeId;
 use mires_object::object::ItemKind;
 
-use crate::analysis::heap::partition_facts::PartitionHeapFacts;
+use crate::fast_hash::LookupMap;
 use crate::item::{JsName, LinkItem};
 use crate::jir::summary::{ItemSummary, ThinFlags};
 use crate::link::partition::PartitionId;
 use crate::lower::js::ptr::ErasedCastFacts;
 use crate::opt::devirtualize::MAX_PIC_TARGETS;
 use crate::opts::{Opts, Profile};
-use crate::plan::enum_repr::partition_facts::PartitionReprFacts;
-use crate::plan::enum_repr::EnumReprPlan;
-use crate::plan::pod_flat::PodFlatPlan;
 
 use super::buckets::FastStrMap;
-use super::keys::compute_slice_full_key;
+use super::keys::compute_slice_keys;
 use super::summary::{
     is_externally_pinned, item_has_virtual_call, valid_thin, CalleeRefInfo, GlobalDecisions,
     NO_SOLE_CALLER,
@@ -47,11 +44,11 @@ pub(super) struct SliceBuildCtx<'a> {
     pub(super) has_missing_table_item: bool,
     pub(super) globals: &'a GlobalDecisions,
     pub(super) drop_glue_from_summary: &'a BTreeMap<TypeId, JsName>,
-    pub(super) enum_repr: &'a EnumReprPlan,
-    pub(super) pod_flat: &'a PodFlatPlan,
     pub(super) erased_cast_facts: Option<&'a ErasedCastFacts>,
-    pub(super) part_facts: Option<&'a [PartitionReprFacts]>,
-    pub(super) part_heap_facts: Option<&'a [PartitionHeapFacts]>,
+    pub(super) part_repr_slice_hashes: Option<&'a [Hash128]>,
+    pub(super) part_ecast_slice_hashes: Option<&'a [Hash128]>,
+    pub(super) part_heap_slice_hashes: Option<&'a [Hash128]>,
+    pub(super) filtered_heap_slice_hashes: Option<&'a LookupMap<(u32, Vec<u32>), Hash128>>,
     pub(super) cha_digest: Hash128,
     pub(super) cha_repr_digest: Hash128,
     pub(super) cha_heap_digest: Hash128,
@@ -59,7 +56,6 @@ pub(super) struct SliceBuildCtx<'a> {
     pub(super) program_b1_key: Option<Hash128>,
     pub(super) all_custom_panic_hook_names: &'a BTreeSet<JsName>,
     pub(super) hook_install_reachable: bool,
-    pub(super) load_origins: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -434,18 +430,44 @@ pub(super) fn compute_externally_exposed_by_inline(
     cha_method_indices.sort_unstable();
     cha_method_indices.dedup();
 
+    // Track each imported item's distinct importing partitions (`0` = unseen, `p + 1` = seen by
+    // one partition `p`, `u32::MAX` = seen by >= 2 distinct partitions -> every target is already
+    // exposed regardless of its home partition). Eliminates O(partitions * |imports|) re-walks on
+    // high-partition builds (`release-fast`).
+    let mut seen_imp_part = vec![0u32; ctx.entries.len()];
+    let mut virt_part_count = 0usize;
+    let mut first_virt_part = 0u32;
+
     for (p_idx, pre_opt) in pre_slices.iter().enumerate() {
         let Some(pre) = pre_opt.as_ref() else {
             continue;
         };
         let importing_part = p_idx as u32;
+        let encoded_part = importing_part + 1;
         for &imp_idx in &pre.import_indices {
-            mark_imported_refs_externally_exposed(ctx, imp_idx, importing_part, &mut exposed);
+            let slot = &mut seen_imp_part[imp_idx as usize];
+            if *slot == 0 {
+                *slot = encoded_part;
+                mark_imported_refs_externally_exposed(ctx, imp_idx, importing_part, &mut exposed);
+            } else if *slot != u32::MAX && *slot != encoded_part {
+                *slot = u32::MAX;
+                mark_imported_refs_externally_exposed(ctx, imp_idx, u32::MAX, &mut exposed);
+            }
         }
         if pre.has_virtual_calls {
-            for &m_idx in &cha_method_indices {
-                mark_imported_refs_externally_exposed(ctx, m_idx, importing_part, &mut exposed);
+            if virt_part_count == 0 {
+                first_virt_part = importing_part;
             }
+            virt_part_count += 1;
+        }
+    }
+    if virt_part_count == 1 {
+        for &m_idx in &cha_method_indices {
+            mark_imported_refs_externally_exposed(ctx, m_idx, first_virt_part, &mut exposed);
+        }
+    } else if virt_part_count >= 2 {
+        for &m_idx in &cha_method_indices {
+            mark_imported_refs_externally_exposed(ctx, m_idx, u32::MAX, &mut exposed);
         }
     }
     exposed
@@ -480,7 +502,7 @@ pub(super) fn finish_partition_slice(
         BTreeMap::new()
     };
 
-    let full_key = compute_slice_full_key(
+    let (narrow_key, full_key) = compute_slice_keys(
         ctx,
         &SliceKeyParts {
             part_idx,
@@ -533,6 +555,7 @@ pub(super) fn finish_partition_slice(
         external_deps,
         relevant_cha,
         local_only_callees,
+        narrow_key,
         full_key,
     }
 }

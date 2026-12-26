@@ -58,6 +58,7 @@ pub(super) fn elide_redundant_copies_with(
     const FLAG_MAY_FRESH: u8 = 1 << 0;
     const FLAG_SEEN_MOVE: u8 = 1 << 1;
     const FLAG_BAD_COPY_RES: u8 = 1 << 2;
+    const FLAG_NON_NARROW_USE: u8 = 1 << 3;
 
     let n_values = func.values.len();
     reset_index_vec(&mut scratch.val_uses, n_values, 0);
@@ -66,6 +67,8 @@ pub(super) fn elide_redundant_copies_with(
     let uses = &mut scratch.val_uses;
     let flags = &mut scratch.val_flags;
     let mut clone_copies: Vec<(ValueId, ValueId)> = Vec::new();
+    let mut non_clone_tys = [TypeId(0); 8];
+    let mut non_clone_len = 0usize;
 
     for (block_id, block) in func.blocks.iter_enumerated() {
         if block_id.0 != 0 {
@@ -85,9 +88,14 @@ pub(super) fn elide_redundant_copies_with(
                             let src_def = func.values[*src];
                             if src_def.carrier == Carrier::Baseline
                                 && src_def.ty == res_def.ty
-                                && table.needs_clone(res_def.ty)
+                                && !non_clone_tys[..non_clone_len].contains(&res_def.ty)
                             {
-                                clone_copies.push((res, *src));
+                                if table.needs_clone(res_def.ty) {
+                                    clone_copies.push((res, *src));
+                                } else if non_clone_len < non_clone_tys.len() {
+                                    non_clone_tys[non_clone_len] = res_def.ty;
+                                    non_clone_len += 1;
+                                }
                             }
                         }
                         OpKind::Move(_)
@@ -109,8 +117,17 @@ pub(super) fn elide_redundant_copies_with(
                 }
             }
             match &op.kind {
-                OpKind::Discriminant(v) | OpKind::Field { base: v, .. } | OpKind::Copy(v) => {
+                OpKind::Discriminant(v) | OpKind::Copy(v) => {
                     uses[*v] = uses[*v].saturating_add(1);
+                    flags[*v] |= FLAG_NON_NARROW_USE;
+                }
+                OpKind::Field {
+                    base: v, variant, ..
+                } => {
+                    uses[*v] = uses[*v].saturating_add(1);
+                    if variant.is_some() {
+                        flags[*v] |= FLAG_NON_NARROW_USE;
+                    }
                 }
                 OpKind::BorrowView {
                     root: Root::Value(v),
@@ -118,6 +135,9 @@ pub(super) fn elide_redundant_copies_with(
                     mutable: false,
                 } => {
                     uses[*v] = uses[*v].saturating_add(1);
+                    if !matches!(path.first(), Some(Proj::Field { .. })) {
+                        flags[*v] |= FLAG_NON_NARROW_USE;
+                    }
                     for step in path {
                         if let Proj::Index(i) = step {
                             uses[*i] = uses[*i].saturating_add(1);
@@ -171,6 +191,7 @@ pub(super) fn elide_redundant_copies_with(
             RTerm::Goto(target) => {
                 for &v in &target.args {
                     uses[v] = uses[v].saturating_add(1);
+                    flags[v] |= FLAG_NON_NARROW_USE;
                 }
             }
             RTerm::Switch {
@@ -184,10 +205,12 @@ pub(super) fn elide_redundant_copies_with(
                 for case in cases {
                     for &v in &case.target.args {
                         uses[v] = uses[v].saturating_add(1);
+                        flags[v] |= FLAG_NON_NARROW_USE;
                     }
                 }
                 for &v in &default.args {
                     uses[v] = uses[v].saturating_add(1);
+                    flags[v] |= FLAG_NON_NARROW_USE;
                 }
             }
             term => {
@@ -207,14 +230,21 @@ pub(super) fn elide_redundant_copies_with(
         return false;
     }
 
-    let mut changed = elide_same_block_fresh_and_readonly_copies_with_cache(
-        func.raw_mut(),
-        table,
-        cfg,
-        fresh_types,
-    );
-    changed |= elide_cross_block_fresh_copies(func, table, cfg, fresh_types);
-    changed |= narrow_field_only_struct_copies(func, table, cfg);
+    let any_single_use_src = clone_copies.iter().any(|&(_, src)| uses[src] == 1);
+    let any_narrow_cand = clone_copies.iter().any(|&(res, _)| {
+        uses[res] > 0
+            && (flags[res] & (FLAG_BAD_COPY_RES | FLAG_SEEN_MOVE | FLAG_NON_NARROW_USE)) == 0
+            && is_narrowable_struct_or_tuple(table, func.values[res].ty)
+    });
+
+    let mut changed =
+        elide_same_block_fresh_and_readonly_copies_with_cache(func, table, cfg, fresh_types);
+    if changed || any_single_use_src {
+        changed |= elide_cross_block_fresh_copies(func, table, cfg, fresh_types);
+    }
+    if changed || any_narrow_cand {
+        changed |= narrow_field_only_struct_copies(func, table, cfg);
+    }
     changed
 }
 
@@ -792,7 +822,6 @@ fn narrow_field_only_struct_copies(
     table: &TypeTable,
     cfg: &mut CfgCache,
 ) -> bool {
-    let n_values = func.values.len();
     let mut copy_defs: Vec<(
         ValueId,
         ValueId,
@@ -800,14 +829,11 @@ fn narrow_field_only_struct_copies(
         usize,
         crate::jir::origin::OriginId,
     )> = Vec::new();
-    let mut is_cand_copy: BitSet<ValueId> = BitSet::with_capacity(n_values);
-    let mut moved: BitSet<ValueId> = BitSet::with_capacity(n_values);
 
+    // Allocation-free pre-scan: functions without narrowable cloning struct/tuple `Copy` ops
+    // return before allocating `BitSet`s or scanning uses.
     for (bb, block) in func.blocks.iter_enumerated() {
         for (op_idx, op) in block.plain_ops.iter().enumerate() {
-            if let Some(m) = op.kind.moved() {
-                moved.insert(m);
-            }
             if let (Some(res), OpKind::Copy(src)) = (op.result, &op.kind) {
                 let res_def = func.values[res];
                 let src_def = func.values[*src];
@@ -817,13 +843,7 @@ fn narrow_field_only_struct_copies(
                     && is_narrowable_struct_or_tuple(table, res_def.ty)
                 {
                     copy_defs.push((res, *src, bb, op_idx, op.origin));
-                    is_cand_copy.insert(res);
                 }
-            }
-        }
-        if let Some(inv) = block.invoke_op() {
-            if let Some(m) = inv.kind.moved() {
-                moved.insert(m);
             }
         }
     }
@@ -831,6 +851,12 @@ fn narrow_field_only_struct_copies(
         return false;
     }
 
+    let n_values = func.values.len();
+    let mut is_cand_copy: BitSet<ValueId> = BitSet::with_capacity(n_values);
+    for &(res, ..) in &copy_defs {
+        is_cand_copy.insert(res);
+    }
+    let mut moved: BitSet<ValueId> = BitSet::with_capacity(n_values);
     let mut bad_cand: BitSet<ValueId> = BitSet::with_capacity(n_values);
     let mut field_uses: BTreeMap<(ValueId, u32), Vec<NarrowFieldUse>> = BTreeMap::new();
     let mut borrow_uses: BTreeMap<(ValueId, u32), Vec<NarrowBorrowUse>> = BTreeMap::new();
@@ -839,6 +865,9 @@ fn narrow_field_only_struct_copies(
 
     for (bb, block) in func.blocks.iter_enumerated() {
         for (op_idx, op) in block.plain_ops.iter().enumerate() {
+            if let Some(m) = op.kind.moved() {
+                moved.insert(m);
+            }
             match &op.kind {
                 OpKind::Field {
                     base,
@@ -927,6 +956,9 @@ fn narrow_field_only_struct_copies(
             }
         }
         if let Some(inv) = block.invoke_op() {
+            if let Some(m) = inv.kind.moved() {
+                moved.insert(m);
+            }
             inv.kind.for_each_use(|v| {
                 if is_cand_copy.contains(v) {
                     bad_cand.insert(v);
@@ -1886,6 +1918,113 @@ fn forward_block_cell_field_loads(
     }
 }
 
+/// Fast stack-only pre-filter matching `forward_block_cell_field_loads`'s exact barrier and
+/// cell-liveness rules so blocks that store to a cell before a call barrier and later dereference
+/// an unrelated pointer never allocate `scalar_consts` or per-block `BTreeMap`s.
+fn block_may_forward_cell_field_load(block: &crate::jir::repr::RBlock) -> bool {
+    let mut stored = [CellId(0); 8];
+    let mut stored_len = 0usize;
+    let mut stored_overflow = false;
+    let mut has_imm_borrow = false;
+
+    for op in &block.plain_ops {
+        match &op.kind {
+            OpKind::CellStore { cell, .. } => {
+                if !stored_overflow && !stored[..stored_len].contains(cell) {
+                    if stored_len < stored.len() {
+                        stored[stored_len] = *cell;
+                        stored_len += 1;
+                    } else {
+                        stored_overflow = true;
+                    }
+                }
+            }
+            OpKind::CellLoad(cell) => {
+                if op.result.is_some() && (stored_overflow || stored[..stored_len].contains(cell)) {
+                    return true;
+                }
+            }
+            OpKind::BorrowView {
+                root: Root::Cell(cell),
+                path,
+                mutable: false,
+            } => {
+                if op.result.is_some()
+                    && (stored_overflow || stored[..stored_len].contains(cell))
+                    && path.iter().all(|p| matches!(p, Proj::Field { .. }))
+                {
+                    has_imm_borrow = true;
+                }
+            }
+            OpKind::BorrowView {
+                root: Root::Value(_),
+                mutable: false,
+                ..
+            } => {}
+            OpKind::Deref(_) => {
+                if has_imm_borrow && op.result.is_some() {
+                    return true;
+                }
+            }
+            OpKind::BorrowView {
+                root: Root::Cell(cell),
+                mutable: true,
+                ..
+            }
+            | OpKind::RawView {
+                root: Root::Cell(cell),
+                ..
+            } => {
+                if !stored_overflow {
+                    if let Some(pos) = stored[..stored_len].iter().position(|c| c == cell) {
+                        stored_len -= 1;
+                        stored[pos] = stored[stored_len];
+                        if stored_len == 0 {
+                            has_imm_borrow = false;
+                        }
+                    }
+                }
+            }
+            OpKind::Drop {
+                root: Root::Cell(cell),
+                glue,
+                ..
+            } => {
+                if !matches!(glue, DropGlue::None) && !stored_overflow {
+                    if let Some(pos) = stored[..stored_len].iter().position(|c| c == cell) {
+                        stored_len -= 1;
+                        stored[pos] = stored[stored_len];
+                        if stored_len == 0 {
+                            has_imm_borrow = false;
+                        }
+                    }
+                }
+            }
+            OpKind::Copy(_)
+            | OpKind::Move(_)
+            | OpKind::Field { .. }
+            | OpKind::Const(_)
+            | OpKind::Aggregate { .. }
+            | OpKind::Repeat { .. }
+            | OpKind::Discriminant(_)
+            | OpKind::Binary { .. }
+            | OpKind::Unary { .. }
+            | OpKind::VtableEq { .. }
+            | OpKind::Assert { .. }
+            | OpKind::CellAlloc(_)
+            | OpKind::SpillRead(_)
+            | OpKind::SpillWrite { .. }
+            | OpKind::Cast { .. } => {}
+            _ => {
+                stored_len = 0;
+                stored_overflow = false;
+                has_imm_borrow = false;
+            }
+        }
+    }
+    false
+}
+
 /// Forwards same-block pre-mutation scalar reads of a cell (`CellLoad`/`Deref` + `Field*`)
 /// directly to the constant scalar stored by a preceding `CellStore` in the same block.
 ///
@@ -1901,16 +2040,8 @@ pub(super) fn forward_same_block_cell_field_loads(
     }
     let mut candidate_blocks: Vec<RBlockId> = Vec::new();
     for (block_id, block) in func.blocks.iter_enumerated() {
-        let mut has_store = false;
-        for op in &block.plain_ops {
-            match op.kind {
-                OpKind::CellStore { .. } => has_store = true,
-                OpKind::CellLoad(_) | OpKind::Deref(_) if has_store => {
-                    candidate_blocks.push(block_id);
-                    break;
-                }
-                _ => {}
-            }
+        if block_may_forward_cell_field_load(block) {
+            candidate_blocks.push(block_id);
         }
     }
     if candidate_blocks.is_empty() {

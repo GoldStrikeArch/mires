@@ -23,7 +23,6 @@ use crate::jir::semantic::{
     Signature, Terminator,
 };
 use crate::jir::summary::{ItemClass, ThinCallEdge, ThinVtableFact};
-use crate::link::partition::partition_id_for;
 use crate::opts::{OptimizerConfig, Profile, ThinLtoMode};
 
 fn base_thin(est_bytes: u32) -> ThinSummary {
@@ -141,28 +140,64 @@ fn vtable_item(
     }
 }
 
-fn distinct_module_in_crate(crate_name: &str, existing_mod: &str) -> String {
+fn same_bucket_name_in_crate(
+    crate_name: &str,
+    existing_name: &str,
+    prefix: &str,
+    opts: &Opts,
+) -> String {
     let probe = fn_item(
-        "probe_a",
+        existing_name,
         crate_name,
-        &format!("{existing_mod}::f"),
+        &format!("{crate_name}::m::{existing_name}"),
         &[],
         b"a",
         Some(base_thin(32)),
     );
-    let existing_pid = partition_id_for(&probe);
-    (0..64)
-        .map(|i| format!("{crate_name}::other_mod_{i}"))
+    let existing_pid = stage1_partition_id_for(&probe, opts);
+    (0..512)
+        .map(|i| format!("{prefix}_{i}"))
         .find(|cand| {
             let other = fn_item(
-                "probe_b",
+                cand,
                 crate_name,
-                &format!("{cand}::g"),
+                &format!("{crate_name}::m::{cand}"),
                 &[],
                 b"b",
                 Some(base_thin(32)),
             );
-            partition_id_for(&other) != existing_pid
+            stage1_partition_id_for(&other, opts) == existing_pid
+        })
+        .expect("matching bucket exists within 512 candidates")
+}
+
+fn distinct_name_in_crate(
+    crate_name: &str,
+    existing_name: &str,
+    prefix: &str,
+    opts: &Opts,
+) -> String {
+    let probe = fn_item(
+        existing_name,
+        crate_name,
+        &format!("{crate_name}::m::{existing_name}"),
+        &[],
+        b"a",
+        Some(base_thin(32)),
+    );
+    let existing_pid = stage1_partition_id_for(&probe, opts);
+    (0..64)
+        .map(|i| format!("{prefix}_{i}"))
+        .find(|cand| {
+            let other = fn_item(
+                cand,
+                crate_name,
+                &format!("{crate_name}::m::{cand}"),
+                &[],
+                b"b",
+                Some(base_thin(32)),
+            );
+            stage1_partition_id_for(&other, opts) != existing_pid
         })
         .expect("distinct bucket exists within 64 candidates")
 }
@@ -353,18 +388,29 @@ fn cross_partition_inline_import_selection_criteria_skips_and_cap() {
         false,
         0,
     );
-    add_edge(&mut caller_thin, &mut caller_refs, "same_part_fn", false, 0);
+    let opts = Opts::for_profile(Profile::ReleaseFast);
+    let same_part_name = same_bucket_name_in_crate("crate_a", "caller_a", "same_part_fn", &opts);
+    fn_thin_mut(&mut caller_thin).call_edges.push(ThinCallEdge {
+        callee: JsName::new(same_part_name.clone()),
+        in_loop: false,
+        const_arg_mask: 0,
+        call_count: 1,
+    });
+    let mut caller_refs_owned: Vec<&str> = caller_refs.clone();
+    caller_refs_owned.push(&same_part_name);
 
     let mut caller = fn_item(
         "caller_a",
         "crate_a",
         "crate_a::entry::run",
-        &caller_refs,
+        &caller_refs_owned,
         b"caller_a",
         Some(caller_thin),
     );
     caller.linkage = Linkage::exported(caller.name.clone());
-    let pid_a = partition_id_for(&caller);
+    let pid_a_fast = stage1_partition_id_for(&caller, &opts);
+    let speed_opts = Opts::for_profile(Profile::ReleaseSpeed);
+    let pid_a_speed = stage1_partition_id_for(&caller, &speed_opts);
     table.insert(caller.name.clone(), caller);
 
     // Second caller in crate_c so non-sole callees have 2 referrers.
@@ -485,22 +531,21 @@ fn cross_partition_inline_import_selection_criteria_skips_and_cap() {
 
     // Same-partition callee in crate_a::entry.
     let local_fn = fn_item(
-        "same_part_fn",
+        &same_part_name,
         "crate_a",
         "crate_a::entry::helper",
         &[],
         b"same_part_fn",
         Some(base_thin(40)),
     );
-    assert_eq!(partition_id_for(&local_fn), pid_a);
+    assert_eq!(stage1_partition_id_for(&local_fn, &opts), pid_a_fast);
     table.insert(local_fn.name.clone(), local_fn);
 
     let reachable: Vec<JsName> = table.keys().cloned().collect();
-    let opts = Opts::for_profile(Profile::ReleaseFast);
     let plan =
         solve_stage1_with_str_prov_mode(&table, &reachable, &opts, None, StrProvenanceMode::Auto);
 
-    let slice_a = &plan.slices[&pid_a];
+    let slice_a = &plan.slices[&pid_a_fast];
     let expected_imports: BTreeSet<JsName> = [
         "always_ok",
         "hint_ok",
@@ -516,7 +561,7 @@ fn cross_partition_inline_import_selection_criteria_skips_and_cap() {
     assert_eq!(slice_a.inline_imports, expected_imports);
     assert!(slice_a
         .local_only_callees
-        .contains(&JsName::new("same_part_fn".to_owned())));
+        .contains(&JsName::new(same_part_name)));
     assert_eq!(
         plan.sole_callers.get(&JsName::new("sole_ok".to_owned())),
         Some(&JsName::new("caller_a".to_owned()))
@@ -531,7 +576,6 @@ fn cross_partition_inline_import_selection_criteria_skips_and_cap() {
     // ReleaseSpeed lifts import budgets so the `*_big`, `medium_skip`, and in-loop/sole-caller
     // `cleanup_big` callees qualify, while never/host/cold-cleanup/diverging/self-recursive/
     // same-partition callees stay excluded.
-    let speed_opts = Opts::for_profile(Profile::ReleaseSpeed);
     let size_opts = Opts::for_profile(Profile::ReleaseSize);
     assert_ne!(
         thin_lto_opts_hash(&speed_opts),
@@ -566,7 +610,7 @@ fn cross_partition_inline_import_selection_criteria_skips_and_cap() {
     .map(|s| JsName::new(s.to_owned()))
     .collect();
     assert_eq!(
-        speed_plan.slices[&pid_a].inline_imports,
+        speed_plan.slices[&pid_a_speed].inline_imports,
         expected_speed_imports
     );
 }
@@ -603,8 +647,8 @@ fn cross_partition_cleanup_import_policy_by_profile() {
         Some(caller_thin),
     );
     caller_a.linkage = Linkage::exported(caller_a.name.clone());
-    let pid_a = partition_id_for(&caller_a);
-    table.insert(caller_a.name.clone(), caller_a);
+    let caller_a_key = caller_a.name.clone();
+    table.insert(caller_a_key.clone(), caller_a);
 
     // Second caller in crate_c so non-sole cleanup callees have 2 referrers.
     let shared = [
@@ -659,6 +703,7 @@ fn cross_partition_cleanup_import_policy_by_profile() {
     let reachable: Vec<JsName> = table.keys().cloned().collect();
     let imports_for = |profile: Profile| {
         let opts = Opts::for_profile(profile);
+        let pid_a = stage1_partition_id_for(&table[&caller_a_key], &opts);
         solve_stage1_with_str_prov_mode(&table, &reachable, &opts, None, StrProvenanceMode::Auto)
             .slices[&pid_a]
             .inline_imports
@@ -730,8 +775,8 @@ fn cross_partition_inline_imports_respects_cap_and_priority() {
     );
     cap_caller.refs = cap_refs;
     cap_caller.linkage = Linkage::exported(cap_caller.name.clone());
-    let cap_pid = partition_id_for(&cap_caller);
-    cap_table.insert(cap_caller.name.clone(), cap_caller);
+    let cap_caller_key = cap_caller.name.clone();
+    cap_table.insert(cap_caller_key.clone(), cap_caller);
 
     let cap_reach: Vec<JsName> = cap_table.keys().cloned().collect();
     for (opts, expected_cap, label) in [
@@ -751,6 +796,7 @@ fn cross_partition_inline_imports_respects_cap_and_priority() {
             "speed",
         ),
     ] {
+        let cap_pid = stage1_partition_id_for(&cap_table[&cap_caller_key], opts);
         let plan = solve_stage1_with_str_prov_mode(
             &cap_table,
             &cap_reach,
@@ -773,8 +819,11 @@ fn cross_partition_inline_imports_respects_cap_and_priority() {
 
 #[test]
 fn narrow_cache_key_ignores_unrelated_partitions_and_invalidates_on_relevant_edits() {
+    let opts = Opts::for_profile(Profile::ReleaseFast);
     let mod_p = "app::alpha";
-    let mod_q = distinct_module_in_crate("app", mod_p);
+    let mod_q = "app::beta";
+    let q_name = distinct_name_in_crate("app", "p_entry", "q_entry", &opts);
+    let q_extra_name = same_bucket_name_in_crate("app", &q_name, "q_extra", &opts);
 
     let mut p_thin = base_thin(120);
     fn_thin_mut(&mut p_thin).call_edges.push(ThinCallEdge {
@@ -794,7 +843,7 @@ fn narrow_cache_key_ignores_unrelated_partitions_and_invalidates_on_relevant_edi
     p_item.linkage = Linkage::exported(p_item.name.clone());
 
     let mut q_item = fn_item(
-        "q_entry",
+        &q_name,
         "app",
         &format!("{mod_q}::run"),
         &["shared_big"],
@@ -813,8 +862,8 @@ fn narrow_cache_key_ignores_unrelated_partitions_and_invalidates_on_relevant_edi
         Some(base_thin(900)),
     );
 
-    let pid_p = partition_id_for(&p_item);
-    let pid_q = partition_id_for(&q_item);
+    let pid_p = stage1_partition_id_for(&p_item, &opts);
+    let pid_q = stage1_partition_id_for(&q_item, &opts);
     assert_ne!(pid_p, pid_q);
 
     let mut table_before = BTreeMap::new();
@@ -822,7 +871,6 @@ fn narrow_cache_key_ignores_unrelated_partitions_and_invalidates_on_relevant_edi
         table_before.insert(it.name.clone(), it);
     }
     let reach_before: Vec<JsName> = table_before.keys().cloned().collect();
-    let opts = Opts::for_profile(Profile::ReleaseFast);
 
     let plan_before = solve_stage1_with_str_prov_mode(
         &table_before,
@@ -837,16 +885,16 @@ fn narrow_cache_key_ignores_unrelated_partitions_and_invalidates_on_relevant_edi
     // 1. Edit unrelated partition Q AND add a brand-new item in Q: P's full_key MUST NOT move!
     let mut table_edit_q = table_before.clone();
     let mut q_edited = fn_item(
-        "q_entry",
+        &q_name,
         "app",
         &format!("{mod_q}::run"),
-        &["shared_big", "q_extra"],
+        &["shared_big", &q_extra_name],
         b"q-v2-edited",
         Some(base_thin(340)),
     );
     q_edited.linkage = Linkage::exported(q_edited.name.clone());
     let q_extra = fn_item(
-        "q_extra",
+        &q_extra_name,
         "app",
         &format!("{mod_q}::extra"),
         &[],
@@ -1039,9 +1087,10 @@ fn cha_relevant_slice_vtable_and_drop_glue_indexes_and_heap_fast_paths() {
         b"virt_caller",
         Some(virtual_caller_thin),
     );
+    let opts = Opts::for_profile(Profile::ReleaseFast);
     virtual_caller.linkage = Linkage::exported(virtual_caller.name.clone());
     virtual_caller.allocator_provider = AllocatorProvider::Default;
-    let pid_v = partition_id_for(&virtual_caller);
+    let pid_v = stage1_partition_id_for(&virtual_caller, &opts);
 
     let mut plain_caller = fn_item(
         "plain_caller",
@@ -1052,7 +1101,7 @@ fn cha_relevant_slice_vtable_and_drop_glue_indexes_and_heap_fast_paths() {
         Some(base_thin(80)),
     );
     plain_caller.linkage = Linkage::exported(plain_caller.name.clone());
-    let pid_p = partition_id_for(&plain_caller);
+    let pid_p = stage1_partition_id_for(&plain_caller, &opts);
 
     let vt_unique = vtable_item(
         "vt_unique",
@@ -1821,10 +1870,10 @@ fn non_inlined_external_fn_body_edit_preserves_caller_key_and_abi_edit_invalidat
     };
 
     let caller = encode_direct_caller_item(caller_id, helper_id, U32_TY);
-    let pid_a = partition_id_for(&caller);
+    let pid_a = stage1_partition_id_for(&caller, &opts);
 
     let helper_v1 = encode_helper_fn_item(helper_id, 11, U32_TY, U32_TY, false, InlineHint::Never);
-    let pid_b = partition_id_for(&helper_v1);
+    let pid_b = stage1_partition_id_for(&helper_v1, &opts);
     assert_ne!(pid_a, pid_b);
     assert!(
         valid_physical(helper_v1.jir.summary().expect("summary")).is_some(),
@@ -1940,16 +1989,16 @@ fn indirect_only_partition_skips_relevant_cha_while_virtual_partition_keeps_it()
     let virt_phys = valid_physical(virt_caller.jir.summary().expect("summary")).expect("phys");
     assert!(virt_phys.boundary.virtual_call);
 
+    let opts = Opts::for_profile(Profile::ReleaseFast);
     let vt_a = encode_vtable_item("vt_a", "crate_vt", trait_a, 100);
-    let pid_ind = partition_id_for(&ind_caller);
-    let pid_virt = partition_id_for(&virt_caller);
+    let pid_ind = stage1_partition_id_for(&ind_caller, &opts);
+    let pid_virt = stage1_partition_id_for(&virt_caller, &opts);
 
     let mut table = BTreeMap::new();
     for it in [ind_caller, virt_caller, vt_a] {
         table.insert(it.name.clone(), it);
     }
     let reachable: Vec<JsName> = table.keys().cloned().collect();
-    let opts = Opts::for_profile(Profile::ReleaseFast);
 
     let plan1 =
         solve_stage1_with_str_prov_mode(&table, &reachable, &opts, None, StrProvenanceMode::Auto);
@@ -1981,13 +2030,17 @@ fn non_offered_item_ignores_unrelated_cgu_interns_and_origins_churn() {
     use mires_object::item::{JirItem, JsItem, JsItemPayload};
 
     const UNIT_TY: TypeId = TypeId(1);
+    let opts = Opts::for_profile(Profile::ReleaseFast);
     let mod_alloc = "crate_x::alloc_mod";
-    let mod_fn = distinct_module_in_crate("crate_x", mod_alloc);
+    let mod_fn = "crate_x::fn_mod";
+    let sibling_sym = distinct_name_in_crate("crate_x", "alloc_shim", "sibling_fn", &opts);
 
-    let build_cgu = |extra_intern: &str, alloc_body: AllocShimBody| {
+    let build_cgu = |extra_intern: &str, alloc_body: AllocShimBody, unit_name: Option<&str>| {
         let mut interns = Interns::default();
-        interns.types.insert(test_type_unit(UNIT_TY));
-        let fn_path = interns.strings.intern(format!("{mod_fn}::sibling_fn"));
+        let mut unit_desc = test_type_unit(UNIT_TY);
+        unit_desc.name = unit_name.map(|s| interns.strings.intern(s.to_owned()));
+        interns.types.insert(unit_desc);
+        let fn_path = interns.strings.intern(format!("{mod_fn}::{sibling_sym}"));
         let _ = interns.strings.intern(extra_intern.to_owned());
 
         let mut locals = IndexVec::new();
@@ -2001,14 +2054,14 @@ fn non_offered_item_ignores_unrelated_cgu_interns_and_origins_churn() {
             statements: Vec::new(),
             terminator: Terminator::Return,
         });
-        let sibling_name = JsName::new("sibling_fn".to_owned());
+        let sibling_name = JsName::new(sibling_sym.clone());
         let js_fn = JsItem::new_jir(
             sibling_name.clone(),
             ItemKind::Fn,
             BTreeSet::new(),
             Vec::new(),
             Linkage::exported(sibling_name),
-            format!("{mod_fn}::sibling_fn"),
+            format!("{mod_fn}::{sibling_sym}"),
             JsItemPayload::encoded(JirItem {
                 body: Body::Function(FnBody {
                     item: ItemId {
@@ -2051,11 +2104,14 @@ fn non_offered_item_ignores_unrelated_cgu_interns_and_origins_churn() {
         table
     };
 
-    let opts = Opts::for_profile(Profile::ReleaseFast);
-    let table_v1 = build_cgu("cgu_intern_v1", AllocShimBody::Empty);
-    let table_v2 = build_cgu("cgu_intern_v2_unrelated_string_edit", AllocShimBody::Empty);
+    let table_v1 = build_cgu("cgu_intern_v1", AllocShimBody::Empty, None);
+    let table_v2 = build_cgu(
+        "cgu_intern_v2_unrelated_string_edit",
+        AllocShimBody::Empty,
+        None,
+    );
     let alloc_name = JsName::new("alloc_shim".to_owned());
-    let fn_name = JsName::new("sibling_fn".to_owned());
+    let fn_name = JsName::new(sibling_sym.clone());
 
     let alloc_v1 = &table_v1[&alloc_name];
     let alloc_v2 = &table_v2[&alloc_name];
@@ -2066,8 +2122,8 @@ fn non_offered_item_ignores_unrelated_cgu_interns_and_origins_churn() {
         "fixture must mutate CGU SectionId::Interns checksum"
     );
 
-    let pid_alloc = partition_id_for(alloc_v1);
-    let pid_fn = partition_id_for(&table_v1[&fn_name]);
+    let pid_alloc = stage1_partition_id_for(alloc_v1, &opts);
+    let pid_fn = stage1_partition_id_for(&table_v1[&fn_name], &opts);
     assert_ne!(pid_alloc, pid_fn);
 
     let reach: Vec<JsName> = table_v1.keys().cloned().collect();
@@ -2080,9 +2136,23 @@ fn non_offered_item_ignores_unrelated_cgu_interns_and_origins_churn() {
         plan_v1.slices[&pid_alloc].full_key, plan_v2.slices[&pid_alloc].full_key,
         "non-offered synthesized item must ignore unrelated CGU S1/S5 checksum churn"
     );
-    assert_ne!(
+    assert_eq!(
         plan_v1.slices[&pid_fn].full_key, plan_v2.slices[&pid_fn].full_key,
-        "offered JIR-body item must still track CGU S1 Interns checksum"
+        "offered JIR-body item with ThinSummary::types_hash must ignore unrelated CGU S1 string churn"
+    );
+
+    // Mutating a `TypeDescriptor` actually referenced by `sibling_fn` MUST invalidate its key.
+    let table_type_edit = build_cgu("cgu_intern_v1", AllocShimBody::Empty, Some("renamed_unit"));
+    let plan_type_edit = solve_stage1_with_str_prov_mode(
+        &table_type_edit,
+        &reach,
+        &opts,
+        None,
+        StrProvenanceMode::Auto,
+    );
+    assert_ne!(
+        plan_v1.slices[&pid_fn].full_key, plan_type_edit.slices[&pid_fn].full_key,
+        "mutating a referenced TypeDescriptor must invalidate sibling_fn via types_hash"
     );
 
     // Mutating the synthesized descriptor itself MUST invalidate its partition key even before
@@ -2093,6 +2163,7 @@ fn non_offered_item_ignores_unrelated_cgu_interns_and_origins_churn() {
             member: "alloc".to_owned(),
             returns: true,
         },
+        None,
     );
     let plan_v3 =
         solve_stage1_with_str_prov_mode(&table_v3, &reach, &opts, None, StrProvenanceMode::Auto);
@@ -2610,6 +2681,7 @@ fn stage1_precise_fat_str_proves_false_on_non_str_sink_and_caches_hint() {
             bigint_prefix: None,
             cgu_map: &cgu,
             cache: Some(&cache),
+            ram_caches: None,
         },
         StrProvenanceMode::Auto,
         &cold_runner,
@@ -2641,6 +2713,7 @@ fn stage1_precise_fat_str_proves_false_on_non_str_sink_and_caches_hint() {
             bigint_prefix: None,
             cgu_map: &cgu,
             cache: Some(&cache),
+            ram_caches: None,
         },
         StrProvenanceMode::Auto,
         &warm_runner,
@@ -2870,6 +2943,7 @@ fn stage1_precise_fat_str_proves_false_on_non_str_sink_and_caches_hint() {
             bigint_prefix: None,
             cgu_map: &cgu,
             cache: Some(&cache),
+            ram_caches: None,
         },
         StrProvenanceMode::Auto,
         &leak_runner_v1,
@@ -2901,6 +2975,7 @@ fn stage1_precise_fat_str_proves_false_on_non_str_sink_and_caches_hint() {
             bigint_prefix: None,
             cgu_map: &cgu,
             cache: Some(&cache),
+            ram_caches: None,
         },
         StrProvenanceMode::Auto,
         &leak_runner_warm,
@@ -2933,6 +3008,7 @@ fn stage1_precise_fat_str_proves_false_on_non_str_sink_and_caches_hint() {
             bigint_prefix: None,
             cgu_map: &cgu,
             cache: Some(&cache),
+            ram_caches: None,
         },
         StrProvenanceMode::Auto,
         &leak_runner_v2,
@@ -3291,8 +3367,8 @@ fn stage1_repr_facts_cache_hits_without_decode_and_isolates_unrelated_partition_
 
     // Cold Stage 1: decodes both partitions, populates `repr/` cache, solves all 5 repr kinds.
     let (mut cold_table, reach) = load_lazy_table(&[&repr_bytes, &other_v1]);
-    let pid_repr = partition_id_for(&cold_table["repr_worker$h1"]);
-    let pid_other = partition_id_for(&cold_table["other_fn"]);
+    let pid_repr = stage1_partition_id_for(&cold_table["repr_worker$h1"], &opts);
+    let pid_other = stage1_partition_id_for(&cold_table["other_fn"], &opts);
     let cold_plan = solve_stage1_full_for_test(
         &mut cold_table,
         Stage1RunInput {
@@ -3302,6 +3378,7 @@ fn stage1_repr_facts_cache_hits_without_decode_and_isolates_unrelated_partition_
             bigint_prefix: None,
             cgu_map: &cgu,
             cache: Some(&cache),
+            ram_caches: None,
         },
         StrProvenanceMode::Auto,
         &runner,
@@ -3336,6 +3413,7 @@ fn stage1_repr_facts_cache_hits_without_decode_and_isolates_unrelated_partition_
             bigint_prefix: None,
             cgu_map: &cgu,
             cache: Some(&cache),
+            ram_caches: None,
         },
         StrProvenanceMode::Auto,
         &runner,
@@ -3374,6 +3452,7 @@ fn stage1_repr_facts_cache_hits_without_decode_and_isolates_unrelated_partition_
             bigint_prefix: None,
             cgu_map: &cgu,
             cache: Some(&cache),
+            ram_caches: None,
         },
         StrProvenanceMode::Auto,
         &runner,
@@ -3416,7 +3495,7 @@ fn inline_import_exposes_transitive_callees_out_of_local_only() {
         b"private_a",
         Some(base_thin(500)),
     );
-    let mut inner_thin = base_thin(3_000);
+    let mut inner_thin = base_thin(5_000);
     fn_thin_mut(&mut inner_thin).call_edges.push(ThinCallEdge {
         callee: JsName::new("private_a".to_owned()),
         in_loop: false,
@@ -3471,15 +3550,15 @@ fn inline_import_exposes_transitive_callees_out_of_local_only() {
         chunk: None,
     };
 
-    let pid_a = partition::partition_id_for(&wrapper_a);
-    let pid_b = partition::partition_id_for(&caller_b);
+    let opts = Opts::for_profile(Profile::ReleaseSpeed);
+    let pid_a = stage1_partition_id_for(&wrapper_a, &opts);
+    let pid_b = stage1_partition_id_for(&caller_b, &opts);
     assert_ne!(pid_a, pid_b);
 
     for item in [private_a, inner_a, wrapper_a, caller_b] {
         table.insert(item.name.clone(), item);
     }
     let reachable: Vec<JsName> = table.keys().cloned().collect();
-    let opts = Opts::for_profile(Profile::ReleaseFast);
     let plan =
         solve_stage1_with_str_prov_mode(&table, &reachable, &opts, None, StrProvenanceMode::Auto);
 
@@ -3604,7 +3683,7 @@ fn stage1_oversized_partition_sub_splits_deterministically_and_preserves_small_p
         table.insert(JsName::new(name), item);
     }
 
-    let opts = Opts::for_profile(Profile::ReleaseFast);
+    let opts = Opts::for_profile(Profile::ReleaseSpeed);
     let plan_a = solve_stage1_summary_only_with_str_prov_mode_and_cgu(
         &table,
         &reachable,
@@ -3637,10 +3716,9 @@ fn stage1_oversized_partition_sub_splits_deterministically_and_preserves_small_p
         "small CGU partition must not be split"
     );
     assert_eq!(small_parts[0].1.len(), 10);
-    assert_ne!(
-        small_parts[0].0.bucket & 0x8000_0000,
-        0,
-        "small CGU partition must keep its original CGU bucket bit 31"
+    assert_eq!(
+        small_parts[0].0.bucket, 0,
+        "small crate partition under ReleaseSpeed must coalesce to bucket 0"
     );
 
     let big_parts: Vec<(&PartitionId, &Vec<JsName>)> = plan_a
@@ -3686,7 +3764,8 @@ fn stage1_oversized_partition_sub_splits_deterministically_and_preserves_small_p
     // Verify `witness_funcs_to_thin_partitions` resolves items in sub-split partitions via
     // actual `part_ids` + `item_part` + `reach_index` (not pre-split `partition_id_for_with_cgu`).
     let (entries, reach_index, _) = build_reachable_index(&table, &reachable);
-    let (part_ids, part_items, item_part) = partition_dense_entries(&entries, &cgu);
+    let (part_ids, part_items, item_part) =
+        partition_dense_entries(&entries, &opts, &CguPartitionMap::default());
     let part_keys = compute_all_part_strprov_keys(&entries, &part_ids, &part_items, &opts);
     let part_key_map: BTreeMap<(String, u32), ContentKey> = part_ids
         .iter()
@@ -3714,6 +3793,140 @@ fn stage1_oversized_partition_sub_splits_deterministically_and_preserves_small_p
         thin_witness,
         vec![(expected_pid.crate_name, expected_pid.bucket, expected_key)]
     );
+}
+
+#[test]
+fn crate_coalesced_preserves_cgu_partitions_for_single_object_crate_even_with_generated_shim() {
+    use std::sync::Arc;
+
+    let make_dummy_object = |tag: &str| -> Arc<Object> {
+        let mut interns = Interns::new();
+        interns.intern_str(tag);
+        let bytes = mires_object::item::write_object(
+            &[],
+            tag,
+            &mires_object::item::ObjectIdentity::default(),
+            interns,
+            &BTreeMap::new(),
+        );
+        Arc::new(
+            mires_object::object::read(&bytes)
+                .expect("read dummy object")
+                .expect("valid dummy object")
+                .object,
+        )
+    };
+
+    let obj_cgu0 = make_dummy_object("solo_cgu0");
+    let obj_cgu1 = make_dummy_object("solo_cgu1");
+    let obj_dep = make_dummy_object("dep_cgu0");
+
+    let mut cgu = CguPartitionMap::default();
+    cgu.register_object("prog.solo.deadbeef-cgu.0.rcgu.o", &obj_cgu0);
+    cgu.register_object("prog.solo.deadbeef-cgu.1.rcgu.o", &obj_cgu1);
+    cgu.register_object("libdep.rlib(dep.cafebabe-cgu.0.rcgu.o)", &obj_dep);
+
+    let attach_obj = |item: &mut LinkItem, obj: &Arc<Object>| {
+        if let LinkJir::SummaryOnly { summary, .. } = &item.jir {
+            item.jir = LinkJir::Encoded {
+                summary: summary.clone(),
+                object: Arc::clone(obj),
+                linked_interns: None,
+            };
+        }
+    };
+
+    let mut fn_a = fn_item(
+        "fn_a",
+        "solo",
+        "solo::fn_a",
+        &[],
+        b"fn_a",
+        Some(base_thin(16)),
+    );
+    attach_obj(&mut fn_a, &obj_cgu0);
+    let mut fn_b = fn_item(
+        "fn_b",
+        "solo",
+        "solo::fn_b",
+        &[],
+        b"fn_b",
+        Some(base_thin(16)),
+    );
+    attach_obj(&mut fn_b, &obj_cgu1);
+    // Synthesized ESM shim import (`crate_name = "generated"`, `LinkJir::Synthesized` -> no object).
+    let shim_item = LinkItem {
+        name: JsName::new("__rt".to_owned()),
+        kind: ItemKind::Import,
+        js: "import * as __rt from './shim.mjs';".to_owned(),
+        refs: BTreeSet::new(),
+        zombies: Vec::new(),
+        linkage: Linkage::fixed(JsName::new("__rt".to_owned())),
+        debug_path: "./shim.mjs".to_owned(),
+        crate_name: "generated".to_owned(),
+        synthesized: None,
+        map: ItemMap::default(),
+        dts: None,
+        optimization: Default::default(),
+        allocator_provider: Default::default(),
+        jir: LinkJir::Synthesized,
+    };
+
+    let opts = Opts::for_profile(Profile::ReleaseSpeed);
+
+    // Case 1: Single object-backed crate (`solo`) + synthetic `"generated"` shim import ->
+    // splits `solo` by CGU (2 CGU partitions + 1 `"generated"` partition).
+    let mut single_table = BTreeMap::new();
+    single_table.insert(fn_a.name.clone(), fn_a);
+    single_table.insert(fn_b.name.clone(), fn_b);
+    single_table.insert(shim_item.name.clone(), shim_item);
+    let single_reach: Vec<JsName> = single_table.keys().cloned().collect();
+    let (single_entries, _, _) = build_reachable_index(&single_table, &single_reach);
+    let (single_parts, _, _) = partition_dense_entries(&single_entries, &opts, &cgu);
+    let solo_parts: Vec<&PartitionId> = single_parts
+        .iter()
+        .filter(|pid| pid.crate_name == "solo")
+        .collect();
+    assert_eq!(
+        solo_parts.len(),
+        2,
+        "standalone single-crate program with 2 CGUs must preserve both CGU partitions even alongside synthetic `generated` items: {single_parts:?}"
+    );
+    assert!(
+        solo_parts.iter().all(|pid| (pid.bucket & 0x8000_0000) != 0),
+        "single-crate CGU fallback must emit bit-31 CGU buckets: {solo_parts:?}"
+    );
+    assert!(
+        single_parts.iter().any(|pid| pid.crate_name == "generated"),
+        "synthetic `generated` partition must be preserved: {single_parts:?}"
+    );
+
+    // Case 2: Multi-crate program (`solo` + `dep` object-backed crates) -> stays `CrateCoalesced`
+    // (1 coalesced bucket-0 partition per object-backed crate, regardless of CGU count).
+    let mut dep_fn = fn_item(
+        "dep_fn",
+        "dep",
+        "dep::dep_fn",
+        &[],
+        b"dep_fn",
+        Some(base_thin(16)),
+    );
+    attach_obj(&mut dep_fn, &obj_dep);
+    let mut multi_table = single_table;
+    multi_table.insert(dep_fn.name.clone(), dep_fn);
+    let multi_reach: Vec<JsName> = multi_table.keys().cloned().collect();
+    let (multi_entries, _, _) = build_reachable_index(&multi_table, &multi_reach);
+    let (multi_parts, _, _) = partition_dense_entries(&multi_entries, &opts, &cgu);
+    let multi_solo: Vec<&PartitionId> = multi_parts
+        .iter()
+        .filter(|pid| pid.crate_name == "solo")
+        .collect();
+    assert_eq!(
+        multi_solo.len(),
+        1,
+        "multi-crate program must stay CrateCoalesced for `solo`: {multi_parts:?}"
+    );
+    assert_eq!(multi_solo[0].bucket, 0);
 }
 
 #[test]
@@ -4049,8 +4262,8 @@ fn stage1_heap_facts_solves_exact_heap_plan_caches_warm_and_isolates_unrelated_b
     for item in cold_table.values_mut() {
         item.allocator_provider = AllocatorProvider::Default;
     }
-    let pid_clean = partition_id_for(&cold_table["clean_fn"]);
-    let pid_other = partition_id_for(&cold_table["other_bar"]);
+    let pid_clean = stage1_partition_id_for(&cold_table["clean_fn"], &opts);
+    let pid_other = stage1_partition_id_for(&cold_table["other_bar"], &opts);
     let cold_plan = solve_stage1_full_for_test(
         &mut cold_table,
         Stage1RunInput {
@@ -4060,6 +4273,7 @@ fn stage1_heap_facts_solves_exact_heap_plan_caches_warm_and_isolates_unrelated_b
             bigint_prefix: None,
             cgu_map: &cgu,
             cache: Some(&cache),
+            ram_caches: None,
         },
         StrProvenanceMode::Auto,
         &runner,
@@ -4095,6 +4309,7 @@ fn stage1_heap_facts_solves_exact_heap_plan_caches_warm_and_isolates_unrelated_b
             bigint_prefix: None,
             cgu_map: &cgu,
             cache: Some(&cache),
+            ram_caches: None,
         },
         StrProvenanceMode::Auto,
         &runner,
@@ -4126,6 +4341,7 @@ fn stage1_heap_facts_solves_exact_heap_plan_caches_warm_and_isolates_unrelated_b
             bigint_prefix: None,
             cgu_map: &cgu,
             cache: Some(&cache),
+            ram_caches: None,
         },
         StrProvenanceMode::Auto,
         &runner,
@@ -4495,6 +4711,7 @@ fn stage1_fat_decoupled_relative_str_offset_caches_state_hint_and_keeps_native_s
             bigint_prefix: None,
             cgu_map: &cgu,
             cache: Some(&cache),
+            ram_caches: None,
         },
         StrProvenanceMode::Auto,
         &cold_runner,
@@ -4531,6 +4748,7 @@ fn stage1_fat_decoupled_relative_str_offset_caches_state_hint_and_keeps_native_s
             bigint_prefix: None,
             cgu_map: &cgu,
             cache: None,
+            ram_caches: None,
         },
         StrProvenanceMode::Auto,
         &fast_runner,
@@ -4557,6 +4775,7 @@ fn stage1_fat_decoupled_relative_str_offset_caches_state_hint_and_keeps_native_s
             bigint_prefix: None,
             cgu_map: &cgu,
             cache: Some(&cache),
+            ram_caches: None,
         },
         StrProvenanceMode::Auto,
         &warm_runner,
@@ -4595,7 +4814,8 @@ fn transitive_cross_partition_sole_caller_chain_imports_and_hashes_full_key() {
         Some(a_thin),
     );
     a.linkage = Linkage::exported(a.name.clone());
-    let pid_a = partition_id_for(&a);
+    let opts = Opts::for_profile(Profile::ReleaseSize);
+    let pid_a = stage1_partition_id_for(&a, &opts);
 
     let mut b_thin = base_thin(900);
     fn_thin_mut(&mut b_thin).call_edges.push(edge("fn_c"));
@@ -4633,7 +4853,6 @@ fn transitive_cross_partition_sole_caller_chain_imports_and_hashes_full_key() {
         base_table.insert(item.name.clone(), item);
     }
     let base_reach: Vec<JsName> = base_table.keys().cloned().collect();
-    let opts = Opts::for_profile(Profile::ReleaseSize);
 
     let base_plan = solve_stage1_with_str_prov_mode(
         &base_table,
@@ -4815,13 +5034,59 @@ fn whole_program_b1_active_enables_for_bounded_release_size_and_speed_profiles()
             bigint_prefix: None,
             cgu_map: &cgu,
             cache: None,
+            ram_caches: None,
         },
         StrProvenanceMode::Auto,
         &runner,
     );
     assert!(
         !fast_plan.b1_plan.is_whole_program(),
-        "ReleaseFast must ALWAYS stay in PartitionOnly selective incremental mode"
+        "ReleaseFast without React imports must stay in PartitionOnly selective incremental mode"
+    );
+
+    // Adding a reachable React runtime import admits `ReleaseFast` to bounded `WholeProgram` B1
+    // (with `CrateCoalesced` bucketing) so `opt::react_memo` keeps full memoization parity.
+    let mut react_table = table.clone();
+    let react_import = LinkItem {
+        name: JsName::new("__react_c".to_owned()),
+        kind: ItemKind::Import,
+        js: "import { c as __react_c } from 'react/compiler-runtime';".to_owned(),
+        refs: BTreeSet::new(),
+        zombies: Vec::new(),
+        linkage: Linkage::fixed(JsName::new("__react_c".to_owned())),
+        debug_path: "react/compiler-runtime".to_owned(),
+        crate_name: "crate_crypto".to_owned(),
+        synthesized: None,
+        map: ItemMap::default(),
+        dts: None,
+        optimization: Default::default(),
+        allocator_provider: Default::default(),
+        jir: LinkJir::Synthesized,
+    };
+    react_table.insert(react_import.name.clone(), react_import);
+    let react_reach: Vec<JsName> = react_table.keys().cloned().collect();
+    let fast_react_plan = solve_stage1_full_for_test(
+        &mut react_table,
+        Stage1RunInput {
+            dcx: &dcx,
+            reachable: &react_reach,
+            opts: &Opts::for_profile(Profile::ReleaseFast),
+            bigint_prefix: None,
+            cgu_map: &cgu,
+            cache: None,
+            ram_caches: None,
+        },
+        StrProvenanceMode::Auto,
+        &runner,
+    );
+    assert!(
+        fast_react_plan.b1_plan.is_whole_program(),
+        "ReleaseFast with React runtime imports must enter bounded WholeProgram B1 for react_memo"
+    );
+    assert_eq!(
+        fast_react_plan.partitions.len(),
+        1,
+        "ReleaseFast React build must coalesce crate partitions under WholeProgram B1"
     );
     assert_ne!(
         thin_lto_opts_hash(&Opts::for_profile(Profile::ReleaseFast)),
@@ -4838,6 +5103,7 @@ fn whole_program_b1_active_enables_for_bounded_release_size_and_speed_profiles()
             bigint_prefix: None,
             cgu_map: &cgu,
             cache: None,
+            ram_caches: None,
         },
         StrProvenanceMode::Auto,
         &runner,
@@ -4859,6 +5125,7 @@ fn whole_program_b1_active_enables_for_bounded_release_size_and_speed_profiles()
             bigint_prefix: None,
             cgu_map: &cgu,
             cache: None,
+            ram_caches: None,
         },
         StrProvenanceMode::Auto,
         &runner,
@@ -4877,6 +5144,7 @@ fn whole_program_b1_active_enables_for_bounded_release_size_and_speed_profiles()
             bigint_prefix: None,
             cgu_map: &cgu,
             cache: None,
+            ram_caches: None,
         },
         StrProvenanceMode::Auto,
         &runner,
@@ -4909,8 +5177,9 @@ fn stage1_cha_preserves_across_esm_import_and_release_speed_propagates_pic_targe
         b"virt_caller",
         Some(virt_caller_thin),
     );
+    let speed_opts = Opts::for_profile(Profile::ReleaseSpeed);
     virt_caller.linkage = Linkage::exported(virt_caller.name.clone());
-    let pid_caller = partition_id_for(&virt_caller);
+    let pid_caller = stage1_partition_id_for(&virt_caller, &speed_opts);
 
     // Separate partition containing ONLY a dynamic drop glue (no `HAS_INDIRECT_OR_VIRTUAL_CALL`).
     let mut dyn_drop_thin = base_thin(48);
@@ -4924,7 +5193,7 @@ fn stage1_cha_preserves_across_esm_import_and_release_speed_propagates_pic_targe
         Some(dyn_drop_thin),
     );
     dyn_drop_caller.linkage = Linkage::exported(dyn_drop_caller.name.clone());
-    let pid_dropper = partition_id_for(&dyn_drop_caller);
+    let pid_dropper = stage1_partition_id_for(&dyn_drop_caller, &speed_opts);
 
     // Unrelated JS ESM `ItemKind::Import` (no ThinSummary): MUST NOT wipe CHA!
     let mut import_item = LinkItem {
@@ -5132,8 +5401,9 @@ fn stage1_imports_small_cross_partition_drop_glues_via_refs_and_transitive_hops(
         b"caller_a",
         Some(base_thin(80)),
     );
+    let speed_opts = Opts::for_profile(Profile::ReleaseSpeed);
     caller_a.linkage = Linkage::exported(caller_a.name.clone());
-    let pid_a = partition_id_for(&caller_a);
+    let pid_a = stage1_partition_id_for(&caller_a, &speed_opts);
     table.insert(caller_a.name.clone(), caller_a);
 
     // Vtable living in Partition A referencing `dg_vtable_only` via `refs`: a vtable is not a
@@ -5147,7 +5417,7 @@ fn stage1_imports_small_cross_partition_drop_glues_via_refs_and_transitive_hops(
         &[],
         &["dg_vtable_only"],
     );
-    assert_eq!(partition_id_for(&vt_in_a), pid_a);
+    assert_eq!(stage1_partition_id_for(&vt_in_a, &speed_opts), pid_a);
     table.insert(vt_in_a.name.clone(), vt_in_a);
 
     // Partition B (`crate_b`): `dg_guard` (400 B, HAS_CLEANUP, drop_glue_ty = Some) references
@@ -5303,7 +5573,7 @@ fn stage1_cha_collects_wide_trait_without_overflow_and_skips_blind_pic_imports()
         Some(caller_thin),
     );
     caller.linkage = Linkage::exported(caller.name.clone());
-    let pid_caller = partition_id_for(&caller);
+    let pid_caller = stage1_partition_id_for(&caller, &Opts::for_profile(Profile::ReleaseSpeed));
 
     let mut table: BTreeMap<JsName, LinkItem> = BTreeMap::new();
     table.insert(caller.name.clone(), caller);
@@ -5715,4 +5985,2367 @@ fn weak_getrandom_stub_preserves_thin_summary_and_cha_completeness() {
     );
     assert!(bad_plan.any_missing_summary());
     assert!(bad_plan.cha_targets.is_empty());
+}
+
+#[test]
+fn release_fast_uses_32_stable_buckets_while_release_speed_and_size_coalesce_crate_cgus() {
+    let opts_fast = Opts::for_profile(Profile::ReleaseFast);
+    let opts_speed = Opts::for_profile(Profile::ReleaseSpeed);
+    let opts_size = Opts::for_profile(Profile::ReleaseSize);
+
+    let items: Vec<LinkItem> = (0..64)
+        .map(|i| {
+            let name = format!("leaf_fn_{i}$h{i:x}");
+            fn_item(
+                &name,
+                "leaf_crate",
+                &format!("leaf_crate::mod_{}::f{i}", i % 4),
+                &[],
+                name.as_bytes(),
+                Some(base_thin(64)),
+            )
+        })
+        .collect();
+
+    // `ReleaseFast`: fixed 32 edit-stable item-name hash buckets (bit 31 clear, < 32),
+    // invariant to adding unrelated items.
+    let mut fast_buckets = BTreeSet::new();
+    for item in &items {
+        let pid = stage1_partition_id_for(item, &opts_fast);
+        assert_eq!(pid.crate_name, "leaf_crate");
+        assert!(pid.bucket < 32);
+        assert_eq!(pid.bucket & 0x8000_0000, 0);
+        fast_buckets.insert(pid.bucket);
+    }
+    assert!(
+        fast_buckets.len() > 8,
+        "64 items in ReleaseFast should spread across multiple of the 32 item buckets"
+    );
+
+    // `ReleaseSpeed` and `ReleaseSize`: coalesce all items of `leaf_crate` into bucket 0.
+    for item in &items {
+        let pid_speed = stage1_partition_id_for(item, &opts_speed);
+        let pid_size = stage1_partition_id_for(item, &opts_size);
+        assert_eq!(pid_speed.bucket, 0);
+        assert_eq!(pid_size.bucket, 0);
+    }
+}
+
+fn make_plain_i32_obj(crate_name: &str, sym_name: &str, ret_val: u128) -> Vec<u8> {
+    use mires_object::index_vec::IndexVec;
+    use mires_object::item::{write_object, JirItem, JsItem, JsItemPayload, ObjectIdentity};
+    use mires_object::jir::semantic::{
+        Constant, LocalId, Operand, OperandKind, Place, Rvalue, Statement, StatementKind,
+    };
+    use mires_object::jir::types::IntWidth;
+
+    const USIZE: TypeId = TypeId(2);
+    let mut interns = Interns::new();
+    interns.intern_type(stage1_int_desc(USIZE, false, IntWidth::W32));
+    let debug_path = format!("{crate_name}::ops::{sym_name}");
+    let path = interns.intern_str(&debug_path);
+    let body = Body::Function(FnBody {
+        item: ItemId {
+            definition: DefinitionId {
+                crate_id: 91,
+                local_hash: 1,
+            },
+            instantiation: 1,
+        },
+        locals: IndexVec::from(vec![Local {
+            role: LocalRole::Return,
+            ty: USIZE,
+        }]),
+        blocks: IndexVec::from(vec![BasicBlock {
+            cleanup: false,
+            statements: vec![Statement {
+                kind: StatementKind::Assign {
+                    destination: Place {
+                        local: LocalId(0),
+                        projection: Vec::new(),
+                        ty: USIZE,
+                    },
+                    value: Rvalue::Use(Operand {
+                        kind: OperandKind::Constant(Constant::Scalar {
+                            bits: ret_val,
+                            width: IntWidth::W32,
+                        }),
+                        ty: USIZE,
+                    }),
+                },
+            }],
+            terminator: Terminator::Return,
+        }]),
+        semantic: BodySemantic::Ordinary,
+        signature: Signature {
+            arguments: Vec::new(),
+            result: USIZE,
+            abi: AbiSignature::default(),
+        },
+    });
+    let origins = make_stage1_origins(path, &body);
+    let sym = JsName::new(sym_name.to_owned());
+    let js_item = JsItem::new_jir(
+        sym.clone(),
+        ItemKind::Fn,
+        BTreeSet::new(),
+        Vec::new(),
+        Linkage::exported(sym),
+        debug_path,
+        JsItemPayload::encoded(JirItem { body, origins }),
+    );
+    write_object(
+        &[js_item],
+        crate_name,
+        &ObjectIdentity::default(),
+        interns,
+        &BTreeMap::new(),
+    )
+}
+
+fn make_str_expose_obj(crate_name: &str, sym_name: &str) -> Vec<u8> {
+    use mires_object::index_vec::IndexVec;
+    use mires_object::item::{write_object, JirItem, JsItem, JsItemPayload, ObjectIdentity};
+    use mires_object::jir::semantic::{
+        CastKind, LocalId, Operand, OperandKind, Place, Rvalue, Statement, StatementKind,
+    };
+    use mires_object::jir::types::{
+        IntWidth, JsFacts, JsShape, LayoutFacts, PointerForm, TypeDescriptor, TypeKind,
+    };
+
+    const U8: TypeId = TypeId(1);
+    const USIZE: TypeId = TypeId(2);
+    const PTR_U8: TypeId = TypeId(3);
+    const STR: TypeId = TypeId(4);
+    const REF_STR: TypeId = TypeId(5);
+
+    let mut interns = Interns::new();
+    interns.intern_type(stage1_int_desc(U8, false, IntWidth::W8));
+    interns.intern_type(stage1_int_desc(USIZE, false, IntWidth::W32));
+    interns.intern_type(stage1_raw_ptr_desc(PTR_U8, U8, PointerForm::Slot));
+    interns.intern_type(TypeDescriptor {
+        id: STR,
+        name: None,
+        kind: TypeKind::Str,
+        layout: LayoutFacts::unsized_layout(0, std::num::NonZeroU64::MIN),
+        js: JsFacts {
+            byte_element: true,
+            ..JsFacts::plain(STR)
+        },
+    });
+    interns.intern_type(TypeDescriptor {
+        id: REF_STR,
+        name: None,
+        kind: TypeKind::Reference {
+            pointee: STR,
+            mutable: false,
+        },
+        layout: LayoutFacts::sized(8, std::num::NonZeroU64::new(4).expect("non-zero")),
+        js: JsFacts {
+            shape: JsShape::Pointer(PointerForm::Str),
+            ..JsFacts::plain(REF_STR)
+        },
+    });
+    let debug_path = format!("{crate_name}::ops::{sym_name}");
+    let path = interns.intern_str(&debug_path);
+    let body = Body::Function(FnBody {
+        item: ItemId {
+            definition: DefinitionId {
+                crate_id: 92,
+                local_hash: 1,
+            },
+            instantiation: 1,
+        },
+        locals: IndexVec::from(vec![
+            Local {
+                role: LocalRole::Return,
+                ty: USIZE,
+            },
+            Local {
+                role: LocalRole::Argument,
+                ty: REF_STR,
+            },
+            Local {
+                role: LocalRole::Temporary,
+                ty: PTR_U8,
+            },
+        ]),
+        blocks: IndexVec::from(vec![BasicBlock {
+            cleanup: false,
+            statements: vec![
+                Statement {
+                    kind: StatementKind::Assign {
+                        destination: Place {
+                            local: LocalId(2),
+                            projection: Vec::new(),
+                            ty: PTR_U8,
+                        },
+                        value: Rvalue::Cast {
+                            kind: CastKind::PtrToPtr,
+                            value: Operand {
+                                kind: OperandKind::Copy(Place {
+                                    local: LocalId(1),
+                                    projection: Vec::new(),
+                                    ty: REF_STR,
+                                }),
+                                ty: REF_STR,
+                            },
+                            result: PTR_U8,
+                        },
+                    },
+                },
+                Statement {
+                    kind: StatementKind::Assign {
+                        destination: Place {
+                            local: LocalId(0),
+                            projection: Vec::new(),
+                            ty: USIZE,
+                        },
+                        value: Rvalue::Cast {
+                            kind: CastKind::PointerExposeProvenance,
+                            value: Operand {
+                                kind: OperandKind::Copy(Place {
+                                    local: LocalId(2),
+                                    projection: Vec::new(),
+                                    ty: PTR_U8,
+                                }),
+                                ty: PTR_U8,
+                            },
+                            result: USIZE,
+                        },
+                    },
+                },
+            ],
+            terminator: Terminator::Return,
+        }]),
+        semantic: BodySemantic::Ordinary,
+        signature: Signature {
+            arguments: vec![REF_STR],
+            result: USIZE,
+            abi: AbiSignature {
+                parameters: 1,
+                spread: None,
+                caller_location: false,
+                inline: InlineHint::None,
+            },
+        },
+    });
+    let origins = make_stage1_origins(path, &body);
+    let sym = JsName::new(sym_name.to_owned());
+    let js_item = JsItem::new_jir(
+        sym.clone(),
+        ItemKind::Fn,
+        BTreeSet::new(),
+        Vec::new(),
+        Linkage::exported(sym),
+        debug_path,
+        JsItemPayload::encoded(JirItem { body, origins }),
+    );
+    write_object(
+        &[js_item],
+        crate_name,
+        &ObjectIdentity::default(),
+        interns,
+        &BTreeMap::new(),
+    )
+}
+
+fn make_fat_decoupled_obj(crate_name: &str, sym_name: &str) -> Vec<u8> {
+    use mires_object::index_vec::IndexVec;
+    use mires_object::item::{write_object, JirItem, JsItem, JsItemPayload, ObjectIdentity};
+    use mires_object::jir::semantic::{
+        BinaryOp, CastKind, LocalId, Operand, OperandKind, Place, Rvalue, Statement, StatementKind,
+    };
+    use mires_object::jir::types::{
+        IntWidth, JsFacts, JsShape, LayoutFacts, PointerForm, TypeDescriptor, TypeKind,
+    };
+
+    const U8: TypeId = TypeId(1);
+    const USIZE: TypeId = TypeId(2);
+    const PTR_U8: TypeId = TypeId(3);
+    const STR: TypeId = TypeId(4);
+    const REF_STR: TypeId = TypeId(5);
+    const SLICE_U8: TypeId = TypeId(6);
+    const REF_SLICE_U8: TypeId = TypeId(7);
+
+    let mut interns = Interns::new();
+    interns.intern_type(stage1_int_desc(U8, false, IntWidth::W8));
+    interns.intern_type(stage1_int_desc(USIZE, false, IntWidth::W32));
+    interns.intern_type(stage1_raw_ptr_desc(PTR_U8, U8, PointerForm::Slot));
+    interns.intern_type(TypeDescriptor {
+        id: STR,
+        name: None,
+        kind: TypeKind::Str,
+        layout: LayoutFacts::unsized_layout(0, std::num::NonZeroU64::MIN),
+        js: JsFacts {
+            byte_element: true,
+            ..JsFacts::plain(STR)
+        },
+    });
+    interns.intern_type(TypeDescriptor {
+        id: REF_STR,
+        name: None,
+        kind: TypeKind::Reference {
+            pointee: STR,
+            mutable: false,
+        },
+        layout: LayoutFacts::sized(8, std::num::NonZeroU64::new(4).expect("non-zero")),
+        js: JsFacts {
+            shape: JsShape::Pointer(PointerForm::Str),
+            ..JsFacts::plain(REF_STR)
+        },
+    });
+    interns.intern_type(TypeDescriptor {
+        id: SLICE_U8,
+        name: None,
+        kind: TypeKind::Slice(U8),
+        layout: LayoutFacts::unsized_layout(0, std::num::NonZeroU64::MIN),
+        js: JsFacts {
+            byte_element: true,
+            ..JsFacts::plain(SLICE_U8)
+        },
+    });
+    interns.intern_type(TypeDescriptor {
+        id: REF_SLICE_U8,
+        name: None,
+        kind: TypeKind::Reference {
+            pointee: SLICE_U8,
+            mutable: false,
+        },
+        layout: LayoutFacts::sized(8, std::num::NonZeroU64::new(4).expect("non-zero")),
+        js: JsFacts {
+            shape: JsShape::Pointer(PointerForm::FatSlice),
+            ..JsFacts::plain(REF_SLICE_U8)
+        },
+    });
+    let debug_path = format!("{crate_name}::span::{sym_name}");
+    let path = interns.intern_str(&debug_path);
+    let cp = |local: u32, ty: TypeId| Operand {
+        kind: OperandKind::Copy(Place {
+            local: LocalId(local),
+            projection: Vec::new(),
+            ty,
+        }),
+        ty,
+    };
+    let pl = |local: u32, ty: TypeId| Place {
+        local: LocalId(local),
+        projection: Vec::new(),
+        ty,
+    };
+    let body = Body::Function(FnBody {
+        item: ItemId {
+            definition: DefinitionId {
+                crate_id: 93,
+                local_hash: 1,
+            },
+            instantiation: 1,
+        },
+        locals: IndexVec::from(vec![
+            Local {
+                role: LocalRole::Return,
+                ty: USIZE,
+            },
+            Local {
+                role: LocalRole::Argument,
+                ty: REF_STR,
+            },
+            Local {
+                role: LocalRole::Argument,
+                ty: REF_STR,
+            },
+            Local {
+                role: LocalRole::Temporary,
+                ty: REF_SLICE_U8,
+            },
+            Local {
+                role: LocalRole::Temporary,
+                ty: REF_SLICE_U8,
+            },
+            Local {
+                role: LocalRole::Temporary,
+                ty: PTR_U8,
+            },
+            Local {
+                role: LocalRole::Temporary,
+                ty: PTR_U8,
+            },
+            Local {
+                role: LocalRole::Temporary,
+                ty: USIZE,
+            },
+            Local {
+                role: LocalRole::Temporary,
+                ty: USIZE,
+            },
+        ]),
+        blocks: IndexVec::from(vec![BasicBlock {
+            cleanup: false,
+            statements: vec![
+                Statement {
+                    kind: StatementKind::Assign {
+                        destination: pl(3, REF_SLICE_U8),
+                        value: Rvalue::Cast {
+                            kind: CastKind::Transmute,
+                            value: cp(1, REF_STR),
+                            result: REF_SLICE_U8,
+                        },
+                    },
+                },
+                Statement {
+                    kind: StatementKind::Assign {
+                        destination: pl(4, REF_SLICE_U8),
+                        value: Rvalue::Cast {
+                            kind: CastKind::Transmute,
+                            value: cp(2, REF_STR),
+                            result: REF_SLICE_U8,
+                        },
+                    },
+                },
+                Statement {
+                    kind: StatementKind::Assign {
+                        destination: pl(5, PTR_U8),
+                        value: Rvalue::Cast {
+                            kind: CastKind::PtrToPtr,
+                            value: cp(3, REF_SLICE_U8),
+                            result: PTR_U8,
+                        },
+                    },
+                },
+                Statement {
+                    kind: StatementKind::Assign {
+                        destination: pl(6, PTR_U8),
+                        value: Rvalue::Cast {
+                            kind: CastKind::PtrToPtr,
+                            value: cp(4, REF_SLICE_U8),
+                            result: PTR_U8,
+                        },
+                    },
+                },
+                Statement {
+                    kind: StatementKind::Assign {
+                        destination: pl(7, USIZE),
+                        value: Rvalue::Cast {
+                            kind: CastKind::PointerExposeProvenance,
+                            value: cp(5, PTR_U8),
+                            result: USIZE,
+                        },
+                    },
+                },
+                Statement {
+                    kind: StatementKind::Assign {
+                        destination: pl(8, USIZE),
+                        value: Rvalue::Cast {
+                            kind: CastKind::PointerExposeProvenance,
+                            value: cp(6, PTR_U8),
+                            result: USIZE,
+                        },
+                    },
+                },
+                Statement {
+                    kind: StatementKind::Assign {
+                        destination: pl(0, USIZE),
+                        value: Rvalue::Binary {
+                            op: BinaryOp::Sub,
+                            left: cp(8, USIZE),
+                            right: cp(7, USIZE),
+                        },
+                    },
+                },
+            ],
+            terminator: Terminator::Return,
+        }]),
+        semantic: BodySemantic::Ordinary,
+        signature: Signature {
+            arguments: vec![REF_STR, REF_STR],
+            result: USIZE,
+            abi: AbiSignature {
+                parameters: 2,
+                spread: None,
+                caller_location: false,
+                inline: InlineHint::None,
+            },
+        },
+    });
+    let origins = make_stage1_origins(path, &body);
+    let sym = JsName::new(sym_name.to_owned());
+    let js_item = JsItem::new_jir(
+        sym.clone(),
+        ItemKind::Fn,
+        BTreeSet::new(),
+        Vec::new(),
+        Linkage::exported(sym),
+        debug_path,
+        JsItemPayload::encoded(JirItem { body, origins }),
+    );
+    write_object(
+        &[js_item],
+        crate_name,
+        &ObjectIdentity::default(),
+        interns,
+        &BTreeMap::new(),
+    )
+}
+
+#[test]
+fn narrow_key_excludes_program_b1_key_while_full_key_tracks_it() {
+    use mires_object::item::AllocatorProvider;
+
+    let opts = Opts::for_profile(Profile::ReleaseSpeed);
+    let dcx = Sink::new();
+    let cgu = CguPartitionMap::default();
+    let runner = CountingStrProvLowerer::new();
+
+    // Two independent crates where `crate_a` has a `NativeString` / `WholeProgramB1` candidate
+    // (`relative_offset` -> `FatDecoupled`, which activates `WholeProgramB1` with `program_b1_key`).
+    let a_bytes = make_fat_decoupled_obj("crate_a", "entry_a");
+    let b_v1 = make_plain_i32_obj("crate_b", "entry_b", 10);
+    let b_v2 = make_plain_i32_obj("crate_b", "entry_b", 99);
+
+    let (mut t1, r1) = load_lazy_table(&[&a_bytes, &b_v1]);
+    for item in t1.values_mut() {
+        item.allocator_provider = AllocatorProvider::Default;
+    }
+    let p1 = solve_stage1_full_for_test(
+        &mut t1,
+        Stage1RunInput {
+            dcx: &dcx,
+            reachable: &r1,
+            opts: &opts,
+            bigint_prefix: None,
+            cgu_map: &cgu,
+            cache: None,
+            ram_caches: None,
+        },
+        StrProvenanceMode::Auto,
+        &runner,
+    );
+    assert!(
+        p1.b1_plan.is_whole_program(),
+        "ReleaseSpeed with FatDecoupled must activate WholeProgramB1 (non-None program_b1_key)"
+    );
+
+    let (mut t2, r2) = load_lazy_table(&[&a_bytes, &b_v2]);
+    for item in t2.values_mut() {
+        item.allocator_provider = AllocatorProvider::Default;
+    }
+    let p2 = solve_stage1_full_for_test(
+        &mut t2,
+        Stage1RunInput {
+            dcx: &dcx,
+            reachable: &r2,
+            opts: &opts,
+            bigint_prefix: None,
+            cgu_map: &cgu,
+            cache: None,
+            ram_caches: None,
+        },
+        StrProvenanceMode::Auto,
+        &runner,
+    );
+
+    let pid_a = PartitionId {
+        crate_name: "crate_a".to_owned(),
+        bucket: 0,
+    };
+    let pid_b = PartitionId {
+        crate_name: "crate_b".to_owned(),
+        bucket: 0,
+    };
+    assert_eq!(
+        p1.slices[&pid_a].narrow_key, p2.slices[&pid_a].narrow_key,
+        "editing unrelated `crate_b` must keep `crate_a`'s narrow_key bit-identical"
+    );
+    assert_ne!(
+        p1.slices[&pid_a].full_key, p2.slices[&pid_a].full_key,
+        "editing `crate_b` in WholeProgramB1 must update `crate_a`'s full_key via program_b1_key"
+    );
+    assert_ne!(
+        p1.slices[&pid_b].narrow_key, p2.slices[&pid_b].narrow_key,
+        "editing `crate_b`'s own body must invalidate its narrow_key"
+    );
+}
+
+#[test]
+fn exact_fat_observed_witness_short_circuits_small_optimized_builds_without_degrading_fat_decoupled(
+) {
+    use mires_object::item::AllocatorProvider;
+
+    let cache_dir = temp_cache_dir("exact_fat_obs_witness");
+    let cache = PartitionCache::new(cache_dir.clone());
+    let opts = Opts::for_profile(Profile::ReleaseSpeed);
+    let dcx = Sink::new();
+    let cgu = CguPartitionMap::default();
+
+    // Part A: `FatObserved` program (`<= MAX_FULL_STRPROV_ITEMS`, optimized `ReleaseSpeed`).
+    let leak_bytes = make_str_expose_obj("crate_leak", "leak_str_addr");
+    let other_v1 = make_plain_i32_obj("crate_other", "other_fn", 1);
+    let other_v2 = make_plain_i32_obj("crate_other", "other_fn", 2);
+
+    let (mut t1, r1) = load_lazy_table(&[&leak_bytes, &other_v1]);
+    for item in t1.values_mut() {
+        item.allocator_provider = AllocatorProvider::Default;
+    }
+    let cold_runner = CountingStrProvLowerer::new();
+    let cold_plan = solve_stage1_full_for_test(
+        &mut t1,
+        Stage1RunInput {
+            dcx: &dcx,
+            reachable: &r1,
+            opts: &opts,
+            bigint_prefix: None,
+            cgu_map: &cgu,
+            cache: Some(&cache),
+            ram_caches: None,
+        },
+        StrProvenanceMode::Auto,
+        &cold_runner,
+    );
+    assert_eq!(cold_plan.str_prov, StrProvState::FatObserved);
+    assert_eq!(cold_runner.counts(), (0, 1));
+
+    // Edit unrelated `crate_other` at DEFAULT `MAX_FULL_STRPROV_ITEMS` (small program!):
+    // exact `FatObserved` witness short-circuits Stage 1b with (0, 0) runner calls and zero
+    // body decode of `leak_str_addr`!
+    let (mut t2, r2) = load_lazy_table(&[&leak_bytes, &other_v2]);
+    for item in t2.values_mut() {
+        item.allocator_provider = AllocatorProvider::Default;
+    }
+    let edit_runner = CountingStrProvLowerer::new();
+    let edit_plan = solve_stage1_full_for_test(
+        &mut t2,
+        Stage1RunInput {
+            dcx: &dcx,
+            reachable: &r2,
+            opts: &opts,
+            bigint_prefix: None,
+            cgu_map: &cgu,
+            cache: Some(&cache),
+            ram_caches: None,
+        },
+        StrProvenanceMode::Auto,
+        &edit_runner,
+    );
+    assert_eq!(edit_plan.str_prov, StrProvState::FatObserved);
+    assert_eq!(
+        edit_runner.counts(),
+        (0, 0),
+        "exact FatObserved witness must short-circuit small optimized builds without running analysis"
+    );
+    assert!(
+        t2["leak_str_addr"].jir.body().is_none(),
+        "witness partition must stay undecoded on unrelated edit"
+    );
+
+    // Part B: `FatDecoupled` program must NOT record a `FatObserved` witness and must NEVER
+    // downgrade to `FatObserved` after an unrelated crate edit!
+    let dec_cache_dir = temp_cache_dir("exact_fat_dec_protected");
+    let dec_cache = PartitionCache::new(dec_cache_dir.clone());
+    let dec_bytes = make_fat_decoupled_obj("crate_dec", "rel_offset");
+
+    let (mut d1, dr1) = load_lazy_table(&[&dec_bytes, &other_v1]);
+    for item in d1.values_mut() {
+        item.allocator_provider = AllocatorProvider::Default;
+    }
+    let dec_cold_runner = CountingStrProvLowerer::new();
+    let dec_cold = solve_stage1_full_for_test(
+        &mut d1,
+        Stage1RunInput {
+            dcx: &dcx,
+            reachable: &dr1,
+            opts: &opts,
+            bigint_prefix: None,
+            cgu_map: &cgu,
+            cache: Some(&dec_cache),
+            ram_caches: None,
+        },
+        StrProvenanceMode::Auto,
+        &dec_cold_runner,
+    );
+    assert_eq!(dec_cold.str_prov, StrProvState::FatDecoupled);
+    assert!(dec_cold.heap.native_string_enabled());
+
+    let (mut d2, dr2) = load_lazy_table(&[&dec_bytes, &other_v2]);
+    for item in d2.values_mut() {
+        item.allocator_provider = AllocatorProvider::Default;
+    }
+    let dec_edit_runner = CountingStrProvLowerer::new();
+    let dec_edit = solve_stage1_full_for_test(
+        &mut d2,
+        Stage1RunInput {
+            dcx: &dcx,
+            reachable: &dr2,
+            opts: &opts,
+            bigint_prefix: None,
+            cgu_map: &cgu,
+            cache: Some(&dec_cache),
+            ram_caches: None,
+        },
+        StrProvenanceMode::Auto,
+        &dec_edit_runner,
+    );
+    assert_eq!(
+        dec_edit.str_prov,
+        StrProvState::FatDecoupled,
+        "FatDecoupled program must never be downgraded to FatObserved by an imprecise witness"
+    );
+    assert!(dec_edit.heap.native_string_enabled());
+
+    std::fs::remove_dir_all(&cache_dir).expect("clean temp cache dir");
+    std::fs::remove_dir_all(&dec_cache_dir).expect("clean temp cache dir");
+}
+
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "constructs 3-crate lazy JIR fixture verifying cold/warm ptr_world parity and filtered import key stability"
+)]
+fn stage1_warm_heap_probe_hydrates_undecoded_fn_ptr_target_and_filters_unimported_siblings() {
+    use mires_object::index_vec::IndexVec;
+    use mires_object::item::{
+        write_object, AllocatorProvider, JirItem, JsItem, JsItemPayload, ObjectIdentity,
+    };
+    use mires_object::jir::semantic::{
+        Call, CallSemantic, Callee, CastKind, Constant, DirectItemRef, LocalId, Operand,
+        OperandKind, Place, Rvalue, Statement, StatementKind, Unwind,
+    };
+    use mires_object::jir::types::{
+        IntWidth, JsFacts, JsShape, LayoutFacts, PointerForm, SigAbi, SigDescriptor,
+        TypeDescriptor, TypeKind,
+    };
+
+    const U32: TypeId = TypeId(1);
+    const FN_DEF_TARGET: TypeId = TypeId(2);
+    const FN_PTR_U32: TypeId = TypeId(3);
+
+    let target_item_id = ItemId {
+        definition: DefinitionId {
+            crate_id: 71,
+            local_hash: 1,
+        },
+        instantiation: 1,
+    };
+    let untouched_item_id = ItemId {
+        definition: DefinitionId {
+            crate_id: 72,
+            local_hash: 2,
+        },
+        instantiation: 1,
+    };
+
+    // Crate 1 (`crate_target`): defines `coerced_target(u32) -> u32`.
+    let target_bytes = {
+        let mut interns = Interns::new();
+        interns.intern_type(stage1_int_desc(U32, false, IntWidth::W32));
+        let path = interns.intern_str("crate_target::coerced_target");
+        let body = Body::Function(FnBody {
+            item: target_item_id,
+            locals: IndexVec::from(vec![
+                Local {
+                    role: LocalRole::Return,
+                    ty: U32,
+                },
+                Local {
+                    role: LocalRole::Argument,
+                    ty: U32,
+                },
+            ]),
+            blocks: IndexVec::from(vec![BasicBlock {
+                cleanup: false,
+                statements: vec![Statement {
+                    kind: StatementKind::Assign {
+                        destination: Place {
+                            local: LocalId(0),
+                            projection: Vec::new(),
+                            ty: U32,
+                        },
+                        value: Rvalue::Use(Operand {
+                            kind: OperandKind::Copy(Place {
+                                local: LocalId(1),
+                                projection: Vec::new(),
+                                ty: U32,
+                            }),
+                            ty: U32,
+                        }),
+                    },
+                }],
+                terminator: Terminator::Return,
+            }]),
+            semantic: BodySemantic::Ordinary,
+            signature: Signature {
+                arguments: vec![U32],
+                result: U32,
+                abi: AbiSignature {
+                    parameters: 1,
+                    spread: None,
+                    caller_location: false,
+                    inline: InlineHint::None,
+                },
+            },
+        });
+        let origins = make_stage1_origins(path, &body);
+        let sym = JsName::new("coerced_target".to_owned());
+        let js_item = JsItem::new_jir(
+            sym,
+            ItemKind::Fn,
+            BTreeSet::new(),
+            Vec::new(),
+            Linkage::internal(),
+            "crate_target::coerced_target".to_owned(),
+            JsItemPayload::encoded(JirItem { body, origins }),
+        );
+        write_object(
+            &[js_item],
+            "crate_target",
+            &ObjectIdentity::default(),
+            interns,
+            &BTreeMap::new(),
+        )
+    };
+
+    // Pick an `untouched_helper` symbol name that hashes into the exact same `ReleaseFast`
+    // bucket as `caller_fn` so we directly exercise un-imported sibling filtering inside one
+    // shared `imp_part`.
+    let caller_bucket = crate::link::partition::stable_item_bucket(
+        "crate_mid",
+        "caller_fn",
+        crate::link::partition::RELEASE_FAST_PARTITION_BUCKETS,
+    );
+    let helper_sym_name: String = (0u32..512)
+        .map(|i| format!("untouched_helper_{i}"))
+        .find(|cand| {
+            crate::link::partition::stable_item_bucket(
+                "crate_mid",
+                cand,
+                crate::link::partition::RELEASE_FAST_PARTITION_BUCKETS,
+            ) == caller_bucket
+        })
+        .expect("pigeonhole guarantees a colliding bucket in 32 slots");
+
+    // Crate 2 (`crate_mid`): holds TWO sibling functions in the same bucket:
+    // - `caller_fn` (edited v1 -> v2) coerces `coerced_target` in `crate_target` to a `FnPtr`.
+    // - `helper_sym_name` (never edited) is the sole function imported by `crate_consumer`.
+    let make_mid_obj = |ret_val: u128| {
+        let mut interns = Interns::new();
+        interns.intern_type(stage1_int_desc(U32, false, IntWidth::W32));
+        let target_sym = interns.intern_str("coerced_target");
+        let sig_u32 = interns.intern_sig(SigDescriptor {
+            inputs: vec![U32],
+            output: U32,
+            abi: SigAbi::Rust,
+            track_caller: false,
+            unwind: false,
+        });
+        interns.intern_type(TypeDescriptor {
+            id: FN_DEF_TARGET,
+            name: None,
+            kind: TypeKind::FnDef {
+                def: target_item_id.definition,
+                sig: sig_u32,
+                instance: Some(DirectItemRef {
+                    item: target_item_id,
+                    link_name: target_sym,
+                }),
+            },
+            layout: LayoutFacts::sized(0, std::num::NonZeroU64::new(1).expect("non-zero")),
+            js: JsFacts::plain(FN_DEF_TARGET),
+        });
+        interns.intern_type(TypeDescriptor {
+            id: FN_PTR_U32,
+            name: None,
+            kind: TypeKind::FnPtr { sig: sig_u32 },
+            layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).expect("non-zero")),
+            js: JsFacts {
+                shape: JsShape::Pointer(PointerForm::Thin),
+                ..JsFacts::plain(FN_PTR_U32)
+            },
+        });
+
+        let caller_path = interns.intern_str("crate_mid::caller_fn");
+        let caller_body = Body::Function(FnBody {
+            item: ItemId {
+                definition: DefinitionId {
+                    crate_id: 72,
+                    local_hash: 1,
+                },
+                instantiation: 1,
+            },
+            locals: IndexVec::from(vec![
+                Local {
+                    role: LocalRole::Return,
+                    ty: U32,
+                },
+                Local {
+                    role: LocalRole::Temporary,
+                    ty: FN_PTR_U32,
+                },
+            ]),
+            blocks: IndexVec::from(vec![BasicBlock {
+                cleanup: false,
+                statements: vec![
+                    Statement {
+                        kind: StatementKind::Assign {
+                            destination: Place {
+                                local: LocalId(1),
+                                projection: Vec::new(),
+                                ty: FN_PTR_U32,
+                            },
+                            value: Rvalue::Cast {
+                                kind: CastKind::PointerCoercion,
+                                value: Operand {
+                                    kind: OperandKind::Constant(Constant::ZeroSized),
+                                    ty: FN_DEF_TARGET,
+                                },
+                                result: FN_PTR_U32,
+                            },
+                        },
+                    },
+                    Statement {
+                        kind: StatementKind::Assign {
+                            destination: Place {
+                                local: LocalId(0),
+                                projection: Vec::new(),
+                                ty: U32,
+                            },
+                            value: Rvalue::Use(Operand {
+                                kind: OperandKind::Constant(Constant::Scalar {
+                                    bits: ret_val,
+                                    width: IntWidth::W32,
+                                }),
+                                ty: U32,
+                            }),
+                        },
+                    },
+                ],
+                terminator: Terminator::Return,
+            }]),
+            semantic: BodySemantic::Ordinary,
+            signature: Signature {
+                arguments: Vec::new(),
+                result: U32,
+                abi: AbiSignature::default(),
+            },
+        });
+        let caller_origins = make_stage1_origins(caller_path, &caller_body);
+        let caller_sym = JsName::new("caller_fn".to_owned());
+        let caller_item = JsItem::new_jir(
+            caller_sym.clone(),
+            ItemKind::Fn,
+            BTreeSet::from([JsName::new("coerced_target".to_owned())]),
+            Vec::new(),
+            Linkage::exported(caller_sym),
+            "crate_mid::caller_fn".to_owned(),
+            JsItemPayload::encoded(JirItem {
+                body: caller_body,
+                origins: caller_origins,
+            }),
+        );
+
+        let helper_debug = format!("crate_mid::{helper_sym_name}");
+        let helper_path = interns.intern_str(&helper_debug);
+        let helper_body = Body::Function(FnBody {
+            item: untouched_item_id,
+            locals: IndexVec::from(vec![Local {
+                role: LocalRole::Return,
+                ty: U32,
+            }]),
+            blocks: IndexVec::from(vec![BasicBlock {
+                cleanup: false,
+                statements: vec![Statement {
+                    kind: StatementKind::Assign {
+                        destination: Place {
+                            local: LocalId(0),
+                            projection: Vec::new(),
+                            ty: U32,
+                        },
+                        value: Rvalue::Use(Operand {
+                            kind: OperandKind::Constant(Constant::Scalar {
+                                bits: 42,
+                                width: IntWidth::W32,
+                            }),
+                            ty: U32,
+                        }),
+                    },
+                }],
+                terminator: Terminator::Return,
+            }]),
+            semantic: BodySemantic::Ordinary,
+            signature: Signature {
+                arguments: Vec::new(),
+                result: U32,
+                abi: AbiSignature::default(),
+            },
+        });
+        let helper_origins = make_stage1_origins(helper_path, &helper_body);
+        let helper_sym = JsName::new(helper_sym_name.clone());
+        let helper_item = JsItem::new_jir(
+            helper_sym,
+            ItemKind::Fn,
+            BTreeSet::new(),
+            Vec::new(),
+            Linkage::internal(),
+            helper_debug,
+            JsItemPayload::encoded(JirItem {
+                body: helper_body,
+                origins: helper_origins,
+            }),
+        );
+
+        write_object(
+            &[caller_item, helper_item],
+            "crate_mid",
+            &ObjectIdentity::default(),
+            interns,
+            &BTreeMap::new(),
+        )
+    };
+
+    // Crate 3 (`crate_consumer`): calls ONLY `helper_sym_name` in `crate_mid`.
+    let consumer_bytes = {
+        let mut interns = Interns::new();
+        interns.intern_type(stage1_int_desc(U32, false, IntWidth::W32));
+        let helper_sym = interns.intern_str(&helper_sym_name);
+        let path = interns.intern_str("crate_consumer::consumer_entry");
+        let body = Body::Function(FnBody {
+            item: ItemId {
+                definition: DefinitionId {
+                    crate_id: 73,
+                    local_hash: 1,
+                },
+                instantiation: 1,
+            },
+            locals: IndexVec::from(vec![Local {
+                role: LocalRole::Return,
+                ty: U32,
+            }]),
+            blocks: IndexVec::from(vec![
+                BasicBlock {
+                    cleanup: false,
+                    statements: Vec::new(),
+                    terminator: Terminator::Call(Call {
+                        callee: Callee::Direct(DirectItemRef {
+                            item: untouched_item_id,
+                            link_name: helper_sym,
+                        }),
+                        semantic: CallSemantic::Ordinary,
+                        arguments: Vec::new(),
+                        destination: Place {
+                            local: LocalId(0),
+                            projection: Vec::new(),
+                            ty: U32,
+                        },
+                        target: Some(mires_object::jir::semantic::BlockId(1)),
+                        unwind: Unwind::Continue,
+                        track_caller: mires_object::jir::origin::CallerLocation::None,
+                    }),
+                },
+                BasicBlock {
+                    cleanup: false,
+                    statements: Vec::new(),
+                    terminator: Terminator::Return,
+                },
+            ]),
+            semantic: BodySemantic::Ordinary,
+            signature: Signature {
+                arguments: Vec::new(),
+                result: U32,
+                abi: AbiSignature::default(),
+            },
+        });
+        let origins = make_stage1_origins(path, &body);
+        let sym = JsName::new("consumer_entry".to_owned());
+        let js_item = JsItem::new_jir(
+            sym.clone(),
+            ItemKind::Fn,
+            BTreeSet::from([JsName::new(helper_sym_name.clone())]),
+            Vec::new(),
+            Linkage::exported(sym),
+            "crate_consumer::consumer_entry".to_owned(),
+            JsItemPayload::encoded(JirItem { body, origins }),
+        );
+        write_object(
+            &[js_item],
+            "crate_consumer",
+            &ObjectIdentity::default(),
+            interns,
+            &BTreeMap::new(),
+        )
+    };
+
+    let mid_v1 = make_mid_obj(10);
+    let mid_v2 = make_mid_obj(99);
+    let cache_dir = temp_cache_dir("warm_fnptr_parity");
+    let cache = PartitionCache::new(cache_dir.clone());
+    let opts = Opts::for_profile(Profile::ReleaseFast);
+    let cgu = CguPartitionMap::default();
+    let dcx = Sink::new();
+    let runner = CountingStrProvLowerer::new();
+
+    // 1. Cold v1 populates `repr`/`heap`/`ecast` caches for all 3 crates.
+    let (mut t_cold_v1, r_cold_v1) = load_lazy_table(&[&target_bytes, &mid_v1, &consumer_bytes]);
+    for item in t_cold_v1.values_mut() {
+        item.allocator_provider = AllocatorProvider::Default;
+    }
+    let cold_v1 = solve_stage1_full_for_test(
+        &mut t_cold_v1,
+        Stage1RunInput {
+            dcx: &dcx,
+            reachable: &r_cold_v1,
+            opts: &opts,
+            bigint_prefix: None,
+            cgu_map: &cgu,
+            cache: Some(&cache),
+            ram_caches: None,
+        },
+        StrProvenanceMode::Auto,
+        &runner,
+    );
+
+    // 2. Warm v2: `crate_target` and `crate_consumer` HIT Stage 1 caches (`LinkJir::Encoded`);
+    //    `crate_mid` MISSES and MUST hydrate `coerced_target` before `scan_partition_heap_facts`.
+    let (mut t_warm_v2, r_warm_v2) = load_lazy_table(&[&target_bytes, &mid_v2, &consumer_bytes]);
+    for item in t_warm_v2.values_mut() {
+        item.allocator_provider = AllocatorProvider::Default;
+    }
+    let warm_v2 = solve_stage1_full_for_test(
+        &mut t_warm_v2,
+        Stage1RunInput {
+            dcx: &dcx,
+            reachable: &r_warm_v2,
+            opts: &opts,
+            bigint_prefix: None,
+            cgu_map: &cgu,
+            cache: Some(&cache),
+            ram_caches: None,
+        },
+        StrProvenanceMode::Auto,
+        &runner,
+    );
+
+    // 3. Fresh Cold v2 (no cache): all 3 crates fully decoded.
+    let (mut t_cold_v2, r_cold_v2) = load_lazy_table(&[&target_bytes, &mid_v2, &consumer_bytes]);
+    for item in t_cold_v2.values_mut() {
+        item.allocator_provider = AllocatorProvider::Default;
+    }
+    let cold_v2 = solve_stage1_full_for_test(
+        &mut t_cold_v2,
+        Stage1RunInput {
+            dcx: &dcx,
+            reachable: &r_cold_v2,
+            opts: &opts,
+            bigint_prefix: None,
+            cgu_map: &cgu,
+            cache: None,
+            ram_caches: None,
+        },
+        StrProvenanceMode::Auto,
+        &runner,
+    );
+
+    let pid_mid = cold_v1
+        .partitions
+        .iter()
+        .find_map(|(pid, items)| {
+            items
+                .iter()
+                .any(|n| n.as_str() == "caller_fn")
+                .then(|| pid.clone())
+        })
+        .expect("caller_fn partition must exist");
+    let pid_consumer = cold_v1
+        .partitions
+        .iter()
+        .find_map(|(pid, items)| {
+            items
+                .iter()
+                .any(|n| n.as_str() == "consumer_entry")
+                .then(|| pid.clone())
+        })
+        .expect("consumer_entry partition must exist");
+    assert!(
+        cold_v1.partitions[&pid_mid]
+            .iter()
+            .any(|n| n.as_str() == helper_sym_name.as_str()),
+        "caller_fn and untouched_helper must share the same crate_mid partition"
+    );
+    assert_eq!(
+        warm_v2.slices[&pid_mid].full_key, cold_v2.slices[&pid_mid].full_key,
+        "warm Stage 1c must hydrate undecoded external fn-ptr targets to match cold full_key bit-for-bit"
+    );
+    assert_eq!(
+        warm_v2.slices[&pid_consumer].full_key, cold_v2.slices[&pid_consumer].full_key,
+        "warm and cold consumer full_key must be bit-identical"
+    );
+    assert_eq!(
+        warm_v2.slices[&pid_consumer].full_key, cold_v1.slices[&pid_consumer].full_key,
+        "editing an un-imported sibling function in crate_mid must NOT invalidate crate_consumer's full_key"
+    );
+
+    std::fs::remove_dir_all(&cache_dir).expect("clean temp cache dir");
+}
+
+#[test]
+fn stage1_strprov_ram_snapshot_verifies_leaf_edit_and_fails_closed_on_demand_change() {
+    use mires_object::item::AllocatorProvider;
+
+    let ram = crate::daemon::LinkCaches::new();
+    let opts = Opts::for_profile(Profile::ReleaseFast);
+    let dcx = Sink::new();
+    let cgu = CguPartitionMap::default();
+    let cache_dir = temp_cache_dir("strprov_ram_snap");
+    let cache = PartitionCache::new(cache_dir.clone());
+
+    let dec_bytes = make_fat_decoupled_obj("crate_dec", "rel_offset");
+    let other_v1 = make_plain_i32_obj("crate_other", "other_fn", 1);
+    let other_v2 = make_plain_i32_obj("crate_other", "other_fn", 2);
+    let other_leak = make_str_expose_obj("crate_other", "other_fn");
+
+    // 1. Cold run populates `ram.str_prov_snapshots` and disk `repr`/`heap`/`ecast` caches.
+    let (mut t1, r1) = load_lazy_table(&[&dec_bytes, &other_v1]);
+    for item in t1.values_mut() {
+        item.allocator_provider = AllocatorProvider::Default;
+    }
+    let cold_runner = CountingStrProvLowerer::new();
+    let p1 = solve_stage1_full_for_test(
+        &mut t1,
+        Stage1RunInput {
+            dcx: &dcx,
+            reachable: &r1,
+            opts: &opts,
+            bigint_prefix: None,
+            cgu_map: &cgu,
+            cache: Some(&cache),
+            ram_caches: Some(&ram),
+        },
+        StrProvenanceMode::Auto,
+        &cold_runner,
+    );
+    assert_eq!(p1.str_prov, StrProvState::FatDecoupled);
+    assert!(
+        t1["rel_offset"].jir.body().is_some(),
+        "cold run must decode rel_offset to prove FatDecoupled"
+    );
+    assert_eq!(ram.str_prov_snapshots.len(), 1);
+
+    // 2. Warm 1-line edit (`other_v1 -> other_v2`): clear `pre_abi_fns` so only `str_prov_snapshots`
+    //    can avoid decoding `rel_offset`; Stage 1b MUST verify ONLY `other_fn` against the RAM
+    //    snapshot and leave `rel_offset` completely undecoded!
+    ram.pre_abi_fns.clear();
+    let (mut t2, r2) = load_lazy_table(&[&dec_bytes, &other_v2]);
+    for item in t2.values_mut() {
+        item.allocator_provider = AllocatorProvider::Default;
+    }
+    let inc_runner = CountingStrProvLowerer::new();
+    let p2 = solve_stage1_full_for_test(
+        &mut t2,
+        Stage1RunInput {
+            dcx: &dcx,
+            reachable: &r2,
+            opts: &opts,
+            bigint_prefix: None,
+            cgu_map: &cgu,
+            cache: Some(&cache),
+            ram_caches: Some(&ram),
+        },
+        StrProvenanceMode::Auto,
+        &inc_runner,
+    );
+    assert_eq!(p2.str_prov, StrProvState::FatDecoupled);
+    assert!(p2.heap.native_string_enabled());
+    assert!(
+        !t2["rel_offset"].jir.has_body_or_header(),
+        "incremental StrProvSnapshot verification must leave unchanged rel_offset undecoded"
+    );
+
+    // 3. Demand-changing edit (`other_fn` now exposes `&str` provenance): snapshot verification
+    //    MUST fail closed, fall back to full decoding & analysis, and upgrade to `FatObserved`!
+    ram.pre_abi_fns.clear();
+    let (mut t3, r3) = load_lazy_table(&[&dec_bytes, &other_leak]);
+    for item in t3.values_mut() {
+        item.allocator_provider = AllocatorProvider::Default;
+    }
+    let fail_closed_runner = CountingStrProvLowerer::new();
+    let p3 = solve_stage1_full_for_test(
+        &mut t3,
+        Stage1RunInput {
+            dcx: &dcx,
+            reachable: &r3,
+            opts: &opts,
+            bigint_prefix: None,
+            cgu_map: &cgu,
+            cache: Some(&cache),
+            ram_caches: Some(&ram),
+        },
+        StrProvenanceMode::Auto,
+        &fail_closed_runner,
+    );
+    assert_eq!(
+        p3.str_prov,
+        StrProvState::FatObserved,
+        "demand-changing edit must fail closed out of RAM snapshot and upgrade to FatObserved"
+    );
+    assert!(
+        t3["rel_offset"].jir.body().is_some(),
+        "fail-closed snapshot fallback must decode full program to re-run exact str_provenance"
+    );
+
+    std::fs::remove_dir_all(&cache_dir).expect("clean temp cache dir");
+}
+
+#[test]
+fn stage1_precomputed_slice_hashes_and_solve_caches_preserve_key_invariance() {
+    use mires_object::item::AllocatorProvider;
+
+    let ram = crate::daemon::LinkCaches::new();
+    let opts = Opts::for_profile(Profile::ReleaseFast);
+    let dcx = Sink::new();
+    let cgu = CguPartitionMap::default();
+    let cache_dir = temp_cache_dir("stage1_solve_cache_invariance");
+    let cache = PartitionCache::new(cache_dir.clone());
+
+    let a_bytes = make_plain_i32_obj("crate_a", "entry_a", 10);
+    let b_v1 = make_plain_i32_obj("crate_b", "helper_b", 20);
+    let b_v2 = make_plain_i32_obj("crate_b", "helper_b", 21);
+    let c_bytes = make_plain_i32_obj("crate_c", "other_c", 30);
+
+    let run = |objs: &[&[u8]], use_caches: bool| {
+        let (mut table, reachable) = load_lazy_table(objs);
+        for item in table.values_mut() {
+            item.allocator_provider = AllocatorProvider::Default;
+        }
+        let runner = CountingStrProvLowerer::new();
+        solve_stage1_full_for_test(
+            &mut table,
+            Stage1RunInput {
+                dcx: &dcx,
+                reachable: &reachable,
+                opts: &opts,
+                bigint_prefix: None,
+                cgu_map: &cgu,
+                cache: use_caches.then_some(&cache),
+                ram_caches: use_caches.then_some(&ram),
+            },
+            StrProvenanceMode::Auto,
+            &runner,
+        )
+    };
+
+    // 1. Cold run populates disk caches + Stage 1 RAM solve caches.
+    let p_cold_v1 = run(&[&a_bytes, &b_v1, &c_bytes], true);
+    // 2. Warm identical re-run hits Stage 1 RAM repr/heap/ecast solve caches & Arc-backed facts.
+    let p_warm_v1 = run(&[&a_bytes, &b_v1, &c_bytes], true);
+    assert_eq!(p_cold_v1.slices, p_warm_v1.slices);
+    assert_eq!(p_cold_v1.byte_views, p_warm_v1.byte_views);
+    assert_eq!(p_cold_v1.heap, p_warm_v1.heap);
+    assert_eq!(p_cold_v1.enum_repr, p_warm_v1.enum_repr);
+    assert_eq!(p_cold_v1.pod_flat, p_warm_v1.pod_flat);
+    assert_eq!(p_cold_v1.erased_cast_facts, p_warm_v1.erased_cast_facts);
+
+    // 3. Edit crate_b (v1 -> v2): body-only scalar constant edit (`20 -> 21`) produces
+    //    content-identical `PartitionReprFacts`, `PartitionHeapFacts`, and
+    //    `PartitionErasedCastFacts`, so ALL THREE content-hash-keyed Stage 1 solve caches MUST
+    //    HIT while matching fresh uncached cold v2 bit-for-bit!
+    let repr_hits_before = ram.phase_c_analyses.stage1_repr_solve_stats().hits;
+    let heap_hits_before = ram.phase_c_analyses.stage1_heap_solve_stats().hits;
+    let ecast_hits_before = ram.phase_c_analyses.stage1_ecast_solve_stats().hits;
+    let p_warm_v2 = run(&[&a_bytes, &b_v2, &c_bytes], true);
+    let p_cold_v2 = run(&[&a_bytes, &b_v2, &c_bytes], false);
+    assert_eq!(
+        ram.phase_c_analyses.stage1_repr_solve_stats().hits,
+        repr_hits_before + 1,
+        "content-hash stage1_repr_solve must hit on content-identical body edit"
+    );
+    assert_eq!(
+        ram.phase_c_analyses.stage1_heap_solve_stats().hits,
+        heap_hits_before + 1,
+        "content-hash stage1_heap_solve must hit on content-identical body edit"
+    );
+    assert_eq!(
+        ram.phase_c_analyses.stage1_ecast_solve_stats().hits,
+        ecast_hits_before + 1,
+        "content-hash stage1_ecast_solve must hit on content-identical body edit"
+    );
+    assert_eq!(p_warm_v2.slices, p_cold_v2.slices);
+    assert_eq!(p_warm_v2.heap, p_cold_v2.heap);
+    assert_eq!(p_warm_v2.enum_repr, p_cold_v2.enum_repr);
+
+    let pid_of = |plan: &ThinLtoPlan, sym: &str| {
+        plan.partitions
+            .iter()
+            .find_map(|(pid, items)| items.iter().any(|n| n.as_str() == sym).then(|| pid.clone()))
+            .expect("partition must exist")
+    };
+    let pid_a = pid_of(&p_cold_v1, "entry_a");
+    let pid_b = pid_of(&p_cold_v1, "helper_b");
+    let pid_c = pid_of(&p_cold_v1, "other_c");
+    assert_eq!(
+        p_cold_v1.slices[&pid_a].full_key,
+        p_warm_v2.slices[&pid_a].full_key
+    );
+    assert_eq!(
+        p_cold_v1.slices[&pid_c].full_key,
+        p_warm_v2.slices[&pid_c].full_key
+    );
+    assert_ne!(
+        p_cold_v1.slices[&pid_b].full_key,
+        p_warm_v2.slices[&pid_b].full_key
+    );
+
+    std::fs::remove_dir_all(&cache_dir).expect("clean temp cache dir");
+}
+
+#[test]
+fn stage1_repr_micro_shards_bit_exact_merge_and_partial_decode_on_edit() {
+    use mires_object::index_vec::IndexVec;
+    use mires_object::item::{write_object, JirItem, JsItem, JsItemPayload, ObjectIdentity};
+    use mires_object::jir::semantic::{
+        Constant, LocalId, Operand, OperandKind, Place, Rvalue, Statement, StatementKind,
+    };
+    use mires_object::jir::types::IntWidth;
+
+    let build_multi_fn_obj = |edited_val: u128| -> Vec<u8> {
+        const U32_TY: TypeId = TypeId(2);
+        let mut interns = Interns::new();
+        interns.intern_type(stage1_int_desc(U32_TY, false, IntWidth::W32));
+        let mut js_items = Vec::new();
+        for idx in 0u64..24 {
+            let sym = format!("crate_big_fn_{idx:02}");
+            let debug_path = format!("crate_big::ops::{sym}");
+            let path = interns.intern_str(&debug_path);
+            let val = if idx == 0 { edited_val } else { idx as u128 };
+            let body = Body::Function(FnBody {
+                item: ItemId {
+                    definition: DefinitionId {
+                        crate_id: 95,
+                        local_hash: idx + 1,
+                    },
+                    instantiation: 1,
+                },
+                locals: IndexVec::from(vec![Local {
+                    role: LocalRole::Return,
+                    ty: U32_TY,
+                }]),
+                blocks: IndexVec::from(vec![BasicBlock {
+                    cleanup: false,
+                    statements: vec![Statement {
+                        kind: StatementKind::Assign {
+                            destination: Place {
+                                local: LocalId(0),
+                                projection: Vec::new(),
+                                ty: U32_TY,
+                            },
+                            value: Rvalue::Use(Operand {
+                                kind: OperandKind::Constant(Constant::Scalar {
+                                    bits: val,
+                                    width: IntWidth::W32,
+                                }),
+                                ty: U32_TY,
+                            }),
+                        },
+                    }],
+                    terminator: Terminator::Return,
+                }]),
+                semantic: BodySemantic::Ordinary,
+                signature: Signature {
+                    arguments: Vec::new(),
+                    result: U32_TY,
+                    abi: AbiSignature::default(),
+                },
+            });
+            let origins = make_stage1_origins(path, &body);
+            let name = JsName::new(sym);
+            js_items.push(JsItem::new_jir(
+                name.clone(),
+                ItemKind::Fn,
+                BTreeSet::new(),
+                Vec::new(),
+                Linkage::exported(name),
+                debug_path,
+                JsItemPayload::encoded(JirItem { body, origins }),
+            ));
+        }
+        write_object(
+            &js_items,
+            "crate_big",
+            &ObjectIdentity::default(),
+            interns,
+            &BTreeMap::new(),
+        )
+    };
+
+    let obj_v1 = build_multi_fn_obj(100);
+    let obj_v2 = build_multi_fn_obj(101);
+    let opts = Opts::for_profile(Profile::ReleaseSpeed);
+    let dcx = Sink::new();
+    let ram = crate::daemon::LinkCaches::new();
+    let cgu = CguPartitionMap::default();
+    let runner = CountingStrProvLowerer::new();
+
+    // 1. Direct bit-exact parity: `merge_partition_repr_facts` over per-item shards matches
+    //    whole-partition `scan_partition_repr_facts` byte-for-byte!
+    let (mut parity_table, parity_reach) = load_lazy_table(&[&obj_v1]);
+    partition::decode_name_set(&dcx, &mut parity_table, &parity_reach, &opts);
+    let offered_set: BTreeSet<&str> = parity_reach.iter().map(JsName::as_str).collect();
+    let items_by_id = crate::plan::enum_repr::partition_facts::build_items_by_id(&parity_table);
+    let drop_glue_by_ty =
+        crate::plan::enum_repr::partition_facts::build_drop_glue_by_ty(&parity_table);
+    let whole_facts = crate::plan::enum_repr::partition_facts::scan_partition_repr_facts(
+        &parity_table,
+        &parity_reach,
+        &offered_set,
+        &items_by_id,
+        &drop_glue_by_ty,
+        &opts,
+    );
+    let per_item_shards: Vec<Arc<PartitionReprFacts>> = parity_reach
+        .iter()
+        .map(|name| {
+            Arc::new(
+                crate::plan::enum_repr::partition_facts::scan_partition_repr_facts(
+                    &parity_table,
+                    std::slice::from_ref(name),
+                    &offered_set,
+                    &items_by_id,
+                    &drop_glue_by_ty,
+                    &opts,
+                ),
+            )
+        })
+        .collect();
+    let merged_facts = repr_probe::merge_partition_repr_facts(&per_item_shards);
+    assert_eq!(
+        whole_facts.to_wire_bytes(),
+        merged_facts.to_wire_bytes(),
+        "micro-shard merge must produce byte-exact PartitionReprFacts"
+    );
+
+    // 2. End-to-end Stage 1: cold v1 populates `repr_micro_shards`; warm 1-fn edit v2 hits all
+    //    untouched shards (leaving their items undecoded during Stage 1a!) AND hits
+    //    `stage1_repr_solve` via content hash!
+    let (mut t1, r1) = load_lazy_table(&[&obj_v1]);
+    let _p1 = solve_stage1_full_for_test(
+        &mut t1,
+        Stage1RunInput {
+            dcx: &dcx,
+            reachable: &r1,
+            opts: &opts,
+            bigint_prefix: None,
+            cgu_map: &cgu,
+            cache: None,
+            ram_caches: Some(&ram),
+        },
+        StrProvenanceMode::Auto,
+        &runner,
+    );
+    assert!(
+        ram.phase_c_analyses.repr_micro_shards_stats().entries > 1,
+        "24-item partition must populate multiple repr_micro_shards"
+    );
+
+    let shard_hits_before = ram.phase_c_analyses.repr_micro_shards_stats().hits;
+    let repr_solve_hits_before = ram.phase_c_analyses.stage1_repr_solve_stats().hits;
+    let (mut t2, r2) = load_lazy_table(&[&obj_v2]);
+    let p2_cached = solve_stage1_full_for_test(
+        &mut t2,
+        Stage1RunInput {
+            dcx: &dcx,
+            reachable: &r2,
+            opts: &opts,
+            bigint_prefix: None,
+            cgu_map: &cgu,
+            cache: None,
+            ram_caches: Some(&ram),
+        },
+        StrProvenanceMode::Auto,
+        &runner,
+    );
+    assert!(
+        ram.phase_c_analyses.repr_micro_shards_stats().hits > shard_hits_before,
+        "1-fn edit must hit untouched repr_micro_shards"
+    );
+    assert_eq!(
+        ram.phase_c_analyses.stage1_repr_solve_stats().hits,
+        repr_solve_hits_before + 1,
+        "content-hash stage1_repr_solve must hit after micro-shard merge"
+    );
+
+    let (mut t2_cold, r2_cold) = load_lazy_table(&[&obj_v2]);
+    let p2_cold = solve_stage1_full_for_test(
+        &mut t2_cold,
+        Stage1RunInput {
+            dcx: &dcx,
+            reachable: &r2_cold,
+            opts: &opts,
+            bigint_prefix: None,
+            cgu_map: &cgu,
+            cache: None,
+            ram_caches: None,
+        },
+        StrProvenanceMode::Auto,
+        &runner,
+    );
+    assert_eq!(p2_cached.enum_repr, p2_cold.enum_repr);
+    assert_eq!(p2_cached.pod_flat, p2_cold.pod_flat);
+    assert_eq!(p2_cached.slices, p2_cold.slices);
+}
+
+#[test]
+fn item_heap_fact_key_matches_between_decoded_cold_and_encoded_warm_deps() {
+    use mires_object::index_vec::IndexVec;
+    use mires_object::item::{write_object, JirItem, JsItem, JsItemPayload, ObjectIdentity};
+    use mires_object::jir::semantic::{
+        Constant, LocalId, Operand, OperandKind, Place, Rvalue, Statement, StatementKind,
+    };
+    use mires_object::jir::types::IntWidth;
+
+    const U32_TY: TypeId = TypeId(2);
+    let make_dep_obj = |crate_name: &str, sym: &str, sem: BodySemantic| -> Vec<u8> {
+        let mut interns = Interns::new();
+        interns.intern_type(stage1_int_desc(U32_TY, false, IntWidth::W32));
+        let debug_path = format!("{crate_name}::{sym}");
+        let path = interns.intern_str(&debug_path);
+        let body = Body::Function(FnBody {
+            item: ItemId {
+                definition: DefinitionId {
+                    crate_id: 97,
+                    local_hash: if matches!(sem, BodySemantic::DropGlue { .. }) {
+                        2
+                    } else {
+                        1
+                    },
+                },
+                instantiation: 1,
+            },
+            locals: IndexVec::from(vec![Local {
+                role: LocalRole::Return,
+                ty: U32_TY,
+            }]),
+            blocks: IndexVec::from(vec![BasicBlock {
+                cleanup: false,
+                statements: vec![Statement {
+                    kind: StatementKind::Assign {
+                        destination: Place {
+                            local: LocalId(0),
+                            projection: Vec::new(),
+                            ty: U32_TY,
+                        },
+                        value: Rvalue::Use(Operand {
+                            kind: OperandKind::Constant(Constant::Scalar {
+                                bits: 7,
+                                width: IntWidth::W32,
+                            }),
+                            ty: U32_TY,
+                        }),
+                    },
+                }],
+                terminator: Terminator::Return,
+            }]),
+            semantic: sem,
+            signature: Signature {
+                arguments: Vec::new(),
+                result: U32_TY,
+                abi: AbiSignature::default(),
+            },
+        });
+        let origins = make_stage1_origins(path, &body);
+        let name = JsName::new(sym.to_owned());
+        let js_item = JsItem::new_jir(
+            name.clone(),
+            ItemKind::Fn,
+            BTreeSet::new(),
+            Vec::new(),
+            Linkage::exported(name),
+            debug_path,
+            JsItemPayload::encoded(JirItem { body, origins }),
+        );
+        write_object(
+            &[js_item],
+            crate_name,
+            &ObjectIdentity::default(),
+            interns,
+            &BTreeMap::new(),
+        )
+    };
+
+    let caller_bytes = make_plain_i32_obj("crate_caller", "caller_fn", 1);
+    let ord_dep_bytes = make_dep_obj("crate_dep_a", "ord_dep", BodySemantic::Ordinary);
+    let dg_dep_bytes = make_dep_obj(
+        "crate_dep_b",
+        "dg_dep",
+        BodySemantic::DropGlue {
+            ty: U32_TY,
+            loop_bound: mires_object::jir::semantic::DropGlueLoop::General,
+        },
+    );
+
+    let (mut cold_table, cold_reach) =
+        load_lazy_table(&[&caller_bytes, &ord_dep_bytes, &dg_dep_bytes]);
+    let (mut warm_table, _) = load_lazy_table(&[&caller_bytes, &ord_dep_bytes, &dg_dep_bytes]);
+    let caller_name = JsName::new("caller_fn".to_owned());
+    let ord_name = JsName::new("ord_dep".to_owned());
+    let dg_name = JsName::new("dg_dep".to_owned());
+    for tbl in [&mut cold_table, &mut warm_table] {
+        let caller = tbl.get_mut(&caller_name).expect("caller");
+        caller.refs.insert(ord_name.clone());
+        caller.refs.insert(dg_name.clone());
+    }
+
+    let opts = Opts::for_profile(Profile::ReleaseFast);
+    let dcx = Sink::new();
+    // Cold: all 3 items decoded (deps have `Some(Ordinary)` / `Some(DropGlue)`).
+    partition::decode_name_set(&dcx, &mut cold_table, &cold_reach, &opts);
+    // Warm: ONLY caller decoded; external deps stay `LinkJir::Encoded` (`semantic() == None`).
+    partition::decode_name_set(
+        &dcx,
+        &mut warm_table,
+        std::slice::from_ref(&caller_name),
+        &opts,
+    );
+    assert!(cold_table[&ord_name].jir.semantic().is_some());
+    assert!(cold_table[&dg_name].jir.semantic().is_some());
+    assert!(warm_table[&ord_name].jir.semantic().is_none());
+    assert!(warm_table[&dg_name].jir.semantic().is_none());
+
+    let std_ids = BTreeSet::new();
+    let enum_repr = EnumReprPlan::default();
+    let pod_flat = PodFlatPlan::default();
+    let tid_scope = BTreeSet::new();
+    let prebuilt = BTreeMap::new();
+    let miss_parts = vec![heap_probe::HeapMissPartition {
+        part_idx: 0,
+        heap_key: crate::link::partition::cache::HeapFactsKey::from_hash(Hash128::of(b"heap_test")),
+        ecast_key: crate::link::partition::cache::ErasedCastFactsKey::from_hash(Hash128::of(
+            b"ecast_test",
+        )),
+        flags: heap_probe::HeapMissFlags::NEED_HEAP,
+        item_names: vec![caller_name.clone()],
+    }];
+
+    let cold_env = heap_probe::build_item_heap_key_env(
+        &cold_table,
+        &miss_parts,
+        &std_ids,
+        &enum_repr,
+        &pod_flat,
+        &tid_scope,
+        None,
+    );
+    let warm_env = heap_probe::build_item_heap_key_env(
+        &warm_table,
+        &miss_parts,
+        &std_ids,
+        &enum_repr,
+        &pod_flat,
+        &tid_scope,
+        None,
+    );
+    let cold_key = heap_probe::compute_item_heap_fact_key(
+        &caller_name,
+        &cold_table[&caller_name],
+        &cold_table,
+        &prebuilt,
+        &cold_env,
+    );
+    let warm_key = heap_probe::compute_item_heap_fact_key(
+        &caller_name,
+        &warm_table[&caller_name],
+        &warm_table,
+        &prebuilt,
+        &warm_env,
+    );
+    assert!(cold_key.is_some());
+    assert_eq!(
+        cold_key, warm_key,
+        "ItemHeapFactKey must match between cold Decoded and warm Encoded Ordinary/DropGlue deps"
+    );
+}
+
+#[test]
+fn stage1_heap_s2_preprobe_skips_unchanged_decode_and_ecast_micro_shards_hit() {
+    use mires_object::index_vec::IndexVec;
+    use mires_object::item::{write_object, JirItem, JsItem, JsItemPayload, ObjectIdentity};
+    use mires_object::jir::semantic::{
+        Constant, LocalId, Operand, OperandKind, Place, Rvalue, Statement, StatementKind,
+        StaticBody,
+    };
+    use mires_object::jir::types::IntWidth;
+
+    let build_multi_item_obj = |edited_val: u128| -> Vec<u8> {
+        const U32_TY: TypeId = TypeId(2);
+        let mut interns = Interns::new();
+        interns.intern_type(stage1_int_desc(U32_TY, false, IntWidth::W32));
+        let mut js_items = Vec::new();
+        for idx in 0u64..24 {
+            let sym = format!("crate_heap_fn_{idx:02}");
+            let debug_path = format!("crate_heap::ops::{sym}");
+            let path = interns.intern_str(&debug_path);
+            let val = if idx == 0 { edited_val } else { idx as u128 };
+            let body = Body::Function(FnBody {
+                item: ItemId {
+                    definition: DefinitionId {
+                        crate_id: 97,
+                        local_hash: idx + 1,
+                    },
+                    instantiation: 1,
+                },
+                locals: IndexVec::from(vec![Local {
+                    role: LocalRole::Return,
+                    ty: U32_TY,
+                }]),
+                blocks: IndexVec::from(vec![BasicBlock {
+                    cleanup: false,
+                    statements: vec![Statement {
+                        kind: StatementKind::Assign {
+                            destination: Place {
+                                local: LocalId(0),
+                                projection: Vec::new(),
+                                ty: U32_TY,
+                            },
+                            value: Rvalue::Use(Operand {
+                                kind: OperandKind::Constant(Constant::Scalar {
+                                    bits: val,
+                                    width: IntWidth::W32,
+                                }),
+                                ty: U32_TY,
+                            }),
+                        },
+                    }],
+                    terminator: Terminator::Return,
+                }]),
+                semantic: BodySemantic::Ordinary,
+                signature: Signature {
+                    arguments: Vec::new(),
+                    result: U32_TY,
+                    abi: AbiSignature::default(),
+                },
+            });
+            let origins = make_stage1_origins(path, &body);
+            let name = JsName::new(sym);
+            js_items.push(JsItem::new_jir(
+                name.clone(),
+                ItemKind::Fn,
+                BTreeSet::new(),
+                Vec::new(),
+                Linkage::exported(name),
+                debug_path,
+                JsItemPayload::encoded(JirItem { body, origins }),
+            ));
+        }
+        // Include a JIR `Static` item so non-Fn `item_heap_facts` S2 caching is also exercised.
+        let static_sym = JsName::new("crate_heap_static_00".to_owned());
+        let static_body = Body::Static(StaticBody {
+            item: ItemId {
+                definition: DefinitionId {
+                    crate_id: 97,
+                    local_hash: 1_000,
+                },
+                instantiation: 1,
+            },
+            ty: U32_TY,
+            mutable: false,
+            init: mires_object::jir::semantic::ConstTree::Scalar {
+                bits: 42,
+                width: IntWidth::W32,
+            },
+        });
+        let static_path = interns.intern_str("crate_heap::STATIC_VAL");
+        let static_origins = make_stage1_origins(static_path, &static_body);
+        js_items.push(JsItem::new_jir(
+            static_sym.clone(),
+            ItemKind::Static,
+            BTreeSet::new(),
+            Vec::new(),
+            Linkage::exported(static_sym),
+            "crate_heap::STATIC_VAL".to_owned(),
+            JsItemPayload::encoded(JirItem {
+                body: static_body,
+                origins: static_origins,
+            }),
+        ));
+
+        write_object(
+            &js_items,
+            "crate_heap",
+            &ObjectIdentity::default(),
+            interns,
+            &BTreeMap::new(),
+        )
+    };
+
+    let obj_v1 = build_multi_item_obj(100);
+    let obj_v2 = build_multi_item_obj(101);
+    let opts = Opts::for_profile(Profile::ReleaseSpeed);
+    let dcx = Sink::new();
+    let ram = crate::daemon::LinkCaches::new();
+    let cgu = CguPartitionMap::default();
+    let runner = CountingStrProvLowerer::new();
+
+    // 1. Cold run on v1 populates `item_heap_facts` (including the Static item) and
+    //    `ecast_micro_shards`.
+    let (mut t1, r1) = load_lazy_table(&[&obj_v1]);
+    let _p1 = solve_stage1_full_for_test(
+        &mut t1,
+        Stage1RunInput {
+            dcx: &dcx,
+            reachable: &r1,
+            opts: &opts,
+            bigint_prefix: None,
+            cgu_map: &cgu,
+            cache: None,
+            ram_caches: Some(&ram),
+        },
+        StrProvenanceMode::Auto,
+        &runner,
+    );
+
+    // 2. Warm 1-fn edit v2: untouched items must hit BOTH `item_heap_facts` and
+    //    `ecast_micro_shards` purely from S2 before `stage1_heap.decode`, leaving most untouched
+    //    items undecoded while matching uncached cold v2 bit-for-bit.
+    let ecast_hits_before = ram.phase_c_analyses.ecast_micro_shards_stats().hits;
+    let (mut t2_warm, r2) = load_lazy_table(&[&obj_v2]);
+    let p2_warm = solve_stage1_full_for_test(
+        &mut t2_warm,
+        Stage1RunInput {
+            dcx: &dcx,
+            reachable: &r2,
+            opts: &opts,
+            bigint_prefix: None,
+            cgu_map: &cgu,
+            cache: None,
+            ram_caches: Some(&ram),
+        },
+        StrProvenanceMode::Auto,
+        &runner,
+    );
+    let ecast_hits_after = ram.phase_c_analyses.ecast_micro_shards_stats().hits;
+    assert!(
+        ecast_hits_after >= ecast_hits_before + 10,
+        "1-fn edit in 25-item partition must hit untouched ecast micro-shards (before={ecast_hits_before}, after={ecast_hits_after})"
+    );
+    let still_encoded_count = t2_warm
+        .values()
+        .filter(|it| !it.jir.has_body_or_header())
+        .count();
+    assert!(
+        still_encoded_count >= 15,
+        "S2 pre-probe must avoid decoding untouched items on 1-fn edit (still_encoded={still_encoded_count})"
+    );
+
+    let (mut t2_cold, r2_cold) = load_lazy_table(&[&obj_v2]);
+    let p2_cold = solve_stage1_full_for_test(
+        &mut t2_cold,
+        Stage1RunInput {
+            dcx: &dcx,
+            reachable: &r2_cold,
+            opts: &opts,
+            bigint_prefix: None,
+            cgu_map: &cgu,
+            cache: None,
+            ram_caches: None,
+        },
+        StrProvenanceMode::Auto,
+        &runner,
+    );
+    assert_eq!(p2_warm.slices, p2_cold.slices);
+    assert_eq!(p2_warm.heap, p2_cold.heap);
+    assert_eq!(p2_warm.byte_views, p2_cold.byte_views);
+    assert_eq!(p2_warm.erased_cast_facts, p2_cold.erased_cast_facts);
+    assert_eq!(
+        p2_warm.part_heap_facts.as_ref().map(|v| {
+            v.iter()
+                .map(|f| f.to_wire_bytes())
+                .collect::<Vec<Vec<u8>>>()
+        }),
+        p2_cold.part_heap_facts.as_ref().map(|v| {
+            v.iter()
+                .map(|f| f.to_wire_bytes())
+                .collect::<Vec<Vec<u8>>>()
+        }),
+        "warm S2-preprobed PartitionHeapFacts must match cold uncached PartitionHeapFacts byte-for-byte"
+    );
+
+    // 3. Verify non-Fn items (`Static`) derive valid S2 `ItemHeapFactKey`s identically on cold
+    //    `Decoded` and warm `Encoded` items.
+    let static_name = JsName::new("crate_heap_static_00".to_owned());
+    let miss_parts = vec![heap_probe::HeapMissPartition {
+        part_idx: 0,
+        heap_key: crate::link::partition::cache::HeapFactsKey::from_hash(Hash128::of(b"st")),
+        ecast_key: crate::link::partition::cache::ErasedCastFactsKey::from_hash(Hash128::of(b"st")),
+        flags: heap_probe::HeapMissFlags::NEED_HEAP,
+        item_names: vec![static_name.clone()],
+    }];
+    let std_ids = BTreeSet::new();
+    let tid_scope = BTreeSet::new();
+    let warm_env = heap_probe::build_item_heap_key_env(
+        &t2_warm,
+        &miss_parts,
+        &std_ids,
+        &p2_warm.enum_repr,
+        &p2_warm.pod_flat,
+        &tid_scope,
+        None,
+    );
+    let cold_env = heap_probe::build_item_heap_key_env(
+        &t2_cold,
+        &miss_parts,
+        &std_ids,
+        &p2_cold.enum_repr,
+        &p2_cold.pod_flat,
+        &tid_scope,
+        None,
+    );
+    let warm_static_key = heap_probe::compute_item_heap_fact_key_s2(
+        &static_name,
+        &t2_warm[&static_name],
+        &t2_warm,
+        &warm_env,
+    );
+    let cold_static_key = heap_probe::compute_item_heap_fact_key_s2(
+        &static_name,
+        &t2_cold[&static_name],
+        &t2_cold,
+        &cold_env,
+    );
+    assert!(warm_static_key.is_some());
+    assert_eq!(warm_static_key, cold_static_key);
+}
+
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "two-CGU single-partition regression pinning Stage 1b->1c enum specialization for item_heap_facts hits plus deferred heap_facts persistence"
+)]
+fn stage1_heap_specializes_stage1b_decoded_item_heap_hits_and_defers_unchanged_heap_write() {
+    use mires_object::index_vec::IndexVec;
+    use mires_object::item::{write_object, JirItem, JsItem, JsItemPayload, ObjectIdentity};
+    use mires_object::jir::semantic::{
+        Constant, LocalId, Operand, OperandKind, Place, Rvalue, Statement, StatementKind,
+    };
+    use mires_object::jir::types::{
+        AdtKind, EnumMeta, EnumTagLayout, FieldDescriptor, FieldKey, IntWidth, JsFacts, JsShape,
+        LayoutFacts, NominalAbi, PinnedBoundary, SpecializedEnumRepr, TypeDescriptor, TypeKind,
+        VariantDescriptor, WireEnumRepr,
+    };
+
+    const UNIT: TypeId = TypeId(1);
+    const U32: TypeId = TypeId(2);
+    const OPT_U32: TypeId = TypeId(10);
+
+    // CGU 1 (`obj_enum`): unchanged across v1 -> v2, references `OPT_U32` (specialized to
+    // `NullNiche`). Because the partition has < 8 items, Stage 1b decodes BOTH CGUs when CGU 2
+    // changes, leaving `enum_user_fn` decoded with unspecialized `Interns` before Stage 1c runs.
+    let obj_enum = {
+        let mut interns = Interns::new();
+        interns.intern_type(test_type_unit(UNIT));
+        interns.intern_type(stage1_int_desc(U32, false, IntWidth::W32));
+        let s_none = interns.intern_str("None");
+        let s_some = interns.intern_str("Some");
+        let s_f0 = interns.intern_str("0");
+        interns.intern_type(TypeDescriptor {
+            id: OPT_U32,
+            name: None,
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 98,
+                    local_hash: 100,
+                },
+                args: vec![U32],
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Enum {
+                    variants: IndexVec::from(vec![
+                        VariantDescriptor {
+                            name: s_none,
+                            fields: IndexVec::new(),
+                            logical_discr: 0,
+                        },
+                        VariantDescriptor {
+                            name: s_some,
+                            fields: IndexVec::from(vec![FieldDescriptor {
+                                key: FieldKey::Name(s_f0),
+                                ty: U32,
+                                offset: 4,
+                            }]),
+                            logical_discr: 1,
+                        },
+                    ]),
+                    tag_layout: EnumTagLayout::Direct(IntWidth::W8),
+                    result_ok_variant: None,
+                    tag_key: None,
+                    meta: EnumMeta::default(),
+                },
+            },
+            layout: LayoutFacts::sized(8, std::num::NonZeroU64::new(4).expect("non-zero")),
+            js: JsFacts {
+                is_indirect: true,
+                needs_clone: true,
+                shape: JsShape::Enum(WireEnumRepr::Tag { fieldless: false }),
+                ..JsFacts::plain(OPT_U32)
+            },
+        });
+        let path = interns.intern_str("crate_spec::ops::enum_user_fn");
+        let body = Body::Function(FnBody {
+            item: ItemId {
+                definition: DefinitionId {
+                    crate_id: 98,
+                    local_hash: 1,
+                },
+                instantiation: 1,
+            },
+            locals: IndexVec::from(vec![
+                Local {
+                    role: LocalRole::Return,
+                    ty: UNIT,
+                },
+                Local {
+                    role: LocalRole::Temporary,
+                    ty: OPT_U32,
+                },
+            ]),
+            blocks: IndexVec::from(vec![BasicBlock {
+                cleanup: false,
+                statements: Vec::new(),
+                terminator: Terminator::Return,
+            }]),
+            semantic: BodySemantic::Ordinary,
+            signature: Signature {
+                arguments: Vec::new(),
+                result: UNIT,
+                abi: AbiSignature::default(),
+            },
+        });
+        let origins = make_stage1_origins(path, &body);
+        let sym = JsName::new("enum_user_fn$h1".to_owned());
+        let js_item = JsItem::new_jir(
+            sym,
+            ItemKind::Fn,
+            BTreeSet::new(),
+            Vec::new(),
+            Linkage::internal(),
+            "crate_spec::ops::enum_user_fn".to_owned(),
+            JsItemPayload::encoded(JirItem { body, origins }),
+        );
+        write_object(
+            &[js_item],
+            "crate_spec",
+            &ObjectIdentity::default(),
+            interns,
+            &BTreeMap::new(),
+        )
+    };
+
+    // CGU 2 (`obj_edit`): separate backing `Object` in the SAME partition (`crate_spec::ops`),
+    // only using `U32`. Editing its scalar constant misses `item_heap_facts` ONLY for `edited_fn`
+    // while `enum_user_fn` hits `item_heap_facts` from RAM!
+    let make_obj_edit = |val: u128| {
+        let mut interns = Interns::new();
+        interns.intern_type(stage1_int_desc(U32, false, IntWidth::W32));
+        let path = interns.intern_str("crate_spec::ops::edited_fn");
+        let body = Body::Function(FnBody {
+            item: ItemId {
+                definition: DefinitionId {
+                    crate_id: 98,
+                    local_hash: 2,
+                },
+                instantiation: 1,
+            },
+            locals: IndexVec::from(vec![Local {
+                role: LocalRole::Return,
+                ty: U32,
+            }]),
+            blocks: IndexVec::from(vec![BasicBlock {
+                cleanup: false,
+                statements: vec![Statement {
+                    kind: StatementKind::Assign {
+                        destination: Place {
+                            local: LocalId(0),
+                            projection: Vec::new(),
+                            ty: U32,
+                        },
+                        value: Rvalue::Use(Operand {
+                            kind: OperandKind::Constant(Constant::Scalar {
+                                bits: val,
+                                width: IntWidth::W32,
+                            }),
+                            ty: U32,
+                        }),
+                    },
+                }],
+                terminator: Terminator::Return,
+            }]),
+            semantic: BodySemantic::Ordinary,
+            signature: Signature {
+                arguments: Vec::new(),
+                result: U32,
+                abi: AbiSignature::default(),
+            },
+        });
+        let origins = make_stage1_origins(path, &body);
+        let sym = JsName::new("edited_fn".to_owned());
+        let js_item = JsItem::new_jir(
+            sym.clone(),
+            ItemKind::Fn,
+            BTreeSet::new(),
+            Vec::new(),
+            Linkage::exported(sym),
+            "crate_spec::ops::edited_fn".to_owned(),
+            JsItemPayload::encoded(JirItem { body, origins }),
+        );
+        write_object(
+            &[js_item],
+            "crate_spec",
+            &ObjectIdentity::default(),
+            interns,
+            &BTreeMap::new(),
+        )
+    };
+
+    let edit_v1 = make_obj_edit(7);
+    let edit_v2 = make_obj_edit(42);
+    let cache_dir = temp_cache_dir("stage1_enum_spec_hit");
+    let cache = PartitionCache::new(cache_dir.clone());
+    let opts = Opts::for_profile(Profile::ReleaseSpeed);
+    let cgu = CguPartitionMap::default();
+    let dcx = Sink::new();
+    let ram = crate::daemon::LinkCaches::new();
+    let runner = CountingStrProvLowerer::new();
+
+    // 1. Cold v1 populates `repr/`, `heap/`, `item_heap_facts`, `stage1_heap_solve`, and
+    //    `stage1_prev_heap_facts`.
+    let (mut t1, r1) = load_lazy_table(&[&obj_enum, &edit_v1]);
+    assert_eq!(
+        stage1_partition_id_for(&t1["enum_user_fn$h1"], &opts),
+        stage1_partition_id_for(&t1["edited_fn"], &opts),
+        "both CGUs must land in the same Stage 1 partition"
+    );
+    let p1 = solve_stage1_full_for_test(
+        &mut t1,
+        Stage1RunInput {
+            dcx: &dcx,
+            reachable: &r1,
+            opts: &opts,
+            bigint_prefix: None,
+            cgu_map: &cgu,
+            cache: Some(&cache),
+            ram_caches: Some(&ram),
+        },
+        StrProvenanceMode::Auto,
+        &runner,
+    );
+    assert!(matches!(
+        p1.enum_repr.decisions.get(&OPT_U32),
+        Some(SpecializedEnumRepr::NullNiche { .. })
+    ));
+
+    // 2. Warm v2 edit (only CGU 2 changes): Stage 1b decodes BOTH CGUs before `enum_repr` is
+    //    solved; Stage 1c hits `item_heap_facts` for `enum_user_fn$h1` and misses ONLY
+    //    `edited_fn`. `specialize_enum_subset_once` MUST still specialize `enum_user_fn$h1`'s
+    //    already-decoded `Interns` so `collect_partition_referenced_types` matches Cold and
+    //    `stage1_heap_solve` hits.
+    let heap_solve_hits_before = ram.phase_c_analyses.stage1_heap_solve_stats().hits;
+    let (mut t2_warm, r2_warm) = load_lazy_table(&[&obj_enum, &edit_v2]);
+    let p2_warm = solve_stage1_full_for_test(
+        &mut t2_warm,
+        Stage1RunInput {
+            dcx: &dcx,
+            reachable: &r2_warm,
+            opts: &opts,
+            bigint_prefix: None,
+            cgu_map: &cgu,
+            cache: Some(&cache),
+            ram_caches: Some(&ram),
+        },
+        StrProvenanceMode::Auto,
+        &runner,
+    );
+    let heap_solve_hits_after = ram.phase_c_analyses.stage1_heap_solve_stats().hits;
+    assert!(
+        t2_warm["enum_user_fn$h1"].jir.has_body_or_header(),
+        "Stage 1b must have decoded enum_user_fn$h1 before Stage 1c"
+    );
+    assert_eq!(
+        heap_solve_hits_after,
+        heap_solve_hits_before + 1,
+        "Stage 1c must hit stage1_heap_solve when already-decoded item_heap_facts hits are specialized"
+    );
+
+    let (mut t2_cold, r2_cold) = load_lazy_table(&[&obj_enum, &edit_v2]);
+    let p2_cold = solve_stage1_full_for_test(
+        &mut t2_cold,
+        Stage1RunInput {
+            dcx: &dcx,
+            reachable: &r2_cold,
+            opts: &opts,
+            bigint_prefix: None,
+            cgu_map: &cgu,
+            cache: None,
+            ram_caches: None,
+        },
+        StrProvenanceMode::Auto,
+        &runner,
+    );
+
+    let warm_opt = t2_warm["enum_user_fn$h1"]
+        .jir
+        .interns()
+        .expect("warm interns")
+        .types
+        .get(OPT_U32)
+        .expect("warm OPT_U32");
+    let cold_opt = t2_cold["enum_user_fn$h1"]
+        .jir
+        .interns()
+        .expect("cold interns")
+        .types
+        .get(OPT_U32)
+        .expect("cold OPT_U32");
+    assert!(
+        !warm_opt.js.is_indirect,
+        "enum_user_fn$h1 Interns MUST have OPT_U32 specialized to NullNiche (is_indirect=false)"
+    );
+    assert_eq!(
+        warm_opt, cold_opt,
+        "enum_user_fn$h1 specialized OPT_U32 descriptor must match cold build"
+    );
+    assert_eq!(p2_warm.slices, p2_cold.slices);
+    assert_eq!(p2_warm.heap, p2_cold.heap);
+    assert_eq!(
+        p2_warm.part_heap_facts.as_ref().map(|v| {
+            v.iter()
+                .map(|f| f.to_wire_bytes())
+                .collect::<Vec<Vec<u8>>>()
+        }),
+        p2_cold.part_heap_facts.as_ref().map(|v| {
+            v.iter()
+                .map(|f| f.to_wire_bytes())
+                .collect::<Vec<Vec<u8>>>()
+        }),
+        "warm PartitionHeapFacts wire bytes must match cold build byte-for-byte"
+    );
+
+    // 3. Cold RAM + warm disk cache on v2 MUST hit both `repr/` and deferred `heap/` disk entries
+    //    with zero JIR body decodes (verifying deferred `stage1_prev_heap_facts` disk write).
+    let (mut t2_disk, r2_disk) = load_lazy_table(&[&obj_enum, &edit_v2]);
+    let p2_disk = solve_stage1_full_for_test(
+        &mut t2_disk,
+        Stage1RunInput {
+            dcx: &dcx,
+            reachable: &r2_disk,
+            opts: &opts,
+            bigint_prefix: None,
+            cgu_map: &cgu,
+            cache: Some(&cache),
+            ram_caches: None,
+        },
+        StrProvenanceMode::Auto,
+        &runner,
+    );
+    assert!(
+        t2_disk.values().all(|it| !it.jir.has_body_or_header()),
+        "cold-RAM warm-disk v2 must hit persisted repr/ and heap/ caches without decoding any JIR body"
+    );
+    assert_eq!(p2_disk.slices, p2_cold.slices);
+    assert_eq!(p2_disk.heap, p2_cold.heap);
+
+    std::fs::remove_dir_all(&cache_dir).expect("clean temp cache dir");
 }

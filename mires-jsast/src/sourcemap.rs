@@ -26,7 +26,8 @@
 
 use std::borrow::Cow;
 use std::collections::BTreeMap;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, OnceLock};
 
 use mires_object::ident::fnv1a64;
 #[cfg(test)]
@@ -200,6 +201,185 @@ pub fn build_bytes(
     build_bytes_from_maps(sources_text, program, &maps, starts, file)
 }
 
+enum ResolvedContent<'a> {
+    PreEscaped(&'a [u8]),
+    Raw(&'a str),
+    Null,
+}
+
+struct ParallelJsonInput<'a> {
+    file: &'a str,
+    sources_slice: &'a [&'a str],
+    names_slice: &'a [&'a str],
+    contents: &'a [ResolvedContent<'a>],
+    raw_indices: &'a [usize],
+    preescaped_content_bytes: usize,
+    total_lines: u32,
+    segments: &'a [MapSegment],
+    starts: &'a [u32],
+    has_any_name: bool,
+    workers: usize,
+}
+
+fn render_json_parallel(input: &ParallelJsonInput<'_>) -> Vec<u8> {
+    let sorted_starts: Cow<'_, [u32]> = if input.starts.windows(2).all(|w| w[0] <= w[1]) {
+        Cow::Borrowed(input.starts)
+    } else {
+        let mut owned = input.starts.to_vec();
+        owned.sort_unstable();
+        Cow::Owned(owned)
+    };
+    let boundaries = sorted_starts.as_ref();
+    let vlq_ranges = split_vlq_line_ranges(input.total_lines, input.segments, input.workers);
+
+    enum WorkTask {
+        EscapeContent { content_idx: usize, slot_idx: usize },
+        EncodeVlq { chunk_idx: usize },
+    }
+
+    // Schedule heaviest source-content escapes and VLQ chunks first so no large Rust source
+    // file or dense segment range straggles at the tail of the parallel scope.
+    let mut weighted_tasks: Vec<(usize, WorkTask)> =
+        Vec::with_capacity(input.raw_indices.len() + vlq_ranges.len());
+    let mut content_slot_of = vec![usize::MAX; input.contents.len()];
+    for (slot_idx, &content_idx) in input.raw_indices.iter().enumerate() {
+        content_slot_of[content_idx] = slot_idx;
+        let weight = match input.contents[content_idx] {
+            ResolvedContent::Raw(text) => text.len(),
+            ResolvedContent::PreEscaped(_) | ResolvedContent::Null => 0,
+        };
+        weighted_tasks.push((
+            weight,
+            WorkTask::EscapeContent {
+                content_idx,
+                slot_idx,
+            },
+        ));
+    }
+    for (chunk_idx, &(start_line, end_line)) in vlq_ranges.iter().enumerate() {
+        let seg_start = input.segments.partition_point(|s| s.line < start_line);
+        let seg_end = input.segments.partition_point(|s| s.line < end_line);
+        let weight = (end_line - start_line) as usize * 8 + (seg_end - seg_start) * 16;
+        weighted_tasks.push((weight, WorkTask::EncodeVlq { chunk_idx }));
+    }
+    weighted_tasks.sort_by_key(|a| std::cmp::Reverse(a.0));
+    let tasks: Vec<WorkTask> = weighted_tasks.into_iter().map(|(_, t)| t).collect();
+
+    let escaped_slots: Vec<OnceLock<Vec<u8>>> = (0..input.raw_indices.len())
+        .map(|_| OnceLock::new())
+        .collect();
+    let vlq_slots: Vec<OnceLock<Vec<u8>>> =
+        (0..vlq_ranges.len()).map(|_| OnceLock::new()).collect();
+    let next_task = AtomicUsize::new(0);
+
+    let run_worker = || loop {
+        let idx = next_task.fetch_add(1, Ordering::Relaxed);
+        let Some(task) = tasks.get(idx) else {
+            break;
+        };
+        match *task {
+            WorkTask::EscapeContent {
+                content_idx,
+                slot_idx,
+            } => {
+                if let ResolvedContent::Raw(text) = input.contents[content_idx] {
+                    let escaped = escape_json_string_bytes(text);
+                    assert!(
+                        escaped_slots[slot_idx].set(escaped).is_ok(),
+                        "invariant: each content slot is written once"
+                    );
+                }
+            }
+            WorkTask::EncodeVlq { chunk_idx } => {
+                let (start_line, end_line) = vlq_ranges[chunk_idx];
+                let est = ((end_line - start_line) as usize).saturating_mul(6) + 64;
+                let mut buf = Vec::with_capacity(est);
+                encode_range_into(
+                    &mut buf,
+                    start_line,
+                    end_line,
+                    input.segments,
+                    boundaries,
+                    input.has_any_name,
+                );
+                assert!(
+                    vlq_slots[chunk_idx].set(buf).is_ok(),
+                    "invariant: each VLQ slot is written once"
+                );
+            }
+        }
+    };
+
+    let thread_count = input.workers.min(tasks.len()).max(1);
+    std::thread::scope(|scope| {
+        for _ in 1..thread_count {
+            scope.spawn(run_worker);
+        }
+        run_worker();
+    });
+
+    let escaped_vecs: Vec<Vec<u8>> = escaped_slots
+        .into_iter()
+        .map(|slot| {
+            slot.into_inner()
+                .expect("invariant: escaped content slot set")
+        })
+        .collect();
+    let vlq_vecs: Vec<Vec<u8>> = vlq_slots
+        .into_iter()
+        .map(|slot| slot.into_inner().expect("invariant: VLQ chunk slot set"))
+        .collect();
+
+    let sources_bytes: usize = input.sources_slice.iter().map(|s| s.len() + 3).sum();
+    let names_bytes: usize = input.names_slice.iter().map(|n| n.len() + 3).sum();
+    let escaped_content_bytes: usize = escaped_vecs.iter().map(Vec::len).sum();
+    let vlq_bytes: usize = vlq_vecs.iter().map(Vec::len).sum();
+    let exact_cap = 128
+        + input.file.len() * 2
+        + sources_bytes
+        + input.preescaped_content_bytes
+        + escaped_content_bytes
+        + input.contents.len() * 5
+        + names_bytes
+        + vlq_bytes;
+    let mut json = Vec::with_capacity(exact_cap);
+    json.extend_from_slice(b"{\"version\":3,\"file\":");
+    push_json_bytes(&mut json, input.file);
+    json.extend_from_slice(b",\"sources\":[");
+    for (i, &source) in input.sources_slice.iter().enumerate() {
+        if i > 0 {
+            json.push(b',');
+        }
+        push_json_bytes(&mut json, source);
+    }
+    json.extend_from_slice(b"],\"sourcesContent\":[");
+    for (i, content) in input.contents.iter().enumerate() {
+        if i > 0 {
+            json.push(b',');
+        }
+        match content {
+            ResolvedContent::PreEscaped(escaped) => json.extend_from_slice(escaped),
+            ResolvedContent::Raw(_) => {
+                json.extend_from_slice(&escaped_vecs[content_slot_of[i]]);
+            }
+            ResolvedContent::Null => json.extend_from_slice(b"null"),
+        }
+    }
+    json.extend_from_slice(b"],\"names\":[");
+    for (i, &name) in input.names_slice.iter().enumerate() {
+        if i > 0 {
+            json.push(b',');
+        }
+        push_json_bytes(&mut json, name);
+    }
+    json.extend_from_slice(b"],\"ignoreList\":[0],\"mappings\":\"");
+    for chunk in &vlq_vecs {
+        json.extend_from_slice(chunk);
+    }
+    json.extend_from_slice(b"\"}\n");
+    json
+}
+
 /// Builds the UTF-8 JSON bytes of the map directly from per-item [`ItemMap`] slices without
 /// requiring full [`LinkItem`] payloads.
 pub fn build_bytes_from_maps(
@@ -209,6 +389,30 @@ pub fn build_bytes_from_maps(
     starts: &[u32],
     file: &str,
 ) -> Vec<u8> {
+    let workers = std::thread::available_parallelism()
+        .map_or(1, std::num::NonZeroUsize::get)
+        .min(8);
+    build_bytes_from_maps_configured(sources_text, program, maps, starts, file, workers, |_| None)
+}
+
+/// Builds the UTF-8 JSON bytes of the map directly from per-item [`ItemMap`] slices with an
+/// explicit worker count (`1` stays purely sequential) and an optional provider of pre-escaped
+/// JSON string bytes (including surrounding `"` quotes) for entries in `sourcesContent`.
+///
+/// Produces output byte-for-byte identical to [`build_bytes_from_maps`] whenever `get_escaped`
+/// returns the exact output of [`escape_json_string_bytes`] for the corresponding source text.
+pub fn build_bytes_from_maps_configured<'a, F>(
+    sources_text: &BTreeMap<String, String>,
+    program: &str,
+    maps: &[&ItemMap],
+    starts: &[u32],
+    file: &str,
+    workers: usize,
+    get_escaped: F,
+) -> Vec<u8>
+where
+    F: Fn(&str) -> Option<&'a [u8]> + Sync,
+{
     let mut sources = StrInterner::with_capacity(sources_text.len().saturating_add(16));
     sources.intern(GENERATED);
     let mut names = StrInterner::with_capacity(maps.len().min(65_536));
@@ -222,6 +426,7 @@ pub fn build_bytes_from_maps(
     let mut source_index: Vec<u32> = Vec::new();
     let mut name_index: Vec<u32> = Vec::new();
     let mut is_sorted = true;
+    let mut has_any_name = false;
     let mut prev_pos = (0u32, 0u32);
 
     for (map, &start) in maps.iter().zip(starts) {
@@ -241,7 +446,10 @@ pub fn build_bytes_from_maps(
             };
             let name = match segment.name {
                 Some(index) => match name_index.get(index as usize) {
-                    Some(&index) => Some(index),
+                    Some(&index) => {
+                        has_any_name = true;
+                        Some(index)
+                    }
                     None => continue,
                 },
                 None => None,
@@ -273,25 +481,54 @@ pub fn build_bytes_from_maps(
     let total_lines = line_count(program);
     let sources_slice = sources.as_slice();
     let names_slice = names.as_slice();
-    let contents: Vec<Option<&str>> = sources_slice
+
+    let mut raw_content_bytes = 0usize;
+    let mut preescaped_content_bytes = 0usize;
+    let mut raw_indices: Vec<usize> = Vec::new();
+    let contents: Vec<ResolvedContent<'_>> = sources_slice
         .iter()
-        .map(|&source| {
+        .enumerate()
+        .map(|(idx, &source)| {
             if source == GENERATED {
-                Some(GENERATED_CONTENT)
+                raw_content_bytes += GENERATED_CONTENT.len();
+                raw_indices.push(idx);
+                ResolvedContent::Raw(GENERATED_CONTENT)
+            } else if let Some(escaped) = get_escaped(source) {
+                preescaped_content_bytes += escaped.len();
+                ResolvedContent::PreEscaped(escaped)
+            } else if let Some(text) = sources_text.get(source) {
+                raw_content_bytes += text.len();
+                raw_indices.push(idx);
+                ResolvedContent::Raw(text.as_str())
             } else {
-                sources_text.get(source).map(String::as_str)
+                ResolvedContent::Null
             }
         })
         .collect();
 
+    let effective_workers = workers.min(8);
+    let want_parallel = effective_workers > 1
+        && (raw_content_bytes >= 64 * 1024 || total_lines >= 4096 || segments.len() >= 8192);
+
+    if want_parallel {
+        return render_json_parallel(&ParallelJsonInput {
+            file,
+            sources_slice,
+            names_slice,
+            contents: &contents,
+            raw_indices: &raw_indices,
+            preescaped_content_bytes,
+            total_lines,
+            segments: &segments,
+            starts,
+            has_any_name,
+            workers: effective_workers,
+        });
+    }
+
     let sources_bytes: usize = sources_slice.iter().map(|s| s.len() + 3).sum();
-    let contents_bytes: usize = contents
-        .iter()
-        .map(|content| match content {
-            Some(text) => text.len() + text.len() / 16 + 3,
-            None => 5,
-        })
-        .sum();
+    let contents_bytes =
+        preescaped_content_bytes + raw_content_bytes + raw_content_bytes / 16 + contents.len() * 5;
     let names_bytes: usize = names_slice.iter().map(|n| n.len() + 3).sum();
     let mappings_est = (total_lines as usize)
         .saturating_mul(5)
@@ -309,13 +546,14 @@ pub fn build_bytes_from_maps(
         push_json_bytes(&mut json, source);
     }
     json.extend_from_slice(b"],\"sourcesContent\":[");
-    for (i, &content) in contents.iter().enumerate() {
+    for (i, content) in contents.iter().enumerate() {
         if i > 0 {
             json.push(b',');
         }
         match content {
-            Some(text) => push_json_bytes(&mut json, text),
-            None => json.extend_from_slice(b"null"),
+            ResolvedContent::PreEscaped(escaped) => json.extend_from_slice(escaped),
+            ResolvedContent::Raw(text) => push_json_bytes(&mut json, text),
+            ResolvedContent::Null => json.extend_from_slice(b"null"),
         }
     }
     json.extend_from_slice(b"],\"names\":[");
@@ -333,12 +571,79 @@ pub fn build_bytes_from_maps(
     json
 }
 
+/// JSON-escapes `value` as a quoted UTF-8 JSON string byte vector (`"..."`).
+pub fn escape_json_string_bytes(value: &str) -> Vec<u8> {
+    let mut out = Vec::with_capacity(value.len() + value.len() / 16 + 2);
+    push_json_bytes(&mut out, value);
+    out
+}
+
+/// Counts `'\n'` bytes in `text` using safe 8-byte SWAR chunks.
+#[inline]
+pub fn count_newlines(text: &str) -> u32 {
+    const LO: u64 = 0x0101_0101_0101_0101;
+    const HI: u64 = 0x8080_8080_8080_8080;
+    const NL: u64 = 0x0a0a_0a0a_0a0a_0a0a;
+
+    let bytes = text.as_bytes();
+    let mut count = 0usize;
+    let (chunks, rem) = bytes.as_chunks::<8>();
+    for &chunk in chunks {
+        let word = u64::from_le_bytes(chunk);
+        let x = word ^ NL;
+        let mask = x.wrapping_sub(LO) & (!x) & HI;
+        count += mask.count_ones() as usize;
+    }
+    for &b in rem {
+        count += usize::from(b == b'\n');
+    }
+    count as u32
+}
+
 fn push_json_bytes(out: &mut Vec<u8>, value: &str) {
     const HEX: &[u8; 16] = b"0123456789abcdef";
+    const LO: u64 = 0x0101_0101_0101_0101;
+    const HI: u64 = 0x8080_8080_8080_8080;
+    const CTRL_LIMIT: u64 = 0x2020_2020_2020_2020;
+    const QUOTE: u64 = 0x2222_2222_2222_2222;
+    const BACKSLASH: u64 = 0x5c5c_5c5c_5c5c_5c5c;
+
     out.push(b'"');
     let bytes = value.as_bytes();
+    let len = bytes.len();
     let mut start = 0usize;
-    for (i, &b) in bytes.iter().enumerate() {
+    let mut i = 0usize;
+
+    while i < len {
+        // Safe 8-byte SWAR scan skips plain ASCII/UTF-8 runs (`>= 0x20`, not `"` or `\`).
+        while i + 8 <= len {
+            let word = u64::from_le_bytes([
+                bytes[i],
+                bytes[i + 1],
+                bytes[i + 2],
+                bytes[i + 3],
+                bytes[i + 4],
+                bytes[i + 5],
+                bytes[i + 6],
+                bytes[i + 7],
+            ]);
+            let has_ctrl = word.wrapping_sub(CTRL_LIMIT) & (!word) & HI;
+            let xq = word ^ QUOTE;
+            let has_quote = xq.wrapping_sub(LO) & (!xq) & HI;
+            let xb = word ^ BACKSLASH;
+            let has_backslash = xb.wrapping_sub(LO) & (!xb) & HI;
+            let mask = has_ctrl | has_quote | has_backslash;
+            if mask == 0 {
+                i += 8;
+            } else {
+                i += (mask.trailing_zeros() as usize) >> 3;
+                break;
+            }
+        }
+        if i >= len {
+            break;
+        }
+        let b = bytes[i];
         let esc: &[u8] = match b {
             b'"' => b"\\\"",
             b'\\' => b"\\\\",
@@ -359,18 +664,23 @@ fn push_json_bytes(out: &mut Vec<u8>, value: &str) {
                     HEX[(b >> 4) as usize],
                     HEX[(b & 0x0f) as usize],
                 ]);
-                start = i + 1;
+                i += 1;
+                start = i;
                 continue;
             }
-            _ => continue,
+            _ => {
+                i += 1;
+                continue;
+            }
         };
         if start < i {
             out.extend_from_slice(&bytes[start..i]);
         }
         out.extend_from_slice(esc);
-        start = i + 1;
+        i += 1;
+        start = i;
     }
-    if start < bytes.len() {
+    if start < len {
         out.extend_from_slice(&bytes[start..]);
     }
     out.push(b'"');
@@ -452,27 +762,114 @@ impl EncodedSegment {
     }
 }
 
-/// VLQ-encodes the segments into `out`, giving every generated line a mapping at column 0.
-fn encode_into(out: &mut Vec<u8>, total: u32, segments: &[MapSegment], starts: &[u32]) {
-    let sorted_starts: Cow<'_, [u32]> = if starts.windows(2).all(|w| w[0] <= w[1]) {
-        Cow::Borrowed(starts)
-    } else {
-        let mut owned = starts.to_vec();
-        owned.sort_unstable();
-        Cow::Owned(owned)
-    };
-    let boundaries = sorted_starts.as_ref();
-    let mut boundary_idx = 0usize;
+/// Splits `[0, total)` into at most `max_chunks` contiguous non-empty line ranges with balanced
+/// `(lines + segments)` workload for deterministic parallel VLQ encoding.
+fn split_vlq_line_ranges(
+    total: u32,
+    segments: &[MapSegment],
+    max_chunks: usize,
+) -> Vec<(u32, u32)> {
+    if total == 0 {
+        return Vec::new();
+    }
+    let total_work = (total as usize).saturating_add(segments.len());
+    if max_chunks <= 1 || total < 2 || total_work < 4096 {
+        return vec![(0, total)];
+    }
+    let chunks = max_chunks.min(total as usize);
+    let mut ranges = Vec::with_capacity(chunks);
+    let mut start = 0u32;
+    for chunk_idx in 1..chunks {
+        let target = total_work.saturating_mul(chunk_idx) / chunks;
+        let mut lo = start;
+        let mut hi = total;
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            let work = (mid as usize).saturating_add(segments.partition_point(|s| s.line < mid));
+            if work < target {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        let split = lo.max(start);
+        if split > start && split < total {
+            ranges.push((start, split));
+            start = split;
+        }
+    }
+    if start < total {
+        ranges.push((start, total));
+    }
+    ranges
+}
 
+/// VLQ-encodes lines `[start_line, end_line)` into `out`, initializing the exact carry and VLQ
+/// delta cursor from `segments` and sorted `boundaries` so concatenating contiguous chunks is
+/// byte-for-byte identical to encoding `0..total` serially.
+fn encode_range_into(
+    out: &mut Vec<u8>,
+    start_line: u32,
+    end_line: u32,
+    segments: &[MapSegment],
+    boundaries: &[u32],
+    has_any_name: bool,
+) {
+    if start_line >= end_line {
+        return;
+    }
     let generated = EncodedSegment::generated_glue(0);
+    let mut boundary_idx = if start_line == 0 {
+        0
+    } else {
+        boundaries.partition_point(|&b| b < start_line)
+    };
+    let mut next = if start_line == 0 {
+        0
+    } else {
+        segments.partition_point(|s| s.line < start_line)
+    };
+    let mut carry = if start_line == 0 {
+        generated
+    } else {
+        let prev_seg = (next > 0).then(|| &segments[next - 1]);
+        let last_boundary_before = (boundary_idx > 0).then(|| boundaries[boundary_idx - 1]);
+        match (prev_seg, last_boundary_before) {
+            (Some(seg), Some(b)) if seg.line >= b => EncodedSegment::from_map_segment(seg),
+            (Some(seg), None) => EncodedSegment::from_map_segment(seg),
+            _ => generated,
+        }
+    };
+    let mut cursor = if start_line == 0 {
+        VlqCursor::default()
+    } else {
+        let last_name = if has_any_name {
+            segments[..next]
+                .iter()
+                .rev()
+                .find_map(|s| s.name)
+                .map_or(0, i64::from)
+        } else {
+            0
+        };
+        match carry {
+            EncodedSegment::Mapped {
+                source,
+                src_line,
+                src_col,
+                ..
+            } => VlqCursor {
+                col: 0,
+                source: i64::from(source),
+                src_line: i64::from(src_line),
+                src_col: i64::from(src_col),
+                name: last_name,
+            },
+            EncodedSegment::GeneratedOnly { .. } => VlqCursor::default(),
+        }
+    };
 
-    let mut next = 0usize;
-    let mut cursor = VlqCursor::default();
-    // The mapping in effect at the end of the line before: what a line with nothing of its own
-    // repeats, which is the Firefox workaround and the blackboxing rule in one.
-    let mut carry = generated;
-
-    for line in 0..total {
+    for line in start_line..end_line {
         while boundary_idx < boundaries.len() && boundaries[boundary_idx] < line {
             boundary_idx += 1;
         }
@@ -508,6 +905,19 @@ fn encode_into(out: &mut Vec<u8>, total: u32, segments: &[MapSegment], starts: &
             carry = EncodedSegment::from_map_segment(last);
         }
     }
+}
+
+/// VLQ-encodes the segments into `out`, giving every generated line a mapping at column 0.
+fn encode_into(out: &mut Vec<u8>, total: u32, segments: &[MapSegment], starts: &[u32]) {
+    let sorted_starts: Cow<'_, [u32]> = if starts.windows(2).all(|w| w[0] <= w[1]) {
+        Cow::Borrowed(starts)
+    } else {
+        let mut owned = starts.to_vec();
+        owned.sort_unstable();
+        Cow::Owned(owned)
+    };
+    let boundaries = sorted_starts.as_ref();
+    encode_range_into(out, 0, total, segments, boundaries, true);
 }
 
 #[cfg(test)]
@@ -663,7 +1073,7 @@ fn vlq(out: &mut String, value: i64) {
 
 /// How many lines the program has, counting a trailing partial one.
 fn line_count(program: &str) -> u32 {
-    let newlines = program.bytes().filter(|&b| b == b'\n').count() as u32;
+    let newlines = count_newlines(program);
     if program.is_empty() || program.ends_with('\n') {
         newlines
     } else {
@@ -1199,6 +1609,213 @@ mod tests {
         assert_eq!(line_count("a\n"), 1);
         assert_eq!(line_count("a\nb"), 2);
         assert_eq!(line_count("a\nb\n"), 2);
+    }
+
+    #[test]
+    fn swar_count_newlines_matches_byte_scan_across_alignments() {
+        for len in 0..=40usize {
+            let mut s = "x".repeat(len);
+            assert_eq!(count_newlines(&s), 0);
+            for pos in 0..len {
+                let mut bytes = s.as_bytes().to_vec();
+                bytes[pos] = b'\n';
+                let t = String::from_utf8(bytes).expect("ascii");
+                assert_eq!(count_newlines(&t), 1, "len={len} pos={pos}");
+            }
+            s.clear();
+            for i in 0..len {
+                s.push(if i % 3 == 0 { '\n' } else { 'a' });
+            }
+            let expected = s.bytes().filter(|&b| b == b'\n').count() as u32;
+            assert_eq!(count_newlines(&s), expected, "pattern len={len}");
+        }
+    }
+
+    #[test]
+    fn parallel_vlq_split_at_every_line_boundary_matches_serial() {
+        let total = 40u32;
+        let boundaries = vec![0, 5, 5, 11, 18, 25, 33];
+        let segments = vec![
+            MapSegment {
+                line: 0,
+                col: 0,
+                source: 1,
+                src_line: 2,
+                src_col: 0,
+                name: Some(0),
+            },
+            MapSegment {
+                line: 2,
+                col: 4,
+                source: 1,
+                src_line: 3,
+                src_col: 2,
+                name: None,
+            },
+            MapSegment {
+                line: 5,
+                col: 0,
+                source: 2,
+                src_line: 10,
+                src_col: 1,
+                name: Some(3),
+            },
+            MapSegment {
+                line: 5,
+                col: 8,
+                source: 2,
+                src_line: 10,
+                src_col: 9,
+                name: Some(1),
+            },
+            MapSegment {
+                line: 12,
+                col: 2,
+                source: 1,
+                src_line: 20,
+                src_col: 0,
+                name: None,
+            },
+            MapSegment {
+                line: 18,
+                col: 0,
+                source: 3,
+                src_line: 1,
+                src_col: 4,
+                name: Some(2),
+            },
+            MapSegment {
+                line: 27,
+                col: 6,
+                source: 1,
+                src_line: 99,
+                src_col: 12,
+                name: None,
+            },
+            MapSegment {
+                line: 39,
+                col: 1,
+                source: 2,
+                src_line: 5,
+                src_col: 0,
+                name: Some(4),
+            },
+        ];
+        let mut serial = Vec::new();
+        encode_into(&mut serial, total, &segments, &boundaries);
+
+        for split in 0..=total {
+            let mut combined = Vec::new();
+            encode_range_into(&mut combined, 0, split, &segments, &boundaries, true);
+            encode_range_into(&mut combined, split, total, &segments, &boundaries, true);
+            assert_eq!(
+                combined, serial,
+                "split at line {split} disagreed with serial encode_into"
+            );
+        }
+    }
+
+    #[test]
+    fn parallel_build_and_preescaped_provider_match_serial_byte_for_byte() {
+        let mut maps = Vec::new();
+        let mut starts = Vec::new();
+        let mut program = String::from("// prologue\n");
+        let mut line = 1u32;
+        for idx in 0..1600u32 {
+            starts.push(line);
+            let src = format!("src/file_{}.rs", idx % 6);
+            let mut segs = vec![
+                MapSegment {
+                    line: 0,
+                    col: 0,
+                    source: 0,
+                    src_line: idx + 1,
+                    src_col: 0,
+                    name: (idx % 2 == 0).then_some(0),
+                },
+                MapSegment {
+                    line: 0,
+                    col: 14,
+                    source: 0,
+                    src_line: idx + 1,
+                    src_col: 8,
+                    name: (idx % 3 == 0).then_some(1),
+                },
+            ];
+            if idx % 4 != 0 {
+                segs.push(MapSegment {
+                    line: 2,
+                    col: 2,
+                    source: 0,
+                    src_line: idx + 2,
+                    src_col: 4,
+                    name: None,
+                });
+            }
+            maps.push(ItemMap {
+                sources: vec![src],
+                names: vec![format!("fn_{idx}"), format!("local_{}", idx % 17)],
+                segments: segs,
+            });
+            program.push_str("function f() {\n  const x = 1;\n  return x;\n}\n");
+            line += 4;
+        }
+        let map_refs: Vec<&ItemMap> = maps.iter().collect();
+
+        let mut sources_text = BTreeMap::new();
+        for f in 0..5u32 {
+            let mut body = String::with_capacity(20_000);
+            for l in 0..400u32 {
+                body.push_str(&format!(
+                    "fn item_{f}_{l}() {{ let s = \"quote\\n\\t\\\\\"; /* café \u{0007} */ }}\n"
+                ));
+            }
+            sources_text.insert(format!("src/file_{f}.rs"), body);
+        }
+        let preescaped: BTreeMap<String, Vec<u8>> = sources_text
+            .iter()
+            .map(|(k, v)| (k.clone(), escape_json_string_bytes(v)))
+            .collect();
+
+        let serial = build_bytes_from_maps_configured(
+            &sources_text,
+            &program,
+            &map_refs,
+            &starts,
+            "large.mjs",
+            1,
+            |_| None,
+        );
+        let parallel = build_bytes_from_maps_configured(
+            &sources_text,
+            &program,
+            &map_refs,
+            &starts,
+            "large.mjs",
+            4,
+            |_| None,
+        );
+        let parallel_preescaped = build_bytes_from_maps_configured(
+            &sources_text,
+            &program,
+            &map_refs,
+            &starts,
+            "large.mjs",
+            4,
+            |src| preescaped.get(src).map(Vec::as_slice),
+        );
+        let serial_preescaped = build_bytes_from_maps_configured(
+            &sources_text,
+            &program,
+            &map_refs,
+            &starts,
+            "large.mjs",
+            1,
+            |src| preescaped.get(src).map(Vec::as_slice),
+        );
+        assert_eq!(parallel, serial);
+        assert_eq!(parallel_preescaped, serial);
+        assert_eq!(serial_preescaped, serial);
     }
 
     #[test]

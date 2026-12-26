@@ -52,8 +52,9 @@ fn discover_element_ctor_wrappers(
     runtime: &IslandRuntime,
 ) -> BTreeMap<JsName, ElementCtorSummary> {
     let mut ctors: BTreeMap<JsName, ElementCtorSummary> = BTreeMap::new();
-    for _ in 0..4 {
-        let mut changed = false;
+    let mut prev_added: BTreeSet<JsName> = BTreeSet::new();
+    for round in 0..4 {
+        let mut newly_added: BTreeSet<JsName> = BTreeSet::new();
         for name in live {
             if ctors.contains_key(name) || runtime.runtime_fns.contains(name) {
                 continue;
@@ -64,14 +65,49 @@ fn discover_element_ctor_wrappers(
             ) else {
                 continue;
             };
+            if func.blocks[RBlockId(0)].params.is_empty() {
+                continue;
+            }
+            let may_match = if round == 0 {
+                func.blocks.iter().any(|blk| {
+                    blk.all_ops().any(|op| {
+                        call_host_intrinsic(op, interns) == Some(HostIntrinsic::ObjLit)
+                            || matches!(
+                                &op.kind,
+                                OpKind::Call { semantic, .. }
+                                    if matches!(
+                                        semantic.host_payload(),
+                                        Some(mires_object::jir::semantic::HostPayload::Extern(_))
+                                    )
+                            )
+                    })
+                })
+            } else {
+                func.blocks.iter().any(|blk| {
+                    blk.all_ops().any(|op| {
+                        matches!(
+                            &op.kind,
+                            OpKind::Call {
+                                callee: RCallee::Direct { link_name, .. },
+                                semantic: CallSemantic::Ordinary,
+                                ..
+                            } if interns.str(*link_name).is_some_and(|s| prev_added.contains(s))
+                        )
+                    })
+                })
+            };
+            if !may_match {
+                continue;
+            }
             if let Some(summary) = try_summarize_element_ctor(func, interns, &ctors) {
                 ctors.insert(name.clone(), summary);
-                changed = true;
+                newly_added.insert(name.clone());
             }
         }
-        if !changed {
+        if newly_added.is_empty() {
             break;
         }
+        prev_added = newly_added;
     }
     ctors
 }
@@ -239,16 +275,27 @@ pub(super) fn compute_island_facts(
         reg_by_loc: &reg_by_loc,
     };
 
+    let scan_targets: Vec<(&JsName, &Func, &Interns)> = live
+        .iter()
+        .filter(|name| !runtime.runtime_fns.contains(*name) && !element_ctors.contains_key(*name))
+        .filter_map(|name| {
+            let (func, interns) = ctx.func_and_interns(name)?;
+            Some((name, func.as_func(), interns))
+        })
+        .collect();
+    let scanned = if scan_targets.len() >= 16 && crate::par::num_threads() > 1 {
+        crate::par::map(&scan_targets, |&(name, func, interns)| {
+            (name, scan_env.scan_func(name, func, interns))
+        })
+    } else {
+        scan_targets
+            .iter()
+            .map(|&(name, func, interns)| (name, scan_env.scan_func(name, func, interns)))
+            .collect()
+    };
     let mut local_scans: BTreeMap<JsName, LocalFuncScan> = BTreeMap::new();
     let mut island_facts: BTreeMap<JsName, IslandFacts> = BTreeMap::new();
-    for name in live {
-        if runtime.runtime_fns.contains(name) || element_ctors.contains_key(name) {
-            continue;
-        }
-        let Some((func, interns)) = ctx.func_and_interns(name) else {
-            continue;
-        };
-        let scan = scan_env.scan_func(name, func, interns);
+    for (name, scan) in scanned {
         island_facts.insert(name.clone(), scan.base.clone());
         local_scans.insert(name.clone(), scan);
     }
@@ -316,18 +363,43 @@ fn propagate_scc_facts(
             }
         }
 
-        // Re-audit local foreign uses whenever direct foreign elements or callee foreign
-        // returns/arg0-writes exist in `m`.
-        if let Some((func, interns)) = ctx.func_and_interns(m) {
-            let audit =
-                audit_foreign_uses_in_func(func, interns, ctx.items, scan, reg_sites, island_facts);
-            if audit.has(ForeignAuditResult::SAW_FOREIGN) {
-                merged.set(IslandFactFlags::HAS_FOREIGN_COMP);
+        // Re-audit local foreign uses ONLY when direct foreign elements or callee foreign
+        // returns/arg0-writes exist in `m` (otherwise `seed_sources` enqueues nothing and
+        // `audit_foreign_uses_in_func` unconditionally returns `ForeignAuditResult::default()`).
+        let may_have_foreign = scan.elements.iter().any(|el| match el.kind {
+            ElementTypeKind::ForeignComp => true,
+            ElementTypeKind::InternalComp(idx) => island_facts
+                .get(&reg_sites[idx].comp_body)
+                .is_some_and(|cf| cf.has(IslandFactFlags::HAS_FOREIGN_COMP)),
+            _ => false,
+        }) || scan.box_or_memo_closures.iter().any(|c| {
+            island_facts
+                .get(c)
+                .is_some_and(|cf| cf.has(IslandFactFlags::RETURNS_FOREIGN))
+        }) || scan.direct_callees.iter().any(|c| {
+            island_facts.get(c).is_some_and(|cf| {
+                cf.has(IslandFactFlags::RETURNS_FOREIGN)
+                    || cf.has(IslandFactFlags::WRITES_FOREIGN_TO_ARG0)
+            })
+        });
+        if may_have_foreign {
+            if let Some((func, interns)) = ctx.func_and_interns(m) {
+                let audit = audit_foreign_uses_in_func(
+                    func,
+                    interns,
+                    ctx.items,
+                    scan,
+                    reg_sites,
+                    island_facts,
+                );
+                if audit.has(ForeignAuditResult::SAW_FOREIGN) {
+                    merged.set(IslandFactFlags::HAS_FOREIGN_COMP);
+                }
+                if audit.has(ForeignAuditResult::HAS_UNSAFE_FOREIGN) {
+                    merged.set(IslandFactFlags::HAS_UNSAFE_FOREIGN);
+                }
+                per_member_foreign.insert(m.clone(), audit);
             }
-            if audit.has(ForeignAuditResult::HAS_UNSAFE_FOREIGN) {
-                merged.set(IslandFactFlags::HAS_UNSAFE_FOREIGN);
-            }
-            per_member_foreign.insert(m.clone(), audit);
         }
     }
 

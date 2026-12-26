@@ -11,8 +11,10 @@ mod rewrite;
 #[cfg(test)]
 mod tests;
 
+use std::collections::BTreeMap;
 use std::env;
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 
@@ -22,14 +24,35 @@ use crate::cli::{CfgSpec, PanicMode, Sha256Hex};
 use crate::error::{MiresError, Result};
 use crate::sysroot::TargetSpec;
 
-use rewrite::rewrite_args;
+use rewrite::{predict_dep_info_path, rewrite_args};
 
 pub const ENV_WRAPPER_ACTIVE: &str = "MIRES_RUSTC_WRAPPER";
 pub const ENV_WRAPPER_CONFIG: &str = "MIRES_WRAPPER_CONFIG";
+pub const ENV_LEAF_PLAN_OUT: &str = "MIRES_LEAF_PLAN_OUT";
 pub const ENV_LINK_WRAPPER: &str = "MIRES_LINK_WRAPPER";
 pub const ENV_REAL_JSC_LINK: &str = "MIRES_REAL_JSC_LINK";
 pub const ENV_TEST_CRATE_NAME: &str = "MIRES_TEST_CRATE_NAME";
 pub const ENV_RUSTC_THREADS: &str = "MIRES_RUSTC_THREADS";
+
+/// Raw program-crate `rustc` invocation captured by `wrapper::run()` on a successful build,
+/// consumed by `build_cmd::leaf_replay` to persist a fail-closed `LeafCompilePlan`.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub(crate) struct WrapperLeafCapture {
+    pub(crate) rustc_bin: PathBuf,
+    pub(crate) cwd: PathBuf,
+    pub(crate) argv: Vec<String>,
+    pub(crate) env: BTreeMap<String, String>,
+    pub(crate) raw_output_path: PathBuf,
+    pub(crate) cargo_expected_path: PathBuf,
+    pub(crate) dep_info_path: Option<PathBuf>,
+}
+
+/// Sibling marker created if more than one program target invocation occurs in a single build
+/// (or if a program target output path cannot be predicted), telling `leaf_replay` to refuse
+/// recording a leaf plan.
+pub(crate) fn leaf_capture_multi_marker(capture_path: &Path) -> PathBuf {
+    crate::util::append_ext(capture_path, ".multi")
+}
 
 const fn default_codegen_units() -> u32 {
     1
@@ -204,10 +227,15 @@ pub fn run() -> ExitCode {
         );
     }
 
+    let leaf_plan_out = env::var_os(ENV_LEAF_PLAN_OUT)
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
+
     let mut cmd = Command::new(&rustc_exe);
     cmd.args(rewritten.args());
     cmd.env_remove(ENV_WRAPPER_ACTIVE)
-        .env_remove(ENV_WRAPPER_CONFIG);
+        .env_remove(ENV_WRAPPER_CONFIG)
+        .env_remove(ENV_LEAF_PLAN_OUT);
     if let RewrittenAction::Codegen { link, .. } = &rewritten {
         match link {
             LinkMode::Direct { mires_link } => {
@@ -233,6 +261,27 @@ pub fn run() -> ExitCode {
         }
     }
 
+    let needs_post_work = matches!(
+        rewritten,
+        RewrittenAction::Codegen {
+            kind: InvocationKind::Target { is_program: true },
+            ..
+        }
+    );
+
+    // Replace the wrapper process in-place on Unix whenever no post-rustc bridging or leaf-plan
+    // recording is required (probes, host/proc-macro crates, check mode, and dependency rlibs).
+    #[cfg(unix)]
+    if !needs_post_work {
+        use std::os::unix::process::CommandExt;
+        let err = cmd.exec();
+        eprintln!(
+            "cargo-mires (wrapper): failed to execute `{}`: {err}",
+            Path::new(&rustc_exe).display()
+        );
+        return ExitCode::FAILURE;
+    }
+
     let status = match cmd.status() {
         Ok(status) => status,
         Err(err) => {
@@ -244,22 +293,42 @@ pub fn run() -> ExitCode {
         }
     };
 
-    if status.success() {
+    if status.success() && needs_post_work {
         if let RewrittenAction::Codegen {
-            program_output: Some(paths),
+            args: rewritten_args,
+            link,
+            program_output,
             ..
         } = &rewritten
         {
-            let actual_raw = bridge_program_output(paths);
-            if let (
-                WrapperMode::Build {
-                    record_file: Some(record_file),
-                    ..
-                },
-                Some(raw_path),
-            ) = (&cfg.mode, actual_raw)
-            {
-                let _ = fs::write(record_file, raw_path.to_string_lossy().as_bytes());
+            let actual_raw = program_output.as_ref().and_then(bridge_program_output);
+            if let WrapperMode::Build { record_file, .. } = &cfg.mode {
+                if let (Some(record_file), Some(raw_path)) = (record_file, actual_raw.as_ref()) {
+                    if fs::write(record_file, raw_path.to_string_lossy().as_bytes()).is_err() {
+                        // Best-effort sidecar path hint; publisher falls back to artifact scan.
+                    }
+                }
+                if let Some(plan_out) = leaf_plan_out.as_deref() {
+                    if let (LinkMode::Direct { mires_link }, Some(paths), Some(raw_path), Ok(cwd)) = (
+                        link,
+                        program_output.as_ref(),
+                        actual_raw,
+                        env::current_dir(),
+                    ) {
+                        let capture = WrapperLeafCapture {
+                            rustc_bin: PathBuf::from(&rustc_exe),
+                            cwd,
+                            argv: rewritten_args.clone(),
+                            env: collect_captured_rustc_env(mires_link),
+                            raw_output_path: raw_path,
+                            cargo_expected_path: paths.cargo_expected.clone(),
+                            dep_info_path: predict_dep_info_path(rewritten_args, paths),
+                        };
+                        write_wrapper_leaf_capture(plan_out, &capture);
+                    } else {
+                        mark_multi_program_invocation(plan_out);
+                    }
+                }
             }
         }
     }
@@ -363,11 +432,89 @@ pub fn build_link_wrapper_args(args: &[String], test_crate_name: Option<&str>) -
     forwarded
 }
 
+fn collect_captured_rustc_env(mires_link: &Path) -> BTreeMap<String, String> {
+    let mut captured = BTreeMap::new();
+    for (k, v) in env::vars() {
+        if matches!(
+            k.as_str(),
+            "CARGO_MAKEFLAGS"
+                | "RUSTC_WRAPPER"
+                | "RUSTC_WORKSPACE_WRAPPER"
+                | ENV_WRAPPER_ACTIVE
+                | ENV_WRAPPER_CONFIG
+                | ENV_LEAF_PLAN_OUT
+                | ENV_LINK_WRAPPER
+                | ENV_REAL_JSC_LINK
+                | ENV_TEST_CRATE_NAME
+        ) || k == crate::daemon_client::ENV_DAEMON_SOCK
+        {
+            continue;
+        }
+        if k == "CARGO"
+            || k == "OUT_DIR"
+            || k.starts_with("CARGO_")
+            || k.starts_with("RUSTC_")
+            || k.starts_with("MIRES_")
+        {
+            captured.insert(k, v);
+        }
+    }
+    captured.insert(
+        "MIRES_LINK_BIN".to_owned(),
+        mires_link.to_string_lossy().into_owned(),
+    );
+    captured
+}
+
+fn mark_multi_program_invocation(capture_path: &Path) {
+    let marker = leaf_capture_multi_marker(capture_path);
+    if fs::write(&marker, b"1").is_err() {
+        // Best-effort marker; missing capture file also causes fail-closed refusal.
+    }
+}
+
+pub(crate) fn write_wrapper_leaf_capture(capture_path: &Path, capture: &WrapperLeafCapture) {
+    let Ok(bytes) = serde_json::to_vec(capture) else {
+        mark_multi_program_invocation(capture_path);
+        return;
+    };
+    match fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(capture_path)
+    {
+        Ok(mut file) => {
+            if file.write_all(&bytes).is_err() || file.flush().is_err() {
+                drop(file);
+                if fs::remove_file(capture_path).is_err() {
+                    // Best-effort cleanup of partial capture file.
+                }
+            }
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+            mark_multi_program_invocation(capture_path);
+        }
+        Err(_) => {}
+    }
+}
+
 /// Bridge `backend/src/link.rs`'s `outputs.path(OutputType::Exe)` (no `.wasm` suffix)
 /// to Cargo's expected `<name>.wasm` filename when Cargo invoked `rustc --out-dir`.
-fn bridge_program_output(paths: &ProgramOutputPaths) -> Option<PathBuf> {
+///
+/// Prefers an O(1) `fs::hard_link` and falls back cleanly to `fs::copy` across filesystems or
+/// platforms that disallow hard-linking.
+pub(crate) fn bridge_program_output(paths: &ProgramOutputPaths) -> Option<PathBuf> {
     if paths.raw_output != paths.cargo_expected && paths.raw_output.is_file() {
-        let _ = fs::copy(&paths.raw_output, &paths.cargo_expected);
+        if let Err(err) = fs::remove_file(&paths.cargo_expected) {
+            if err.kind() != std::io::ErrorKind::NotFound {
+                // Best-effort unlink before hard-linking; fallback copy handles overwrites.
+            }
+        }
+        if fs::hard_link(&paths.raw_output, &paths.cargo_expected).is_err()
+            && fs::copy(&paths.raw_output, &paths.cargo_expected).is_err()
+        {
+            // Best-effort bridge to Cargo's expected `.wasm` filename.
+        }
         return Some(paths.raw_output.clone());
     }
     if paths.cargo_expected.is_file() {

@@ -30,6 +30,9 @@ use rustc_session::config::OutputFilenames;
 use rustc_session::output::OutputType;
 use rustc_session::Session;
 use rustc_span::Symbol;
+use rustc_structures::CrateType;
+
+use mires_object::jir::codec::Codec;
 
 use crate::cgu::{CguCx, CrateCaches};
 use crate::item::{
@@ -43,18 +46,50 @@ pub(crate) struct JsModule {
     pub(crate) items: Vec<JsItem>,
     /// What the object header records about this compilation.
     pub(crate) identity: ObjectIdentity,
+    /// Byte codec for this CGU's sections (`Codec::None` for ephemeral leaf `dev` objects;
+    /// `Codec::Lz4` for `.rlib` archives and optimized builds, unless overridden via
+    /// `MIRES_OBJECT_CODEC`).
+    pub(crate) codec: Codec,
     /// The crate-scope tables every JIR body in `items` refers into.
     pub(crate) interns: Interns,
 }
 
 impl JsModule {
-    fn new(crate_name: &str, identity: ObjectIdentity) -> JsModule {
+    fn new(crate_name: &str, identity: ObjectIdentity, codec: Codec) -> JsModule {
         JsModule {
             crate_name: crate_name.to_owned(),
             items: Vec::new(),
             identity,
+            codec,
             interns: Interns::new(),
         }
+    }
+}
+
+/// Selects the byte codec for CGU `.rcgu.o` objects produced in this crate compilation.
+///
+/// Honors an explicit non-empty `MIRES_OBJECT_CODEC` override (`"deflate"`, `"none"`, `"lz4"`).
+/// Otherwise, ephemeral leaf `dev` program crates (unoptimized and emitting only program crate
+/// types such as `bin`, `cdylib`, or `dylib`, with no `.rlib` output) use [`Codec::None`] to
+/// skip LZ4 compress/decompress on every edit-compile-link cycle. All `.rlib` crates (including
+/// combined `["cdylib", "rlib"]` builds) and all optimized builds keep [`Codec::Lz4`] so cached
+/// archives stay compact on disk.
+fn select_object_codec(
+    crate_types: &[CrateType],
+    is_optimized: bool,
+    env_override: Option<&str>,
+) -> Codec {
+    if let Some(raw) = env_override.filter(|val| !val.is_empty()) {
+        return match raw {
+            "deflate" => Codec::Deflate,
+            "none" => Codec::None,
+            _ => Codec::Lz4,
+        };
+    }
+    if !is_optimized && !crate_types.is_empty() && crate_types.iter().all(crate::link::is_program) {
+        Codec::None
+    } else {
+        Codec::Lz4
     }
 }
 
@@ -62,6 +97,7 @@ fn codegen_cgu(
     tcx: TyCtxt<'_>,
     cgu_name: Symbol,
     shared_caches: Option<Arc<CrateCaches>>,
+    codec: Codec,
 ) -> JsModule {
     let _timer = tcx
         .prof
@@ -72,13 +108,14 @@ fn codegen_cgu(
     // ends. A zombie is not a diagnostic: it is recorded now and only reported if the link step
     // finds it reachable, which for an rlib never happens. Rendering untrimmed keeps the assertion
     // out of it — the paths in a zombie message should be unambiguous anyway.
-    with_no_trimmed_paths!(codegen_cgu_inner(tcx, cgu_name, shared_caches))
+    with_no_trimmed_paths!(codegen_cgu_inner(tcx, cgu_name, shared_caches, codec))
 }
 
 fn codegen_cgu_inner(
     tcx: TyCtxt<'_>,
     cgu_name: Symbol,
     shared_caches: Option<Arc<CrateCaches>>,
+    codec: Codec,
 ) -> JsModule {
     let cgu = tcx.codegen_unit(cgu_name);
     let mono_items = cgu.items_in_deterministic_order(tcx);
@@ -131,6 +168,7 @@ fn codegen_cgu_inner(
     cx.finish(
         crate_name.as_str(),
         object_identity(tcx.sess),
+        codec,
         |cx, inst| {
             let item = codegen_jir_fn(cx, inst);
             if tcx.sess.panic_strategy() == rustc_target::spec::PanicStrategy::Unwind {
@@ -308,12 +346,13 @@ fn emit_module(
 ) -> Result<CompiledModule, String> {
     let tmp_file = output_filenames.temp_path_for_cgu(OutputType::Object, &name);
 
-    let bytes = crate::item::write_object(
+    let bytes = crate::item::write_object_with_codec(
         &module.items,
         &module.crate_name,
         &module.identity,
         module.interns,
         &Default::default(),
+        module.codec,
     );
 
     if let Err(err) = fs::write(&tmp_file, &bytes) {
@@ -345,6 +384,7 @@ fn emit_module(
 #[derive(Clone)]
 pub(crate) struct JsDriver {
     caches: IntoDynSyncSend<Option<Arc<CrateCaches>>>,
+    object_codec: Codec,
 }
 
 impl JsDriver {
@@ -352,8 +392,15 @@ impl JsDriver {
         // Share cross-CGU query caches only when incremental dep-graph tracking is off so every
         // CGU records its own query dependencies faithfully under `-C incremental`.
         let caches = (!tcx.dep_graph.is_fully_enabled()).then(|| Arc::new(CrateCaches::default()));
+        let env_override = std::env::var("MIRES_OBJECT_CODEC").ok();
+        let object_codec = select_object_codec(
+            tcx.crate_types(),
+            crate::opts::get().is_optimized(),
+            env_override.as_deref(),
+        );
         Self {
             caches: IntoDynSyncSend(caches),
+            object_codec,
         }
     }
 }
@@ -373,6 +420,7 @@ impl ExtraBackendMethods for JsDriver {
         let mut module = JsModule::new(
             tcx.crate_name(rustc_hir::def_id::LOCAL_CRATE).as_str(),
             object_identity(tcx.sess),
+            self.object_codec,
         );
         module.items = crate::alloc_support::shim_items(tcx, methods);
         module
@@ -386,13 +434,14 @@ impl ExtraBackendMethods for JsDriver {
     ) -> (ModuleCodegen<Self::Module>, u64) {
         let start_time = Instant::now();
         let caches = self.caches.0.clone();
+        let codec = self.object_codec;
 
         let dep_node = tcx.codegen_unit(cgu_name).codegen_dep_node(tcx);
         let (module, _) = tcx.dep_graph.with_task(
             dep_node,
             tcx,
             || {
-                let js_module = codegen_cgu(tcx, cgu_name, caches);
+                let js_module = codegen_cgu(tcx, cgu_name, caches, codec);
                 ModuleCodegen::new_regular(cgu_name.as_str().to_owned(), js_module)
             },
             Some(rustc_middle::dep_graph::hash_result),
@@ -474,5 +523,102 @@ impl WriteBackendMethods for JsDriver {
 
     fn serialize_module(_module: Self::Module, _is_thin: bool) -> Self::ModuleBuffer {
         unreachable!("LTO is rejected in CodegenBackend::init")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+    use std::sync::Arc;
+
+    use mires_object::item::{read_object_shared_lazy, AllocShimBody, AllocatorProvider};
+
+    use super::*;
+
+    #[test]
+    fn select_object_codec_uses_none_only_for_ephemeral_leaf_dev_programs() {
+        // Unoptimized leaf program crates use `Codec::None`.
+        for ct in [CrateType::Executable, CrateType::Cdylib, CrateType::Dylib] {
+            assert_eq!(select_object_codec(&[ct], false, None), Codec::None);
+            assert_eq!(select_object_codec(&[ct], false, Some("")), Codec::None);
+        }
+        assert_eq!(
+            select_object_codec(&[CrateType::Cdylib, CrateType::Executable], false, None),
+            Codec::None
+        );
+
+        // `.rlib` crates (alone or combined with a program crate) and optimized builds stay LZ4.
+        assert_eq!(
+            select_object_codec(&[CrateType::Rlib], false, None),
+            Codec::Lz4
+        );
+        assert_eq!(
+            select_object_codec(&[CrateType::Cdylib, CrateType::Rlib], false, None),
+            Codec::Lz4
+        );
+        assert_eq!(
+            select_object_codec(&[CrateType::StaticLib], false, None),
+            Codec::Lz4
+        );
+        assert_eq!(select_object_codec(&[], false, None), Codec::Lz4);
+        assert_eq!(
+            select_object_codec(&[CrateType::Executable], true, None),
+            Codec::Lz4
+        );
+        assert_eq!(
+            select_object_codec(&[CrateType::Cdylib], true, None),
+            Codec::Lz4
+        );
+
+        // Explicit `MIRES_OBJECT_CODEC` overrides always win.
+        assert_eq!(
+            select_object_codec(&[CrateType::Cdylib], false, Some("lz4")),
+            Codec::Lz4
+        );
+        assert_eq!(
+            select_object_codec(&[CrateType::Cdylib], false, Some("deflate")),
+            Codec::Deflate
+        );
+        assert_eq!(
+            select_object_codec(&[CrateType::Rlib], true, Some("none")),
+            Codec::None
+        );
+    }
+
+    #[test]
+    fn write_object_with_codec_none_round_trips_through_lazy_reader() {
+        let item = JsItem::new_synthesized(
+            JsName::new("alloc_marker".to_owned()),
+            ItemKind::Alloc,
+            SynthesizedItem::AllocShim {
+                params: Vec::new(),
+                body: AllocShimBody::Empty,
+            },
+            BTreeSet::new(),
+            Vec::new(),
+            Linkage::fixed(JsName::new("alloc_marker".to_owned())),
+            "demo::alloc_marker".to_owned(),
+        )
+        .with_allocator_provider(AllocatorProvider::Default);
+        let sources = BTreeMap::from([("src/lib.rs".to_owned(), "pub fn main() {}\n".to_owned())]);
+        let bytes = crate::item::write_object_with_codec(
+            &[item],
+            "leaf_dev",
+            &ObjectIdentity::default(),
+            Interns::new(),
+            &sources,
+            Codec::None,
+        );
+        let backing: Arc<[u8]> = Arc::from(bytes);
+        let len = backing.len();
+        let read = read_object_shared_lazy(backing, 0..len)
+            .expect("lazy read succeeds")
+            .expect("valid mires object");
+        assert_eq!(read.header.codec, Codec::None);
+        assert_eq!(read.header.crate_name, "leaf_dev");
+        assert_eq!(read.items.len(), 1);
+        assert_eq!(read.items[0].name.as_str(), "alloc_marker");
+        assert_eq!(read.sources().expect("lazy sources decode"), sources);
+        read.verify_all_sections().expect("all checksums match");
     }
 }

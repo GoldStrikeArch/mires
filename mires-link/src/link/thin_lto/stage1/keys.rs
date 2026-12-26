@@ -6,17 +6,15 @@ use mires_object::item::{AllocShimBody, SynthesizedItem};
 use mires_object::jir::hash::{Hash128, Hasher128};
 use mires_object::jir::semantic::{AbiSignature, InlineHint, ItemId};
 use mires_object::jir::types::TypeId;
-use mires_object::object::{BlobRef, ItemKind, Linkage, Object, SectionId};
+use mires_object::object::{ItemKind, Linkage, Object, SectionId};
 
 use crate::analysis::byte_views::ByteViewPlan;
-use crate::analysis::heap::partition_facts as heap_partition_facts;
 use crate::item::{JsName, LinkItem, LinkJir};
 use crate::jir::summary::SemanticKey;
 use crate::link::compile::StrProvState;
-use crate::link::partition;
 use crate::link::partition::cache::{exe_fingerprint, FullKey};
+use crate::link::partition::{self, hash_item_types_and_origins, OriginHashMode};
 use crate::opts::Opts;
-use crate::plan::enum_repr::partition_facts;
 
 use super::slices::{is_offered_item, SliceBuildCtx, SliceKeyParts};
 use super::summary::{hash_slice_erased_cast_facts, valid_physical, GlobalDecisions};
@@ -26,10 +24,14 @@ use super::THIN_LTO_CACHE_TAG;
 // Narrow per-partition cache key hashing (zero body decoding / zero S1 inflation)
 // -------------------------------------------------------------------------------------------
 
-pub(super) fn compute_slice_full_key(
+/// Computes `(narrow_key, full_key)` for one Stage 2 partition slice in a single pass.
+///
+/// `narrow_key` covers sections 1..=7c and 9 WITHOUT `program_b1_key` (for Phase-O memoization
+/// across unrelated-crate edits); `full_key` derives from `(narrow_key, program_b1_key)`.
+pub(super) fn compute_slice_keys(
     ctx: &SliceBuildCtx<'_>,
     parts: &SliceKeyParts<'_>,
-) -> FullKey {
+) -> (FullKey, FullKey) {
     let mut hasher = Hasher128::new();
     hasher.write(THIN_LTO_CACHE_TAG);
     hasher.write(&exe_fingerprint().to_bytes());
@@ -54,12 +56,7 @@ pub(super) fn compute_slice_full_key(
     // 1. Partition's own items (already sorted by `JsName`).
     hasher.write(&(parts.part_items.len() as u64).to_le_bytes());
     for &idx in parts.part_items {
-        hash_own_item(
-            &mut hasher,
-            ctx.entries[idx as usize].1,
-            ctx.opts,
-            ctx.load_origins,
-        );
+        hash_own_item(&mut hasher, ctx.entries[idx as usize].1, ctx.opts);
     }
 
     // 2. Cross-partition inline imports (bodies decoded read-only into this partition).
@@ -75,7 +72,7 @@ pub(super) fn compute_slice_full_key(
     for &callee_idx in parts.import_indices {
         let (callee_name, callee) = ctx.entries[callee_idx as usize];
         hash_str(&mut hasher, callee_name.as_str());
-        hash_inline_import_item(&mut hasher, callee);
+        hash_inline_import_item(&mut hasher, callee, ctx.opts);
         for dep in &callee.refs {
             if let Some(&dep_idx) = ctx.reach_index.get(dep.as_str()) {
                 if ctx.item_part[dep_idx as usize] != parts.part_idx
@@ -154,33 +151,26 @@ pub(super) fn compute_slice_full_key(
 
     // 6. Narrow per-partition `EnumReprPlan` + `PodFlatPlan` + `SmiFields` slice (own partition,
     //    imported callee partitions, and relevant CHA partitions when virtual calls exist).
-    let mut imp_parts: Vec<u32> = Vec::new();
+    let mut imp_items_by_part: std::collections::BTreeMap<u32, Vec<u32>> =
+        std::collections::BTreeMap::new();
     for &callee_idx in parts.import_indices {
         let imp_part = ctx.item_part[callee_idx as usize];
         if imp_part != parts.part_idx {
-            imp_parts.push(imp_part);
+            imp_items_by_part
+                .entry(imp_part)
+                .or_default()
+                .push(callee_idx);
         }
     }
-    imp_parts.sort_unstable();
-    imp_parts.dedup();
+    let imp_parts: Vec<u32> = imp_items_by_part.keys().copied().collect();
 
-    match ctx.part_facts {
-        Some(all_facts) => {
+    match ctx.part_repr_slice_hashes {
+        Some(repr_hashes) => {
             hasher.write(&[1]);
-            partition_facts::hash_partition_repr_slice(
-                &mut hasher,
-                &all_facts[parts.part_idx as usize],
-                ctx.enum_repr,
-                ctx.pod_flat,
-            );
+            hasher.write(&repr_hashes[parts.part_idx as usize].to_bytes());
             hasher.write(&(imp_parts.len() as u64).to_le_bytes());
             for &imp_part in &imp_parts {
-                partition_facts::hash_partition_repr_slice(
-                    &mut hasher,
-                    &all_facts[imp_part as usize],
-                    ctx.enum_repr,
-                    ctx.pod_flat,
-                );
+                hasher.write(&repr_hashes[imp_part as usize].to_bytes());
             }
             if parts.has_relevant_cha {
                 hasher.write(&[1]);
@@ -192,29 +182,19 @@ pub(super) fn compute_slice_full_key(
         None => hasher.write(&[0]),
     }
 
-    // 7. Narrow per-partition `HeapPlan` slice (own partition, imported callee partitions, and
-    //    relevant CHA partitions) so unrelated crates' boxed types never bust this partition.
-    match ctx.part_heap_facts {
-        Some(all_heap_facts) => {
+    // 7. Narrow per-partition `HeapPlan` slice (own partition, imported callees' filtered slices
+    //    in sibling partitions, and relevant CHA items) so editing an un-imported sibling item
+    //    never invalidates this partition's Stage 2 cache key.
+    match (ctx.part_heap_slice_hashes, ctx.filtered_heap_slice_hashes) {
+        (Some(heap_hashes), Some(filtered_hashes)) => {
             hasher.write(&[1]);
-            heap_partition_facts::hash_partition_heap_slice(
-                &mut hasher,
-                &all_heap_facts[parts.part_idx as usize],
-                &ctx.globals.heap,
-                ctx.globals.byte_views,
-                ctx.globals.plain_box_only(),
-                ctx.globals.has_int_to_ptr(),
-            );
-            hasher.write(&(imp_parts.len() as u64).to_le_bytes());
-            for &imp_part in &imp_parts {
-                heap_partition_facts::hash_partition_heap_slice(
-                    &mut hasher,
-                    &all_heap_facts[imp_part as usize],
-                    &ctx.globals.heap,
-                    ctx.globals.byte_views,
-                    ctx.globals.plain_box_only(),
-                    ctx.globals.has_int_to_ptr(),
+            hasher.write(&heap_hashes[parts.part_idx as usize].to_bytes());
+            hasher.write(&(imp_items_by_part.len() as u64).to_le_bytes());
+            for (imp_part, imp_idxs) in imp_items_by_part {
+                let slice_hash = filtered_hashes.get(&(imp_part, imp_idxs)).expect(
+                    "invariant: filtered heap slice hash precomputed for every imported pair",
                 );
+                hasher.write(&slice_hash.to_bytes());
             }
             if parts.has_relevant_cha {
                 hasher.write(&[1]);
@@ -223,7 +203,7 @@ pub(super) fn compute_slice_full_key(
                 hasher.write(&[0]);
             }
         }
-        None => hasher.write(&[0]),
+        _ => hasher.write(&[0]),
     }
 
     // 7c. Narrow per-partition `ErasedCastFacts` slice (own partition, imported callee
@@ -236,18 +216,8 @@ pub(super) fn compute_slice_full_key(
         parts.has_relevant_cha,
     );
 
-    // 8. Whole-program B1 program key (only active for small/medium programs with native_types /
-    //    FatStrRegion / SoaPlan candidates; never set on > MAX_FULL_STRPROV_ITEMS builds).
-    match ctx.program_b1_key {
-        Some(b1_key) => {
-            hasher.write(&[1]);
-            hasher.write(&b1_key.to_bytes());
-        }
-        None => hasher.write(&[0]),
-    }
-
     // 9. Unused custom panic-hook folding flag (only when this partition or its imports mention
-    //    `std::panicking::has_custom_hook`).
+    //    `std::panicking::has_custom_hook`). Included in `narrow_key` before mixing `program_b1_key`.
     if !ctx.all_custom_panic_hook_names.is_empty() {
         let mentions_hook = parts
             .part_items
@@ -270,7 +240,23 @@ pub(super) fn compute_slice_full_key(
         hasher.write(&[0]);
     }
 
-    FullKey::from_hash(hasher.finish())
+    let narrow_hash = hasher.finish();
+    let narrow_key = FullKey::from_hash(narrow_hash);
+
+    // 8. Whole-program B1 program key (only active for small/medium programs with native_types /
+    //    FatStrRegion / SoaPlan candidates; never set on > MAX_FULL_STRPROV_ITEMS builds).
+    let mut full_hasher = Hasher128::new();
+    full_hasher.write(b"mires.thin_lto.full_key.v1\0");
+    full_hasher.write(&narrow_hash.to_bytes());
+    match ctx.program_b1_key {
+        Some(b1_key) => {
+            full_hasher.write(&[1]);
+            full_hasher.write(&b1_key.to_bytes());
+        }
+        None => full_hasher.write(&[0]),
+    }
+
+    (narrow_key, FullKey::from_hash(full_hasher.finish()))
 }
 
 pub(super) fn hash_global_flags(hasher: &mut Hasher128, globals: &GlobalDecisions) {
@@ -298,12 +284,7 @@ pub(super) fn hash_global_flags(hasher: &mut Hasher128, globals: &GlobalDecision
     ]);
 }
 
-pub(super) fn hash_own_item(
-    hasher: &mut Hasher128,
-    item: &LinkItem,
-    opts: &Opts,
-    load_origins: bool,
-) {
+pub(super) fn hash_own_item(hasher: &mut Hasher128, item: &LinkItem, opts: &Opts) {
     hash_str(hasher, item.name.as_str());
     hash_item_kind(hasher, item.kind);
     hash_str(hasher, &item.crate_name);
@@ -348,35 +329,22 @@ pub(super) fn hash_own_item(
                 }
                 None => hasher.write(&[0]),
             }
-            if load_origins && offered && has_body {
-                hash_opt_blob_ref(hasher, summary.origin_blob());
-            }
             hash_opt_type_id(hasher, summary.thin().and_then(|thin| thin.drop_glue_ty()));
         }
         None => hasher.write(&[0]),
     }
 
     // Non-offered items (`!has_body`, e.g. synthesized shims, consts, imports) are never decoded
-    // from JIR in Stage 2, so pin CGU S1/S5 checksums ONLY for offered JIR-body items.
+    // from JIR in Stage 2, so pin per-item type/origin digests ONLY for offered JIR-body items.
     if offered && has_body {
-        let obj = backing_object(&item.jir);
-        hash_opt_hash(
-            hasher,
-            obj.and_then(|o| section_checksum(o, SectionId::Interns)),
-        );
-        if load_origins {
-            hash_opt_hash(
-                hasher,
-                obj.and_then(|o| section_checksum(o, SectionId::Origins)),
-            );
-        }
+        hash_item_types_and_origins(hasher, item, OriginHashMode::from_opts(opts));
     } else {
         hash_str(hasher, &item.js);
         hash_opt_synthesized(hasher, item.synthesized.as_ref());
     }
 }
 
-pub(super) fn hash_inline_import_item(hasher: &mut Hasher128, callee: &LinkItem) {
+pub(super) fn hash_inline_import_item(hasher: &mut Hasher128, callee: &LinkItem, opts: &Opts) {
     hasher.write(&[1]);
     hash_item_kind(hasher, callee.kind);
     hash_linkage(hasher, &callee.linkage);
@@ -390,11 +358,7 @@ pub(super) fn hash_inline_import_item(hasher: &mut Hasher128, callee: &LinkItem)
         }
         None => hasher.write(&[0]),
     }
-    let obj = backing_object(&callee.jir);
-    hash_opt_hash(
-        hasher,
-        obj.and_then(|o| section_checksum(o, SectionId::Interns)),
-    );
+    hash_item_types_and_origins(hasher, callee, OriginHashMode::from_opts(opts));
 }
 
 pub(super) fn hash_external_dep_item(
@@ -557,18 +521,6 @@ pub(super) fn hash_opt_abi(hasher: &mut Hasher128, abi: Option<AbiSignature>) {
             }
             hasher.write(&[u8::from(abi.caller_location)]);
             hash_inline_hint(hasher, abi.inline);
-        }
-        None => hasher.write(&[0]),
-    }
-}
-
-pub(super) fn hash_opt_blob_ref(hasher: &mut Hasher128, blob: Option<BlobRef>) {
-    match blob {
-        Some(b) => {
-            hasher.write(&[1]);
-            hasher.write(&b.offset.to_le_bytes());
-            hasher.write(&b.clen.to_le_bytes());
-            hasher.write(&b.ulen.to_le_bytes());
         }
         None => hasher.write(&[0]),
     }

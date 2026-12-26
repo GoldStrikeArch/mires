@@ -44,6 +44,9 @@ pub struct PackageInfo {
     pub edition: String,
     pub manifest_path: PathBuf,
     pub manifest_dir: PathBuf,
+    /// True when the package declares a Cargo `custom-build` target (`build.rs` or explicit
+    /// `package.build`) or has a `build.rs` file in `manifest_dir`.
+    pub has_build_script: bool,
 }
 
 /// Scalar value accepted in `[package.metadata.mires.npm.publish-config]`.

@@ -5,6 +5,7 @@
 //! conservative hazard flags without decompressing or decoding S3 bodies.
 
 mod cfg;
+mod hashes;
 mod scan;
 #[cfg(test)]
 mod tests;
@@ -12,19 +13,23 @@ mod tests;
 use serde::{Deserialize, Serialize};
 
 use crate::ident::JsName;
+use crate::jir::hash::Hash128;
 use crate::jir::interns::Interns;
+use crate::jir::origin::OriginTable;
 use crate::jir::semantic::{
     Body, DefinitionId, FnBody, InlineHint, StaticBody, TypeId, VtableBody, VtableMethod,
 };
 use crate::jir::types::RepresentationCandidate;
 
 use self::cfg::analyze_cfg;
+pub use self::hashes::compute_origin_full_hash;
+use self::hashes::{compute_origin_locals_hash, compute_types_hash, TypeDescHashCache};
 use self::scan::{
     const_tree_is_zero_container, scan_const_tree, ty_contains_candidate_by_value, ThinScan,
 };
 
 /// Wire schema version of [`ThinSummary`].
-pub const THIN_SUMMARY_FORMAT: u16 = 6;
+pub const THIN_SUMMARY_FORMAT: u16 = 7;
 
 /// Conservative bitset of whole-program facts for one JIR-S item.
 #[derive(Clone, Copy, Debug, Default, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
@@ -53,6 +58,9 @@ impl ThinFlags {
     /// Function contains an inline `HostPayload::Block` or unrecognized host marker (may forge
     /// arbitrary JS objects / vtables; conservatively marks CHA globally incomplete).
     pub const HAS_HOST_BLOCK: Self = Self(1 << 18);
+    /// Item lowering may read `OriginTable` spans even when source maps are disabled (zombies,
+    /// `core::slice::align_to` casts, untracked `caller_location` intrinsics or asserts).
+    pub const MAY_READ_ORIGIN_SPANS: Self = Self(1 << 19);
 
     pub const fn empty() -> Self {
         Self::EMPTY
@@ -76,6 +84,10 @@ impl ThinFlags {
 
     pub const fn union(self, other: Self) -> Self {
         Self(self.0 | other.0)
+    }
+
+    pub const fn without(self, other: Self) -> Self {
+        Self(self.0 & !other.0)
     }
 }
 
@@ -134,6 +146,15 @@ pub struct ThinSummary {
     format: u16,
     pub flags: ThinFlags,
     pub est_bytes: u32,
+    /// Canonical hash of the transitive closure of `TypeDescriptor`, `ExportSchema`, and
+    /// `SigDescriptor` referenced by this item (zero CGU-local indices).
+    pub types_hash: Hash128,
+    /// Canonical hash of `OriginTable::locals` (resolved `StrId` strings, zero CGU indices;
+    /// zero when no `OriginTable` was supplied).
+    pub origin_locals_hash: Hash128,
+    /// Canonical hash of the full `OriginTable` (resolved `StrId` strings + `SourceFact`
+    /// file/line/col, zero S4 byte offsets; zero when no `OriginTable` was supplied).
+    pub origin_full_hash: Hash128,
     pub kind: ThinSummaryKind,
 }
 
@@ -145,8 +166,33 @@ impl ThinSummary {
             format: THIN_SUMMARY_FORMAT,
             flags,
             est_bytes,
+            types_hash: Hash128 { lo: 0, hi: 0 },
+            origin_locals_hash: Hash128 { lo: 0, hi: 0 },
+            origin_full_hash: Hash128 { lo: 0, hi: 0 },
             kind,
         }
+    }
+
+    /// Attaches canonical per-item type-closure and origin digests.
+    #[must_use]
+    pub const fn with_hashes(
+        mut self,
+        types_hash: Hash128,
+        origin_locals_hash: Hash128,
+        origin_full_hash: Hash128,
+    ) -> Self {
+        self.types_hash = types_hash;
+        self.origin_locals_hash = origin_locals_hash;
+        self.origin_full_hash = origin_full_hash;
+        self
+    }
+
+    /// Whether canonical per-item type/origin hashes have been populated (as opposed to a
+    /// synthetic placeholder created via [`ThinSummary::new`]).
+    #[inline]
+    #[must_use]
+    pub const fn has_canonical_hashes(&self) -> bool {
+        self.types_hash.lo != 0 || self.types_hash.hi != 0
     }
 
     /// Wire format version recorded in this summary.
@@ -163,6 +209,22 @@ impl ThinSummary {
         self.format == THIN_SUMMARY_FORMAT
     }
 
+    /// Whether two summaries agree on all whole-program semantic facts independent of per-object
+    /// `Interns`/`OriginTable` encodings and per-copy zombie-derived `MAY_READ_ORIGIN_SPANS`.
+    ///
+    /// Used when deduplicating identical generic instantiations emitted by multiple crates: the
+    /// surviving winner keeps its own backing `Interns`/`OriginTable` (and therefore its own
+    /// `types_hash`, `origin_locals_hash`, `origin_full_hash`) while conservatively unioning
+    /// `MAY_READ_ORIGIN_SPANS` across duplicates.
+    #[must_use]
+    pub fn semantically_matches(&self, other: &Self) -> bool {
+        self.format == other.format
+            && self.flags.without(ThinFlags::MAY_READ_ORIGIN_SPANS)
+                == other.flags.without(ThinFlags::MAY_READ_ORIGIN_SPANS)
+            && self.est_bytes == other.est_bytes
+            && self.kind == other.kind
+    }
+
     /// Overrides the format version tag (intended for stale-format rejection tests).
     #[must_use]
     pub const fn with_format(mut self, format: u16) -> Self {
@@ -170,13 +232,47 @@ impl ThinSummary {
         self
     }
 
-    /// Computes the canonical [`ThinSummary`] of `body` in a single iterative pass.
+    /// Computes the canonical digest of the full [`OriginTable`] (resolved `StrId` strings +
+    /// `SourceFact` file/line/col, zero CGU indices or S4 byte offsets). Matches
+    /// [`ThinSummary::origin_full_hash`] bit-for-bit.
+    pub fn compute_origin_full_hash(origins: Option<&OriginTable>, interns: &Interns) -> Hash128 {
+        compute_origin_full_hash(origins, interns)
+    }
+
+    /// Computes the canonical [`ThinSummary`] of `body` in a single iterative pass (with empty
+    /// origin digests).
     pub fn of(body: &Body, interns: &Interns) -> Self {
-        match body {
+        Self::of_with_origins(body, None, interns)
+    }
+
+    /// Computes the canonical [`ThinSummary`] of `body` together with optional [`OriginTable`]
+    /// digests.
+    pub fn of_with_origins(body: &Body, origins: Option<&OriginTable>, interns: &Interns) -> Self {
+        let mut cache = TypeDescHashCache::new();
+        Self::of_with_origins_cached(body, origins, interns, false, &mut cache)
+    }
+
+    /// Computes the canonical [`ThinSummary`] of `body` and optional `origins`, reusing a
+    /// CGU-wide per-`TypeId` shallow descriptor hash cache across items in [`crate::object::Writer`].
+    pub(crate) fn of_with_origins_cached(
+        body: &Body,
+        origins: Option<&OriginTable>,
+        interns: &Interns,
+        has_meta_zombies: bool,
+        type_cache: &mut TypeDescHashCache,
+    ) -> Self {
+        let mut summary = match body {
             Body::Function(func) => summarize_function(func, interns),
             Body::Vtable(vtable) => summarize_vtable(vtable, interns),
             Body::Static(static_body) => summarize_static(static_body, interns),
+        };
+        if has_meta_zombies {
+            summary.flags.insert(ThinFlags::MAY_READ_ORIGIN_SPANS);
         }
+        summary.types_hash = compute_types_hash(body, interns, type_cache);
+        summary.origin_locals_hash = compute_origin_locals_hash(origins, interns);
+        summary.origin_full_hash = compute_origin_full_hash(origins, interns);
+        summary
     }
 
     /// Borrows the [`ThinFnSummary`] when this summary describes a function.

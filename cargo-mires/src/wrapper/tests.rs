@@ -4,7 +4,7 @@ use crate::cli::{CfgSpec, PanicMode, Sha256Hex};
 use crate::sysroot::TargetSpec;
 
 use super::rewrite::{
-    has_cfg, resolve_rustc_threads, rewrite_args, rewrite_args_with_threads,
+    has_cfg, predict_dep_info_path, resolve_rustc_threads, rewrite_args, rewrite_args_with_threads,
     TEST_MAIN_ROOT_SENTINEL,
 };
 use super::*;
@@ -807,4 +807,54 @@ fn adaptive_z_threads_selects_primary_and_dep_counts_and_respects_overrides() {
     ]);
     let probe_res = rewrite_args_with_threads(&probe_args, &build_cfg, Some("4"), 12);
     assert!(!probe_res.args().iter().any(|a| a.starts_with("-Zthreads")));
+}
+
+#[test]
+fn bridge_program_output_hard_links_and_overwrites_existing_cargo_expected() {
+    let dir =
+        crate::util::TempDirGuard::create_unique(&env::temp_dir(), "cargo-mires-bridge").unwrap();
+    let raw = dir.path().join("my_app-1234");
+    let expected = dir.path().join("my_app-1234.wasm");
+    fs::write(&raw, b"v1-js").unwrap();
+    fs::write(&expected, b"stale-js").unwrap();
+
+    let paths = ProgramOutputPaths {
+        raw_output: raw.clone(),
+        cargo_expected: expected.clone(),
+    };
+    let bridged = bridge_program_output(&paths);
+    assert_eq!(bridged, Some(raw));
+    assert_eq!(fs::read(&expected).unwrap(), b"v1-js");
+}
+
+#[test]
+fn predicts_dep_info_paths_for_out_dir_explicit_emit_and_dash_o() {
+    let out_dir_paths = ProgramOutputPaths {
+        raw_output: PathBuf::from("/t/deps/my_app-99aa"),
+        cargo_expected: PathBuf::from("/t/deps/my_app-99aa.wasm"),
+    };
+    assert_eq!(
+        predict_dep_info_path(&strs(&["--emit=dep-info,link"]), &out_dir_paths),
+        Some(PathBuf::from("/t/deps/my_app-99aa.d"))
+    );
+    assert_eq!(
+        predict_dep_info_path(
+            &strs(&["--emit", "dep-info=/custom/out.d,link"]),
+            &out_dir_paths
+        ),
+        Some(PathBuf::from("/custom/out.d"))
+    );
+    assert_eq!(
+        predict_dep_info_path(&strs(&["--emit=link"]), &out_dir_paths),
+        None
+    );
+
+    let dash_o_paths = ProgramOutputPaths {
+        raw_output: PathBuf::from("/t/out/app.mjs"),
+        cargo_expected: PathBuf::from("/t/out/app.mjs"),
+    };
+    assert_eq!(
+        predict_dep_info_path(&strs(&["--emit=dep-info,link"]), &dash_o_paths),
+        Some(PathBuf::from("/t/out/app.d"))
+    );
 }

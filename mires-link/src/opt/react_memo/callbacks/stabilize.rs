@@ -431,31 +431,153 @@ fn apply_edits_to_candidate(
     }
 }
 
-pub(in super::super) fn stabilize_event_only_callbacks_with_counts(
+#[derive(Clone, Copy)]
+pub(in super::super) struct CallbackCacheCtx<'a> {
+    pub(in super::super) cache: &'a crate::link::thin_lto::stage2::post_o_cache::PostOB1MemCache,
+    pub(in super::super) digest_state: &'a super::super::ReactDigestState<'a>,
+    pub(in super::super) program_react_equiv: mires_object::jir::hash::Hash128,
+    pub(in super::super) items_digest: mires_object::jir::hash::Hash128,
+    pub(in super::super) live_digest: mires_object::jir::hash::Hash128,
+    pub(in super::super) table_meta_digest: mires_object::jir::hash::Hash128,
+}
+
+fn hash_element_ctors(
+    element_ctors: &BTreeMap<JsName, ElementCtorHelper>,
+) -> mires_object::jir::hash::Hash128 {
+    use mires_object::jir::hash::Hasher128;
+    let mut h = Hasher128::new();
+    h.write(b"mires.react.el_ctors.v1\0");
+    h.write(&(element_ctors.len() as u64).to_le_bytes());
+    let write_opt = |hasher: &mut Hasher128, v: Option<usize>| match v {
+        Some(x) => {
+            hasher.write(&[1]);
+            hasher.write(&(x as u64).to_le_bytes());
+        }
+        None => hasher.write(&[0]),
+    };
+    for (name, c) in element_ctors {
+        h.write(&(name.as_str().len() as u64).to_le_bytes());
+        h.write(name.as_str().as_bytes());
+        h.write(&(c.type_param as u64).to_le_bytes());
+        write_opt(&mut h, c.props_param);
+        write_opt(&mut h, c.key_param);
+        write_opt(&mut h, c.ref_param);
+    }
+    h.finish()
+}
+
+pub(in super::super) fn stabilize_event_only_callbacks_with_counts_cached(
     table: &mut BTreeMap<JsName, LinkItem>,
     funcs: &mut BTreeMap<JsName, Result<VerifiedFunc<PreAbi>, Decline>>,
     live: &BTreeSet<JsName>,
     items: &ItemIndex,
     element_ctors: &BTreeMap<JsName, ElementCtorHelper>,
+    cache_ctx: Option<CallbackCacheCtx<'_>>,
 ) -> (BTreeSet<JsName>, BTreeMap<JsName, u32>) {
-    let mut planned: BTreeMap<JsName, Vec<CallbackStabilizeEdit>> = BTreeMap::new();
-    for fname in live {
-        let (Some(Ok(func)), Some(interns)) = (
-            funcs.get(fname),
-            table.get(fname).and_then(|it| it.jir.interns()),
-        ) else {
-            continue;
-        };
-        let fn_edits =
-            plan_fn_callback_edits(table, funcs, items, element_ctors, fname, func, interns);
-        if !fn_edits.is_empty() {
-            planned.insert(fname.clone(), fn_edits);
-        }
+    use crate::link::thin_lto::stage2::post_o_cache::CachedReactCallbackResult;
+    use mires_object::jir::hash::{Hash128, Hasher128};
+    use std::sync::Arc;
+
+    // Only functions containing a `c(N)` memo cache allocation can have stabilized callback slots.
+    let work: Vec<(&JsName, &Func, &Interns)> = live
+        .iter()
+        .filter_map(|fname| {
+            let (Some(Ok(func)), Some(interns)) = (
+                funcs.get(fname),
+                table.get(fname).and_then(|it| it.jir.interns()),
+            ) else {
+                return None;
+            };
+            func_has_memo_cache(func, interns).then_some((fname, func.as_func(), interns))
+        })
+        .collect();
+    if work.is_empty() {
+        return (BTreeSet::new(), BTreeMap::new());
     }
 
     let mut touched = BTreeSet::new();
     let mut counts = BTreeMap::new();
-    for (fname, edits) in planned {
+    let mut cached_mods: Vec<(JsName, Arc<VerifiedFunc<PreAbi>>, Interns, u32)> = Vec::new();
+    let mut miss_work: Vec<(&JsName, &Func, &Interns, Option<Hash128>)> = Vec::new();
+
+    if let Some(ctx) = cache_ctx {
+        let el_ctors_digest = hash_element_ctors(element_ctors);
+        let keys: Vec<Option<Hash128>> = work
+            .iter()
+            .map(|&(fname, _, _)| {
+                let local_raw = ctx.digest_state.local_raw_of(fname)?;
+                let mut kh = Hasher128::new();
+                kh.write(b"mires.react.cb_fn.v2\0");
+                kh.write(&local_raw.to_bytes());
+                kh.write(&ctx.program_react_equiv.to_bytes());
+                kh.write(&ctx.items_digest.to_bytes());
+                kh.write(&el_ctors_digest.to_bytes());
+                kh.write(&ctx.live_digest.to_bytes());
+                kh.write(&ctx.table_meta_digest.to_bytes());
+                Some(kh.finish())
+            })
+            .collect();
+        let probe: Vec<Hash128> = keys.iter().copied().flatten().collect();
+        let hits = ctx.cache.get_react_callbacks_fn_batch(&probe);
+        let mut hit_iter = hits.into_iter();
+        for (&(fname, func, interns), key_opt) in work.iter().zip(keys) {
+            let hit = key_opt.and_then(|_| hit_iter.next().flatten());
+            match hit {
+                Some(CachedReactCallbackResult::Unchanged) => {}
+                Some(CachedReactCallbackResult::Modified {
+                    func: cached_fn,
+                    memo_ids_hash,
+                    edit_count,
+                }) => {
+                    let mut next_ins = interns.clone();
+                    let ids = ensure_memo_interns(&mut next_ins);
+                    if ids.content_digest() == memo_ids_hash {
+                        cached_mods.push((fname.clone(), cached_fn, next_ins, edit_count));
+                    } else {
+                        miss_work.push((fname, func, interns, key_opt));
+                    }
+                }
+                None => miss_work.push((fname, func, interns, key_opt)),
+            }
+        }
+    } else {
+        for (fname, func, interns) in work {
+            miss_work.push((fname, func, interns, None));
+        }
+    }
+
+    let plan_one =
+        |&(fname, func, interns, key_opt): &(&JsName, &Func, &Interns, Option<Hash128>)| {
+            let fn_edits =
+                plan_fn_callback_edits(table, funcs, items, element_ctors, fname, func, interns);
+            (fname.clone(), key_opt, fn_edits)
+        };
+    let planned: Vec<(JsName, Option<Hash128>, Vec<CallbackStabilizeEdit>)> =
+        if miss_work.len() > 16 && crate::par::num_threads() > 1 {
+            crate::par::map(&miss_work, plan_one)
+        } else {
+            miss_work.iter().map(plan_one).collect()
+        };
+
+    for (fname, cached_fn, next_ins, edit_count) in cached_mods {
+        if let Some(item) = table.get_mut(&fname) {
+            item.jir.use_interns(next_ins);
+        }
+        if let Some(Ok(func)) = funcs.get_mut(&fname) {
+            *func = (*cached_fn).clone();
+            counts.insert(fname.clone(), edit_count);
+            touched.insert(fname);
+        }
+    }
+
+    let mut to_cache: Vec<(Hash128, CachedReactCallbackResult)> = Vec::new();
+    for (fname, key_opt, edits) in planned {
+        if edits.is_empty() {
+            if let Some(k) = key_opt {
+                to_cache.push((k, CachedReactCallbackResult::Unchanged));
+            }
+            continue;
+        }
         let edit_count = edits.len() as u32;
         let Some(orig_interns) = table.get(&fname).and_then(|it| it.jir.interns()) else {
             continue;
@@ -481,12 +603,30 @@ pub(in super::super) fn stabilize_event_only_callbacks_with_counts(
             },
         );
         if let TxOutcome::Committed { func: updated, .. } = outcome {
+            let memo_ids_hash = ids.content_digest();
+            if let Some(k) = key_opt {
+                to_cache.push((
+                    k,
+                    CachedReactCallbackResult::Modified {
+                        func: Arc::new(updated.clone()),
+                        memo_ids_hash,
+                        edit_count,
+                    },
+                ));
+            }
             if let Some(item) = table.get_mut(&fname) {
                 item.jir.use_interns(next_interns);
             }
             *func = updated;
             counts.insert(fname.clone(), edit_count);
             touched.insert(fname);
+        } else if let Some(k) = key_opt {
+            to_cache.push((k, CachedReactCallbackResult::Unchanged));
+        }
+    }
+    if let Some(ctx) = cache_ctx {
+        if !to_cache.is_empty() {
+            ctx.cache.insert_react_callbacks_fn_batch(to_cache);
         }
     }
     (touched, counts)

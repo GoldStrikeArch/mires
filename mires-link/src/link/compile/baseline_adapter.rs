@@ -221,10 +221,11 @@ impl crate::link::partition::BaselineLowerer for DriverBaselineRunner {
                 return None;
             }
             let probe_live: BTreeSet<JsName> = input.probe_names.iter().cloned().collect();
-            crate::opt::type_id_fold::fold_const_type_id_branches(
+            let _ = crate::opt::type_id_fold::fold_const_type_id_branches_tracking(
                 input.table,
                 &probe_live,
                 &mut funcs,
+                any_probe_tid,
             );
         }
         crate::analysis::str_provenance::probe_fat_str_witness(
@@ -517,7 +518,12 @@ fn build_baseline_fallback_funcs(
                     built.entry(k).or_insert(v);
                 }
             }
-            crate::opt::type_id_fold::fold_const_type_id_branches(table, bcx.live, &mut built);
+            let _ = crate::opt::type_id_fold::fold_const_type_id_branches_tracking(
+                table,
+                bcx.live,
+                &mut built,
+                bcx.need_type_id_fold,
+            );
             built.retain(|name, _| fallback_set.contains(name));
         }
         let drop_helpers = crate::opt::tail_call::collect_box_drop_wrapper_callees(
@@ -1012,5 +1018,254 @@ fn lower_partition_miss_batch(
         hoisted_consts_by_item,
         meta_by_item,
         added_items,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::jir::repr::{BlockTarget, FuncBuilder, OpKind, RCallee, RTerm, SwitchCase};
+    use crate::jir::semantic::{
+        AbiSignature, CallSemantic, ConstTree, DefinitionId, ItemId, Signature, TypeId,
+    };
+    use crate::jir::types::{IntFacts, IntWidth, JsFacts, JsShape, LayoutFacts, TypeDescriptor};
+    use mires_object::item::{AllocatorProvider, ItemKind, LinkJir, Linkage, OptimizationInfo};
+    use mires_object::jir::interns::Interns;
+    use mires_object::jir::origin::{CallerLocation, OriginId};
+    use mires_object::jir::types::TypeKind;
+    use mires_object::object::ItemMap;
+
+    const O: OriginId = OriginId(0);
+    const BOOL: TypeId = TypeId(1);
+    const USIZE: TypeId = TypeId(2);
+
+    fn make_interns() -> Interns {
+        let mut interns = Interns::default();
+        interns.intern_type(TypeDescriptor {
+            id: BOOL,
+            name: None,
+            kind: TypeKind::Bool,
+            layout: LayoutFacts::sized(1, std::num::NonZeroU64::MIN),
+            js: JsFacts::plain(BOOL),
+        });
+        let mut usize_js = JsFacts::plain(USIZE);
+        usize_js.shape = JsShape::Int(IntFacts {
+            signed: false,
+            width: IntWidth::W32,
+        });
+        interns.intern_type(TypeDescriptor {
+            id: USIZE,
+            name: None,
+            kind: TypeKind::Integer {
+                signed: false,
+                width: IntWidth::W32,
+            },
+            layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
+            js: usize_js,
+        });
+        interns
+    }
+
+    fn mk_link_item(name: &str, interns: Interns) -> LinkItem {
+        LinkItem {
+            name: JsName::new(name.to_owned()),
+            kind: ItemKind::Fn,
+            js: String::new(),
+            refs: BTreeSet::new(),
+            zombies: Vec::new(),
+            linkage: Linkage::internal(),
+            debug_path: name.to_owned(),
+            crate_name: "test".to_owned(),
+            synthesized: None,
+            map: ItemMap::default(),
+            dts: None,
+            optimization: OptimizationInfo::default(),
+            allocator_provider: AllocatorProvider::default(),
+            jir: LinkJir::from_summary_with_interns(
+                crate::jir::summary::ItemSummary::synthetic_available(JsName::from(name), None),
+                std::sync::Arc::new(interns),
+            ),
+        }
+    }
+
+    /// Regression test for the `vite-react-app` `dev` cached-vs-uncached parity bug:
+    /// when `need_type_id_fold` is true because a `TypeId`-using function lives in a HIT partition
+    /// (not in the MISS `built` map), folding MUST still run with `force_run = true` so 0-arg
+    /// `size_of`-like constant branches inside MISS functions fold identically to uncached builds.
+    #[test]
+    fn type_id_fold_force_run_folds_zero_arg_size_of_when_type_id_fn_is_cached() {
+        let helper_name = JsName::new("core$mem$size_of$Zst".to_owned());
+        let caller_name = JsName::new("pack_rust_props".to_owned());
+
+        let helper_interns = make_interns();
+        let mut caller_interns = make_interns();
+        let helper_sym = caller_interns.intern_str(helper_name.as_str());
+
+        let helper_id = ItemId {
+            definition: DefinitionId {
+                crate_id: 1,
+                local_hash: 10,
+            },
+            instantiation: 0,
+        };
+        let caller_id = ItemId {
+            definition: DefinitionId {
+                crate_id: 1,
+                local_hash: 20,
+            },
+            instantiation: 0,
+        };
+
+        let mut hb = FuncBuilder::new(
+            helper_id,
+            Signature {
+                abi: AbiSignature::default(),
+                arguments: Vec::new(),
+                result: USIZE,
+            },
+        );
+        let z = hb.op(
+            FuncBuilder::ENTRY,
+            OpKind::Const(ConstTree::Scalar {
+                bits: 0,
+                width: IntWidth::W32,
+            }),
+            USIZE,
+            O,
+        );
+        hb.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(z)));
+        let helper_vf = hb
+            .finish()
+            .into_verified::<PreAbi>(&helper_interns.types)
+            .expect("helper verifies");
+
+        let mut cb = FuncBuilder::new(
+            caller_id,
+            Signature {
+                abi: AbiSignature::default(),
+                arguments: Vec::new(),
+                result: USIZE,
+            },
+        );
+        let e = FuncBuilder::ENTRY;
+        let sz = cb.op(
+            e,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: helper_id,
+                    link_name: helper_sym,
+                },
+                args: Vec::new(),
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Ordinary,
+            },
+            USIZE,
+            O,
+        );
+        let zero = cb.op(
+            e,
+            OpKind::Const(ConstTree::Scalar {
+                bits: 0,
+                width: IntWidth::W32,
+            }),
+            USIZE,
+            O,
+        );
+        let eq = cb.op(
+            e,
+            OpKind::Binary {
+                op: crate::jir::semantic::BinaryOp::Eq,
+                l: sz,
+                r: zero,
+                ty: USIZE,
+            },
+            BOOL,
+            O,
+        );
+        let b_true = cb.block();
+        let b_false = cb.block();
+        let c1 = cb.op(
+            b_true,
+            OpKind::Const(ConstTree::Scalar {
+                bits: 1,
+                width: IntWidth::W32,
+            }),
+            USIZE,
+            O,
+        );
+        cb.terminate(b_true, RTerm::Return(Some(c1)));
+        let c2 = cb.op(
+            b_false,
+            OpKind::Const(ConstTree::Scalar {
+                bits: 2,
+                width: IntWidth::W32,
+            }),
+            USIZE,
+            O,
+        );
+        cb.terminate(b_false, RTerm::Return(Some(c2)));
+        cb.terminate(
+            e,
+            RTerm::Switch {
+                scrut: eq,
+                scrut_ty: BOOL,
+                cases: vec![SwitchCase::bare(1, b_true)],
+                default: BlockTarget::bare(b_false),
+            },
+        );
+        let caller_vf = cb
+            .finish()
+            .into_verified::<PreAbi>(&caller_interns.types)
+            .expect("caller verifies");
+
+        let mut table = BTreeMap::new();
+        table.insert(
+            helper_name.clone(),
+            mk_link_item(helper_name.as_str(), helper_interns),
+        );
+        table.insert(
+            caller_name.clone(),
+            mk_link_item(caller_name.as_str(), caller_interns),
+        );
+        let live: BTreeSet<JsName> = [helper_name.clone(), caller_name.clone()]
+            .into_iter()
+            .collect();
+
+        let mut built_without_force = BTreeMap::new();
+        built_without_force.insert(helper_name.clone(), Ok(helper_vf.clone()));
+        built_without_force.insert(caller_name.clone(), Ok(caller_vf.clone()));
+        let touched_unforced = crate::opt::type_id_fold::fold_const_type_id_branches_tracking(
+            &table,
+            &live,
+            &mut built_without_force,
+            false,
+        );
+        assert!(
+            touched_unforced.is_empty(),
+            "without force_run, missing TypeId fn skips folding"
+        );
+
+        let mut built_forced = BTreeMap::new();
+        built_forced.insert(helper_name, Ok(helper_vf));
+        built_forced.insert(caller_name.clone(), Ok(caller_vf));
+        let touched_forced = crate::opt::type_id_fold::fold_const_type_id_branches_tracking(
+            &table,
+            &live,
+            &mut built_forced,
+            true,
+        );
+        assert!(
+            touched_forced.contains(&caller_name),
+            "force_run = true must fold size_of == 0 branch even when TypeId fn lives in HIT partition"
+        );
+        let folded_caller = built_forced[&caller_name].as_ref().expect("verified");
+        assert!(
+            !folded_caller
+                .as_func()
+                .blocks
+                .iter()
+                .any(|b| matches!(b.term, RTerm::Switch { .. })),
+            "switch on size_of() == 0 must be pruned"
+        );
     }
 }

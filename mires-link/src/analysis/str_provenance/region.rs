@@ -273,15 +273,100 @@ fn any_const_or_static_str_in_demands(
     false
 }
 
-/// Computes a sound region-scoped `fat_str` partition over the post-Phase-O reachable call graph.
-///
-/// Fails closed (`FatStrRegion::default()`, `enabled = false`) whenever:
-/// - `MIRES_STR_PROVENANCE=fat` or `MIRES_FAT_STR_REGION=off` is set;
-/// - any exported or root item is pulled into `R`;
-/// - any non-entry function in `R_up` is address-taken or lacks callers;
-/// - any `&str`-carrying non-vtable function pointer or `static` is shared across `R` and `!R`;
-/// - any shared downward callee is missing an `Ok(Func)` body or already committed in `native_bodies`;
-/// - or no functions remain outside `R`.
+/// Inputs for [`compute_fat_region_with_cached_analysis`].
+pub(crate) struct CachedFatRegionInput<'a, F> {
+    pub(crate) table: &'a BTreeMap<JsName, LinkItem>,
+    pub(crate) funcs: &'a BTreeMap<JsName, Result<F, Decline>>,
+    pub(crate) native_bodies: &'a BTreeMap<JsName, NativeBody>,
+    pub(crate) vtables_index: &'a crate::lower::js::unsize::VtableIndex,
+    pub(crate) extra_roots: &'a [String],
+    pub(crate) native_string_enabled: bool,
+    pub(crate) fast_str_hooks_enabled: bool,
+    pub(crate) cached: &'a super::CachedPostOStrProv,
+}
+
+/// Computes a sound region-scoped `&str` partition reusing converged post-O provenance summaries
+/// and reachability from [`super::analyze_plan_cached_for_region`], skipping redundant whole-
+/// program summary convergence and demand detection when no functions changed in between.
+pub(crate) fn compute_fat_region_with_cached_analysis<F: std::borrow::Borrow<Func>>(
+    input: CachedFatRegionInput<'_, F>,
+) -> FatStrRegion {
+    let CachedFatRegionInput {
+        table,
+        funcs,
+        native_bodies,
+        vtables_index,
+        extra_roots,
+        native_string_enabled,
+        fast_str_hooks_enabled,
+        cached,
+    } = input;
+    let cfg = FatRegionConfig {
+        table,
+        funcs,
+        native_bodies,
+        vtables_index,
+        extra_roots,
+        native_string_enabled,
+        fast_str_hooks_enabled,
+        mode: env_mode(),
+    };
+    if cfg.mode != StrProvenanceMode::Auto || region_disabled_by_env() {
+        return FatStrRegion::default();
+    }
+    let Some((string_provenance_observed, trigger_funcs)) = cached.plan.fat_details() else {
+        return FatStrRegion::Disabled;
+    };
+    if trigger_funcs.is_empty() {
+        return FatStrRegion::Disabled;
+    }
+    let debug = str_prov_debug_enabled();
+    let (active_funcs, host_delegated_funcs) = super::build_active_funcs(
+        cfg.table,
+        cfg.funcs,
+        cfg.native_bodies,
+        &cached.reachable_items,
+        &cached.std_crate_ids,
+        true,
+    );
+    let mut summaries = SummaryTable::from_subset(
+        active_funcs
+            .iter()
+            .map(|af| {
+                let sum = cached.summaries.get(af.name).cloned().unwrap_or_default();
+                (af.name.as_str(), sum)
+            })
+            .chain(
+                host_delegated_funcs
+                    .iter()
+                    .map(|af| (af.name.as_str(), super::summary::FuncSummary::default())),
+            ),
+    );
+    for af in &host_delegated_funcs {
+        summaries.insert_default(af.name.as_str());
+    }
+    let active_funcs = merge_sorted_active_funcs(active_funcs, host_delegated_funcs);
+    if active_funcs.is_empty() {
+        return FatStrRegion::default();
+    }
+    let const_str_in_demands = !string_provenance_observed
+        && any_const_or_static_str_in_demands(
+            &active_funcs,
+            trigger_funcs,
+            &cached.std_crate_ids,
+            &summaries,
+        );
+    FatRegionBuilder::new(
+        &cfg,
+        &active_funcs,
+        &summaries,
+        string_provenance_observed,
+        const_str_in_demands,
+        debug,
+    )
+    .build(trigger_funcs)
+}
+
 pub fn compute_fat_region<F: std::borrow::Borrow<Func>>(
     table: &BTreeMap<JsName, LinkItem>,
     funcs: &BTreeMap<JsName, Result<F, Decline>>,
@@ -1521,6 +1606,7 @@ fn compute_fat_region_from_config<F: std::borrow::Borrow<Func>>(
     let AnalysisState {
         plan,
         std_crate_ids,
+        reachable_items: _,
         active_funcs,
         host_delegated_funcs,
         mut summaries,

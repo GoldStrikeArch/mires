@@ -5,8 +5,10 @@ use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use mires_config::{PanicTarget, SafeRelPath, Sha256Hex};
+use serde::{Deserialize, Serialize};
 
 use crate::archive;
 use crate::cli::{
@@ -532,9 +534,12 @@ pub fn ensure_checkout_backend_built(
         .unwrap_or(default_linker);
 
     if dylib_path.is_file() && mires_link_path.is_file() {
-        if let Some(warning) =
-            check_checkout_binaries_freshness(checkout_root, &dylib_path, &mires_link_path)
-        {
+        if let Some(warning) = check_checkout_binaries_freshness_cached(
+            checkout_root,
+            &dylib_path,
+            &mires_link_path,
+            SystemTime::now(),
+        ) {
             eprintln!("warning: {warning}");
         }
         return Ok((dylib_path, mires_link_path));
@@ -588,6 +593,78 @@ pub fn ensure_checkout_backend_built(
         )));
     }
     Ok((dylib_path, final_linker))
+}
+
+const FRESHNESS_CACHE_SCHEMA: u32 = 1;
+const FRESHNESS_CACHE_TTL: Duration = Duration::from_secs(30);
+const FRESHNESS_STAMP_FILE: &str = ".mires-freshness-stamp";
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+struct BinaryFileStamp {
+    len: u64,
+    mtime_secs: u64,
+    mtime_nanos: u32,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct FreshnessStamp {
+    schema: u32,
+    dylib: BinaryFileStamp,
+    linker: BinaryFileStamp,
+    checked_at_secs: u64,
+    warning: Option<String>,
+}
+
+fn stat_binary_stamp(path: &Path) -> Option<BinaryFileStamp> {
+    let meta = fs::metadata(path).ok()?;
+    let modified = meta.modified().ok()?.duration_since(UNIX_EPOCH).ok()?;
+    Some(BinaryFileStamp {
+        len: meta.len(),
+        mtime_secs: modified.as_secs(),
+        mtime_nanos: modified.subsec_nanos(),
+    })
+}
+
+/// Cached wrapper around [`check_checkout_binaries_freshness`] that avoids walking ~600 compiler
+/// source files on every build when `dylib` and `mires-link` have not changed within a short TTL.
+pub(super) fn check_checkout_binaries_freshness_cached(
+    checkout_root: &Path,
+    dylib_path: &Path,
+    mires_link_path: &Path,
+    now: SystemTime,
+) -> Option<String> {
+    let dylib_stamp = stat_binary_stamp(dylib_path)?;
+    let linker_stamp = stat_binary_stamp(mires_link_path)?;
+    let now_secs = now.duration_since(UNIX_EPOCH).ok()?.as_secs();
+    let stamp_path = checkout_root.join("target").join(FRESHNESS_STAMP_FILE);
+
+    if let Ok(raw) = fs::read(&stamp_path) {
+        if let Ok(entry) = serde_json::from_slice::<FreshnessStamp>(&raw) {
+            if entry.schema == FRESHNESS_CACHE_SCHEMA
+                && entry.dylib == dylib_stamp
+                && entry.linker == linker_stamp
+                && now_secs >= entry.checked_at_secs
+                && now_secs.saturating_sub(entry.checked_at_secs) < FRESHNESS_CACHE_TTL.as_secs()
+            {
+                return entry.warning;
+            }
+        }
+    }
+
+    let warning = check_checkout_binaries_freshness(checkout_root, dylib_path, mires_link_path);
+    let entry = FreshnessStamp {
+        schema: FRESHNESS_CACHE_SCHEMA,
+        dylib: dylib_stamp,
+        linker: linker_stamp,
+        checked_at_secs: now_secs,
+        warning: warning.clone(),
+    };
+    if let Ok(serialized) = serde_json::to_vec(&entry) {
+        if crate::util::write_file_atomic(&stamp_path, &serialized).is_err() {
+            // Best-effort cache persistence; ignore read-only target dirs.
+        }
+    }
+    warning
 }
 
 pub(super) fn check_checkout_binaries_freshness(

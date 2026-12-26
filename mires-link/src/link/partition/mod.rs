@@ -38,7 +38,10 @@ use self::cache::CachedItem;
 pub(crate) use self::baseline::{run_baseline_with_cgu, BaselineRunInput};
 pub(crate) use self::cache::{ContentKey, FullKey};
 pub(crate) use self::decode::{decode_name_set, ensure_core_and_location_decoded};
-pub(crate) use self::keys::{backing_object, collect_zero_arg_callees, opts_hash_with_env};
+pub(crate) use self::keys::{
+    backing_object, collect_zero_arg_callees, hash_item_types_and_origins, opts_hash_with_env,
+    OriginHashMode,
+};
 pub(crate) use self::meta::{
     body_needs_box_sym_non_enum, compute_fn_body_meta_facts, compute_item_meta_facts,
     func_uses_type_id,
@@ -92,9 +95,30 @@ impl Idx for GroupIdx {
     }
 }
 
-/// Number of edit-stable fallback module hash buckets per crate (bit 31 clear, disjoint from
-/// CGU-aligned buckets which set bit 31).
-const FALLBACK_PARTITION_BUCKETS: u32 = 64;
+/// Number of edit-stable item-name hash buckets per crate for `dev` partition caching (`0..64`,
+/// bit 31 clear).
+pub(crate) const DEV_PARTITION_BUCKETS: u32 = 64;
+
+/// Number of edit-stable item-name hash buckets per crate for `dev_esm` part files (`0..32`,
+/// bit 31 clear).
+pub(crate) const DEV_ESM_PARTITION_BUCKETS: u32 = 32;
+
+/// Number of edit-stable item-name hash buckets per crate for `release-fast` ThinLTO partitions
+/// (`0..32`, bit 31 clear).
+pub(crate) const RELEASE_FAST_PARTITION_BUCKETS: u32 = 32;
+
+/// Computes a deterministic, edit-stable partition bucket in `0..num_buckets` (bit 31 clear)
+/// solely from `(crate_name, item_name)`, independent of rustc CGU numbering or total item count.
+pub(crate) fn stable_item_bucket(crate_name: &str, item_name: &str, num_buckets: u32) -> u32 {
+    debug_assert!(num_buckets > 0 && num_buckets <= 0x7fff_ffff);
+    let mut hasher = Hasher128::new();
+    hasher.write(b"mires.partition.item_bucket.v1\0");
+    hasher.write(crate_name.as_bytes());
+    hasher.write(&[0xff]);
+    hasher.write(item_name.as_bytes());
+    let digest = hasher.finish();
+    ((digest.lo % u64::from(num_buckets)) as u32) & 0x7fff_ffff
+}
 
 /// Maximum number of partitions stored in one monotonic `fat_str = true` witness entry.
 const MAX_WITNESS_PARTITIONS: usize = 32;
@@ -491,6 +515,7 @@ pub(crate) fn module_prefix(debug_path: &str) -> &str {
 /// Extracts a deep module prefix for fallback (non-CGU) partitioning, ignoring `::` inside `<...>`
 /// generic brackets. Keeps up to 3 top-level segments while dropping the trailing item name on
 /// 3-segment paths (`a::b::fn` -> `a::b`, `a::b::c::fn` -> `a::b::c`).
+#[cfg(test)]
 pub(crate) fn fallback_module_prefix(debug_path: &str) -> &str {
     let bytes = debug_path.as_bytes();
     let mut depth = 0u32;
@@ -524,6 +549,7 @@ pub(crate) fn fallback_module_prefix(debug_path: &str) -> &str {
 /// Derives an edit-stable [`PartitionId`], preferring the item's CGU bucket from `cgu_map`
 /// (`bit 31` set) and falling back to [`partition_id_for`] (`0..64`, `bit 31` clear) for
 /// synthesized or non-`.rcgu.o` items.
+#[cfg(test)]
 pub(crate) fn partition_id_for_with_cgu(item: &LinkItem, cgu_map: &CguPartitionMap) -> PartitionId {
     let cgu_bucket = if cgu_map.is_empty() {
         None
@@ -539,25 +565,13 @@ pub(crate) fn partition_id_for_with_cgu(item: &LinkItem, cgu_map: &CguPartitionM
     partition_id_for(item)
 }
 
-/// Derives the fallback partition bucket (`0..64`, `bit 31` clear) purely from
-/// `(crate_name, fallback_module_prefix(debug_path))`.
-pub(crate) fn fallback_partition_bucket(crate_name: &str, debug_path: &str) -> u32 {
-    let prefix = fallback_module_prefix(debug_path);
-    let mut hasher = Hasher128::new();
-    hasher.write(b"mires.partition.id.v2\0");
-    hasher.write(crate_name.as_bytes());
-    hasher.write(&[0xff]);
-    hasher.write(prefix.as_bytes());
-    let digest = hasher.finish();
-    (digest.lo % u64::from(FALLBACK_PARTITION_BUCKETS)) as u32
-}
-
-/// Derives an edit-stable [`PartitionId`] purely from `(item.crate_name, fallback_module_prefix)`
-/// without depending on total item count.
+/// Derives an edit-stable `dev` [`PartitionId`] purely from `(item.crate_name, item.name)` using
+/// [`stable_item_bucket`] (`0..64`, `bit 31` clear), independent of rustc CGU boundaries or total
+/// item count.
 pub(crate) fn partition_id_for(item: &LinkItem) -> PartitionId {
     PartitionId {
         crate_name: item.crate_name.clone(),
-        bucket: fallback_partition_bucket(&item.crate_name, &item.debug_path),
+        bucket: stable_item_bucket(&item.crate_name, item.name.as_str(), DEV_PARTITION_BUCKETS),
     }
 }
 
@@ -633,8 +647,8 @@ fn debug_path_mentions_std_facade(path: &str) -> bool {
     false
 }
 
-/// Partitions `reachable` items deterministically by [`PartitionId`] using `cgu_map`, sorting and
-/// deduplicating item names inside each partition.
+/// Partitions `reachable` items deterministically by CGU-backed [`PartitionId`] using `cgu_map`.
+#[cfg(test)]
 pub(crate) fn partition_items_with_cgu(
     table: &BTreeMap<JsName, LinkItem>,
     reachable: &[JsName],
@@ -655,13 +669,25 @@ pub(crate) fn partition_items_with_cgu(
     parts
 }
 
-/// Partitions `reachable` items deterministically by fallback [`PartitionId`].
-#[cfg(test)]
+/// Partitions `reachable` items deterministically by edit-stable item-name [`PartitionId`]
+/// (`0..64` per crate), sorting and deduplicating item names inside each partition.
 pub(crate) fn partition_items(
     table: &BTreeMap<JsName, LinkItem>,
     reachable: &[JsName],
 ) -> BTreeMap<PartitionId, Vec<JsName>> {
-    partition_items_with_cgu(table, reachable, &CguPartitionMap::default())
+    let mut parts: BTreeMap<PartitionId, Vec<JsName>> = BTreeMap::new();
+    for name in reachable {
+        let Some(item) = table.get(name) else {
+            continue;
+        };
+        let pid = partition_id_for(item);
+        parts.entry(pid).or_default().push(name.clone());
+    }
+    for names in parts.values_mut() {
+        names.sort();
+        names.dedup();
+    }
+    parts
 }
 
 pub(crate) fn is_offered_item(item: &LinkItem, _opts: &Opts) -> bool {

@@ -128,6 +128,16 @@ enum ExtractedOp {
     },
 }
 
+pub(super) struct ScopesCacheCtx<'a, 'b> {
+    pub(super) cache: &'a crate::link::thin_lto::stage2::post_o_cache::PostOB1MemCache,
+    pub(super) digest_state: &'a mut super::ReactDigestState<'b>,
+    pub(super) heap_digest: mires_object::jir::hash::Hash128,
+    pub(super) items_digest: mires_object::jir::hash::Hash128,
+    pub(super) rcfree_digest: mires_object::jir::hash::Hash128,
+    pub(super) live_digest: mires_object::jir::hash::Hash128,
+    pub(super) table_meta_digest: mires_object::jir::hash::Hash128,
+}
+
 /// Runs general SSA reactive scope memoization over every live function with a `c(0)` anchor,
 /// removing unused `c(0)` anchors immediately. Returns the set of modified function names.
 #[cfg_attr(
@@ -145,22 +155,23 @@ pub(super) fn memoize_c0_components(
     heap: &HeapPlan,
     facts: &ProgramReactFacts,
 ) -> BTreeSet<JsName> {
-    let touched = memoize_c0_components_impl(table, funcs, live, items, heap, facts, true).0;
+    let touched = memoize_c0_components_impl(table, funcs, live, items, heap, facts, true, None).0;
     wrap_module_cached_sentinels(table, funcs, &touched);
     touched
 }
 
 /// Runs general SSA reactive scope memoization while retaining `c(0)` anchors on components with
 /// 0 non-list scopes so `keyed.rs` can still upgrade them before [`strip_unused_c0_anchors`] runs.
-pub(super) fn memoize_c0_components_keeping_empty(
+pub(super) fn memoize_c0_components_keeping_empty_cached(
     table: &mut BTreeMap<JsName, LinkItem>,
     funcs: &mut BTreeMap<JsName, Result<VerifiedFunc<PreAbi>, Decline>>,
     live: &BTreeSet<JsName>,
     items: &ItemIndex,
     heap: &HeapPlan,
     facts: &ProgramReactFacts,
+    cache_ctx: Option<ScopesCacheCtx<'_, '_>>,
 ) -> (BTreeSet<JsName>, BTreeMap<JsName, u32>) {
-    memoize_c0_components_impl(table, funcs, live, items, heap, facts, false)
+    memoize_c0_components_impl(table, funcs, live, items, heap, facts, false, cache_ctx)
 }
 
 /// Removes any remaining `c(0)` placeholder anchors on `facts.c0_anchors` components that needed
@@ -310,6 +321,30 @@ impl ScopeAnchor {
     }
 }
 
+fn hash_scope_anchor(h: &mut mires_object::jir::hash::Hasher128, anchor: ScopeAnchor) {
+    match anchor {
+        ScopeAnchor::C0(c0) => {
+            h.write(&[0]);
+            h.write(&c0.block.0.to_le_bytes());
+            h.write(&(c0.op_idx as u64).to_le_bytes());
+            match c0.result {
+                Some(v) => {
+                    h.write(&[1]);
+                    h.write(&v.0.to_le_bytes());
+                }
+                None => h.write(&[0]),
+            }
+        }
+        ScopeAnchor::SyntheticHookEntry => h.write(&[1]),
+        ScopeAnchor::SyntheticHooklessEntry => h.write(&[2]),
+    }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    clippy::too_many_lines,
+    reason = "component scope memoization driver with deterministic sequential per-component daemon caching"
+)]
 fn memoize_c0_components_impl(
     table: &mut BTreeMap<JsName, LinkItem>,
     funcs: &mut BTreeMap<JsName, Result<VerifiedFunc<PreAbi>, Decline>>,
@@ -318,7 +353,12 @@ fn memoize_c0_components_impl(
     heap: &HeapPlan,
     facts: &ProgramReactFacts,
     strip_empty_c0: bool,
+    mut cache_ctx: Option<ScopesCacheCtx<'_, '_>>,
 ) -> (BTreeSet<JsName>, BTreeMap<JsName, u32>) {
+    use crate::link::thin_lto::stage2::post_o_cache::CachedReactScopeResult;
+    use mires_object::jir::hash::{Hash128, Hasher128};
+    use std::sync::Arc;
+
     let c_import = JsName::new(mires_jsast::host::extern_import_name(
         "react/compiler-runtime",
         "c",
@@ -349,14 +389,49 @@ fn memoize_c0_components_impl(
                 targets.push((fn_name.clone(), ScopeAnchor::SyntheticHookEntry));
             }
         }
-        for fn_name in collect_registered_hookless_component_targets(
-            table,
-            funcs,
-            live,
-            items,
-            facts,
-            &target_set,
-        ) {
+        let hookless_targets: Vec<JsName> = if let Some(ctx) = cache_ctx.as_mut() {
+            let prog_eq = ctx
+                .digest_state
+                .program_react_equiv(live, table, funcs, Some(ctx.cache));
+            let mut kh = Hasher128::new();
+            kh.write(b"mires.react.hookless_targets.v1\0");
+            kh.write(&prog_eq.to_bytes());
+            kh.write(&ctx.heap_digest.to_bytes());
+            kh.write(&ctx.items_digest.to_bytes());
+            kh.write(&ctx.rcfree_digest.to_bytes());
+            kh.write(&ctx.live_digest.to_bytes());
+            kh.write(&ctx.table_meta_digest.to_bytes());
+            kh.write(&(target_set.len() as u64).to_le_bytes());
+            for n in &target_set {
+                crate::link::thin_lto::stage2::post_o_cache::hash_str_lp(&mut kh, n.as_str());
+            }
+            let key = kh.finish();
+            if let Some(hit) = ctx.cache.get_react_hookless_targets(key) {
+                (*hit).clone()
+            } else {
+                let computed = collect_registered_hookless_component_targets(
+                    table,
+                    funcs,
+                    live,
+                    items,
+                    facts,
+                    &target_set,
+                );
+                ctx.cache
+                    .insert_react_hookless_targets(key, Arc::new(computed.clone()));
+                computed
+            }
+        } else {
+            collect_registered_hookless_component_targets(
+                table,
+                funcs,
+                live,
+                items,
+                facts,
+                &target_set,
+            )
+        };
+        for fn_name in hookless_targets {
             if target_set.insert(fn_name.clone()) {
                 targets.push((fn_name, ScopeAnchor::SyntheticHooklessEntry));
             }
@@ -368,8 +443,104 @@ fn memoize_c0_components_impl(
 
     let mut touched = BTreeSet::new();
     let mut scopes_by_fn = BTreeMap::new();
+    // Deduplicate `orig_ins.clone() + ensure_synth_interns` across components sharing the same
+    // `Arc<Interns>` handle (retaining strong `orig_arc` so `Arc::ptr_eq` is ABA-free).
+    let mut synth_ins_pool: Vec<(Arc<Interns>, Arc<Interns>, Hash128)> = Vec::new();
 
     for (fn_name, anchor) in targets {
+        let cache_key: Option<Hash128> = if let Some(ctx) = cache_ctx.as_mut() {
+            if let Some(local_raw) = ctx.digest_state.local_raw_of(&fn_name) {
+                let prog_eq =
+                    ctx.digest_state
+                        .program_react_equiv(live, table, funcs, Some(ctx.cache));
+                let mut kh = Hasher128::new();
+                kh.write(b"mires.react.scope_fn.v2\0");
+                kh.write(&local_raw.to_bytes());
+                hash_scope_anchor(&mut kh, anchor);
+                kh.write(&[u8::from(strip_empty_c0)]);
+                kh.write(&prog_eq.to_bytes());
+                kh.write(&ctx.heap_digest.to_bytes());
+                kh.write(&ctx.items_digest.to_bytes());
+                kh.write(&ctx.rcfree_digest.to_bytes());
+                kh.write(&ctx.live_digest.to_bytes());
+                kh.write(&ctx.table_meta_digest.to_bytes());
+                let key = kh.finish();
+                if let Some(hit) = ctx.cache.get_react_scopes_fn(key) {
+                    let applied = match hit {
+                        CachedReactScopeResult::Unchanged => true,
+                        CachedReactScopeResult::Modified {
+                            func: cached_fn,
+                            synth_ids_hash,
+                            scope_count,
+                        } => {
+                            let next_ins_opt: Option<Arc<Interns>> = if let Some(expected_ids) =
+                                synth_ids_hash
+                            {
+                                table.get(&fn_name).and_then(|it| {
+                                    if let Some(orig_arc) = super::extract_linked_interns_arc(it) {
+                                        if let Some((_, synth_arc, ids_h)) = synth_ins_pool
+                                            .iter()
+                                            .find(|(a, _, _)| Arc::ptr_eq(a, &orig_arc))
+                                        {
+                                            (*ids_h == expected_ids).then(|| Arc::clone(synth_arc))
+                                        } else {
+                                            let mut next_ins = (*orig_arc).clone();
+                                            let ids_h = ensure_synth_interns(&mut next_ins)
+                                                .content_digest();
+                                            let synth_arc = Arc::new(next_ins);
+                                            synth_ins_pool.push((
+                                                orig_arc,
+                                                Arc::clone(&synth_arc),
+                                                ids_h,
+                                            ));
+                                            (ids_h == expected_ids).then_some(synth_arc)
+                                        }
+                                    } else {
+                                        let orig_ins = it.jir.interns()?;
+                                        let mut next_ins = orig_ins.clone();
+                                        let ids = ensure_synth_interns(&mut next_ins);
+                                        (ids.content_digest() == expected_ids)
+                                            .then(|| Arc::new(next_ins))
+                                    }
+                                })
+                            } else {
+                                None
+                            };
+                            if synth_ids_hash.is_some() && next_ins_opt.is_none() {
+                                false
+                            } else {
+                                if let Some(next_ins_arc) = next_ins_opt {
+                                    if let Some(item) = table.get_mut(&fn_name) {
+                                        item.jir.use_shared_interns(next_ins_arc);
+                                    }
+                                }
+                                if let Some(Ok(slot)) = funcs.get_mut(&fn_name) {
+                                    *slot = (*cached_fn).clone();
+                                    if scope_count > 0 {
+                                        scopes_by_fn.insert(fn_name.clone(), scope_count);
+                                    }
+                                    touched.insert(fn_name.clone());
+                                    ctx.digest_state
+                                        .update_touched_one_local(&fn_name, table, funcs);
+                                    true
+                                } else {
+                                    false
+                                }
+                            }
+                        }
+                    };
+                    if applied {
+                        continue;
+                    }
+                }
+                Some(key)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
         let Some(orig_interns) = table.get(&fn_name).and_then(|it| it.jir.interns()) else {
             continue;
         };
@@ -430,111 +601,140 @@ fn memoize_c0_components_impl(
         if pre_cleanup_committed {
             touched.insert(fn_name.clone());
         }
-        let Some(Ok(func)) = funcs.get(&fn_name) else {
-            continue;
-        };
 
-        let an = FunctionReactAnalysis::analyze(func, orig_interns, items, facts);
-        let scopes = ScopePlanner::new(ScopePlanCtx {
-            fn_name: &fn_name,
-            func,
-            interns: orig_interns,
-            table,
-            funcs,
-            live,
-            items,
-            heap,
-            facts,
-            an: &an,
-            anchor: work_anchor,
-        })
-        .plan();
+        let mut committed_synth_ids: Option<Hash128> = None;
+        let mut committed_scope_count: u32 = 0;
+        let mut main_committed = false;
 
-        // Gate synthetic hookless memoization on real derived computation (`ScopeKind::Derived`):
-        // lightweight pure-JSX leaf components without hooks or explicit `c(0)` anchors mount
-        // fresh in large lists with 0% mount hit rate, so allocating a `c(K)` cache array on them
-        // adds overhead without saving derived work.
-        if matches!(work_anchor, ScopeAnchor::SyntheticHooklessEntry)
-            && !scopes.iter().any(|s| s.kind == ScopeKind::Derived)
-        {
-            continue;
-        }
-
-        let mut next_interns = orig_interns.clone();
-        let ids = ensure_synth_interns(&mut next_interns);
-
-        let shared_plan = plan_shared_deps(
-            func,
-            &next_interns,
-            heap,
-            &facts.committed_rcfree,
-            &facts.element_ctors,
-            &scopes,
-        );
-        let total_slots = shared_plan.total_slots(&scopes);
-        if total_slots > MAX_TOTAL_SLOTS {
-            continue;
-        }
-
-        let Some(Ok(func_mut)) = funcs.get_mut(&fn_name) else {
-            continue;
-        };
-        let outcome = if total_slots == 0 {
-            let ScopeAnchor::C0(c0) = work_anchor else {
-                continue;
-            };
-            if !strip_empty_c0 {
-                continue;
-            }
-            try_run_plan_with_interns(
-                func_mut,
-                &next_interns,
-                |_| Decision::Rewrite(c0),
-                |candidate, anchor| {
-                    remove_c0_anchor(candidate, &next_interns.types, anchor);
-                    (
-                        (),
-                        Evidence::StructuralOnly(
-                            "strip empty React c(0) anchor; structural SSA transformation",
-                        ),
-                    )
-                },
-            )
-        } else {
-            try_rewrite_func_with_interns(func_mut, &next_interns, |candidate| {
-                apply_planned_scopes(
-                    candidate,
-                    ScopeApplyEnv {
-                        interns: &next_interns,
-                        heap,
-                        rcfree: &facts.committed_rcfree,
-                        ids: &ids,
-                    },
-                    work_anchor,
-                    &scopes,
-                    &shared_plan,
-                    total_slots,
-                )
-                .map(|()| {
-                    (
-                        (),
-                        Evidence::StructuralOnly(
-                            "React c(N) memo scope instrumentation; structural SSA transformation",
-                        ),
-                    )
-                })
+        if let Some(Ok(func)) = funcs.get(&fn_name) {
+            let an = FunctionReactAnalysis::analyze(func, orig_interns, items, facts);
+            let scopes = ScopePlanner::new(ScopePlanCtx {
+                fn_name: &fn_name,
+                func,
+                interns: orig_interns,
+                table,
+                funcs,
+                live,
+                items,
+                heap,
+                facts,
+                an: &an,
+                anchor: work_anchor,
             })
-        };
+            .plan();
 
-        if let TxOutcome::Committed { func: updated, .. } = outcome {
-            if let Some(item) = table.get_mut(&fn_name) {
-                item.jir.use_interns(next_interns);
+            // Gate synthetic hookless memoization on real derived computation (`ScopeKind::Derived`):
+            // lightweight pure-JSX leaf components without hooks or explicit `c(0)` anchors mount
+            // fresh in large lists with 0% mount hit rate, so allocating a `c(K)` cache array on them
+            // adds overhead without saving derived work.
+            let skip_hookless = matches!(work_anchor, ScopeAnchor::SyntheticHooklessEntry)
+                && !scopes.iter().any(|s| s.kind == ScopeKind::Derived);
+            if !skip_hookless {
+                let mut next_interns = orig_interns.clone();
+                let ids = ensure_synth_interns(&mut next_interns);
+                let shared_plan = plan_shared_deps(
+                    func,
+                    &next_interns,
+                    heap,
+                    &facts.committed_rcfree,
+                    &facts.element_ctors,
+                    &scopes,
+                );
+                let total_slots = shared_plan.total_slots(&scopes);
+                if total_slots <= MAX_TOTAL_SLOTS {
+                    if let Some(Ok(func_mut)) = funcs.get_mut(&fn_name) {
+                        let outcome = if total_slots == 0 {
+                            match work_anchor {
+                                ScopeAnchor::C0(c0) if strip_empty_c0 => {
+                                    Some(try_run_plan_with_interns(
+                                        func_mut,
+                                        &next_interns,
+                                        |_| Decision::Rewrite(c0),
+                                        |candidate, anchor| {
+                                            remove_c0_anchor(
+                                                candidate,
+                                                &next_interns.types,
+                                                anchor,
+                                            );
+                                            (
+                                                (),
+                                                Evidence::StructuralOnly(
+                                                    "strip empty React c(0) anchor; structural SSA transformation",
+                                                ),
+                                            )
+                                        },
+                                    ))
+                                }
+                                _ => None,
+                            }
+                        } else {
+                            Some(try_rewrite_func_with_interns(
+                                func_mut,
+                                &next_interns,
+                                |candidate| {
+                                    apply_planned_scopes(
+                                        candidate,
+                                        ScopeApplyEnv {
+                                            interns: &next_interns,
+                                            heap,
+                                            rcfree: &facts.committed_rcfree,
+                                            ids: &ids,
+                                        },
+                                        work_anchor,
+                                        &scopes,
+                                        &shared_plan,
+                                        total_slots,
+                                    )
+                                    .map(|()| {
+                                        (
+                                            (),
+                                            Evidence::StructuralOnly(
+                                                "React c(N) memo scope instrumentation; structural SSA transformation",
+                                            ),
+                                        )
+                                    })
+                                },
+                            ))
+                        };
+
+                        if let Some(TxOutcome::Committed { func: updated, .. }) = outcome {
+                            let ids_digest = ids.content_digest();
+                            if let Some(item) = table.get_mut(&fn_name) {
+                                item.jir.use_interns(next_interns);
+                            }
+                            *func_mut = updated;
+                            let sc = scopes.len() as u32;
+                            if sc > 0 {
+                                scopes_by_fn.insert(fn_name.clone(), sc);
+                            }
+                            touched.insert(fn_name.clone());
+                            committed_synth_ids = Some(ids_digest);
+                            committed_scope_count = sc;
+                            main_committed = true;
+                        }
+                    }
+                }
             }
-            *func_mut = updated;
-            if !scopes.is_empty() {
-                scopes_by_fn.insert(fn_name.clone(), scopes.len() as u32);
+        }
+
+        if let Some(ctx) = cache_ctx.as_mut() {
+            if main_committed || pre_cleanup_committed {
+                ctx.digest_state
+                    .update_touched_one_local(&fn_name, table, funcs);
+                if let (Some(key), Some(Ok(cur_fn))) = (cache_key, funcs.get(&fn_name)) {
+                    ctx.cache.insert_react_scopes_fn(
+                        key,
+                        CachedReactScopeResult::Modified {
+                            func: Arc::new(cur_fn.clone()),
+                            synth_ids_hash: committed_synth_ids,
+                            scope_count: committed_scope_count,
+                        },
+                    );
+                }
+            } else if let Some(key) = cache_key {
+                ctx.cache
+                    .insert_react_scopes_fn(key, CachedReactScopeResult::Unchanged);
             }
-            touched.insert(fn_name);
         }
     }
 
@@ -1069,7 +1269,7 @@ fn sweep_dead_agg_ops(
 /// Fail-closed: an `Aggregate` is eligible only when every transitive use (through `Copy`, `Move`,
 /// and single-store non-unsafe local cells) is a read-only `Field`, immutable freeze
 /// `BorrowView`/`RawView`, or noop `Drop` — never escaping into calls, terminators, or mutations.
-fn forward_immutable_aggregate_fields(
+pub(super) fn forward_immutable_aggregate_fields(
     func: &mut Func,
     interns: &Interns,
     heap: &HeapPlan,
@@ -1834,34 +2034,35 @@ fn collect_live_callers_and_escapes(
     active_live: &BTreeSet<JsName>,
     items: &ItemIndex,
 ) -> LiveCallerEscapeFacts {
-    let mut direct_callers: BTreeMap<JsName, BTreeSet<JsName>> = BTreeMap::new();
-    let mut escaped_fns: BTreeSet<JsName> = BTreeSet::new();
-    let mut non_cb1_escaped_fns: BTreeSet<JsName> = BTreeSet::new();
-    let mut cb1_ref_counts: BTreeMap<JsName, usize> = BTreeMap::new();
-    for caller in active_live {
+    let callers: Vec<&JsName> = active_live.iter().collect();
+    let scan_one = |&caller: &&JsName| -> (Vec<JsName>, Vec<JsName>, Vec<JsName>, Vec<JsName>) {
+        let mut called = Vec::new();
+        let mut escaped = Vec::new();
+        let mut non_cb1 = Vec::new();
+        let mut cb1 = Vec::new();
         let Some(caller_item) = table.get(caller) else {
-            continue;
+            return (called, escaped, non_cb1, cb1);
         };
         let (Some(Ok(func)), Some(interns)) = (funcs.get(caller), caller_item.jir.interns()) else {
-            // Non-function / undecoded live items (statics, vtables, etc.): treat every referenced
-            // symbol as address-taken / escaped.
             for r in &caller_item.refs {
-                escaped_fns.insert(r.clone());
-                non_cb1_escaped_fns.insert(r.clone());
+                escaped.push(r.clone());
+                non_cb1.push(r.clone());
             }
-            continue;
+            return (called, escaped, non_cb1, cb1);
         };
         if caller_item.kind != ItemKind::Fn {
             for r in &caller_item.refs {
-                escaped_fns.insert(r.clone());
-                non_cb1_escaped_fns.insert(r.clone());
+                escaped.push(r.clone());
+                non_cb1.push(r.clone());
             }
-            continue;
+            return (called, escaped, non_cb1, cb1);
         }
-        let doms = Dominators::of(func);
+        let doms = (func.blocks.len() > 1).then(|| Dominators::of(func));
         for (bi, blk) in func.blocks.iter_enumerated() {
-            if !doms.is_reachable(bi) {
-                continue;
+            if let Some(ref d) = doms {
+                if !d.is_reachable(bi) {
+                    continue;
+                }
             }
             for op in blk.all_ops() {
                 match &op.kind {
@@ -1871,10 +2072,7 @@ fn collect_live_callers_and_escapes(
                         ..
                     } => {
                         if let Some(cname) = interns.str(*link_name) {
-                            direct_callers
-                                .entry(JsName::new(cname.to_owned()))
-                                .or_default()
-                                .insert(caller.clone());
+                            called.push(JsName::new(cname.to_owned()));
                         }
                     }
                     OpKind::Call { args, .. } => {
@@ -1902,11 +2100,11 @@ fn collect_live_callers_and_escapes(
                                     if let Some(cfn) =
                                         resolve_closure_fn_name(func.values[a].ty, interns, items)
                                     {
-                                        escaped_fns.insert(cfn.clone());
+                                        escaped.push(cfn.clone());
                                         if is_cb1 {
-                                            *cb1_ref_counts.entry(cfn).or_insert(0) += 1;
+                                            cb1.push(cfn);
                                         } else {
-                                            non_cb1_escaped_fns.insert(cfn);
+                                            non_cb1.push(cfn);
                                         }
                                     }
                                     if let Some(TypeKind::FnDef {
@@ -1919,11 +2117,11 @@ fn collect_live_callers_and_escapes(
                                     {
                                         if let Some(s) = interns.str(inst.link_name) {
                                             let nm = JsName::new(s.to_owned());
-                                            escaped_fns.insert(nm.clone());
+                                            escaped.push(nm.clone());
                                             if is_cb1 {
-                                                *cb1_ref_counts.entry(nm).or_insert(0) += 1;
+                                                cb1.push(nm);
                                             } else {
-                                                non_cb1_escaped_fns.insert(nm);
+                                                non_cb1.push(nm);
                                             }
                                         }
                                     }
@@ -1942,8 +2140,8 @@ fn collect_live_callers_and_escapes(
                         {
                             if let Some(s) = interns.str(inst.link_name) {
                                 let nm = JsName::new(s.to_owned());
-                                escaped_fns.insert(nm.clone());
-                                non_cb1_escaped_fns.insert(nm);
+                                escaped.push(nm.clone());
+                                non_cb1.push(nm);
                             }
                         }
                     }
@@ -1957,8 +2155,8 @@ fn collect_live_callers_and_escapes(
                                 } => {
                                     if let Some(s) = interns.str(target.link_name) {
                                         let nm = JsName::new(s.to_owned());
-                                        escaped_fns.insert(nm.clone());
-                                        non_cb1_escaped_fns.insert(nm);
+                                        escaped.push(nm.clone());
+                                        non_cb1.push(nm);
                                     }
                                 }
                                 ConstTree::Aggregate(elems)
@@ -1989,6 +2187,31 @@ fn collect_live_callers_and_escapes(
                     _ => {}
                 }
             }
+        }
+        (called, escaped, non_cb1, cb1)
+    };
+
+    let partials = if callers.len() >= 16 && crate::par::num_threads() > 1 {
+        crate::par::map(&callers, scan_one)
+    } else {
+        callers.iter().map(scan_one).collect()
+    };
+
+    let mut direct_callers: BTreeMap<JsName, BTreeSet<JsName>> = BTreeMap::new();
+    let mut escaped_fns: BTreeSet<JsName> = BTreeSet::new();
+    let mut non_cb1_escaped_fns: BTreeSet<JsName> = BTreeSet::new();
+    let mut cb1_ref_counts: BTreeMap<JsName, usize> = BTreeMap::new();
+    for (caller, (called, escaped, non_cb1, cb1)) in callers.into_iter().zip(partials) {
+        for cname in called {
+            direct_callers
+                .entry(cname)
+                .or_default()
+                .insert(caller.clone());
+        }
+        escaped_fns.extend(escaped);
+        non_cb1_escaped_fns.extend(non_cb1);
+        for nm in cb1 {
+            *cb1_ref_counts.entry(nm).or_insert(0) += 1;
         }
     }
     LiveCallerEscapeFacts {

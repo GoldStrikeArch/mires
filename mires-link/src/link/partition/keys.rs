@@ -3,7 +3,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use mires_object::jir::hash::{Hash128, Hasher128};
-use mires_object::jir::summary::{ItemSummary, PhysicalSummary, PHYSICAL_SUMMARY_FORMAT};
+use mires_object::jir::summary::{
+    ItemSummary, PhysicalSummary, ThinFlags, PHYSICAL_SUMMARY_FORMAT,
+};
 use mires_object::object::{ItemKind, Object, SectionId};
 
 use crate::item::{JsName, LinkItem, LinkJir};
@@ -11,7 +13,28 @@ use crate::opt::pass_config::PassConfig;
 use crate::opts::{EcmaTarget, Opts};
 
 use super::cache::{exe_fingerprint, ContentKey, FullKey, StrProvProgramKey, StrProvWitnessKey};
-use super::{is_core_or_alloc_item, is_offered_item, needs_origins, GlobalPlan, PartitionId};
+use super::{is_core_or_alloc_item, is_offered_item, GlobalPlan, PartitionId};
+
+/// Controls how per-item origin metadata enters cache keys.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum OriginHashMode {
+    /// Omit origin metadata (external dependencies, `TypeId` zero-arg callees, repr/heap/strprov
+    /// probes).
+    Skip,
+    /// Hash canonical per-item origin digests according to `opts` (or fail closed to S4 blob ref +
+    /// `SectionId::Origins` when `ThinSummary` is absent).
+    FromOpts { source_map: bool, minified: bool },
+}
+
+impl OriginHashMode {
+    #[inline]
+    pub(crate) fn from_opts(opts: &Opts) -> Self {
+        Self::FromOpts {
+            source_map: opts.source_map(),
+            minified: opts.minify().is_enabled(),
+        }
+    }
+}
 
 fn section_checksum(object: &Object, section: SectionId) -> Option<Hash128> {
     let target_id = section as u16;
@@ -168,7 +191,7 @@ fn hash_external_dep_for_baseline(
     }
 
     hasher.write(&[2]);
-    hash_item_summary_and_sections(hasher, dep, false, false);
+    hash_item_summary_and_sections(hasher, dep, OriginHashMode::Skip, false);
     if dep.kind == ItemKind::Const || !dep.jir.has_body() {
         hash_str(hasher, &dep.js);
     }
@@ -184,7 +207,7 @@ pub(crate) fn compute_content_key(
     core_and_alloc_ids: &BTreeSet<u64>,
 ) -> ContentKey {
     let mut hasher = Hasher128::new();
-    hasher.write(b"mires.partition.content.v2\0");
+    hasher.write(b"mires.partition.content.v3\0");
     hasher.write(&exe_fingerprint().to_bytes());
     hasher.write(&opts_digest.to_bytes());
     hash_str(&mut hasher, &pid.crate_name);
@@ -218,7 +241,7 @@ pub(crate) fn compute_content_key(
 
         let offered = is_offered_item(item, opts);
         hasher.write(&[u8::from(offered)]);
-        hash_item_summary_and_sections(&mut hasher, item, needs_origins(opts), true);
+        hash_item_summary_and_sections(&mut hasher, item, OriginHashMode::from_opts(opts), true);
         if !offered {
             hash_str(&mut hasher, &item.js);
         }
@@ -236,10 +259,75 @@ pub(crate) fn compute_content_key(
     ContentKey::from_hash(hasher.finish())
 }
 
+/// Hashes per-item type-closure and origin digests from `ThinSummary` when available (avoiding
+/// CGU-wide `SectionId::Interns` / `SectionId::Origins` / `origin_blob()` S4 offset churn), and
+/// fails closed to CGU section checksums + `origin_blob()` when `ThinSummary` is missing or lacks
+/// canonical hashes.
+pub(crate) fn hash_item_types_and_origins(
+    hasher: &mut Hasher128,
+    item: &LinkItem,
+    origin_mode: OriginHashMode,
+) {
+    if let Some(thin) = item
+        .jir
+        .summary()
+        .and_then(ItemSummary::thin)
+        .filter(|thin| thin.has_canonical_hashes())
+    {
+        hasher.write(&[1]);
+        hasher.write(&thin.types_hash.to_bytes());
+        match origin_mode {
+            OriginHashMode::Skip => hasher.write(&[0]),
+            OriginHashMode::FromOpts {
+                source_map,
+                minified,
+            } => {
+                if source_map {
+                    hasher.write(&[1]);
+                    hasher.write(&thin.origin_full_hash.to_bytes());
+                } else if !minified {
+                    hasher.write(&[2]);
+                    hasher.write(&thin.origin_locals_hash.to_bytes());
+                    if thin.flags.contains(ThinFlags::MAY_READ_ORIGIN_SPANS) {
+                        hasher.write(&[1]);
+                        hasher.write(&thin.origin_full_hash.to_bytes());
+                    } else {
+                        hasher.write(&[0]);
+                    }
+                } else if thin.flags.contains(ThinFlags::MAY_READ_ORIGIN_SPANS) {
+                    hasher.write(&[3]);
+                    hasher.write(&thin.origin_full_hash.to_bytes());
+                } else {
+                    hasher.write(&[0]);
+                }
+            }
+        }
+        return;
+    }
+
+    // Fail closed when `ThinSummary` is missing, stale, or lacks canonical hashes.
+    hasher.write(&[0]);
+    let obj = backing_object(&item.jir);
+    hash_opt_hash(
+        hasher,
+        obj.and_then(|o| section_checksum(o, SectionId::Interns)),
+    );
+    if matches!(origin_mode, OriginHashMode::FromOpts { .. }) {
+        let origin_bytes =
+            postcard::to_allocvec(&item.jir.summary().and_then(ItemSummary::origin_blob))
+                .expect("BlobRef serialization is infallible");
+        hash_bytes(hasher, &origin_bytes);
+        hash_opt_hash(
+            hasher,
+            obj.and_then(|o| section_checksum(o, SectionId::Origins)),
+        );
+    }
+}
+
 pub(crate) fn hash_item_summary_and_sections(
     hasher: &mut Hasher128,
     item: &LinkItem,
-    include_origins: bool,
+    origin_mode: OriginHashMode,
     include_decline: bool,
 ) {
     match item.jir.summary() {
@@ -258,27 +346,10 @@ pub(crate) fn hash_item_summary_and_sections(
                     .expect("Decline serialization is infallible");
                 hash_bytes(hasher, &decline_bytes);
             }
-            if include_origins {
-                let origin_bytes = postcard::to_allocvec(&summary.origin_blob())
-                    .expect("BlobRef serialization is infallible");
-                hash_bytes(hasher, &origin_bytes);
-            }
         }
         None => hasher.write(&[0]),
     }
-    // Pin S1 interns checksum (and S5 origins checksum when source maps are enabled) without
-    // decompressing S1/S5, so struct field renames or layout edits invalidate affected CGUs.
-    let obj = backing_object(&item.jir);
-    hash_opt_hash(
-        hasher,
-        obj.and_then(|o| section_checksum(o, SectionId::Interns)),
-    );
-    if include_origins {
-        hash_opt_hash(
-            hasher,
-            obj.and_then(|o| section_checksum(o, SectionId::Origins)),
-        );
-    }
+    hash_item_types_and_origins(hasher, item, origin_mode);
 }
 
 /// Computes a partition's final `full_key` combining its `content_key`, the active [`GlobalPlan`],

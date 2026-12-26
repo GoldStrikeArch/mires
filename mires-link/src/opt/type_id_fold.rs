@@ -881,8 +881,21 @@ pub(crate) fn fold_const_type_id_branches<S: FuncStage>(
     live: &BTreeSet<JsName>,
     funcs: &mut BTreeMap<JsName, Result<VerifiedFunc<S>, crate::jir::decline::Decline>>,
 ) {
-    if !program_uses_type_id(table, live, funcs) {
-        return;
+    let _ = fold_const_type_id_branches_tracking(table, live, funcs, false);
+}
+
+/// Same as [`fold_const_type_id_branches`], returning the exact set of functions modified so
+/// incremental caches can track mutations precisely. When `force_run` is `true`, skips the
+/// `program_uses_type_id` early-exit gate (used when dirty-closure Phase O runs on a subset of a
+/// partition already known to mention `TypeId`).
+pub(crate) fn fold_const_type_id_branches_tracking<S: FuncStage>(
+    table: &BTreeMap<JsName, LinkItem>,
+    live: &BTreeSet<JsName>,
+    funcs: &mut BTreeMap<JsName, Result<VerifiedFunc<S>, crate::jir::decline::Decline>>,
+    force_run: bool,
+) -> BTreeSet<JsName> {
+    if !force_run && !program_uses_type_id(table, live, funcs) {
+        return BTreeSet::new();
     }
     let debug = crate::env::knob_enabled(crate::env::EnvKnob::TypeIdDebug);
     let mut const_type_id_fns: BTreeMap<JsName, (TypeId, u128)> = BTreeMap::new();
@@ -1001,6 +1014,7 @@ pub(crate) fn fold_const_type_id_branches<S: FuncStage>(
             break;
         }
     }
+    touched_fns
 }
 
 #[cfg(test)]

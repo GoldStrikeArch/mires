@@ -35,7 +35,8 @@ use mires_object::jir::semantic::TypeId;
 use crate::analysis::heap::HeapPlan;
 use crate::item::{JsName, LinkItem};
 use crate::jir::decline::Decline;
-use crate::jir::repr::{BlockTarget, CellId, Op, PreAbi, RBlockId, ValueId, VerifiedFunc};
+use crate::jir::interns::Interns;
+use crate::jir::repr::{BlockTarget, CellId, Func, Op, PreAbi, RBlockId, ValueId, VerifiedFunc};
 use crate::lower::js::host::ItemIndex;
 use crate::opt::cfg::Cfg;
 use crate::opt::tx::{try_rewrite_func_with_interns, Evidence, TxOutcome};
@@ -472,27 +473,38 @@ impl<'a> KeyedPassState<'a> {
         &self,
         keyed_wrappers: &BTreeMap<JsName, KeyedWrapperInfo>,
     ) -> BTreeSet<JsName> {
-        let mut raw_site_fns = BTreeSet::new();
-        for fn_name in self.live {
-            if keyed_wrappers.contains_key(fn_name) {
-                continue;
-            }
-            let is_c0 = self.facts.c0_anchors.contains_key(fn_name);
-            if !is_c0 && self.facts.calls_react_hook.contains(fn_name) {
-                continue;
-            }
-            let (Some(Ok(func)), Some(interns)) = (
-                self.funcs.get(fn_name),
-                self.table.get(fn_name).and_then(|it| it.jir.interns()),
-            ) else {
-                continue;
-            };
-            let sites = discover_raw_keyed_sites(func, interns, keyed_wrappers, is_c0);
-            if !sites.is_empty() {
-                raw_site_fns.insert(fn_name.clone());
-            }
+        let work: Vec<(&JsName, &Func, &Interns, bool)> = self
+            .live
+            .iter()
+            .filter_map(|fn_name| {
+                if keyed_wrappers.contains_key(fn_name) {
+                    return None;
+                }
+                let is_c0 = self.facts.c0_anchors.contains_key(fn_name);
+                if !is_c0 && self.facts.calls_react_hook.contains(fn_name) {
+                    return None;
+                }
+                let (Some(Ok(func)), Some(interns)) = (
+                    self.funcs.get(fn_name),
+                    self.table.get(fn_name).and_then(|it| it.jir.interns()),
+                ) else {
+                    return None;
+                };
+                Some((fn_name, func.as_func(), interns, is_c0))
+            })
+            .collect();
+        let check_one = |&(fn_name, func, interns, is_c0): &(&JsName, &Func, &Interns, bool)| {
+            (!discover_raw_keyed_sites(func, interns, keyed_wrappers, is_c0).is_empty())
+                .then(|| fn_name.clone())
+        };
+        if work.len() >= 16 && crate::par::num_threads() > 1 {
+            crate::par::map(&work, check_one)
+                .into_iter()
+                .flatten()
+                .collect()
+        } else {
+            work.iter().filter_map(check_one).collect()
         }
-        raw_site_fns
     }
 
     fn cleanup_non_c0_fns(
@@ -512,11 +524,20 @@ impl<'a> KeyedPassState<'a> {
             let Some(Ok(func_mut)) = self.funcs.get_mut(fn_name) else {
                 continue;
             };
+            let heap = self.heap;
+            let committed_rcfree = &self.facts.committed_rcfree;
             let outcome = try_rewrite_func_with_interns(func_mut, interns, |candidate| {
-                super::scopes::cleanup_c0_cfg_and_params(candidate).then_some((
+                let c1 = super::scopes::cleanup_c0_cfg_and_params(candidate);
+                let c2 = super::scopes::forward_immutable_aggregate_fields(
+                    candidate,
+                    interns,
+                    heap,
+                    committed_rcfree,
+                );
+                (c1 || c2).then_some((
                     (),
                     Evidence::StructuralOnly(
-                        "React keyed-list CFG/param cleanup; structural SSA transformation",
+                        "React keyed-list CFG/param/aggregate cleanup; structural SSA transformation",
                     ),
                 ))
             });

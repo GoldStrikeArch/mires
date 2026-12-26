@@ -24,8 +24,8 @@ use super::fixpoint::{
 };
 use super::{
     holder_vec_fields, is_empty_vec_val, is_unsigned_index_ty, propagate_cell_borrows,
-    slice_elem_def, vec_elem_def, vec_ref_elem_def, ArenaFieldKind, LiveProgram, ParamArenaIndex,
-    ParamSliceEqLen, ProgramBoundsFacts,
+    slice_elem_def, vec_elem_def, vec_ref_elem_def, ArenaFieldKind, BoundsRunMeta, LiveProgram,
+    ParamArenaIndex, ParamSliceEqLen, ProgramBoundsFacts,
 };
 
 struct ParamCallSite {
@@ -40,9 +40,14 @@ type ParamCallSiteMap = BTreeMap<ItemId, Vec<ParamCallSite>>;
 /// Stage 2: Propagates `ParamArenaIndex` for closed, non-root, non-exported, non-address-taken
 /// internal functions (e.g. `earcut::{filter_points_sl, is_valid_diagonal_sl, is_ear_hashed_sl,
 /// intersects_sl, earcut_linked, eliminate_hole, ...}` and `d3-hierarchy::tidy::{contour, apportion}`).
+#[expect(
+    clippy::too_many_lines,
+    reason = "Stage 2 parameter arena-index fixpoint over parallel call-site scan and caller contexts"
+)]
 pub(super) fn analyze_param_arena_indices(
     program: &LiveProgram<'_>,
     facts: &mut ProgramBoundsFacts,
+    mut run_meta: Option<&mut BoundsRunMeta>,
 ) {
     if facts.arenas.is_empty() {
         return;
@@ -101,10 +106,31 @@ pub(super) fn analyze_param_arena_indices(
     }
 
     let candidate_callees: BTreeSet<ItemId> = candidates.keys().map(|k| k.callee).collect();
-    for (func_idx, &(_, _, func, _)) in program.live_items.iter().enumerate() {
-        if !program.is_user_item(func.item) {
-            continue;
-        }
+    if let Some(meta) = run_meta.as_deref_mut() {
+        meta.stage2_param_callees
+            .extend(candidate_callees.iter().copied());
+    }
+    let scan_indices: Vec<usize> = program
+        .live_items
+        .iter()
+        .enumerate()
+        .filter(|&(func_idx, &(_, _, func, _))| {
+            if !program.is_user_item(func.item) {
+                return false;
+            }
+            match &program.local_facts {
+                Some(locals) => locals[func_idx]
+                    .direct_callee_items
+                    .iter()
+                    .any(|id| candidate_callees.contains(id)),
+                None => true,
+            }
+        })
+        .map(|(i, _)| i)
+        .collect();
+    let scan_sites = |&func_idx: &usize| -> Vec<(ItemId, ParamCallSite)> {
+        let (_, _, func, _) = program.live_items[func_idx];
+        let mut out = Vec::new();
         for (block_id, block) in func.blocks.iter_enumerated() {
             for (oi, op) in block.all_ops().enumerate() {
                 if let OpKind::Call {
@@ -114,15 +140,33 @@ pub(super) fn analyze_param_arena_indices(
                 } = &op.kind
                 {
                     if candidate_callees.contains(item) {
-                        call_sites.entry(*item).or_default().push(ParamCallSite {
-                            caller_idx: func_idx,
-                            block: block_id,
-                            op_idx: oi,
-                            args: args.clone(),
-                        });
+                        out.push((
+                            *item,
+                            ParamCallSite {
+                                caller_idx: func_idx,
+                                block: block_id,
+                                op_idx: oi,
+                                args: args.clone(),
+                            },
+                        ));
                     }
                 }
             }
+        }
+        out
+    };
+    let site_partials = if scan_indices.len() > 64 && crate::par::num_threads() > 1 {
+        crate::par::map(&scan_indices, scan_sites)
+    } else {
+        scan_indices.iter().map(scan_sites).collect()
+    };
+    for part in site_partials {
+        for (callee, site) in part {
+            if let Some(meta) = run_meta.as_deref_mut() {
+                meta.stage2_param_callers
+                    .insert(program.live_items[site.caller_idx].0.clone());
+            }
+            call_sites.entry(callee).or_default().push(site);
         }
     }
 
@@ -131,9 +175,11 @@ pub(super) fn analyze_param_arena_indices(
         return;
     }
 
-    let caller_indices: BTreeSet<usize> = call_sites
+    let caller_indices: Vec<usize> = call_sites
         .values()
         .flat_map(|v| v.iter().map(|site| site.caller_idx))
+        .collect::<BTreeSet<_>>()
+        .into_iter()
         .collect();
     let proven_fields: BTreeMap<(DefinitionId, u32), ArenaFieldKind> = facts
         .arenas
@@ -170,11 +216,10 @@ pub(super) fn analyze_param_arena_indices(
         candidate_fields: &candidate_field_shapes,
         ctor_summaries: &empty_ctors,
     };
-    let mut caller_ctxs: BTreeMap<usize, FuncArenaContext> = BTreeMap::new();
-    let mut dummy_disq = BTreeSet::new();
-    let mut dummy_writes = Vec::new();
-    for &fi in &caller_indices {
+    let build_ctx = |&fi: &usize| -> (usize, FuncArenaContext) {
         let (_, _, func, interns) = program.live_items[fi];
+        let mut dummy_disq = BTreeSet::new();
+        let mut dummy_writes = Vec::new();
         let ctx = ArenaContextBuilder::build(
             fi,
             func,
@@ -183,8 +228,16 @@ pub(super) fn analyze_param_arena_indices(
             &mut dummy_disq,
             &mut dummy_writes,
         );
-        caller_ctxs.insert(fi, ctx);
-    }
+        (fi, ctx)
+    };
+    let caller_ctxs: BTreeMap<usize, FuncArenaContext> =
+        if caller_indices.len() > 8 && crate::par::num_threads() > 1 {
+            crate::par::map(&caller_indices, build_ctx)
+                .into_iter()
+                .collect()
+        } else {
+            caller_indices.iter().map(build_ctx).collect()
+        };
 
     // Greatest fixpoint: weaken/remove any `(callee, idx_param, ...)` whose callers don't all pass
     // a proven arena index for the matching arena handle.
@@ -302,30 +355,42 @@ pub(super) fn analyze_param_arena_indices(
 pub(super) fn analyze_param_slice_eq_len(
     program: &LiveProgram<'_>,
     facts: &mut ProgramBoundsFacts,
+    mut run_meta: Option<&mut BoundsRunMeta>,
 ) {
     let mut candidates: BTreeSet<(ItemId, usize, usize)> = BTreeSet::new();
-    for &(_, _, func, interns) in &program.live_items {
-        if !program.is_closed_internal(func.item) {
-            continue;
+    if let Some(locals) = &program.local_facts {
+        for (idx, &(_, _, func, _)) in program.live_items.iter().enumerate() {
+            if !program.is_closed_internal(func.item) {
+                continue;
+            }
+            for &(a, b) in &locals[idx].slice_param_pairs {
+                candidates.insert((func.item, a, b));
+            }
         }
-        let types = &interns.types;
-        let slice_params: Vec<usize> = func
-            .params()
-            .iter()
-            .enumerate()
-            .filter_map(|(pi, &pv)| {
-                let pty = func.values[pv].ty;
-                let pt = value::pointee_of(types, pty)?;
-                matches!(
-                    types.get(types.peeled(pt)).map(|d| &d.kind),
-                    Some(TypeKind::Slice(_))
-                )
-                .then_some(pi)
-            })
-            .collect();
-        for i in 0..slice_params.len() {
-            for j in (i + 1)..slice_params.len() {
-                candidates.insert((func.item, slice_params[i], slice_params[j]));
+    } else {
+        for &(_, _, func, interns) in &program.live_items {
+            if !program.is_closed_internal(func.item) {
+                continue;
+            }
+            let types = &interns.types;
+            let slice_params: Vec<usize> = func
+                .params()
+                .iter()
+                .enumerate()
+                .filter_map(|(pi, &pv)| {
+                    let pty = func.values[pv].ty;
+                    let pt = value::pointee_of(types, pty)?;
+                    matches!(
+                        types.get(types.peeled(pt)).map(|d| &d.kind),
+                        Some(TypeKind::Slice(_))
+                    )
+                    .then_some(pi)
+                })
+                .collect();
+            for i in 0..slice_params.len() {
+                for j in (i + 1)..slice_params.len() {
+                    candidates.insert((func.item, slice_params[i], slice_params[j]));
+                }
             }
         }
     }
@@ -334,11 +399,30 @@ pub(super) fn analyze_param_slice_eq_len(
     }
 
     let callees: BTreeSet<ItemId> = candidates.iter().map(|c| c.0).collect();
-    let mut call_sites: BTreeMap<ItemId, Vec<(usize, Vec<ValueId>)>> = BTreeMap::new();
-    for (fi, &(_, _, func, _)) in program.live_items.iter().enumerate() {
-        if !program.is_user_item(func.item) {
-            continue;
-        }
+    if let Some(meta) = run_meta.as_deref_mut() {
+        meta.stage2_param_callees.extend(callees.iter().copied());
+    }
+    let scan_indices: Vec<usize> = program
+        .live_items
+        .iter()
+        .enumerate()
+        .filter(|&(fi, &(_, _, func, _))| {
+            if !program.is_user_item(func.item) {
+                return false;
+            }
+            match &program.local_facts {
+                Some(locals) => locals[fi]
+                    .direct_callee_items
+                    .iter()
+                    .any(|id| callees.contains(id)),
+                None => true,
+            }
+        })
+        .map(|(i, _)| i)
+        .collect();
+    let scan_one = |&fi: &usize| -> Vec<(ItemId, usize, Vec<ValueId>)> {
+        let (_, _, func, _) = program.live_items[fi];
+        let mut out = Vec::new();
         for block in &func.blocks {
             for op in block.all_ops() {
                 if let OpKind::Call {
@@ -348,13 +432,26 @@ pub(super) fn analyze_param_slice_eq_len(
                 } = &op.kind
                 {
                     if callees.contains(item) {
-                        call_sites
-                            .entry(*item)
-                            .or_default()
-                            .push((fi, args.clone()));
+                        out.push((*item, fi, args.clone()));
                     }
                 }
             }
+        }
+        out
+    };
+    let site_partials = if scan_indices.len() > 64 && crate::par::num_threads() > 1 {
+        crate::par::map(&scan_indices, scan_one)
+    } else {
+        scan_indices.iter().map(scan_one).collect()
+    };
+    let mut call_sites: BTreeMap<ItemId, Vec<(usize, Vec<ValueId>)>> = BTreeMap::new();
+    for part in site_partials {
+        for (callee, fi, args) in part {
+            if let Some(meta) = run_meta.as_deref_mut() {
+                meta.stage2_param_callers
+                    .insert(program.live_items[fi].0.clone());
+            }
+            call_sites.entry(callee).or_default().push((fi, args));
         }
     }
     candidates.retain(|c| call_sites.get(&c.0).is_some_and(|s| !s.is_empty()));
@@ -362,15 +459,24 @@ pub(super) fn analyze_param_slice_eq_len(
         return;
     }
 
-    let mut caller_eq_pairs: BTreeMap<usize, BTreeSet<(ValueId, ValueId)>> = BTreeMap::new();
-    for sites in call_sites.values() {
-        for &(fi, _) in sites {
-            caller_eq_pairs.entry(fi).or_insert_with(|| {
-                let (_, _, func, interns) = program.live_items[fi];
-                local_equal_len_slices(func, &interns.types)
-            });
-        }
-    }
+    let caller_fis: Vec<usize> = call_sites
+        .values()
+        .flat_map(|sites| sites.iter().map(|&(fi, _)| fi))
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    let compute_eq = |&fi: &usize| -> (usize, BTreeSet<(ValueId, ValueId)>) {
+        let (_, _, func, interns) = program.live_items[fi];
+        (fi, local_equal_len_slices(func, &interns.types))
+    };
+    let caller_eq_pairs: BTreeMap<usize, BTreeSet<(ValueId, ValueId)>> =
+        if caller_fis.len() > 8 && crate::par::num_threads() > 1 {
+            crate::par::map(&caller_fis, compute_eq)
+                .into_iter()
+                .collect()
+        } else {
+            caller_fis.iter().map(compute_eq).collect()
+        };
 
     loop {
         let mut changed = false;

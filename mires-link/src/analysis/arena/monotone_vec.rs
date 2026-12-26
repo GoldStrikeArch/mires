@@ -18,8 +18,8 @@ use crate::lower::js::value;
 
 use super::preconditions::is_monotone_arena_vec_op;
 use super::{
-    for_each_type_child, vec_elem_def, vec_ref_elem_def, LiveProgram, ProgramBoundsFacts,
-    ReachIndexCache, TableReachIndex,
+    for_each_type_child, vec_elem_def, vec_ref_elem_def, BoundsRunMeta, LiveProgram,
+    ProgramBoundsFacts, ReachIndexCache, TableReachIndex,
 };
 
 /// `StandardOperation` calls that either construct a fresh `Vec`, read a `Vec`, drop an owned
@@ -107,67 +107,97 @@ fn same_dyn_pointee_pointer(types: &TypeTable, from: TypeId, to: TypeId) -> bool
     )
 }
 
-/// Scans `program` to populate [`ProgramBoundsFacts::monotone_len_vecs`].
-///
-/// Completely fail-closed: returns without inserting any facts if `program.poisoned_defs.is_all()`.
-pub(super) fn analyze_monotone_len_vecs(program: &LiveProgram<'_>, facts: &mut ProgramBoundsFacts) {
-    let TrackedSet::Exact(mut disqualified) = program.poisoned_defs.clone() else {
-        return;
-    };
+/// Per-function local boundary flags for monotone-length `Vec` analysis (bit-packed into 1 byte).
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(super) struct MonotoneFuncBoundaryFlags(u8);
 
-    // 1. Discover every ADT `DefinitionId` appearing as `Vec<Elem, Global>` in live user items.
-    let mut candidate_set: BTreeSet<DefinitionId> = BTreeSet::new();
-    for &(_, _, func, interns) in &program.live_items {
-        if !program.is_user_item(func.item) {
-            continue;
-        }
-        let types = &interns.types;
-        for ty in func
-            .values
-            .iter()
-            .map(|v| v.ty)
-            .chain(func.cells.iter().map(|c| c.ty))
-        {
-            if let Some(def) = vec_elem_def(types, ty).or_else(|| vec_ref_elem_def(types, ty)) {
-                if !disqualified.contains(&def) {
-                    candidate_set.insert(def);
-                }
-            }
-        }
-    }
-    if candidate_set.is_empty() {
-        return;
+impl MonotoneFuncBoundaryFlags {
+    const BODY_EXTERNAL_FN_PTR: u8 = 1 << 0;
+    const BODY_EXTERNAL_DYN: u8 = 1 << 1;
+    const BODY_HOST_OR_FOREIGN: u8 = 1 << 2;
+    const SIG_ARG_FN_PTR: u8 = 1 << 3;
+    const SIG_ARG_DYN: u8 = 1 << 4;
+
+    #[inline]
+    pub(super) const fn bits(self) -> u8 {
+        self.0
     }
 
-    let candidate_defs: Vec<DefinitionId> = candidate_set.iter().copied().collect();
-    let mut reach_cache = ReachIndexCache::new(&candidate_defs);
+    #[inline]
+    pub(super) const fn body_external_fn_ptr(self) -> bool {
+        (self.0 & Self::BODY_EXTERNAL_FN_PTR) != 0
+    }
 
-    // 2. Check closed-world boundary properties: whether any external/host/transmuted `FnPtr`
-    //    or `dyn Trait` indirect target could enter the program, and whether any host/foreign call
-    //    exists.
-    let mut has_external_fn_ptr = false;
-    let mut has_external_dyn = false;
-    let mut any_host_or_foreign = false;
-    for &(_, _, func, interns) in &program.live_items {
-        if !program.is_user_item(func.item) {
-            continue;
+    #[inline]
+    pub(super) const fn body_external_dyn(self) -> bool {
+        (self.0 & Self::BODY_EXTERNAL_DYN) != 0
+    }
+
+    #[inline]
+    pub(super) const fn body_host_or_foreign(self) -> bool {
+        (self.0 & Self::BODY_HOST_OR_FOREIGN) != 0
+    }
+
+    #[inline]
+    pub(super) const fn sig_arg_fn_ptr(self) -> bool {
+        (self.0 & Self::SIG_ARG_FN_PTR) != 0
+    }
+
+    #[inline]
+    pub(super) const fn sig_arg_dyn(self) -> bool {
+        (self.0 & Self::SIG_ARG_DYN) != 0
+    }
+
+    #[inline]
+    fn set(&mut self, bit: u8) {
+        self.0 |= bit;
+    }
+}
+
+pub(super) fn scan_func_monotone_boundary_flags(
+    func: &Func,
+    interns: &Interns,
+) -> MonotoneFuncBoundaryFlags {
+    let types = &interns.types;
+    let mut flags = MonotoneFuncBoundaryFlags::default();
+    for &arg_ty in &func.sig.arguments {
+        if ty_reaches_fn_ptr(types, arg_ty) {
+            flags.set(MonotoneFuncBoundaryFlags::SIG_ARG_FN_PTR);
         }
-        let types = &interns.types;
-        if program.root_or_exported.contains(&func.item) {
-            for &arg_ty in &func.sig.arguments {
-                if ty_reaches_fn_ptr(types, arg_ty) {
-                    has_external_fn_ptr = true;
-                }
-                if ty_reaches_dyn(types, arg_ty) {
-                    has_external_dyn = true;
-                }
-            }
+        if ty_reaches_dyn(types, arg_ty) {
+            flags.set(MonotoneFuncBoundaryFlags::SIG_ARG_DYN);
         }
-        for block in &func.blocks {
-            for op in block.all_ops() {
-                match &op.kind {
-                    OpKind::Host { args, .. } => {
-                        any_host_or_foreign = true;
+    }
+    for block in &func.blocks {
+        for op in block.all_ops() {
+            match &op.kind {
+                OpKind::Host { args, .. } => {
+                    flags.set(MonotoneFuncBoundaryFlags::BODY_HOST_OR_FOREIGN);
+                    for ty in op
+                        .result
+                        .iter()
+                        .chain(args.iter())
+                        .map(|&v| func.values[v].ty)
+                    {
+                        if ty_reaches_fn_ptr(types, ty) {
+                            flags.set(MonotoneFuncBoundaryFlags::BODY_EXTERNAL_FN_PTR);
+                        }
+                        if ty_reaches_dyn(types, ty) {
+                            flags.set(MonotoneFuncBoundaryFlags::BODY_EXTERNAL_DYN);
+                        }
+                    }
+                }
+                OpKind::Call {
+                    callee,
+                    args,
+                    semantic,
+                    ..
+                } => {
+                    let is_external =
+                        matches!(callee, RCallee::Foreign { .. } | RCallee::Runtime { .. })
+                            || matches!(semantic, CallSemantic::Host(_));
+                    if is_external {
+                        flags.set(MonotoneFuncBoundaryFlags::BODY_HOST_OR_FOREIGN);
                         for ty in op
                             .result
                             .iter()
@@ -175,109 +205,188 @@ pub(super) fn analyze_monotone_len_vecs(program: &LiveProgram<'_>, facts: &mut P
                             .map(|&v| func.values[v].ty)
                         {
                             if ty_reaches_fn_ptr(types, ty) {
-                                has_external_fn_ptr = true;
+                                flags.set(MonotoneFuncBoundaryFlags::BODY_EXTERNAL_FN_PTR);
                             }
                             if ty_reaches_dyn(types, ty) {
-                                has_external_dyn = true;
+                                flags.set(MonotoneFuncBoundaryFlags::BODY_EXTERNAL_DYN);
                             }
                         }
                     }
-                    OpKind::Call {
-                        callee,
-                        args,
-                        semantic,
-                        ..
-                    } => {
-                        let is_external =
-                            matches!(callee, RCallee::Foreign { .. } | RCallee::Runtime { .. })
-                                || matches!(semantic, CallSemantic::Host(_));
-                        if is_external {
-                            any_host_or_foreign = true;
-                            for ty in op
-                                .result
-                                .iter()
-                                .chain(args.iter())
-                                .map(|&v| func.values[v].ty)
-                            {
-                                if ty_reaches_fn_ptr(types, ty) {
-                                    has_external_fn_ptr = true;
-                                }
-                                if ty_reaches_dyn(types, ty) {
-                                    has_external_dyn = true;
-                                }
-                            }
-                        }
-                    }
-                    OpKind::Cast {
-                        kind: CastKind::Transmute,
-                        from,
-                        to,
-                        ..
-                    } => {
-                        if types.peeled(*from) != types.peeled(*to) && ty_reaches_fn_ptr(types, *to)
-                        {
-                            has_external_fn_ptr = true;
-                        }
-                        if !same_dyn_pointee_pointer(types, *from, *to)
-                            && ty_reaches_dyn(types, *to)
-                        {
-                            has_external_dyn = true;
-                        }
-                    }
-                    OpKind::Cast {
-                        kind: CastKind::PointerWithExposedProvenance,
-                        to,
-                        ..
-                    } => {
-                        if ty_reaches_fn_ptr(types, *to) {
-                            has_external_fn_ptr = true;
-                        }
-                        if ty_reaches_dyn(types, *to) {
-                            has_external_dyn = true;
-                        }
-                    }
-                    OpKind::Intrinsic { name, .. }
-                        if matches!(
-                            interns.str(*name),
-                            Some("transmute" | "transmute_unchecked")
-                        ) =>
-                    {
-                        if let Some(r) = op.result {
-                            let rty = func.values[r].ty;
-                            if ty_reaches_fn_ptr(types, rty) {
-                                has_external_fn_ptr = true;
-                            }
-                            if ty_reaches_dyn(types, rty) {
-                                has_external_dyn = true;
-                            }
-                        }
-                    }
-                    _ => {}
                 }
+                OpKind::Cast {
+                    kind: CastKind::Transmute,
+                    from,
+                    to,
+                    ..
+                } => {
+                    if types.peeled(*from) != types.peeled(*to) && ty_reaches_fn_ptr(types, *to) {
+                        flags.set(MonotoneFuncBoundaryFlags::BODY_EXTERNAL_FN_PTR);
+                    }
+                    if !same_dyn_pointee_pointer(types, *from, *to) && ty_reaches_dyn(types, *to) {
+                        flags.set(MonotoneFuncBoundaryFlags::BODY_EXTERNAL_DYN);
+                    }
+                }
+                OpKind::Cast {
+                    kind: CastKind::PointerWithExposedProvenance,
+                    to,
+                    ..
+                } => {
+                    if ty_reaches_fn_ptr(types, *to) {
+                        flags.set(MonotoneFuncBoundaryFlags::BODY_EXTERNAL_FN_PTR);
+                    }
+                    if ty_reaches_dyn(types, *to) {
+                        flags.set(MonotoneFuncBoundaryFlags::BODY_EXTERNAL_DYN);
+                    }
+                }
+                OpKind::Intrinsic { name, .. }
+                    if matches!(
+                        interns.str(*name),
+                        Some("transmute" | "transmute_unchecked")
+                    ) =>
+                {
+                    if let Some(r) = op.result {
+                        let rty = func.values[r].ty;
+                        if ty_reaches_fn_ptr(types, rty) {
+                            flags.set(MonotoneFuncBoundaryFlags::BODY_EXTERNAL_FN_PTR);
+                        }
+                        if ty_reaches_dyn(types, rty) {
+                            flags.set(MonotoneFuncBoundaryFlags::BODY_EXTERNAL_DYN);
+                        }
+                    }
+                }
+                _ => {}
             }
         }
     }
+    flags
+}
 
-    // 3. Enforce monotone-length preconditions across every live user function.
-    for &(_, _, func, interns) in &program.live_items {
-        if !program.is_user_item(func.item) {
-            continue;
+/// Scans `program` to populate [`ProgramBoundsFacts::monotone_len_vecs`].
+///
+/// Completely fail-closed: returns without inserting any facts if `program.poisoned_defs.is_all()`.
+pub(super) fn analyze_monotone_len_vecs(
+    program: &LiveProgram<'_>,
+    facts: &mut ProgramBoundsFacts,
+    mut run_meta: Option<&mut BoundsRunMeta>,
+) {
+    let TrackedSet::Exact(mut disqualified) = program.poisoned_defs.clone() else {
+        return;
+    };
+
+    // 1. Discover every ADT `DefinitionId` appearing as `Vec<Elem, Global>` in live user items.
+    let mut candidate_set: BTreeSet<DefinitionId> = BTreeSet::new();
+    let mut has_external_fn_ptr = false;
+    let mut has_external_dyn = false;
+    let mut any_host_or_foreign = false;
+
+    if let Some(locals) = &program.local_facts {
+        for (idx, &(_, _, func, _)) in program.live_items.iter().enumerate() {
+            if !program.is_user_item(func.item) {
+                continue;
+            }
+            let local = &locals[idx];
+            for &def in &local.vec_elem_defs {
+                if !disqualified.contains(&def) {
+                    candidate_set.insert(def);
+                }
+            }
+            let is_root = program.root_or_exported.contains(&func.item);
+            let f = local.monotone_flags;
+            has_external_fn_ptr |= f.body_external_fn_ptr() || (is_root && f.sig_arg_fn_ptr());
+            has_external_dyn |= f.body_external_dyn() || (is_root && f.sig_arg_dyn());
+            any_host_or_foreign |= f.body_host_or_foreign();
         }
+    } else {
+        let user_indices: Vec<usize> = program
+            .live_items
+            .iter()
+            .enumerate()
+            .filter(|&(_, &(_, _, func, _))| program.is_user_item(func.item))
+            .map(|(i, _)| i)
+            .collect();
+        let scan_one = |&idx: &usize| -> (Vec<DefinitionId>, MonotoneFuncBoundaryFlags) {
+            let (_, _, func, interns) = program.live_items[idx];
+            let types = &interns.types;
+            let mut defs = Vec::new();
+            for ty in func
+                .values
+                .iter()
+                .map(|v| v.ty)
+                .chain(func.cells.iter().map(|c| c.ty))
+            {
+                if let Some(def) = vec_elem_def(types, ty).or_else(|| vec_ref_elem_def(types, ty)) {
+                    defs.push(def);
+                }
+            }
+            defs.sort_unstable();
+            defs.dedup();
+            let flags = scan_func_monotone_boundary_flags(func, interns);
+            (defs, flags)
+        };
+        let partials = if user_indices.len() > 64 && crate::par::num_threads() > 1 {
+            crate::par::map(&user_indices, scan_one)
+        } else {
+            user_indices.iter().map(scan_one).collect()
+        };
+        for (&idx, (defs, f)) in user_indices.iter().zip(partials) {
+            for def in defs {
+                if !disqualified.contains(&def) {
+                    candidate_set.insert(def);
+                }
+            }
+            let is_root = program
+                .root_or_exported
+                .contains(&program.live_items[idx].2.item);
+            has_external_fn_ptr |= f.body_external_fn_ptr() || (is_root && f.sig_arg_fn_ptr());
+            has_external_dyn |= f.body_external_dyn() || (is_root && f.sig_arg_dyn());
+            any_host_or_foreign |= f.body_host_or_foreign();
+        }
+    }
+
+    if let Some(meta) = run_meta.as_deref_mut() {
+        meta.stage1_candidate_defs
+            .extend(candidate_set.iter().copied());
+    }
+    if candidate_set.is_empty() {
+        return;
+    }
+
+    let candidate_defs: Vec<DefinitionId> = candidate_set.iter().copied().collect();
+    let mut reach_cache = ReachIndexCache::new(&candidate_defs);
+    let user_tables: Vec<&TypeTable> = program
+        .live_items
+        .iter()
+        .filter(|&&(_, _, func, _)| program.is_user_item(func.item))
+        .map(|&(_, _, _, interns)| &interns.types)
+        .collect();
+    reach_cache.prebuild_parallel(&user_tables);
+
+    // 3. Enforce monotone-length preconditions across every live user function in parallel.
+    let user_indices: Vec<usize> = program
+        .live_items
+        .iter()
+        .enumerate()
+        .filter(|&(_, &(_, _, func, _))| program.is_user_item(func.item))
+        .map(|(i, _)| i)
+        .collect();
+    let base_disq: &BTreeSet<DefinitionId> = &disqualified;
+    let check_one = |&idx: &usize| -> (BTreeSet<DefinitionId>, bool) {
+        let (_, _, func, interns) = program.live_items[idx];
         let types = &interns.types;
-        let reach_idx = reach_cache.get(types);
+        let reach_idx = reach_cache.get_prebuilt(types);
         let mut active_mask = reach_idx.func_mentioned_mask(func, candidate_defs.len());
         let mut active_count = 0usize;
         for (ci, &def) in candidate_defs.iter().enumerate() {
-            if active_mask[ci] && !disqualified.contains(&def) {
+            if active_mask[ci] && !base_disq.contains(&def) {
                 active_count += 1;
             } else {
                 active_mask[ci] = false;
             }
         }
         if active_count == 0 {
-            continue;
+            return (BTreeSet::new(), false);
         }
-
+        let mut local_disq = BTreeSet::new();
         let mut checker = MonotoneVecChecker {
             func,
             types,
@@ -289,9 +398,24 @@ pub(super) fn analyze_monotone_len_vecs(program: &LiveProgram<'_>, facts: &mut P
             has_external_fn_ptr,
             has_external_dyn,
             any_host_or_foreign,
-            disqualified: &mut disqualified,
+            disqualified: &mut local_disq,
         };
         checker.run();
+        (local_disq, true)
+    };
+    let check_results = if user_indices.len() > 64 && crate::par::num_threads() > 1 {
+        crate::par::map(&user_indices, check_one)
+    } else {
+        user_indices.iter().map(check_one).collect()
+    };
+    for (&idx, (local_disq, touched)) in user_indices.iter().zip(check_results) {
+        disqualified.extend(local_disq);
+        if touched {
+            if let Some(meta) = run_meta.as_deref_mut() {
+                meta.stage1_touching_fns
+                    .insert(program.live_items[idx].0.clone());
+            }
+        }
     }
 
     for def in candidate_set {

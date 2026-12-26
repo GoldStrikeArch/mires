@@ -1168,6 +1168,27 @@ impl AbiPlan {
         }
     }
 
+    /// Like [`Self::subset`], also copying [`Self::decisions`] strictly for the source names of
+    /// `selected` items so partial economic screening preserves exact rejection [`AbiReason`]s.
+    pub(crate) fn subset_with_decisions(&self, selected: &BTreeSet<ItemId>) -> AbiPlan {
+        let mut plan = self.subset(selected);
+        if self.decisions.is_empty() || plan.flat.is_empty() {
+            return plan;
+        }
+        let mut sources: BTreeSet<&JsName> = BTreeSet::new();
+        for &item in plan.flat.keys() {
+            if let Some(src) = self.source_name(item) {
+                sources.insert(src);
+            }
+        }
+        for src in sources {
+            if let Some(rec) = self.decisions.get(src) {
+                plan.decisions.insert(src.clone(), rec.clone());
+            }
+        }
+        plan
+    }
+
     /// Applies the accepted economic groups and records one terminal reason for every rejected
     /// legal signature while retaining all summary and boundary evidence.
     pub(crate) fn with_economic_selection(
@@ -1233,6 +1254,11 @@ impl AbiPlan {
     /// Whether the plan changes `name`'s own signature or a call it makes.
     pub fn touches(&self, name: &JsName) -> bool {
         self.touched.contains(name)
+    }
+
+    /// Direct caller names recorded for flattened semantic item `item`.
+    pub(crate) fn item_callers(&self, item: ItemId) -> Option<&BTreeSet<JsName>> {
+        self.callers.get(&item)
     }
 
     /// All item names whose `Func` this plan rewrites.
@@ -1304,7 +1330,6 @@ impl AbiPlan {
         }
     }
 
-    #[cfg(test)]
     pub(crate) fn decision(&self, name: &JsName) -> Option<&AbiDecision> {
         self.decisions.get(name).map(|record| &record.decision)
     }
@@ -1997,13 +2022,23 @@ impl AbiPlan {
     /// Plans the flat ABI, reusing precomputed whole-program `effects` summaries from Phase O when
     /// available instead of recomputing callgraph + effects from scratch.
     pub(crate) fn plan_with_effects<F: Borrow<Func> + Sync>(input: AbiPlanInput<'_, F>) -> AbiPlan {
-        Self::plan_core(input, PlanScope::WholeProgram)
+        Self::plan_core(input, PlanScope::WholeProgram, false).0
     }
 
     pub(crate) fn plan_partition_local<F: Borrow<Func> + Sync>(
         input: AbiPlanInput<'_, F>,
         partition: PartitionAbiScope<'_>,
     ) -> AbiPlan {
+        Self::plan_partition_local_with_meta(input, partition).candidate
+    }
+
+    /// Like [`Self::plan_partition_local`], also returning exact per-item scan hashes,
+    /// local-caller/address-taken flags, and ABI-sensitive candidate sets for incremental
+    /// [`crate::daemon::PartitionAbiMemCache`] reuse.
+    pub(crate) fn plan_partition_local_with_meta<F: Borrow<Func> + Sync>(
+        input: AbiPlanInput<'_, F>,
+        partition: PartitionAbiScope<'_>,
+    ) -> PartitionAbiPlanMeta {
         let AbiPlanInput {
             table,
             funcs: part_funcs,
@@ -2021,7 +2056,7 @@ impl AbiPlan {
             fixed_sentinel_err,
         } = partition;
         if !crate::opt::pass_config::PassConfig::from_opts(opts).flat_abi() {
-            return AbiPlan::default();
+            return PartitionAbiPlanMeta::default();
         }
         let mut effective_excluded = excluded.clone();
         let mut owned_funcs: BTreeMap<JsName, Result<&Func, Decline>> = BTreeMap::new();
@@ -2035,7 +2070,7 @@ impl AbiPlan {
                 effective_excluded.insert(func.borrow().item);
             }
         }
-        Self::plan_core(
+        let (candidate, meta) = Self::plan_core(
             AbiPlanInput {
                 table,
                 funcs: &owned_funcs,
@@ -2052,13 +2087,18 @@ impl AbiPlan {
                 fixed_spill_prefix,
                 fixed_sentinel_err,
             },
-        )
+            true,
+        );
+        let mut out = meta.unwrap_or_default();
+        out.candidate = candidate;
+        out
     }
 
     fn plan_core<F: Borrow<Func> + Sync>(
         input: AbiPlanInput<'_, F>,
         scope: PlanScope<'_>,
-    ) -> AbiPlan {
+        capture_meta: bool,
+    ) -> (AbiPlan, Option<PartitionAbiPlanMeta>) {
         let AbiPlanInput {
             table,
             funcs,
@@ -2070,7 +2110,10 @@ impl AbiPlan {
             host_str,
         } = input;
         if !crate::opt::pass_config::PassConfig::from_opts(opts).flat_abi() {
-            return AbiPlan::default();
+            return (
+                AbiPlan::default(),
+                capture_meta.then(PartitionAbiPlanMeta::default),
+            );
         }
         let mut plan = PlannedAbi::default();
         let optimized = opts.is_optimized();
@@ -2092,6 +2135,9 @@ impl AbiPlan {
             );
         });
         let mut effective_excluded = excluded.clone();
+        let mut scan_meta: Option<
+            BTreeMap<JsName, (mires_object::jir::hash::Hash128, Vec<ItemId>)>,
+        > = capture_meta.then(BTreeMap::new);
         let call_scan = crate::profile::time("abi_flat.scan_refs", || {
             scan_program_refs_and_callers(
                 table,
@@ -2100,6 +2146,7 @@ impl AbiPlan {
                 &mut effective_excluded,
                 &mut plan,
                 &scope,
+                scan_meta.as_mut(),
             )
         });
         let owned_effects;
@@ -2166,6 +2213,11 @@ impl AbiPlan {
         });
 
         // Specialize before finalizing names so clones inherit direct-call retargets.
+        let bstr_abi_active = crate::opt::pass_config::PassConfig::from_opts(opts).bstr_abi()
+            && optimized
+            && !op_policy.fat_str()
+            && !matches!(host_str, bstr_abi::HostStrMask::WholeProgram)
+            && !chunked;
         if crate::opt::pass_config::PassConfig::from_opts(opts).bstr_abi() {
             crate::profile::time("abi_flat.bstr_abi", || {
                 bstr_abi::augment_plan(
@@ -2186,7 +2238,7 @@ impl AbiPlan {
         }
 
         // Phase 3C: Whole-program zero-offset slice specialization (`off === 0`) when optimized.
-        if optimized {
+        let zero_offset_state = if optimized {
             crate::profile::time("abi_flat.zero_offset", || {
                 specialize_zero_offset_slices(
                     ZeroOffsetContext {
@@ -2213,18 +2265,566 @@ impl AbiPlan {
                     },
                     &mut pool,
                     &mut plan,
-                );
-            });
-        }
+                    capture_meta,
+                )
+            })
+        } else {
+            None
+        };
 
-        crate::profile::time("abi_flat.finalize", || match scope {
+        let finalized = crate::profile::time("abi_flat.finalize", || match scope {
             PlanScope::WholeProgram => plan.finalize_generated_names(&mut pool),
             PlanScope::Partition {
                 fixed_spill_prefix,
                 fixed_sentinel_err,
                 ..
             } => plan.finalize_with_fixed_names(fixed_spill_prefix, fixed_sentinel_err),
-        })
+        });
+
+        let meta = capture_meta.then(|| {
+            build_partition_abi_plan_meta(
+                table,
+                &index,
+                &potential_params,
+                &call_scan,
+                &finalized,
+                allow_sentinel,
+                optimized,
+                bstr_abi_active,
+                op_policy,
+                opaque_types,
+                scan_meta.unwrap_or_default(),
+                zero_offset_state,
+            )
+        });
+        (finalized, meta)
+    }
+}
+
+/// Compact partition-level verification data enabling O(|changed|) incremental ABI reuse even when
+/// edited functions are callers of flattened callees (not themselves flattened targets/clones or
+/// site-retargeted callers).
+#[derive(Clone, Debug, Default)]
+pub(crate) struct PartitionAbiCallerCheck {
+    /// Items that were `bstr_abi` candidates when `bstr_abi` ran (fail closed if an edited caller
+    /// calls any of these).
+    pub(crate) bstr_candidate_item_ids: BTreeSet<ItemId>,
+    /// Potential flat params map consulted by `caller_accepts_result` (`field_only_value_indexed`
+    /// / `slice_only_value_indexed`).
+    pub(crate) potential_params: BTreeMap<ItemId, Vec<Option<FlatParam>>>,
+    /// Candidate callees' evaluated `FlatResult` shapes (`(callee_name, shapes)`).
+    pub(crate) potential_results: BTreeMap<ItemId, (JsName, Vec<FlatResult>)>,
+    /// Candidate callees' `&mut Struct` (`ParamAccess::MutRef`) param shapes (`(callee_name, shapes)`)
+    /// checked against edited callers' `TypeTable::has_store_view_ty`.
+    pub(crate) mut_ref_shapes: BTreeMap<ItemId, (JsName, Vec<FlatParam>)>,
+    /// Snapshot of `specialize_zero_offset_slices` GFP and mixed-clone state (when active).
+    pub(crate) zero_offset_state: Option<super::zero_offset::ZeroOffsetSnapshotState>,
+}
+
+/// Pre-screening sensitivity and per-item scan metadata produced alongside a partition-local
+/// [`AbiPlan`] for O(|changed|) incremental [`crate::daemon::PartitionAbiMemCache`] reuse.
+#[derive(Default)]
+pub(crate) struct PartitionAbiPlanMeta {
+    pub(crate) candidate: AbiPlan,
+    /// Owned items that are flattened targets, clone sources, ABI candidates, `SliceSort*`,
+    /// `bstr_abi` candidates, or `site_retargeted_callers` (editing any of these fails closed).
+    pub(crate) planned_or_candidate_names: BTreeSet<JsName>,
+    /// `ItemId`s of every item in `planned_or_candidate_names` (plus uncalled candidates).
+    pub(crate) planned_or_candidate_item_ids: BTreeSet<ItemId>,
+    pub(crate) item_scan_facts: BTreeMap<JsName, (mires_object::jir::hash::Hash128, Vec<ItemId>)>,
+    /// Per-caller digest of `caller_accepts_result` + `MutRef` `store_view_ty` checks for
+    /// non-candidate items calling at least one item in `potential_results` or `mut_ref_shapes`.
+    pub(crate) caller_result_hashes: BTreeMap<JsName, mires_object::jir::hash::Hash128>,
+    pub(crate) caller_check: PartitionAbiCallerCheck,
+}
+
+fn hash_item_id_into(hasher: &mut mires_object::jir::hash::Hasher128, id: ItemId) {
+    hasher.write(&id.definition.crate_id.to_le_bytes());
+    hasher.write(&id.definition.local_hash.to_le_bytes());
+    hasher.write(&id.instantiation.to_le_bytes());
+}
+
+fn hash_sorted_item_ids(hasher: &mut mires_object::jir::hash::Hasher128, ids: &[ItemId]) {
+    let mut sorted = ids.to_vec();
+    sorted.sort_unstable();
+    sorted.dedup();
+    hasher.write(&(sorted.len() as u64).to_le_bytes());
+    for id in sorted {
+        hash_item_id_into(hasher, id);
+    }
+}
+
+fn hash_func_scan_result(res: &FuncScanResult) -> mires_object::jir::hash::Hash128 {
+    let mut hasher = mires_object::jir::hash::Hasher128::new();
+    hasher.write(b"mires.abi_flat.scan.v1\0");
+    hasher.write(&[u8::from(res.caller_location)]);
+    hash_sorted_item_ids(&mut hasher, &res.named);
+    hash_sorted_item_ids(&mut hasher, &res.dropped);
+    hash_sorted_item_ids(&mut hasher, &res.callees);
+    hash_sorted_item_ids(&mut hasher, &res.excluded);
+    hash_sorted_item_ids(&mut hasher, &res.result_used);
+    hash_sorted_item_ids(&mut hasher, &res.invoke_call_sites);
+    hash_sorted_item_ids(&mut hasher, &res.unmodeled_refs);
+    hasher.finish()
+}
+
+/// Returns `true` iff `ty` (after peeling) is a slice/str/byte-slice or reference/pointer to one,
+/// or a `String`/`Vec<u8>` whose return could feed `zero_offset` or `bstr_abi` callers.
+fn type_may_feed_slice_or_bstr_caller(types: &TypeTable, ty: TypeId) -> bool {
+    let peeled = types.peeled(ty);
+    let Some(desc) = types.get(peeled) else {
+        return false;
+    };
+    if matches!(
+        desc.candidate(),
+        RepresentationCandidate::String | RepresentationCandidate::Vec
+    ) {
+        return true;
+    }
+    match &desc.kind {
+        TypeKind::Slice(_) | TypeKind::Str => true,
+        TypeKind::Reference { pointee, .. } | TypeKind::RawPointer { pointee, .. } => {
+            let pt = types.peeled(*pointee);
+            matches!(
+                types.get(pt).map(|d| &d.kind),
+                Some(TypeKind::Slice(_) | TypeKind::Str)
+            )
+        }
+        _ => false,
+    }
+}
+
+/// Checks whether a single owned function `func` has any flat/slice/byte-slice parameter, flat
+/// or by-value-ref result, or slice/str/Vec param/return that could make it an `abi_flat` /
+/// `bstr_abi` / `zero_offset` candidate, whether it qualifies as `aggregate` for
+/// `record_physical_summaries`, and whether its returns satisfy `returns_baseline`.
+pub(crate) fn classify_single_item_abi_candidacy(
+    item: Option<&LinkItem>,
+    func: &Func,
+    interns: &crate::jir::interns::Interns,
+    allow_sentinel: bool,
+    allow_by_value_ref: bool,
+    op_policy: InterceptedOpPolicy,
+    opaque_types: Option<&BTreeSet<TypeId>>,
+) -> (bool, bool, bool) {
+    let types = &interns.types;
+    let u32_ty = find_u32_type(types);
+    let mut has_flat_or_slice_param = false;
+    let mut has_bstr_or_slice_param = false;
+    for &param in func.params() {
+        let def = func.values[param];
+        let ty = def.ty;
+        if slice_param_with_u32(func, types, param, ty, opaque_types, || u32_ty).is_some()
+            || flat_param_with_opaque(Some(func), types, ty, true, opaque_types).is_some()
+        {
+            has_flat_or_slice_param = true;
+        }
+        if crate::lower::js::byte_view_analysis::is_immutable_byte_slice_pub(types, ty)
+            || type_may_feed_slice_or_bstr_caller(types, ty)
+        {
+            has_bstr_or_slice_param = true;
+        }
+    }
+    let item_intercepted_standard = matches!(
+        item.and_then(|it| it.jir.semantic()),
+        Some(BodySemantic::Standard(op)) if op_policy.is_intercepted_call_site(op)
+    );
+    let allow_sent = allow_sentinel && !item_intercepted_standard;
+    let allow_bvr = allow_by_value_ref && !item_intercepted_standard;
+    let has_flat_result = flat_result_with_opaque(types, func.sig.result, allow_sent, opaque_types)
+        .is_some()
+        || (allow_bvr
+            && (by_value_opt_ref_result_shape(types, Some(interns), func.sig.result).is_some()
+                || by_value_ref_result_shape(types, Some(interns), func.sig.result).is_some()));
+    let has_slice_or_bstr_ret = type_may_feed_slice_or_bstr_caller(types, func.sig.result);
+    let aggregate_body = item
+        .and_then(|it| it.jir.summary())
+        .is_some_and(|summary| summary.class().contains(ItemClass::AGGREGATE));
+    let is_decision_aggregate = aggregate_body || has_flat_or_slice_param || has_flat_result;
+    let is_candidate = has_flat_or_slice_param
+        || has_flat_result
+        || has_bstr_or_slice_param
+        || has_slice_or_bstr_ret;
+    let ret_baseline = returns_baseline(func, func.sig.result);
+    (is_candidate, is_decision_aggregate, ret_baseline)
+}
+
+/// Scans a single owned function using the exact `scan_one_func` logic of `AbiPlan::plan_core`,
+/// returning `(scan_facts_hash, sorted_deduped_direct_callees)`.
+pub(crate) fn scan_single_item_abi_facts(
+    name: &JsName,
+    item: Option<&LinkItem>,
+    func: &Func,
+    types: Option<&TypeTable>,
+    by_name: &LookupMap<&str, ItemId>,
+) -> (mires_object::jir::hash::Hash128, Vec<ItemId>) {
+    let entry = FuncEntry {
+        name,
+        item,
+        func: Ok(func),
+        table_idx: None,
+    };
+    let mut res = scan_one_func(&entry, func, types, by_name);
+    let hash = hash_func_scan_result(&res);
+    res.callees.sort_unstable();
+    res.callees.dedup();
+    (hash, res.callees)
+}
+
+fn hash_caller_result_status(
+    hasher: &mut mires_object::jir::hash::Hasher128,
+    status: &CallerResultStatus,
+) {
+    match status {
+        CallerResultStatus::Incompatible => hasher.write(&[0]),
+        CallerResultStatus::Escaping => hasher.write(&[1]),
+        CallerResultStatus::Unboxed(use_) => {
+            hasher.write(&[2, u8::from(use_.read), u8::from(use_.hot_forward)]);
+            hasher.write(&use_.forward_sites.to_le_bytes());
+            hasher.write(&(use_.forwards.len() as u64).to_le_bytes());
+            for &(item, pos) in &use_.forwards {
+                hash_item_id_into(hasher, item);
+                hasher.write(&(pos as u64).to_le_bytes());
+            }
+        }
+    }
+}
+
+/// Computes the exact caller-only `caller_accepts_result` + `MutRef` `store_view_ty` verification
+/// digest for one caller function against `caller_check`, returning `None` when the caller invokes
+/// no item in `potential_results` or `mut_ref_shapes`.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "verifies exact caller-side flat-result and MutRef TypeTable agreement in O(|caller|)"
+)]
+pub(crate) fn compute_single_caller_result_profile_hash(
+    table: &BTreeMap<JsName, LinkItem>,
+    caller_item: Option<&LinkItem>,
+    func: &Func,
+    interns: &crate::jir::interns::Interns,
+    allow_sentinel: bool,
+    opaque_types: Option<&BTreeSet<TypeId>>,
+    direct_callees: &[ItemId],
+    caller_check: &PartitionAbiCallerCheck,
+) -> Option<mires_object::jir::hash::Hash128> {
+    let mut relevant_results: Vec<ItemId> = direct_callees
+        .iter()
+        .copied()
+        .filter(|id| caller_check.potential_results.contains_key(id))
+        .collect();
+    let mut relevant_mut_refs: Vec<ItemId> = direct_callees
+        .iter()
+        .copied()
+        .filter(|id| caller_check.mut_ref_shapes.contains_key(id))
+        .collect();
+    if relevant_results.is_empty() && relevant_mut_refs.is_empty() {
+        return None;
+    }
+    relevant_results.sort_unstable();
+    relevant_results.dedup();
+    relevant_mut_refs.sort_unstable();
+    relevant_mut_refs.dedup();
+
+    let mut hasher = mires_object::jir::hash::Hasher128::new();
+    hasher.write(b"mires.abi_flat.caller_profile.v1\0");
+
+    if !relevant_results.is_empty() {
+        let caller_index = CallerResultIndex::build(func);
+        let mut pot_lookup: LookupMap<ItemId, Vec<Option<FlatParam>>> =
+            LookupMap::with_capacity(caller_check.potential_params.len());
+        for (&id, params) in &caller_check.potential_params {
+            pot_lookup.insert(id, params.clone());
+        }
+        hasher.write(&(relevant_results.len() as u64).to_le_bytes());
+        for callee_id in relevant_results {
+            hash_item_id_into(&mut hasher, callee_id);
+            let (callee_name, shapes) = &caller_check.potential_results[&callee_id];
+            let same_table = table
+                .get(callee_name)
+                .and_then(|it| it.jir.interns())
+                .is_some_and(|ci| std::ptr::eq(ci, interns));
+            hasher.write(&(shapes.len() as u64).to_le_bytes());
+            for shape in shapes {
+                let status = if !same_table
+                    && !caller_result_shape_agrees(
+                        &interns.types,
+                        Some(interns),
+                        shape,
+                        opaque_types,
+                    ) {
+                    CallerResultStatus::Incompatible
+                } else {
+                    caller_accepts_result_core(
+                        caller_item,
+                        func,
+                        &interns.types,
+                        &caller_index,
+                        callee_id,
+                        shape,
+                        allow_sentinel,
+                        &pot_lookup,
+                    )
+                };
+                hash_caller_result_status(&mut hasher, &status);
+            }
+        }
+    } else {
+        hasher.write(&0u64.to_le_bytes());
+    }
+
+    if !relevant_mut_refs.is_empty() {
+        let cached_tt = CachedTypeTable::new(interns);
+        hasher.write(&(relevant_mut_refs.len() as u64).to_le_bytes());
+        for callee_id in relevant_mut_refs {
+            hash_item_id_into(&mut hasher, callee_id);
+            let (callee_name, shapes) = &caller_check.mut_ref_shapes[&callee_id];
+            let same_table = table
+                .get(callee_name)
+                .and_then(|it| it.jir.interns())
+                .is_some_and(|ci| std::ptr::eq(ci, interns));
+            hasher.write(&(shapes.len() as u64).to_le_bytes());
+            for shape in shapes {
+                let ok = shape_agrees_with_ref_check(
+                    cached_tt.table,
+                    shape,
+                    true,
+                    opaque_types,
+                    same_table,
+                    |field| cached_tt.has_store_view_ty(field),
+                );
+                hasher.write(&[u8::from(ok)]);
+            }
+        }
+    } else {
+        hasher.write(&0u64.to_le_bytes());
+    }
+
+    Some(hasher.finish())
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal helper assembling pre-screening ABI sensitivity and caller-check metadata from plan_core state"
+)]
+fn build_partition_abi_plan_meta(
+    table: &BTreeMap<JsName, LinkItem>,
+    index: &PartitionIndex<'_>,
+    potential_params: &LookupMap<ItemId, Vec<Option<FlatParam>>>,
+    call_scan: &ProgramCallScan,
+    candidate: &AbiPlan,
+    allow_sentinel: bool,
+    allow_by_value_ref: bool,
+    bstr_abi_active: bool,
+    op_policy: InterceptedOpPolicy,
+    opaque_types: Option<&BTreeSet<TypeId>>,
+    item_scan_facts: BTreeMap<JsName, (mires_object::jir::hash::Hash128, Vec<ItemId>)>,
+    zero_offset_state: Option<super::zero_offset::ZeroOffsetSnapshotState>,
+) -> PartitionAbiPlanMeta {
+    let mut planned_or_candidate_names: BTreeSet<JsName> = BTreeSet::new();
+    let mut planned_or_candidate_item_ids: BTreeSet<ItemId> = BTreeSet::new();
+    let mut bstr_candidate_item_ids: BTreeSet<ItemId> = BTreeSet::new();
+    let mut potential_results: BTreeMap<ItemId, (JsName, Vec<FlatResult>)> = BTreeMap::new();
+    let mut mut_ref_shapes: BTreeMap<ItemId, (JsName, Vec<FlatParam>)> = BTreeMap::new();
+
+    // Targets, clone sources, and callers with per-op `(RBlockId, usize)` site retargets fail
+    // closed when edited. Callers with only whole-callee direct calls / `call_retargets` are
+    // verified incrementally instead.
+    for name in candidate.target_names() {
+        planned_or_candidate_names.insert(name.clone());
+    }
+    for source in candidate.clones().values() {
+        planned_or_candidate_names.insert(source.clone());
+    }
+    for caller in candidate.site_retargeted_callers() {
+        planned_or_candidate_names.insert(caller.clone());
+    }
+
+    for entry in &index.entries {
+        let Ok(func) = entry.func else {
+            continue;
+        };
+        let has_local_caller = call_scan
+            .callers
+            .get(&func.item)
+            .is_some_and(|c| !c.is_empty());
+
+        let in_planned = planned_or_candidate_names.contains(entry.name);
+        let has_pot = potential_params.contains_key(&func.item);
+        let semantic = entry.item.and_then(|it| it.jir.semantic());
+        let is_slice_sort = matches!(
+            semantic,
+            Some(BodySemantic::Standard(
+                StandardOperation::SliceSort | StandardOperation::SliceSortCmp
+            ))
+        );
+        let is_bstr_cand = bstr_abi_active
+            && entry.table_idx.is_some_and(|tidx| {
+                let types = index.tables[tidx].table;
+                func.params().iter().any(|&p| {
+                    let def = func.values[p];
+                    def.carrier == Carrier::Baseline
+                        && crate::lower::js::byte_view_analysis::is_immutable_byte_slice_pub(
+                            types, def.ty,
+                        )
+                })
+            });
+        if is_bstr_cand {
+            bstr_candidate_item_ids.insert(func.item);
+        }
+
+        let is_cand = has_pot
+            || entry.table_idx.is_some_and(|tidx| {
+                classify_single_item_abi_candidacy(
+                    entry.item,
+                    func,
+                    index.tables[tidx].interns,
+                    allow_sentinel,
+                    allow_by_value_ref,
+                    op_policy,
+                    opaque_types,
+                )
+                .0
+            });
+        // An uncalled item with `potential_params` whose `evaluate_initial_candidate` did NOT
+        // immediately decline on `Exported`/`NonCallReference` ran `finalize_pending_candidate`
+        // over its body, so editing its body can change its `AbiDecisionRecord` — keep sensitive.
+        let uncalled_body_inspected = has_pot
+            && !matches!(
+                candidate.declined.get(entry.name),
+                Some(Decline::Boundary(
+                    BoundaryDecline::Exported | BoundaryDecline::NonCallReference
+                ))
+            );
+
+        if in_planned
+            || (is_cand && has_local_caller)
+            || uncalled_body_inspected
+            || is_slice_sort
+            || is_bstr_cand
+        {
+            planned_or_candidate_names.insert(entry.name.clone());
+            planned_or_candidate_item_ids.insert(func.item);
+        } else if is_cand {
+            planned_or_candidate_item_ids.insert(func.item);
+        }
+
+        // Capture candidate flat-result shapes evaluated by `evaluate_result_candidate` so edited
+        // callers of this item can verify exact `CallerResultStatus` invariance.
+        if has_local_caller && !is_slice_sort {
+            if let Some(tidx) = entry.table_idx {
+                let cached_tt = &index.tables[tidx];
+                let item_intercepted_standard = matches!(
+                    semantic,
+                    Some(BodySemantic::Standard(op)) if op_policy.is_intercepted_call_site(op)
+                );
+                let allow_sent = allow_sentinel && !item_intercepted_standard;
+                let allow_bvr = allow_by_value_ref && !item_intercepted_standard;
+                let mut shapes = Vec::new();
+                if allow_bvr {
+                    if let Some(opt_shape) = by_value_opt_ref_result_shape(
+                        cached_tt.table,
+                        Some(cached_tt.interns),
+                        func.sig.result,
+                    ) {
+                        shapes.push(FlatResult::by_value_opt_ref(func.sig.result, opt_shape));
+                    }
+                }
+                if let Some(res_shape) = flat_result_with_opaque(
+                    cached_tt.table,
+                    func.sig.result,
+                    allow_sent,
+                    opaque_types,
+                )
+                .or_else(|| {
+                    allow_bvr
+                        .then(|| {
+                            by_value_ref_result_shape(
+                                cached_tt.table,
+                                Some(cached_tt.interns),
+                                func.sig.result,
+                            )
+                        })
+                        .flatten()
+                }) {
+                    shapes.push(res_shape);
+                }
+                if !shapes.is_empty() {
+                    potential_results.insert(func.item, (entry.name.clone(), shapes));
+                }
+            }
+        }
+
+        if let Some(pot_vec) = potential_params.get(&func.item) {
+            let mut_refs: Vec<FlatParam> = pot_vec
+                .iter()
+                .flatten()
+                .filter(|p| {
+                    matches!(
+                        p.kind,
+                        FlatParamKind::Aggregate {
+                            access: ParamAccess::MutRef { .. },
+                            ..
+                        }
+                    )
+                })
+                .cloned()
+                .collect();
+            if !mut_refs.is_empty() {
+                mut_ref_shapes.insert(func.item, (entry.name.clone(), mut_refs));
+            }
+        }
+    }
+
+    let mut pot_params_map: BTreeMap<ItemId, Vec<Option<FlatParam>>> = BTreeMap::new();
+    for (&item, params) in potential_params.sorted_entries() {
+        pot_params_map.insert(item, params.clone());
+    }
+
+    let caller_check = PartitionAbiCallerCheck {
+        bstr_candidate_item_ids,
+        potential_params: pot_params_map,
+        potential_results,
+        mut_ref_shapes,
+        zero_offset_state,
+    };
+
+    // Precompute `caller_result_hashes` ONLY for non-candidate items calling at least one item in
+    // `potential_results` or `mut_ref_shapes`.
+    let mut caller_result_hashes: BTreeMap<JsName, mires_object::jir::hash::Hash128> =
+        BTreeMap::new();
+    if !caller_check.potential_results.is_empty() || !caller_check.mut_ref_shapes.is_empty() {
+        for entry in &index.entries {
+            if planned_or_candidate_names.contains(entry.name) {
+                continue;
+            }
+            let (Ok(func), Some(tidx)) = (entry.func, entry.table_idx) else {
+                continue;
+            };
+            let Some((_, callees)) = item_scan_facts.get(entry.name) else {
+                continue;
+            };
+            if let Some(h) = compute_single_caller_result_profile_hash(
+                table,
+                entry.item,
+                func,
+                index.tables[tidx].interns,
+                allow_sentinel,
+                opaque_types,
+                callees,
+                &caller_check,
+            ) {
+                caller_result_hashes.insert(entry.name.clone(), h);
+            }
+        }
+    }
+
+    PartitionAbiPlanMeta {
+        candidate: AbiPlan::default(),
+        planned_or_candidate_names,
+        planned_or_candidate_item_ids,
+        item_scan_facts,
+        caller_result_hashes,
+        caller_check,
     }
 }
 
@@ -2622,6 +3222,7 @@ fn scan_program_refs_and_callers<F: Borrow<Func>>(
     excluded: &mut BTreeSet<ItemId>,
     plan: &mut PlannedAbi,
     scope: &PlanScope<'_>,
+    mut scan_meta: Option<&mut BTreeMap<JsName, (mires_object::jir::hash::Hash128, Vec<ItemId>)>>,
 ) -> ProgramCallScan {
     let lowered_entries: Vec<(usize, &Func)> = index
         .entries
@@ -2698,6 +3299,13 @@ fn scan_program_refs_and_callers<F: Borrow<Func>>(
     let mut unmodeled_refs: Vec<ItemId> = Vec::new();
 
     for ((entry_idx, _), res) in lowered_entries.iter().copied().zip(per_func) {
+        if let Some(meta) = scan_meta.as_deref_mut() {
+            let hash = hash_func_scan_result(&res);
+            let mut callees = res.callees.clone();
+            callees.sort_unstable();
+            callees.dedup();
+            meta.insert(index.entries[entry_idx].name.clone(), (hash, callees));
+        }
         non_call_named.extend(res.named);
         dropped.extend(res.dropped);
         excluded.extend(res.excluded);
@@ -5204,6 +5812,32 @@ fn caller_accepts_result(
     }
 
     let caller_index = cx.caller_indices[caller_idx].get_or_init(|| CallerResultIndex::build(func));
+    caller_accepts_result_core(
+        entry.item,
+        func,
+        types,
+        caller_index,
+        callee,
+        result,
+        cx.allow_sentinel,
+        cx.potential_params,
+    )
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "shared core for caller_accepts_result and incremental caller-profile verification"
+)]
+fn caller_accepts_result_core(
+    caller_item: Option<&LinkItem>,
+    func: &Func,
+    types: &TypeTable,
+    caller_index: &CallerResultIndex,
+    callee: ItemId,
+    result: &FlatResult,
+    allow_sentinel: bool,
+    potential_params: &LookupMap<ItemId, Vec<Option<FlatParam>>>,
+) -> CallerResultStatus {
     let call_sites = caller_index.calls_to(callee);
 
     match &result.kind {
@@ -5228,7 +5862,7 @@ fn caller_accepts_result(
         }
         FlatResultKind::Sentinel(sentinel) => {
             let caller_returns_same_sentinel = func.sig.result == result.ty
-                && !entry.item.is_some_and(|item| item.linkage.is_exported());
+                && !caller_item.is_some_and(|item| item.linkage.is_exported());
             let mut use_ = ResultUse::default();
             for &(_, res_opt) in call_sites {
                 let Some(value) = res_opt else {
@@ -5256,7 +5890,7 @@ fn caller_accepts_result(
         }
         FlatResultKind::NicheProduct(niche) => {
             let caller_returns_same_niche = func.sig.result == result.ty
-                && !entry.item.is_some_and(|item| item.linkage.is_exported());
+                && !caller_item.is_some_and(|item| item.linkage.is_exported());
             let mut use_ = ResultUse::default();
             for &(_, res_opt) in call_sites {
                 let Some(value) = res_opt else {
@@ -5322,11 +5956,9 @@ fn caller_accepts_result(
             }
             return CallerResultStatus::Unboxed(use_);
         }
-        FlatResultKind::Tagged(tagged)
-            if cx.allow_sentinel && tagged.is_small_virtual_enum(types) =>
-        {
+        FlatResultKind::Tagged(tagged) if allow_sentinel && tagged.is_small_virtual_enum(types) => {
             let caller_returns_same_tagged = func.sig.result == result.ty
-                && !entry.item.is_some_and(|item| item.linkage.is_exported());
+                && !caller_item.is_some_and(|item| item.linkage.is_exported());
             let mut use_ = ResultUse::default();
             for &(_, res_opt) in call_sites {
                 let Some(value) = res_opt else {
@@ -5370,16 +6002,9 @@ fn caller_accepts_result(
             return CallerResultStatus::Incompatible;
         }
         let observed = if result.is_slice() {
-            slice_only_value_indexed(
-                func,
-                caller_index,
-                types,
-                value,
-                result,
-                cx.potential_params,
-            )
+            slice_only_value_indexed(func, caller_index, types, value, result, potential_params)
         } else {
-            field_only_value_indexed(func, caller_index, value, result, cx.potential_params)
+            field_only_value_indexed(func, caller_index, value, result, potential_params)
         };
         let Some(observed) = observed else {
             escaped = true;

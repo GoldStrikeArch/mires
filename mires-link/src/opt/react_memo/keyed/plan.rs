@@ -368,7 +368,19 @@ impl<'a> KeyedSitePlanner<'a> {
                 return false;
             }
             !(doms.dominates(bi, ub) && (ub != bi || uo > anchor_oi))
-        });
+        }) || (self.du.term_uses[el_val]
+            && self.func.blocks.iter_enumerated().any(|(tb, tblk)| {
+                if !doms.is_reachable(tb) || doms.dominates(bi, tb) {
+                    return false;
+                }
+                let mut uses = false;
+                tblk.term.for_each_use(|u| {
+                    if u == el_val {
+                        uses = true;
+                    }
+                });
+                uses
+            }));
         if has_pre_anchor_use {
             return Err("inline-propset-el-pre-use");
         }

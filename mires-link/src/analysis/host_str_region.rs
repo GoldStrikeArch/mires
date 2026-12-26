@@ -11,7 +11,7 @@
 //! `HostUtf16 -> Bytes` calls that pass bare `&str` / `String` / `&String`.
 
 use std::borrow::Borrow;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::ops::ControlFlow;
 
 use mires_jir_ssa::repr::{
@@ -32,9 +32,14 @@ use crate::analysis::std_index::{visit_const_tree_refs, ConstTreeRef};
 use crate::analysis::vocab::Mutability;
 use crate::item::LinkItem;
 use crate::jir::decline::Decline;
+use crate::link::thin_lto::stage2::post_o_cache::{
+    combine_hash, hash_drop_glue_index, hash_item_index, hash_str_lp, PostOB1MemCache,
+    StageFnDigests,
+};
 use crate::lower::js::host::{DropGlueIndex, ItemIndex};
 use crate::lower::js::value;
 use crate::plan::native_types::NativeBody;
+use crate::ptr_key::TypeTableKey;
 
 /// How a direct `HostUtf16 -> Bytes` argument or return value is bridged by a `$h2b` adapter.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -1544,7 +1549,8 @@ impl StrPresence {
     }
 }
 
-struct FuncScan {
+#[derive(Clone, Debug)]
+pub(crate) struct FuncScan {
     requires_bytes: bool,
     has_host_win: bool,
     str_presence: StrPresence,
@@ -1591,10 +1597,162 @@ fn sig_carries_js_str(item: &LinkItem) -> bool {
         })
 }
 
+/// Precomputed per-`TypeTable` membership sets for [`ty_carries_js_str`] and
+/// [`ty_contains_real_str`], turning O(|values| * |type_graph|) recursive walks into O(1) lookups.
+struct StrTypeTableCache {
+    carries_js_str: HashSet<TypeId>,
+    contains_real_str: HashSet<TypeId>,
+}
+
+impl StrTypeTableCache {
+    fn build(table: &TypeTable) -> Self {
+        let mut rev: BTreeMap<TypeId, Vec<TypeId>> = BTreeMap::new();
+        let mut carries_seeds: Vec<TypeId> = Vec::new();
+        let mut real_seeds: Vec<TypeId> = Vec::new();
+        let mut carries_js_str: HashSet<TypeId> = HashSet::new();
+        let mut contains_real_str: HashSet<TypeId> = HashSet::new();
+
+        for desc in table.iter() {
+            let peeled = desc.id;
+            if table.peeled(peeled) != peeled {
+                continue;
+            }
+            let is_real_base = value::is_const_str_ptr(table, peeled)
+                || value::is_mut_str_ptr(table, peeled)
+                || is_owned_string(table, peeled)
+                || matches!(desc.kind, TypeKind::Str);
+            if is_real_base {
+                if contains_real_str.insert(peeled) {
+                    real_seeds.push(peeled);
+                }
+                if carries_js_str.insert(peeled) {
+                    carries_seeds.push(peeled);
+                }
+            } else if matches!(desc.kind, TypeKind::Dynamic { .. } | TypeKind::FnPtr { .. })
+                && carries_js_str.insert(peeled)
+            {
+                carries_seeds.push(peeled);
+            }
+
+            let mut add_edge = |child: TypeId| {
+                let c_peeled = table.peeled(child);
+                if c_peeled != peeled {
+                    rev.entry(c_peeled).or_default().push(peeled);
+                }
+            };
+            match &desc.kind {
+                TypeKind::Reference { pointee, .. } | TypeKind::RawPointer { pointee, .. } => {
+                    add_edge(*pointee);
+                }
+                TypeKind::Tuple(elems) => {
+                    for &e in elems {
+                        add_edge(e);
+                    }
+                }
+                TypeKind::Array { element, .. } | TypeKind::Slice(element) => {
+                    add_edge(*element);
+                }
+                TypeKind::Adt { args, kind, .. } => {
+                    for &a in args {
+                        add_edge(a);
+                    }
+                    match kind {
+                        AdtKind::Struct { fields, .. } | AdtKind::Union { fields, .. } => {
+                            for f in fields {
+                                add_edge(f.ty);
+                            }
+                        }
+                        AdtKind::Enum { variants, .. } => {
+                            for v in variants {
+                                for f in &v.fields {
+                                    add_edge(f.ty);
+                                }
+                            }
+                        }
+                        AdtKind::Opaque => {}
+                    }
+                }
+                TypeKind::Closure { upvars, .. } | TypeKind::CoroutineClosure { upvars, .. } => {
+                    for &u in upvars {
+                        add_edge(u);
+                    }
+                }
+                TypeKind::Coroutine(coro) => {
+                    for &u in &coro.upvars {
+                        add_edge(u);
+                    }
+                    for s in &coro.saved_locals {
+                        add_edge(s.ty);
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        while let Some(cur) = carries_seeds.pop() {
+            if let Some(parents) = rev.get(&cur) {
+                for &p in parents {
+                    if carries_js_str.insert(p) {
+                        carries_seeds.push(p);
+                    }
+                }
+            }
+        }
+        while let Some(cur) = real_seeds.pop() {
+            if let Some(parents) = rev.get(&cur) {
+                for &p in parents {
+                    if contains_real_str.insert(p) {
+                        real_seeds.push(p);
+                    }
+                }
+            }
+        }
+
+        Self {
+            carries_js_str,
+            contains_real_str,
+        }
+    }
+
+    #[inline]
+    fn carries(&self, table: &TypeTable, ty: TypeId) -> bool {
+        self.carries_js_str.contains(&table.peeled(ty))
+    }
+
+    #[inline]
+    fn contains_real(&self, table: &TypeTable, ty: TypeId) -> bool {
+        self.contains_real_str.contains(&table.peeled(ty))
+    }
+}
+
+fn build_str_type_caches<'a>(
+    table: &'a BTreeMap<JsName, LinkItem>,
+) -> BTreeMap<TypeTableKey<'a>, StrTypeTableCache> {
+    let mut unique: BTreeMap<TypeTableKey<'a>, &'a TypeTable> = BTreeMap::new();
+    for item in table.values() {
+        if let Some(interns) = item.jir.interns() {
+            unique
+                .entry(TypeTableKey::of(&interns.types))
+                .or_insert(&interns.types);
+        }
+    }
+    let pairs: Vec<(TypeTableKey<'a>, &'a TypeTable)> = unique.into_iter().collect();
+    let built = if pairs.len() > 1 && crate::par::num_threads() > 1 {
+        crate::par::map_owned(pairs, |(k, tt)| (k, StrTypeTableCache::build(tt)))
+    } else {
+        pairs
+            .into_iter()
+            .map(|(k, tt)| (k, StrTypeTableCache::build(tt)))
+            .collect()
+    };
+    built.into_iter().collect()
+}
+
 struct FuncScanCx<'a> {
     func: &'a Func,
     interns: &'a Interns,
     types: &'a TypeTable,
+    str_cache: &'a StrTypeTableCache,
     table_map: &'a BTreeMap<JsName, LinkItem>,
     repr_bodies: &'a BTreeMap<JsName, NativeBody>,
     item_index: &'a ItemIndex,
@@ -1611,8 +1769,8 @@ impl FuncScanCx<'_> {
 
     fn call_carries_js_str(&self, args: &[ValueId], result: Option<ValueId>) -> bool {
         args.iter()
-            .any(|&a| ty_carries_js_str(self.types, self.func.values[a].ty))
-            || result.is_some_and(|r| ty_carries_js_str(self.types, self.func.values[r].ty))
+            .any(|&a| self.str_cache.carries(self.types, self.func.values[a].ty))
+            || result.is_some_and(|r| self.str_cache.carries(self.types, self.func.values[r].ty))
     }
 
     fn scan_host_payload(
@@ -2057,8 +2215,8 @@ impl FuncScanCx<'_> {
                 self.scan_host_payload(payload, args, op.result, scan);
             }
             OpKind::NativeMap(m) => {
-                if ty_carries_js_str(self.types, m.meta.map_ty) {
-                    if ty_contains_real_str(self.types, m.meta.map_ty) {
+                if self.str_cache.carries(self.types, m.meta.map_ty) {
+                    if self.str_cache.contains_real(self.types, m.meta.map_ty) {
                         scan.str_presence.mark_real();
                     } else {
                         scan.str_presence.mark_erased();
@@ -2119,9 +2277,14 @@ impl FuncScanCx<'_> {
     }
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "per-function host-str scanner threads precomputed str type-table caches and whole-program lookup tables"
+)]
 fn scan_func(
     item: &LinkItem,
     func: &Func,
+    str_caches: &BTreeMap<TypeTableKey<'_>, StrTypeTableCache>,
     table_map: &BTreeMap<JsName, LinkItem>,
     repr_bodies: &BTreeMap<JsName, NativeBody>,
     item_index: &ItemIndex,
@@ -2149,15 +2312,23 @@ fn scan_func(
         return scan;
     };
     let types = &interns.types;
+    let fallback_cache;
+    let str_cache = match str_caches.get(&TypeTableKey::of(types)) {
+        Some(c) => c,
+        None => {
+            fallback_cache = StrTypeTableCache::build(types);
+            &fallback_cache
+        }
+    };
 
     // Exported JS functions with string params/returns directly benefit from HostUtf16.
     if item.linkage.is_exported() {
-        let sig_has_str = ty_carries_js_str(types, func.sig.result)
+        let sig_has_str = str_cache.carries(types, func.sig.result)
             || func
                 .sig
                 .arguments
                 .iter()
-                .any(|&t| ty_carries_js_str(types, t));
+                .any(|&t| str_cache.carries(types, t));
         if sig_has_str {
             scan.str_presence.mark_erased();
             scan.has_host_win = true;
@@ -2177,26 +2348,26 @@ fn scan_func(
     }
 
     if func.sig.abi.caller_location
-        || ty_contains_real_str(types, func.sig.result)
+        || str_cache.contains_real(types, func.sig.result)
         || func
             .sig
             .arguments
             .iter()
-            .any(|&t| ty_contains_real_str(types, t))
+            .any(|&t| str_cache.contains_real(types, t))
     {
         scan.str_presence.mark_real();
     }
     for v in func.values.iter() {
-        if ty_contains_real_str(types, v.ty) {
+        if str_cache.contains_real(types, v.ty) {
             scan.str_presence.mark_real();
-        } else if ty_carries_js_str(types, v.ty) {
+        } else if str_cache.carries(types, v.ty) {
             scan.str_presence.mark_erased();
         }
     }
     for c in func.cells.iter() {
-        if ty_contains_real_str(types, c.ty) {
+        if str_cache.contains_real(types, c.ty) {
             scan.str_presence.mark_real();
-        } else if ty_carries_js_str(types, c.ty) {
+        } else if str_cache.carries(types, c.ty) {
             scan.str_presence.mark_erased();
         }
     }
@@ -2208,6 +2379,7 @@ fn scan_func(
         func,
         interns,
         types,
+        str_cache,
         table_map,
         repr_bodies,
         item_index,
@@ -3112,6 +3284,66 @@ pub(crate) struct HostStrRegionInput<'a, F> {
 pub(crate) fn compute_host_str_region<F: Borrow<Func>>(
     input: HostStrRegionInput<'_, F>,
 ) -> HostStrRegion {
+    compute_host_str_region_cached(input, None, None)
+}
+
+fn compute_host_str_fn_env_digest(
+    table: &BTreeMap<JsName, LinkItem>,
+    str_caches: &BTreeMap<TypeTableKey<'_>, StrTypeTableCache>,
+    repr_bodies: &BTreeMap<JsName, NativeBody>,
+    item_index: &ItemIndex,
+    drop_glue: &DropGlueIndex,
+    native_vec_enabled: bool,
+    non_fn_digest: mires_object::jir::hash::Hash128,
+) -> mires_object::jir::hash::Hash128 {
+    let mut h = mires_object::jir::hash::Hasher128::new();
+    h.write(b"mires.host_str.fn_env.v1\0");
+    h.write(&[u8::from(native_vec_enabled)]);
+    h.write(&non_fn_digest.to_bytes());
+    hash_item_index(&mut h, item_index);
+    hash_drop_glue_index(&mut h, drop_glue);
+    h.write(&(repr_bodies.len() as u64).to_le_bytes());
+    for name in repr_bodies.keys() {
+        hash_str_lp(&mut h, name.as_str());
+    }
+    // Hash per-item signature str-carrying bit + semantic for every table item consulted by
+    // `FuncScanCx` (`sig_carries_js_str`, `repr_body_requires_bytes`, `repr_body_str_adts`).
+    h.write(&(table.len() as u64).to_le_bytes());
+    for (name, item) in table {
+        let sig_str = item
+            .jir
+            .fn_signature()
+            .zip(item.jir.interns())
+            .is_some_and(|(sig, ci)| {
+                str_caches
+                    .get(&TypeTableKey::of(&ci.types))
+                    .is_some_and(|c| {
+                        c.carries(&ci.types, sig.result)
+                            || sig.arguments.iter().any(|&a| c.carries(&ci.types, a))
+                    })
+            });
+        let is_repr = repr_bodies.contains_key(name);
+        if sig_str || is_repr {
+            hash_str_lp(&mut h, name.as_str());
+            h.write(&[u8::from(sig_str), u8::from(is_repr)]);
+            if is_repr {
+                h.write(&[u8::from(repr_body_requires_bytes(item))]);
+                for ty in repr_body_str_adts(item) {
+                    h.write(&ty.0.to_le_bytes());
+                }
+            }
+        }
+    }
+    h.finish()
+}
+
+/// Like [`compute_host_str_region`], reusing cached per-function [`FuncScan`] entries in
+/// `ram_cache` for unchanged functions when available.
+pub(crate) fn compute_host_str_region_cached<F: Borrow<Func>>(
+    input: HostStrRegionInput<'_, F>,
+    ram_cache: Option<&PostOB1MemCache>,
+    digests: Option<&StageFnDigests>,
+) -> HostStrRegion {
     let HostStrRegionInput {
         table,
         funcs,
@@ -3126,8 +3358,10 @@ pub(crate) fn compute_host_str_region<F: Borrow<Func>>(
         return HostStrRegion::Disabled;
     }
 
+    let str_caches = build_str_type_caches(table);
     let mut scans: BTreeMap<JsName, FuncScan> = BTreeMap::new();
     let mut bytes_items: BTreeSet<JsName> = BTreeSet::new();
+    let mut fn_work: Vec<(&JsName, &LinkItem, &Func)> = Vec::with_capacity(funcs.len());
 
     for (name, res) in funcs {
         let Some(item) = table.get(name) else {
@@ -3137,25 +3371,101 @@ pub(crate) fn compute_host_str_region<F: Borrow<Func>>(
             continue;
         }
         match res {
-            Ok(f) => {
-                let scan = scan_func(
-                    item,
-                    f.borrow(),
-                    table,
-                    repr_bodies,
-                    item_index,
-                    drop_glue,
-                    native_vec_enabled,
-                );
-                if scan.requires_bytes {
-                    bytes_items.insert(name.clone());
-                }
-                scans.insert(name.clone(), scan);
-            }
+            Ok(f) => fn_work.push((name, item, f.borrow())),
             Err(_) => {
                 if sig_carries_js_str(item) {
                     bytes_items.insert(name.clone());
                 }
+            }
+        }
+    }
+
+    let mut misses: Vec<(
+        usize,
+        &JsName,
+        &LinkItem,
+        &Func,
+        Option<mires_object::jir::hash::Hash128>,
+    )> = Vec::new();
+    if let (Some(cache), Some(d)) = (ram_cache, digests) {
+        let env_hash = compute_host_str_fn_env_digest(
+            table,
+            &str_caches,
+            repr_bodies,
+            item_index,
+            drop_glue,
+            native_vec_enabled,
+            d.non_fn_digest,
+        );
+        let keys: Vec<Option<mires_object::jir::hash::Hash128>> = fn_work
+            .iter()
+            .map(|&(name, _, _)| {
+                d.exact_of(name)
+                    .map(|fh| combine_hash(b"mires.host_str.fn.v1\0", fh, env_hash))
+            })
+            .collect();
+        let probe_keys: Vec<mires_object::jir::hash::Hash128> =
+            keys.iter().copied().flatten().collect();
+        let cached_hits = cache.get_host_str_fn_batch(&probe_keys);
+        let mut hit_iter = cached_hits.into_iter();
+        for (idx, (&(name, item, func), key_opt)) in fn_work.iter().zip(keys.iter()).enumerate() {
+            let hit = key_opt.and_then(|_| hit_iter.next().flatten());
+            if let Some(scan) = hit {
+                if scan.requires_bytes {
+                    bytes_items.insert(name.clone());
+                }
+                scans.insert(name.clone(), (*scan).clone());
+            } else {
+                misses.push((idx, name, item, func, *key_opt));
+            }
+        }
+    } else {
+        for (idx, &(name, item, func)) in fn_work.iter().enumerate() {
+            misses.push((idx, name, item, func, None));
+        }
+    }
+
+    if !misses.is_empty() {
+        let scan_one = |&(idx, _, item, func, key_opt): &(
+            usize,
+            &JsName,
+            &LinkItem,
+            &Func,
+            Option<mires_object::jir::hash::Hash128>,
+        )| {
+            let scan = scan_func(
+                item,
+                func,
+                &str_caches,
+                table,
+                repr_bodies,
+                item_index,
+                drop_glue,
+                native_vec_enabled,
+            );
+            (idx, key_opt, scan)
+        };
+        let scanned: Vec<(usize, Option<mires_object::jir::hash::Hash128>, FuncScan)> =
+            if misses.len() > 16 && crate::par::num_threads() > 1 {
+                crate::par::map(&misses, scan_one)
+            } else {
+                misses.iter().map(scan_one).collect()
+            };
+        let mut to_cache: Vec<(mires_object::jir::hash::Hash128, std::sync::Arc<FuncScan>)> =
+            Vec::new();
+        for (idx, key_opt, scan) in scanned {
+            let name = fn_work[idx].0;
+            if scan.requires_bytes {
+                bytes_items.insert(name.clone());
+            }
+            if let Some(k) = key_opt {
+                to_cache.push((k, std::sync::Arc::new(scan.clone())));
+            }
+            scans.insert(name.clone(), scan);
+        }
+        if let Some(cache) = ram_cache {
+            if !to_cache.is_empty() {
+                cache.insert_host_str_fn_batch(to_cache);
             }
         }
     }
@@ -5829,5 +6139,46 @@ mod tests {
                 || matches!(&indirect_region, HostStrRegion::Partitioned(a) if !a.host_items.contains(&n_caller)),
             "indirect fn-ptr to RcFromBox(Box<str>) must fail closed to Bytes, got {indirect_region:?}"
         );
+
+        // Verify `StrTypeTableCache` agrees 100% with recursive `ty_carries_js_str` and
+        // `ty_contains_real_str` for every type in the table, and `compute_host_str_region_cached`
+        // produces bit-identical results across cold miss and warm cache hit.
+        let str_cache = StrTypeTableCache::build(&shared.types);
+        for desc in shared.types.iter() {
+            assert_eq!(
+                str_cache.carries(&shared.types, desc.id),
+                ty_carries_js_str(&shared.types, desc.id),
+                "StrTypeTableCache::carries mismatch for {:?}",
+                desc.id
+            );
+            assert_eq!(
+                str_cache.contains_real(&shared.types, desc.id),
+                ty_contains_real_str(&shared.types, desc.id),
+                "StrTypeTableCache::contains_real mismatch for {:?}",
+                desc.id
+            );
+        }
+        let ram_cache = crate::link::thin_lto::stage2::post_o_cache::PostOB1MemCache::new();
+        let digests = crate::link::thin_lto::stage2::post_o_cache::StageFnDigests::compute(
+            &table, &funcs, None,
+        );
+        let item_index = ItemIndex::new();
+        let drop_glue = DropGlueIndex::new();
+        let mk_input = || HostStrRegionInput {
+            table: &table,
+            funcs: &funcs,
+            repr_bodies: &repr_bodies,
+            item_index: &item_index,
+            drop_glue: &drop_glue,
+            native_string_enabled: true,
+            native_vec_enabled: true,
+            string_capacity_observed: false,
+        };
+        let cached_cold =
+            compute_host_str_region_cached(mk_input(), Some(&ram_cache), Some(&digests));
+        let cached_warm =
+            compute_host_str_region_cached(mk_input(), Some(&ram_cache), Some(&digests));
+        assert_eq!(format!("{cached_cold:?}"), format!("{indirect_region:?}"));
+        assert_eq!(format!("{cached_warm:?}"), format!("{indirect_region:?}"));
     }
 }

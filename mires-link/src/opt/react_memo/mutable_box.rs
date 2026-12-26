@@ -140,7 +140,7 @@ impl MutableBoxReturnSummary {
 }
 
 /// Whole-program mutable-`HostBox` / `useRef` facts computed once over `live` functions.
-#[derive(Default)]
+#[derive(Clone, Debug, Default)]
 pub(super) struct MutableBoxProgramFacts {
     pub(super) forwards_param_to_return: BTreeMap<JsName, ParamAccessSummary>,
     pub(super) mutates_host_box_params: BTreeMap<JsName, ParamAccessSummary>,
@@ -221,6 +221,7 @@ pub(super) fn analyze_mutable_boxes_program(
         funcs,
         interns_map,
         items,
+        &origin_tables,
         &forwards_param_to_return,
         &mutates_host_box_params,
     );
@@ -239,7 +240,7 @@ pub(super) fn analyze_mutable_boxes_program(
     let (non_freeze_boxref_closures, reads_non_freeze_box) =
         compute_non_freeze_box_reads(graph, funcs, interns_map, live, items);
     let mut format_inner_fns: BTreeSet<JsName> = BTreeSet::new();
-    let mut primitive_format_caller_items: BTreeSet<ItemId> = BTreeSet::new();
+    let mut format_candidates: Vec<(&Func, &Interns)> = Vec::new();
     for name in live {
         if let Some(link_item) = table.get(name) {
             if super::purity::is_format_inner_link_item(name.as_str(), link_item) {
@@ -247,12 +248,22 @@ pub(super) fn analyze_mutable_boxes_program(
             }
         }
         if let (Some(Ok(func)), Some(&interns)) = (funcs.get(name), interns_map.get(name)) {
-            if super::purity::func_only_formats_primitive_display(func, interns, Some(table), items)
-            {
-                primitive_format_caller_items.insert(func.item);
-            }
+            format_candidates.push((func.as_func(), interns));
         }
     }
+    let check_fmt = |&(func, interns): &(&Func, &Interns)| {
+        super::purity::func_only_formats_primitive_display(func, interns, Some(table), items)
+            .then_some(func.item)
+    };
+    let primitive_format_caller_items: BTreeSet<ItemId> =
+        if format_candidates.len() >= 16 && crate::par::num_threads() > 1 {
+            crate::par::map(&format_candidates, check_fmt)
+                .into_iter()
+                .flatten()
+                .collect()
+        } else {
+            format_candidates.iter().filter_map(check_fmt).collect()
+        };
     let mut facts = MutableBoxProgramFacts {
         forwards_param_to_return,
         mutates_host_box_params,
@@ -773,28 +784,82 @@ fn compute_forwards_param_to_return(
     funcs: &BTreeMap<JsName, Result<VerifiedFunc<PreAbi>, Decline>>,
     interns_map: &BTreeMap<JsName, &Interns>,
 ) -> BTreeMap<JsName, ParamAccessSummary> {
-    let mut forwards: BTreeMap<JsName, ParamAccessSummary> = BTreeMap::new();
-    for _ in 0..8 {
-        let mut progress = false;
-        for scc in &graph.sccs {
-            for name in scc {
-                let (Some(Ok(func)), Some(&interns)) = (funcs.get(name), interns_map.get(name))
-                else {
-                    continue;
-                };
-                if !type_may_carry_handle_or_ptr(&interns.types, func.sig.result, 6) {
-                    continue;
-                }
-                let next = analyze_fn_param_forwarding(func, interns, &forwards);
-                if !next.is_empty() && forwards.get(name) != Some(&next) {
-                    forwards.insert(name.clone(), next);
-                    progress = true;
+    let mut eligible: Vec<(&JsName, &Func, &Interns, Vec<&str>)> = Vec::new();
+    for scc in &graph.sccs {
+        for name in scc {
+            let (Some(Ok(func)), Some(&interns)) = (funcs.get(name), interns_map.get(name)) else {
+                continue;
+            };
+            if !type_may_carry_handle_or_ptr(&interns.types, func.sig.result, 6) {
+                continue;
+            }
+            if !func
+                .params()
+                .iter()
+                .any(|&p| type_may_carry_handle_or_ptr(&interns.types, func.values[p].ty, 6))
+            {
+                continue;
+            }
+            let mut direct_callees = Vec::new();
+            for blk in &func.blocks {
+                for op in blk.all_ops() {
+                    if let OpKind::Call {
+                        callee: RCallee::Direct { link_name, .. },
+                        semantic:
+                            CallSemantic::Ordinary | CallSemantic::Standard(_) | CallSemantic::RawParts,
+                        ..
+                    } = &op.kind
+                    {
+                        if let Some(s) = interns.str(*link_name) {
+                            direct_callees.push(s);
+                        }
+                    }
                 }
             }
+            eligible.push((name, func.as_func(), interns, direct_callees));
         }
-        if !progress {
+    }
+
+    let mut forwards: BTreeMap<JsName, ParamAccessSummary> = BTreeMap::new();
+    let mut changed_names: Option<BTreeSet<JsName>> = None;
+    for round in 0..8 {
+        if round == 0 && eligible.len() >= 16 && crate::par::num_threads() > 1 {
+            let initial = crate::par::map(&eligible, |&(name, func, interns, _)| {
+                (name, analyze_fn_param_forwarding(func, interns, &forwards))
+            });
+            let mut next_changed: BTreeSet<JsName> = BTreeSet::new();
+            for (name, next) in initial {
+                if !next.is_empty() {
+                    forwards.insert(name.clone(), next);
+                    next_changed.insert(name.clone());
+                }
+            }
+            if next_changed.is_empty() {
+                break;
+            }
+            changed_names = Some(next_changed);
+            continue;
+        }
+        let mut next_changed: BTreeSet<JsName> = BTreeSet::new();
+        for &(name, func, interns, ref direct_callees) in &eligible {
+            if let Some(prev_changed) = &changed_names {
+                if !direct_callees
+                    .iter()
+                    .any(|&c| prev_changed.contains(c) || next_changed.contains(c))
+                {
+                    continue;
+                }
+            }
+            let next = analyze_fn_param_forwarding(func, interns, &forwards);
+            if !next.is_empty() && forwards.get(name) != Some(&next) {
+                forwards.insert(name.clone(), next);
+                next_changed.insert(name.clone());
+            }
+        }
+        if next_changed.is_empty() {
             break;
         }
+        changed_names = Some(next_changed);
     }
     forwards
 }
@@ -879,6 +944,13 @@ fn analyze_fn_param_forwarding(
     known: &BTreeMap<JsName, ParamAccessSummary>,
 ) -> ParamAccessSummary {
     let types = &interns.types;
+    if !func
+        .params()
+        .iter()
+        .any(|&p| type_may_carry_handle_or_ptr(types, func.values[p].ty, 6))
+    {
+        return ParamAccessSummary::default();
+    }
     let doms = Dominators::of(func);
     let du = build_defs_and_uses(func);
     let ptr_to_cell = collect_ptr_to_cell(func, &doms);
@@ -905,9 +977,11 @@ fn analyze_fn_param_forwarding(
             if bi != RBlockId(0) {
                 for &p in &block.params {
                     for &arg in &incoming[p] {
-                        let src = val_orig[arg].clone();
-                        if merge_param_origins(&mut val_orig[p], &src) {
-                            changed = true;
+                        if !val_orig[arg].is_empty() {
+                            let src = val_orig[arg].clone();
+                            if merge_param_origins(&mut val_orig[p], &src) {
+                                changed = true;
+                            }
                         }
                     }
                 }
@@ -915,14 +989,16 @@ fn analyze_fn_param_forwarding(
             for op in block.all_ops() {
                 match &op.kind {
                     OpKind::CellStore { cell, v } => {
-                        let src = val_orig[*v].clone();
-                        if merge_param_origins(&mut cell_orig[*cell], &src) {
-                            changed = true;
+                        if !val_orig[*v].is_empty() {
+                            let src = val_orig[*v].clone();
+                            if merge_param_origins(&mut cell_orig[*cell], &src) {
+                                changed = true;
+                            }
                         }
                     }
                     OpKind::StoreThrough { ptr, v } => {
-                        let src = val_orig[*v].clone();
-                        if !src.is_empty() {
+                        if !val_orig[*v].is_empty() {
+                            let src = val_orig[*v].clone();
                             if let Some(&c) = ptr_to_cell.get(ptr) {
                                 if merge_param_origins(&mut cell_orig[c], &src) {
                                     changed = true;
@@ -940,17 +1016,19 @@ fn analyze_fn_param_forwarding(
                         }
                     }
                     OpKind::SetField { base, v, .. } => {
-                        let src = val_orig[*v].clone();
-                        if merge_param_origins(&mut val_orig[*base], &src) {
-                            changed = true;
+                        if !val_orig[*v].is_empty() {
+                            let src = val_orig[*v].clone();
+                            if merge_param_origins(&mut val_orig[*base], &src) {
+                                changed = true;
+                            }
                         }
                     }
                     OpKind::Intrinsic { name, args, .. } => {
                         if let Some((src_v, dst_ptr)) =
                             intrinsic_mem_write_src_dst(interns, *name, args)
                         {
-                            let src = val_orig[src_v].clone();
-                            if !src.is_empty() {
+                            if !val_orig[src_v].is_empty() {
+                                let src = val_orig[src_v].clone();
                                 if let Some(&c) = ptr_to_cell.get(&dst_ptr) {
                                     if merge_param_origins(&mut cell_orig[c], &src) {
                                         changed = true;
@@ -1046,12 +1124,18 @@ fn compute_fn_param_origins(
 ) -> FnParamOriginTable {
     let doms = Dominators::of(func);
     let du = build_defs_and_uses(func);
+    let mut val_origins: IndexVec<ValueId, ParamOrigins> =
+        IndexVec::from_elem(ParamOrigins::new(), func.values.len());
+    if func.params().is_empty() {
+        return FnParamOriginTable {
+            doms,
+            du,
+            val_origins,
+        };
+    }
     let ptr_to_cell = collect_ptr_to_cell(func, &doms);
     let ptr_to_root = collect_ptr_to_root(func, interns, &doms, &ptr_to_cell);
     let incoming = collect_reachable_incoming(func, &doms);
-
-    let mut val_origins: IndexVec<ValueId, ParamOrigins> =
-        IndexVec::from_elem(ParamOrigins::new(), func.values.len());
     let mut cell_origins: IndexVec<CellId, ParamOrigins> =
         IndexVec::from_elem(ParamOrigins::new(), func.cells.len());
 
@@ -1068,9 +1152,11 @@ fn compute_fn_param_origins(
             if bi != RBlockId(0) {
                 for &p in &block.params {
                     for &arg in &incoming[p] {
-                        let src = val_origins[arg].clone();
-                        if merge_param_origins(&mut val_origins[p], &src) {
-                            changed = true;
+                        if !val_origins[arg].is_empty() {
+                            let src = val_origins[arg].clone();
+                            if merge_param_origins(&mut val_origins[p], &src) {
+                                changed = true;
+                            }
                         }
                     }
                 }
@@ -1078,14 +1164,16 @@ fn compute_fn_param_origins(
             for op in block.all_ops() {
                 match &op.kind {
                     OpKind::CellStore { cell, v } => {
-                        let src = val_origins[*v].clone();
-                        if merge_param_origins(&mut cell_origins[*cell], &src) {
-                            changed = true;
+                        if !val_origins[*v].is_empty() {
+                            let src = val_origins[*v].clone();
+                            if merge_param_origins(&mut cell_origins[*cell], &src) {
+                                changed = true;
+                            }
                         }
                     }
                     OpKind::StoreThrough { ptr, v } => {
-                        let src = val_origins[*v].clone();
-                        if !src.is_empty() {
+                        if !val_origins[*v].is_empty() {
+                            let src = val_origins[*v].clone();
                             if let Some(&c) = ptr_to_cell.get(ptr) {
                                 if merge_param_origins(&mut cell_origins[c], &src) {
                                     changed = true;
@@ -1103,17 +1191,19 @@ fn compute_fn_param_origins(
                         }
                     }
                     OpKind::SetField { base, v, .. } => {
-                        let src = val_origins[*v].clone();
-                        if merge_param_origins(&mut val_origins[*base], &src) {
-                            changed = true;
+                        if !val_origins[*v].is_empty() {
+                            let src = val_origins[*v].clone();
+                            if merge_param_origins(&mut val_origins[*base], &src) {
+                                changed = true;
+                            }
                         }
                     }
                     OpKind::Intrinsic { name, args, .. } => {
                         if let Some((src_v, dst_ptr)) =
                             intrinsic_mem_write_src_dst(interns, *name, args)
                         {
-                            let src = val_origins[src_v].clone();
-                            if !src.is_empty() {
+                            if !val_origins[src_v].is_empty() {
+                                let src = val_origins[src_v].clone();
                                 if let Some(&c) = ptr_to_cell.get(&dst_ptr) {
                                     if merge_param_origins(&mut cell_origins[c], &src) {
                                         changed = true;
@@ -1310,47 +1400,123 @@ fn compute_param_box_accesses(
     BTreeMap<JsName, HostReadParamSummary>,
     BTreeMap<JsName, FnParamOriginTable>,
 ) {
+    let scc_fns: Vec<(&JsName, &Func, &Interns)> = graph
+        .sccs
+        .iter()
+        .flat_map(|scc| scc.iter())
+        .filter_map(|name| {
+            let (Some(Ok(func)), Some(&interns)) = (funcs.get(name), interns_map.get(name)) else {
+                return None;
+            };
+            Some((name, func.as_func(), interns))
+        })
+        .collect();
+    let origin_entries = crate::par::map(&scc_fns, |&(name, func, interns)| {
+        (name, compute_fn_param_origins(func, interns, forwards))
+    });
     let mut origin_tables: BTreeMap<JsName, FnParamOriginTable> = BTreeMap::new();
-    for scc in &graph.sccs {
-        for name in scc {
-            if let (Some(Ok(func)), Some(&interns)) = (funcs.get(name), interns_map.get(name)) {
-                origin_tables.insert(
-                    name.clone(),
-                    compute_fn_param_origins(func, interns, forwards),
-                );
-            }
-        }
+    for (name, table) in origin_entries {
+        origin_tables.insert(name.clone(), table);
     }
 
     let mut mutates: BTreeMap<JsName, ParamAccessSummary> = BTreeMap::new();
     let mut reads: BTreeMap<JsName, HostReadParamSummary> = BTreeMap::new();
 
-    for _ in 0..8 {
-        let mut progress = false;
-        for scc in &graph.sccs {
-            for name in scc {
-                let (Some(Ok(func)), Some(&interns), Some(orig)) = (
-                    funcs.get(name),
-                    interns_map.get(name),
-                    origin_tables.get(name),
-                ) else {
-                    continue;
-                };
-                let (fn_mut, fn_read) =
-                    scan_fn_box_accesses(func, interns, items, orig, &mutates, &reads);
+    let mut reverse_callers: BTreeMap<&JsName, Vec<&JsName>> = BTreeMap::new();
+    for (caller, callees) in &graph.callees {
+        for callee in callees {
+            reverse_callers.entry(callee).or_default().push(caller);
+        }
+    }
+    let mut dirty: Option<BTreeSet<&JsName>> = None;
+
+    for round in 0..8 {
+        let mut next_changed: Vec<&JsName> = Vec::new();
+        if round == 0 && scc_fns.len() >= 16 && crate::par::num_threads() > 1 {
+            let round0 = crate::par::map(&scc_fns, |&(name, func, interns)| {
+                let orig = origin_tables.get(name)?;
+                Some((
+                    name,
+                    scan_fn_box_accesses(func, interns, items, orig, &mutates, &reads),
+                ))
+            });
+            for (name, (fn_mut, fn_read)) in round0.into_iter().flatten() {
+                let mut changed_here = false;
                 if !fn_mut.is_empty() && mutates.get(name) != Some(&fn_mut) {
                     mutates.insert(name.clone(), fn_mut);
-                    progress = true;
+                    changed_here = true;
                 }
                 if !fn_read.is_empty() && reads.get(name) != Some(&fn_read) {
                     reads.insert(name.clone(), fn_read);
-                    progress = true;
+                    changed_here = true;
+                }
+                if changed_here {
+                    next_changed.push(name);
+                }
+            }
+        } else {
+            let round_work: Vec<(&JsName, &Func, &Interns)> = match &dirty {
+                Some(dirty_set) => scc_fns
+                    .iter()
+                    .copied()
+                    .filter(|(name, _, _)| dirty_set.contains(name))
+                    .collect(),
+                None => scc_fns.clone(),
+            };
+            if round_work.len() >= 16 && crate::par::num_threads() > 1 {
+                let scanned = crate::par::map(&round_work, |&(name, func, interns)| {
+                    let orig = origin_tables.get(name)?;
+                    Some((
+                        name,
+                        scan_fn_box_accesses(func, interns, items, orig, &mutates, &reads),
+                    ))
+                });
+                for (name, (fn_mut, fn_read)) in scanned.into_iter().flatten() {
+                    let mut changed_here = false;
+                    if !fn_mut.is_empty() && mutates.get(name) != Some(&fn_mut) {
+                        mutates.insert(name.clone(), fn_mut);
+                        changed_here = true;
+                    }
+                    if !fn_read.is_empty() && reads.get(name) != Some(&fn_read) {
+                        reads.insert(name.clone(), fn_read);
+                        changed_here = true;
+                    }
+                    if changed_here {
+                        next_changed.push(name);
+                    }
+                }
+            } else {
+                for &(name, func, interns) in &round_work {
+                    let Some(orig) = origin_tables.get(name) else {
+                        continue;
+                    };
+                    let (fn_mut, fn_read) =
+                        scan_fn_box_accesses(func, interns, items, orig, &mutates, &reads);
+                    let mut changed_here = false;
+                    if !fn_mut.is_empty() && mutates.get(name) != Some(&fn_mut) {
+                        mutates.insert(name.clone(), fn_mut);
+                        changed_here = true;
+                    }
+                    if !fn_read.is_empty() && reads.get(name) != Some(&fn_read) {
+                        reads.insert(name.clone(), fn_read);
+                        changed_here = true;
+                    }
+                    if changed_here {
+                        next_changed.push(name);
+                    }
                 }
             }
         }
-        if !progress {
+        if next_changed.is_empty() {
             break;
         }
+        let mut next_dirty: BTreeSet<&JsName> = BTreeSet::new();
+        for changed_fn in next_changed {
+            if let Some(callers) = reverse_callers.get(changed_fn) {
+                next_dirty.extend(callers.iter().copied());
+            }
+        }
+        dirty = Some(next_dirty);
     }
 
     (mutates, reads, origin_tables)
@@ -1600,62 +1766,119 @@ fn compute_returns_mutable_host_box(
     funcs: &BTreeMap<JsName, Result<VerifiedFunc<PreAbi>, Decline>>,
     interns_map: &BTreeMap<JsName, &Interns>,
     items: &ItemIndex,
+    origin_tables: &BTreeMap<JsName, FnParamOriginTable>,
     forwards_param_to_return: &BTreeMap<JsName, ParamAccessSummary>,
     mutates_host_box_params: &BTreeMap<JsName, ParamAccessSummary>,
 ) -> BTreeMap<JsName, MutableBoxReturnSummary> {
+    let eligible: Vec<(&JsName, &Func, &Interns, &FnParamOriginTable)> = graph
+        .sccs
+        .iter()
+        .flat_map(|scc| scc.iter())
+        .filter_map(|name| {
+            let (Some(Ok(func)), Some(&interns), Some(orig)) = (
+                funcs.get(name),
+                interns_map.get(name),
+                origin_tables.get(name),
+            ) else {
+                return None;
+            };
+            type_may_contain_host_handle(&interns.types, func.sig.result, 6).then_some((
+                name,
+                func.as_func(),
+                interns,
+                orig,
+            ))
+        })
+        .collect();
+    if eligible.is_empty() {
+        return BTreeMap::new();
+    }
+
+    let mut reverse_callers: BTreeMap<&JsName, Vec<&JsName>> = BTreeMap::new();
+    for (caller, callees) in &graph.callees {
+        for callee in callees {
+            reverse_callers.entry(callee).or_default().push(caller);
+        }
+    }
+
     let mut returns_mutable: BTreeMap<JsName, MutableBoxReturnSummary> = BTreeMap::new();
+    let mut dirty: Option<BTreeSet<&JsName>> = None;
     for _ in 0..8 {
-        let mut progress = false;
         let tmp_facts = MutableBoxProgramFacts {
             forwards_param_to_return: forwards_param_to_return.clone(),
             mutates_host_box_params: mutates_host_box_params.clone(),
             returns_mutable_host_box: returns_mutable.clone(),
             ..MutableBoxProgramFacts::default()
         };
-        for scc in &graph.sccs {
-            for name in scc {
-                let (Some(Ok(func)), Some(&interns)) = (funcs.get(name), interns_map.get(name))
-                else {
-                    continue;
-                };
-                if !type_may_contain_host_handle(&interns.types, func.sig.result, 6) {
+        let work: Vec<&(&JsName, &Func, &Interns, &FnParamOriginTable)> = match &dirty {
+            None => eligible.iter().collect(),
+            Some(dirty_set) => eligible
+                .iter()
+                .filter(|(name, _, _, _)| dirty_set.contains(name))
+                .collect(),
+        };
+        if work.is_empty() {
+            break;
+        }
+        let compute_one = |&&(_name, func, interns, orig): &&(
+            &JsName,
+            &Func,
+            &Interns,
+            &FnParamOriginTable,
+        )|
+         -> Option<MutableBoxReturnSummary> {
+            let mb = MutableBoxAnalysis::compute(func, interns, items, &tmp_facts, false);
+            if !mb.vals.iter().any(|&v| v) && mb.fields.is_empty() {
+                return None;
+            }
+            let mut summary: Option<MutableBoxReturnSummary> = None;
+            for (bi, block) in func.blocks.iter_enumerated() {
+                if !orig.doms.is_reachable(bi) {
                     continue;
                 }
-                let mb = MutableBoxAnalysis::compute(func, interns, items, &tmp_facts, false);
-                let doms = Dominators::of(func);
-                let mut summary: Option<MutableBoxReturnSummary> = None;
-                for (bi, block) in func.blocks.iter_enumerated() {
-                    if !doms.is_reachable(bi) {
-                        continue;
-                    }
-                    if let RTerm::Return(Some(rv)) = block.term {
-                        let next = if mb.vals[rv] {
-                            Some(MutableBoxReturnSummary::Whole)
-                        } else {
-                            mb.fields
-                                .get(&rv)
-                                .filter(|fs| !fs.is_empty())
-                                .map(|fs| MutableBoxReturnSummary::Fields(fs.clone()))
-                        };
-                        if let Some(n) = next {
-                            match &mut summary {
-                                Some(prev) => prev.merge(&n),
-                                None => summary = Some(n),
-                            }
+                if let RTerm::Return(Some(rv)) = block.term {
+                    let next = if mb.vals[rv] {
+                        Some(MutableBoxReturnSummary::Whole)
+                    } else {
+                        mb.fields
+                            .get(&rv)
+                            .filter(|fs| !fs.is_empty())
+                            .map(|fs| MutableBoxReturnSummary::Fields(fs.clone()))
+                    };
+                    if let Some(n) = next {
+                        match &mut summary {
+                            Some(prev) => prev.merge(&n),
+                            None => summary = Some(n),
                         }
                     }
                 }
-                if let Some(s) = summary {
-                    if returns_mutable.get(name) != Some(&s) {
-                        returns_mutable.insert(name.clone(), s);
-                        progress = true;
-                    }
+            }
+            summary
+        };
+        let results: Vec<Option<MutableBoxReturnSummary>> =
+            if work.len() >= 16 && crate::par::num_threads() > 1 {
+                crate::par::map(&work, compute_one)
+            } else {
+                work.iter().map(compute_one).collect()
+            };
+        let mut next_dirty: BTreeSet<&JsName> = BTreeSet::new();
+        let mut progress = false;
+        for (&&(name, _, _, _), summary_opt) in work.iter().zip(results) {
+            let Some(s) = summary_opt else {
+                continue;
+            };
+            if returns_mutable.get(name) != Some(&s) {
+                returns_mutable.insert(name.clone(), s);
+                progress = true;
+                if let Some(callers) = reverse_callers.get(name) {
+                    next_dirty.extend(callers.iter().copied());
                 }
             }
         }
         if !progress {
             break;
         }
+        dirty = Some(next_dirty);
     }
     returns_mutable
 }
@@ -1768,12 +1991,19 @@ fn collect_mutable_box_adt_defs(
     returns_mutable: &BTreeMap<JsName, MutableBoxReturnSummary>,
     mutates_params: &BTreeMap<JsName, ParamAccessSummary>,
 ) -> (BTreeSet<DefinitionId>, BTreeSet<DefinitionId>) {
+    let live_fns: Vec<(&Func, &Interns)> = live
+        .iter()
+        .filter_map(|name| {
+            let (Some(Ok(func)), Some(&interns)) = (funcs.get(name), interns_map.get(name)) else {
+                return None;
+            };
+            Some((func.as_func(), interns))
+        })
+        .collect();
+
     // 1. Identify untyped JS carrier ADTs (`JsValue`) produced directly by untyped host ops.
-    let mut untyped_js_defs: BTreeSet<DefinitionId> = BTreeSet::new();
-    for name in live {
-        let (Some(Ok(func)), Some(&interns)) = (funcs.get(name), interns_map.get(name)) else {
-            continue;
-        };
+    let scan_untyped = |&(func, interns): &(&Func, &Interns)| -> Vec<DefinitionId> {
+        let mut local = Vec::new();
         let types = &interns.types;
         for block in &func.blocks {
             for op in block.all_ops() {
@@ -1798,12 +2028,22 @@ fn collect_mutable_box_adt_defs(
                 };
                 if is_untyped_js {
                     if let Some(def) = peel_ref_adt_def(types, func.values[res].ty) {
-                        untyped_js_defs.insert(def);
+                        local.push(def);
                     }
                 }
             }
         }
-    }
+        local
+    };
+    let untyped_js_defs: BTreeSet<DefinitionId> =
+        if live_fns.len() >= 16 && crate::par::num_threads() > 1 {
+            crate::par::map(&live_fns, scan_untyped)
+                .into_iter()
+                .flatten()
+                .collect()
+        } else {
+            live_fns.iter().flat_map(scan_untyped).collect()
+        };
 
     let mut mutable_defs: BTreeSet<DefinitionId> = BTreeSet::new();
     let mut host_box_defs: BTreeSet<DefinitionId> = BTreeSet::new();
@@ -1848,53 +2088,64 @@ fn collect_mutable_box_adt_defs(
 
     // 3. Nominal ADT wrappers used directly with `Box*` intrinsics (`HostBox<T>`) and those
     //    mutated via `BoxMut` / `BoxTake` / `BoxDrop` / 2-arg `BoxNew` or `mutates_host_box_params`.
-    for name in live {
-        let (Some(Ok(func)), Some(&interns)) = (funcs.get(name), interns_map.get(name)) else {
-            continue;
-        };
-        let types = &interns.types;
-        for block in &func.blocks {
-            for op in block.all_ops() {
-                let OpKind::Call { args, .. } = &op.kind else {
-                    continue;
-                };
-                let Some(intr) = call_host_intrinsic(op, interns) else {
-                    continue;
-                };
-                let box_carrier_val = match intr {
-                    HostIntrinsic::BoxRef
-                    | HostIntrinsic::BoxVal
-                    | HostIntrinsic::BoxAlive
-                    | HostIntrinsic::BoxMut
-                    | HostIntrinsic::BoxTake
-                    | HostIntrinsic::BoxDrop => args.first().copied(),
-                    HostIntrinsic::BoxNew => op.result.or_else(|| args.get(1).copied()),
-                    _ => None,
-                };
-                if let Some(v) = box_carrier_val {
-                    if let Some(def) =
-                        typed_host_handle_adt_def(types, func.values[v].ty, &untyped_js_defs)
-                    {
-                        host_box_defs.insert(def);
+    let scan_box_adts =
+        |&(func, interns): &(&Func, &Interns)| -> (Vec<DefinitionId>, Vec<DefinitionId>) {
+            let mut local_mut = Vec::new();
+            let mut local_box = Vec::new();
+            let types = &interns.types;
+            for block in &func.blocks {
+                for op in block.all_ops() {
+                    let OpKind::Call { args, .. } = &op.kind else {
+                        continue;
+                    };
+                    let Some(intr) = call_host_intrinsic(op, interns) else {
+                        continue;
+                    };
+                    let box_carrier_val = match intr {
+                        HostIntrinsic::BoxRef
+                        | HostIntrinsic::BoxVal
+                        | HostIntrinsic::BoxAlive
+                        | HostIntrinsic::BoxMut
+                        | HostIntrinsic::BoxTake
+                        | HostIntrinsic::BoxDrop => args.first().copied(),
+                        HostIntrinsic::BoxNew => op.result.or_else(|| args.get(1).copied()),
+                        _ => None,
+                    };
+                    if let Some(v) = box_carrier_val {
+                        if let Some(def) =
+                            typed_host_handle_adt_def(types, func.values[v].ty, &untyped_js_defs)
+                        {
+                            local_box.push(def);
+                        }
                     }
-                }
-                let target_arg = match intr {
-                    HostIntrinsic::BoxMut | HostIntrinsic::BoxTake | HostIntrinsic::BoxDrop => {
-                        args.first().copied()
-                    }
-                    HostIntrinsic::BoxNew if args.len() >= 2 => Some(args[1]),
-                    _ => None,
-                };
-                if let Some(v) = target_arg {
-                    if let Some(def) =
-                        typed_host_handle_adt_def(types, func.values[v].ty, &untyped_js_defs)
-                    {
-                        mutable_defs.insert(def);
-                        host_box_defs.insert(def);
+                    let target_arg = match intr {
+                        HostIntrinsic::BoxMut | HostIntrinsic::BoxTake | HostIntrinsic::BoxDrop => {
+                            args.first().copied()
+                        }
+                        HostIntrinsic::BoxNew if args.len() >= 2 => Some(args[1]),
+                        _ => None,
+                    };
+                    if let Some(v) = target_arg {
+                        if let Some(def) =
+                            typed_host_handle_adt_def(types, func.values[v].ty, &untyped_js_defs)
+                        {
+                            local_mut.push(def);
+                            local_box.push(def);
+                        }
                     }
                 }
             }
-        }
+            (local_mut, local_box)
+        };
+    let box_adt_rows: Vec<(Vec<DefinitionId>, Vec<DefinitionId>)> =
+        if live_fns.len() >= 16 && crate::par::num_threads() > 1 {
+            crate::par::map(&live_fns, scan_box_adts)
+        } else {
+            live_fns.iter().map(scan_box_adts).collect()
+        };
+    for (lm, lb) in box_adt_rows {
+        mutable_defs.extend(lm);
+        host_box_defs.extend(lb);
     }
 
     for (name, summary) in mutates_params {
@@ -2406,6 +2657,15 @@ fn compute_non_freeze_box_reads(
         let (Some(Ok(func)), Some(&interns)) = (funcs.get(name), interns_map.get(name)) else {
             continue;
         };
+        let has_box_ref = func.blocks.iter().any(|blk| {
+            blk.all_ops().any(|op| {
+                matches!(&op.kind, OpKind::Call { args, .. } if args.len() >= 2)
+                    && call_host_intrinsic(op, interns) == Some(HostIntrinsic::BoxRef)
+            })
+        });
+        if !has_box_ref {
+            continue;
+        }
         let doms = Dominators::of(func);
         for (bi, block) in func.blocks.iter_enumerated() {
             if !doms.is_reachable(bi) {
@@ -2452,11 +2712,64 @@ fn compute_non_freeze_box_reads(
                 else {
                     continue;
                 };
-                let doms = Dominators::of(func);
+                let may_hit = func.blocks.iter().any(|block| {
+                    block.all_ops().any(|op| {
+                        let OpKind::Call {
+                            callee,
+                            args,
+                            semantic,
+                            ..
+                        } = &op.kind
+                        else {
+                            return false;
+                        };
+                        if let Some(intr) = call_host_intrinsic(op, interns) {
+                            matches!(
+                                intr,
+                                HostIntrinsic::BoxAlive
+                                    | HostIntrinsic::BoxVal
+                                    | HostIntrinsic::BoxRef
+                                    | HostIntrinsic::Try
+                            )
+                        } else if is_direct_rust_call_semantic(semantic) {
+                            if let RCallee::Direct { link_name, .. } = callee {
+                                let skip_direct = matches!(
+                                    semantic,
+                                    CallSemantic::Standard(std_op) if std_op_is_rc_bookkeeping(*std_op)
+                                );
+                                if !skip_direct
+                                    && interns
+                                        .str(*link_name)
+                                        .is_some_and(|s| reads_non_freeze.contains(s))
+                                {
+                                    return true;
+                                }
+                                if matches!(semantic, CallSemantic::Standard(_))
+                                    && !reads_non_freeze.is_empty()
+                                    && args.iter().any(|&a| {
+                                        resolve_closure_fn_name(func.values[a].ty, interns, items)
+                                            .is_some_and(|cfn| reads_non_freeze.contains(&cfn))
+                                    })
+                                {
+                                    return true;
+                                }
+                            }
+                            false
+                        } else {
+                            false
+                        }
+                    })
+                });
+                if !may_hit {
+                    continue;
+                }
+                let doms = (func.blocks.len() > 1).then(|| Dominators::of(func));
                 let mut hits = false;
                 'scan: for (bi, block) in func.blocks.iter_enumerated() {
-                    if !doms.is_reachable(bi) {
-                        continue;
+                    if let Some(d) = doms.as_ref() {
+                        if !d.is_reachable(bi) {
+                            continue;
+                        }
                     }
                     for op in block.all_ops() {
                         let OpKind::Call {
@@ -3596,19 +3909,26 @@ fn compute_reads_mutable_box_anywhere(
         .copied()
         .collect();
 
-    for scc in &graph.sccs {
-        for name in scc {
+    let scc_entries: Vec<(&JsName, &Func, &Interns, &FnParamOriginTable)> = graph
+        .sccs
+        .iter()
+        .flat_map(|scc| scc.iter())
+        .filter_map(|name| {
             let (Some(Ok(func)), Some(&interns), Some(orig)) = (
                 funcs.get(name),
                 interns_map.get(name),
                 origin_tables.get(name),
             ) else {
-                continue;
+                return None;
             };
+            Some((name, func.as_func(), interns, orig))
+        })
+        .collect();
+    let seed_one =
+        |&(_name, func, interns, orig): &(&JsName, &Func, &Interns, &FnParamOriginTable)| -> bool {
             if func_reads_rc_inner_cell(func, interns, &orig.doms, &facts.forwards_param_to_return)
             {
-                reads_anywhere.insert(name.clone());
-                continue;
+                return true;
             }
             let reach_ret = can_reach_return(func);
             if !fn_has_potential_box_read(
@@ -3619,7 +3939,7 @@ fn compute_reads_mutable_box_anywhere(
                 &reach_ret,
                 &facts.reads_host_box_params,
             ) {
-                continue;
+                return false;
             }
             let mb_dedicated = MutableBoxAnalysis::compute_with_mode(
                 func,
@@ -3648,18 +3968,27 @@ fn compute_reads_mutable_box_anywhere(
                 dedicated_defs: &facts.dedicated_mutable_adt_defs,
                 mutated_host_box_defs: &mutated_host_box_defs,
             };
-            'scan: for (bi, block) in func.blocks.iter_enumerated() {
+            for (bi, block) in func.blocks.iter_enumerated() {
                 if !orig.doms.is_reachable(bi) {
                     continue;
                 }
                 let can_return = reach_ret.get(bi.0 as usize).copied().unwrap_or(false);
                 for op in block.all_ops() {
                     if op_seeds_mutable_box_anywhere(op, can_return, &seed_ctx) {
-                        reads_anywhere.insert(name.clone());
-                        break 'scan;
+                        return true;
                     }
                 }
             }
+            false
+        };
+    let seeded: Vec<bool> = if scc_entries.len() >= 16 && crate::par::num_threads() > 1 {
+        crate::par::map(&scc_entries, seed_one)
+    } else {
+        scc_entries.iter().map(seed_one).collect()
+    };
+    for (&(name, _, _, _), is_seeded) in scc_entries.iter().zip(seeded) {
+        if is_seeded {
+            reads_anywhere.insert(name.clone());
         }
     }
 
@@ -3777,6 +4106,14 @@ impl MutableBoxAnalysis {
         mb_facts: &MutableBoxProgramFacts,
         seed_mode: AdtDefSeedMode,
     ) -> Self {
+        if seed_mode == AdtDefSeedMode::None
+            && !func_may_seed_mutable_box(func, interns, items, mb_facts)
+        {
+            return Self {
+                vals: IndexVec::from_elem(false, func.values.len()),
+                fields: BTreeMap::new(),
+            };
+        }
         let types = &interns.types;
         let doms = Dominators::of(func);
         let du = build_defs_and_uses(func);
@@ -4237,6 +4574,95 @@ impl MutableBoxAnalysis {
         }
         false
     }
+}
+
+fn func_may_seed_mutable_box(
+    func: &Func,
+    interns: &Interns,
+    items: &ItemIndex,
+    mb_facts: &MutableBoxProgramFacts,
+) -> bool {
+    let has_mutators = !mb_facts.mutates_host_box_params.is_empty();
+    let has_returns = !mb_facts.returns_mutable_host_box.is_empty();
+    for block in &func.blocks {
+        for op in block.all_ops() {
+            match &op.kind {
+                OpKind::Aggregate { .. } if has_mutators => {
+                    if let Some(res) = op.result {
+                        if let Some(cfn) =
+                            resolve_env_closure_fn_name(func.values[res].ty, interns, items)
+                        {
+                            if mb_facts.mutates_host_box_params.contains_key(&cfn) {
+                                return true;
+                            }
+                        }
+                    }
+                }
+                OpKind::Call {
+                    callee,
+                    args,
+                    semantic,
+                    ..
+                } => {
+                    if op.result.is_some() && is_direct_use_ref_call(op, interns) {
+                        return true;
+                    }
+                    if let Some(intr) = call_host_intrinsic(op, interns) {
+                        match intr {
+                            HostIntrinsic::BoxMut
+                            | HostIntrinsic::BoxTake
+                            | HostIntrinsic::BoxDrop => return true,
+                            HostIntrinsic::BoxNew if args.len() >= 2 => return true,
+                            _ if has_mutators => {
+                                for spec in host_closure_arg_specs(intr, args.len()) {
+                                    if let Some(&clos) = args.get(spec.arg_idx) {
+                                        if let Some(cfn) = resolve_closure_fn_name(
+                                            func.values[clos].ty,
+                                            interns,
+                                            items,
+                                        ) {
+                                            if mb_facts.mutates_host_box_params.contains_key(&cfn) {
+                                                return true;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            _ => {}
+                        }
+                    } else if is_direct_rust_call_semantic(semantic) {
+                        if let RCallee::Direct { link_name, .. } = callee {
+                            if let Some(sym) = interns.str(*link_name) {
+                                if (has_mutators
+                                    && mb_facts.mutates_host_box_params.contains_key(sym))
+                                    || (has_returns
+                                        && op.result.is_some()
+                                        && mb_facts.returns_mutable_host_box.contains_key(sym))
+                                {
+                                    return true;
+                                }
+                            }
+                        }
+                        if has_mutators && matches!(semantic, CallSemantic::Standard(_)) {
+                            for &arg in args {
+                                if is_closure_env_ty(&interns.types, func.values[arg].ty) {
+                                    if let Some(cfn) =
+                                        resolve_closure_fn_name(func.values[arg].ty, interns, items)
+                                    {
+                                        if mb_facts.mutates_host_box_params.contains_key(&cfn) {
+                                            return true;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    false
 }
 
 #[expect(

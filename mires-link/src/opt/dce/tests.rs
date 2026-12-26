@@ -9712,3 +9712,465 @@ fn collapse_identical_switches_folds_forwarders_and_arms_and_skips_cfg_on_plain_
         f_at.blocks[at_entry].term
     );
 }
+
+#[test]
+fn wave1b_copy_elide_no_spurious_dirty_and_switch_discr_prechecks() {
+    use mires_object::jir::types::{
+        AdtKind, EnumMeta, EnumTagLayout, FieldDescriptor, FieldKey, IntFacts, IntWidth, JsFacts,
+        JsShape, LayoutFacts, NominalAbi, PointerForm, StructMeta, TypeDescriptor,
+        VariantDescriptor, WireEnumRepr,
+    };
+
+    let mk_item = |local_hash: u64| ItemId {
+        definition: DefinitionId {
+            crate_id: 1,
+            local_hash,
+        },
+        instantiation: 0,
+    };
+
+    const U8: TypeId = TypeId(1);
+    const PAIR: TypeId = TypeId(2);
+    const MUT_REF_PAIR: TypeId = TypeId(3);
+    const ENUM_A: TypeId = TypeId(4);
+    const ENUM_B: TypeId = TypeId(5);
+    const REF_ENUM_A: TypeId = TypeId(6);
+
+    let mut table = TypeTable::new();
+    let mut u8_js = JsFacts::plain(U8);
+    u8_js.shape = JsShape::Int(IntFacts {
+        signed: false,
+        width: IntWidth::W8,
+    });
+    table.insert(TypeDescriptor {
+        id: U8,
+        name: None,
+        kind: TypeKind::Integer {
+            signed: false,
+            width: IntWidth::W8,
+        },
+        layout: LayoutFacts::sized(1, std::num::NonZeroU64::new(1).unwrap()),
+        js: u8_js,
+    });
+    let mut pair_js = JsFacts::plain(PAIR);
+    pair_js.needs_clone = true;
+    table.insert(TypeDescriptor {
+        id: PAIR,
+        name: None,
+        kind: TypeKind::Adt {
+            def: DefinitionId {
+                crate_id: 1,
+                local_hash: 12_301,
+            },
+            args: Vec::new(),
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
+            kind: AdtKind::Struct {
+                name: StrId(0),
+                fields: IndexVec::from(vec![
+                    FieldDescriptor {
+                        key: FieldKey::Index(0),
+                        ty: U8,
+                        offset: 0,
+                    },
+                    FieldDescriptor {
+                        key: FieldKey::Index(1),
+                        ty: U8,
+                        offset: 1,
+                    },
+                ]),
+                meta: StructMeta::default(),
+            },
+        },
+        layout: LayoutFacts::sized(2, std::num::NonZeroU64::new(1).unwrap()),
+        js: pair_js,
+    });
+    let mut mut_ref_js = JsFacts::plain(MUT_REF_PAIR);
+    mut_ref_js.shape = JsShape::Pointer(PointerForm::Thin);
+    table.insert(TypeDescriptor {
+        id: MUT_REF_PAIR,
+        name: None,
+        kind: TypeKind::Reference {
+            pointee: PAIR,
+            mutable: true,
+        },
+        layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
+        js: mut_ref_js,
+    });
+    for (enum_id, hash) in [(ENUM_A, 12_302), (ENUM_B, 12_303)] {
+        let mut e_js = JsFacts::plain(enum_id);
+        e_js.shape = JsShape::Enum(WireEnumRepr::Tag { fieldless: false });
+        table.insert(TypeDescriptor {
+            id: enum_id,
+            name: None,
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 1,
+                    local_hash: hash,
+                },
+                args: Vec::new(),
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Enum {
+                    variants: IndexVec::from(vec![
+                        VariantDescriptor {
+                            name: StrId(0),
+                            logical_discr: 0,
+                            fields: IndexVec::from(vec![FieldDescriptor {
+                                key: FieldKey::Index(0),
+                                ty: U8,
+                                offset: 1,
+                            }]),
+                        },
+                        VariantDescriptor {
+                            name: StrId(0),
+                            logical_discr: 1,
+                            fields: IndexVec::new(),
+                        },
+                    ]),
+                    tag_layout: EnumTagLayout::Direct(IntWidth::W8),
+                    result_ok_variant: None,
+                    tag_key: None,
+                    meta: EnumMeta::default(),
+                },
+            },
+            layout: LayoutFacts::sized(2, std::num::NonZeroU64::new(1).unwrap()),
+            js: e_js,
+        });
+    }
+    let mut ref_a_js = JsFacts::plain(REF_ENUM_A);
+    ref_a_js.shape = JsShape::Pointer(PointerForm::Thin);
+    table.insert(TypeDescriptor {
+        id: REF_ENUM_A,
+        name: None,
+        kind: TypeKind::Reference {
+            pointee: ENUM_A,
+            mutable: false,
+        },
+        layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
+        js: ref_a_js,
+    });
+
+    // 1. Spurious `FuncMut::raw_mut()` regression: `c = Copy(src)` followed by an intervening
+    //    `StoreThrough` barrier before a read-only `Field(c, 0)` enters `elide_redundant_copies_with`
+    //    (passing its pre-filter) and returns `false` — `FuncMut` MUST stay strictly clean!
+    {
+        let mut b = FuncBuilder::new(
+            mk_item(12_310),
+            Signature {
+                arguments: vec![PAIR, MUT_REF_PAIR],
+                result: PAIR,
+                abi: AbiSignature {
+                    parameters: 2,
+                    ..AbiSignature::default()
+                },
+            },
+        );
+        let entry = FuncBuilder::ENTRY;
+        let src = b.param(PAIR, NO_ORIGIN);
+        let mptr = b.param(MUT_REF_PAIR, NO_ORIGIN);
+        let copy = b.op(entry, OpKind::Copy(src), PAIR, NO_ORIGIN);
+        b.effect(entry, OpKind::StoreThrough { ptr: mptr, v: src }, NO_ORIGIN);
+        b.terminate(entry, RTerm::Return(Some(copy)));
+        let mut func = b.finish();
+        func.verify(&table).expect("pre verify");
+        let mut cfg = CfgCache::new();
+        let mut scratch = DceScratch::default();
+        let mut fresh = super::super::copy_elide::FreshOwnedTypeCache::default();
+        let (changed, dirty) = FuncMut::track(&mut func, |fm| {
+            copy_elide::elide_redundant_copies_with(fm, &table, &mut cfg, &mut scratch, &mut fresh)
+        });
+        assert!(
+            !changed,
+            "escaping Copy of param after barrier cannot elide"
+        );
+        assert!(
+            !dirty,
+            "no-op elide_redundant_copies_with must not spuriously mark FuncMut dirty"
+        );
+    }
+
+    // 2. `BlockBucket` pre-filter in `merge_identical_switch_arms`:
+    //    (a) 3-arm switch whose arms have distinct `BlockBucket`s skips building `Cfg` completely.
+    {
+        let mut b = FuncBuilder::new(
+            mk_item(12_311),
+            Signature {
+                arguments: vec![U8],
+                result: U8,
+                abi: AbiSignature {
+                    parameters: 1,
+                    ..AbiSignature::default()
+                },
+            },
+        );
+        let entry = FuncBuilder::ENTRY;
+        let x = b.param(U8, NO_ORIGIN);
+        let b1 = b.block();
+        let b2 = b.block();
+        let b3 = b.block();
+        // Distinct op counts / terminators => distinct `BlockBucket`s, with no trivial Goto
+        // forwarding target so `collapse_identical_switches` stays a strict no-op.
+        let c1 = b.op(
+            b1,
+            OpKind::Const(ConstTree::Scalar {
+                bits: 1,
+                width: IntWidth::W8,
+            }),
+            U8,
+            NO_ORIGIN,
+        );
+        b.terminate(b1, RTerm::Return(Some(c1)));
+        b.terminate(b2, RTerm::Return(Some(x)));
+        b.terminate(b3, RTerm::Unreachable);
+        b.terminate(
+            entry,
+            RTerm::Switch {
+                scrut: x,
+                scrut_ty: U8,
+                cases: vec![SwitchCase::bare(0, b1), SwitchCase::bare(1, b2)],
+                default: BlockTarget::bare(b3),
+            },
+        );
+        let mut func = b.finish();
+        func.verify(&table).expect("pre verify");
+        let mut cfg = CfgCache::new();
+        let mut scratch = DceScratch::default();
+        let (mut_res, dirty) = FuncMut::track(&mut func, |fm| {
+            switch_collapse::collapse_identical_switches(
+                fm,
+                &table,
+                None,
+                false,
+                &mut cfg,
+                &mut scratch,
+            )
+        });
+        assert!(!mut_res.changed() && !dirty);
+        assert!(
+            cfg.get_cached().is_none(),
+            "distinct BlockBuckets across switch arms must skip building Cfg"
+        );
+    }
+
+    //    (b) 3-arm switch where 2 arms share identical bucket + ops merges deterministically.
+    {
+        let mut b = FuncBuilder::new(
+            mk_item(12_312),
+            Signature {
+                arguments: vec![U8],
+                result: U8,
+                abi: AbiSignature {
+                    parameters: 1,
+                    ..AbiSignature::default()
+                },
+            },
+        );
+        let entry = FuncBuilder::ENTRY;
+        let x = b.param(U8, NO_ORIGIN);
+        let b1 = b.block();
+        let b2 = b.block();
+        let b3 = b.block();
+        let c1 = b.op(
+            b1,
+            OpKind::Const(ConstTree::Scalar {
+                bits: 7,
+                width: IntWidth::W8,
+            }),
+            U8,
+            NO_ORIGIN,
+        );
+        b.terminate(b1, RTerm::Return(Some(c1)));
+        let c2 = b.op(
+            b2,
+            OpKind::Const(ConstTree::Scalar {
+                bits: 7,
+                width: IntWidth::W8,
+            }),
+            U8,
+            NO_ORIGIN,
+        );
+        b.terminate(b2, RTerm::Return(Some(c2)));
+        b.terminate(b3, RTerm::Return(Some(x)));
+        b.terminate(
+            entry,
+            RTerm::Switch {
+                scrut: x,
+                scrut_ty: U8,
+                cases: vec![SwitchCase::bare(0, b1), SwitchCase::bare(1, b2)],
+                default: BlockTarget::bare(b3),
+            },
+        );
+        let mut func = b.finish();
+        func.verify(&table).expect("pre verify");
+        let mut cfg = CfgCache::new();
+        let mut scratch = DceScratch::default();
+        let (mut_res, dirty) = FuncMut::track(&mut func, |fm| {
+            switch_collapse::collapse_identical_switches(
+                fm,
+                &table,
+                None,
+                false,
+                &mut cfg,
+                &mut scratch,
+            )
+        });
+        assert_eq!(mut_res, CfgMutation::CfgChanged);
+        assert!(dirty);
+        func.verify(&table).expect("post verify");
+        let RTerm::Switch { cases, default, .. } = &func.blocks[entry].term else {
+            panic!("expected switch");
+        };
+        assert_eq!(cases[0].target.block, cases[1].target.block);
+        assert_eq!(default.block, b3);
+    }
+
+    // 3. `fold_dominating_discriminants` O(switches) pre-check:
+    //    (a) Switch on a non-Discriminant param in a function with 2 Discriminant ops skips `Cfg`.
+    {
+        let mut b = FuncBuilder::new(
+            mk_item(12_313),
+            Signature {
+                arguments: vec![U8, ENUM_A, ENUM_B],
+                result: U8,
+                abi: AbiSignature {
+                    parameters: 3,
+                    ..AbiSignature::default()
+                },
+            },
+        );
+        let entry = FuncBuilder::ENTRY;
+        let flag = b.param(U8, NO_ORIGIN);
+        let ea = b.param(ENUM_A, NO_ORIGIN);
+        let eb = b.param(ENUM_B, NO_ORIGIN);
+        let arm1 = b.block();
+        let arm2 = b.block();
+        let _d1 = b.op(entry, OpKind::Discriminant(ea), U8, NO_ORIGIN);
+        b.terminate(
+            entry,
+            RTerm::Switch {
+                scrut: flag,
+                scrut_ty: U8,
+                cases: vec![SwitchCase::bare(0, arm1)],
+                default: BlockTarget::bare(arm2),
+            },
+        );
+        let d2 = b.op(arm1, OpKind::Discriminant(eb), U8, NO_ORIGIN);
+        b.terminate(arm1, RTerm::Return(Some(d2)));
+        b.terminate(arm2, RTerm::Return(Some(flag)));
+        let mut func = b.finish();
+        func.verify(&table).expect("pre verify");
+        let mut cfg = CfgCache::new();
+        let mut scratch = DceScratch::default();
+        let (changed, dirty) = FuncMut::track(&mut func, |fm| {
+            const_fold::fold_dominating_discriminants(fm, &table, None, &mut cfg, &mut scratch)
+        });
+        assert!(!changed && !dirty);
+        assert!(
+            cfg.get_cached().is_none(),
+            "switch whose scrutinee is not a Discriminant must skip building Cfg"
+        );
+    }
+
+    //    (b) Switch on `Discriminant(ENUM_A)` with only `Discriminant(ENUM_B)` in another block
+    //        skips building `Cfg`.
+    {
+        let mut b = FuncBuilder::new(
+            mk_item(12_314),
+            Signature {
+                arguments: vec![ENUM_A, ENUM_B],
+                result: U8,
+                abi: AbiSignature {
+                    parameters: 2,
+                    ..AbiSignature::default()
+                },
+            },
+        );
+        let entry = FuncBuilder::ENTRY;
+        let ea = b.param(ENUM_A, NO_ORIGIN);
+        let eb = b.param(ENUM_B, NO_ORIGIN);
+        let arm1 = b.block();
+        let arm2 = b.block();
+        let d1 = b.op(entry, OpKind::Discriminant(ea), U8, NO_ORIGIN);
+        b.terminate(
+            entry,
+            RTerm::Switch {
+                scrut: d1,
+                scrut_ty: U8,
+                cases: vec![SwitchCase::bare(0, arm1)],
+                default: BlockTarget::bare(arm2),
+            },
+        );
+        let d2 = b.op(arm1, OpKind::Discriminant(eb), U8, NO_ORIGIN);
+        b.terminate(arm1, RTerm::Return(Some(d2)));
+        b.terminate(arm2, RTerm::Return(Some(d1)));
+        let mut func = b.finish();
+        func.verify(&table).expect("pre verify");
+        let mut cfg = CfgCache::new();
+        let mut scratch = DceScratch::default();
+        let (changed, dirty) = FuncMut::track(&mut func, |fm| {
+            const_fold::fold_dominating_discriminants(fm, &table, None, &mut cfg, &mut scratch)
+        });
+        assert!(!changed && !dirty);
+        assert!(
+            cfg.get_cached().is_none(),
+            "mismatched enum Discriminant types must skip building Cfg"
+        );
+    }
+
+    //    (c) Positive: outer switch on `Copy(Discriminant(*ref_a))` folds dominated inner
+    //        `Discriminant(*ref_a)` to constant `0`.
+    {
+        let mut b = FuncBuilder::new(
+            mk_item(12_315),
+            Signature {
+                arguments: vec![REF_ENUM_A],
+                result: U8,
+                abi: AbiSignature {
+                    parameters: 1,
+                    ..AbiSignature::default()
+                },
+            },
+        );
+        let entry = FuncBuilder::ENTRY;
+        let ref_a = b.param(REF_ENUM_A, NO_ORIGIN);
+        let arm0 = b.block();
+        let arm1 = b.block();
+        let load0 = b.op(entry, OpKind::Deref(ref_a), ENUM_A, NO_ORIGIN);
+        let d0 = b.op(entry, OpKind::Discriminant(load0), U8, NO_ORIGIN);
+        let d0_copy = b.op(entry, OpKind::Copy(d0), U8, NO_ORIGIN);
+        b.terminate(
+            entry,
+            RTerm::Switch {
+                scrut: d0_copy,
+                scrut_ty: U8,
+                cases: vec![SwitchCase::bare(0, arm0)],
+                default: BlockTarget::bare(arm1),
+            },
+        );
+        let load1 = b.op(arm0, OpKind::Deref(ref_a), ENUM_A, NO_ORIGIN);
+        let d1 = b.op(arm0, OpKind::Discriminant(load1), U8, NO_ORIGIN);
+        b.terminate(arm0, RTerm::Return(Some(d1)));
+        b.terminate(arm1, RTerm::Return(Some(d0)));
+        let mut func = b.finish();
+        func.verify(&table).expect("pre verify");
+        let mut cfg = CfgCache::new();
+        let mut scratch = DceScratch::default();
+        let (changed, dirty) = FuncMut::track(&mut func, |fm| {
+            const_fold::fold_dominating_discriminants(fm, &table, None, &mut cfg, &mut scratch)
+        });
+        assert!(changed && dirty);
+        func.verify(&table).expect("post verify");
+        assert!(
+            matches!(
+                func.blocks[arm0].plain_ops[1].kind,
+                OpKind::Const(ConstTree::Scalar {
+                    bits: 0,
+                    width: IntWidth::W8
+                })
+            ),
+            "dominated inner Discriminant must fold to Const(0), got {:?}",
+            func.blocks[arm0].plain_ops[1].kind
+        );
+    }
+}

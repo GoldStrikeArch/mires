@@ -276,7 +276,7 @@ export interface MiresBuildSession {
   resolveRelativeLocalAsset(source: string, importer?: string): string | null;
   loadModule(
     id: string,
-    loadOptions?: { inlineSourceMap?: boolean }
+    loadOptions?: { inlineSourceMap?: boolean; rawCode?: string }
   ): Promise<MiresLoadedModule | null>;
   isTrackedRustInput(filePath: string): boolean;
   getVirtualAliases(relativeToDir?: string | null): Record<string, string>;
@@ -337,5 +337,10 @@ export function runCargoMiresBuild(options?: MiresBundlerOptions): Promise<Mires
 export function runCargoMiresBuildSync(options?: MiresBundlerOptions): MiresBuildReport;
 export function createMiresBuildSession(
   options?: MiresBundlerOptions,
-  meta?: { label?: string; defaultProfile?: MiresBuildProfile; dtsHeader?: string }
+  meta?: {
+    label?: string;
+    defaultProfile?: MiresBuildProfile;
+    dtsHeader?: string;
+    trackDepSnapshots?: boolean;
+  }
 ): MiresBuildSession;

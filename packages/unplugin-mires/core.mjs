@@ -1586,6 +1586,7 @@ export function classifyDepFiles(depFiles) {
 export function createMiresBuildSession(options = {}, meta = {}) {
   const label = meta.label ?? "unplugin-mires";
   const dtsHeader = meta.dtsHeader ?? DTS_SHIM_HEADER;
+  const trackDepSnapshots = meta.trackDepSnapshots !== false;
   const virtualId = normalizeVirtualId(options.virtualId, label);
   const virtualChunkPrefix = `${virtualId}/`;
   const pinnedProfile = options.profile;
@@ -1698,7 +1699,7 @@ export function createMiresBuildSession(options = {}, meta = {}) {
     const classified = classifyDepFiles(nextReport.dep_files);
     watchedExactPaths = classified.exactPaths;
     watchedDirPaths = classified.dirPaths;
-    lastDepSnapshot = snapshotDepFiles(nextReport.dep_files);
+    lastDepSnapshot = trackDepSnapshots ? snapshotDepFiles(nextReport.dep_files) : null;
     generatedDtsShimPath = syncVirtualDtsShim(nextReport);
     lastBuildError = null;
 
@@ -2108,7 +2109,10 @@ export function createMiresBuildSession(options = {}, meta = {}) {
       return null;
     }
 
-    const rawCode = await fs.promises.readFile(entry.path, "utf8");
+    const rawCode =
+      typeof loadOptions.rawCode === "string"
+        ? loadOptions.rawCode
+        : await fs.promises.readFile(entry.path, "utf8");
     let code = rawCode;
     let map = null;
 
@@ -2228,6 +2232,9 @@ export function createMiresBuildSession(options = {}, meta = {}) {
       return report ? report.dep_files : [];
     },
     getDepSnapshot() {
+      if (!lastDepSnapshot && report) {
+        lastDepSnapshot = snapshotDepFiles(report.dep_files);
+      }
       return lastDepSnapshot;
     },
     hasTrackedInputsChanged() {

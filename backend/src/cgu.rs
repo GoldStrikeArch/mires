@@ -12,6 +12,7 @@
 use std::collections::BTreeSet;
 use std::sync::{Arc, RwLock};
 
+use mires_object::jir::codec::Codec;
 use mires_object::jir::interns::StrId;
 use mires_object::jir::origin::SourceFactId;
 use mires_object::jir::semantic::DirectItemRef;
@@ -214,6 +215,7 @@ impl<'tcx> CguCx<'tcx> {
         mut self,
         crate_name: &str,
         identity: ObjectIdentity,
+        codec: Codec,
         mut codegen_default: impl FnMut(&mut Self, Instance<'tcx>) -> JsItem,
     ) -> JsModule {
         loop {
@@ -239,6 +241,7 @@ impl<'tcx> CguCx<'tcx> {
             crate_name: crate_name.to_owned(),
             items: self.items,
             identity,
+            codec,
             interns: self.interns,
         }
     }

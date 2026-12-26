@@ -43,6 +43,7 @@ use mires_jsast::artifact::{
 };
 use mires_marker_abi::host::HostIntrinsic;
 
+use crate::analysis::callgraph;
 use crate::analysis::heap::HeapPlan;
 use crate::item::{ItemKind, JsName, LinkItem};
 use crate::jir::decline::Decline;
@@ -208,10 +209,17 @@ impl ReactMemoPassStats {
     }
 }
 
+pub(crate) use analysis::ProgramReactFacts;
+pub(crate) use purity::LocalPurityInfo;
+pub(crate) use unbox_scalar::UnboxScalarPhase1Plan;
+
 #[derive(Clone, Debug, Default)]
 pub(crate) struct ReactMemoOutcome {
     pub(crate) touched: BTreeSet<JsName>,
     pub(crate) report: Option<ReactArtifactReport>,
+    pub(crate) has_island_dispatch: bool,
+    pub(crate) report_reg_callers: BTreeSet<JsName>,
+    pub(crate) extra_refs_added: BTreeMap<JsName, BTreeSet<JsName>>,
 }
 
 /// Runs whole-program zero-copy memo `HostBox` clone elision (5.4), custom-hook memoization (5.2),
@@ -245,59 +253,525 @@ pub(crate) fn run_with_rcfree(
     heap: &HeapPlan,
     committed_rcfree: &BTreeSet<mires_object::jir::semantic::TypeId>,
 ) -> ReactMemoOutcome {
+    run_with_rcfree_cached(
+        table,
+        funcs,
+        live,
+        items,
+        heap,
+        committed_rcfree,
+        None,
+        None,
+    )
+}
+
+type BaseReactEquivCache = (
+    mires_object::jir::hash::Hash128,
+    Vec<(JsName, Option<mires_object::jir::hash::Hash128>)>,
+);
+
+/// Lightweight overlay over `StageFnDigests` tracking per-function mutations made by earlier
+/// sub-passes of `react_memo` without cloning the whole-program digest maps.
+pub(super) struct ReactDigestState<'a> {
+    base: &'a crate::link::thin_lto::stage2::post_o_cache::StageFnDigests,
+    overrides: BTreeMap<JsName, crate::link::thin_lto::stage2::post_o_cache::ReactFnDigestOverride>,
+    base_react_equiv: Option<BaseReactEquivCache>,
+    cached_prog_equiv: Option<mires_object::jir::hash::Hash128>,
+}
+
+impl<'a> ReactDigestState<'a> {
+    fn new(base: &'a crate::link::thin_lto::stage2::post_o_cache::StageFnDigests) -> Self {
+        Self {
+            base,
+            overrides: BTreeMap::new(),
+            base_react_equiv: None,
+            cached_prog_equiv: None,
+        }
+    }
+
+    pub(super) fn raw_of(
+        &self,
+        name: &JsName,
+        table: &BTreeMap<JsName, LinkItem>,
+        funcs: &BTreeMap<JsName, Result<VerifiedFunc<PreAbi>, Decline>>,
+    ) -> Option<mires_object::jir::hash::Hash128> {
+        if let Some(ov) = self.overrides.get(name) {
+            if let Some(r) = ov.raw {
+                return Some(r);
+            }
+            let item = table.get(name)?;
+            let func = funcs.get(name)?.as_ref().ok()?;
+            let interns = item.jir.interns()?;
+            return crate::link::thin_lto::stage2::post_o_cache::compute_react_fn_override(
+                name, item, func, interns,
+            )
+            .raw;
+        }
+        self.base.raw_of(name)
+    }
+
+    pub(super) fn local_raw_of(&self, name: &JsName) -> Option<mires_object::jir::hash::Hash128> {
+        self.overrides
+            .get(name)
+            .map(|o| o.local_raw)
+            .or_else(|| self.base.local_raw_of(name))
+    }
+
+    pub(super) fn update_touched_one_local(
+        &mut self,
+        name: &JsName,
+        table: &BTreeMap<JsName, LinkItem>,
+        funcs: &BTreeMap<JsName, Result<VerifiedFunc<PreAbi>, Decline>>,
+    ) {
+        self.cached_prog_equiv = None;
+        let (Some(item), Some(Ok(func))) = (table.get(name), funcs.get(name)) else {
+            self.overrides.remove(name);
+            return;
+        };
+        let Some(interns) = item.jir.interns() else {
+            return;
+        };
+        let ov = crate::link::thin_lto::stage2::post_o_cache::compute_react_fn_override_local(
+            name, item, func, interns,
+        );
+        self.overrides.insert(name.clone(), ov);
+    }
+
+    pub(super) fn update_touched_local(
+        &mut self,
+        touched: &BTreeSet<JsName>,
+        table: &BTreeMap<JsName, LinkItem>,
+        funcs: &BTreeMap<JsName, Result<VerifiedFunc<PreAbi>, Decline>>,
+    ) {
+        if touched.is_empty() {
+            return;
+        }
+        for name in touched {
+            self.update_touched_one_local(name, table, funcs);
+        }
+    }
+
+    pub(super) fn program_react_equiv(
+        &mut self,
+        live: &BTreeSet<JsName>,
+        table: &BTreeMap<JsName, LinkItem>,
+        funcs: &BTreeMap<JsName, Result<VerifiedFunc<PreAbi>, Decline>>,
+        ram_cache: Option<&crate::link::thin_lto::stage2::post_o_cache::PostOB1MemCache>,
+    ) -> mires_object::jir::hash::Hash128 {
+        if let Some(h) = self.cached_prog_equiv {
+            return h;
+        }
+        let (universes_d, base_entries) = self.base_react_equiv.get_or_insert_with(|| {
+            self.base
+                .compute_base_react_equiv_entries(live, table, funcs, ram_cache)
+        });
+        let h =
+            crate::link::thin_lto::stage2::post_o_cache::hash_react_equiv_entries_with_overrides(
+                *universes_d,
+                base_entries,
+                table,
+                funcs,
+                ram_cache,
+                &self.overrides,
+            );
+        self.cached_prog_equiv = Some(h);
+        h
+    }
+}
+
+pub(crate) fn compute_live_table_meta_digest(
+    table: &BTreeMap<JsName, LinkItem>,
+    live: &BTreeSet<JsName>,
+) -> mires_object::jir::hash::Hash128 {
+    use crate::link::thin_lto::stage2::post_o_cache::hash_str_lp;
+    use mires_object::item::Linkage;
+    use mires_object::jir::hash::Hasher128;
+
+    let mut h = Hasher128::new();
+    h.write(b"mires.react.table_meta.v2\0");
+    h.write(&(live.len() as u64).to_le_bytes());
+    for name in live {
+        hash_str_lp(&mut h, name.as_str());
+        if let Some(item) = table.get(name) {
+            h.write(&[1, item.kind as u8]);
+            match &item.linkage {
+                Linkage::Internal => h.write(&[0]),
+                Linkage::Fixed { name } => {
+                    h.write(&[1]);
+                    hash_str_lp(&mut h, name.as_str());
+                }
+                Linkage::Rooted { name } => {
+                    h.write(&[2]);
+                    hash_str_lp(&mut h, name.as_str());
+                }
+                Linkage::Exported { name, chunk } => {
+                    h.write(&[3]);
+                    hash_str_lp(&mut h, name.as_str());
+                    if let Some(c) = chunk {
+                        h.write(&[1]);
+                        hash_str_lp(&mut h, c);
+                    } else {
+                        h.write(&[0]);
+                    }
+                }
+            }
+            hash_str_lp(&mut h, &item.crate_name);
+            hash_str_lp(&mut h, &item.debug_path);
+            match item.dts.as_ref() {
+                Some(d) => {
+                    h.write(&[1]);
+                    hash_str_lp(&mut h, &d.ret);
+                }
+                None => h.write(&[0]),
+            }
+            if item.kind != ItemKind::Fn {
+                h.write(&(item.refs.len() as u64).to_le_bytes());
+                for r in &item.refs {
+                    hash_str_lp(&mut h, r.as_str());
+                }
+            }
+        } else {
+            h.write(&[0]);
+        }
+    }
+    h.finish()
+}
+
+pub(super) fn extract_linked_interns_arc(item: &LinkItem) -> Option<std::sync::Arc<Interns>> {
+    match &item.jir {
+        crate::item::LinkJir::Decoded { linked_interns, .. }
+        | crate::item::LinkJir::Encoded { linked_interns, .. }
+        | crate::item::LinkJir::EvictedFn { linked_interns, .. }
+        | crate::item::LinkJir::SummaryOnly { linked_interns, .. } => linked_interns.clone(),
+        _ => None,
+    }
+}
+
+/// Like [`run_with_rcfree`], reusing whole-program React facts snapshots, per-component scope /
+/// callback / unbox caches, and per-function purity/host-RO scan caches from `ram_cache`.
+#[expect(
+    clippy::too_many_arguments,
+    clippy::too_many_lines,
+    reason = "whole-program React memo driver threads tables, rcfree set, and multi-stage daemon RAM caches"
+)]
+pub(crate) fn run_with_rcfree_cached(
+    table: &mut BTreeMap<JsName, LinkItem>,
+    funcs: &mut BTreeMap<JsName, Result<VerifiedFunc<PreAbi>, Decline>>,
+    live: &BTreeSet<JsName>,
+    items: &ItemIndex,
+    heap: &HeapPlan,
+    committed_rcfree: &BTreeSet<mires_object::jir::semantic::TypeId>,
+    ram_cache: Option<&crate::link::thin_lto::stage2::post_o_cache::PostOB1MemCache>,
+    digests: Option<&crate::link::thin_lto::stage2::post_o_cache::StageFnDigests>,
+) -> ReactMemoOutcome {
+    use crate::link::thin_lto::stage2::post_o_cache::{
+        hash_item_index, hash_name_set, hash_type_set, CachedReactKeyedResult,
+        CachedReactZeroCopyResult,
+    };
+    use mires_object::jir::hash::{Hash128, Hasher128};
+    use std::sync::Arc;
+
     let presence = scan_presence(table, funcs, live);
     let mut stats = ReactMemoPassStats::default();
-    let mut touched = if presence.has(ReactMemoPresence::BOX_NEW)
-        && presence.has(ReactMemoPresence::SLOT_SET)
-    {
-        let (zc_touched, zc_slots) = zero_copy::elide_memo_host_box_clones_with_count_and_rcfree(
-            table,
-            funcs,
-            live,
-            items,
-            heap,
-            committed_rcfree,
-        );
-        stats.zero_copy_slots = zc_slots;
-        zc_touched
-    } else {
-        BTreeSet::new()
-    };
-    // Unbox plain Copy-scalar `HostBox<T>` handles BEFORE `analyze_program` / `scopes` so
-    // `BoxNew(scalar)` becomes `RawToJs(scalar)` first and cannot be wrapped in a dead `c(N)`
-    // `BoxAlloc` memo scope caching a primitive constant.
-    if presence.has(ReactMemoPresence::ANY_HOST_BOX) {
-        let (unbox_touched, unbox_count) = unbox_scalar::run_with_count(table, funcs, live, items);
-        stats.scalar_states_unboxed = unbox_count;
-        touched.extend(unbox_touched);
-    }
-    let mut island_report: Option<ReactArtifactReport> = None;
-    let mut vdom_report: Option<ReactArtifactReport> = None;
-    if presence.has(
+    let needs_zero_copy =
+        presence.has(ReactMemoPresence::BOX_NEW) && presence.has(ReactMemoPresence::SLOT_SET);
+    let needs_analysis = presence.has(
         ReactMemoPresence::MEMO_CACHE_ALLOC
             | ReactMemoPresence::REACT_HOOK
             | ReactMemoPresence::ISLAND_DISPATCH_MARKER
             | ReactMemoPresence::NO_MEMO_MARKER,
-    ) {
-        let facts = analysis::analyze_program_with_rcfree(
-            table,
-            funcs,
-            live,
-            items,
-            Some(heap),
-            committed_rcfree,
-        );
+    );
+    let mut digest_state = digests.map(ReactDigestState::new);
+    let shared_env_digests: Option<(Hash128, Hash128, Hash128, Hash128, Hash128)> = (ram_cache
+        .is_some()
+        && digest_state.is_some()
+        && (needs_zero_copy || needs_analysis || presence.has(ReactMemoPresence::ANY_HOST_BOX)))
+    .then(|| {
+        let mut ih = Hasher128::new();
+        hash_item_index(&mut ih, items);
+        let items_digest = ih.finish();
+        let heap_digest = heap.content_digest();
+        let mut rh = Hasher128::new();
+        hash_type_set(&mut rh, committed_rcfree);
+        let rcfree_digest = rh.finish();
+        let mut lh = Hasher128::new();
+        hash_name_set(&mut lh, live);
+        let live_digest = lh.finish();
+        let table_meta_digest = compute_live_table_meta_digest(table, live);
+        (
+            items_digest,
+            heap_digest,
+            rcfree_digest,
+            live_digest,
+            table_meta_digest,
+        )
+    });
+
+    let mut shared_graph: Option<callgraph::Callgraph> = None;
+
+    let mut touched = if needs_zero_copy {
+        let mut zc_hit: Option<Arc<CachedReactZeroCopyResult>> = None;
+        let zc_key =
+            if let (Some(cache), Some(ds), Some((items_d, heap_d, rcfree_d, live_d, meta_d))) =
+                (ram_cache, digest_state.as_mut(), shared_env_digests)
+            {
+                let prog_eq = ds.program_react_equiv(live, table, funcs, Some(cache));
+                let mut kh = Hasher128::new();
+                kh.write(b"mires.react.zero_copy.v1\0");
+                kh.write(&prog_eq.to_bytes());
+                kh.write(&items_d.to_bytes());
+                kh.write(&heap_d.to_bytes());
+                kh.write(&rcfree_d.to_bytes());
+                kh.write(&live_d.to_bytes());
+                kh.write(&meta_d.to_bytes());
+                let key = kh.finish();
+                if let Some(entry) = cache.get_react_zero_copy(key) {
+                    let raw_ok = entry.touched_input_local_raw_hashes.iter().all(|(n, &lh)| {
+                        if ds.local_raw_of(n) != Some(lh) {
+                            return false;
+                        }
+                        let Some((_, ins_opt)) = entry.modified_funcs.get(n) else {
+                            return false;
+                        };
+                        let Some(cached_arc) = ins_opt.as_ref() else {
+                            return true;
+                        };
+                        let Some(item) = table.get(n) else {
+                            return false;
+                        };
+                        if matches!(item.jir, crate::item::LinkJir::Decoded { .. })
+                            && entry.touched_input_raw_hashes.get(n).copied()
+                                != ds.raw_of(n, table, funcs)
+                        {
+                            return false;
+                        }
+                        if let Some(origins) = item.jir.origins() {
+                            let Some(cur_ins) = item.jir.interns() else {
+                                return false;
+                            };
+                            if mires_object::jir::summary::ThinSummary::compute_origin_full_hash(
+                                Some(origins),
+                                cached_arc,
+                            ) != mires_object::jir::summary::ThinSummary::compute_origin_full_hash(
+                                Some(origins),
+                                cur_ins,
+                            ) {
+                                return false;
+                            }
+                        }
+                        true
+                    });
+                    if raw_ok {
+                        zc_hit = Some(entry);
+                    }
+                }
+                Some(key)
+            } else {
+                None
+            };
+
+        if let Some(hit) = zc_hit {
+            for (name, (vf, ins_opt)) in &hit.modified_funcs {
+                funcs.insert(name.clone(), Ok((**vf).clone()));
+                if let (Some(arc), Some(item)) = (ins_opt, table.get_mut(name)) {
+                    item.jir.use_shared_interns(Arc::clone(arc));
+                }
+            }
+            stats.zero_copy_slots = hit.slots;
+            if let Some(ds) = digest_state.as_mut() {
+                ds.update_touched_local(&hit.touched, table, funcs);
+            }
+            hit.touched.clone()
+        } else {
+            shared_graph = Some(crate::profile::time("react_memo.callgraph", || {
+                let interns_map: BTreeMap<JsName, &Interns> = live
+                    .iter()
+                    .filter_map(|name| Some((name.clone(), table.get(name)?.jir.interns()?)))
+                    .collect();
+                callgraph::build(funcs, &interns_map)
+            }));
+            let (zc_touched, zc_slots) = crate::profile::time("react_memo.zero_copy", || {
+                zero_copy::elide_memo_host_box_clones_with_count_rcfree_graph_and_cache(
+                    table,
+                    funcs,
+                    live,
+                    items,
+                    heap,
+                    committed_rcfree,
+                    shared_graph.as_ref(),
+                    ram_cache,
+                    digests,
+                )
+            });
+            stats.zero_copy_slots = zc_slots;
+            if let (Some(cache), Some(key), Some(ds)) = (ram_cache, zc_key, digest_state.as_mut()) {
+                let input_local_raws: Option<BTreeMap<JsName, Hash128>> = zc_touched
+                    .iter()
+                    .map(|n| ds.local_raw_of(n).map(|h| (n.clone(), h)))
+                    .collect();
+                let input_raws: Option<BTreeMap<JsName, Hash128>> = zc_touched
+                    .iter()
+                    .map(|n| ds.raw_of(n, table, funcs).map(|h| (n.clone(), h)))
+                    .collect();
+                if let (Some(touched_input_local_raw_hashes), Some(touched_input_raw_hashes)) =
+                    (input_local_raws, input_raws)
+                {
+                    let mut modified_funcs = BTreeMap::new();
+                    for name in &zc_touched {
+                        if let Some(Ok(vf)) = funcs.get(name) {
+                            let ins = table.get(name).and_then(extract_linked_interns_arc);
+                            modified_funcs.insert(name.clone(), (Arc::new(vf.clone()), ins));
+                        }
+                    }
+                    cache.insert_react_zero_copy(
+                        key,
+                        Arc::new(CachedReactZeroCopyResult {
+                            modified_funcs,
+                            touched: zc_touched.clone(),
+                            slots: zc_slots,
+                            touched_input_local_raw_hashes,
+                            touched_input_raw_hashes,
+                        }),
+                    );
+                }
+                ds.update_touched_local(&zc_touched, table, funcs);
+            }
+            zc_touched
+        }
+    } else {
+        BTreeSet::new()
+    };
+
+    // Unbox plain Copy-scalar `HostBox<T>` handles BEFORE `analyze_program` / `scopes` so
+    // `BoxNew(scalar)` becomes `RawToJs(scalar)` first and cannot be wrapped in a dead `c(N)`
+    // `BoxAlloc` memo scope caching a primitive constant.
+    let mut extra_refs_added: BTreeMap<JsName, BTreeSet<JsName>> = BTreeMap::new();
+    if presence.has(ReactMemoPresence::ANY_HOST_BOX) {
+        let unbox_ctx = if let (Some(cache), Some(ds), Some((items_d, _, _, live_d, _))) =
+            (ram_cache, digest_state.as_mut(), shared_env_digests)
+        {
+            let prog_eq = ds.program_react_equiv(live, table, funcs, Some(cache));
+            Some(unbox_scalar::UnboxCacheCtx {
+                cache,
+                program_react_equiv: prog_eq,
+                items_digest: items_d,
+                live_digest: live_d,
+            })
+        } else {
+            None
+        };
+        let (unbox_touched, unbox_count, unbox_extra_refs) =
+            crate::profile::time("react_memo.unbox_scalar", || {
+                unbox_scalar::run_with_count_cached(
+                    table,
+                    funcs,
+                    live,
+                    items,
+                    unbox_ctx,
+                    digest_state.as_mut(),
+                )
+            });
+        stats.scalar_states_unboxed = unbox_count;
+        extra_refs_added = unbox_extra_refs;
+        touched.extend(unbox_touched);
+    }
+    // If `zero_copy` or `unbox_scalar` rewrote any body, direct call edges or SCCs may have
+    // changed, so rebuild the callgraph before `analyze_program`.
+    if !touched.is_empty() {
+        shared_graph = None;
+    }
+    let mut island_report: Option<ReactArtifactReport> = None;
+    let mut vdom_report: Option<ReactArtifactReport> = None;
+    let mut report_reg_callers: BTreeSet<JsName> = BTreeSet::new();
+    if needs_analysis {
+        let facts: Arc<ProgramReactFacts> =
+            crate::profile::time("react_memo.analyze_program", || {
+                if let (Some(cache), Some(ds), Some((items_d, heap_d, rcfree_d, live_d, meta_d))) =
+                    (ram_cache, digest_state.as_mut(), shared_env_digests)
+                {
+                    let prog_eq = ds.program_react_equiv(live, table, funcs, Some(cache));
+                    let mut kh = Hasher128::new();
+                    kh.write(b"mires.react.program_facts.v1\0");
+                    kh.write(&prog_eq.to_bytes());
+                    kh.write(&items_d.to_bytes());
+                    kh.write(&heap_d.to_bytes());
+                    kh.write(&rcfree_d.to_bytes());
+                    kh.write(&live_d.to_bytes());
+                    kh.write(&meta_d.to_bytes());
+                    let facts_key = kh.finish();
+                    if let Some(hit) = cache.get_react_program_facts(facts_key) {
+                        return hit;
+                    }
+                    let computed = Arc::new(analysis::analyze_program_with_rcfree_graph_and_cache(
+                        table,
+                        funcs,
+                        live,
+                        items,
+                        Some(heap),
+                        committed_rcfree,
+                        shared_graph,
+                        Some(cache),
+                        digests,
+                        &touched,
+                    ));
+                    cache.insert_react_program_facts(facts_key, Arc::clone(&computed));
+                    computed
+                } else {
+                    Arc::new(analysis::analyze_program_with_rcfree_graph_and_cache(
+                        table,
+                        funcs,
+                        live,
+                        items,
+                        Some(heap),
+                        committed_rcfree,
+                        shared_graph,
+                        ram_cache,
+                        digests,
+                        &touched,
+                    ))
+                }
+            });
         if presence.has(ReactMemoPresence::REACT_HOOK) {
-            let (ch_touched, ch_count) = custom_hooks::memoize_custom_hooks_with_stats(
-                table, funcs, live, items, heap, &facts,
-            );
+            let (ch_touched, ch_count) = crate::profile::time("react_memo.custom_hooks", || {
+                custom_hooks::memoize_custom_hooks_with_stats(
+                    table, funcs, live, items, heap, &facts,
+                )
+            });
             stats.custom_hooks_memoized = ch_count;
+            if let Some(ds) = digest_state.as_mut() {
+                ds.update_touched_local(&ch_touched, table, funcs);
+            }
             touched.extend(ch_touched);
         }
         if presence.has(ReactMemoPresence::MEMO_CACHE_ALLOC | ReactMemoPresence::REACT_HOOK) {
-            let (sc_touched, sc_counts) = scopes::memoize_c0_components_keeping_empty(
-                table, funcs, live, items, heap, &facts,
-            );
+            let (sc_touched, sc_counts) = crate::profile::time("react_memo.scopes", || {
+                if let (Some(cache), Some(ds), Some((items_d, heap_d, rcfree_d, live_d, meta_d))) =
+                    (ram_cache, digest_state.as_mut(), shared_env_digests)
+                {
+                    let sc_ctx = scopes::ScopesCacheCtx {
+                        cache,
+                        digest_state: ds,
+                        heap_digest: heap_d,
+                        items_digest: items_d,
+                        rcfree_digest: rcfree_d,
+                        live_digest: live_d,
+                        table_meta_digest: meta_d,
+                    };
+                    scopes::memoize_c0_components_keeping_empty_cached(
+                        table,
+                        funcs,
+                        live,
+                        items,
+                        heap,
+                        &facts,
+                        Some(sc_ctx),
+                    )
+                } else {
+                    scopes::memoize_c0_components_keeping_empty_cached(
+                        table, funcs, live, items, heap, &facts, None,
+                    )
+                }
+            });
             stats.memo_scopes_by_fn = sc_counts;
             touched.extend(sc_touched);
         }
@@ -305,19 +779,145 @@ pub(crate) fn run_with_rcfree(
             || !stats.memo_scopes_by_fn.is_empty())
             && presence.has(ReactMemoPresence::BOX_NEW)
         {
-            let (cb_touched, cb_counts) = callbacks::stabilize_event_only_callbacks_with_counts(
-                table,
-                funcs,
-                live,
-                items,
-                &facts.element_ctors,
-            );
+            let (cb_touched, cb_counts) = crate::profile::time("react_memo.callbacks", || {
+                if let (Some(cache), Some(ds), Some((items_d, _, _, live_d, meta_d))) =
+                    (ram_cache, digest_state.as_mut(), shared_env_digests)
+                {
+                    let prog_eq = ds.program_react_equiv(live, table, funcs, Some(cache));
+                    let cb_ctx = callbacks::CallbackCacheCtx {
+                        cache,
+                        digest_state: ds,
+                        program_react_equiv: prog_eq,
+                        items_digest: items_d,
+                        live_digest: live_d,
+                        table_meta_digest: meta_d,
+                    };
+                    callbacks::stabilize_event_only_callbacks_with_counts_cached(
+                        table,
+                        funcs,
+                        live,
+                        items,
+                        &facts.element_ctors,
+                        Some(cb_ctx),
+                    )
+                } else {
+                    callbacks::stabilize_event_only_callbacks_with_counts_cached(
+                        table,
+                        funcs,
+                        live,
+                        items,
+                        &facts.element_ctors,
+                        None,
+                    )
+                }
+            });
             stats.callbacks_by_fn = cb_counts;
+            if let Some(ds) = digest_state.as_mut() {
+                ds.update_touched_local(&cb_touched, table, funcs);
+            }
             touched.extend(cb_touched);
         }
         if presence.has(ReactMemoPresence::MEMO_CACHE_ALLOC) {
-            let (kl_touched, kl_counts) =
-                keyed::memoize_keyed_lists_with_counts(table, funcs, live, items, heap, &facts);
+            let (kl_touched, kl_counts) = crate::profile::time("react_memo.keyed", || {
+                type KeyedHitPayload = (Arc<CachedReactKeyedResult>, Vec<(JsName, Interns)>);
+                let mut keyed_hit: Option<KeyedHitPayload> = None;
+                let keyed_key = if let (
+                    Some(cache),
+                    Some(ds),
+                    Some((items_d, heap_d, rcfree_d, live_d, meta_d)),
+                ) = (ram_cache, digest_state.as_mut(), shared_env_digests)
+                {
+                    let prog_eq = ds.program_react_equiv(live, table, funcs, Some(cache));
+                    let mut kh = Hasher128::new();
+                    kh.write(b"mires.react.keyed.v2\0");
+                    kh.write(&prog_eq.to_bytes());
+                    kh.write(&items_d.to_bytes());
+                    kh.write(&heap_d.to_bytes());
+                    kh.write(&rcfree_d.to_bytes());
+                    kh.write(&live_d.to_bytes());
+                    kh.write(&meta_d.to_bytes());
+                    let key = kh.finish();
+                    if let Some(entry) = cache.get_react_keyed(key) {
+                        let raw_ok = entry
+                            .touched_input_local_raw_hashes
+                            .iter()
+                            .all(|(n, &h)| ds.local_raw_of(n) == Some(h));
+                        if raw_ok {
+                            let rebuilt: Option<Vec<(JsName, Interns)>> = entry
+                                .modified_funcs
+                                .iter()
+                                .map(|(n, &(_, expected_ids))| {
+                                    let orig_ins = table.get(n)?.jir.interns()?;
+                                    let mut next_ins = orig_ins.clone();
+                                    let ids = eq_synth::ensure_synth_interns(&mut next_ins);
+                                    (ids.content_digest() == expected_ids)
+                                        .then_some((n.clone(), next_ins))
+                                })
+                                .collect();
+                            if let Some(rebuilt_ins) = rebuilt {
+                                keyed_hit = Some((entry, rebuilt_ins));
+                            }
+                        }
+                    }
+                    Some(key)
+                } else {
+                    None
+                };
+
+                if let Some((hit, rebuilt_ins)) = keyed_hit {
+                    for (name, next_ins) in rebuilt_ins {
+                        if let Some(item) = table.get_mut(&name) {
+                            item.jir.use_interns(next_ins);
+                        }
+                    }
+                    for (name, (vf, _)) in &hit.modified_funcs {
+                        funcs.insert(name.clone(), Ok((**vf).clone()));
+                    }
+                    (hit.touched.clone(), hit.owner_counts.clone())
+                } else {
+                    let (kt, kc) = keyed::memoize_keyed_lists_with_counts(
+                        table, funcs, live, items, heap, &facts,
+                    );
+                    if let (Some(cache), Some(key), Some(ds)) =
+                        (ram_cache, keyed_key, digest_state.as_ref())
+                    {
+                        let input_raws: Option<BTreeMap<JsName, Hash128>> = kt
+                            .iter()
+                            .map(|n| ds.local_raw_of(n).map(|h| (n.clone(), h)))
+                            .collect();
+                        if let Some(touched_input_local_raw_hashes) = input_raws {
+                            let mut modified_funcs = BTreeMap::new();
+                            let mut all_valid = true;
+                            for name in &kt {
+                                let (Some(Ok(vf)), Some(ins)) = (
+                                    funcs.get(name),
+                                    table.get(name).and_then(|it| it.jir.interns()),
+                                ) else {
+                                    all_valid = false;
+                                    break;
+                                };
+                                let mut probe_ins = ins.clone();
+                                let ids_hash =
+                                    eq_synth::ensure_synth_interns(&mut probe_ins).content_digest();
+                                modified_funcs
+                                    .insert(name.clone(), (Arc::new(vf.clone()), ids_hash));
+                            }
+                            if all_valid {
+                                cache.insert_react_keyed(
+                                    key,
+                                    Arc::new(CachedReactKeyedResult {
+                                        modified_funcs,
+                                        touched: kt.clone(),
+                                        owner_counts: kc.clone(),
+                                        touched_input_local_raw_hashes,
+                                    }),
+                                );
+                            }
+                        }
+                    }
+                    (kt, kc)
+                }
+            });
             stats.keyed_lists_by_fn = kl_counts;
             touched.extend(kl_touched);
             touched.extend(scopes::strip_unused_c0_anchors(table, funcs, &facts));
@@ -326,13 +926,18 @@ pub(crate) fn run_with_rcfree(
             touched.extend(scopes::strip_no_memo_markers(table, funcs, &facts));
         }
         eq_synth::wrap_module_cached_sentinels(table, funcs, &touched);
-        if presence.has(ReactMemoPresence::ISLAND_DISPATCH_MARKER) {
-            let island_out = island::run_with_report(table, funcs, live, items, &facts, &stats);
+        let has_island_dispatch = presence.has(ReactMemoPresence::ISLAND_DISPATCH_MARKER);
+        if has_island_dispatch {
+            let island_out = crate::profile::time("react_memo.island", || {
+                island::run_with_report(table, funcs, live, items, &facts, &stats)
+            });
             touched.extend(island_out.touched);
             island_report = island_out.report;
         }
         if island_report.is_none() {
-            vdom_report = Some(build_vdom_report(table, funcs, live, items, &facts, &stats));
+            let (rep, reg_callers) = build_vdom_report(table, funcs, live, items, &facts, &stats);
+            vdom_report = Some(rep);
+            report_reg_callers = reg_callers;
         }
     }
 
@@ -352,7 +957,13 @@ pub(crate) fn run_with_rcfree(
         }),
     };
 
-    ReactMemoOutcome { touched, report }
+    ReactMemoOutcome {
+        touched,
+        report,
+        has_island_dispatch: presence.has(ReactMemoPresence::ISLAND_DISPATCH_MARKER),
+        report_reg_callers,
+        extra_refs_added,
+    }
 }
 
 pub(super) fn sole_returning_direct_callee(func: &Func, interns: &Interns) -> Option<JsName> {
@@ -562,10 +1173,14 @@ fn build_vdom_report(
     items: &ItemIndex,
     facts: &analysis::ProgramReactFacts,
     stats: &ReactMemoPassStats,
-) -> ReactArtifactReport {
+) -> (ReactArtifactReport, BTreeSet<JsName>) {
     let active_live = island::compute_post_inline_live(table, funcs, live, items, facts);
-    let reg_sites =
-        island::discover_standalone_registered_components(table, funcs, &active_live, items);
+    let (reg_sites, reg_callers) = island::discover_standalone_registered_components_with_callers(
+        table,
+        funcs,
+        &active_live,
+        items,
+    );
     let reg_bodies: BTreeSet<JsName> = reg_sites.iter().map(|(body, _)| body.clone()).collect();
 
     let mut components: Vec<ReactComponentReport> = Vec::new();
@@ -699,17 +1314,20 @@ fn build_vdom_report(
         .filter(|(k, _)| active_live.contains(*k))
         .map(|(_, &v)| v)
         .sum();
-    ReactArtifactReport {
-        schema: REACT_REPORT_SCHEMA,
-        browser_dom_only: false,
-        templates_synthesized: 0,
-        custom_hooks_memoized: stats.custom_hooks_memoized,
-        callbacks_stabilized: total_callbacks,
-        zero_copy_slots: stats.zero_copy_slots,
-        scalar_states_unboxed: stats.scalar_states_unboxed,
-        plugins: Default::default(),
-        components,
-    }
+    (
+        ReactArtifactReport {
+            schema: REACT_REPORT_SCHEMA,
+            browser_dom_only: false,
+            templates_synthesized: 0,
+            custom_hooks_memoized: stats.custom_hooks_memoized,
+            callbacks_stabilized: total_callbacks,
+            zero_copy_slots: stats.zero_copy_slots,
+            scalar_states_unboxed: stats.scalar_states_unboxed,
+            plugins: Default::default(),
+            components,
+        },
+        reg_callers,
+    )
 }
 
 /// Runs zero-copy memo `HostBox` clone elision before post-repr `o_group` so shrunk memo helpers

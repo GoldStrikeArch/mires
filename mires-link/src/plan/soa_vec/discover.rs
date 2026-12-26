@@ -504,47 +504,71 @@ fn collect_noop_drop_dyn_principals<F: std::borrow::Borrow<Func>, V: ReprBodyAud
 ) -> BTreeSet<DefinitionId> {
     let mut seen_principals: BTreeSet<DefinitionId> = BTreeSet::new();
     let mut disqualified: BTreeSet<DefinitionId> = BTreeSet::new();
-    let mut upcast_edges: Vec<(DefinitionId, DefinitionId)> = Vec::new();
     let mut non_noop_supertrait_vtables: Vec<JsName> = Vec::new();
+    let mut live_items: Vec<(&JsName, &LinkItem)> = Vec::with_capacity(effective_live.len());
 
+    // Pass 1: inspect vtables first. When zero candidate principals survive (e.g. programs with
+    // no vtables or only non-noop vtables), skip scanning all live functions and statics.
     for name in effective_live {
         let Some(item) = table.get(name) else {
             return BTreeSet::new();
         };
-        match item.kind {
-            ItemKind::Alloc | ItemKind::Const | ItemKind::Import => {}
-            ItemKind::Vtable => {
-                let (Some(Body::Vtable(vb)), Some(interns)) = (item.jir.body(), item.jir.interns())
-                else {
-                    return BTreeSet::new();
-                };
-                let is_noop = match &vb.drop_in_place {
-                    None => true,
-                    Some(drop_ref) => interns
-                        .str(drop_ref.link_name)
-                        .and_then(|sym| repr_bodies.get(sym))
-                        .is_some_and(ReprBodyAudit::is_noop_drop_body),
-                };
-                if let Some(def) = vb.trait_ref {
-                    seen_principals.insert(def);
-                    if !is_noop {
-                        disqualified.insert(def);
-                        for m in &vb.methods {
-                            match m {
-                                VtableMethod::TraitVPtr(super_name) => {
-                                    let Some(s) = interns.str(*super_name) else {
-                                        return BTreeSet::new();
-                                    };
-                                    non_noop_supertrait_vtables.push(JsName::new(s.to_owned()));
-                                }
-                                VtableMethod::Method(_) | VtableMethod::Vacant => {}
+        if item.kind == ItemKind::Vtable {
+            let (Some(Body::Vtable(vb)), Some(interns)) = (item.jir.body(), item.jir.interns())
+            else {
+                return BTreeSet::new();
+            };
+            let is_noop = match &vb.drop_in_place {
+                None => true,
+                Some(drop_ref) => interns
+                    .str(drop_ref.link_name)
+                    .and_then(|sym| repr_bodies.get(sym))
+                    .is_some_and(ReprBodyAudit::is_noop_drop_body),
+            };
+            if let Some(def) = vb.trait_ref {
+                seen_principals.insert(def);
+                if !is_noop {
+                    disqualified.insert(def);
+                    for m in &vb.methods {
+                        match m {
+                            VtableMethod::TraitVPtr(super_name) => {
+                                let Some(s) = interns.str(*super_name) else {
+                                    return BTreeSet::new();
+                                };
+                                non_noop_supertrait_vtables.push(JsName::new(s.to_owned()));
                             }
+                            VtableMethod::Method(_) | VtableMethod::Vacant => {}
                         }
                     }
-                } else if !is_noop {
-                    return BTreeSet::new();
                 }
+            } else if !is_noop {
+                return BTreeSet::new();
             }
+        } else if matches!(item.kind, ItemKind::Static | ItemKind::Fn) {
+            live_items.push((name, item));
+        }
+    }
+
+    for super_vtable_name in non_noop_supertrait_vtables {
+        let Some(super_item) = table.get(&super_vtable_name) else {
+            return BTreeSet::new();
+        };
+        let Some(Body::Vtable(super_vb)) = super_item.jir.body() else {
+            return BTreeSet::new();
+        };
+        let Some(super_def) = super_vb.trait_ref else {
+            return BTreeSet::new();
+        };
+        disqualified.insert(super_def);
+    }
+
+    if seen_principals.iter().all(|def| disqualified.contains(def)) {
+        return BTreeSet::new();
+    }
+
+    let mut fn_scan_work: Vec<(&LinkItem, Option<&Func>, bool)> = Vec::new();
+    for (name, item) in live_items {
+        match item.kind {
             ItemKind::Static => {
                 let (Some(static_body), Some(interns)) = (
                     item.jir.body().and_then(Body::as_static),
@@ -564,63 +588,95 @@ fn collect_noop_drop_dyn_principals<F: std::borrow::Borrow<Func>, V: ReprBodyAud
                 }
             }
             ItemKind::Fn => {
+                let is_boundary = is_root_or_js_boundary_item(item, opts);
                 if let Some(repr_body) = repr_bodies.get(name) {
-                    if !is_root_or_js_boundary_item(item, opts)
-                        && (repr_body.is_inert_stub() || repr_body.is_noop_drop_body())
+                    if !is_boundary && (repr_body.is_inert_stub() || repr_body.is_noop_drop_body())
                     {
                         continue;
                     }
-                    let (Some(body), Some(interns)) = (item.jir.body(), item.jir.interns()) else {
+                    let Some(interns) = item.jir.interns() else {
+                        return BTreeSet::new();
+                    };
+                    let mentioned: Vec<TypeId> = if let Some(body) = item.jir.body() {
+                        body_mentioned_types(body).into_iter().collect()
+                    } else if let Some(Ok(func)) = funcs.get(name) {
+                        func_referenced_types(func.borrow()).into_iter().collect()
+                    } else {
                         return BTreeSet::new();
                     };
                     if !collect_dyn_principals_in_types(
                         &interns.types,
                         interns,
-                        body_mentioned_types(body),
+                        mentioned,
                         &mut disqualified,
                     ) {
                         return BTreeSet::new();
                     }
                     continue;
                 }
-                let (Some(Ok(func)), Some(interns)) = (funcs.get(name), item.jir.interns()) else {
-                    if let (Some(body), Some(interns)) = (item.jir.body(), item.jir.interns()) {
-                        if !collect_dyn_principals_in_types(
-                            &interns.types,
-                            interns,
-                            body_mentioned_types(body),
-                            &mut disqualified,
-                        ) {
-                            return BTreeSet::new();
-                        }
-                        continue;
-                    }
-                    return BTreeSet::new();
-                };
-                if !scan_func_for_dyn_principals(
-                    func.borrow(),
-                    interns,
-                    is_root_or_js_boundary_item(item, opts),
-                    &mut disqualified,
-                    &mut upcast_edges,
-                ) {
-                    return BTreeSet::new();
-                }
+                let func_opt = funcs
+                    .get(name)
+                    .and_then(|r| r.as_ref().ok())
+                    .map(std::borrow::Borrow::borrow);
+                fn_scan_work.push((item, func_opt, is_boundary));
             }
+            ItemKind::Alloc | ItemKind::Const | ItemKind::Import | ItemKind::Vtable => {}
         }
     }
 
-    for super_vtable_name in non_noop_supertrait_vtables {
-        let Some(super_item) = table.get(&super_vtable_name) else {
-            return BTreeSet::new();
+    let scan_one = |(item, func_opt, is_boundary): &(&LinkItem, Option<&Func>, bool),
+                    disq: &mut BTreeSet<DefinitionId>,
+                    edges: &mut Vec<(DefinitionId, DefinitionId)>|
+     -> bool {
+        let Some(interns) = item.jir.interns() else {
+            return false;
         };
-        let Some(Body::Vtable(super_vb)) = super_item.jir.body() else {
-            return BTreeSet::new();
-        };
-        let Some(super_def) = super_vb.trait_ref else {
-            return BTreeSet::new();
-        };
-        disqualified.insert(super_def);
+        if let Some(func) = *func_opt {
+            scan_func_for_dyn_principals(func, interns, *is_boundary, disq, edges)
+        } else if let Some(body) = item.jir.body() {
+            collect_dyn_principals_in_types(
+                &interns.types,
+                interns,
+                body_mentioned_types(body),
+                disq,
+            )
+        } else {
+            false
+        }
+    };
+
+    type DynPrincipalScanChunk =
+        Option<(BTreeSet<DefinitionId>, Vec<(DefinitionId, DefinitionId)>)>;
+    let mut upcast_edges: Vec<(DefinitionId, DefinitionId)> = Vec::new();
+    let workers = crate::par::num_threads();
+    if workers > 1 && fn_scan_work.len() >= 32 {
+        let n_chunks = (workers * 4).clamp(1, fn_scan_work.len());
+        let chunk_size = fn_scan_work.len().div_ceil(n_chunks);
+        let chunks: Vec<&[(&LinkItem, Option<&Func>, bool)]> =
+            fn_scan_work.chunks(chunk_size).collect();
+        let partials: Vec<DynPrincipalScanChunk> = crate::par::map(&chunks, |chunk| {
+            let mut local_disq = BTreeSet::new();
+            let mut local_edges = Vec::new();
+            for entry in *chunk {
+                if !scan_one(entry, &mut local_disq, &mut local_edges) {
+                    return None;
+                }
+            }
+            Some((local_disq, local_edges))
+        });
+        for partial in partials {
+            let Some((local_disq, local_edges)) = partial else {
+                return BTreeSet::new();
+            };
+            disqualified.extend(local_disq);
+            upcast_edges.extend(local_edges);
+        }
+    } else {
+        for entry in &fn_scan_work {
+            if !scan_one(entry, &mut disqualified, &mut upcast_edges) {
+                return BTreeSet::new();
+            }
+        }
     }
 
     loop {
@@ -902,9 +958,10 @@ pub(super) fn discover_candidates_with_pod_flat<F: std::borrow::Borrow<Func>, V:
         noop_drop_dyn_principals,
         ..CandidateSet::default()
     };
-    let mut universe_vecs: HashMap<InternsKey<'_>, HashMap<TypeId, TypeId>> = HashMap::new();
-    let mut checked_in_universe: HashSet<(InternsKey<'_>, TypeId)> = HashSet::new();
 
+    let mut universes: Vec<&Interns> = Vec::new();
+    let mut universe_idx: HashMap<InternsKey<'_>, usize> = HashMap::new();
+    let mut fn_work: Vec<(&JsName, &Func, usize)> = Vec::new();
     for name in effective_live {
         let Some(item) = table.get(name) else {
             continue;
@@ -915,84 +972,135 @@ pub(super) fn discover_candidates_with_pod_flat<F: std::borrow::Borrow<Func>, V:
         let Some(Ok(func)) = funcs.get(name) else {
             continue;
         };
-        let func: &Func = func.borrow();
         let Some(interns) = item.jir.interns() else {
             continue;
         };
         if reach::item_standard_op(item).is_some_and(|op| op_policy.is_intercepted_native_vec(op)) {
             continue;
         }
+        let u_idx = *universe_idx
+            .entry(InternsKey::of(interns))
+            .or_insert_with(|| {
+                let idx = universes.len();
+                universes.push(interns);
+                idx
+            });
+        fn_work.push((name, func.borrow(), u_idx));
+    }
+    if fn_work.is_empty() {
+        return state;
+    }
+
+    let build_vec_map = |interns: &Interns| -> HashMap<TypeId, TypeId> {
         let types = &interns.types;
-        let key = InternsKey::of(interns);
-        let vec_map = universe_vecs.entry(key).or_insert_with(|| {
-            let mut map = HashMap::new();
-            for desc in types.iter() {
-                if is_direct_global_vec_ty(types, desc.id) {
-                    if let Some(raw_elem) = global_vec_elem_ty(types, desc.id) {
-                        map.insert(desc.id, types.peeled(raw_elem));
-                    }
+        let mut map = HashMap::new();
+        for desc in types.iter() {
+            if is_direct_global_vec_ty(types, desc.id) {
+                if let Some(raw_elem) = global_vec_elem_ty(types, desc.id) {
+                    map.insert(desc.id, types.peeled(raw_elem));
                 }
             }
-            map
-        });
-        if vec_map.is_empty() {
+        }
+        map
+    };
+    let workers = crate::par::num_threads();
+    let universe_vecs: Vec<HashMap<TypeId, TypeId>> = if workers > 1 && universes.len() >= 4 {
+        crate::par::map(&universes, |&interns| build_vec_map(interns))
+    } else {
+        universes
+            .iter()
+            .map(|&interns| build_vec_map(interns))
+            .collect()
+    };
+
+    let scan_chunk = |range: std::ops::Range<usize>| -> Vec<(usize, TypeId, usize)> {
+        let mut local_seen: HashSet<(usize, TypeId)> = HashSet::new();
+        let mut found = Vec::new();
+        for fn_idx in range {
+            let (_, func, u_idx) = fn_work[fn_idx];
+            let vec_map = &universe_vecs[u_idx];
+            if vec_map.is_empty() {
+                continue;
+            }
+            for_each_func_referenced_type(func, |ty| {
+                if let Some(&elem_ty) = vec_map.get(&ty) {
+                    if local_seen.insert((u_idx, elem_ty)) {
+                        found.push((u_idx, elem_ty, fn_idx));
+                    }
+                }
+            });
+        }
+        found
+    };
+    let discovered: Vec<(usize, TypeId, usize)> = if workers > 1 && fn_work.len() >= 64 {
+        let n_chunks = (workers * 4).clamp(1, fn_work.len());
+        let chunk_size = fn_work.len().div_ceil(n_chunks);
+        let ranges: Vec<std::ops::Range<usize>> = (0..fn_work.len())
+            .step_by(chunk_size)
+            .map(|start| start..(start + chunk_size).min(fn_work.len()))
+            .collect();
+        crate::par::map(&ranges, |range| scan_chunk(range.clone()))
+            .into_iter()
+            .flatten()
+            .collect()
+    } else {
+        scan_chunk(0..fn_work.len())
+    };
+
+    let mut checked_in_universe: HashSet<(usize, TypeId)> = HashSet::new();
+    for (u_idx, elem_ty, fn_idx) in discovered {
+        let name = fn_work[fn_idx].0;
+        if state.disqualified.contains(&elem_ty) || !checked_in_universe.insert((u_idx, elem_ty)) {
             continue;
         }
-        for_each_func_referenced_type(func, |ty| {
-            let Some(&elem_ty) = vec_map.get(&ty) else {
-                return;
-            };
-            if state.disqualified.contains(&elem_ty) || !checked_in_universe.insert((key, elem_ty))
-            {
-                return;
-            }
-            match extract_candidate_shape_with_pod_flat(
-                types,
-                interns,
-                elem_ty,
-                heap,
-                pod_flat,
-                &state.noop_drop_types,
-                &state.noop_drop_dyn_principals,
-            ) {
-                Some(shape) => {
-                    if let Some(existing) = state.candidates.get(&elem_ty) {
-                        if existing != &shape {
-                            if debug {
-                                eprintln!(
-                                    "[soa] disqualify {:?} (shape mismatch in {})",
-                                    elem_ty, name
-                                );
-                            }
-                            state.disqualify(elem_ty);
-                        }
-                    } else {
+        let interns = universes[u_idx];
+        let types = &interns.types;
+        match extract_candidate_shape_with_pod_flat(
+            types,
+            interns,
+            elem_ty,
+            heap,
+            pod_flat,
+            &state.noop_drop_types,
+            &state.noop_drop_dyn_principals,
+        ) {
+            Some(shape) => {
+                if let Some(existing) = state.candidates.get(&elem_ty) {
+                    if existing != &shape {
                         if debug {
-                            let fields_dbg: Vec<String> = shape
-                                .fields
-                                .iter()
-                                .map(|f| format!("{}:{:?}", f.col_name, f.scalar))
-                                .collect();
-                            let ty_name = types
-                                .get(elem_ty)
-                                .and_then(|d| d.name)
-                                .and_then(|s| interns.str(s))
-                                .unwrap_or("<anon>");
                             eprintln!(
-                                "[soa] candidate {} ({:?}) from {} ({} cols: [{}])",
-                                ty_name,
-                                elem_ty,
-                                name,
-                                shape.fields.len(),
-                                fields_dbg.join(", ")
+                                "[soa] disqualify {:?} (shape mismatch in {})",
+                                elem_ty, name
                             );
                         }
-                        state.candidates.insert(elem_ty, shape);
+                        state.disqualify(elem_ty);
                     }
+                } else {
+                    if debug {
+                        let fields_dbg: Vec<String> = shape
+                            .fields
+                            .iter()
+                            .map(|f| format!("{}:{:?}", f.col_name, f.scalar))
+                            .collect();
+                        let ty_name = types
+                            .get(elem_ty)
+                            .and_then(|d| d.name)
+                            .and_then(|s| interns.str(s))
+                            .unwrap_or("<anon>");
+                        eprintln!(
+                            "[soa] candidate {} ({:?}) from {} ({} cols: [{}])",
+                            ty_name,
+                            elem_ty,
+                            name,
+                            shape.fields.len(),
+                            fields_dbg.join(", ")
+                        );
+                    }
+                    state.candidates.insert(elem_ty, shape);
                 }
-                None => state.disqualify(elem_ty),
             }
-        });
+            None => state.disqualify(elem_ty),
+        }
     }
 
     state
@@ -1032,6 +1140,8 @@ fn audit_static_item(
         audit_const_tree_with(
             ConstTreeAuditCx {
                 table,
+                fn_lookup: None,
+                dep_callees: None,
                 types,
                 interns,
                 candidates: &state.candidates,
@@ -1297,6 +1407,8 @@ pub(super) struct SoaAuditInputs<'a, F, V> {
     pub(super) opts: &'a Opts,
     pub(super) heap: &'a HeapPlan,
     pub(super) pod_flat: Option<&'a PodFlatPlan>,
+    pub(super) ram_cache: Option<&'a crate::link::thin_lto::stage2::post_o_cache::PostOB1MemCache>,
+    pub(super) digests: Option<&'a crate::link::thin_lto::stage2::post_o_cache::StageFnDigests>,
 }
 
 impl<F, V> Clone for SoaAuditInputs<'_, F, V> {
@@ -1897,6 +2009,8 @@ pub(super) fn audit_live_items_with_pod_flat<F: std::borrow::Borrow<Func>, V: Re
         opts,
         heap,
         pod_flat,
+        ram_cache,
+        digests,
     } = inputs;
     let debug = soa_debug();
 
@@ -2023,7 +2137,19 @@ pub(super) fn audit_live_items_with_pod_flat<F: std::borrow::Borrow<Func>, V: Re
         }
     }
 
-    audit_vtable_items(table, effective_live, &direct_ok_fns, debug, state);
+    let fn_lookup: HashMap<&str, (&Func, &Interns)> = fn_items
+        .iter()
+        .map(|&(name, func, interns, _)| (name.as_str(), (func, interns)))
+        .collect();
+
+    audit_vtable_items(
+        table,
+        inputs.funcs,
+        effective_live,
+        &direct_ok_fns,
+        debug,
+        state,
+    );
     if state.candidates.is_empty() {
         return;
     }
@@ -2043,10 +2169,6 @@ pub(super) fn audit_live_items_with_pod_flat<F: std::borrow::Borrow<Func>, V: Re
 
     let mut soa_noop_drop_fns: BTreeMap<JsName, TypeId> = BTreeMap::new();
     let mut candidate_intercepted_methods: BTreeMap<JsName, TypeId> = BTreeMap::new();
-    let fn_lookup: HashMap<&str, (&Func, &Interns)> = fn_items
-        .iter()
-        .map(|&(name, func, interns, _)| (name.as_str(), (func, interns)))
-        .collect();
     for &(name, func, interns, _) in &fn_items {
         let Some(item) = table.get(name) else {
             continue;
@@ -2124,28 +2246,158 @@ pub(super) fn audit_live_items_with_pod_flat<F: std::borrow::Borrow<Func>, V: Re
     let mut merged = SoaFuncAuditOutcome::default();
     if !to_audit.is_empty() {
         let candidates_snap = &state.candidates;
-        let audit_one = |&(name, func, interns, u_idx): &(&JsName, &Func, &Interns, usize)| {
-            SoaFuncAuditor {
-                fn_name: name,
-                func,
-                types: &interns.types,
-                interns,
-                table,
-                direct_ok_fns: &direct_ok_fns,
-                repr_opaque_ok_fns: &repr_opaque_ok_fns,
-                op_policy,
-                candidates: candidates_snap,
-                touching_types: &universe_touching[u_idx],
+        let per_fn_outcomes: Vec<SoaFuncAuditOutcome> = if let (Some(cache), Some(d)) =
+            (ram_cache, digests)
+        {
+            if !debug {
+                use crate::link::thin_lto::stage2::post_o_cache::{
+                    combine_hash, CachedDelta, CachedDepFnScan,
+                };
+                use mires_object::jir::hash::Hash128;
+                use std::sync::Arc;
+
+                let env_hash = compute_soa_fn_audit_env_digest(
+                    table,
+                    op_policy,
+                    candidates_snap,
+                    &direct_ok_fns,
+                    &repr_opaque_ok_fns,
+                );
+                let keys: Vec<Option<Hash128>> = to_audit
+                    .iter()
+                    .map(|&(name, _, _, _)| {
+                        d.exact_of(name)
+                            .map(|fh| combine_hash(b"mires.soa.fn.v1\0", fh, env_hash))
+                    })
+                    .collect();
+                let probe_keys: Vec<Hash128> = keys.iter().copied().flatten().collect();
+                let cached_hits = cache.get_soa_fn_batch(&probe_keys);
+                let mut hit_iter = cached_hits.into_iter();
+                let mut misses: Vec<(usize, Option<Hash128>)> = Vec::new();
+                for (idx, key_opt) in keys.into_iter().enumerate() {
+                    let hit = key_opt.and_then(|_| hit_iter.next().flatten());
+                    match hit {
+                        Some(CachedDelta::Empty) => {}
+                        Some(CachedDelta::NonEmpty(entry)) if entry.deps_valid(&d.exact) => {
+                            merged.merge_ref(&entry.value);
+                        }
+                        _ => misses.push((idx, key_opt)),
+                    }
+                }
+                if !misses.is_empty() {
+                    let audit_miss = |&(idx, key_opt): &(usize, Option<Hash128>)| {
+                        let (name, func, interns, u_idx) = to_audit[idx];
+                        let dep_callees = std::cell::RefCell::new(BTreeSet::new());
+                        let outcome = SoaFuncAuditor {
+                            fn_name: name,
+                            func,
+                            types: &interns.types,
+                            interns,
+                            table,
+                            fn_lookup: &fn_lookup,
+                            direct_ok_fns: &direct_ok_fns,
+                            repr_opaque_ok_fns: &repr_opaque_ok_fns,
+                            op_policy,
+                            candidates: candidates_snap,
+                            touching_types: &universe_touching[u_idx],
+                            dep_callees: Some(&dep_callees),
+                        }
+                        .audit();
+                        (key_opt, outcome, dep_callees.into_inner())
+                    };
+                    let scanned: Vec<(Option<Hash128>, SoaFuncAuditOutcome, BTreeSet<JsName>)> =
+                        if misses.len() > 16 && crate::par::num_threads() > 1 {
+                            crate::par::map(&misses, audit_miss)
+                        } else {
+                            misses.iter().map(audit_miss).collect()
+                        };
+                    let mut to_insert: Vec<(
+                        Hash128,
+                        CachedDelta<CachedDepFnScan<SoaFuncAuditOutcome>>,
+                    )> = Vec::with_capacity(scanned.len());
+                    for (key_opt, outcome, deps) in scanned {
+                        let is_empty = outcome.is_empty();
+                        if !is_empty {
+                            merged.merge_ref(&outcome);
+                        }
+                        if let Some(k) = key_opt {
+                            if is_empty && deps.is_empty() {
+                                to_insert.push((k, CachedDelta::Empty));
+                            } else {
+                                let dep_pairs: Option<Vec<(JsName, Hash128)>> = deps
+                                    .into_iter()
+                                    .map(|dn| d.exact_of(&dn).map(|dh| (dn, dh)))
+                                    .collect();
+                                if let Some(dep_callees) = dep_pairs {
+                                    to_insert.push((
+                                        k,
+                                        CachedDelta::NonEmpty(Arc::new(CachedDepFnScan {
+                                            value: outcome,
+                                            dep_callees,
+                                        })),
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                    if !to_insert.is_empty() {
+                        cache.insert_soa_fn_batch(to_insert);
+                    }
+                }
+                Vec::new()
+            } else {
+                let audit_one =
+                    |&(name, func, interns, u_idx): &(&JsName, &Func, &Interns, usize)| {
+                        SoaFuncAuditor {
+                            fn_name: name,
+                            func,
+                            types: &interns.types,
+                            interns,
+                            table,
+                            fn_lookup: &fn_lookup,
+                            direct_ok_fns: &direct_ok_fns,
+                            repr_opaque_ok_fns: &repr_opaque_ok_fns,
+                            op_policy,
+                            candidates: candidates_snap,
+                            touching_types: &universe_touching[u_idx],
+                            dep_callees: None,
+                        }
+                        .audit()
+                    };
+                if to_audit.len() > 16 {
+                    crate::par::map(&to_audit, audit_one)
+                } else {
+                    to_audit.iter().map(audit_one).collect()
+                }
             }
-            .audit()
-        };
-
-        let per_fn_outcomes: Vec<SoaFuncAuditOutcome> = if to_audit.len() > 16 {
-            crate::par::map(&to_audit, audit_one)
         } else {
-            to_audit.iter().map(audit_one).collect()
+            let audit_one = |&(name, func, interns, u_idx): &(&JsName, &Func, &Interns, usize)| {
+                SoaFuncAuditor {
+                    fn_name: name,
+                    func,
+                    types: &interns.types,
+                    interns,
+                    table,
+                    fn_lookup: &fn_lookup,
+                    direct_ok_fns: &direct_ok_fns,
+                    repr_opaque_ok_fns: &repr_opaque_ok_fns,
+                    op_policy,
+                    candidates: candidates_snap,
+                    touching_types: &universe_touching[u_idx],
+                    dep_callees: None,
+                }
+                .audit()
+            };
+            if to_audit.len() > 16 {
+                crate::par::map(&to_audit, audit_one)
+            } else {
+                to_audit.iter().map(audit_one).collect()
+            }
         };
 
+        for ty in std::mem::take(&mut merged.disqualified) {
+            state.disqualify(ty);
+        }
         for outcome in per_fn_outcomes {
             for ty in outcome.disqualified {
                 state.disqualify(ty);
@@ -2185,6 +2437,7 @@ pub(super) fn audit_live_items_with_pod_flat<F: std::borrow::Borrow<Func>, V: Re
         &skipped_by_owner,
         &universe_touching,
         table,
+        &fn_lookup,
         &direct_ok_fns,
         &repr_opaque_ok_fns,
         op_policy,
@@ -2192,6 +2445,134 @@ pub(super) fn audit_live_items_with_pod_flat<F: std::borrow::Borrow<Func>, V: Re
         &mut merged,
     );
     resolve_blocked_zero_niche_columns(&merged, debug, state);
+}
+
+fn hash_soa_aggregate(h: &mut mires_object::jir::hash::Hasher128, agg: &SoaAggregate) {
+    h.write(&agg.ty.0.to_le_bytes());
+    match agg.kind {
+        SoaAggregateKind::Struct => h.write(&[0]),
+        SoaAggregateKind::Tuple { total_fields } => {
+            h.write(&[1]);
+            h.write(&(total_fields as u64).to_le_bytes());
+        }
+    }
+    h.write(&(agg.children.len() as u64).to_le_bytes());
+    for child in &agg.children {
+        h.write(&child.field_idx.to_le_bytes());
+        match &child.key {
+            SoaFieldKey::TuplePos(p) => {
+                h.write(&[0]);
+                h.write(&p.to_le_bytes());
+            }
+            SoaFieldKey::StructProp(s) => {
+                h.write(&[1]);
+                h.write(&(s.len() as u64).to_le_bytes());
+                h.write(s.as_bytes());
+            }
+        }
+        h.write(&child.ty.0.to_le_bytes());
+        match &child.kind {
+            SoaChildKind::Leaf { col_idx } => {
+                h.write(&[0]);
+                h.write(&col_idx.as_u32().to_le_bytes());
+            }
+            SoaChildKind::Nested(sub) => {
+                h.write(&[1]);
+                hash_soa_aggregate(h, sub);
+            }
+        }
+    }
+}
+
+fn compute_soa_fn_audit_env_digest(
+    table: &BTreeMap<JsName, LinkItem>,
+    op_policy: InterceptedOpPolicy,
+    candidates: &BTreeMap<TypeId, CandidateShape>,
+    direct_ok_fns: &HashSet<&str>,
+    repr_opaque_ok_fns: &HashMap<&str, BTreeSet<TypeId>>,
+) -> mires_object::jir::hash::Hash128 {
+    use mires_object::jir::hash::Hasher128;
+
+    let mut h = Hasher128::new();
+    h.write(b"mires.soa.fn_env.v1\0");
+    h.write(&[
+        u8::from(op_policy.typed_heap()),
+        u8::from(op_policy.native_string()),
+        u8::from(op_policy.native_vec()),
+        u8::from(op_policy.fat_str()),
+        u8::from(op_policy.rc_alloc_slice()),
+        u8::from(op_policy.skip_fast_str_hooks()),
+    ]);
+    h.write(&(candidates.len() as u64).to_le_bytes());
+    for (&ty, shape) in candidates {
+        h.write(&ty.0.to_le_bytes());
+        h.write(&shape.elem_ty.0.to_le_bytes());
+        h.write(&shape.elem_size.get().to_le_bytes());
+        hash_soa_aggregate(&mut h, &shape.root);
+        h.write(&(shape.fields.len() as u64).to_le_bytes());
+        for f in &shape.fields {
+            h.write(&(f.field_path.len() as u64).to_le_bytes());
+            for &fi in &f.field_path {
+                h.write(&fi.to_le_bytes());
+            }
+            h.write(&f.ty.0.to_le_bytes());
+            h.write(&[
+                f.scalar as u8,
+                u8::from(f.is_heap_smi_u32),
+                u8::from(f.null_zeroed),
+            ]);
+            match f.non_zero_zeroed {
+                Some(v) => {
+                    h.write(&[1]);
+                    h.write(&v.to_le_bytes());
+                }
+                None => h.write(&[0]),
+            }
+        }
+    }
+    let mut sorted_direct: Vec<&str> = direct_ok_fns.iter().copied().collect();
+    sorted_direct.sort_unstable();
+    h.write(&(sorted_direct.len() as u64).to_le_bytes());
+    for s in sorted_direct {
+        h.write(&(s.len() as u64).to_le_bytes());
+        h.write(s.as_bytes());
+    }
+    let mut sorted_opaque: Vec<(&str, &BTreeSet<TypeId>)> =
+        repr_opaque_ok_fns.iter().map(|(&k, v)| (k, v)).collect();
+    sorted_opaque.sort_unstable_by_key(|(k, _)| *k);
+    h.write(&(sorted_opaque.len() as u64).to_le_bytes());
+    for (k, set) in sorted_opaque {
+        h.write(&(k.len() as u64).to_le_bytes());
+        h.write(k.as_bytes());
+        h.write(&(set.len() as u64).to_le_bytes());
+        for &ty in set {
+            h.write(&ty.0.to_le_bytes());
+        }
+    }
+    // Hash any `table` items with intercepted native-vec `StandardOperation`s whose metadata
+    // `audit_const_tree_with_arrays` inspects directly from `table`.
+    for (name, item) in table {
+        if reach::item_standard_op(item).is_some_and(|op| {
+            op_policy.is_intercepted_native_vec(op) || is_soa_intercepted_vec_method_op(op)
+        }) {
+            h.write(&[1]);
+            h.write(&(name.as_str().len() as u64).to_le_bytes());
+            h.write(name.as_str().as_bytes());
+            if let Some(body) = item.jir.body() {
+                let mut tys: Vec<TypeId> = body_mentioned_types(body).into_iter().collect();
+                tys.sort_unstable();
+                tys.dedup();
+                h.write(&[1]);
+                h.write(&(tys.len() as u64).to_le_bytes());
+                for ty in tys {
+                    h.write(&ty.0.to_le_bytes());
+                }
+            } else {
+                h.write(&[0]);
+            }
+        }
+    }
+    h.finish()
 }
 
 #[expect(
@@ -2202,6 +2583,7 @@ fn audit_disqualified_owner_fallbacks(
     skipped_by_owner: &[(&JsName, &Func, &Interns, usize, TypeId)],
     universe_touching: &[HashSet<TypeId>],
     table: &BTreeMap<JsName, LinkItem>,
+    fn_lookup: &HashMap<&str, (&Func, &Interns)>,
     direct_ok_fns: &HashSet<&str>,
     repr_opaque_ok_fns: &HashMap<&str, BTreeSet<TypeId>>,
     op_policy: InterceptedOpPolicy,
@@ -2232,11 +2614,13 @@ fn audit_disqualified_owner_fallbacks(
                 types: &interns.types,
                 interns,
                 table,
+                fn_lookup,
                 direct_ok_fns,
                 repr_opaque_ok_fns,
                 op_policy,
                 candidates: &state.candidates,
                 touching_types: &universe_touching[u_idx],
+                dep_callees: None,
             }
             .audit();
             newly_disqualified.extend(outcome.disqualified);
@@ -2318,8 +2702,9 @@ fn resolve_blocked_zero_niche_columns(
     }
 }
 
-fn audit_vtable_items(
+fn audit_vtable_items<F: std::borrow::Borrow<Func>>(
     table: &BTreeMap<JsName, LinkItem>,
+    funcs: &BTreeMap<JsName, Result<F, Decline>>,
     effective_live: &BTreeSet<JsName>,
     direct_ok_fns: &HashSet<&str>,
     debug: bool,
@@ -2379,23 +2764,36 @@ fn audit_vtable_items(
                 return true;
             }
             if let Some(target_item) = table.get(target_str) {
-                if let (Some(tbody), Some(tinterns)) =
-                    (target_item.jir.body(), target_item.jir.interns())
-                {
-                    let mut bad = BTreeSet::new();
-                    for mty in body_mentioned_types(tbody) {
-                        collect_any_soa_mentions(&tinterns.types, mty, &state.candidates, &mut bad);
-                    }
-                    collect_any_soa_mentions(types, vb.concrete, &state.candidates, &mut bad);
-                    for t in bad {
-                        if debug {
-                            eprintln!(
-                                "[soa] disqualify {t:?} (non-audited vtable {slot_desc} {target_str} in {name})"
+                if let Some(tinterns) = target_item.jir.interns() {
+                    let target_tys: Option<Vec<TypeId>> =
+                        if let Some(tbody) = target_item.jir.body() {
+                            Some(body_mentioned_types(tbody).into_iter().collect())
+                        } else if let Some(Ok(tfunc)) = funcs.get(target_str) {
+                            Some(func_referenced_types(tfunc.borrow()).into_iter().collect())
+                        } else {
+                            None
+                        };
+                    if let Some(target_tys) = target_tys {
+                        let mut bad = BTreeSet::new();
+                        for mty in target_tys {
+                            collect_any_soa_mentions(
+                                &tinterns.types,
+                                mty,
+                                &state.candidates,
+                                &mut bad,
                             );
                         }
-                        to_disqualify.insert(t);
+                        collect_any_soa_mentions(types, vb.concrete, &state.candidates, &mut bad);
+                        for t in bad {
+                            if debug {
+                                eprintln!(
+                                    "[soa] disqualify {t:?} (non-audited vtable {slot_desc} {target_str} in {name})"
+                                );
+                            }
+                            to_disqualify.insert(t);
+                        }
+                        return true;
                     }
-                    return true;
                 }
             }
             false

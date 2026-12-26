@@ -21,6 +21,7 @@ use crate::analysis::heap::{
     global_vec_elem_ty, is_global_vec_ty, is_unsafe_cell_descriptor,
     ty_effectively_needs_drop_for_heap, HeapPlan,
 };
+use crate::analysis::intrinsic::IntrinsicTable;
 use crate::item::{ItemKind, JsName, LinkItem};
 use crate::jir::decline::Decline;
 use crate::jir::interns::{Interns, StrId};
@@ -29,11 +30,12 @@ use crate::jir::repr::{
     VerifiedFunc,
 };
 use crate::jir::semantic::{
-    BodySemantic, CallSemantic, ConstTree, DropGlue, StandardOperation, TypeId,
+    BodySemantic, CallSemantic, ConstTree, DropGlue, HostPayload, StandardOperation, TypeId,
 };
 use crate::jir::types::{AdtKind, RepresentationCandidate, TypeKind, TypeTable};
 use crate::lower::js::host::ItemIndex;
 use crate::opt::memo_slots::{call_host_intrinsic, is_memo_cache_alloc};
+use crate::ptr_key::InternsKey;
 
 use super::callbacks::static_str_of;
 use super::common::{
@@ -47,7 +49,7 @@ use super::mutable_box::{
     analyze_mutable_boxes_program, BoxReadCheckCtx, MutableBoxAnalysis, MutableBoxProgramFacts,
 };
 use super::purity::{
-    check_local_host_args_readonly, check_local_render_pure_with_host,
+    check_local_host_args_readonly, check_local_render_pure_with_host_and_intrinsics,
     check_returns_fresh_host_obj, HostPurityFacts, LocalPurityInfo, ParamHostMask,
 };
 
@@ -145,7 +147,8 @@ pub(super) enum BoxRefReadSummary {
 }
 
 /// Whole-program React SSA facts computed once over `live` functions.
-pub(super) struct ProgramReactFacts {
+#[derive(Clone, Debug)]
+pub(crate) struct ProgramReactFacts {
     pub(super) graph: Callgraph,
     pub(super) c0_anchors: BTreeMap<JsName, C0Anchor>,
     pub(super) no_memo_fns: BTreeSet<JsName>,
@@ -173,6 +176,12 @@ pub(super) struct ProgramReactFacts {
     pub(super) boxref_field_reads: BTreeMap<JsName, BoxRefReadSummary>,
     pub(super) committed_rcfree: BTreeSet<TypeId>,
     pub(super) mutable_box: MutableBoxProgramFacts,
+}
+
+impl ProgramReactFacts {
+    pub(crate) fn approx_bytes(&self) -> usize {
+        32 * 1024 + self.graph.callees.len().saturating_mul(256)
+    }
 }
 
 /// Intra-function reactivity and structural metadata for a component or custom hook.
@@ -456,8 +465,9 @@ struct ElementCtorQuery<'a> {
 
 fn discover_element_ctor_helpers(q: &ElementCtorQuery<'_>) -> BTreeMap<JsName, ElementCtorHelper> {
     let mut ctors: BTreeMap<JsName, ElementCtorHelper> = BTreeMap::new();
-    for _ in 0..4 {
-        let mut changed = false;
+    let mut prev_added: BTreeSet<JsName> = BTreeSet::new();
+    for round in 0..4 {
+        let mut newly_added: BTreeSet<JsName> = BTreeSet::new();
         for name in q.live {
             if ctors.contains_key(name)
                 || q.graph.recursive(name)
@@ -472,14 +482,43 @@ fn discover_element_ctor_helpers(q: &ElementCtorQuery<'_>) -> BTreeMap<JsName, E
             else {
                 continue;
             };
+            let may_match = if round == 0 {
+                func.blocks.iter().any(|blk| {
+                    blk.all_ops().any(|op| {
+                        call_host_intrinsic(op, interns) == Some(HostIntrinsic::ObjLit)
+                            || matches!(
+                                &op.kind,
+                                OpKind::Call { semantic, .. }
+                                    if matches!(semantic.host_payload(), Some(HostPayload::Extern(_)))
+                            )
+                    })
+                })
+            } else {
+                func.blocks.iter().any(|blk| {
+                    blk.all_ops().any(|op| {
+                        matches!(
+                            &op.kind,
+                            OpKind::Call {
+                                callee: RCallee::Direct { link_name, .. },
+                                semantic: CallSemantic::Ordinary,
+                                ..
+                            } if interns.str(*link_name).is_some_and(|s| prev_added.contains(s))
+                        )
+                    })
+                })
+            };
+            if !may_match {
+                continue;
+            }
             if let Some(summary) = try_summarize_element_ctor_helper(func, interns, &ctors) {
                 ctors.insert(name.clone(), summary);
-                changed = true;
+                newly_added.insert(name.clone());
             }
         }
-        if !changed {
+        if newly_added.is_empty() {
             break;
         }
+        prev_added = newly_added;
     }
     ctors
 }
@@ -498,16 +537,23 @@ fn collect_boxref_field_read_summaries(
             }
         }
     }
-    let mut boxref_field_reads: BTreeMap<JsName, BoxRefReadSummary> = BTreeMap::new();
-    for name in boxref_candidates {
-        let (Some(Ok(func)), Some(&interns)) = (funcs.get(&name), interns_map.get(&name)) else {
-            continue;
+    let candidates: Vec<JsName> = boxref_candidates.into_iter().collect();
+    let compute_one = |name: &JsName| {
+        let (Some(Ok(func)), Some(&interns)) = (funcs.get(name), interns_map.get(name)) else {
+            return None;
         };
         let summary =
             compute_boxref_read_summary_interproc(func, interns, funcs, interns_map, arg_mut_pure);
-        boxref_field_reads.insert(name, summary);
+        Some((name.clone(), summary))
+    };
+    if candidates.len() >= 8 && crate::par::num_threads() > 1 {
+        crate::par::map(&candidates, compute_one)
+            .into_iter()
+            .flatten()
+            .collect()
+    } else {
+        candidates.iter().filter_map(compute_one).collect()
     }
-    boxref_field_reads
 }
 
 pub(super) fn ty_needs_effective_drop(
@@ -936,30 +982,57 @@ fn collect_direct_program_facts(
     let mut direct_reads_cap: BTreeSet<JsName> = BTreeSet::new();
     let mut direct_throw_host: BTreeSet<JsName> = BTreeSet::new();
 
-    for name in live {
-        let (Some(Ok(func)), Some(&interns)) = (funcs.get(name), interns_map.get(name)) else {
-            continue;
-        };
+    let live_fns: Vec<(&JsName, &Func, &Interns)> = live
+        .iter()
+        .filter_map(|name| {
+            let (Some(Ok(func)), Some(&interns)) = (funcs.get(name), interns_map.get(name)) else {
+                return None;
+            };
+            Some((name, func.as_func(), interns))
+        })
+        .collect();
+
+    for &(name, func, interns) in &live_fns {
         if super::common::is_pure_no_memo_marker_fn(func, interns) {
             no_memo_marker_wrappers.insert(name.clone());
         }
     }
 
-    for name in live {
-        let (Some(Ok(func)), Some(&interns)) = (funcs.get(name), interns_map.get(name)) else {
-            continue;
-        };
-        let du = build_defs_and_uses(func);
-        let doms = Dominators::of(func);
-        let in_loop = blocks_in_loops(func);
-        let mut is_no_memo = false;
-        let mut calls_h = false;
-        let mut makes_jsx = false;
-        let mut reads_cap = false;
-        let mut throws_host = false;
+    #[derive(Clone, Copy, Default)]
+    struct DirectFactFlags(u8);
+
+    impl DirectFactFlags {
+        const IS_NO_MEMO: u8 = 1 << 0;
+        const NONZERO: u8 = 1 << 1;
+        const CALLS_HOOK: u8 = 1 << 2;
+        const MAKES_JSX: u8 = 1 << 3;
+        const READS_CAP: u8 = 1 << 4;
+        const THROWS_HOST: u8 = 1 << 5;
+
+        #[inline]
+        const fn has(self, bit: u8) -> bool {
+            (self.0 & bit) != 0
+        }
+
+        #[inline]
+        fn set(&mut self, bit: u8) {
+            self.0 |= bit;
+        }
+    }
+
+    struct PerFuncDirectFacts {
+        c0: Option<C0Anchor>,
+        flags: DirectFactFlags,
+    }
+
+    let scanned = crate::par::map(&live_fns, |&(name, func, interns)| {
+        let mut flags = DirectFactFlags::default();
+        let mut has_objlit_10 = false;
+        let mut has_memo_cache_alloc = false;
+
         for block in &func.blocks {
             for op in block.all_ops() {
-                if !is_no_memo
+                if !flags.has(DirectFactFlags::IS_NO_MEMO)
                     && (super::common::is_no_memo_marker_op(func, op, interns)
                         || super::common::is_no_memo_marker_wrapper_call(
                             func,
@@ -968,47 +1041,88 @@ fn collect_direct_program_facts(
                             &no_memo_marker_wrappers,
                         ))
                 {
-                    is_no_memo = true;
+                    flags.set(DirectFactFlags::IS_NO_MEMO);
                 }
-                if !calls_h && super::common::is_direct_react_hook_call(op, interns) {
-                    calls_h = true;
-                }
-                if !makes_jsx
-                    && (is_jsx_element_creation_call(op, interns)
-                        || match_react_element_objlit(op, func, interns, &du.defs).is_some())
+                if !flags.has(DirectFactFlags::CALLS_HOOK)
+                    && super::common::is_direct_react_hook_call(op, interns)
                 {
-                    makes_jsx = true;
+                    flags.set(DirectFactFlags::CALLS_HOOK);
                 }
-                if !reads_cap && op_directly_reads_capacity(op, func, interns) {
-                    reads_cap = true;
+                if !flags.has(DirectFactFlags::MAKES_JSX)
+                    && is_jsx_element_creation_call(op, interns)
+                {
+                    flags.set(DirectFactFlags::MAKES_JSX);
                 }
-                if !throws_host && call_host_intrinsic(op, interns) == Some(HostIntrinsic::Throw) {
-                    throws_host = true;
+                if !has_objlit_10
+                    && matches!(&op.kind, OpKind::Call { args, .. } if args.len() == 10)
+                    && call_host_intrinsic(op, interns) == Some(HostIntrinsic::ObjLit)
+                {
+                    has_objlit_10 = true;
+                }
+                if !has_memo_cache_alloc && is_memo_cache_alloc(op, interns).is_some() {
+                    has_memo_cache_alloc = true;
+                }
+                if !flags.has(DirectFactFlags::READS_CAP)
+                    && op_directly_reads_capacity(op, func, interns)
+                {
+                    flags.set(DirectFactFlags::READS_CAP);
+                }
+                if !flags.has(DirectFactFlags::THROWS_HOST)
+                    && call_host_intrinsic(op, interns) == Some(HostIntrinsic::Throw)
+                {
+                    flags.set(DirectFactFlags::THROWS_HOST);
                 }
             }
         }
-        if is_no_memo {
+
+        let needs_objlit_check = !flags.has(DirectFactFlags::MAKES_JSX) && has_objlit_10;
+        let du = (needs_objlit_check || has_memo_cache_alloc).then(|| build_defs_and_uses(func));
+        if needs_objlit_check {
+            let du_ref = du.as_ref().expect("built when needs_objlit_check");
+            'objlit: for block in &func.blocks {
+                for op in block.all_ops() {
+                    if match_react_element_objlit(op, func, interns, &du_ref.defs).is_some() {
+                        flags.set(DirectFactFlags::MAKES_JSX);
+                        break 'objlit;
+                    }
+                }
+            }
+        }
+        let c0 = if has_memo_cache_alloc {
+            let du_ref = du.as_ref().expect("built when has_memo_cache_alloc");
+            let doms = Dominators::of(func);
+            let in_loop = blocks_in_loops(func);
+            let (c0, nonzero) = inspect_memo_cache_anchors(func, interns, du_ref, &doms, &in_loop);
+            if nonzero {
+                flags.set(DirectFactFlags::NONZERO);
+            }
+            c0
+        } else {
+            None
+        };
+
+        (name, PerFuncDirectFacts { c0, flags })
+    });
+
+    for (name, facts) in scanned {
+        if facts.flags.has(DirectFactFlags::IS_NO_MEMO) {
             no_memo_fns.insert(name.clone());
+        } else if let Some(anchor) = facts.c0 {
+            c0_anchors.insert(name.clone(), anchor);
         }
-        let (c0, nonzero) = inspect_memo_cache_anchors(func, interns, &du, &doms, &in_loop);
-        if !is_no_memo {
-            if let Some(anchor) = c0 {
-                c0_anchors.insert(name.clone(), anchor);
-            }
-        }
-        if nonzero {
+        if facts.flags.has(DirectFactFlags::NONZERO) {
             has_nonzero_cache.insert(name.clone());
         }
-        if calls_h {
+        if facts.flags.has(DirectFactFlags::CALLS_HOOK) {
             direct_hook.insert(name.clone());
         }
-        if makes_jsx {
+        if facts.flags.has(DirectFactFlags::MAKES_JSX) {
             direct_jsx.insert(name.clone());
         }
-        if reads_cap {
+        if facts.flags.has(DirectFactFlags::READS_CAP) {
             direct_reads_cap.insert(name.clone());
         }
-        if throws_host {
+        if facts.flags.has(DirectFactFlags::THROWS_HOST) {
             direct_throw_host.insert(name.clone());
         }
     }
@@ -1033,18 +1147,31 @@ fn collect_sync_and_boxref_callees(
     live: &BTreeSet<JsName>,
     items: &ItemIndex,
 ) -> (BTreeMap<JsName, Vec<JsName>>, BTreeMap<JsName, Vec<JsName>>) {
-    let mut sync_callees: BTreeMap<JsName, Vec<JsName>> = BTreeMap::new();
-    let mut extra_callees: BTreeMap<JsName, Vec<JsName>> = BTreeMap::new();
-    for name in live {
-        let (Some(Ok(func)), Some(&interns)) = (funcs.get(name), interns_map.get(name)) else {
-            continue;
-        };
-        let doms = Dominators::of(func);
+    let live_fns: Vec<(&JsName, &Func, &Interns)> = live
+        .iter()
+        .filter_map(|name| {
+            let (Some(Ok(func)), Some(&interns)) = (funcs.get(name), interns_map.get(name)) else {
+                return None;
+            };
+            Some((name, func.as_func(), interns))
+        })
+        .collect();
+    let scanned = crate::par::map(&live_fns, |&(name, func, interns)| {
+        let has_call = func
+            .blocks
+            .iter()
+            .any(|b| b.all_ops().any(|op| matches!(op.kind, OpKind::Call { .. })));
+        if !has_call {
+            return (name, Vec::new(), Vec::new());
+        }
+        let doms = (func.blocks.len() > 1).then(|| Dominators::of(func));
         let mut sync_c = Vec::new();
         let mut extra = Vec::new();
         for (bi, block) in func.blocks.iter_enumerated() {
-            if !doms.is_reachable(bi) {
-                continue;
+            if let Some(d) = doms.as_ref() {
+                if !d.is_reachable(bi) {
+                    continue;
+                }
             }
             for op in block.all_ops() {
                 let sync_intr = call_host_intrinsic(op, interns);
@@ -1078,6 +1205,11 @@ fn collect_sync_and_boxref_callees(
                 }
             }
         }
+        (name, sync_c, extra)
+    });
+    let mut sync_callees: BTreeMap<JsName, Vec<JsName>> = BTreeMap::new();
+    let mut extra_callees: BTreeMap<JsName, Vec<JsName>> = BTreeMap::new();
+    for (name, sync_c, extra) in scanned {
         if !sync_c.is_empty() {
             sync_callees.insert(name.clone(), sync_c);
         }
@@ -1186,11 +1318,16 @@ fn compute_must_call_react_hook(
     must_call_react_hook
 }
 
-fn classify_local_render_purity(
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal per-function render-purity classifier threads shared intrinsic tables and host facts"
+)]
+fn classify_one_local_render_purity(
+    name: &JsName,
     table: &BTreeMap<JsName, LinkItem>,
     funcs: &BTreeMap<JsName, Result<VerifiedFunc<PreAbi>, Decline>>,
     interns_map: &BTreeMap<JsName, &Interns>,
-    live: &BTreeSet<JsName>,
+    intrinsic_tables: &BTreeMap<InternsKey<'_>, IntrinsicTable>,
     items: &ItemIndex,
     excluded: (
         &BTreeSet<JsName>,
@@ -1198,70 +1335,92 @@ fn classify_local_render_purity(
         &BTreeSet<JsName>,
     ),
     host_facts: HostPurityFacts<'_>,
-) -> BTreeMap<JsName, LocalPurityInfo> {
+) -> Option<LocalPurityInfo> {
     let (calls_react_hook, c0_anchors, has_nonzero_cache) = excluded;
-    let mut local_pure: BTreeMap<JsName, LocalPurityInfo> = BTreeMap::new();
-    for name in live {
-        if calls_react_hook.contains(name)
-            || c0_anchors.contains_key(name)
-            || has_nonzero_cache.contains(name)
-        {
-            continue;
-        }
-        let (Some(Ok(func)), Some(&interns)) = (funcs.get(name), interns_map.get(name)) else {
-            continue;
-        };
-        // Compiler-synthesized JS<->Rust value marshaling helpers (`mires.export.fromjs.v1` /
-        // `mires.export.tojs.v1`) carry a dummy `abort` MIR body that is replaced during JS
-        // lowering; they are pure value conversions over their input without external side effects.
-        let body_semantic = table
-            .get(name)
-            .and_then(|it| it.jir.body())
-            .and_then(|b| b.semantic());
-        if matches!(body_semantic, Some(BodySemantic::JsMarshalFromJs)) {
-            let nontrivial = !is_cacheable_result_ty(&interns.types, func.sig.result);
-            local_pure.insert(
-                name.clone(),
-                LocalPurityInfo {
-                    callees: Vec::new(),
-                    nontrivial,
-                    takes_mut_input: false,
-                    mutated_host_params: ParamHostMask::default(),
-                },
-            );
-            continue;
-        }
-        if matches!(body_semantic, Some(BodySemantic::JsMarshalToJs)) {
-            let input_freeze = func.sig.arguments.first().is_some_and(|&arg_ty| {
-                let pointee = match interns.types.get(arg_ty).map(|d| &d.kind) {
-                    Some(TypeKind::Reference {
-                        pointee,
-                        mutable: false,
-                    }) => *pointee,
-                    _ => arg_ty,
-                };
-                is_deeply_freeze_for_memo_elision(&interns.types, pointee, MAX_EQ_DEPTH)
+    if calls_react_hook.contains(name)
+        || c0_anchors.contains_key(name)
+        || has_nonzero_cache.contains(name)
+    {
+        return None;
+    }
+    let (Some(Ok(func)), Some(&interns)) = (funcs.get(name), interns_map.get(name)) else {
+        return None;
+    };
+    // Compiler-synthesized JS<->Rust value marshaling helpers (`mires.export.fromjs.v1` /
+    // `mires.export.tojs.v1`) carry a dummy `abort` MIR body that is replaced during JS
+    // lowering; they are pure value conversions over their input without external side effects.
+    let body_semantic = table
+        .get(name)
+        .and_then(|it| it.jir.body())
+        .and_then(|b| b.semantic());
+    if matches!(body_semantic, Some(BodySemantic::JsMarshalFromJs)) {
+        let nontrivial = !is_cacheable_result_ty(&interns.types, func.sig.result);
+        return Some(LocalPurityInfo {
+            callees: Vec::new(),
+            nontrivial,
+            takes_mut_input: false,
+            mutated_host_params: ParamHostMask::default(),
+        });
+    }
+    if matches!(body_semantic, Some(BodySemantic::JsMarshalToJs)) {
+        let input_freeze = func.sig.arguments.first().is_some_and(|&arg_ty| {
+            let pointee = match interns.types.get(arg_ty).map(|d| &d.kind) {
+                Some(TypeKind::Reference {
+                    pointee,
+                    mutable: false,
+                }) => *pointee,
+                _ => arg_ty,
+            };
+            is_deeply_freeze_for_memo_elision(&interns.types, pointee, MAX_EQ_DEPTH)
+        });
+        if input_freeze {
+            return Some(LocalPurityInfo {
+                callees: Vec::new(),
+                nontrivial: true,
+                takes_mut_input: false,
+                mutated_host_params: ParamHostMask::default(),
             });
-            if input_freeze {
-                local_pure.insert(
-                    name.clone(),
-                    LocalPurityInfo {
-                        callees: Vec::new(),
-                        nontrivial: true,
-                        takes_mut_input: false,
-                        mutated_host_params: ParamHostMask::default(),
-                    },
-                );
-                continue;
-            }
-        }
-        if let Some(info) =
-            check_local_render_pure_with_host(func, interns, items, funcs, host_facts)
-        {
-            local_pure.insert(name.clone(), info);
         }
     }
-    local_pure
+    let intr_table = intrinsic_tables.get(&InternsKey::of(interns));
+    check_local_render_pure_with_host_and_intrinsics(
+        func, interns, intr_table, items, funcs, host_facts,
+    )
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal batch render-purity classifier threads shared intrinsic tables and host facts"
+)]
+fn classify_local_render_purity(
+    table: &BTreeMap<JsName, LinkItem>,
+    funcs: &BTreeMap<JsName, Result<VerifiedFunc<PreAbi>, Decline>>,
+    interns_map: &BTreeMap<JsName, &Interns>,
+    intrinsic_tables: &BTreeMap<InternsKey<'_>, IntrinsicTable>,
+    targets: &[&JsName],
+    items: &ItemIndex,
+    excluded: (
+        &BTreeSet<JsName>,
+        &BTreeMap<JsName, C0Anchor>,
+        &BTreeSet<JsName>,
+    ),
+    host_facts: HostPurityFacts<'_>,
+) -> Vec<(JsName, Option<LocalPurityInfo>)> {
+    crate::par::map(targets, |&name| {
+        (
+            name.clone(),
+            classify_one_local_render_purity(
+                name,
+                table,
+                funcs,
+                interns_map,
+                intrinsic_tables,
+                items,
+                excluded,
+                host_facts,
+            ),
+        )
+    })
 }
 
 fn propagate_render_purity(
@@ -1321,6 +1480,275 @@ fn propagate_render_purity(
     }
 }
 
+fn compute_react_host_env_digest(
+    table: &BTreeMap<JsName, LinkItem>,
+    funcs: &BTreeMap<JsName, Result<VerifiedFunc<PreAbi>, Decline>>,
+    items: &ItemIndex,
+    returns_fresh_host_obj: &BTreeSet<JsName>,
+    host_param_mutators: &BTreeMap<JsName, ParamHostMask>,
+    heap: Option<&HeapPlan>,
+    committed_rcfree: &BTreeSet<TypeId>,
+) -> mires_object::jir::hash::Hash128 {
+    use crate::link::thin_lto::stage2::post_o_cache::hash_item_index;
+    use mires_object::jir::hash::Hasher128;
+
+    let mut h = Hasher128::new();
+    h.write(b"mires.react.host_env.v1\0");
+    hash_item_index(&mut h, items);
+    match heap {
+        Some(hp) => {
+            h.write(&[1]);
+            h.write(&hp.content_digest().to_bytes());
+        }
+        None => h.write(&[0]),
+    }
+    h.write(&(committed_rcfree.len() as u64).to_le_bytes());
+    for &ty in committed_rcfree {
+        h.write(&ty.0.to_le_bytes());
+    }
+    h.write(&(returns_fresh_host_obj.len() as u64).to_le_bytes());
+    for name in returns_fresh_host_obj {
+        h.write(&(name.as_str().len() as u64).to_le_bytes());
+        h.write(name.as_str().as_bytes());
+    }
+    h.write(&(host_param_mutators.len() as u64).to_le_bytes());
+    for (name, mask) in host_param_mutators {
+        h.write(&(name.as_str().len() as u64).to_le_bytes());
+        h.write(name.as_str().as_bytes());
+        h.write(&mask.val.to_le_bytes());
+        h.write(&mask.deref1.to_le_bytes());
+    }
+    h.write(&(funcs.len() as u64).to_le_bytes());
+    for (name, res) in funcs {
+        h.write(&(name.as_str().len() as u64).to_le_bytes());
+        h.write(name.as_str().as_bytes());
+        let is_empty_ret = res.as_ref().is_ok_and(|f| {
+            f.blocks.len() == 1
+                && f.blocks[RBlockId(0)].op_count() == 0
+                && matches!(f.blocks[RBlockId(0)].term, RTerm::Return(None))
+        });
+        h.write(&[u8::from(res.is_ok()), u8::from(is_empty_ret)]);
+    }
+    h.write(&(table.len() as u64).to_le_bytes());
+    for (name, item) in table {
+        h.write(&(name.as_str().len() as u64).to_le_bytes());
+        h.write(name.as_str().as_bytes());
+        h.write(&(item.crate_name.len() as u64).to_le_bytes());
+        h.write(item.crate_name.as_bytes());
+        h.write(&(item.debug_path.len() as u64).to_le_bytes());
+        h.write(item.debug_path.as_bytes());
+    }
+    h.finish()
+}
+
+/// Solves the 3-round render-purity / `host_param_mutators` fixpoint using reverse-callgraph
+/// dirty tracking so rounds 2–3 only re-classify callers of newly added `host_param_mutators`.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal fixpoint driver threading immutable whole-program analysis tables and optional daemon cache"
+)]
+fn solve_render_purity_fixpoint(
+    graph: &Callgraph,
+    table: &BTreeMap<JsName, LinkItem>,
+    funcs: &BTreeMap<JsName, Result<VerifiedFunc<PreAbi>, Decline>>,
+    interns_map: &BTreeMap<JsName, &Interns>,
+    intrinsic_tables: &BTreeMap<InternsKey<'_>, IntrinsicTable>,
+    live: &BTreeSet<JsName>,
+    items: &ItemIndex,
+    excluded: (
+        &BTreeSet<JsName>,
+        &BTreeMap<JsName, C0Anchor>,
+        &BTreeSet<JsName>,
+    ),
+    returns_fresh_host_obj: &BTreeSet<JsName>,
+    heap: Option<&HeapPlan>,
+    committed_rcfree: &BTreeSet<TypeId>,
+    ram_cache: Option<&crate::link::thin_lto::stage2::post_o_cache::PostOB1MemCache>,
+    digests: Option<&crate::link::thin_lto::stage2::post_o_cache::StageFnDigests>,
+    dirty_fns: &BTreeSet<JsName>,
+) -> (RenderPuritySets, BTreeMap<JsName, ParamHostMask>) {
+    let mut reverse_callers: BTreeMap<&JsName, Vec<&JsName>> = BTreeMap::new();
+    for (caller, callees) in &graph.callees {
+        for callee in callees {
+            reverse_callers.entry(callee).or_default().push(caller);
+        }
+    }
+    let mut host_param_mutators: BTreeMap<JsName, ParamHostMask> = BTreeMap::new();
+    let mut local_pure: BTreeMap<JsName, LocalPurityInfo> = BTreeMap::new();
+    let mut purity_sets = RenderPuritySets {
+        arg_mut_pure: BTreeSet::new(),
+        render_pure: BTreeSet::new(),
+        nontrivial_fn: BTreeSet::new(),
+    };
+    let mut dirty_targets: Option<BTreeSet<JsName>> = None;
+    for round in 0..3 {
+        let host_facts = HostPurityFacts {
+            returns_fresh_host_obj: Some(returns_fresh_host_obj),
+            host_param_mutators: (!host_param_mutators.is_empty()).then_some(&host_param_mutators),
+            heap,
+            committed_rcfree: (!committed_rcfree.is_empty()).then_some(committed_rcfree),
+            table: Some(table),
+        };
+        let targets: Vec<&JsName> = match &dirty_targets {
+            None => live.iter().collect(),
+            Some(dirty) => dirty.iter().collect(),
+        };
+        if !targets.is_empty() {
+            if round == 0 {
+                if let (Some(cache), Some(d)) = (ram_cache, digests) {
+                    use crate::link::thin_lto::stage2::post_o_cache::{
+                        combine_hash, CachedReactPurityFnScan,
+                    };
+                    use mires_object::jir::hash::Hash128;
+
+                    let (calls_react_hook, c0_anchors, has_nonzero_cache) = excluded;
+                    let env_hash = compute_react_host_env_digest(
+                        table,
+                        funcs,
+                        items,
+                        returns_fresh_host_obj,
+                        &host_param_mutators,
+                        heap,
+                        committed_rcfree,
+                    );
+                    let eligible: Vec<&JsName> = targets
+                        .iter()
+                        .copied()
+                        .filter(|name| {
+                            !calls_react_hook.contains(*name)
+                                && !c0_anchors.contains_key(*name)
+                                && !has_nonzero_cache.contains(*name)
+                                && funcs.get(*name).is_some_and(Result::is_ok)
+                                && interns_map.contains_key(*name)
+                        })
+                        .collect();
+                    let keys: Vec<Option<Hash128>> = eligible
+                        .iter()
+                        .map(|&name| {
+                            (!dirty_fns.contains(name))
+                                .then(|| d.exact_of(name))
+                                .flatten()
+                                .map(|fh| {
+                                    combine_hash(b"mires.react.analysis_rp.fn.v1\0", fh, env_hash)
+                                })
+                        })
+                        .collect();
+                    let probe_keys: Vec<Hash128> = keys.iter().copied().flatten().collect();
+                    let cached_hits = cache.get_react_purity_fn_batch(&probe_keys);
+                    let mut hit_iter = cached_hits.into_iter();
+                    let mut misses: Vec<(&JsName, Option<Hash128>)> = Vec::new();
+                    for (&name, key_opt) in eligible.iter().zip(keys) {
+                        let hit = key_opt.and_then(|_| hit_iter.next().flatten());
+                        if let Some(entry) = hit {
+                            if let Some(info) = entry.render {
+                                local_pure.insert(name.clone(), info);
+                            }
+                        } else {
+                            misses.push((name, key_opt));
+                        }
+                    }
+                    if !misses.is_empty() {
+                        let miss_names: Vec<&JsName> = misses.iter().map(|&(n, _)| n).collect();
+                        let updated = classify_local_render_purity(
+                            table,
+                            funcs,
+                            interns_map,
+                            intrinsic_tables,
+                            &miss_names,
+                            items,
+                            excluded,
+                            host_facts,
+                        );
+                        let mut to_insert: Vec<(Hash128, CachedReactPurityFnScan)> = Vec::new();
+                        for ((_, key_opt), (name, info_opt)) in misses.into_iter().zip(updated) {
+                            if let Some(k) = key_opt {
+                                to_insert.push((
+                                    k,
+                                    CachedReactPurityFnScan {
+                                        render: info_opt.clone(),
+                                        clone_callees: None,
+                                    },
+                                ));
+                            }
+                            if let Some(info) = info_opt {
+                                local_pure.insert(name, info);
+                            }
+                        }
+                        if !to_insert.is_empty() {
+                            cache.insert_react_purity_fn_batch(to_insert);
+                        }
+                    }
+                } else {
+                    let updated = classify_local_render_purity(
+                        table,
+                        funcs,
+                        interns_map,
+                        intrinsic_tables,
+                        &targets,
+                        items,
+                        excluded,
+                        host_facts,
+                    );
+                    for (name, info_opt) in updated {
+                        if let Some(info) = info_opt {
+                            local_pure.insert(name, info);
+                        } else {
+                            local_pure.remove(&name);
+                        }
+                    }
+                }
+            } else {
+                let updated = classify_local_render_purity(
+                    table,
+                    funcs,
+                    interns_map,
+                    intrinsic_tables,
+                    &targets,
+                    items,
+                    excluded,
+                    host_facts,
+                );
+                for (name, info_opt) in updated {
+                    if let Some(info) = info_opt {
+                        local_pure.insert(name, info);
+                    } else {
+                        local_pure.remove(&name);
+                    }
+                }
+            }
+        }
+        purity_sets = propagate_render_purity(graph, &local_pure);
+        let mut newly_changed: Vec<JsName> = Vec::new();
+        for (name, info) in &local_pure {
+            if !info.mutated_host_params.is_empty()
+                && info
+                    .callees
+                    .iter()
+                    .all(|c| purity_sets.arg_mut_pure.contains(c))
+                && host_param_mutators.get(name) != Some(&info.mutated_host_params)
+            {
+                host_param_mutators.insert(name.clone(), info.mutated_host_params);
+                newly_changed.push(name.clone());
+            }
+        }
+        if newly_changed.is_empty() {
+            break;
+        }
+        let mut next_dirty: BTreeSet<JsName> = BTreeSet::new();
+        for callee in &newly_changed {
+            if let Some(callers) = reverse_callers.get(callee) {
+                for &caller in callers {
+                    if live.contains(caller) {
+                        next_dirty.insert(caller.clone());
+                    }
+                }
+            }
+        }
+        dirty_targets = Some(next_dirty);
+    }
+    (purity_sets, host_param_mutators)
+}
+
 /// Computes whole-program React SSA facts over `live` functions.
 #[cfg_attr(
     not(test),
@@ -1342,6 +1770,13 @@ pub(super) fn analyze_program(
 /// Computes whole-program React SSA facts over `live` functions, consulting `heap` and committed
 /// `rcfree` types so effectively no-op drops (including `NativeBody`-replaced `rcfree` drop glues)
 /// do not falsely disqualify pure helpers.
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "convenience wrapper without prebuilt callgraph retained for unit tests"
+    )
+)]
 pub(super) fn analyze_program_with_rcfree(
     table: &BTreeMap<JsName, LinkItem>,
     funcs: &BTreeMap<JsName, Result<VerifiedFunc<PreAbi>, Decline>>,
@@ -1350,6 +1785,60 @@ pub(super) fn analyze_program_with_rcfree(
     heap: Option<&HeapPlan>,
     committed_rcfree: &BTreeSet<TypeId>,
 ) -> ProgramReactFacts {
+    analyze_program_with_rcfree_and_graph(table, funcs, live, items, heap, committed_rcfree, None)
+}
+
+/// Like [`analyze_program_with_rcfree`], reusing a prebuilt [`Callgraph`] when supplied.
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "convenience wrapper without daemon RAM cache retained for unit tests"
+    )
+)]
+pub(super) fn analyze_program_with_rcfree_and_graph(
+    table: &BTreeMap<JsName, LinkItem>,
+    funcs: &BTreeMap<JsName, Result<VerifiedFunc<PreAbi>, Decline>>,
+    live: &BTreeSet<JsName>,
+    items: &ItemIndex,
+    heap: Option<&HeapPlan>,
+    committed_rcfree: &BTreeSet<TypeId>,
+    shared_graph: Option<Callgraph>,
+) -> ProgramReactFacts {
+    let empty_dirty = BTreeSet::new();
+    analyze_program_with_rcfree_graph_and_cache(
+        table,
+        funcs,
+        live,
+        items,
+        heap,
+        committed_rcfree,
+        shared_graph,
+        None,
+        None,
+        &empty_dirty,
+    )
+}
+
+/// Like [`analyze_program_with_rcfree_and_graph`], reusing per-function purity and host-RO scan
+/// caches from `ram_cache` for functions not modified by earlier `react_memo` sub-passes.
+#[expect(
+    clippy::too_many_arguments,
+    clippy::too_many_lines,
+    reason = "whole-program React analyzer threads tables, callgraph, rcfree set, optional daemon cache, and dirty set"
+)]
+pub(super) fn analyze_program_with_rcfree_graph_and_cache(
+    table: &BTreeMap<JsName, LinkItem>,
+    funcs: &BTreeMap<JsName, Result<VerifiedFunc<PreAbi>, Decline>>,
+    live: &BTreeSet<JsName>,
+    items: &ItemIndex,
+    heap: Option<&HeapPlan>,
+    committed_rcfree: &BTreeSet<TypeId>,
+    shared_graph: Option<Callgraph>,
+    ram_cache: Option<&crate::link::thin_lto::stage2::post_o_cache::PostOB1MemCache>,
+    digests: Option<&crate::link::thin_lto::stage2::post_o_cache::StageFnDigests>,
+    dirty_fns: &BTreeSet<JsName>,
+) -> ProgramReactFacts {
     let interns_map: BTreeMap<JsName, &Interns> = live
         .iter()
         .filter_map(|name| {
@@ -1357,7 +1846,13 @@ pub(super) fn analyze_program_with_rcfree(
             Some((name.clone(), interns))
         })
         .collect();
-    let graph = callgraph::build(funcs, &interns_map);
+    let mut intrinsic_tables: BTreeMap<InternsKey<'_>, IntrinsicTable> = BTreeMap::new();
+    for &interns in interns_map.values() {
+        intrinsic_tables
+            .entry(InternsKey::of(interns))
+            .or_insert_with(|| IntrinsicTable::from_interns(interns));
+    }
+    let graph = shared_graph.unwrap_or_else(|| callgraph::build(funcs, &interns_map));
 
     // 1. Discover `c(0)` anchors, `c(N>0)` caches, direct React hook callers, direct JSX creators,
     //    and direct capacity observers.
@@ -1443,47 +1938,22 @@ pub(super) fn analyze_program_with_rcfree(
     //    &children)`) stay excluded from `arg_mut_pure` / `render_pure` / `host_args_readonly` so
     //    their call sites always record host mutations, while callers passing strictly frame-local
     //    host objects/borrows can still qualify as pure via `host_param_mutators`.
-    let mut host_param_mutators: BTreeMap<JsName, ParamHostMask> = BTreeMap::new();
-    let mut purity_sets = RenderPuritySets {
-        arg_mut_pure: BTreeSet::new(),
-        render_pure: BTreeSet::new(),
-        nontrivial_fn: BTreeSet::new(),
-    };
-    for _ in 0..3 {
-        let host_facts = HostPurityFacts {
-            returns_fresh_host_obj: Some(&returns_fresh_host_obj),
-            host_param_mutators: (!host_param_mutators.is_empty()).then_some(&host_param_mutators),
-            heap,
-            committed_rcfree: (!committed_rcfree.is_empty()).then_some(committed_rcfree),
-            table: Some(table),
-        };
-        let local_pure = classify_local_render_purity(
-            table,
-            funcs,
-            &interns_map,
-            live,
-            items,
-            (&calls_react_hook, &c0_anchors, &has_nonzero_cache),
-            host_facts,
-        );
-        purity_sets = propagate_render_purity(&graph, &local_pure);
-        let mut grew = false;
-        for (name, info) in &local_pure {
-            if !info.mutated_host_params.is_empty()
-                && info
-                    .callees
-                    .iter()
-                    .all(|c| purity_sets.arg_mut_pure.contains(c))
-                && host_param_mutators.get(name) != Some(&info.mutated_host_params)
-            {
-                host_param_mutators.insert(name.clone(), info.mutated_host_params);
-                grew = true;
-            }
-        }
-        if !grew {
-            break;
-        }
-    }
+    let (purity_sets, host_param_mutators) = solve_render_purity_fixpoint(
+        &graph,
+        table,
+        funcs,
+        &interns_map,
+        &intrinsic_tables,
+        live,
+        items,
+        (&calls_react_hook, &c0_anchors, &has_nonzero_cache),
+        &returns_fresh_host_obj,
+        heap,
+        committed_rcfree,
+        ram_cache,
+        digests,
+        dirty_fns,
+    );
     let RenderPuritySets {
         arg_mut_pure,
         render_pure,
@@ -1501,6 +1971,7 @@ pub(super) fn analyze_program_with_rcfree(
         table: Some(table),
     };
     let mut local_host_ro: BTreeMap<JsName, Vec<JsName>> = BTreeMap::new();
+    let mut host_ro_candidates: Vec<&JsName> = Vec::new();
     for name in live {
         if arg_mut_pure.contains(name) {
             local_host_ro.insert(name.clone(), Vec::new());
@@ -1517,13 +1988,101 @@ pub(super) fn analyze_program_with_rcfree(
             local_host_ro.insert(name.clone(), Vec::new());
             continue;
         }
-        let (Some(Ok(func)), Some(&interns)) = (funcs.get(name), interns_map.get(name)) else {
-            continue;
-        };
-        if let Some(callees) =
-            check_local_host_args_readonly(func, interns, items, funcs, host_facts)
-        {
-            local_host_ro.insert(name.clone(), callees);
+        if funcs.get(name).is_some_and(Result::is_ok) && interns_map.contains_key(name) {
+            host_ro_candidates.push(name);
+        }
+    }
+    if !host_ro_candidates.is_empty() {
+        if let (Some(cache), Some(d)) = (ram_cache, digests) {
+            use crate::link::thin_lto::stage2::post_o_cache::{
+                combine_hash, CachedReactHostRoFnScan,
+            };
+            use mires_object::jir::hash::Hash128;
+
+            let env_hash = compute_react_host_env_digest(
+                table,
+                funcs,
+                items,
+                &returns_fresh_host_obj,
+                &host_param_mutators,
+                heap,
+                committed_rcfree,
+            );
+            let keys: Vec<Option<Hash128>> = host_ro_candidates
+                .iter()
+                .map(|&name| {
+                    (!dirty_fns.contains(name))
+                        .then(|| d.exact_of(name))
+                        .flatten()
+                        .map(|fh| combine_hash(b"mires.react.host_ro.fn.v1\0", fh, env_hash))
+                })
+                .collect();
+            let probe_keys: Vec<Hash128> = keys.iter().copied().flatten().collect();
+            let cached_hits = cache.get_react_host_ro_fn_batch(&probe_keys);
+            let mut hit_iter = cached_hits.into_iter();
+            let mut misses: Vec<(&JsName, Option<Hash128>)> = Vec::new();
+            for (&name, key_opt) in host_ro_candidates.iter().zip(keys) {
+                let hit = key_opt.and_then(|_| hit_iter.next().flatten());
+                if let Some(entry) = hit {
+                    if let Some(callees) = entry.callees {
+                        local_host_ro.insert(name.clone(), callees);
+                    }
+                } else {
+                    misses.push((name, key_opt));
+                }
+            }
+            if !misses.is_empty() {
+                let scan_one = |&(name, key_opt): &(&JsName, Option<Hash128>)| {
+                    let (Some(Ok(func)), Some(&interns)) = (funcs.get(name), interns_map.get(name))
+                    else {
+                        return (name.clone(), key_opt, None);
+                    };
+                    (
+                        name.clone(),
+                        key_opt,
+                        check_local_host_args_readonly(func, interns, items, funcs, host_facts),
+                    )
+                };
+                let scanned: Vec<(JsName, Option<Hash128>, Option<Vec<JsName>>)> =
+                    if misses.len() > 16 && crate::par::num_threads() > 1 {
+                        crate::par::map(&misses, scan_one)
+                    } else {
+                        misses.iter().map(scan_one).collect()
+                    };
+                let mut to_insert: Vec<(Hash128, CachedReactHostRoFnScan)> = Vec::new();
+                for (name, key_opt, callees_opt) in scanned {
+                    if let Some(k) = key_opt {
+                        to_insert.push((
+                            k,
+                            CachedReactHostRoFnScan {
+                                callees: callees_opt.clone(),
+                            },
+                        ));
+                    }
+                    if let Some(callees) = callees_opt {
+                        local_host_ro.insert(name, callees);
+                    }
+                }
+                if !to_insert.is_empty() {
+                    cache.insert_react_host_ro_fn_batch(to_insert);
+                }
+            }
+        } else {
+            let local_host_ro_results = crate::par::map(&host_ro_candidates, |&name| {
+                let (Some(Ok(func)), Some(&interns)) = (funcs.get(name), interns_map.get(name))
+                else {
+                    return (name, None);
+                };
+                (
+                    name,
+                    check_local_host_args_readonly(func, interns, items, funcs, host_facts),
+                )
+            });
+            for (name, callees_opt) in local_host_ro_results {
+                if let Some(callees) = callees_opt {
+                    local_host_ro.insert(name.clone(), callees);
+                }
+            }
         }
     }
     let mut host_args_readonly: BTreeSet<JsName> = arg_mut_pure.clone();
@@ -1641,19 +2200,40 @@ fn collect_trivial_once_wrappers(
     interns_map: &BTreeMap<JsName, &Interns>,
     live: &BTreeSet<JsName>,
 ) -> BTreeSet<JsName> {
-    let mut trivial_once_wrappers = BTreeSet::new();
-    for name in live {
-        let (Some(Ok(func)), Some(&interns)) = (funcs.get(name), interns_map.get(name)) else {
-            continue;
-        };
-        if func_is_trivial_once_or_init_wrapper(func, interns) {
-            trivial_once_wrappers.insert(name.clone());
-        }
+    let live_fns: Vec<(&JsName, &Func, &Interns)> = live
+        .iter()
+        .filter_map(|name| {
+            let (Some(Ok(func)), Some(&interns)) = (funcs.get(name), interns_map.get(name)) else {
+                return None;
+            };
+            Some((name, func.as_func(), interns))
+        })
+        .collect();
+    let check_one = |&(name, func, interns): &(&JsName, &Func, &Interns)| {
+        func_is_trivial_once_or_init_wrapper(func, interns).then(|| name.clone())
+    };
+    if live_fns.len() >= 16 && crate::par::num_threads() > 1 {
+        crate::par::map(&live_fns, check_one)
+            .into_iter()
+            .flatten()
+            .collect()
+    } else {
+        live_fns.iter().filter_map(check_one).collect()
     }
-    trivial_once_wrappers
 }
 
 fn func_is_trivial_once_or_init_wrapper(func: &Func, interns: &Interns) -> bool {
+    let has_once_or_init = func.blocks.iter().any(|blk| {
+        blk.all_ops().any(|op| {
+            matches!(
+                call_host_intrinsic(op, interns),
+                Some(HostIntrinsic::Once | HostIntrinsic::Init)
+            )
+        })
+    });
+    if !has_once_or_init {
+        return false;
+    }
     let doms = Dominators::of(func);
     let in_loop = blocks_in_loops(func);
     let mut saw_once_or_init = false;

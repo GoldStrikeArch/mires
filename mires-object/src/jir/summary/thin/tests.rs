@@ -2278,3 +2278,587 @@ fn str_prov_sink_negative_non_str_ptrs_and_identity_transmutes() {
         },
     ));
 }
+
+#[test]
+fn canonical_type_and_origin_hashes_round_trip_and_ignore_cgu_numbering() {
+    use std::collections::{BTreeMap, BTreeSet};
+
+    use crate::item::{write_object, ItemKind, JirItem, JsItem, JsItemPayload, JsName, Linkage};
+    use crate::jir::origin::{Origin, OriginId, OriginKind, OriginTable, SourceFact};
+    use crate::jir::types::{
+        ExportFieldDefault, ExportFieldPolicy, ExportSchema, SigAbi, SigDescriptor, VariantIdx,
+    };
+
+    const NODE_TY: TypeId = TypeId(200);
+    const PTR_NODE_TY: TypeId = TypeId(201);
+    const FN_PTR_TY: TypeId = TypeId(202);
+
+    let build_cgu = |extra_padding: bool| {
+        let mut interns = Interns::new();
+        if extra_padding {
+            // Shift every CGU-local StrId, SigId, SourceFactId, and unrelated TypeId.
+            for idx in 0..7 {
+                interns.intern_str(&format!("unrelated_cgu_padding_str_{idx}"));
+            }
+            let bogus_file = interns.intern_str("unrelated.rs");
+            interns.intern_source_fact(SourceFact {
+                file: bogus_file,
+                line: 999,
+                col: 1,
+            });
+            interns.intern_sig(SigDescriptor {
+                inputs: vec![U8],
+                output: U8,
+                abi: SigAbi::C,
+                track_caller: true,
+                unwind: true,
+            });
+            interns.intern_type(base_desc(TypeId(999), TypeKind::Bool, 1));
+        }
+
+        interns.intern_type(base_desc(
+            I32,
+            TypeKind::Integer {
+                signed: true,
+                width: IntWidth::W32,
+            },
+            4,
+        ));
+        let node_name = interns.intern_str("Node");
+        let val_name = interns.intern_str("val");
+        let next_name = interns.intern_str("next");
+        let renamed_val = interns.intern_str("wireVal");
+        interns.intern_type(base_desc(
+            NODE_TY,
+            TypeKind::Adt {
+                def: def(200),
+                args: Vec::new(),
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: node_name,
+                    fields: IndexVec::from(vec![
+                        FieldDescriptor {
+                            key: FieldKey::Name(val_name),
+                            ty: I32,
+                            offset: 0,
+                        },
+                        FieldDescriptor {
+                            key: FieldKey::Name(next_name),
+                            ty: PTR_NODE_TY,
+                            offset: 4,
+                        },
+                    ]),
+                    meta: StructMeta::default(),
+                },
+            },
+            8,
+        ));
+        interns.intern_type(base_desc(
+            PTR_NODE_TY,
+            TypeKind::RawPointer {
+                pointee: NODE_TY,
+                mutable: false,
+            },
+            4,
+        ));
+        let sig_id = interns.intern_sig(SigDescriptor {
+            inputs: vec![PTR_NODE_TY],
+            output: I32,
+            abi: SigAbi::Rust,
+            track_caller: false,
+            unwind: false,
+        });
+        interns.intern_type(base_desc(FN_PTR_TY, TypeKind::FnPtr { sig: sig_id }, 4));
+        let schema = ExportSchema::try_new(
+            Vec::new(),
+            vec![(
+                VariantIdx(0),
+                FieldIdx(0),
+                ExportFieldPolicy::Wire {
+                    rename: Some(renamed_val),
+                    default: ExportFieldDefault::Required,
+                    skip_if_none: false,
+                },
+            )],
+        )
+        .expect("valid schema");
+        interns.export_schemas.insert(NODE_TY, schema);
+
+        let file_id = interns.intern_str("src/node.rs");
+        let fact_fn = interns.intern_source_fact(SourceFact {
+            file: file_id,
+            line: 12,
+            col: 5,
+        });
+        let arg_local = interns.intern_str("cb");
+        let item_path = interns.intern_str("demo::use_node");
+
+        let body = mk_fn(
+            BodySemantic::Ordinary,
+            vec![FN_PTR_TY],
+            I32,
+            InlineHint::None,
+            Vec::new(),
+            vec![BasicBlock {
+                cleanup: false,
+                statements: vec![Statement {
+                    kind: StatementKind::Assign {
+                        destination: place(0, I32),
+                        value: Rvalue::Use(const_i32(42)),
+                    },
+                }],
+                terminator: Terminator::Return,
+            }],
+        );
+        let origins = OriginTable {
+            origins: IndexVec::from(vec![
+                Origin {
+                    kind: OriginKind::Statement,
+                    source: Some(fact_fn),
+                    local_name: None,
+                    inline_stack: Vec::new(),
+                },
+                Origin {
+                    kind: OriginKind::Local,
+                    source: None,
+                    local_name: None,
+                    inline_stack: Vec::new(),
+                },
+                Origin {
+                    kind: OriginKind::Argument,
+                    source: Some(fact_fn),
+                    local_name: Some(arg_local),
+                    inline_stack: Vec::new(),
+                },
+            ]),
+            statements: vec![OriginId(0)],
+            terminators: IndexVec::from(vec![OriginId(0)]),
+            locals: IndexVec::from(vec![OriginId(1), OriginId(2)]),
+            item_path,
+            root: Some(fact_fn),
+        };
+
+        let mut items = Vec::new();
+        if extra_padding {
+            // Extra item pushed before target shifts S4 origin blob byte offset.
+            let pad_path = interns.intern_str("demo::pad");
+            let pad_body = mk_fn(
+                BodySemantic::Ordinary,
+                Vec::new(),
+                I32,
+                InlineHint::None,
+                Vec::new(),
+                vec![BasicBlock {
+                    cleanup: false,
+                    statements: Vec::new(),
+                    terminator: Terminator::Return,
+                }],
+            );
+            items.push(JsItem::new_jir(
+                JsName::new("pad_item".to_owned()),
+                ItemKind::Fn,
+                BTreeSet::new(),
+                Vec::new(),
+                Linkage::internal(),
+                "demo::pad".to_owned(),
+                JsItemPayload::encoded(JirItem {
+                    body: pad_body,
+                    origins: OriginTable::empty(pad_path),
+                }),
+            ));
+        }
+        items.push(JsItem::new_jir(
+            JsName::new("use_node".to_owned()),
+            ItemKind::Fn,
+            BTreeSet::new(),
+            Vec::new(),
+            Linkage::internal(),
+            "demo::use_node".to_owned(),
+            JsItemPayload::encoded(JirItem { body, origins }),
+        ));
+        let bytes = write_object(
+            &items,
+            "demo",
+            &crate::item::ObjectIdentity::default(),
+            interns,
+            &BTreeMap::new(),
+        );
+        let raw = crate::object::read(&bytes)
+            .expect("read object")
+            .expect("mires object");
+        raw.records
+            .into_iter()
+            .find(|r| r.summary.key.link_name.as_str() == "use_node")
+            .expect("target record")
+            .summary
+    };
+
+    let sum_a = build_cgu(false);
+    let sum_b = build_cgu(true);
+    let thin_a = sum_a.thin().expect("thin summary A");
+    let thin_b = sum_b.thin().expect("thin summary B");
+
+    assert!(thin_a.has_canonical_hashes());
+    assert_ne!(thin_a.types_hash, Hash128::default());
+    assert_ne!(thin_a.origin_locals_hash, Hash128::default());
+    assert_ne!(thin_a.origin_full_hash, Hash128::default());
+    assert_ne!(
+        sum_a.origin_blob().map(|b| b.offset),
+        sum_b.origin_blob().map(|b| b.offset),
+        "S4 origin byte offset must differ between CGU A and CGU B"
+    );
+    assert_eq!(thin_a.types_hash, thin_b.types_hash);
+    assert_eq!(thin_a.origin_locals_hash, thin_b.origin_locals_hash);
+    assert_eq!(thin_a.origin_full_hash, thin_b.origin_full_hash);
+
+    // Postcard round-trip preserves all three canonical hashes and flags.
+    let encoded = postcard::to_allocvec(thin_a).expect("encode ThinSummary");
+    let decoded: ThinSummary = postcard::from_bytes(&encoded).expect("decode ThinSummary");
+    assert_eq!(&decoded, thin_a);
+}
+
+#[test]
+fn canonical_hashes_track_type_schema_sig_and_origin_mutations() {
+    use crate::jir::origin::{Origin, OriginId, OriginKind, OriginTable, SourceFact};
+    use crate::jir::types::{
+        ExportFieldDefault, ExportFieldPolicy, ExportSchema, SigAbi, SigDescriptor, VariantIdx,
+    };
+
+    const S_TY: TypeId = TypeId(210);
+    const FP_TY: TypeId = TypeId(211);
+
+    let make = |field_name: &str,
+                size: u64,
+                wire_rename: &str,
+                sig_unwind: bool,
+                local_name: &str,
+                line: u32| {
+        let mut interns = Interns::new();
+        interns.intern_type(base_desc(
+            I32,
+            TypeKind::Integer {
+                signed: true,
+                width: IntWidth::W32,
+            },
+            4,
+        ));
+        let s_name = interns.intern_str("Boxed");
+        let f_name = interns.intern_str(field_name);
+        let r_name = interns.intern_str(wire_rename);
+        interns.intern_type(base_desc(
+            S_TY,
+            TypeKind::Adt {
+                def: def(210),
+                args: Vec::new(),
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: s_name,
+                    fields: IndexVec::from(vec![FieldDescriptor {
+                        key: FieldKey::Name(f_name),
+                        ty: I32,
+                        offset: 0,
+                    }]),
+                    meta: StructMeta::default(),
+                },
+            },
+            size,
+        ));
+        let sig_id = interns.intern_sig(SigDescriptor {
+            inputs: vec![S_TY],
+            output: I32,
+            abi: SigAbi::Rust,
+            track_caller: false,
+            unwind: sig_unwind,
+        });
+        interns.intern_type(base_desc(FP_TY, TypeKind::FnPtr { sig: sig_id }, 4));
+        interns.export_schemas.insert(
+            S_TY,
+            ExportSchema::try_new(
+                Vec::new(),
+                vec![(
+                    VariantIdx(0),
+                    FieldIdx(0),
+                    ExportFieldPolicy::Wire {
+                        rename: Some(r_name),
+                        default: ExportFieldDefault::Required,
+                        skip_if_none: false,
+                    },
+                )],
+            )
+            .expect("valid schema"),
+        );
+
+        let file = interns.intern_str("src/lib.rs");
+        let fact = interns.intern_source_fact(SourceFact { file, line, col: 1 });
+        let lname = interns.intern_str(local_name);
+        let item_path = interns.intern_str("demo::f");
+        let body = mk_fn(
+            BodySemantic::Ordinary,
+            vec![FP_TY],
+            I32,
+            InlineHint::None,
+            Vec::new(),
+            vec![BasicBlock {
+                cleanup: false,
+                statements: Vec::new(),
+                terminator: Terminator::Return,
+            }],
+        );
+        let origins = OriginTable {
+            origins: IndexVec::from(vec![
+                Origin {
+                    kind: OriginKind::Local,
+                    source: Some(fact),
+                    local_name: None,
+                    inline_stack: Vec::new(),
+                },
+                Origin {
+                    kind: OriginKind::Argument,
+                    source: Some(fact),
+                    local_name: Some(lname),
+                    inline_stack: Vec::new(),
+                },
+            ]),
+            statements: Vec::new(),
+            terminators: IndexVec::from(vec![OriginId(0)]),
+            locals: IndexVec::from(vec![OriginId(0), OriginId(1)]),
+            item_path,
+            root: Some(fact),
+        };
+        ThinSummary::of_with_origins(&body, Some(&origins), &interns)
+    };
+
+    let base = make("x", 4, "wireX", false, "arg_a", 10);
+    let field_diff = make("y", 4, "wireX", false, "arg_a", 10);
+    let layout_diff = make("x", 8, "wireX", false, "arg_a", 10);
+    let schema_diff = make("x", 4, "wireY", false, "arg_a", 10);
+    let sig_diff = make("x", 4, "wireX", true, "arg_a", 10);
+    let line_diff = make("x", 4, "wireX", false, "arg_a", 42);
+    let local_diff = make("x", 4, "wireX", false, "arg_b", 10);
+
+    assert_ne!(base.types_hash, field_diff.types_hash);
+    assert_ne!(base.types_hash, layout_diff.types_hash);
+    assert_ne!(base.types_hash, schema_diff.types_hash);
+    assert_ne!(base.types_hash, sig_diff.types_hash);
+
+    // Line-only shift mutates `origin_full_hash` while keeping `origin_locals_hash` stable.
+    assert_eq!(base.types_hash, line_diff.types_hash);
+    assert_eq!(base.origin_locals_hash, line_diff.origin_locals_hash);
+    assert_ne!(base.origin_full_hash, line_diff.origin_full_hash);
+
+    // Local rename mutates both `origin_locals_hash` and `origin_full_hash`.
+    assert_eq!(base.types_hash, local_diff.types_hash);
+    assert_ne!(base.origin_locals_hash, local_diff.origin_locals_hash);
+    assert_ne!(base.origin_full_hash, local_diff.origin_full_hash);
+
+    // Omitting `OriginTable` yields zero origin hashes and non-zero `types_hash`.
+    let interns = test_interns();
+    let plain_body = mk_fn(
+        BodySemantic::Ordinary,
+        vec![I32],
+        I32,
+        InlineHint::None,
+        Vec::new(),
+        vec![BasicBlock {
+            cleanup: false,
+            statements: Vec::new(),
+            terminator: Terminator::Return,
+        }],
+    );
+    let no_origins = ThinSummary::of(&plain_body, &interns);
+    assert_ne!(no_origins.types_hash, Hash128::default());
+    assert_eq!(no_origins.origin_locals_hash, Hash128::default());
+    assert_eq!(no_origins.origin_full_hash, Hash128::default());
+}
+
+#[test]
+fn may_read_origin_spans_tracks_zombies_casts_and_untracked_spans() {
+    use crate::jir::origin::SourceFact;
+    use crate::jir::semantic::AssertMessage;
+
+    let mut interns = test_interns();
+    let file = interns.intern_str("src/main.rs");
+    let site = interns.intern_source_fact(SourceFact {
+        file,
+        line: 5,
+        col: 1,
+    });
+    let caller_loc_name = interns.intern_str("caller_location");
+    let block_bytes = interns.intern_bytes(b"return 1;");
+
+    // 1. Plain arithmetic function -> false.
+    let plain = mk_fn(
+        BodySemantic::Ordinary,
+        vec![I32],
+        I32,
+        InlineHint::None,
+        Vec::new(),
+        vec![BasicBlock {
+            cleanup: false,
+            statements: vec![Statement {
+                kind: StatementKind::Assign {
+                    destination: place(0, I32),
+                    value: Rvalue::Use(copy(1, I32)),
+                },
+            }],
+            terminator: Terminator::Return,
+        }],
+    );
+    assert!(!ThinSummary::of_with_origins(&plain, None, &interns)
+        .flags
+        .contains(ThinFlags::MAY_READ_ORIGIN_SPANS));
+    // Producer zombie metadata -> true.
+    let mut cache = TypeDescHashCache::new();
+    assert!(
+        ThinSummary::of_with_origins_cached(&plain, None, &interns, true, &mut cache)
+            .flags
+            .contains(ThinFlags::MAY_READ_ORIGIN_SPANS)
+    );
+
+    // 2. Tracked `CallerLocation::Site` assert -> false; untracked `CallerLocation::None` -> true.
+    let assert_fn = |track_caller: CallerLocation| {
+        mk_fn(
+            BodySemantic::Ordinary,
+            vec![I32],
+            UNIT,
+            InlineHint::None,
+            Vec::new(),
+            vec![
+                BasicBlock {
+                    cleanup: false,
+                    statements: Vec::new(),
+                    terminator: Terminator::Assert {
+                        condition: copy(1, I32),
+                        expected: true,
+                        message: AssertMessage::DivisionByZero(const_i32(0)),
+                        target: BlockId(1),
+                        unwind: Unwind::Unreachable,
+                        track_caller,
+                    },
+                },
+                BasicBlock {
+                    cleanup: false,
+                    statements: Vec::new(),
+                    terminator: Terminator::Return,
+                },
+            ],
+        )
+    };
+    assert!(
+        !ThinSummary::of(&assert_fn(CallerLocation::Site(site)), &interns)
+            .flags
+            .contains(ThinFlags::MAY_READ_ORIGIN_SPANS)
+    );
+    assert!(ThinSummary::of(&assert_fn(CallerLocation::None), &interns)
+        .flags
+        .contains(ThinFlags::MAY_READ_ORIGIN_SPANS));
+
+    // 3. Untracked `caller_location` intrinsic -> true; tracked `Site` -> false.
+    let caller_loc_fn = |track_caller: CallerLocation| {
+        mk_fn(
+            BodySemantic::Ordinary,
+            Vec::new(),
+            PTR_U8,
+            InlineHint::None,
+            Vec::new(),
+            vec![
+                BasicBlock {
+                    cleanup: false,
+                    statements: Vec::new(),
+                    terminator: Terminator::Call(Call {
+                        callee: Callee::Intrinsic {
+                            name: caller_loc_name,
+                            types: Vec::new(),
+                            fallback: None,
+                        },
+                        semantic: CallSemantic::Ordinary,
+                        arguments: Vec::new(),
+                        destination: place(0, PTR_U8),
+                        target: Some(BlockId(1)),
+                        unwind: Unwind::Unreachable,
+                        track_caller,
+                    }),
+                },
+                BasicBlock {
+                    cleanup: false,
+                    statements: Vec::new(),
+                    terminator: Terminator::Return,
+                },
+            ],
+        )
+    };
+    assert!(
+        !ThinSummary::of(&caller_loc_fn(CallerLocation::Site(site)), &interns)
+            .flags
+            .contains(ThinFlags::MAY_READ_ORIGIN_SPANS)
+    );
+    assert!(
+        ThinSummary::of(&caller_loc_fn(CallerLocation::None), &interns)
+            .flags
+            .contains(ThinFlags::MAY_READ_ORIGIN_SPANS)
+    );
+
+    // 4. `CastKind::PtrToPtr` (covers `align_to` / cast zombies), `Transmute`, and `HostPayload::Block`.
+    let cast_fn = |kind: CastKind| {
+        mk_fn(
+            BodySemantic::Ordinary,
+            vec![PTR_U8],
+            PTR_I32,
+            InlineHint::None,
+            Vec::new(),
+            vec![BasicBlock {
+                cleanup: false,
+                statements: vec![Statement {
+                    kind: StatementKind::Assign {
+                        destination: place(0, PTR_I32),
+                        value: Rvalue::Cast {
+                            kind,
+                            value: copy(1, PTR_U8),
+                            result: PTR_I32,
+                        },
+                    },
+                }],
+                terminator: Terminator::Return,
+            }],
+        )
+    };
+    assert!(ThinSummary::of(&cast_fn(CastKind::PtrToPtr), &interns)
+        .flags
+        .contains(ThinFlags::MAY_READ_ORIGIN_SPANS));
+    assert!(ThinSummary::of(&cast_fn(CastKind::Transmute), &interns)
+        .flags
+        .contains(ThinFlags::MAY_READ_ORIGIN_SPANS));
+
+    let host_block = mk_fn(
+        BodySemantic::Ordinary,
+        Vec::new(),
+        UNIT,
+        InlineHint::None,
+        Vec::new(),
+        vec![
+            BasicBlock {
+                cleanup: false,
+                statements: Vec::new(),
+                terminator: Terminator::Call(Call {
+                    callee: Callee::Nop,
+                    semantic: CallSemantic::Host(HostPayload::Block(block_bytes)),
+                    arguments: Vec::new(),
+                    destination: place(0, UNIT),
+                    target: Some(BlockId(1)),
+                    unwind: Unwind::Unreachable,
+                    track_caller: CallerLocation::None,
+                }),
+            },
+            BasicBlock {
+                cleanup: false,
+                statements: Vec::new(),
+                terminator: Terminator::Return,
+            },
+        ],
+    );
+    assert!(ThinSummary::of(&host_block, &interns)
+        .flags
+        .contains(ThinFlags::MAY_READ_ORIGIN_SPANS));
+}

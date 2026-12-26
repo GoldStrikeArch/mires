@@ -33,11 +33,18 @@ use super::eq_synth::{ensure_synth_interns, SynthIds};
 
 /// Canonical structural key for a JS-primitive `Copy` scalar eligible for unboxed `HostBox<T>`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-enum UnboxableScalar {
+pub(crate) enum UnboxableScalar {
     Bool,
     Char,
     Int { signed: bool, width: IntWidth },
     Float(FloatWidth),
+}
+
+/// Cached whole-program Phase-1 discovery result for scalar `HostBox<T>` unboxing.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct UnboxScalarPhase1Plan {
+    pub(super) eligible: BTreeSet<UnboxableScalar>,
+    pub(super) scalar_fns: BTreeMap<UnboxableScalar, BTreeSet<JsName>>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -895,51 +902,95 @@ pub(super) fn run(
     run_with_count(table, funcs, live, items).0
 }
 
-#[expect(
-    clippy::too_many_lines,
-    reason = "whole-program fail-closed audit across all live functions followed by atomic per-scalar transactional rewrite"
-)]
+#[cfg(test)]
 pub(super) fn run_with_count(
     table: &mut BTreeMap<JsName, LinkItem>,
     funcs: &mut BTreeMap<JsName, Result<VerifiedFunc<PreAbi>, Decline>>,
     live: &BTreeSet<JsName>,
     items: &ItemIndex,
 ) -> (BTreeSet<JsName>, u32) {
-    let mut seen_scalars: BTreeSet<UnboxableScalar> = BTreeSet::new();
-    let mut disqualified: BTreeSet<UnboxableScalar> = BTreeSet::new();
-    let mut scalar_fns: BTreeMap<UnboxableScalar, BTreeSet<JsName>> = BTreeMap::new();
+    let (touched, count, _) = run_with_count_cached(table, funcs, live, items, None, None);
+    (touched, count)
+}
 
-    // Phase 1: Whole-program fail-closed audit across ALL `live` functions.
-    for fname in live {
-        let Some(item) = table.get(fname) else {
-            continue;
-        };
-        if item.kind != ItemKind::Fn {
-            continue;
+#[derive(Clone, Copy)]
+pub(super) struct UnboxCacheCtx<'a> {
+    pub(super) cache: &'a crate::link::thin_lto::stage2::post_o_cache::PostOB1MemCache,
+    pub(super) program_react_equiv: mires_object::jir::hash::Hash128,
+    pub(super) items_digest: mires_object::jir::hash::Hash128,
+    pub(super) live_digest: mires_object::jir::hash::Hash128,
+}
+
+fn hash_unboxable_scalar(h: &mut mires_object::jir::hash::Hasher128, scalar: UnboxableScalar) {
+    match scalar {
+        UnboxableScalar::Bool => h.write(&[0]),
+        UnboxableScalar::Char => h.write(&[1]),
+        UnboxableScalar::Int { signed, width } => {
+            let w = match width {
+                IntWidth::W8 => 0u8,
+                IntWidth::W16 => 1,
+                IntWidth::W32 => 2,
+                IntWidth::W64 => 3,
+                IntWidth::W128 => 4,
+            };
+            h.write(&[2, u8::from(signed), w]);
         }
-        let Some(func_res) = funcs.get(fname) else {
-            continue;
-        };
-        // A declined live function cannot be audited or rewritten -> fail closed globally.
-        let Ok(func) = func_res else {
-            return (BTreeSet::new(), 0);
-        };
-        let Some(interns) = item.jir.interns() else {
-            return (BTreeSet::new(), 0);
-        };
-        let types = &interns.types;
-        let doms = Dominators::of(func);
+        UnboxableScalar::Float(fw) => {
+            let w = match fw {
+                FloatWidth::F16 => 0u8,
+                FloatWidth::F32 => 1,
+                FloatWidth::F64 => 2,
+                FloatWidth::F128 => 3,
+            };
+            h.write(&[3, w]);
+        }
+    }
+}
 
-        for (bi, blk) in func.blocks.iter_enumerated() {
-            if !doms.is_reachable(bi) {
-                continue;
-            }
-            for op in blk.all_ops() {
-                let Some(intr) = call_host_intrinsic(op, interns) else {
-                    continue;
-                };
-                if !matches!(
-                    intr,
+enum Phase1FnAudit {
+    FailClosed,
+    Ok {
+        seen: Vec<UnboxableScalar>,
+        disq: Vec<UnboxableScalar>,
+    },
+}
+
+fn audit_phase1_one_fn(
+    fname: &JsName,
+    table: &BTreeMap<JsName, LinkItem>,
+    funcs: &BTreeMap<JsName, Result<VerifiedFunc<PreAbi>, Decline>>,
+    live: &BTreeSet<JsName>,
+    items: &ItemIndex,
+) -> Phase1FnAudit {
+    let Some(item) = table.get(fname) else {
+        return Phase1FnAudit::Ok {
+            seen: Vec::new(),
+            disq: Vec::new(),
+        };
+    };
+    if item.kind != ItemKind::Fn {
+        return Phase1FnAudit::Ok {
+            seen: Vec::new(),
+            disq: Vec::new(),
+        };
+    }
+    let Some(func_res) = funcs.get(fname) else {
+        return Phase1FnAudit::Ok {
+            seen: Vec::new(),
+            disq: Vec::new(),
+        };
+    };
+    let Ok(func) = func_res else {
+        return Phase1FnAudit::FailClosed;
+    };
+    let Some(interns) = item.jir.interns() else {
+        return Phase1FnAudit::FailClosed;
+    };
+    let has_box_intr = func.blocks.iter().any(|blk| {
+        blk.all_ops().any(|op| {
+            matches!(
+                call_host_intrinsic(op, interns),
+                Some(
                     HostIntrinsic::BoxNew
                         | HostIntrinsic::BoxVal
                         | HostIntrinsic::BoxRef
@@ -947,216 +998,390 @@ pub(super) fn run_with_count(
                         | HostIntrinsic::BoxTake
                         | HostIntrinsic::BoxDrop
                         | HostIntrinsic::BoxAlive
-                ) {
-                    continue;
-                }
-                let OpKind::Call { args, .. } = &op.kind else {
-                    return (BTreeSet::new(), 0);
-                };
+                )
+            )
+        })
+    });
+    if !has_box_intr {
+        return Phase1FnAudit::Ok {
+            seen: Vec::new(),
+            disq: Vec::new(),
+        };
+    }
+    let types = &interns.types;
+    let doms = Dominators::of(func);
+    let mut seen: Vec<UnboxableScalar> = Vec::new();
+    let mut disq: Vec<UnboxableScalar> = Vec::new();
 
-                match intr {
-                    HostIntrinsic::BoxNew => {
-                        if args.len() == 1 {
-                            match classify_resolved_inner(types, func.values[args[0]].ty) {
-                                ResolvedInner::Unknown => return (BTreeSet::new(), 0),
-                                ResolvedInner::NonScalar => {}
-                                ResolvedInner::Scalar(k) => {
-                                    seen_scalars.insert(k);
-                                    scalar_fns.entry(k).or_default().insert(fname.clone());
-                                    let res_ok = op.result.is_some_and(|res| {
-                                        let rty = func.values[res].ty;
-                                        let adt_agrees = host_box_adt_inner_ty(types, rty)
-                                            .is_none_or(|u| {
-                                                classify_unboxable_scalar(types, u) == Some(k)
-                                            });
-                                        is_host_handle_like(types, rty) && adt_agrees
-                                    });
-                                    if !res_ok {
-                                        disqualified.insert(k);
-                                    }
+    for (bi, blk) in func.blocks.iter_enumerated() {
+        if !doms.is_reachable(bi) {
+            continue;
+        }
+        for op in blk.all_ops() {
+            let Some(intr) = call_host_intrinsic(op, interns) else {
+                continue;
+            };
+            if !matches!(
+                intr,
+                HostIntrinsic::BoxNew
+                    | HostIntrinsic::BoxVal
+                    | HostIntrinsic::BoxRef
+                    | HostIntrinsic::BoxMut
+                    | HostIntrinsic::BoxTake
+                    | HostIntrinsic::BoxDrop
+                    | HostIntrinsic::BoxAlive
+            ) {
+                continue;
+            }
+            let OpKind::Call { args, .. } = &op.kind else {
+                return Phase1FnAudit::FailClosed;
+            };
+            match intr {
+                HostIntrinsic::BoxNew => {
+                    if args.len() == 1 {
+                        match classify_resolved_inner(types, func.values[args[0]].ty) {
+                            ResolvedInner::Unknown => return Phase1FnAudit::FailClosed,
+                            ResolvedInner::NonScalar => {}
+                            ResolvedInner::Scalar(k) => {
+                                seen.push(k);
+                                let res_ok = op.result.is_some_and(|res| {
+                                    let rty = func.values[res].ty;
+                                    let adt_agrees =
+                                        host_box_adt_inner_ty(types, rty).is_none_or(|u| {
+                                            classify_unboxable_scalar(types, u) == Some(k)
+                                        });
+                                    is_host_handle_like(types, rty) && adt_agrees
+                                });
+                                if !res_ok {
+                                    disq.push(k);
                                 }
                             }
-                        } else if let Some(&first) = args.first() {
-                            // 2-arg `box_replace` or non-standard `BoxNew`: disqualify its scalar.
-                            match classify_resolved_inner(types, func.values[first].ty) {
-                                ResolvedInner::Unknown => return (BTreeSet::new(), 0),
-                                ResolvedInner::NonScalar => {}
-                                ResolvedInner::Scalar(k) => {
-                                    disqualified.insert(k);
-                                }
-                            }
-                            if let Some(&prev) = args.get(1) {
-                                if let Some(u) = host_box_adt_inner_ty(types, func.values[prev].ty)
-                                {
-                                    if let Some(k2) = classify_unboxable_scalar(types, u) {
-                                        disqualified.insert(k2);
-                                    }
-                                }
-                            }
-                        } else {
-                            return (BTreeSet::new(), 0);
                         }
+                    } else if let Some(&first) = args.first() {
+                        match classify_resolved_inner(types, func.values[first].ty) {
+                            ResolvedInner::Unknown => return Phase1FnAudit::FailClosed,
+                            ResolvedInner::NonScalar => {}
+                            ResolvedInner::Scalar(k) => disq.push(k),
+                        }
+                        if let Some(&prev) = args.get(1) {
+                            if let Some(u) = host_box_adt_inner_ty(types, func.values[prev].ty) {
+                                if let Some(k2) = classify_unboxable_scalar(types, u) {
+                                    disq.push(k2);
+                                }
+                            }
+                        }
+                    } else {
+                        return Phase1FnAudit::FailClosed;
                     }
-                    HostIntrinsic::BoxVal => {
-                        if args.len() != 1 {
-                            return (BTreeSet::new(), 0);
+                }
+                HostIntrinsic::BoxVal => {
+                    if args.len() != 1 {
+                        return Phase1FnAudit::FailClosed;
+                    }
+                    let adt_inner = host_box_adt_inner_ty(types, func.values[args[0]].ty)
+                        .map(|u| classify_resolved_inner(types, u));
+                    let Some(res) = op.result else {
+                        match adt_inner {
+                            Some(ResolvedInner::Scalar(k)) => disq.push(k),
+                            Some(ResolvedInner::NonScalar) => {}
+                            Some(ResolvedInner::Unknown) | None => {
+                                return Phase1FnAudit::FailClosed;
+                            }
                         }
-                        let adt_inner = host_box_adt_inner_ty(types, func.values[args[0]].ty)
-                            .map(|u| classify_resolved_inner(types, u));
-                        let Some(res) = op.result else {
+                        continue;
+                    };
+                    match classify_resolved_inner(types, func.values[res].ty) {
+                        ResolvedInner::Unknown => return Phase1FnAudit::FailClosed,
+                        ResolvedInner::NonScalar => {
+                            if let Some(ResolvedInner::Scalar(k)) = adt_inner {
+                                disq.push(k);
+                            }
+                        }
+                        ResolvedInner::Scalar(k) => {
+                            seen.push(k);
                             match adt_inner {
-                                Some(ResolvedInner::Scalar(k)) => {
-                                    disqualified.insert(k);
+                                None => {}
+                                Some(ResolvedInner::Scalar(ak)) if ak == k => {}
+                                Some(ResolvedInner::Scalar(ak)) => {
+                                    disq.push(k);
+                                    disq.push(ak);
                                 }
-                                Some(ResolvedInner::NonScalar) => {}
-                                Some(ResolvedInner::Unknown) | None => return (BTreeSet::new(), 0),
-                            }
-                            continue;
-                        };
-                        match classify_resolved_inner(types, func.values[res].ty) {
-                            ResolvedInner::Unknown => return (BTreeSet::new(), 0),
-                            ResolvedInner::NonScalar => {
-                                if let Some(ResolvedInner::Scalar(k)) = adt_inner {
-                                    disqualified.insert(k);
-                                }
-                            }
-                            ResolvedInner::Scalar(k) => {
-                                seen_scalars.insert(k);
-                                scalar_fns.entry(k).or_default().insert(fname.clone());
-                                match adt_inner {
-                                    None => {}
-                                    Some(ResolvedInner::Scalar(ak)) if ak == k => {}
-                                    Some(ResolvedInner::Scalar(ak)) => {
-                                        disqualified.insert(k);
-                                        disqualified.insert(ak);
-                                    }
-                                    Some(ResolvedInner::NonScalar | ResolvedInner::Unknown) => {
-                                        disqualified.insert(k);
-                                    }
+                                Some(ResolvedInner::NonScalar | ResolvedInner::Unknown) => {
+                                    disq.push(k);
                                 }
                             }
                         }
                     }
-                    HostIntrinsic::BoxRef => {
-                        match resolve_borrow_inner(func, interns, table, funcs, items, args) {
-                            ResolvedInner::Unknown => return (BTreeSet::new(), 0),
-                            ResolvedInner::NonScalar => {}
-                            ResolvedInner::Scalar(k) => {
-                                seen_scalars.insert(k);
-                                scalar_fns.entry(k).or_default().insert(fname.clone());
-                                if plan_box_ref_site(
-                                    op,
-                                    args,
-                                    k,
-                                    func,
+                }
+                HostIntrinsic::BoxRef => {
+                    match resolve_borrow_inner(func, interns, table, funcs, items, args) {
+                        ResolvedInner::Unknown => return Phase1FnAudit::FailClosed,
+                        ResolvedInner::NonScalar => {}
+                        ResolvedInner::Scalar(k) => {
+                            seen.push(k);
+                            if plan_box_ref_site(
+                                op,
+                                args,
+                                k,
+                                func,
+                                interns,
+                                UnboxProgramCtx {
+                                    table,
+                                    funcs,
+                                    live,
+                                    items,
+                                },
+                            )
+                            .is_none()
+                            {
+                                disq.push(k);
+                            }
+                        }
+                    }
+                }
+                HostIntrinsic::BoxMut => {
+                    match resolve_borrow_inner(func, interns, table, funcs, items, args) {
+                        ResolvedInner::Unknown => return Phase1FnAudit::FailClosed,
+                        ResolvedInner::NonScalar => {
+                            if let Some(&clos) = args.get(1) {
+                                if let ResolvedInner::Scalar(k) = resolve_closure_param_inner(
+                                    types,
                                     interns,
-                                    UnboxProgramCtx {
-                                        table,
-                                        funcs,
-                                        live,
-                                        items,
-                                    },
-                                )
-                                .is_none()
-                                {
-                                    disqualified.insert(k);
+                                    table,
+                                    funcs,
+                                    items,
+                                    func.values[clos].ty,
+                                ) {
+                                    disq.push(k);
                                 }
                             }
                         }
+                        ResolvedInner::Scalar(k) => disq.push(k),
                     }
-                    HostIntrinsic::BoxMut => {
-                        match resolve_borrow_inner(func, interns, table, funcs, items, args) {
-                            ResolvedInner::Unknown => return (BTreeSet::new(), 0),
-                            ResolvedInner::NonScalar => {
-                                if let Some(&clos) = args.get(1) {
-                                    if let ResolvedInner::Scalar(k) = resolve_closure_param_inner(
-                                        types,
-                                        interns,
-                                        table,
-                                        funcs,
-                                        items,
-                                        func.values[clos].ty,
-                                    ) {
-                                        disqualified.insert(k);
-                                    }
-                                }
-                            }
+                }
+                HostIntrinsic::BoxTake => {
+                    if args.len() != 1 {
+                        return Phase1FnAudit::FailClosed;
+                    }
+                    let from_adt = host_box_adt_inner_ty(types, func.values[args[0]].ty)
+                        .map(|u| classify_resolved_inner(types, u));
+                    let from_opt = op
+                        .result
+                        .and_then(|res| option_some_payload_ty(types, interns, func.values[res].ty))
+                        .map(|u| classify_resolved_inner(types, u));
+                    let mut resolved_any = false;
+                    for r in [from_adt, from_opt].into_iter().flatten() {
+                        match r {
+                            ResolvedInner::Unknown => return Phase1FnAudit::FailClosed,
+                            ResolvedInner::NonScalar => resolved_any = true,
                             ResolvedInner::Scalar(k) => {
-                                disqualified.insert(k);
+                                resolved_any = true;
+                                disq.push(k);
                             }
                         }
                     }
-                    HostIntrinsic::BoxTake => {
-                        if args.len() != 1 {
-                            return (BTreeSet::new(), 0);
-                        }
-                        let from_adt = host_box_adt_inner_ty(types, func.values[args[0]].ty)
-                            .map(|u| classify_resolved_inner(types, u));
-                        let from_opt = op
-                            .result
-                            .and_then(|res| {
-                                option_some_payload_ty(types, interns, func.values[res].ty)
-                            })
-                            .map(|u| classify_resolved_inner(types, u));
-                        let mut resolved_any = false;
-                        for r in [from_adt, from_opt].into_iter().flatten() {
-                            match r {
-                                ResolvedInner::Unknown => return (BTreeSet::new(), 0),
-                                ResolvedInner::NonScalar => resolved_any = true,
-                                ResolvedInner::Scalar(k) => {
-                                    resolved_any = true;
-                                    disqualified.insert(k);
-                                }
-                            }
-                        }
-                        if !resolved_any {
-                            return (BTreeSet::new(), 0);
-                        }
+                    if !resolved_any {
+                        return Phase1FnAudit::FailClosed;
                     }
-                    HostIntrinsic::BoxDrop | HostIntrinsic::BoxAlive => {
-                        if args.len() != 1 {
-                            return (BTreeSet::new(), 0);
-                        }
-                        let Some(inner) = host_box_adt_inner_ty(types, func.values[args[0]].ty)
-                        else {
-                            return (BTreeSet::new(), 0);
-                        };
-                        match classify_resolved_inner(types, inner) {
-                            ResolvedInner::Unknown => return (BTreeSet::new(), 0),
-                            ResolvedInner::NonScalar => {}
-                            ResolvedInner::Scalar(k) => {
-                                disqualified.insert(k);
-                            }
-                        }
+                }
+                HostIntrinsic::BoxDrop | HostIntrinsic::BoxAlive => {
+                    if args.len() != 1 {
+                        return Phase1FnAudit::FailClosed;
                     }
-                    _ => {}
+                    let Some(inner) = host_box_adt_inner_ty(types, func.values[args[0]].ty) else {
+                        return Phase1FnAudit::FailClosed;
+                    };
+                    match classify_resolved_inner(types, inner) {
+                        ResolvedInner::Unknown => return Phase1FnAudit::FailClosed,
+                        ResolvedInner::NonScalar => {}
+                        ResolvedInner::Scalar(k) => disq.push(k),
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    Phase1FnAudit::Ok { seen, disq }
+}
+
+fn compute_phase1_plan(
+    table: &BTreeMap<JsName, LinkItem>,
+    funcs: &BTreeMap<JsName, Result<VerifiedFunc<PreAbi>, Decline>>,
+    live: &BTreeSet<JsName>,
+    items: &ItemIndex,
+) -> UnboxScalarPhase1Plan {
+    let live_vec: Vec<&JsName> = live.iter().collect();
+    let results: Vec<(&JsName, Phase1FnAudit)> =
+        if live_vec.len() >= 16 && crate::par::num_threads() > 1 {
+            crate::par::map(&live_vec, |&fname| {
+                (fname, audit_phase1_one_fn(fname, table, funcs, live, items))
+            })
+        } else {
+            live_vec
+                .iter()
+                .map(|&fname| (fname, audit_phase1_one_fn(fname, table, funcs, live, items)))
+                .collect()
+        };
+    let mut seen_scalars: BTreeSet<UnboxableScalar> = BTreeSet::new();
+    let mut disqualified: BTreeSet<UnboxableScalar> = BTreeSet::new();
+    let mut scalar_fns: BTreeMap<UnboxableScalar, BTreeSet<JsName>> = BTreeMap::new();
+    for (fname, res) in results {
+        match res {
+            Phase1FnAudit::FailClosed => return UnboxScalarPhase1Plan::default(),
+            Phase1FnAudit::Ok { seen, disq } => {
+                for k in seen {
+                    seen_scalars.insert(k);
+                    scalar_fns.entry(k).or_default().insert(fname.clone());
+                }
+                for k in disq {
+                    disqualified.insert(k);
                 }
             }
         }
     }
-
     let eligible: BTreeSet<UnboxableScalar> =
         seen_scalars.difference(&disqualified).copied().collect();
     if eligible.is_empty() {
-        return (BTreeSet::new(), 0);
+        return UnboxScalarPhase1Plan::default();
+    }
+    scalar_fns.retain(|k, _| eligible.contains(k));
+    UnboxScalarPhase1Plan {
+        eligible,
+        scalar_fns,
+    }
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "whole-program fail-closed audit across all live functions followed by atomic per-scalar transactional rewrite with optional daemon cache"
+)]
+pub(super) fn run_with_count_cached(
+    table: &mut BTreeMap<JsName, LinkItem>,
+    funcs: &mut BTreeMap<JsName, Result<VerifiedFunc<PreAbi>, Decline>>,
+    live: &BTreeSet<JsName>,
+    items: &ItemIndex,
+    cache_ctx: Option<UnboxCacheCtx<'_>>,
+    mut digest_state: Option<&mut super::ReactDigestState<'_>>,
+) -> (BTreeSet<JsName>, u32, BTreeMap<JsName, BTreeSet<JsName>>) {
+    use crate::link::thin_lto::stage2::post_o_cache::CachedReactUnboxFnResult;
+    use mires_object::jir::hash::{Hash128, Hasher128};
+    use std::sync::Arc;
+
+    // Phase 1: Whole-program fail-closed audit across ALL `live` functions (parallel + cached).
+    let plan: Arc<UnboxScalarPhase1Plan> = if let Some(ctx) = cache_ctx {
+        let mut kh = Hasher128::new();
+        kh.write(b"mires.react.unbox_plan.v1\0");
+        kh.write(&ctx.program_react_equiv.to_bytes());
+        kh.write(&ctx.items_digest.to_bytes());
+        kh.write(&ctx.live_digest.to_bytes());
+        let plan_key = kh.finish();
+        if let Some(hit) = ctx.cache.get_react_unbox_plan(plan_key) {
+            hit
+        } else {
+            let computed = Arc::new(compute_phase1_plan(table, funcs, live, items));
+            ctx.cache
+                .insert_react_unbox_plan(plan_key, Arc::clone(&computed));
+            computed
+        }
+    } else {
+        Arc::new(compute_phase1_plan(table, funcs, live, items))
+    };
+
+    if plan.eligible.is_empty() {
+        return (BTreeSet::new(), 0, BTreeMap::new());
     }
 
-    // Phase 2: Atomic per-scalar transactional rewriting.
+    // Phase 2: Atomic per-scalar transactional rewriting with per-function caching.
     let mut touched: BTreeSet<JsName> = BTreeSet::new();
+    let mut extra_refs_added: BTreeMap<JsName, BTreeSet<JsName>> = BTreeMap::new();
     let mut unboxed_count = 0u32;
-    for scalar in eligible {
-        let Some(target_fns) = scalar_fns.get(&scalar) else {
+    for &scalar in &plan.eligible {
+        let Some(target_fns) = plan.scalar_fns.get(&scalar) else {
             continue;
         };
         if target_fns.is_empty() {
             continue;
         }
 
-        let mut staged: BTreeMap<JsName, (VerifiedFunc<PreAbi>, Interns, BTreeSet<JsName>)> =
-            BTreeMap::new();
+        type StagedUnboxFn = (VerifiedFunc<PreAbi>, Arc<Interns>, BTreeSet<JsName>);
+        let mut staged: BTreeMap<JsName, StagedUnboxFn> = BTreeMap::new();
         let mut all_ok = true;
+        let mut to_cache: Vec<(Hash128, CachedReactUnboxFnResult)> = Vec::new();
 
-        for fname in target_fns {
+        let target_vec: Vec<&JsName> = target_fns.iter().collect();
+        let fn_keys: Vec<Option<Hash128>> =
+            if let (Some(ctx), Some(ds)) = (cache_ctx, digest_state.as_deref()) {
+                target_vec
+                    .iter()
+                    .map(|&fname| {
+                        let local_raw = ds.local_raw_of(fname)?;
+                        let mut kh = Hasher128::new();
+                        kh.write(b"mires.react.unbox_fn.v2\0");
+                        kh.write(&local_raw.to_bytes());
+                        hash_unboxable_scalar(&mut kh, scalar);
+                        kh.write(&ctx.items_digest.to_bytes());
+                        kh.write(&ctx.program_react_equiv.to_bytes());
+                        kh.write(&ctx.live_digest.to_bytes());
+                        Some(kh.finish())
+                    })
+                    .collect()
+            } else {
+                vec![None; target_vec.len()]
+            };
+        let cached_hits = if let Some(ctx) = cache_ctx {
+            let probe: Vec<Hash128> = fn_keys.iter().copied().flatten().collect();
+            ctx.cache.get_react_unbox_fn_batch(&probe)
+        } else {
+            Vec::new()
+        };
+        let mut hit_iter = cached_hits.into_iter();
+
+        for (&fname, key_opt) in target_vec.iter().zip(fn_keys) {
+            let hit = key_opt.and_then(|_| hit_iter.next().flatten());
+            if let Some(entry) = hit {
+                match entry {
+                    CachedReactUnboxFnResult::NoSites => continue,
+                    CachedReactUnboxFnResult::Failed => {
+                        all_ok = false;
+                        break;
+                    }
+                    CachedReactUnboxFnResult::Rewritten {
+                        func: cached_fn,
+                        interns: cached_ins,
+                        extra_refs,
+                        input_raw_hash,
+                    } => {
+                        let ins_safe = table.get(fname).is_some_and(|item| {
+                            if matches!(item.jir, crate::item::LinkJir::Decoded { .. }) {
+                                return digest_state
+                                    .as_deref()
+                                    .and_then(|ds| ds.raw_of(fname, table, funcs))
+                                    == Some(input_raw_hash);
+                            }
+                            if let Some(origins) = item.jir.origins() {
+                                let Some(cur_ins) = item.jir.interns() else {
+                                    return false;
+                                };
+                                return mires_object::jir::summary::ThinSummary::compute_origin_full_hash(
+                                    Some(origins),
+                                    &cached_ins,
+                                ) == mires_object::jir::summary::ThinSummary::compute_origin_full_hash(
+                                    Some(origins),
+                                    cur_ins,
+                                );
+                            }
+                            true
+                        });
+                        if ins_safe {
+                            staged.insert(
+                                fname.clone(),
+                                ((*cached_fn).clone(), cached_ins, extra_refs),
+                            );
+                            continue;
+                        }
+                    }
+                }
+            }
             let (Some(Ok(func)), Some(orig_interns)) = (
                 funcs.get(fname),
                 table.get(fname).and_then(|it| it.jir.interns()),
@@ -1167,10 +1392,16 @@ pub(super) fn run_with_count(
             let Some(sites) =
                 collect_fn_sites_for_scalar(func, orig_interns, table, funcs, live, items, scalar)
             else {
+                if let Some(k) = key_opt {
+                    to_cache.push((k, CachedReactUnboxFnResult::Failed));
+                }
                 all_ok = false;
                 break;
             };
             if sites.is_empty() {
+                if let Some(k) = key_opt {
+                    to_cache.push((k, CachedReactUnboxFnResult::NoSites));
+                }
                 continue;
             }
 
@@ -1387,29 +1618,65 @@ pub(super) fn run_with_count(
 
             match outcome {
                 TxOutcome::Committed { func: updated, .. } => {
-                    staged.insert(fname.clone(), (updated, next_interns, extra_refs));
+                    let ins_arc = Arc::new(next_interns);
+                    if let (Some(k), Some(input_raw_hash)) = (
+                        key_opt,
+                        digest_state
+                            .as_deref()
+                            .and_then(|ds| ds.raw_of(fname, table, funcs)),
+                    ) {
+                        to_cache.push((
+                            k,
+                            CachedReactUnboxFnResult::Rewritten {
+                                func: Arc::new(updated.clone()),
+                                interns: Arc::clone(&ins_arc),
+                                extra_refs: extra_refs.clone(),
+                                input_raw_hash,
+                            },
+                        ));
+                    }
+                    staged.insert(fname.clone(), (updated, ins_arc, extra_refs));
                 }
                 TxOutcome::Unchanged | TxOutcome::InvalidIr(_) | TxOutcome::WitnessRejected => {
+                    if let Some(k) = key_opt {
+                        to_cache.push((k, CachedReactUnboxFnResult::Failed));
+                    }
                     all_ok = false;
                     break;
                 }
             }
         }
+        if let Some(ctx) = cache_ctx {
+            if !to_cache.is_empty() {
+                ctx.cache.insert_react_unbox_fn_batch(to_cache);
+            }
+        }
 
         if all_ok {
             unboxed_count = unboxed_count.saturating_add(1);
+            let mut scalar_touched = BTreeSet::new();
             for (fname, (updated, next_interns, extra_refs)) in staged {
+                if !extra_refs.is_empty() {
+                    extra_refs_added
+                        .entry(fname.clone())
+                        .or_default()
+                        .extend(extra_refs.iter().cloned());
+                }
                 if let Some(item) = table.get_mut(&fname) {
-                    item.jir.use_interns(next_interns);
+                    item.jir.use_shared_interns(next_interns);
                     item.refs.extend(extra_refs);
                 }
                 if let Some(slot) = funcs.get_mut(&fname) {
                     *slot = Ok(updated);
                 }
+                scalar_touched.insert(fname.clone());
                 touched.insert(fname);
+            }
+            if let Some(ds) = digest_state.as_deref_mut() {
+                ds.update_touched_local(&scalar_touched, table, funcs);
             }
         }
     }
 
-    (touched, unboxed_count)
+    (touched, unboxed_count, extra_refs_added)
 }

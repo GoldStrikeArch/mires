@@ -3,7 +3,7 @@
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::time::Instant;
 
 use mires_config::{BuildJsonOutput, JsonChunkInfo, ReactArtifactReport, IPC_JSON_SCHEMA};
@@ -17,10 +17,11 @@ use crate::metadata::{
     self, BuildMode, CheckContext, ChunkPlan, PackageContext, ResolvedBuildConfig, SelectedTarget,
 };
 use crate::sysroot::{self, SysrootRequest, ToolchainInfo};
-use crate::util::{print_artifact_summary, target_rustflags_env_name, TempFileGuard};
+use crate::toolchain;
+use crate::util::{print_artifact_summary, target_rustflags_env_name};
 use crate::wrapper::{self, WrapperConfig, WrapperMode};
 
-use super::compile::{append_common_cargo_flags, run_cargo_rustc, temp_record_path};
+use super::compile::{append_common_cargo_flags, run_cargo_rustc};
 use super::fingerprint::{build_target_rustflags, effective_cfgs};
 use super::manifest::merge_dep_files;
 use super::publish::{same_existing_file, ArtifactPublisher, EmittedFile, PublishedArtifacts};
@@ -82,13 +83,19 @@ impl BuildPlan {
     /// Load Cargo metadata and resolve layered CLI + `[package.metadata.mires]` build settings.
     pub(crate) fn resolve(opts: &BuildCliOptions) -> Result<Self> {
         let ctx = metadata::load_package_context(opts)?;
-        Ok(Self {
+        Ok(Self::from_context(opts, ctx))
+    }
+
+    /// Construct a [`BuildPlan`] from a preloaded [`PackageContext`] (used by `watch` to reuse
+    /// metadata across warm source-only edits).
+    pub(crate) fn from_context(opts: &BuildCliOptions, ctx: PackageContext) -> Self {
+        Self {
             cargo: opts.cargo.clone(),
             mires_root: opts.compile.mires_root.clone(),
             react_report: opts.emit.react_report,
             verbose: opts.compile.verbose,
             ctx,
-        })
+        }
     }
 
     /// Override the resolved artifact output directory (used by `types` and `doctor --project`).
@@ -103,44 +110,40 @@ impl BuildPlan {
         &self.ctx
     }
 
-    /// Ensure the matching Mires sysroot and invoke `cargo rustc`, advancing this plan to a
-    /// [`CompiledBuild`].
+    /// Ensure the matching Mires sysroot and invoke `cargo rustc` (or direct leaf replay),
+    /// advancing this plan to a [`CompiledBuild`].
     pub(crate) fn compile(self) -> Result<CompiledBuild> {
-        let toolchain = sysroot::ensure_sysroot(&SysrootRequest {
-            mires_root_override: self.mires_root.as_deref(),
-            profile: self.ctx.config.profile(),
-            panic: self.ctx.config.panic,
-            panic_fmt: self.ctx.config.panic_fmt,
-            rust_opt_level: None,
-            clean: false,
-            verbose: self.verbose,
-        })?;
+        let toolchain = ensure_toolchain_for_plan(&self)?;
+        self.compile_with_toolchain(toolchain)
+    }
 
+    /// Compile using a pre-validated [`ToolchainInfo`] (retained across `cargo mires watch`
+    /// rebuilds to avoid re-hashing `mires-link` and the backend dylib on every edit).
+    pub(crate) fn compile_with_toolchain(self, toolchain: ToolchainInfo) -> Result<CompiledBuild> {
         let emit_args = build_emit_args(&self.ctx.config);
         let link_args = build_link_args(&self.ctx);
-
-        let record_file = TempFileGuard::new(temp_record_path(&self.ctx.package.name));
-        let artifact_path = run_cargo_rustc(
-            &self,
-            &toolchain,
-            &emit_args,
-            &link_args,
-            record_file.path(),
-        )?;
-
-        let recorded_raw = fs::read_to_string(record_file.path())
-            .ok()
-            .map(|s| PathBuf::from(s.trim()))
-            .filter(|p| !p.as_os_str().is_empty());
-        drop(record_file);
+        let compiled = run_cargo_rustc(&self, &toolchain, &emit_args, &link_args)?;
 
         Ok(CompiledBuild {
             plan: self,
             toolchain,
-            artifact_path,
-            recorded_raw,
+            artifact_path: compiled.artifact_path,
+            recorded_raw: compiled.recorded_raw,
         })
     }
+}
+
+/// Resolve and verify the matching [`ToolchainInfo`] / sysroot for a [`BuildPlan`].
+pub(crate) fn ensure_toolchain_for_plan(plan: &BuildPlan) -> Result<ToolchainInfo> {
+    sysroot::ensure_sysroot(&SysrootRequest {
+        mires_root_override: plan.mires_root.as_deref(),
+        profile: plan.ctx.config.profile(),
+        panic: plan.ctx.config.panic,
+        panic_fmt: plan.ctx.config.panic_fmt,
+        rust_opt_level: None,
+        clean: false,
+        verbose: plan.verbose,
+    })
 }
 
 impl PublishedBuild {
@@ -262,8 +265,8 @@ impl CheckPlan {
         }
         .to_env_json()?;
 
-        let mut cmd = Command::new("cargo");
-        cmd.arg(format!("+{}", toolchain.channel)).arg("check");
+        let mut cmd = toolchain::cargo_command_for_channel(&toolchain.channel);
+        cmd.arg("check");
         if toolchain.target.is_json() {
             cmd.arg("-Z").arg("json-target-spec");
         }
@@ -284,8 +287,7 @@ impl CheckPlan {
         }
 
         append_common_cargo_flags(&mut cmd, &self.cargo, self.ctx.config.cargo_release);
-        cmd.env_remove("RUSTUP_TOOLCHAIN")
-            .env("RUSTC_WRAPPER", &wrapper_exe)
+        cmd.env("RUSTC_WRAPPER", &wrapper_exe)
             .env(&rustflags_env, &target_rustflags)
             .env(wrapper::ENV_WRAPPER_ACTIVE, "1")
             .env(wrapper::ENV_WRAPPER_CONFIG, &wrapper_config_json)
@@ -389,7 +391,18 @@ pub(crate) fn build_artifacts_for_doctor(opts: &BuildCliOptions) -> Result<Docto
 pub fn run_build(opts: &BuildCliOptions) -> Result<()> {
     let started = Instant::now();
     let plan = BuildPlan::resolve(opts)?;
-    let compiled = plan.compile()?;
+    let toolchain = ensure_toolchain_for_plan(&plan)?;
+    run_build_with_plan(plan, toolchain, started)
+}
+
+/// Run a resolved [`BuildPlan`] with a pre-validated [`ToolchainInfo`], publish artifacts, and
+/// emit the build report.
+pub(crate) fn run_build_with_plan(
+    plan: BuildPlan,
+    toolchain: ToolchainInfo,
+    started: Instant,
+) -> Result<()> {
+    let compiled = plan.compile_with_toolchain(toolchain)?;
     let published = ArtifactPublisher::publish(compiled)?;
     published.report(started.elapsed().as_secs_f64())
 }

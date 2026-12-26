@@ -279,6 +279,12 @@ fn parse_selected_package(
         .clone()
         .unwrap_or_else(|| meta.target_directory.clone());
 
+    let has_build_script = pkg
+        .targets
+        .iter()
+        .any(|t| t.kind.iter().any(|k| k == "custom-build"))
+        || manifest_dir.join("build.rs").is_file();
+
     let package = PackageInfo {
         id: pkg.id.clone(),
         name: pkg.name.clone(),
@@ -292,6 +298,7 @@ fn parse_selected_package(
         edition: pkg.edition.clone(),
         manifest_path: pkg.manifest_path.clone(),
         manifest_dir,
+        has_build_script,
     };
 
     Ok(SelectedPackageMeta {

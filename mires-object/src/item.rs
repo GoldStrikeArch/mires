@@ -1083,14 +1083,28 @@ impl LinkItem {
 
     /// Canonically merges thin summaries for two definitions with one semantic body.
     ///
-    /// Equal summaries survive. Any disagreement or missing side becomes `None` so Stage 1 fails
-    /// closed rather than picking an archive-order-dependent overclaim.
+    /// Semantically equal summaries survive, keeping `self`'s per-object `types_hash` /
+    /// `origin_*_hash` (since `self` is the surviving backing object whose `Interns` and
+    /// `OriginTable` survive) and conservatively unioning `MAY_READ_ORIGIN_SPANS` (matching
+    /// zombie unioning in [`Self::merge_duplicate_metadata`]). Any semantic disagreement or
+    /// missing side becomes `None` so Stage 1 fails closed rather than picking an
+    /// archive-order-dependent overclaim.
     pub fn merge_thin_summary(&mut self, duplicate: &Self) {
         let merged = match (
             self.jir.summary().and_then(ItemSummary::thin),
             duplicate.jir.summary().and_then(ItemSummary::thin),
         ) {
-            (Some(left), Some(right)) if left == right => Some(left.clone()),
+            (Some(left), Some(right)) if left.semantically_matches(right) => {
+                let mut out = left.clone();
+                if right
+                    .flags
+                    .contains(crate::jir::summary::ThinFlags::MAY_READ_ORIGIN_SPANS)
+                {
+                    out.flags
+                        .insert(crate::jir::summary::ThinFlags::MAY_READ_ORIGIN_SPANS);
+                }
+                Some(out)
+            }
             _ => None,
         };
         if let Some(summary) = self.jir.summary_mut() {
@@ -1494,6 +1508,34 @@ mod tests {
             Some(&thin),
             "equal duplicate thin summaries survive"
         );
+        // Distinct per-object `types_hash`/`origin_*_hash` across crates encoding the same
+        // monomorphic body must survive merge (preserving the surviving `item`'s hashes) while
+        // unioning `MAY_READ_ORIGIN_SPANS`.
+        let mut diff_origin_thin = thin.clone().with_hashes(
+            crate::jir::hash::Hash128 { lo: 11, hi: 22 },
+            crate::jir::hash::Hash128 { lo: 33, hi: 44 },
+            crate::jir::hash::Hash128 { lo: 55, hi: 66 },
+        );
+        diff_origin_thin
+            .flags
+            .insert(crate::jir::summary::ThinFlags::MAY_READ_ORIGIN_SPANS);
+        duplicate
+            .jir
+            .summary_mut()
+            .expect("a summary")
+            .set_thin(Some(diff_origin_thin));
+        item.merge_thin_summary(&duplicate);
+        let merged_thin = item
+            .jir
+            .summary()
+            .and_then(ItemSummary::thin)
+            .expect("semantic-equal thin summary with distinct origin hashes must survive");
+        assert_eq!(merged_thin.types_hash, thin.types_hash);
+        assert_eq!(merged_thin.origin_locals_hash, thin.origin_locals_hash);
+        assert_eq!(merged_thin.origin_full_hash, thin.origin_full_hash);
+        assert!(merged_thin
+            .flags
+            .contains(crate::jir::summary::ThinFlags::MAY_READ_ORIGIN_SPANS));
         let stale_thin = thin.clone().with_format(thin.format() + 1);
         duplicate
             .jir

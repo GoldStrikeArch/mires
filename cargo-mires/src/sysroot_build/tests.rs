@@ -178,6 +178,8 @@ fn sysroot_rustflags_always_check_cfg_and_gate_minimal_cfg() {
     let full_flags = build_sysroot_rustflags(&req_full, "");
     assert!(full_flags.contains(&"--check-cfg=cfg(mires_panic_fmt_minimal)".to_owned()));
     assert!(!full_flags.contains(&"mires_panic_fmt_minimal".to_owned()));
+    assert!(full_flags.contains(&"-Ccodegen-units=8".to_owned()));
+    assert!(!full_flags.contains(&"-Ccodegen-units=1".to_owned()));
 
     let req_min = SysrootBuildRequest {
         panic_fmt: PanicFmt::Minimal,

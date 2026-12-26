@@ -4,12 +4,12 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crate::item::{ItemKind, JsName, LinkItem};
 use crate::jir::decline::Decline;
-use crate::jir::repr::{AbiRewritten, RCallee, VerifiedFunc};
+use crate::jir::repr::{AbiRewritten, VerifiedFunc};
 use crate::opts::Opts;
 
-use super::{field_key_name, proj_path_reads_target_field, type_matches_or_ptr};
+use super::field_key_name;
 
-fn find_panic_info_types(
+pub(super) fn find_panic_info_types(
     interns: &crate::jir::Interns,
 ) -> BTreeMap<mires_object::jir::TypeId, (u32, mires_object::jir::TypeId)> {
     use mires_object::jir::types::{AdtKind, TypeKind, WellKnownAdt};
@@ -81,10 +81,18 @@ pub(super) fn zero_panic_info_location_in_func(
     vf: &VerifiedFunc<AbiRewritten>,
     interns: &crate::jir::Interns,
 ) -> Option<VerifiedFunc<AbiRewritten>> {
+    let pi_tys = find_panic_info_types(interns);
+    zero_panic_info_location_in_func_with_tys(vf, interns, &pi_tys)
+}
+
+fn zero_panic_info_location_in_func_with_tys(
+    vf: &VerifiedFunc<AbiRewritten>,
+    interns: &crate::jir::Interns,
+    pi_tys: &BTreeMap<mires_object::jir::TypeId, (u32, mires_object::jir::TypeId)>,
+) -> Option<VerifiedFunc<AbiRewritten>> {
     use mires_jir_ssa::repr::{Carrier, Op, OpKind, ValueDef};
     use mires_object::jir::semantic::ConstTree;
 
-    let pi_tys = find_panic_info_types(interns);
     if pi_tys.is_empty() {
         return None;
     }
@@ -232,15 +240,20 @@ fn find_unique_rust_begin_unwind(
     found.cloned()
 }
 
-pub(super) fn strip_dead_panic_info_location(
-    table: &BTreeMap<JsName, LinkItem>,
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal post_dce pass sharing precomputed Interns metadata and per-function scans"
+)]
+pub(super) fn strip_dead_panic_info_location<'a>(
+    table: &'a BTreeMap<JsName, LinkItem>,
     live: &BTreeSet<JsName>,
     funcs: &mut BTreeMap<JsName, Result<VerifiedFunc<AbiRewritten>, Decline>>,
     opts: &Opts,
+    interns_meta: &super::scan::InternsMetaMap<'a>,
+    scans: &mut BTreeMap<JsName, std::sync::Arc<super::scan::CachedPostDceFnScan>>,
+    check_tw_dce: bool,
+    mutated_funcs: &mut BTreeSet<JsName>,
 ) -> bool {
-    use mires_jir_ssa::repr::{OpKind, RTerm, Root};
-    use mires_object::jir::semantic::{CastKind, DropGlue};
-
     let unique_rust_begin_unwind = find_unique_rust_begin_unwind(funcs);
 
     // Fail closed if any live non-function item (`Static`/`Vtable`) actually references `PanicInfo`.
@@ -252,11 +265,8 @@ pub(super) fn strip_dead_panic_info_location(
             continue;
         }
         if let Some(interns) = item.jir.interns() {
-            let pi_tys = find_panic_info_types(interns);
-            if !pi_tys.is_empty() {
-                let pi_set: BTreeSet<mires_object::jir::TypeId> =
-                    pi_tys.keys().map(|&t| interns.types.peeled(t)).collect();
-                if non_fn_item_uses_types(item, interns, &pi_set) {
+            if let Some(meta) = interns_meta.get(interns) {
+                if !meta.pi_tys.is_empty() && non_fn_item_uses_types(item, interns, &meta.pi_set) {
                     return false;
                 }
             }
@@ -266,29 +276,24 @@ pub(super) fn strip_dead_panic_info_location(
     let mut candidate_funcs: Vec<JsName> = Vec::new();
 
     for (name, res) in funcs.iter() {
-        if !live.contains(name) {
+        if !live.contains(name) || !res.is_ok() {
             continue;
         }
-        let Ok(func) = res else {
-            continue;
-        };
         let Some(item) = table.get(name) else {
             continue;
         };
         let Some(interns) = item.jir.interns() else {
             continue;
         };
-        let pi_tys = find_panic_info_types(interns);
-        if pi_tys.is_empty() {
+        let Some(meta) = interns_meta.get(interns) else {
+            continue;
+        };
+        if meta.pi_tys.is_empty() {
             continue;
         }
-        let types = &interns.types;
-        let pi_set: BTreeSet<mires_object::jir::TypeId> =
-            pi_tys.keys().map(|&t| types.peeled(t)).collect();
-        let pi_fields: BTreeMap<mires_object::jir::TypeId, BTreeSet<u32>> = pi_tys
-            .iter()
-            .map(|(&t, &(f, _))| (types.peeled(t), BTreeSet::from([f])))
-            .collect();
+        let Some(scan) = scans.get(name) else {
+            continue;
+        };
 
         // Root/exported functions taking or returning `PanicInfo` abort conservatively, except
         // Rust's internal `#[lang = "panic_impl"]` (`rust_begin_unwind`), which is `Linkage::Rooted`
@@ -299,171 +304,28 @@ pub(super) fn strip_dead_panic_info_location(
             && !opts.roots().iter().any(|r| r == name.as_str());
         let is_external_root = !is_internal_panic_impl
             && (item.linkage.is_root() || opts.roots().iter().any(|r| r == name.as_str()));
-        if is_external_root
-            && (func
-                .sig
-                .arguments
-                .iter()
-                .any(|&t| type_matches_or_ptr(types, t, &pi_set))
-                || type_matches_or_ptr(types, func.sig.result, &pi_set))
+        let flags = scan.flags;
+        if (is_external_root && flags.has(super::scan::PostDceScanFlags::PI_SIG_USES_PI))
+            || flags.has(super::scan::PostDceScanFlags::PI_ABORTS_UNCONDITIONALLY)
+            || flags.has(super::scan::PostDceScanFlags::PI_CALL_OTHER_ABORTS)
         {
             return false;
         }
-
-        let mut writes_loc = false;
-        for block in &func.blocks {
-            for op in block.all_ops() {
-                match &op.kind {
-                    OpKind::Field {
-                        base,
-                        variant: None,
-                        field,
-                    } => {
-                        let peeled = types.peeled(func.values[*base].ty);
-                        if pi_tys.get(&peeled).is_some_and(|&(f, _)| f == *field) {
-                            return false;
-                        }
-                    }
-                    OpKind::BorrowView {
-                        root,
-                        path,
-                        mutable,
-                    } => {
-                        let root_ty = match *root {
-                            Root::Cell(c) => func.cells[c].ty,
-                            Root::Value(v) => func.values[v].ty,
-                        };
-                        if proj_path_reads_target_field(types, root_ty, path, &pi_fields) {
-                            return false;
-                        }
-                        if *mutable
-                            && type_matches_or_ptr(types, root_ty, &pi_set)
-                            && path.is_empty()
-                        {
-                            return false;
-                        }
-                    }
-                    OpKind::RawView { root, .. } => {
-                        let root_ty = match *root {
-                            Root::Cell(c) => func.cells[c].ty,
-                            Root::Value(v) => func.values[v].ty,
-                        };
-                        if type_matches_or_ptr(types, root_ty, &pi_set) {
-                            return false;
-                        }
-                    }
-                    OpKind::Cast {
-                        kind, v, from, to, ..
-                    } => {
-                        if !matches!(kind, CastKind::Subtype)
-                            && (type_matches_or_ptr(types, func.values[*v].ty, &pi_set)
-                                || type_matches_or_ptr(types, *from, &pi_set)
-                                || type_matches_or_ptr(types, *to, &pi_set))
-                        {
-                            return false;
-                        }
-                    }
-                    OpKind::Call { callee, args, .. } => {
-                        if args
-                            .iter()
-                            .any(|&a| type_matches_or_ptr(types, func.values[a].ty, &pi_set))
-                        {
-                            let callee_known_internal = match callee {
-                                RCallee::Direct { link_name, .. } => interns
-                                    .str(*link_name)
-                                    .is_some_and(|s| funcs.get(s).is_some_and(Result::is_ok)),
-                                RCallee::Foreign { symbol, .. } => {
-                                    interns.str(*symbol).is_some_and(|s| {
-                                        funcs.get(s).is_some_and(Result::is_ok)
-                                            || ((s == "rust_begin_unwind"
-                                                || s.ends_with("17rust_begin_unwind"))
-                                                && unique_rust_begin_unwind.is_some())
-                                    })
-                                }
-                                _ => false,
-                            };
-                            if !callee_known_internal {
-                                return false;
-                            }
-                        }
-                    }
-                    OpKind::Intrinsic { args, .. } | OpKind::Host { args, .. } => {
-                        if args
-                            .iter()
-                            .any(|&a| type_matches_or_ptr(types, func.values[a].ty, &pi_set))
-                        {
-                            return false;
-                        }
-                    }
-                    OpKind::Aggregate {
-                        variant: 0,
-                        fields,
-                        active_field: None,
-                        ..
-                    } => {
-                        let is_pi_ctor = op
-                            .result
-                            .is_some_and(|r| pi_set.contains(&types.peeled(func.values[r].ty)));
-                        if is_pi_ctor {
-                            writes_loc = true;
-                        } else if fields
-                            .iter()
-                            .any(|&f| type_matches_or_ptr(types, func.values[f].ty, &pi_set))
-                        {
-                            return false;
-                        }
-                    }
-                    OpKind::Aggregate { fields, .. } => {
-                        if fields
-                            .iter()
-                            .any(|&f| type_matches_or_ptr(types, func.values[f].ty, &pi_set))
-                        {
-                            return false;
-                        }
-                    }
-                    OpKind::Repeat { v, .. } | OpKind::StoreThrough { v, .. } => {
-                        if type_matches_or_ptr(types, func.values[*v].ty, &pi_set) {
-                            return false;
-                        }
-                    }
-                    OpKind::SetField {
-                        base,
-                        variant: None,
-                        field,
-                        v,
-                    } => {
-                        if type_matches_or_ptr(types, func.values[*v].ty, &pi_set) {
-                            return false;
-                        }
-                        let peeled = types.peeled(func.values[*base].ty);
-                        if pi_tys.get(&peeled).is_some_and(|&(f, _)| f == *field) {
-                            writes_loc = true;
-                        }
-                    }
-                    OpKind::SetField { v, .. } => {
-                        if type_matches_or_ptr(types, func.values[*v].ty, &pi_set) {
-                            return false;
-                        }
-                    }
-                    OpKind::Drop { root, glue, .. } if !matches!(glue, DropGlue::None) => {
-                        let root_ty = match *root {
-                            Root::Cell(c) => func.cells[c].ty,
-                            Root::Value(v) => func.values[v].ty,
-                        };
-                        if type_matches_or_ptr(types, root_ty, &pi_set) {
-                            return false;
-                        }
-                    }
-                    _ => {}
-                }
-            }
-            if let RTerm::Return(Some(v)) = block.term {
-                if type_matches_or_ptr(types, func.values[v].ty, &pi_set) {
-                    return false;
-                }
+        for target in &scan.pi_call_direct_link_names {
+            if !funcs.get(target).is_some_and(Result::is_ok) {
+                return false;
             }
         }
-        if writes_loc {
+        for sym in &scan.pi_call_foreign_symbols {
+            let known = funcs.get(sym).is_some_and(Result::is_ok)
+                || ((sym.as_str() == "rust_begin_unwind"
+                    || sym.as_str().ends_with("17rust_begin_unwind"))
+                    && unique_rust_begin_unwind.is_some());
+            if !known {
+                return false;
+            }
+        }
+        if flags.has(super::scan::PostDceScanFlags::PI_WRITES_LOC) {
             candidate_funcs.push(name.clone());
         }
     }
@@ -477,11 +339,32 @@ pub(super) fn strip_dead_panic_info_location(
         let Some(interns) = table.get(&name).and_then(|it| it.jir.interns()) else {
             continue;
         };
-        if let Some(Ok(vf)) = funcs.get_mut(&name) {
-            if let Some(updated) = zero_panic_info_location_in_func(vf, interns) {
+        let Some(meta) = interns_meta.get(interns) else {
+            continue;
+        };
+        let modified = if let Some(Ok(vf)) = funcs.get_mut(&name) {
+            if let Some(updated) =
+                zero_panic_info_location_in_func_with_tys(vf, interns, &meta.pi_tys)
+            {
                 *vf = updated;
-                any_modified = true;
+                true
+            } else {
+                false
             }
+        } else {
+            false
+        };
+        if modified {
+            any_modified = true;
+            mutated_funcs.insert(name.clone());
+            super::scan::rescan_mutated_func(
+                &name,
+                table,
+                funcs,
+                interns_meta,
+                check_tw_dce,
+                scans,
+            );
         }
     }
     any_modified

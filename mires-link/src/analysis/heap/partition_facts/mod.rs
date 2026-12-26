@@ -40,8 +40,12 @@ use super::boxes::{BoxScanAcc, BoxedSet, FieldSlotKey};
 use super::unboxed_box::UnboxedBoxMeta;
 use super::{HeapAnalysis, NonAdtBoxKey, NonAdtElemKey, TrackedSet, ZstKey};
 
-pub(crate) use hash::hash_partition_heap_slice;
+pub(crate) use hash::{hash_partition_heap_slice, hash_partition_heap_slice_filtered};
+#[cfg(test)]
 pub use scan::scan_partition_heap_facts;
+pub(crate) use scan::{
+    scan_partition_heap_facts_with_cache, ItemHeapCacheLookup, ScannedItemHeapFact,
+};
 pub use solve::solve_heap_and_byte_views_from_partition_facts_with_allocator;
 
 /// Deterministically solves whole-program [`ByteViewPlan`] and [`HeapAnalysis`] from merged
@@ -639,6 +643,32 @@ pub struct PartitionHeapFacts {
     unboxed_box_disqualified: BTreeMap<u32, Vec<TypeId>>,
     /// Per-item `Vec<T, Global>` types disqualified from bare JS `Array` erasure.
     bare_arr_disqualified: BTreeMap<u32, Vec<TypeId>>,
+}
+
+impl PartitionHeapFacts {
+    /// Approximate heap memory footprint for bounded daemon RAM LRU accounting.
+    pub(crate) fn estimated_bytes(&self) -> usize {
+        let mut total = std::mem::size_of::<Self>()
+            .saturating_add(self.str_pool.len().saturating_mul(48))
+            .saturating_add(
+                self.items
+                    .len()
+                    .saturating_mul(std::mem::size_of::<ItemHeapFact>() + 128),
+            )
+            .saturating_add(self.vtables.len().saturating_mul(32))
+            .saturating_add(self.referenced_adt_defs.len().saturating_mul(16))
+            .saturating_add(self.referenced_adt_types.len().saturating_mul(8))
+            .saturating_add(self.referenced_non_adt_keys.len().saturating_mul(48))
+            .saturating_add(self.referenced_zst_keys.len().saturating_mul(24))
+            .saturating_add(self.referenced_arr_vec_types.len().saturating_mul(8))
+            .saturating_add(self.referenced_smi_vec_types.len().saturating_mul(8))
+            .saturating_add(self.referenced_unboxed_box_types.len().saturating_mul(8))
+            .saturating_add(self.ptr_world_items.len().saturating_mul(256));
+        for s in &self.str_pool {
+            total = total.saturating_add(s.as_str().len());
+        }
+        total.max(1)
+    }
 }
 
 /// Result of whole-program [`ByteViewPlan`] and [`HeapAnalysis`] solving from merged

@@ -30,7 +30,7 @@ use super::decode::{
 use super::keys::{
     build_zero_arg_fn_index, collect_zero_arg_callees, collect_zero_arg_callees_with_index,
     compute_content_key, compute_full_key, compute_opts_hash, compute_program_strprov_key,
-    compute_strprov_witness_context_key, hash_item_summary_and_sections, hash_str,
+    compute_strprov_witness_context_key, hash_item_summary_and_sections, hash_str, OriginHashMode,
 };
 use super::lane::{
     collect_extra_hit_misses, install_global_bigints_on_all_hit, install_needed_i64_pair_helpers,
@@ -39,10 +39,10 @@ use super::lane::{
 use super::meta::{compute_item_meta_facts, func_has_local_str_prov_op};
 use super::probe;
 use super::{
-    discover_core_and_alloc_crate_ids, is_core_or_alloc_item, is_offered_item,
-    partition_id_for_with_cgu, partition_items_with_cgu, BaselineItemOutcome, BaselineLowerer,
-    BaselinePlan, BaselineRunResult, CguPartitionMap, GlobalPlan, GlobalPlanSlice, MissBatchInput,
-    MissBatchOutput, PartIdx, PartitionId, MAX_WITNESS_PARTITIONS,
+    discover_core_and_alloc_crate_ids, is_core_or_alloc_item, is_offered_item, partition_id_for,
+    partition_items, BaselineItemOutcome, BaselineLowerer, BaselinePlan, BaselineRunResult,
+    CguPartitionMap, GlobalPlan, GlobalPlanSlice, MissBatchInput, MissBatchOutput, PartIdx,
+    PartitionId, MAX_WITNESS_PARTITIONS,
 };
 
 /// Inputs to [`run_baseline_with_cgu`].
@@ -102,7 +102,6 @@ pub(super) struct PartitionedSession<'a> {
     reachable: Vec<JsName>,
     opts: &'a Opts,
     cache: PartitionCache,
-    cgu_map: &'a CguPartitionMap,
 }
 
 pub(super) struct Stage1Planned<'a> {
@@ -151,7 +150,7 @@ impl<'a> PartitionedSession<'a> {
         reachable: &[JsName],
         opts: &'a Opts,
         cache_dir: &Path,
-        cgu_map: &'a CguPartitionMap,
+        _cgu_map: &'a CguPartitionMap,
         mem_cache: Option<Arc<crate::daemon::PartitionMemCache>>,
     ) -> Self {
         Self {
@@ -160,7 +159,6 @@ impl<'a> PartitionedSession<'a> {
             reachable: reachable.to_vec(),
             opts,
             cache: PartitionCache::with_mem_cache(cache_dir.to_path_buf(), mem_cache),
-            cgu_map,
         }
     }
 
@@ -180,7 +178,7 @@ impl<'a> PartitionedSession<'a> {
 
         let core_and_alloc_ids = discover_core_and_alloc_crate_ids(self.table);
         let mut raw_partitions: IndexVec<PartIdx, (PartitionId, Vec<JsName>)> =
-            partition_items_with_cgu(self.table, &self.reachable, self.cgu_map)
+            partition_items(self.table, &self.reachable)
                 .into_iter()
                 .collect();
         let mut content_keys: IndexVec<PartIdx, ContentKey> =
@@ -776,7 +774,7 @@ fn compute_partition_type_id_deps_epoch(
     for dep_name in callees {
         hash_str(&mut hasher, dep_name.as_str());
         if let Some(dep) = table.get(dep_name) {
-            hash_item_summary_and_sections(&mut hasher, dep, false, false);
+            hash_item_summary_and_sections(&mut hasher, dep, OriginHashMode::Skip, false);
         }
     }
     Some(hasher.finish())
@@ -803,7 +801,6 @@ fn witness_funcs_to_partitions(
     table: &BTreeMap<JsName, LinkItem>,
     part_key_map: &BTreeMap<(&str, u32), ContentKey>,
     has_type_id: bool,
-    cgu_map: &CguPartitionMap,
 ) -> Option<Vec<(String, u32, ContentKey)>> {
     if witness_funcs.is_empty() {
         return None;
@@ -816,7 +813,7 @@ fn witness_funcs_to_partitions(
     let mut parts: BTreeMap<(String, u32), ContentKey> = BTreeMap::new();
     for name in &expanded_funcs {
         let item = table.get(name)?;
-        let pid = partition_id_for_with_cgu(item, cgu_map);
+        let pid = partition_id_for(item);
         let &content_key = part_key_map.get(&(pid.crate_name.as_str(), pid.bucket))?;
         parts.insert((pid.crate_name, pid.bucket), content_key);
     }
@@ -856,7 +853,6 @@ fn try_stage1_fat_str_probe(
     runner: &dyn BaselineLowerer,
 ) -> bool {
     let _scope = crate::profile::scope("partition.stage1_probe");
-    let cgu_map = session.cgu_map;
     let Some(witness_func_sets) = probe::run_stage1_fat_str_probe(
         session.dcx,
         session.table,
@@ -864,7 +860,7 @@ fn try_stage1_fat_str_probe(
         session.opts,
         thin_scan,
         runner,
-        |item| partition_id_for_with_cgu(item, cgu_map),
+        partition_id_for,
     ) else {
         return false;
     };
@@ -872,13 +868,7 @@ fn try_stage1_fat_str_probe(
     let witness_entries: Vec<Vec<(String, u32, ContentKey)>> = witness_func_sets
         .iter()
         .filter_map(|w| {
-            witness_funcs_to_partitions(
-                w,
-                session.table,
-                part_key_map,
-                thin_scan.any_type_id(),
-                session.cgu_map,
-            )
+            witness_funcs_to_partitions(w, session.table, part_key_map, thin_scan.any_type_id())
         })
         .collect();
     let ctx_key = compute_strprov_witness_context_key(
@@ -1055,10 +1045,9 @@ fn run_stage1_full_analysis(
         session.opts,
     );
     if session.reachable.len() != prev_len {
-        *raw_partitions =
-            partition_items_with_cgu(session.table, &session.reachable, session.cgu_map)
-                .into_iter()
-                .collect();
+        *raw_partitions = partition_items(session.table, &session.reachable)
+            .into_iter()
+            .collect();
         let table: &BTreeMap<JsName, LinkItem> = session.table;
         let opts = session.opts;
         *content_keys = IndexVec::from(crate::par::map(
@@ -1156,7 +1145,6 @@ fn run_stage1_full_analysis(
                             session.table,
                             &final_part_key_map,
                             witness_has_type_id,
-                            session.cgu_map,
                         )
                     })
                     .collect();

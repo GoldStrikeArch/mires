@@ -49,7 +49,10 @@ mod zero_offset;
 #[cfg(test)]
 mod tests;
 
-pub(crate) use plan::PlannedAbi;
+pub(crate) use plan::{
+    classify_single_item_abi_candidacy, compute_single_caller_result_profile_hash,
+    scan_single_item_abi_facts, PartitionAbiCallerCheck, PartitionAbiPlanMeta, PlannedAbi,
+};
 #[cfg(test)]
 pub use plan::{plan_excluding, plan_excluding_with_fat_str};
 #[expect(unused_imports, reason = "re-exported public flat-ABI planner API")]
@@ -77,3 +80,4 @@ pub use shapes::{
     ScalarRefAccess, SentinelOkPayload, SentinelResultShape, TaggedLane, TaggedShape,
     TaggedSubLane,
 };
+pub(crate) use zero_offset::{func_zero_offset_op_count, verify_caller_zero_offset_unchanged};

@@ -75,6 +75,7 @@ fn hash_field_pair_slice(
 fn hash_symbol_param_slices(
     hasher: &mut Hasher128,
     facts: &PartitionHeapFacts,
+    item_filter: Option<&BTreeSet<&str>>,
     identity_free_array_params: &BTreeMap<JsName, u64>,
     addr_free_ref_params: &AddrFreeRefParams,
     std_crate_ids: &BTreeSet<u64>,
@@ -85,6 +86,11 @@ fn hash_symbol_param_slices(
         .then(|| {
             let mut seen: Vec<bool> = vec![false; facts.str_pool.len()];
             for item in &facts.items {
+                if item_filter
+                    .is_some_and(|set| !set.contains(facts.str_pool[item.name as usize].as_str()))
+                {
+                    continue;
+                }
                 seen[item.name as usize] = true;
                 for edge in &item.jir_callees {
                     seen[edge.callee as usize] = true;
@@ -175,6 +181,11 @@ fn hash_symbol_param_slices(
     if !unsize_vtables.is_empty() {
         let mut matched_vtables: Vec<(TypeId, Option<DefinitionId>, u8)> = Vec::new();
         for item in &facts.items {
+            if item_filter
+                .is_some_and(|set| !set.contains(facts.str_pool[item.name as usize].as_str()))
+            {
+                continue;
+            }
             for &query in &item.unsize_vtable_queries {
                 if let Some(&mask) = unsize_vtables.get(&query) {
                     matched_vtables.push((query.0, query.1, mask));
@@ -198,7 +209,21 @@ fn hash_symbol_param_slices(
     }
 }
 
-fn hash_ext_slice(hasher: &mut Hasher128, facts: &PartitionHeapFacts, ext: Option<&HeapPlanExt>) {
+fn hash_ext_slice(
+    hasher: &mut Hasher128,
+    facts: &PartitionHeapFacts,
+    item_filter: Option<&BTreeSet<&str>>,
+    ext: Option<&HeapPlanExt>,
+) {
+    let item_included = |item_idx: u32| -> bool {
+        let Some(set) = item_filter else {
+            return true;
+        };
+        facts
+            .items
+            .get(item_idx as usize)
+            .is_some_and(|it| set.contains(facts.str_pool[it.name as usize].as_str()))
+    };
     // Section 11: Narrow partition-referenced extended per-type container, box-array, and
     // PtrWorldPlan state (so unrelated partitions never bust this partition's cache key).
     hasher.write(&[11]);
@@ -224,11 +249,15 @@ fn hash_ext_slice(hasher: &mut Hasher128, facts: &PartitionHeapFacts, ext: Optio
         .filter(|s| !s.is_empty());
     let rel_vec_tys: BTreeSet<TypeId> = if vec_int_exact.is_some() || vec_raw_exact.is_some() {
         let mut s: BTreeSet<TypeId> = facts.referenced_adt_types.iter().copied().collect();
-        for &ty in facts.item_vec_tys.values() {
-            s.insert(ty);
+        for (&idx, &ty) in &facts.item_vec_tys {
+            if item_included(idx) {
+                s.insert(ty);
+            }
         }
-        for (tys, _) in facts.vec_int_types.values() {
-            s.extend(tys.iter().copied());
+        for (&idx, (tys, _)) in &facts.vec_int_types {
+            if item_included(idx) {
+                s.extend(tys.iter().copied());
+            }
         }
         s
     } else {
@@ -254,14 +283,18 @@ fn hash_ext_slice(hasher: &mut Hasher128, facts: &PartitionHeapFacts, ext: Optio
     hasher.write(&[0]);
     if let Some(exact) = ext.rc_retyped.exact().filter(|s| !s.is_empty()) {
         let mut rel_rc_tys: BTreeSet<TypeId> = facts.referenced_adt_types.iter().copied().collect();
-        for &(tail_ty, elem_ty) in facts.item_rc_slice_tys.values() {
-            rel_rc_tys.insert(tail_ty);
-            if let Some(e) = elem_ty {
-                rel_rc_tys.insert(e);
+        for (&idx, &(tail_ty, elem_ty)) in &facts.item_rc_slice_tys {
+            if item_included(idx) {
+                rel_rc_tys.insert(tail_ty);
+                if let Some(e) = elem_ty {
+                    rel_rc_tys.insert(e);
+                }
             }
         }
-        for tys in facts.rc_retype_types.values() {
-            rel_rc_tys.extend(tys.iter().copied());
+        for (&idx, tys) in &facts.rc_retype_types {
+            if item_included(idx) {
+                rel_rc_tys.extend(tys.iter().copied());
+            }
         }
         for &ty in &rel_rc_tys {
             if exact.contains(&ty) {
@@ -289,7 +322,10 @@ fn hash_ext_slice(hasher: &mut Hasher128, facts: &PartitionHeapFacts, ext: Optio
         hasher.write(&[1]);
         pw.update_partition_hash(
             hasher,
-            facts.ptr_world_items.values(),
+            facts
+                .ptr_world_items
+                .iter()
+                .filter_map(|(&idx, summary)| item_included(idx).then_some(summary)),
             &facts.referenced_adt_defs,
         );
     } else {
@@ -323,6 +359,30 @@ fn hash_zst_slice(
 pub(crate) fn hash_partition_heap_slice(
     hasher: &mut Hasher128,
     facts: &PartitionHeapFacts,
+    heap: &HeapPlan,
+    byte_views: ByteViewPlan,
+    plain_box_only: bool,
+    has_int_to_ptr: bool,
+) {
+    hash_partition_heap_slice_filtered(
+        hasher,
+        facts,
+        None,
+        heap,
+        byte_views,
+        plain_box_only,
+        has_int_to_ptr,
+    );
+}
+
+/// Like [`hash_partition_heap_slice`], optionally restricting per-item sections (array/addr-free
+/// params, unsize vtables, per-item container/Rc refs, and `PtrWorld` item summaries) to the exact
+/// `item_filter` subset imported or devirtualized from `facts`'s partition. Partition-wide
+/// `referenced_*` type sets remain hashed as a sound superset of the filtered items' types.
+pub(crate) fn hash_partition_heap_slice_filtered(
+    hasher: &mut Hasher128,
+    facts: &PartitionHeapFacts,
+    item_filter: Option<&BTreeSet<&str>>,
     heap: &HeapPlan,
     byte_views: ByteViewPlan,
     plain_box_only: bool,
@@ -463,6 +523,7 @@ pub(crate) fn hash_partition_heap_slice(
     hash_symbol_param_slices(
         hasher,
         facts,
+        item_filter,
         identity_free_array_params,
         addr_free_ref_params,
         std_crate_ids,
@@ -470,7 +531,7 @@ pub(crate) fn hash_partition_heap_slice(
     );
 
     // Section 11: Partition-referenced extended `HeapPlanExt` slice.
-    hash_ext_slice(hasher, facts, ext.as_deref());
+    hash_ext_slice(hasher, facts, item_filter, ext.as_deref());
 
     // Section 12: Partition-referenced `smi_arr_vec_types`.
     hasher.write(&[12]);

@@ -123,12 +123,7 @@ fn is_formatter_struct_ty(interns: &crate::jir::Interns, ty: mires_object::jir::
     has_options && has_buf
 }
 
-fn is_verified_f64_display_fmt_body(
-    func: &Func,
-    interns: &crate::jir::Interns,
-    items: &ItemIndex,
-) -> bool {
-    use mires_jir_ssa::repr::OpKind;
+pub(super) fn has_f64_display_fmt_sig(func: &Func, interns: &crate::jir::Interns) -> bool {
     use mires_object::jir::types::{FloatWidth, TypeKind};
 
     if func.sig.abi.caller_location
@@ -151,7 +146,17 @@ fn is_verified_f64_display_fmt_body(
         Some(TypeKind::Reference { pointee, mutable: true })
             if is_formatter_struct_ty(interns, *pointee)
     );
-    if !arg0_ok || !arg1_ok {
+    arg0_ok && arg1_ok
+}
+
+fn is_verified_f64_display_fmt_body(
+    func: &Func,
+    interns: &crate::jir::Interns,
+    items: &ItemIndex,
+) -> bool {
+    use mires_jir_ssa::repr::OpKind;
+
+    if !has_f64_display_fmt_sig(func, interns) {
         return false;
     }
     let def_info = build_func_def_info(func);
@@ -844,13 +849,21 @@ fn match_unpadded_f64_display_site(
     })
 }
 
-pub(super) fn lower_unpadded_f64_display_to_string(
-    table: &BTreeMap<JsName, LinkItem>,
+#[expect(
+    clippy::too_many_arguments,
+    clippy::too_many_lines,
+    reason = "internal post_dce f64_display pass consuming cached per-function scans"
+)]
+pub(super) fn lower_unpadded_f64_display_to_string<'a>(
+    table: &'a BTreeMap<JsName, LinkItem>,
     live: &BTreeSet<JsName>,
     funcs: &mut BTreeMap<JsName, Result<VerifiedFunc<AbiRewritten>, Decline>>,
     items: &ItemIndex,
     can_use_native_string: &dyn Fn(&JsName) -> bool,
-) {
+    interns_meta: &super::scan::InternsMetaMap<'a>,
+    scans: &mut BTreeMap<JsName, std::sync::Arc<super::scan::CachedPostDceFnScan>>,
+    mutated_funcs: &mut BTreeSet<JsName>,
+) -> BTreeSet<mires_object::jir::semantic::ItemId> {
     use mires_jir_ssa::repr::{Carrier, Dominators, Op, OpKind, RTerm, ValueDef};
     use mires_object::jir::origin::CallerLocation;
     use mires_object::jir::semantic::{CallSemantic, ConstTree, ItemId, StandardOperation};
@@ -863,6 +876,13 @@ pub(super) fn lower_unpadded_f64_display_to_string(
         let Ok(vf) = res else {
             continue;
         };
+        if scans.get(name).is_some_and(|scan| {
+            !scan
+                .flags
+                .has(super::scan::PostDceScanFlags::IS_F64_DISPLAY_SIG)
+        }) {
+            continue;
+        }
         let Some(item) = table.get(name) else {
             continue;
         };
@@ -879,12 +899,21 @@ pub(super) fn lower_unpadded_f64_display_to_string(
         }
     }
     if f64_display_items.is_empty() {
-        return;
+        return f64_display_items;
     }
 
+    // Only inspect callers whose direct call set intersects `f64_display_items` (skips ~99.8% of
+    // functions without building `FuncDefInfo`).
     let caller_names: Vec<JsName> = funcs
         .keys()
-        .filter(|name| live.contains(*name))
+        .filter(|name| {
+            live.contains(*name)
+                && scans.get(*name).is_none_or(|scan| {
+                    scan.direct_callee_items
+                        .iter()
+                        .any(|id| f64_display_items.contains(id))
+                })
+        })
         .cloned()
         .collect();
     for name in caller_names {
@@ -894,204 +923,223 @@ pub(super) fn lower_unpadded_f64_display_to_string(
         let Some(interns) = table.get(&name).and_then(|it| it.jir.interns()) else {
             continue;
         };
-        let Some(Ok(vf)) = funcs.get_mut(&name) else {
-            continue;
-        };
-        let sites: Vec<UnpaddedF64DisplaySite> = {
-            let f = vf.as_func();
-            let def_info = build_func_def_info(f);
-            let mut doms_cache: Option<Dominators> = None;
-            let mut found = Vec::new();
-            for (bb, block) in f.blocks.iter_enumerated() {
-                for (oi, op) in block.plain_ops.iter().enumerate() {
-                    if let OpKind::Call {
-                        callee: RCallee::Direct { item, .. },
-                        args,
-                        ..
-                    } = &op.kind
-                    {
-                        if f64_display_items.contains(item) {
-                            let doms = doms_cache.get_or_insert_with(|| Dominators::of(f));
-                            let cx = DisplayMatchCx {
-                                func: f,
-                                interns,
-                                items,
-                                def_info: &def_info,
-                                doms,
-                                bb,
-                                op_idx: Some(oi),
-                            };
-                            if let Some(site) = match_unpadded_f64_display_site(&cx, op, args) {
-                                found.push(site);
-                            }
-                        }
-                    }
-                }
-                if let Some(inv_op) = block.invoke_op() {
-                    if let OpKind::Call {
-                        callee: RCallee::Direct { item, .. },
-                        args,
-                        ..
-                    } = &inv_op.kind
-                    {
-                        if f64_display_items.contains(item) {
-                            let doms = doms_cache.get_or_insert_with(|| Dominators::of(f));
-                            let cx = DisplayMatchCx {
-                                func: f,
-                                interns,
-                                items,
-                                def_info: &def_info,
-                                doms,
-                                bb,
-                                op_idx: None,
-                            };
-                            if let Some(site) = match_unpadded_f64_display_site(&cx, inv_op, args) {
-                                found.push(site);
-                            }
-                        }
-                    }
-                }
-            }
-            found
-        };
-        if sites.is_empty() {
-            continue;
-        }
-        let mut sites_rev = sites;
-        sites_rev.sort_by(|a, b| b.bb.cmp(&a.bb).then_with(|| b.op_idx.cmp(&a.op_idx)));
-        if let Ok((verified, (), _)) = vf.clone().try_pass_tracked_with_interns(interns, |fm| {
-            {
-                let candidate = fm.raw_mut();
-                for site in sites_rev {
-                    let origin = match site.op_idx {
-                        Some(oi) => candidate.blocks[site.bb].plain_ops[oi].origin,
-                        None => candidate.blocks[site.bb]
-                            .invoke_op()
-                            .map_or(mires_object::jir::OriginId(0), |op| op.origin),
-                    };
-                    let str_ty = match site.str_dest {
-                        StrDest::Cell(c) => candidate.cells[c].ty,
-                        StrDest::Value { str_val, .. } => candidate.values[str_val].ty,
-                    };
-                    let new_str = candidate.values.push(ValueDef {
-                        ty: str_ty,
-                        carrier: Carrier::Baseline,
-                        origin,
-                    });
-                    let mut inserted = Vec::new();
-                    inserted.push(Op {
-                        result: Some(new_str),
-                        origin,
-                        kind: OpKind::Call {
-                            callee: RCallee::Nop,
-                            args: vec![site.val_ref],
-                            semantic: CallSemantic::Standard(StandardOperation::F64SpecToString),
-                            track_caller: CallerLocation::NotTracked,
-                        },
-                    });
-                    match site.str_dest {
-                        StrDest::Cell(str_cell) => {
-                            inserted.push(Op {
-                                result: None,
-                                origin,
-                                kind: OpKind::CellStore {
-                                    cell: str_cell,
-                                    v: new_str,
-                                },
-                            });
-                        }
-                        StrDest::Value {
-                            str_val,
-                            str_borrow_val,
-                        } => {
-                            for block in &mut candidate.blocks {
-                                for mut op in block.all_ops_mut() {
-                                    if op.result() == Some(str_borrow_val) {
-                                        continue;
-                                    }
-                                    op.visit_values_mut(|v| {
-                                        if *v == str_val {
-                                            *v = new_str;
-                                        }
-                                    });
-                                }
-                                block.term.visit_values_mut(|v| {
-                                    if *v == str_val {
-                                        *v = new_str;
-                                    }
-                                });
-                            }
-                        }
-                    }
-                    let mut ok_fields = Vec::new();
-                    if let Some((_, _, ref zst_tys)) = site.ok_variant {
-                        for &zty in zst_tys {
-                            let zv = candidate.values.push(ValueDef {
-                                ty: zty,
-                                carrier: Carrier::Baseline,
-                                origin,
-                            });
-                            inserted.push(Op {
-                                result: Some(zv),
-                                origin,
-                                kind: OpKind::Const(ConstTree::Unit),
-                            });
-                            ok_fields.push(zv);
-                        }
-                    }
-                    match site.op_idx {
-                        Some(oi) => {
-                            if let Some((res_ty, ok_idx, _)) = site.ok_variant {
-                                candidate.blocks[site.bb].plain_ops[oi].kind = OpKind::Aggregate {
-                                    ty: res_ty,
-                                    variant: ok_idx,
-                                    active_field: None,
-                                    fields: ok_fields,
+        let modified = if let Some(Ok(vf)) = funcs.get_mut(&name) {
+            let sites: Vec<UnpaddedF64DisplaySite> = {
+                let f = vf.as_func();
+                let def_info = build_func_def_info(f);
+                let mut doms_cache: Option<Dominators> = None;
+                let mut found = Vec::new();
+                for (bb, block) in f.blocks.iter_enumerated() {
+                    for (oi, op) in block.plain_ops.iter().enumerate() {
+                        if let OpKind::Call {
+                            callee: RCallee::Direct { item, .. },
+                            args,
+                            ..
+                        } = &op.kind
+                        {
+                            if f64_display_items.contains(item) {
+                                let doms = doms_cache.get_or_insert_with(|| Dominators::of(f));
+                                let cx = DisplayMatchCx {
+                                    func: f,
+                                    interns,
+                                    items,
+                                    def_info: &def_info,
+                                    doms,
+                                    bb,
+                                    op_idx: Some(oi),
                                 };
-                                candidate.blocks[site.bb].plain_ops.splice(oi..oi, inserted);
-                            } else {
-                                candidate.blocks[site.bb]
-                                    .plain_ops
-                                    .splice(oi..=oi, inserted);
+                                if let Some(site) = match_unpadded_f64_display_site(&cx, op, args) {
+                                    found.push(site);
+                                }
                             }
                         }
-                        None => {
-                            let old_term = std::mem::replace(
-                                &mut candidate.blocks[site.bb].term,
-                                RTerm::Unreachable,
-                            );
-                            if let RTerm::Invoke { op, normal, .. } = old_term {
-                                candidate.blocks[site.bb].plain_ops.extend(inserted);
-                                if let (Some(res), Some((res_ty, ok_idx, _))) =
-                                    (op.result, site.ok_variant)
+                    }
+                    if let Some(inv_op) = block.invoke_op() {
+                        if let OpKind::Call {
+                            callee: RCallee::Direct { item, .. },
+                            args,
+                            ..
+                        } = &inv_op.kind
+                        {
+                            if f64_display_items.contains(item) {
+                                let doms = doms_cache.get_or_insert_with(|| Dominators::of(f));
+                                let cx = DisplayMatchCx {
+                                    func: f,
+                                    interns,
+                                    items,
+                                    def_info: &def_info,
+                                    doms,
+                                    bb,
+                                    op_idx: None,
+                                };
+                                if let Some(site) =
+                                    match_unpadded_f64_display_site(&cx, inv_op, args)
                                 {
-                                    candidate.blocks[site.bb].plain_ops.push(Op {
-                                        result: Some(res),
-                                        origin,
-                                        kind: OpKind::Aggregate {
-                                            ty: res_ty,
-                                            variant: ok_idx,
-                                            active_field: None,
-                                            fields: ok_fields,
-                                        },
-                                    });
+                                    found.push(site);
                                 }
-                                candidate.blocks[site.bb].term = RTerm::Goto(normal);
                             }
                         }
                     }
                 }
+                found
+            };
+            if sites.is_empty() {
+                false
+            } else {
+                let mut sites_rev = sites;
+                sites_rev.sort_by(|a, b| b.bb.cmp(&a.bb).then_with(|| b.op_idx.cmp(&a.op_idx)));
+                if let Ok((verified, (), _)) =
+                    vf.clone().try_pass_tracked_with_interns(interns, |fm| {
+                        {
+                            let candidate = fm.raw_mut();
+                            for site in sites_rev {
+                                let origin = match site.op_idx {
+                                    Some(oi) => candidate.blocks[site.bb].plain_ops[oi].origin,
+                                    None => candidate.blocks[site.bb]
+                                        .invoke_op()
+                                        .map_or(mires_object::jir::OriginId(0), |op| op.origin),
+                                };
+                                let str_ty = match site.str_dest {
+                                    StrDest::Cell(c) => candidate.cells[c].ty,
+                                    StrDest::Value { str_val, .. } => candidate.values[str_val].ty,
+                                };
+                                let new_str = candidate.values.push(ValueDef {
+                                    ty: str_ty,
+                                    carrier: Carrier::Baseline,
+                                    origin,
+                                });
+                                let mut inserted = Vec::new();
+                                inserted.push(Op {
+                                    result: Some(new_str),
+                                    origin,
+                                    kind: OpKind::Call {
+                                        callee: RCallee::Nop,
+                                        args: vec![site.val_ref],
+                                        semantic: CallSemantic::Standard(
+                                            StandardOperation::F64SpecToString,
+                                        ),
+                                        track_caller: CallerLocation::NotTracked,
+                                    },
+                                });
+                                match site.str_dest {
+                                    StrDest::Cell(str_cell) => {
+                                        inserted.push(Op {
+                                            result: None,
+                                            origin,
+                                            kind: OpKind::CellStore {
+                                                cell: str_cell,
+                                                v: new_str,
+                                            },
+                                        });
+                                    }
+                                    StrDest::Value {
+                                        str_val,
+                                        str_borrow_val,
+                                    } => {
+                                        for block in &mut candidate.blocks {
+                                            for mut op in block.all_ops_mut() {
+                                                if op.result() == Some(str_borrow_val) {
+                                                    continue;
+                                                }
+                                                op.visit_values_mut(|v| {
+                                                    if *v == str_val {
+                                                        *v = new_str;
+                                                    }
+                                                });
+                                            }
+                                            block.term.visit_values_mut(|v| {
+                                                if *v == str_val {
+                                                    *v = new_str;
+                                                }
+                                            });
+                                        }
+                                    }
+                                }
+                                let mut ok_fields = Vec::new();
+                                if let Some((_, _, ref zst_tys)) = site.ok_variant {
+                                    for &zty in zst_tys {
+                                        let zv = candidate.values.push(ValueDef {
+                                            ty: zty,
+                                            carrier: Carrier::Baseline,
+                                            origin,
+                                        });
+                                        inserted.push(Op {
+                                            result: Some(zv),
+                                            origin,
+                                            kind: OpKind::Const(ConstTree::Unit),
+                                        });
+                                        ok_fields.push(zv);
+                                    }
+                                }
+                                match site.op_idx {
+                                    Some(oi) => {
+                                        if let Some((res_ty, ok_idx, _)) = site.ok_variant {
+                                            candidate.blocks[site.bb].plain_ops[oi].kind =
+                                                OpKind::Aggregate {
+                                                    ty: res_ty,
+                                                    variant: ok_idx,
+                                                    active_field: None,
+                                                    fields: ok_fields,
+                                                };
+                                            candidate.blocks[site.bb]
+                                                .plain_ops
+                                                .splice(oi..oi, inserted);
+                                        } else {
+                                            candidate.blocks[site.bb]
+                                                .plain_ops
+                                                .splice(oi..=oi, inserted);
+                                        }
+                                    }
+                                    None => {
+                                        let old_term = std::mem::replace(
+                                            &mut candidate.blocks[site.bb].term,
+                                            RTerm::Unreachable,
+                                        );
+                                        if let RTerm::Invoke { op, normal, .. } = old_term {
+                                            candidate.blocks[site.bb].plain_ops.extend(inserted);
+                                            if let (Some(res), Some((res_ty, ok_idx, _))) =
+                                                (op.result, site.ok_variant)
+                                            {
+                                                candidate.blocks[site.bb].plain_ops.push(Op {
+                                                    result: Some(res),
+                                                    origin,
+                                                    kind: OpKind::Aggregate {
+                                                        ty: res_ty,
+                                                        variant: ok_idx,
+                                                        active_field: None,
+                                                        fields: ok_fields,
+                                                    },
+                                                });
+                                            }
+                                            candidate.blocks[site.bb].term = RTerm::Goto(normal);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        let mut witnesses = Vec::new();
+                        let _ = crate::opt::dce::run_tracked_with_interns(
+                            fm,
+                            &interns.types,
+                            interns,
+                            &crate::opt::dce::Options::default(),
+                            &mut witnesses,
+                        );
+                    })
+                {
+                    *vf = verified;
+                    true
+                } else {
+                    false
+                }
             }
-            let mut witnesses = Vec::new();
-            let _ = crate::opt::dce::run_tracked_with_interns(
-                fm,
-                &interns.types,
-                interns,
-                &crate::opt::dce::Options::default(),
-                &mut witnesses,
-            );
-        }) {
-            *vf = verified;
+        } else {
+            false
+        };
+        if modified {
+            mutated_funcs.insert(name.clone());
+            super::scan::rescan_mutated_func(&name, table, funcs, interns_meta, false, scans);
         }
     }
+    f64_display_items
 }

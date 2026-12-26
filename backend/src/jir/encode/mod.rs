@@ -14,6 +14,7 @@ mod origins;
 
 use std::collections::BTreeSet;
 use std::num::NonZeroU64;
+use std::sync::OnceLock;
 
 use rustc_abi::Size;
 use rustc_hir::def_id::DefId;
@@ -58,8 +59,12 @@ struct FinishedEncoded<'tcx> {
 
 /// Whether the debug-only self checks (postcard round trip of every body) run.
 fn self_check() -> bool {
-    cfg!(debug_assertions)
-        || std::env::var_os("MIRES_JIR_SELFCHECK").is_some_and(|value| value == "1")
+    if cfg!(debug_assertions) {
+        return true;
+    }
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED
+        .get_or_init(|| std::env::var_os("MIRES_JIR_SELFCHECK").is_some_and(|value| value == "1"))
 }
 
 fn flush_finished<'tcx>(cgu: &mut CguCx<'tcx>, finished: FinishedEncoded<'tcx>) -> EncodedJir {

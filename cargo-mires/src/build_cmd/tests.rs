@@ -253,6 +253,7 @@ fn sample_context(out_dir: PathBuf) -> PackageContext {
             edition: "2021".to_owned(),
             manifest_path: PathBuf::from("/ws/demo/Cargo.toml"),
             manifest_dir: PathBuf::from("/ws/demo"),
+            has_build_script: false,
         },
         target: SelectedTarget::Lib {
             name: "demo".to_owned(),
@@ -860,11 +861,12 @@ fn codegen_units_defaults_by_profile_and_honors_env_override() {
     );
     assert_eq!(
         resolve_codegen_units_with_override(Profile::ReleaseSpeed, None),
-        1
+        DEFAULT_RELEASE_CODEGEN_UNITS
     );
+    assert_eq!(DEFAULT_RELEASE_CODEGEN_UNITS, 8);
     assert_eq!(
         resolve_codegen_units_with_override(Profile::ReleaseSize, None),
-        1
+        8
     );
 
     assert_eq!(
@@ -876,8 +878,8 @@ fn codegen_units_defaults_by_profile_and_honors_env_override() {
         4
     );
     assert_eq!(
-        resolve_codegen_units_with_override(Profile::ReleaseSpeed, Some(" 8 ")),
-        8
+        resolve_codegen_units_with_override(Profile::ReleaseSpeed, Some(" 1 ")),
+        1
     );
     assert_eq!(
         resolve_codegen_units_with_override(Profile::Dev, Some("1")),
@@ -901,8 +903,8 @@ fn codegen_units_defaults_by_profile_and_honors_env_override() {
         );
         assert_eq!(
             resolve_codegen_units_with_override(Profile::ReleaseSpeed, Some(invalid)),
-            1,
-            "invalid override `{invalid}` should fall back to release default"
+            8,
+            "invalid override `{invalid}` should fall back to release multi-CGU default"
         );
     }
 }
@@ -2175,4 +2177,80 @@ fn publish_parts_dir_uses_dev_hash_header_fast_path_and_parallel_sync() {
         changed_legacy
     );
     assert!(!dst_dir.join("p_43.mjs").exists());
+}
+
+#[test]
+fn publish_artifacts_preserves_mtimes_when_mjs_dts_map_and_manifest_are_byte_identical() {
+    let dir = crate::util::TempDirGuard::create_unique(&env::temp_dir(), "cargo-mires-idemp-pub")
+        .unwrap();
+    let deps = dir.path().join("deps");
+    let out_dir = dir.path().join("dist");
+    fs::create_dir_all(&deps).unwrap();
+
+    let primary_js = b"export function hi() { return 1; }\n//# sourceMappingURL=demo-1111.map\n";
+    let raw_artifact = deps.join("demo-1111");
+    let uplifted = dir.path().join("demo.wasm");
+    fs::write(&raw_artifact, primary_js).unwrap();
+    fs::write(&uplifted, primary_js).unwrap();
+    fs::write(
+        deps.join("demo-1111.map"),
+        r#"{"version":3,"file":"demo-1111","sources":["src/lib.rs"],"mappings":"AAAA"}"#,
+    )
+    .unwrap();
+    fs::write(
+        deps.join("demo-1111.d.ts"),
+        "export function hi(): number;\n",
+    )
+    .unwrap();
+
+    let manifest = test_manifest(
+        BTreeMap::from([("demo".to_owned(), test_entry(EntryKind::Entry, "demo-1111"))]),
+        BTreeMap::from([(
+            "demo-1111".to_owned(),
+            test_artifact(ArtifactKind::Program, primary_js.len() as u64, zero_sha()),
+        )]),
+    );
+    fs::write(
+        deps.join("demo-1111.artifacts.json"),
+        serde_json::to_vec_pretty(&manifest).unwrap(),
+    )
+    .unwrap();
+
+    let mut ctx = sample_context(out_dir.clone());
+    ctx.workspace_root = dir.path().to_path_buf();
+    let toolchain = sample_toolchain("dylib-1", "mires-link-1");
+
+    publish_artifacts(&ctx, &toolchain, &uplifted, Some(&raw_artifact)).unwrap();
+
+    let out_js = out_dir.join("demo.mjs");
+    let out_dts = out_dir.join("demo.d.mts");
+    let out_map = out_dir.join("demo.mjs.map");
+    let out_manifest = out_dir.join("demo.artifacts.json");
+
+    let js_m1 = fs::metadata(&out_js).unwrap().modified().unwrap();
+    let dts_m1 = fs::metadata(&out_dts).unwrap().modified().unwrap();
+    let map_m1 = fs::metadata(&out_map).unwrap().modified().unwrap();
+    let man_m1 = fs::metadata(&out_manifest).unwrap().modified().unwrap();
+
+    std::thread::sleep(std::time::Duration::from_millis(30));
+
+    // Re-publish identical outputs: all mtimes must remain unchanged!
+    publish_artifacts(&ctx, &toolchain, &uplifted, Some(&raw_artifact)).unwrap();
+    assert_eq!(fs::metadata(&out_js).unwrap().modified().unwrap(), js_m1);
+    assert_eq!(fs::metadata(&out_dts).unwrap().modified().unwrap(), dts_m1);
+    assert_eq!(fs::metadata(&out_map).unwrap().modified().unwrap(), map_m1);
+    assert_eq!(
+        fs::metadata(&out_manifest).unwrap().modified().unwrap(),
+        man_m1
+    );
+
+    // Edit primary JS body only: `.mjs` updates while byte-identical `.d.mts` preserves its mtime!
+    std::thread::sleep(std::time::Duration::from_millis(30));
+    let updated_js = b"export function hi() { return 2; }\n//# sourceMappingURL=demo-1111.map\n";
+    fs::write(&raw_artifact, updated_js).unwrap();
+    fs::write(&uplifted, updated_js).unwrap();
+    publish_artifacts(&ctx, &toolchain, &uplifted, Some(&raw_artifact)).unwrap();
+    assert!(fs::read_to_string(&out_js).unwrap().contains("return 2;"));
+    assert_ne!(fs::metadata(&out_js).unwrap().modified().unwrap(), js_m1);
+    assert_eq!(fs::metadata(&out_dts).unwrap().modified().unwrap(), dts_m1);
 }

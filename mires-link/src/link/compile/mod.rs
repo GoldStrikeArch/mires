@@ -10,10 +10,13 @@ mod baseline_adapter;
 mod commit;
 mod driver;
 pub(crate) mod fat_region;
+pub(crate) mod fn_cache;
+pub(crate) use super::hoist_consts::HoistSkippedItemFacts;
 mod indexes;
 mod monolithic;
 mod o_group;
 mod phase_c;
+pub(crate) mod phase_c_cache;
 mod report;
 mod stage6_synth;
 #[cfg(test)]

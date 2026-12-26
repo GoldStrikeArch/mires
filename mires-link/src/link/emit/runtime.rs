@@ -1,25 +1,180 @@
 //! Inline/shared runtime preparation, `BoxSymMode` selection, lexical `__rt.*` member call
 //! rewriting, window/signed-byte lexical scans, `wasm-bindgen` diagnostics, and `shim_import`.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, OnceLock, PoisonError};
 
 use mires_jsast::artifact::{Artifact, ArtifactKind};
+use mires_object::jir::hash::{Hash128, Hasher128};
 
 use crate::diag::Sink;
+use crate::fast_hash::{LookupMap, LookupSet};
 use crate::item::{ItemKind, ItemMap, JsName, LinkItem, Linkage};
 use crate::jir::semantic::{BodySemantic, CallSemantic, Callee, HostPayload, Terminator};
 use crate::jir::types::{BoundaryKind, RepresentationCandidate, TypeId, TypeKind, TypeTable};
 use crate::jsast;
 use crate::jslex::TokenKind;
 use crate::opts::Opts;
-use crate::runtime_emit::{BoxSymMode, RuntimeBundleOptions, RuntimeFormat};
+use crate::runtime_emit::{
+    BoxSymMode, DirectInlinePrelude, RuntimeBundleOptions, RuntimeEmitError, RuntimeFormat,
+};
 
 use super::super::classes::ExportWireName;
 use super::super::partition::CguPartitionMap;
 use super::super::SHIM_NAMESPACE;
-use super::emitted::{byte_balanced_item_chunks, EmittedItem, PreparedItem, PreparedItems};
+use super::emitted::{
+    byte_balanced_indexed_item_chunks, byte_balanced_item_chunks, EmittedItem, PreparedItem,
+    PreparedItems,
+};
 use super::print::export_name_of_link;
+
+const MINIMAL_SHIM_CACHE_MAX: usize = 32;
+const DIRECT_PRELUDE_CACHE_MAX: usize = 16;
+
+struct CachedMinimalShim {
+    hash: Hash128,
+    format: RuntimeFormat,
+    options: RuntimeBundleOptions,
+    direct: BTreeSet<String>,
+    source: String,
+}
+
+struct CachedDirectPrelude {
+    hash: Hash128,
+    options: RuntimeBundleOptions,
+    direct: BTreeSet<String>,
+    forbidden_idents: BTreeSet<String>,
+    prelude: DirectInlinePrelude,
+}
+
+fn hash_runtime_bundle_options(hasher: &mut Hasher128, options: RuntimeBundleOptions) {
+    let box_sym_tag = match options.box_sym_mode {
+        BoxSymMode::NonEnumerable => 0u8,
+        BoxSymMode::FastDirect => 1u8,
+    };
+    hasher.write(&[
+        u8::from(options.minify),
+        box_sym_tag,
+        u8::from(options.elide_window_slots),
+        u8::from(options.elide_signed_byte_views),
+        u8::from(options.include_devtools_formatters),
+    ]);
+}
+
+fn hash_str_btree_set(hasher: &mut Hasher128, set: &BTreeSet<String>) {
+    hasher.write(&(set.len() as u64).to_le_bytes());
+    for entry in set {
+        hasher.write(&(entry.len() as u64).to_le_bytes());
+        hasher.write(entry.as_bytes());
+    }
+}
+
+fn emit_minimal_shim_cached(
+    direct: &BTreeSet<String>,
+    format: RuntimeFormat,
+    options: RuntimeBundleOptions,
+) -> Result<String, RuntimeEmitError> {
+    static CACHE: OnceLock<Mutex<Vec<CachedMinimalShim>>> = OnceLock::new();
+    let format_tag = match format {
+        RuntimeFormat::Script => 0u8,
+        RuntimeFormat::EsmModule => 1u8,
+        RuntimeFormat::SharedModule => 2u8,
+        RuntimeFormat::InlinePrelude => 3u8,
+    };
+    let mut hasher = Hasher128::new();
+    hasher.write(b"mires.emit.minimal_shim.v1\0");
+    hasher.write(&[format_tag]);
+    hash_runtime_bundle_options(&mut hasher, options);
+    hash_str_btree_set(&mut hasher, direct);
+    let hash = hasher.finish();
+
+    let lock = CACHE.get_or_init(|| Mutex::new(Vec::new()));
+    {
+        let cache = lock.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(entry) = cache.iter().find(|entry| {
+            entry.hash == hash
+                && entry.format == format
+                && entry.options == options
+                && entry.direct == *direct
+        }) {
+            return Ok(entry.source.clone());
+        }
+    }
+
+    let source = crate::runtime_emit::emit_minimal_shim_with_options(direct, format, options)?;
+    let mut cache = lock.lock().unwrap_or_else(PoisonError::into_inner);
+    if !cache.iter().any(|entry| {
+        entry.hash == hash
+            && entry.format == format
+            && entry.options == options
+            && entry.direct == *direct
+    }) {
+        if cache.len() >= MINIMAL_SHIM_CACHE_MAX {
+            cache.remove(0);
+        }
+        cache.push(CachedMinimalShim {
+            hash,
+            format,
+            options,
+            direct: direct.clone(),
+            source: source.clone(),
+        });
+    }
+    Ok(source)
+}
+
+fn emit_inline_direct_prelude_cached(
+    direct: &BTreeSet<String>,
+    forbidden_idents: &BTreeSet<String>,
+    options: RuntimeBundleOptions,
+) -> Result<DirectInlinePrelude, RuntimeEmitError> {
+    static CACHE: OnceLock<Mutex<Vec<CachedDirectPrelude>>> = OnceLock::new();
+    let mut hasher = Hasher128::new();
+    hasher.write(b"mires.emit.direct_prelude.v1\0");
+    hash_runtime_bundle_options(&mut hasher, options);
+    hash_str_btree_set(&mut hasher, direct);
+    hash_str_btree_set(&mut hasher, forbidden_idents);
+    let hash = hasher.finish();
+
+    let lock = CACHE.get_or_init(|| Mutex::new(Vec::new()));
+    {
+        let cache = lock.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(entry) = cache.iter().find(|entry| {
+            entry.hash == hash
+                && entry.options == options
+                && entry.direct == *direct
+                && entry.forbidden_idents == *forbidden_idents
+        }) {
+            return Ok(entry.prelude.clone());
+        }
+    }
+
+    let prelude = crate::runtime_emit::emit_inline_direct_prelude_with_options(
+        direct,
+        forbidden_idents,
+        options,
+    )?;
+    let mut cache = lock.lock().unwrap_or_else(PoisonError::into_inner);
+    if !cache.iter().any(|entry| {
+        entry.hash == hash
+            && entry.options == options
+            && entry.direct == *direct
+            && entry.forbidden_idents == *forbidden_idents
+    }) {
+        if cache.len() >= DIRECT_PRELUDE_CACHE_MAX {
+            cache.remove(0);
+        }
+        cache.push(CachedDirectPrelude {
+            hash,
+            options,
+            direct: direct.clone(),
+            forbidden_idents: forbidden_idents.clone(),
+            prelude: prelude.clone(),
+        });
+    }
+    Ok(prelude)
+}
 
 pub(super) struct InlineRuntimeTails<'a> {
     pub(super) wide_bv_js: &'a mut String,
@@ -82,11 +237,7 @@ impl SharedRuntime {
         if self.direct.is_empty() {
             return None;
         }
-        match crate::runtime_emit::emit_minimal_shim_with_options(
-            &self.direct,
-            RuntimeFormat::SharedModule,
-            self.options,
-        ) {
+        match emit_minimal_shim_cached(&self.direct, RuntimeFormat::SharedModule, self.options) {
             Ok(js) => {
                 let mut program = Artifact::new(ArtifactKind::Program, js.as_bytes());
                 program.exports = self.direct;
@@ -559,12 +710,17 @@ fn inline_members(
     Some(direct)
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "inline runtime preparation threads unit options, precollected idents, prepared items, and mutable tail buffers"
+)]
 pub(super) fn prepare_inline_runtime(
     dcx: &Sink,
     opts: &Opts,
     box_sym_mode: BoxSymMode,
     whole_program: bool,
     members: BTreeSet<String>,
+    precollected_item_idents: Option<BTreeSet<String>>,
     prepared: &mut PreparedItems<'_>,
     tails: &mut InlineRuntimeTails<'_>,
 ) -> Option<String> {
@@ -600,16 +756,28 @@ pub(super) fn prepare_inline_runtime(
                 || extra_tails
                     .iter()
                     .any(|tail| has_bare_rt_ref(tail, &direct_lookup));
-            (!has_bare).then(|| collect_program_idents(&refs, &extra_tails))
+            if has_bare {
+                None
+            } else if let Some(mut idents) = precollected_item_idents {
+                let mut extra = LookupSet::new();
+                for &slice in &extra_tails {
+                    collect_idents_borrowed_fast(slice, &mut extra);
+                }
+                for ident in extra.into_sorted_vec() {
+                    if !idents.contains(ident) {
+                        idents.insert(ident.to_owned());
+                    }
+                }
+                Some(idents)
+            } else {
+                Some(collect_program_idents(&refs, &extra_tails))
+            }
         };
         if let Some(program_idents) = program_idents {
-            return match crate::runtime_emit::emit_inline_direct_prelude_with_options(
-                &direct,
-                &program_idents,
-                bundle_options,
-            ) {
+            return match emit_inline_direct_prelude_cached(&direct, &program_idents, bundle_options)
+            {
                 Ok(prelude) if !prelude.source.is_empty() => {
-                    let member_idents: HashMap<&str, &str> = prelude
+                    let member_idents: LookupMap<&str, &str> = prelude
                         .member_idents
                         .iter()
                         .map(|(k, v)| (k.as_str(), v.as_str()))
@@ -630,11 +798,7 @@ pub(super) fn prepare_inline_runtime(
         }
     }
 
-    match crate::runtime_emit::emit_minimal_shim_with_options(
-        &direct,
-        RuntimeFormat::InlinePrelude,
-        bundle_options,
-    ) {
+    match emit_minimal_shim_cached(&direct, RuntimeFormat::InlinePrelude, bundle_options) {
         Ok(prelude) if !prelude.is_empty() => Some(prelude),
         Ok(_) => None,
         Err(err) => {
@@ -752,6 +916,44 @@ pub(crate) fn source_may_use_signed_byte_views(source: &str) -> bool {
     if !source.contains(SHIM_NAMESPACE) {
         return false;
     }
+    // Streaming 3-token lookahead avoids allocating a full `Vec<Token>` for ~99% of items that
+    // only call unrelated `__rt.*` helpers, while still failing closed on bare `__rt`,
+    // `__rt[...]`, or `__rt?.foo` and falling through to exact argument parsing whenever one of
+    // the 4 signed-byte-capable helpers is actually referenced.
+    let mut found_candidate_helper = false;
+    {
+        let mut iter = crate::jslex::Lexer::new(source).filter(|tok| !tok.is_trivia());
+        let mut curr = iter.next();
+        let mut next1 = iter.next();
+        let mut next2 = iter.next();
+        while let Some(tok) = curr {
+            if tok.kind == TokenKind::Ident && tok.text(source) == SHIM_NAMESPACE {
+                if !next1.is_some_and(|t| t.kind == TokenKind::Punct && t.text(source) == ".") {
+                    return true;
+                }
+                let Some(member_tok) = next2 else {
+                    return true;
+                };
+                if member_tok.kind != TokenKind::Ident {
+                    return true;
+                }
+                if matches!(
+                    member_tok.text(source),
+                    "byte_slice_ref" | "slice_from_parts" | "thin" | "scale_scalar"
+                ) {
+                    found_candidate_helper = true;
+                    break;
+                }
+            }
+            curr = next1;
+            next1 = next2;
+            next2 = iter.next();
+        }
+    }
+    if !found_candidate_helper {
+        return false;
+    }
+
     let tokens: Vec<crate::jslex::Token> = crate::jslex::Lexer::new(source)
         .filter(|tok| !tok.is_trivia())
         .collect();
@@ -945,7 +1147,16 @@ pub(super) fn items_have_bare_rt_ref(items: &[&EmittedItem], direct: &HashSet<&s
     found.load(Ordering::Relaxed)
 }
 
+#[cfg(test)]
 pub(super) fn collect_idents_borrowed<'a>(source: &'a str, out: &mut HashSet<&'a str>) {
+    crate::jslex::for_each_non_trivia_token(source, |tok, text| {
+        if tok.kind == TokenKind::Ident {
+            out.insert(text);
+        }
+    });
+}
+
+fn collect_idents_borrowed_fast<'a>(source: &'a str, out: &mut LookupSet<&'a str>) {
     crate::jslex::for_each_non_trivia_token(source, |tok, text| {
         if tok.kind == TokenKind::Ident {
             out.insert(text);
@@ -958,44 +1169,38 @@ pub(super) fn collect_program_idents(
     extra_slices: &[&str],
 ) -> BTreeSet<String> {
     let workers = crate::par::num_threads();
-    let merged: HashSet<&str> = if workers <= 1 || items.len() <= 32 {
-        let mut borrowed = HashSet::new();
+    let merged: LookupSet<&str> = if workers <= 1 || items.len() <= 32 {
+        let mut borrowed = LookupSet::new();
         for item in items {
-            collect_idents_borrowed(&item.js, &mut borrowed);
+            collect_idents_borrowed_fast(&item.js, &mut borrowed);
         }
         for &slice in extra_slices {
-            collect_idents_borrowed(slice, &mut borrowed);
+            collect_idents_borrowed_fast(slice, &mut borrowed);
         }
         borrowed
     } else {
         let chunks = byte_balanced_item_chunks(items, workers);
-        let mut partials: Vec<HashSet<&str>> = crate::par::map(&chunks, |chunk| {
-            let mut local = HashSet::new();
+        let partials: Vec<LookupSet<&str>> = crate::par::map(&chunks, |chunk| {
+            let mut local = LookupSet::new();
             for &item in *chunk {
-                collect_idents_borrowed(&item.js, &mut local);
+                collect_idents_borrowed_fast(&item.js, &mut local);
             }
             local
         });
-        let largest_idx = partials
-            .iter()
-            .enumerate()
-            .max_by_key(|(_, set)| set.len())
-            .map(|(idx, _)| idx);
-        let mut merged = match largest_idx {
-            Some(idx) => partials.swap_remove(idx),
-            None => HashSet::new(),
-        };
+        let mut merged = LookupSet::new();
         for partial in partials {
-            merged.extend(partial);
+            merged.extend_from_set(partial);
         }
         for &slice in extra_slices {
-            collect_idents_borrowed(slice, &mut merged);
+            collect_idents_borrowed_fast(slice, &mut merged);
         }
         merged
     };
-    let mut sorted: Vec<&str> = merged.into_iter().collect();
-    sorted.sort_unstable();
-    sorted.into_iter().map(str::to_owned).collect()
+    merged
+        .into_sorted_vec()
+        .into_iter()
+        .map(str::to_owned)
+        .collect()
 }
 
 fn is_mutation_punct(punct: &str) -> bool {
@@ -1112,7 +1317,7 @@ struct ColReplacement {
 
 fn collect_rt_member_spans<'a>(
     source: &str,
-    member_idents: &HashMap<&str, &'a str>,
+    member_idents: &LookupMap<&str, &'a str>,
 ) -> Vec<(usize, usize, &'a str)> {
     if !source.contains("__rt") || member_idents.is_empty() {
         return Vec::new();
@@ -1155,7 +1360,7 @@ fn collect_rt_member_spans<'a>(
 
 fn rewrite_rt_member_calls_prepared<'a>(
     prepared: &mut PreparedItems<'a>,
-    member_idents: &HashMap<&str, &str>,
+    member_idents: &LookupMap<&str, &str>,
 ) {
     match prepared {
         PreparedItems::Borrowed(items) => {
@@ -1163,25 +1368,30 @@ fn rewrite_rt_member_calls_prepared<'a>(
             let rewrite_one = |orig: &'a EmittedItem| -> PreparedItem<'a> {
                 match rewrite_rt_member_calls_from_ref(orig, member_idents) {
                     Some((js, map)) => {
-                        PreparedItem::Owned(Box::new(orig.with_rewritten_js(js, map)))
+                        PreparedItem::Owned(Box::new(orig.with_rewritten_rt_member_calls(js, map)))
                     }
                     None => PreparedItem::Borrowed(orig),
                 }
             };
             let workers = crate::par::num_threads();
             let mixed: Vec<PreparedItem<'a>> = if slice.len() > 64 && workers > 1 {
-                let n_chunks = (workers * 8).clamp(1, slice.len());
-                let chunk_size = slice.len().div_ceil(n_chunks).max(1);
-                let chunks: Vec<&'a [&'a EmittedItem]> = slice.chunks(chunk_size).collect();
-                crate::par::map(&chunks, |chunk| {
-                    chunk
-                        .iter()
-                        .map(|&orig| rewrite_one(orig))
-                        .collect::<Vec<_>>()
-                })
-                .into_iter()
-                .flatten()
-                .collect()
+                let chunks = byte_balanced_indexed_item_chunks(slice, workers);
+                let chunk_count = chunks.len();
+                let rewritten = crate::par::map(&chunks, |&(pos, chunk)| {
+                    let out: Vec<PreparedItem<'a>> =
+                        chunk.iter().map(|&orig| rewrite_one(orig)).collect();
+                    (pos, out)
+                });
+                let mut ordered: Vec<Option<Vec<PreparedItem<'a>>>> =
+                    (0..chunk_count).map(|_| None).collect();
+                for (pos, chunk_items) in rewritten {
+                    ordered[pos] = Some(chunk_items);
+                }
+                let mut flat = Vec::with_capacity(slice.len());
+                for slot in ordered {
+                    flat.extend(slot.expect("invariant: every rt-rewrite chunk completed"));
+                }
+                flat
             } else {
                 slice.iter().map(|&orig| rewrite_one(orig)).collect()
             };
@@ -1203,7 +1413,9 @@ fn rewrite_rt_member_calls_prepared<'a>(
                 PreparedItem::Borrowed(orig) => {
                     let orig = *orig;
                     if let Some((js, map)) = rewrite_rt_member_calls_from_ref(orig, member_idents) {
-                        *slot = PreparedItem::Owned(Box::new(orig.with_rewritten_js(js, map)));
+                        *slot = PreparedItem::Owned(Box::new(
+                            orig.with_rewritten_rt_member_calls(js, map),
+                        ));
                     }
                 }
                 PreparedItem::Owned(item) => {
@@ -1223,7 +1435,7 @@ fn rewrite_rt_member_calls_prepared<'a>(
 
 fn rewrite_rt_member_calls_from_ref(
     orig: &EmittedItem,
-    member_idents: &HashMap<&str, &str>,
+    member_idents: &LookupMap<&str, &str>,
 ) -> Option<(String, ItemMap)> {
     if orig
         .lex_facts
@@ -1255,11 +1467,16 @@ fn rewrite_rt_member_calls_from_ref(
             let start_col = col;
             advance_utf16_pos(&source[start_byte..end_byte], &mut line, &mut col);
             scan_cursor = end_byte;
+            let replacement_len = if mangled.is_ascii() {
+                mangled.len() as u32
+            } else {
+                mangled.encode_utf16().count() as u32
+            };
             replacements.push(ColReplacement {
                 line,
                 start: start_col,
                 end: col,
-                replacement_len: mangled.encode_utf16().count() as u32,
+                replacement_len,
             });
         }
         out.push_str(&source[output_cursor..start_byte]);
@@ -1270,14 +1487,30 @@ fn rewrite_rt_member_calls_from_ref(
 
     let mut map = orig.map.clone();
     if track_map {
+        let mut rep_cursor = 0usize;
+        let mut prev_line = 0u32;
         for segment in &mut map.segments {
-            segment.col = adjust_column(segment.line, segment.col, &replacements);
+            let first = if segment.line >= prev_line {
+                while rep_cursor < replacements.len()
+                    && replacements[rep_cursor].line < segment.line
+                {
+                    rep_cursor += 1;
+                }
+                prev_line = segment.line;
+                rep_cursor
+            } else {
+                let idx = replacements.partition_point(|r| r.line < segment.line);
+                rep_cursor = idx;
+                prev_line = segment.line;
+                idx
+            };
+            segment.col = adjust_column_from(segment.line, segment.col, &replacements[first..]);
         }
     }
     Some((out, map))
 }
 
-fn rewrite_rt_member_calls_str(source: &str, member_idents: &HashMap<&str, &str>) -> String {
+fn rewrite_rt_member_calls_str(source: &str, member_idents: &LookupMap<&str, &str>) -> String {
     let spans = collect_rt_member_spans(source, member_idents);
     if spans.is_empty() {
         return source.to_owned();
@@ -1293,15 +1526,28 @@ fn rewrite_rt_member_calls_str(source: &str, member_idents: &HashMap<&str, &str>
     out
 }
 
-fn rewrite_rt_member_calls_in_item(item: &mut EmittedItem, member_idents: &HashMap<&str, &str>) {
+fn rewrite_rt_member_calls_in_item(item: &mut EmittedItem, member_idents: &LookupMap<&str, &str>) {
     if let Some((js, map)) = rewrite_rt_member_calls_from_ref(item, member_idents) {
         item.js = js;
         item.map = map;
-        item.lex_facts = None;
+        item.lex_facts = item
+            .lex_facts
+            .as_ref()
+            .map(EmittedItem::lex_facts_after_rt_member_rewrite);
     }
 }
 
 fn advance_utf16_pos(text: &str, line: &mut u32, col: &mut u32) {
+    if text.is_ascii() {
+        let bytes = text.as_bytes();
+        if let Some(last_nl) = bytes.iter().rposition(|&b| b == b'\n') {
+            *line += crate::sourcemap::count_newlines(text);
+            *col = (bytes.len() - last_nl - 1) as u32;
+        } else {
+            *col += bytes.len() as u32;
+        }
+        return;
+    }
     for ch in text.chars() {
         if ch == '\n' {
             *line += 1;
@@ -1312,10 +1558,9 @@ fn advance_utf16_pos(text: &str, line: &mut u32, col: &mut u32) {
     }
 }
 
-fn adjust_column(line: u32, original: u32, replacements: &[ColReplacement]) -> u32 {
-    let first = replacements.partition_point(|r| r.line < line);
+fn adjust_column_from(line: u32, original: u32, replacements: &[ColReplacement]) -> u32 {
     let mut delta = 0i64;
-    for replacement in &replacements[first..] {
+    for replacement in replacements {
         if replacement.line != line {
             break;
         }

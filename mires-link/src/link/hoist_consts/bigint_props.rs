@@ -5,6 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use mires_object::jir::types::{AdtKind, FieldKey, TypeKind};
 use mires_object::opts::Opts;
 
+use crate::fast_hash::{LookupMap, LookupSet};
 use crate::ptr_key::TypeTableKey;
 
 use crate::item::{ItemKind, JsName, LinkItem};
@@ -16,9 +17,9 @@ use crate::jsast::{
 use crate::lower::js::ast_util;
 
 use super::exclusions::{collect_js_text_tokens_and_strings, ProgramExclusions};
-use super::tables::{disqualify_non_lowered_refs, exact_int_lit};
+use super::tables::{disqualify_non_lowered_refs, exact_int_lit, FirstByteMask};
 use super::{
-    declare_binding, par_chunks, par_for_each_lowered_mut, rhs_may_be_packed_bigint_or_copy,
+    declare_binding, par_chunks, par_for_each_indexed_mut, rhs_may_be_packed_bigint_or_copy,
     HoistRow, HoistSkippedSummary, LocalBindingState,
 };
 
@@ -524,7 +525,38 @@ fn reconstruct_bigint_member(
     }
 }
 
+/// Fast zero-allocation pre-check returning `true` iff `body` contains any expression matching
+/// `match_unpack_bigint_part` (allowing callers to skip `collect_fn_unpack_temps` on the vast
+/// majority of functions that never unpack a `BigInt` limb).
+fn stmts_may_have_bigint_unpack(body: &[Stmt]) -> bool {
+    struct PreScan(bool);
+    impl Visit for PreScan {
+        fn visit_stmt(&mut self, stmt: &Stmt) {
+            if self.0 {
+                return;
+            }
+            walk_stmt(self, stmt);
+        }
+        fn visit_expr(&mut self, expr: &Expr) {
+            if self.0 {
+                return;
+            }
+            if match_unpack_bigint_part(expr).is_some() {
+                self.0 = true;
+                return;
+            }
+            walk_expr(self, expr);
+        }
+    }
+    let mut scan = PreScan(false);
+    scan.visit_stmts(body);
+    scan.0
+}
+
 fn collect_fn_unpack_temps(params: &[String], body: &[Stmt]) -> BTreeMap<String, String> {
+    if !stmts_may_have_bigint_unpack(body) {
+        return BTreeMap::new();
+    }
     struct TempScan {
         states: BTreeMap<String, LocalBindingState<String>>,
     }
@@ -772,14 +804,14 @@ fn collect_typed_bigint_fields(
     table: &BTreeMap<JsName, LinkItem>,
     live: &BTreeSet<JsName>,
 ) -> BTreeMap<String, TypedBigIntField> {
+    #[derive(Clone, Copy)]
     enum FieldSlot {
         Uniform(TypedBigIntField),
         Conflict,
     }
 
-    let mut seen_tables: BTreeSet<TypeTableKey<'_>> = BTreeSet::new();
-    let mut fields_map: BTreeMap<String, FieldSlot> = BTreeMap::new();
-
+    let mut seen_tables: LookupSet<TypeTableKey<'_>> = LookupSet::new();
+    let mut unique_interns: Vec<&crate::jir::Interns> = Vec::new();
     for name in live {
         let Some(item) = table.get(name) else {
             continue;
@@ -787,29 +819,41 @@ fn collect_typed_bigint_fields(
         let Some(interns) = item.jir.interns() else {
             continue;
         };
-        if !seen_tables.insert(TypeTableKey::of(&interns.types)) {
-            continue;
+        if seen_tables.insert(TypeTableKey::of(&interns.types)) {
+            unique_interns.push(interns);
         }
-        let mut record = |field_name: &str, kind: Option<TypedBigIntField>| {
-            if is_fixed_blacklisted_prop(field_name) || is_synthetic_runtime_prop(field_name) {
-                return;
+    }
+    if unique_interns.is_empty() {
+        return BTreeMap::new();
+    }
+
+    fn record_field<'a>(
+        fields_map: &mut LookupMap<&'a str, FieldSlot>,
+        field_name: &'a str,
+        kind: Option<TypedBigIntField>,
+    ) {
+        if is_fixed_blacklisted_prop(field_name) || is_synthetic_runtime_prop(field_name) {
+            return;
+        }
+        match fields_map.get_mut(field_name) {
+            Some(slot) => match (*slot, kind) {
+                (FieldSlot::Uniform(prev), Some(next)) if prev == next => {}
+                _ => *slot = FieldSlot::Conflict,
+            },
+            None => {
+                fields_map.insert(
+                    field_name,
+                    match kind {
+                        Some(k) => FieldSlot::Uniform(k),
+                        None => FieldSlot::Conflict,
+                    },
+                );
             }
-            match fields_map.get_mut(field_name) {
-                Some(slot) => match (&*slot, kind) {
-                    (FieldSlot::Uniform(prev), Some(next)) if *prev == next => {}
-                    _ => *slot = FieldSlot::Conflict,
-                },
-                None => {
-                    fields_map.insert(
-                        field_name.to_owned(),
-                        match kind {
-                            Some(k) => FieldSlot::Uniform(k),
-                            None => FieldSlot::Conflict,
-                        },
-                    );
-                }
-            }
-        };
+        }
+    }
+
+    fn scan_interns<'a>(interns: &'a crate::jir::Interns) -> Vec<(&'a str, FieldSlot)> {
+        let mut fields_map: LookupMap<&'a str, FieldSlot> = LookupMap::new();
         for desc in interns.types.iter() {
             let TypeKind::Adt { kind, .. } = &desc.kind else {
                 continue;
@@ -827,7 +871,7 @@ fn collect_typed_bigint_fields(
                                     Some((true, 128)) => Some(TypedBigIntField::I128),
                                     _ => None,
                                 };
-                                record(fname, bi_kind);
+                                record_field(&mut fields_map, fname, bi_kind);
                             }
                         }
                     }
@@ -845,7 +889,7 @@ fn collect_typed_bigint_fields(
                                         Some((true, 128)) => Some(TypedBigIntField::I128),
                                         _ => None,
                                     };
-                                    record(fname, bi_kind);
+                                    record_field(&mut fields_map, fname, bi_kind);
                                 }
                             }
                         }
@@ -855,7 +899,7 @@ fn collect_typed_bigint_fields(
                     for f in fields {
                         if let FieldKey::Name(sym) = f.key {
                             if let Some(fname) = interns.str(sym) {
-                                record(fname, None);
+                                record_field(&mut fields_map, fname, None);
                             }
                         }
                     }
@@ -863,12 +907,39 @@ fn collect_typed_bigint_fields(
                 AdtKind::Opaque => {}
             }
         }
+        fields_map.into_sorted_vec()
     }
 
-    fields_map
+    let partials: Vec<Vec<(&str, FieldSlot)>> =
+        if unique_interns.len() > 1 && crate::par::num_threads() > 1 {
+            crate::par::map(&unique_interns, |&interns| scan_interns(interns))
+        } else {
+            unique_interns
+                .iter()
+                .map(|&interns| scan_interns(interns))
+                .collect()
+        };
+
+    let mut merged: LookupMap<&str, FieldSlot> = LookupMap::new();
+    for part in partials {
+        for (fname, slot) in part {
+            match merged.get_mut(fname) {
+                Some(existing) => match (*existing, slot) {
+                    (FieldSlot::Uniform(a), FieldSlot::Uniform(b)) if a == b => {}
+                    _ => *existing = FieldSlot::Conflict,
+                },
+                None => {
+                    merged.insert(fname, slot);
+                }
+            }
+        }
+    }
+
+    merged
+        .into_sorted_vec()
         .into_iter()
         .filter_map(|(k, v)| match v {
-            FieldSlot::Uniform(f) => Some((k, f)),
+            FieldSlot::Uniform(f) => Some((k.to_owned(), f)),
             FieldSlot::Conflict => None,
         })
         .collect()
@@ -932,25 +1003,73 @@ fn item_retains_for_bigint(stmt: &Stmt) -> bool {
     scan.retained
 }
 
-#[derive(Default)]
-struct BigIntPropStats {
-    unpack_reads: usize,
-    pack_writes: usize,
-    plain_reads: usize,
-    plain_writes: usize,
-    needs_quad: bool,
-    forbids_quad: bool,
+#[derive(Clone, Debug, Default)]
+pub(super) struct BigIntPropStats {
+    pub(super) unpack_reads: usize,
+    pub(super) pack_writes: usize,
+    pub(super) plain_reads: usize,
+    pub(super) plain_writes: usize,
+    pub(super) needs_quad: bool,
+    pub(super) forbids_quad: bool,
+}
+
+#[derive(Debug, Default)]
+pub(super) struct CachedBigIntPropScan {
+    pub(super) hard_excluded: Vec<String>,
+    pub(super) stats: Vec<(String, BigIntPropStats)>,
+    pub(super) object_packed_props: Vec<String>,
+    pub(super) candidate_props: Vec<String>,
 }
 
 struct BigIntPropScanner<'a> {
-    base_excluded: &'a BTreeSet<String>,
-    hard_excluded: BTreeSet<String>,
-    stats: BTreeMap<String, BigIntPropStats>,
+    base_excluded: &'a LookupSet<String>,
+    hard_excluded: LookupSet<String>,
+    stats: LookupMap<String, BigIntPropStats>,
+    track_cache_meta: bool,
+    object_packed_props: LookupSet<String>,
+    member_copy_props: LookupSet<String>,
+}
+
+pub(super) fn scan_bigint_props_for_cache(stmt: &Stmt) -> CachedBigIntPropScan {
+    let empty_base = LookupSet::new();
+    let empty_temps = BTreeMap::new();
+    let mut scanner = BigIntPropScanner {
+        base_excluded: &empty_base,
+        hard_excluded: LookupSet::new(),
+        stats: LookupMap::new(),
+        track_cache_meta: true,
+        object_packed_props: LookupSet::new(),
+        member_copy_props: LookupSet::new(),
+    };
+    scanner.scan_stmt(stmt, &empty_temps);
+    let stats = scanner.stats.into_sorted_vec();
+    let mut cand_set: BTreeSet<String> = stats.iter().map(|(k, _)| k.clone()).collect();
+    cand_set.extend(scanner.member_copy_props.into_sorted_vec());
+    CachedBigIntPropScan {
+        hard_excluded: scanner.hard_excluded.into_sorted_vec(),
+        stats,
+        object_packed_props: scanner.object_packed_props.into_sorted_vec(),
+        candidate_props: cand_set.into_iter().collect(),
+    }
 }
 
 impl BigIntPropScanner<'_> {
     fn exclude_prop_and_base(&mut self, name: &str) {
-        insert_excluded_prop_and_base(&mut self.hard_excluded, name);
+        if !self.hard_excluded.contains(name) {
+            self.hard_excluded.insert(name.to_owned());
+        }
+        if let Some(base) = name
+            .strip_suffix("$lo")
+            .or_else(|| name.strip_suffix("$hi"))
+            .or_else(|| name.strip_suffix("$l0"))
+            .or_else(|| name.strip_suffix("$l1"))
+            .or_else(|| name.strip_suffix("$l2"))
+            .or_else(|| name.strip_suffix("$l3"))
+        {
+            if !self.hard_excluded.contains(base) {
+                self.hard_excluded.insert(base.to_owned());
+            }
+        }
     }
 
     fn is_excluded(&self, name: &str) -> bool {
@@ -958,7 +1077,11 @@ impl BigIntPropScanner<'_> {
     }
 
     fn entry_mut(&mut self, name: &str) -> &mut BigIntPropStats {
-        self.stats.entry(name.to_owned()).or_default()
+        if !self.stats.contains_key(name) {
+            self.stats
+                .insert(name.to_owned(), BigIntPropStats::default());
+        }
+        self.stats.get_mut(name).expect("just inserted")
     }
 
     fn scan_stmt(&mut self, stmt: &Stmt, temp_props: &BTreeMap<String, String>) {
@@ -1032,6 +1155,9 @@ impl BigIntPropStmtScan<'_, '_, '_> {
                 }
             }
             Some(PackedRhs::MemberCopy(rhs_obj)) => {
+                if self.scanner.track_cache_meta {
+                    self.scanner.member_copy_props.insert(prop.to_owned());
+                }
                 self.visit_expr(rhs_obj);
             }
             None => {
@@ -1059,6 +1185,9 @@ impl BigIntPropStmtScan<'_, '_, '_> {
                 self.scanner.exclude_prop_and_base(k);
                 self.visit_expr(val);
                 continue;
+            }
+            if self.scanner.track_cache_meta && classify_prop_rhs(val, k).is_some() {
+                self.scanner.object_packed_props.insert(k.to_owned());
             }
             self.scan_prop_rhs(k, val, hoistable);
         }
@@ -2097,54 +2226,133 @@ impl VisitMut for BigIntPropRewriter<'_> {
     }
 }
 
+fn is_pure_literal_const_array(stmt: &Stmt) -> bool {
+    let Stmt::Const(_, Expr::Array(elems)) = stmt else {
+        return false;
+    };
+    elems.iter().all(|e| {
+        matches!(
+            e,
+            ArgOrElem::Value(
+                Expr::Num(_) | Expr::Str(_) | Expr::Bool(_) | Expr::Null | Expr::Undefined
+            )
+        )
+    })
+}
+
+#[cfg(test)]
 pub(super) fn split_bigint_props<R: HoistRow>(
     table: &BTreeMap<JsName, LinkItem>,
     live: &BTreeSet<JsName>,
     lowered: &mut [R],
     exclusions: &ProgramExclusions,
     opts: &Opts,
-) {
-    let mut base_excluded: BTreeSet<String> = BTreeSet::new();
+) -> Vec<usize> {
+    split_bigint_props_cached(table, live, lowered, exclusions, opts, None)
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "whole-program BigInt property splitting pass with parallel scan and per-row hoist_rewrites caching"
+)]
+pub(super) fn split_bigint_props_cached<R: HoistRow>(
+    table: &BTreeMap<JsName, LinkItem>,
+    live: &BTreeSet<JsName>,
+    lowered: &mut [R],
+    exclusions: &ProgramExclusions,
+    opts: &Opts,
+    phase_c_cache: Option<&super::super::compile::phase_c_cache::PhaseCAnalysesMemCache>,
+) -> Vec<usize> {
+    let mut base_excluded_tree: BTreeSet<String> = BTreeSet::new();
     for s in exclusions
         .raw_tokens
         .iter()
         .chain(exclusions.raw_strings.iter())
         .chain(exclusions.boundary_fields.iter())
     {
-        insert_excluded_prop_and_base(&mut base_excluded, s);
+        insert_excluded_prop_and_base(&mut base_excluded_tree, s);
+    }
+    let mut base_excluded: LookupSet<String> = LookupSet::with_capacity(base_excluded_tree.len());
+    for s in base_excluded_tree {
+        base_excluded.insert(s);
     }
 
     let allow_typed_mixed = !matches!(
         opts.profile(),
         Some(mires_object::opts::Profile::ReleaseSize)
     );
-    let typed_fields = if allow_typed_mixed {
-        collect_typed_bigint_fields(table, live)
-    } else {
-        BTreeMap::new()
-    };
 
+    type BigIntScanPartial = (Vec<String>, Vec<(String, BigIntPropStats)>);
     let chunks = par_chunks(lowered.len());
-    let partials: Vec<(BTreeSet<String>, BTreeMap<String, BigIntPropStats>)> =
-        crate::par::map(&chunks, |range| {
-            let mut scanner = BigIntPropScanner {
-                base_excluded: &base_excluded,
-                hard_excluded: BTreeSet::new(),
-                stats: BTreeMap::new(),
-            };
-            let empty = BTreeMap::new();
-            for row in &lowered[range.clone()] {
-                if let Some(item) = row.entry().item() {
-                    scanner.scan_stmt(item.decl, &empty);
+    let partials: Vec<BigIntScanPartial> = crate::par::map(&chunks, |range| {
+        let mut scanner = BigIntPropScanner {
+            base_excluded: &base_excluded,
+            hard_excluded: LookupSet::new(),
+            stats: LookupMap::new(),
+            track_cache_meta: false,
+            object_packed_props: LookupSet::new(),
+            member_copy_props: LookupSet::new(),
+        };
+        let mut cached_excl: LookupSet<&str> = LookupSet::new();
+        let mut cached_stats: LookupMap<&str, BigIntPropStats> = LookupMap::new();
+        let empty = BTreeMap::new();
+        for row in &lowered[range.clone()] {
+            if let Some(item) = row.entry().item() {
+                if let Some(cached) = item.cached_scan() {
+                    let bi = &cached.bigint;
+                    let safe_to_reuse = bi.object_packed_props.iter().all(|p| {
+                        !base_excluded.contains(p.as_str())
+                            && !scanner.hard_excluded.contains(p.as_str())
+                            && !cached_excl.contains(p.as_str())
+                    });
+                    if safe_to_reuse {
+                        for excl in &bi.hard_excluded {
+                            cached_excl.insert(excl.as_str());
+                        }
+                        for (prop, st) in &bi.stats {
+                            let entry = cached_stats.entry(prop.as_str()).or_default();
+                            entry.unpack_reads += st.unpack_reads;
+                            entry.pack_writes += st.pack_writes;
+                            entry.plain_reads += st.plain_reads;
+                            entry.plain_writes += st.plain_writes;
+                            entry.needs_quad |= st.needs_quad;
+                            entry.forbids_quad |= st.forbids_quad;
+                        }
+                        continue;
+                    }
                 }
+                if is_pure_literal_const_array(item.decl) {
+                    continue;
+                }
+                scanner.scan_stmt(item.decl, &empty);
             }
-            (scanner.hard_excluded, scanner.stats)
-        });
+        }
+        for s in cached_excl.into_sorted_vec() {
+            if !scanner.hard_excluded.contains(s) {
+                scanner.hard_excluded.insert(s.to_owned());
+            }
+        }
+        for (prop, st) in cached_stats.into_sorted_vec() {
+            let entry = scanner.entry_mut(prop);
+            entry.unpack_reads += st.unpack_reads;
+            entry.pack_writes += st.pack_writes;
+            entry.plain_reads += st.plain_reads;
+            entry.plain_writes += st.plain_writes;
+            entry.needs_quad |= st.needs_quad;
+            entry.forbids_quad |= st.forbids_quad;
+        }
+        (
+            scanner.hard_excluded.into_sorted_vec(),
+            scanner.stats.into_sorted_vec(),
+        )
+    });
 
     let mut hard_excluded = base_excluded;
     let mut combined_stats: BTreeMap<String, BigIntPropStats> = BTreeMap::new();
     for (part_excl, part_stats) in partials {
-        hard_excluded.extend(part_excl);
+        for s in part_excl {
+            hard_excluded.insert(s);
+        }
         for (prop, st) in part_stats {
             let entry = combined_stats.entry(prop).or_default();
             entry.unpack_reads += st.unpack_reads;
@@ -2156,9 +2364,23 @@ pub(super) fn split_bigint_props<R: HoistRow>(
         }
     }
 
+    let needs_typed_fields = allow_typed_mixed
+        && combined_stats.iter().any(|(prop, st)| {
+            !is_fixed_blacklisted_prop(prop)
+                && !hard_excluded.contains(prop.as_str())
+                && (st.plain_reads > 0 || st.plain_writes > 0)
+                && st.unpack_reads >= 2
+                && (st.unpack_reads + st.pack_writes) > st.plain_reads
+        });
+    let typed_fields = if needs_typed_fields {
+        collect_typed_bigint_fields(table, live)
+    } else {
+        BTreeMap::new()
+    };
+
     let mut split_props: BTreeMap<String, SplitSpec> = BTreeMap::new();
     for (prop, st) in combined_stats {
-        if is_fixed_blacklisted_prop(&prop) || hard_excluded.contains(&prop) {
+        if is_fixed_blacklisted_prop(&prop) || hard_excluded.contains(prop.as_str()) {
             continue;
         }
         if st.plain_reads == 0 && st.plain_writes == 0 {
@@ -2199,29 +2421,192 @@ pub(super) fn split_bigint_props<R: HoistRow>(
     }
 
     if split_props.is_empty() {
-        return;
+        return Vec::new();
+    }
+
+    let task_rows: Vec<usize> = lowered
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, row)| {
+            let item = row.entry().item()?;
+            if let Some(cached) = item.cached_scan() {
+                let touches_split = cached
+                    .bigint
+                    .candidate_props
+                    .iter()
+                    .any(|p| split_props.contains_key(p.as_str()));
+                if !touches_split {
+                    return None;
+                }
+            } else if is_pure_literal_const_array(item.decl) {
+                return None;
+            }
+            Some(idx)
+        })
+        .collect();
+    if task_rows.is_empty() {
+        return Vec::new();
     }
 
     let allow_bigint = opts.ecma_target().supports_bigint_literals();
-    par_for_each_lowered_mut(lowered, |item_name, mut item| {
-        let changed = item.decl.edit_if_changed(|decl| {
-            let mut rewriter = BigIntPropRewriter {
-                split_props: &split_props,
-                allow_bigint,
-                temp_props: BTreeMap::new(),
-                used_idents: BTreeSet::new(),
-                single_read_locals: SingleReadLocals::default(),
-                added_temps: Vec::new(),
-                next_temp_id: 0,
-                changed: false,
-            };
-            rewriter.visit_stmt_mut(decl);
-            rewriter.changed
-        });
-        if changed {
-            *item.refs = super::super::compile::refs_of(item.decl.as_stmt(), item_name);
+    let cache_keys: Vec<Option<mires_object::jir::hash::Hash128>> = if phase_c_cache.is_some() {
+        task_rows
+            .iter()
+            .map(|&row_idx| {
+                let entry = lowered[row_idx].entry();
+                let item = entry.item()?;
+                let pre_hash = item.cached_stmt_hash()?;
+                let scan = item.cached_scan()?;
+                let mut h = mires_object::jir::hash::Hasher128::new();
+                h.write(b"mires.hoist.bigint_props.v1\0");
+                let name = entry.name().as_str();
+                h.write(&(name.len() as u64).to_le_bytes());
+                h.write(name.as_bytes());
+                h.write(&[u8::from(allow_bigint)]);
+                h.write(&pre_hash.to_bytes());
+                h.write(&(scan.bigint.candidate_props.len() as u64).to_le_bytes());
+                for prop in &scan.bigint.candidate_props {
+                    h.write(&(prop.len() as u64).to_le_bytes());
+                    h.write(prop.as_bytes());
+                    match split_props.get(prop.as_str()) {
+                        Some(spec) => {
+                            let t_tag = match spec.typed {
+                                None => 0u8,
+                                Some(TypedBigIntField::U64) => 1,
+                                Some(TypedBigIntField::I64) => 2,
+                                Some(TypedBigIntField::U128) => 3,
+                                Some(TypedBigIntField::I128) => 4,
+                            };
+                            h.write(&[1, u8::from(spec.quad), t_tag]);
+                        }
+                        None => h.write(&[0]),
+                    }
+                }
+                Some(h.finish())
+            })
+            .collect()
+    } else {
+        vec![None; task_rows.len()]
+    };
+
+    let mut cached_hits: Vec<
+        Option<std::sync::Arc<super::super::compile::phase_c_cache::CachedHoistRewrite>>,
+    > = if let Some(cache) = phase_c_cache {
+        let present: Vec<mires_object::jir::hash::Hash128> =
+            cache_keys.iter().copied().flatten().collect();
+        let mut iter = cache.get_hoist_rewrites_batch(&present).into_iter();
+        cache_keys
+            .iter()
+            .map(|k| k.and_then(|_| iter.next().flatten()))
+            .collect()
+    } else {
+        vec![None; task_rows.len()]
+    };
+
+    let mut changed_rows: Vec<usize> = Vec::new();
+    let mut miss_tasks: Vec<(usize, (usize, Option<mires_object::jir::hash::Hash128>))> =
+        Vec::new();
+    for (task_pos, &row_idx) in task_rows.iter().enumerate() {
+        if let Some(hit) = cached_hits[task_pos].take() {
+            if let Some(ref hit_refs) = hit.refs {
+                if let Some((_, mut item)) = lowered[row_idx].entry_mut() {
+                    item.decl
+                        .replace_with_cached_arc(std::sync::Arc::clone(&hit.ast), true);
+                    *item.refs = (**hit_refs).clone();
+                    changed_rows.push(row_idx);
+                    continue;
+                }
+            }
         }
-    });
+        miss_tasks.push((row_idx, (task_pos, cache_keys[task_pos])));
+    }
+
+    if !miss_tasks.is_empty() {
+        let miss_rows: Vec<usize> = miss_tasks.iter().map(|&(row_idx, _)| row_idx).collect();
+        let miss_changed: Vec<std::sync::atomic::AtomicBool> = (0..miss_tasks.len())
+            .map(|_| std::sync::atomic::AtomicBool::new(false))
+            .collect();
+        type PendingHoistInsert = std::sync::Mutex<
+            Option<(
+                mires_object::jir::hash::Hash128,
+                std::sync::Arc<super::super::compile::phase_c_cache::CachedHoistRewrite>,
+            )>,
+        >;
+        let pending_inserts: Vec<PendingHoistInsert> = (0..miss_tasks.len())
+            .map(|_| std::sync::Mutex::new(None))
+            .collect();
+        let miss_tasks_with_pos: Vec<(usize, (usize, Option<mires_object::jir::hash::Hash128>))> =
+            miss_tasks
+                .into_iter()
+                .enumerate()
+                .map(|(miss_pos, (row_idx, (_, key_opt)))| (row_idx, (miss_pos, key_opt)))
+                .collect();
+        super::par_for_each_indexed_mut(
+            lowered,
+            miss_tasks_with_pos,
+            |item_name, mut item, (miss_pos, key_opt)| {
+                let changed = item.decl.edit_if_changed(|decl| {
+                    let mut rewriter = BigIntPropRewriter {
+                        split_props: &split_props,
+                        allow_bigint,
+                        temp_props: BTreeMap::new(),
+                        used_idents: BTreeSet::new(),
+                        single_read_locals: SingleReadLocals::default(),
+                        added_temps: Vec::new(),
+                        next_temp_id: 0,
+                        changed: false,
+                    };
+                    rewriter.visit_stmt_mut(decl);
+                    rewriter.changed
+                });
+                if changed {
+                    *item.refs = super::super::compile::refs_of(item.decl.as_stmt(), item_name);
+                    miss_changed[miss_pos].store(true, std::sync::atomic::Ordering::Relaxed);
+                    if let (Some(key), Some(stmt_arc)) = (key_opt, item.decl.as_stmt_arc().cloned())
+                    {
+                        let ast = std::sync::Arc::new(
+                            super::super::compile::phase_c_cache::CachedRetainedAst::build(
+                                stmt_arc,
+                                allow_bigint,
+                                false,
+                                false,
+                            ),
+                        );
+                        item.decl.attach_cached_ast(std::sync::Arc::clone(&ast));
+                        *pending_inserts[miss_pos]
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some((
+                            key,
+                            std::sync::Arc::new(
+                                super::super::compile::phase_c_cache::CachedHoistRewrite {
+                                    ast,
+                                    refs: Some(std::sync::Arc::new(item.refs.clone())),
+                                },
+                            ),
+                        ));
+                    }
+                }
+            },
+        );
+        let mut to_cache = Vec::new();
+        for (miss_pos, row_idx) in miss_rows.into_iter().enumerate() {
+            if miss_changed[miss_pos].load(std::sync::atomic::Ordering::Relaxed) {
+                changed_rows.push(row_idx);
+            }
+            if let Some(ins) = pending_inserts[miss_pos]
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take()
+            {
+                to_cache.push(ins);
+            }
+        }
+        if let (Some(cache), false) = (phase_c_cache, to_cache.is_empty()) {
+            cache.insert_hoist_rewrites_batch(to_cache);
+        }
+        changed_rows.sort_unstable();
+    }
+    changed_rows
 }
 
 // =============================================================================================
@@ -2508,15 +2893,6 @@ fn collect_bigint_table_candidates<R: HoistRow>(
         let entry = row.entry();
         let item_name = entry.name();
         let Some(item) = entry.item() else { continue };
-        if !live.contains(item_name) {
-            continue;
-        }
-        if table
-            .get(item_name)
-            .is_some_and(|t| t.linkage.is_exported() || t.kind == ItemKind::Import)
-        {
-            continue;
-        }
         fn unwrap_array(expr: &Expr) -> Option<&Vec<ArgOrElem>> {
             match expr {
                 Expr::Array(elems) => Some(elems),
@@ -2541,7 +2917,16 @@ fn collect_bigint_table_candidates<R: HoistRow>(
             _ => None,
         };
         let Some(elems) = arr_opt else { continue };
-        if elems.len() < 2 || exclusions.raw_tokens.contains(item_name.as_str()) {
+        if elems.len() < 2
+            || !live.contains(item_name)
+            || exclusions.raw_tokens.contains(item_name.as_str())
+        {
+            continue;
+        }
+        if table
+            .get(item_name)
+            .is_some_and(|t| t.linkage.is_exported() || t.kind == ItemKind::Import)
+        {
             continue;
         }
         let mut parsed = Vec::with_capacity(elems.len());
@@ -3176,6 +3561,7 @@ fn filter_readonly_bigint_tables<R: HoistRow>(
     lowered: &[R],
     cand_tables: &mut BTreeMap<String, Vec<(i32, i32)>>,
     skipped: Option<&HoistSkippedSummary>,
+    binding_hints: Option<&super::BindingScanHints<'_>>,
 ) {
     if let Some(skipped) = skipped {
         for bound in skipped
@@ -3190,18 +3576,50 @@ fn filter_readonly_bigint_tables<R: HoistRow>(
     if valid_names.is_empty() {
         return;
     }
+    let mut valid_first_bytes = super::tables::FirstByteMask::default();
+    for name in &valid_names {
+        valid_first_bytes.insert(name.as_str());
+    }
     let chunks = par_chunks(lowered.len());
     let disqualified_chunks: Vec<BTreeSet<String>> = crate::par::map(&chunks, |range| {
         let mut disqualified = BTreeSet::new();
-        for row in &lowered[range.clone()] {
+        for idx in range.clone() {
             if disqualified.len() == valid_names.len() {
                 break;
             }
-            let entry = row.entry();
+            let entry = lowered[idx].entry();
             let item_name = entry.name();
             let Some(item) = entry.item() else { continue };
             if valid_names.contains(item_name.as_str()) {
                 continue;
+            }
+            let bound_scan = item
+                .cached_scan()
+                .map(super::BoundScanRef::from_cached)
+                .or_else(|| binding_hints.and_then(|h| h.bound_scan_for(idx)));
+            if let Some(scan) = bound_scan {
+                let refs_hit = item.refs.iter().any(|r| {
+                    valid_first_bytes.may_contain(r.as_str()) && valid_names.contains(r.as_str())
+                });
+                if !refs_hit {
+                    if scan.bound_first_bytes.intersects(valid_first_bytes) {
+                        for b in scan.bound_idents {
+                            if valid_first_bytes.may_contain(b.as_str())
+                                && valid_names.contains(b.as_str())
+                            {
+                                disqualified.insert(b.clone());
+                            }
+                        }
+                    }
+                    for tok in scan.raw_tokens {
+                        if valid_first_bytes.may_contain(tok.as_str())
+                            && valid_names.contains(tok.as_str())
+                        {
+                            disqualified.insert(tok.clone());
+                        }
+                    }
+                    continue;
+                }
             }
             if let Some((fn_name, params, body)) = unwrap_top_level_fn_like(item.decl) {
                 let safety = FnLocalSafety::scan(fn_name, params, body);
@@ -4194,21 +4612,34 @@ pub(super) fn fold_readonly_bigint_tables<R: HoistRow>(
     live: &BTreeSet<JsName>,
     exclusions: &ProgramExclusions,
     skipped: Option<&HoistSkippedSummary>,
+    binding_hints: Option<&super::BindingScanHints<'_>>,
 ) {
     let mut cand_tables = collect_bigint_table_candidates(table, lowered, live, exclusions);
     if cand_tables.is_empty() {
         return;
     }
-    filter_readonly_bigint_tables(lowered, &mut cand_tables, skipped);
+    filter_readonly_bigint_tables(lowered, &mut cand_tables, skipped, binding_hints);
     if cand_tables.is_empty() {
         return;
     }
-    let valid_names: BTreeSet<String> = cand_tables.keys().cloned().collect();
-
-    par_for_each_lowered_mut(lowered, |item_name, mut item| {
-        if !item.refs.iter().any(|r| valid_names.contains(r.as_str())) {
-            return;
-        }
+    let mut valid_names: LookupSet<&str> = LookupSet::with_capacity(cand_tables.len());
+    let mut first_bytes = FirstByteMask::default();
+    for k in cand_tables.keys() {
+        valid_names.insert(k.as_str());
+        first_bytes.insert(k.as_str());
+    }
+    let tasks: Vec<(usize, ())> = lowered
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, row)| {
+            let item = row.entry().item()?;
+            item.refs
+                .iter()
+                .any(|r| first_bytes.may_contain(r.as_str()) && valid_names.contains(r.as_str()))
+                .then_some((idx, ()))
+        })
+        .collect();
+    par_for_each_indexed_mut(lowered, tasks, |item_name, mut item, ()| {
         let changed = item.decl.edit_if_changed(|decl| {
             let Some((fn_name, params, body)) = unwrap_top_level_fn_like_mut(decl) else {
                 return false;

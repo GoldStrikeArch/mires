@@ -169,8 +169,55 @@ impl EmittedItem {
         }
     }
 
-    /// Creates a lightweight emit copy with rewritten JS and source map.
+    /// Creates a lightweight emit copy with rewritten JS and source map, invalidating
+    /// precomputed [`ItemLexFacts`].
     pub(crate) fn with_rewritten_js(&self, js: String, map: ItemMap) -> Self {
+        self.with_rewritten_js_and_lex_facts(js, map, None)
+    }
+
+    /// Creates a lightweight emit copy with rewritten JS and source map while preserving
+    /// precomputed [`ItemLexFacts`] across lexical rewrites guaranteed not to alter `__rt.*`
+    /// accesses, window-slot literals, signed byte views, bare `__rt` refs, or relative dynamic
+    /// `import(...)` specifiers (such as top-level item renaming when `__rt` is never renamed).
+    pub(crate) fn with_rewritten_js_preserving_lex_facts(&self, js: String, map: ItemMap) -> Self {
+        self.with_rewritten_js_and_lex_facts(js, map, self.lex_facts.clone())
+    }
+
+    /// Creates a lightweight emit copy after rewriting all `__rt.<member>` calls into direct
+    /// lexical runtime identifiers (valid only when `!has_bare_rt_ref`): clears all `__rt`-derived
+    /// fields while preserving `has_rel_dyn_imports` and other non-`__rt` lexical facts so
+    /// downstream metadata scanning avoids re-lexing the rewritten item.
+    pub(super) fn with_rewritten_rt_member_calls(&self, js: String, map: ItemMap) -> Self {
+        let lex_facts = self
+            .lex_facts
+            .as_ref()
+            .map(Self::lex_facts_after_rt_member_rewrite);
+        self.with_rewritten_js_and_lex_facts(js, map, lex_facts)
+    }
+
+    pub(super) fn lex_facts_after_rt_member_rewrite(
+        facts: &crate::link::partition::cache::ItemLexFacts,
+    ) -> crate::link::partition::cache::ItemLexFacts {
+        use crate::link::partition::cache::{CachedLexFactsFlags, ItemLexFacts};
+
+        let mut flags = facts.flags;
+        flags.set(CachedLexFactsFlags::USES_RT, false);
+        flags.set(CachedLexFactsFlags::HAS_COMPLEX_RT_REF, false);
+        flags.set(CachedLexFactsFlags::MAY_USE_SIGNED_BYTE_VIEWS, false);
+        ItemLexFacts {
+            rt_members: Vec::new(),
+            unknown_rt_members: Vec::new(),
+            mutated_refs: Vec::new(),
+            flags,
+        }
+    }
+
+    fn with_rewritten_js_and_lex_facts(
+        &self,
+        js: String,
+        map: ItemMap,
+        lex_facts: Option<crate::link::partition::cache::ItemLexFacts>,
+    ) -> Self {
         Self {
             name: self.name.clone(),
             kind: self.kind,
@@ -185,7 +232,7 @@ impl EmittedItem {
             fn_abi_params: self.fn_abi_params,
             has_jir_summary: self.has_jir_summary,
             cgu_bucket: self.cgu_bucket,
-            lex_facts: None,
+            lex_facts,
         }
     }
 
@@ -198,9 +245,11 @@ impl EmittedItem {
     }
 
     pub(crate) fn partition_bucket(&self) -> u32 {
-        self.cgu_bucket.unwrap_or_else(|| {
-            super::super::partition::fallback_partition_bucket(&self.crate_name, &self.debug_path)
-        })
+        super::super::partition::stable_item_bucket(
+            &self.crate_name,
+            self.name.as_str(),
+            super::super::partition::DEV_ESM_PARTITION_BUCKETS,
+        )
     }
 
     #[cfg(test)]

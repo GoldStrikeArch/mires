@@ -506,8 +506,17 @@ pub(in super::super) fn discover_standalone_registered_components(
     live: &BTreeSet<JsName>,
     items: &ItemIndex,
 ) -> Vec<(JsName, Option<String>)> {
+    discover_standalone_registered_components_with_callers(table, funcs, live, items).0
+}
+
+pub(in super::super) fn discover_standalone_registered_components_with_callers(
+    table: &BTreeMap<JsName, LinkItem>,
+    funcs: &FuncTable,
+    live: &BTreeSet<JsName>,
+    items: &ItemIndex,
+) -> (Vec<(JsName, Option<String>)>, BTreeSet<JsName>) {
     let Some(raw_reg) = discover_register_component_raw(table, funcs, live) else {
-        return Vec::new();
+        return (Vec::new(), BTreeSet::new());
     };
     let skip_fns = BTreeSet::from([raw_reg.0.clone()]);
     let reg_helpers = discover_reg_helpers(table, funcs, live, Some(&raw_reg), &skip_fns);
@@ -516,10 +525,14 @@ pub(in super::super) fn discover_standalone_registered_components(
         funcs,
         items,
     };
-    discover_registered_components(ctx, live, &skip_fns, &reg_helpers)
-        .into_iter()
-        .map(|s| (s.comp_body, s.display_name))
-        .collect()
+    let sites = discover_registered_components(ctx, live, &skip_fns, &reg_helpers);
+    let mut callers = BTreeSet::new();
+    let mut pairs = Vec::with_capacity(sites.len());
+    for s in sites {
+        callers.insert(s.reg_caller);
+        pairs.push((s.comp_body, s.display_name));
+    }
+    (pairs, callers)
 }
 
 pub(super) fn discover_reg_helpers(
@@ -554,6 +567,21 @@ pub(super) fn discover_reg_helpers(
             let Some(&p0) = params.first() else {
                 continue;
             };
+            let calls_helper = func.blocks.iter().any(|blk| {
+                blk.all_ops().any(|op| {
+                    matches!(
+                        &op.kind,
+                        OpKind::Call {
+                            callee: RCallee::Direct { link_name, .. },
+                            semantic: CallSemantic::Ordinary,
+                            ..
+                        } if interns.str(*link_name).is_some_and(|s| helpers.contains_key(s))
+                    )
+                })
+            });
+            if !calls_helper {
+                continue;
+            }
             let du = build_defs_and_uses(func);
             let mut inferred: Option<RegHelperEligibility> = None;
             for blk in &func.blocks {
@@ -634,6 +662,21 @@ pub(super) fn discover_registered_components(
         let Some((func, interns)) = ctx.func_and_interns(name) else {
             continue;
         };
+        let calls_reg = func.blocks.iter().any(|blk| {
+            blk.all_ops().any(|op| {
+                matches!(
+                    &op.kind,
+                    OpKind::Call {
+                        callee: RCallee::Direct { link_name, .. },
+                        semantic: CallSemantic::Ordinary,
+                        ..
+                    } if interns.str(*link_name).is_some_and(|s| reg_helpers.contains_key(s))
+                )
+            })
+        });
+        if !calls_reg {
+            continue;
+        }
         let du = build_defs_and_uses(func);
         for (bi, blk) in func.blocks.iter_enumerated() {
             for (oi, op) in blk.plain_ops.iter().enumerate() {
@@ -741,6 +784,21 @@ pub(super) fn discover_root_call_sites(
         let Some((func, interns)) = ctx.func_and_interns(caller) else {
             continue;
         };
+        let calls_dispatch = func.blocks.iter().any(|blk| {
+            blk.all_ops().any(|op| {
+                matches!(
+                    &op.kind,
+                    OpKind::Call {
+                        callee: RCallee::Direct { link_name, .. },
+                        semantic: CallSemantic::Ordinary,
+                        ..
+                    } if interns.str(*link_name) == Some(runtime.dispatch_fn.as_str())
+                )
+            })
+        });
+        if !calls_dispatch {
+            continue;
+        }
         let du = build_defs_and_uses(func);
         let dctx = DispatchCallerCtx {
             caller,

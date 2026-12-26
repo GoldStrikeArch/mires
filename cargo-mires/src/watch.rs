@@ -6,20 +6,77 @@ use std::ffi::OsString;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::thread;
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 use sha2::{Digest, Sha256};
 
-use crate::build_cmd;
-use crate::cli::BuildCliOptions;
+use crate::build_cmd::{self, BuildPlan};
+use crate::cli::{BuildCliOptions, PanicFmt, PanicMode, Profile};
 use crate::daemon_client::{is_daemon_disabled, ENV_DAEMON_SOCK, MAX_UNIX_SOCK_PATH_LEN};
 #[cfg(unix)]
 use crate::daemon_client::{probe_daemon_ping, send_daemon_shutdown};
 use crate::error::Result;
 use crate::link;
 use crate::metadata;
+use crate::sysroot::ToolchainInfo;
 
-const POLL_INTERVAL: Duration = Duration::from_millis(300);
+/// Responsive active poll interval (~25ms median edit-detection latency).
+const ACTIVE_POLL_INTERVAL: Duration = Duration::from_millis(50);
+/// Relaxed poll interval once the workspace has been idle for [`IDLE_BACKOFF_AFTER`].
+const IDLE_POLL_INTERVAL: Duration = Duration::from_millis(150);
+/// Idle duration before backing off from [`ACTIVE_POLL_INTERVAL`] to [`IDLE_POLL_INTERVAL`].
+const IDLE_BACKOFF_AFTER: Duration = Duration::from_secs(5);
+
+fn poll_interval_for_idle(idle_for: Duration) -> Duration {
+    if idle_for >= IDLE_BACKOFF_AFTER {
+        IDLE_POLL_INTERVAL
+    } else {
+        ACTIVE_POLL_INTERVAL
+    }
+}
+
+/// Retained [`ToolchainInfo`] across watch rebuilds so `cargo mires watch` skips re-hashing
+/// `mires-link` and `librustc_codegen_mires` on every edit, while invalidating immediately if
+/// either binary changes on disk or if sysroot settings (`profile`, `panic`, `panic_fmt`) change.
+struct RetainedToolchain {
+    info: ToolchainInfo,
+    profile: Profile,
+    panic: PanicMode,
+    panic_fmt: PanicFmt,
+    dylib_stamp: FileStamp,
+    linker_stamp: FileStamp,
+}
+
+impl RetainedToolchain {
+    fn capture(ctx: &metadata::PackageContext, info: ToolchainInfo) -> Option<Self> {
+        let dylib_stamp = stat_file_stamp(&info.dylib_path)?;
+        let linker_stamp = stat_file_stamp(&info.mires_link_path)?;
+        Some(Self {
+            info,
+            profile: ctx.config.profile(),
+            panic: ctx.config.panic,
+            panic_fmt: ctx.config.panic_fmt,
+            dylib_stamp,
+            linker_stamp,
+        })
+    }
+
+    fn matches(&self, ctx: &metadata::PackageContext) -> bool {
+        self.profile == ctx.config.profile()
+            && self.panic == ctx.config.panic
+            && self.panic_fmt == ctx.config.panic_fmt
+            && stat_file_stamp(&self.info.dylib_path) == Some(self.dylib_stamp)
+            && stat_file_stamp(&self.info.mires_link_path) == Some(self.linker_stamp)
+    }
+}
+
+fn stat_file_stamp(path: &Path) -> Option<FileStamp> {
+    let meta = fs::metadata(path).ok()?;
+    meta.is_file().then(|| FileStamp {
+        len: meta.len(),
+        modified: meta.modified().ok(),
+    })
+}
 
 const SKIP_DIRS: [&str; 6] = ["target", "build", ".git", "node_modules", ".hg", ".svn"];
 
@@ -88,38 +145,53 @@ impl WatchState {
     }
 }
 
-/// Run an initial build and then poll workspace/crate sources every 300ms for changes.
+/// Run an initial build and then poll workspace/crate sources with adaptive backoff (50ms active,
+/// 150ms idle), retaining validated `ToolchainInfo` across rebuilds.
 pub fn run(opts: &BuildCliOptions) -> Result<()> {
-    let ctx = metadata::load_package_context(opts)?;
+    let mut ctx = metadata::load_package_context(opts)?;
     let mut watch_state = WatchState::from_context(&ctx);
+    let mut retained_toolchain: Option<RetainedToolchain> = None;
 
     let mut daemon = start_watch_daemon(opts, &ctx.target_directory);
 
     let mut last_snapshot = watch_state.snapshot();
-    run_once(opts);
+    run_once_warm(opts, &ctx, &mut retained_toolchain);
     eprintln!("watching for changes in Rust sources, crate assets, and Cargo manifests (Ctrl-C to stop)...");
 
+    let mut last_activity = Instant::now();
     loop {
-        thread::sleep(POLL_INTERVAL);
+        thread::sleep(poll_interval_for_idle(last_activity.elapsed()));
         let current = watch_state.snapshot();
         if current == last_snapshot {
             continue;
         }
+        last_activity = Instant::now();
         let changed = diff_snapshots(&last_snapshot, &current);
-        let manifest_changed = changed
+        let manifest_changed = changed.iter().any(|path| {
+            matches!(
+                path.file_name().and_then(|n| n.to_str()),
+                Some("Cargo.toml" | "Cargo.lock")
+            )
+        });
+        let structure_changed = changed
             .iter()
-            .any(|path| path.file_name().and_then(|n| n.to_str()) == Some("Cargo.toml"));
+            .any(|path| last_snapshot.contains_key(path) != current.contains_key(path));
 
         if manifest_changed {
+            retained_toolchain = None;
+        }
+
+        if manifest_changed || structure_changed {
             match metadata::load_package_context(opts) {
                 Ok(reloaded) => {
                     watch_state = WatchState::from_context(&reloaded);
+                    ctx = reloaded;
                     last_snapshot = watch_state.snapshot();
                 }
                 Err(err) => {
                     if opts.compile.verbose {
                         eprintln!(
-                            "cargo-mires (watch): keeping previous watch roots after Cargo.toml reload error: {err}"
+                            "cargo-mires (watch): keeping previous watch roots after metadata reload error: {err}"
                         );
                     }
                     last_snapshot = current;
@@ -148,7 +220,7 @@ pub fn run(opts: &BuildCliOptions) -> Result<()> {
         if let Some(guard) = daemon.as_mut() {
             guard.restart_if_exited(opts.compile.verbose);
         }
-        run_once(opts);
+        run_once_warm(opts, &ctx, &mut retained_toolchain);
     }
 }
 
@@ -395,8 +467,27 @@ fn spawn_and_wait_daemon(
     None
 }
 
-fn run_once(opts: &BuildCliOptions) {
-    if let Err(err) = build_cmd::run_build(opts) {
+fn run_once_warm(
+    opts: &BuildCliOptions,
+    ctx: &metadata::PackageContext,
+    retained_toolchain: &mut Option<RetainedToolchain>,
+) {
+    let started = Instant::now();
+    let plan = BuildPlan::from_context(opts, ctx.clone());
+    let toolchain = match retained_toolchain.as_ref().filter(|tc| tc.matches(ctx)) {
+        Some(cached) => cached.info.clone(),
+        None => match build_cmd::ensure_toolchain_for_plan(&plan) {
+            Ok(fresh) => {
+                *retained_toolchain = RetainedToolchain::capture(ctx, fresh.clone());
+                fresh
+            }
+            Err(err) => {
+                eprintln!("error: {err}");
+                return;
+            }
+        },
+    };
+    if let Err(err) = build_cmd::run_build_with_plan(plan, toolchain, started) {
         eprintln!("error: {err}");
     }
 }
@@ -609,6 +700,120 @@ mod tests {
         let internal = ws.join("crates").join("core").join("Cargo.toml");
         let roots = watched_roots(&ws, &member, &[external, internal]);
         assert_eq!(roots, vec![ws, PathBuf::from("proj").join("shared")]);
+    }
+
+    #[test]
+    fn adaptive_poll_interval_uses_50ms_active_and_150ms_idle() {
+        assert_eq!(
+            poll_interval_for_idle(Duration::from_millis(0)),
+            Duration::from_millis(50)
+        );
+        assert_eq!(
+            poll_interval_for_idle(Duration::from_secs(4)),
+            Duration::from_millis(50)
+        );
+        assert_eq!(
+            poll_interval_for_idle(Duration::from_secs(5)),
+            Duration::from_millis(150)
+        );
+        assert_eq!(
+            poll_interval_for_idle(Duration::from_secs(60)),
+            Duration::from_millis(150)
+        );
+    }
+
+    #[test]
+    fn retained_toolchain_reuses_unchanged_binaries_and_invalidates_on_edit_or_config_change() {
+        use crate::cli::{
+            DiscoverChunks, EcmaTarget, MessageFormat, OutputFormat, RuntimeDelivery,
+        };
+        use crate::metadata::{
+            BuildMode, ChunkPlan, PackageContext, PackageInfo, ResolvedBuildConfig, SelectedTarget,
+        };
+        use crate::sysroot::TargetSpec;
+
+        let root = unique_temp_dir("retained-tc");
+        let dylib = root.join("librustc_codegen_mires.dylib");
+        let linker = root.join("mires-link");
+        fs::write(&dylib, b"dylib-v1").unwrap();
+        fs::write(&linker, b"linker-v1").unwrap();
+
+        let mut ctx = PackageContext {
+            workspace_root: root.clone(),
+            target_directory: root.join("target"),
+            package: PackageInfo {
+                id: "app 0.1.0".to_owned(),
+                name: "app".to_owned(),
+                version: "0.1.0".to_owned(),
+                description: None,
+                license: None,
+                repository: None,
+                homepage: None,
+                keywords: Vec::new(),
+                readme: None,
+                edition: "2021".to_owned(),
+                manifest_path: root.join("Cargo.toml"),
+                manifest_dir: root.clone(),
+                has_build_script: false,
+            },
+            target: SelectedTarget::Lib {
+                name: "app".to_owned(),
+            },
+            config: ResolvedBuildConfig {
+                mode: BuildMode::Dev {
+                    cargo_release: false,
+                    dev_esm: false,
+                },
+                ecma_target: EcmaTarget::Latest,
+                format: OutputFormat::Esm,
+                runtime: RuntimeDelivery::Inline,
+                dts: true,
+                source_map: true,
+                boundary_checks: true,
+                use_client: false,
+                npm: None,
+                panic: PanicMode::Abort,
+                panic_fmt: PanicFmt::Full,
+                out_dir: root.join("dist"),
+                chunks: ChunkPlan::Enabled {
+                    chunks: Vec::new(),
+                    discover: DiscoverChunks::Auto,
+                    shared_chunk: None,
+                },
+                cfgs: Vec::new(),
+                reexport: Vec::new(),
+                message_format: MessageFormat::Human,
+            },
+            js_dir: None,
+            dep_files: Vec::new(),
+        };
+
+        let info = ToolchainInfo {
+            channel: "nightly".to_owned(),
+            dylib_path: dylib,
+            dylib_sha256: mires_config::sha256_bytes(b"dylib-v1"),
+            mires_link_path: linker.clone(),
+            mires_link_sha256: mires_config::sha256_bytes(b"linker-v1"),
+            sysroot_dir: root.join("sysroot"),
+            target: TargetSpec::Builtin {
+                name: "wasm32-unknown-unknown".to_owned(),
+            },
+        };
+
+        let retained = RetainedToolchain::capture(&ctx, info).expect("capture retained toolchain");
+        assert!(retained.matches(&ctx));
+
+        // Changing panic mode invalidates retained toolchain.
+        ctx.config.panic = PanicMode::Unwind;
+        assert!(!retained.matches(&ctx));
+        ctx.config.panic = PanicMode::Abort;
+        assert!(retained.matches(&ctx));
+
+        // Rebuilding mires-link invalidates retained toolchain immediately.
+        fs::write(&linker, b"linker-v2-rebuilt").unwrap();
+        assert!(!retained.matches(&ctx));
+
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]

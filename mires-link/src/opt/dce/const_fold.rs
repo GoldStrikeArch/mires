@@ -178,29 +178,12 @@ fn project_const_tree<'a>(
     Some((tree, ty))
 }
 
-type ConstValTaintsAndScalars = (
-    Option<IndexVec<ValueId, Option<(u128, u8)>>>,
-    Option<IndexVec<ValueId, bool>>,
-);
-
-fn collect_const_val_taints_and_scalars(
-    func: &Func,
-    need_scalars: bool,
-    need_tainted: bool,
-) -> ConstValTaintsAndScalars {
-    if !need_scalars && !need_tainted {
-        return (None, None);
-    }
+fn collect_const_val_taints(func: &Func) -> IndexVec<ValueId, bool> {
     let n_values = func.values.len();
-    let mut scalar_consts: Option<IndexVec<ValueId, Option<(u128, u8)>>> =
-        need_scalars.then(|| IndexVec::from_elem(None, n_values));
-    let mut has_scalars = false;
-    let mut tainted: Option<IndexVec<ValueId, bool>> =
-        need_tainted.then(|| IndexVec::from_elem(false, n_values));
+    let mut tainted: IndexVec<ValueId, bool> = IndexVec::from_elem(false, n_values);
     let mut derived_from: Vec<(ValueId, ValueId)> = Vec::new();
-    let mut copy_moves: Vec<(ValueId, ValueId)> = Vec::new();
-    let mark_tainted = |v: ValueId, tainted: &mut Option<IndexVec<ValueId, bool>>| {
-        if let Some(slot) = tainted.as_mut().and_then(|t| t.get_mut(v)) {
+    let mark_tainted = |v: ValueId, tainted: &mut IndexVec<ValueId, bool>| {
+        if let Some(slot) = tainted.get_mut(v) {
             *slot = true;
         }
     };
@@ -232,20 +215,9 @@ fn collect_const_val_taints_and_scalars(
                 } if !matches!(glue, crate::jir::semantic::DropGlue::None) => {
                     mark_tainted(*v, &mut tainted);
                 }
-                OpKind::Const(ConstTree::Scalar { bits, width }) => {
-                    if let (Some(consts), Some(res)) = (scalar_consts.as_mut(), op.result) {
-                        consts[res] = Some((*bits, width.bytes()));
-                        has_scalars = true;
-                    }
-                }
                 OpKind::Copy(src) | OpKind::Move(src) => {
                     if let Some(res) = op.result {
-                        if need_tainted {
-                            derived_from.push((res, *src));
-                        }
-                        if need_scalars {
-                            copy_moves.push((res, *src));
-                        }
+                        derived_from.push((res, *src));
                     }
                 }
                 OpKind::BorrowView {
@@ -253,10 +225,8 @@ fn collect_const_val_taints_and_scalars(
                     mutable: false,
                     ..
                 } => {
-                    if need_tainted {
-                        if let Some(res) = op.result {
-                            derived_from.push((res, *src));
-                        }
+                    if let Some(res) = op.result {
+                        derived_from.push((res, *src));
                     }
                 }
                 OpKind::Const(_)
@@ -273,81 +243,99 @@ fn collect_const_val_taints_and_scalars(
                 | OpKind::Drop { .. }
                 | OpKind::BorrowView { .. }
                 | OpKind::RawView { .. } => {}
-                other if need_tainted => {
+                other => {
                     other.for_each_use(|u| {
                         mark_tainted(u, &mut tainted);
                     });
                 }
-                _ => {}
             }
         }
-        if need_tainted {
-            match &block.term {
-                crate::jir::repr::RTerm::Return(Some(v)) => {
-                    mark_tainted(*v, &mut tainted);
+        match &block.term {
+            crate::jir::repr::RTerm::Return(Some(v)) => {
+                mark_tainted(*v, &mut tainted);
+            }
+            crate::jir::repr::RTerm::Goto(target) => {
+                for &v in &target.args {
+                    mark_tainted(v, &mut tainted);
                 }
-                crate::jir::repr::RTerm::Goto(target) => {
-                    for &v in &target.args {
-                        mark_tainted(v, &mut tainted);
-                    }
-                }
-                crate::jir::repr::RTerm::Switch { cases, default, .. } => {
-                    for case in cases {
-                        for &v in &case.target.args {
-                            mark_tainted(v, &mut tainted);
-                        }
-                    }
-                    for &v in &default.args {
+            }
+            crate::jir::repr::RTerm::Switch { cases, default, .. } => {
+                for case in cases {
+                    for &v in &case.target.args {
                         mark_tainted(v, &mut tainted);
                     }
                 }
-                crate::jir::repr::RTerm::Invoke { normal, unwind, .. } => {
-                    for &v in &normal.args {
-                        mark_tainted(v, &mut tainted);
-                    }
-                    for &v in &unwind.args {
-                        mark_tainted(v, &mut tainted);
-                    }
+                for &v in &default.args {
+                    mark_tainted(v, &mut tainted);
+                }
+            }
+            crate::jir::repr::RTerm::Invoke { normal, unwind, .. } => {
+                for &v in &normal.args {
+                    mark_tainted(v, &mut tainted);
+                }
+                for &v in &unwind.args {
+                    mark_tainted(v, &mut tainted);
+                }
+            }
+            _ => {}
+        }
+    }
+    if !derived_from.is_empty() {
+        loop {
+            let mut changed = false;
+            for &(dst, src) in &derived_from {
+                if tainted[dst] && !tainted[src] {
+                    tainted[src] = true;
+                    changed = true;
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+    }
+    tainted
+}
+
+fn collect_scalar_consts(func: &Func) -> IndexVec<ValueId, Option<(u128, u8)>> {
+    let mut scalar_consts: IndexVec<ValueId, Option<(u128, u8)>> =
+        IndexVec::from_elem(None, func.values.len());
+    let mut has_scalars = false;
+    let mut copy_moves: Vec<(ValueId, ValueId)> = Vec::new();
+    for block in &func.blocks {
+        for op in block.all_ops() {
+            let Some(res) = op.result else {
+                continue;
+            };
+            match &op.kind {
+                OpKind::Const(ConstTree::Scalar { bits, width }) => {
+                    scalar_consts[res] = Some((*bits, width.bytes()));
+                    has_scalars = true;
+                }
+                OpKind::Copy(src) | OpKind::Move(src) => {
+                    copy_moves.push((res, *src));
                 }
                 _ => {}
             }
         }
     }
-    if let Some(tainted_map) = tainted.as_mut() {
-        if !derived_from.is_empty() {
-            loop {
-                let mut changed = false;
-                for &(dst, src) in &derived_from {
-                    if tainted_map[dst] && !tainted_map[src] {
-                        tainted_map[src] = true;
+    if has_scalars && !copy_moves.is_empty() {
+        for _ in 0..4 {
+            let mut changed = false;
+            for &(res, src) in &copy_moves {
+                if scalar_consts[res].is_none() {
+                    if let Some(c) = scalar_consts[src] {
+                        scalar_consts[res] = Some(c);
                         changed = true;
                     }
                 }
-                if !changed {
-                    break;
-                }
+            }
+            if !changed {
+                break;
             }
         }
     }
-    if let Some(consts) = scalar_consts.as_mut() {
-        if has_scalars && !copy_moves.is_empty() {
-            for _ in 0..4 {
-                let mut changed = false;
-                for &(res, src) in &copy_moves {
-                    if consts[res].is_none() {
-                        if let Some(c) = consts[src] {
-                            consts[res] = Some(c);
-                            changed = true;
-                        }
-                    }
-                }
-                if !changed {
-                    break;
-                }
-            }
-        }
-    }
-    (scalar_consts, tainted)
+    scalar_consts
 }
 
 /// Whether `ty` (or any transitively inline-contained field/element) may carry interior mutability
@@ -509,6 +497,7 @@ fn apply_const_ptr_offset(
 }
 
 struct ConstRefEnv<'a> {
+    func: &'a Func,
     table: &'a TypeTable,
     interns: Option<&'a Interns>,
     scalar_consts: Option<IndexVec<ValueId, Option<(u128, u8)>>>,
@@ -523,19 +512,18 @@ struct ConstRefEnv<'a> {
 
 impl<'a> ConstRefEnv<'a> {
     fn new(
-        func: &Func,
+        func: &'a Func,
         table: &'a TypeTable,
         interns: Option<&'a Interns>,
-        need_scalars: bool,
         has_const_val: bool,
     ) -> Self {
-        let (scalar_consts, tainted) =
-            collect_const_val_taints_and_scalars(func, need_scalars, has_const_val);
+        let tainted = has_const_val.then(|| collect_const_val_taints(func));
         let n_values = func.values.len();
         Self {
+            func,
             table,
             interns,
-            scalar_consts,
+            scalar_consts: None,
             tainted,
             const_refs: IndexVec::from_elem(None, n_values),
             single_pool: Vec::new(),
@@ -543,6 +531,23 @@ impl<'a> ConstRefEnv<'a> {
             const_vals: has_const_val.then(|| IndexVec::from_elem(None, n_values)),
             val_pool: Vec::new(),
             resolved: 0,
+        }
+    }
+
+    fn ensure_scalar_consts(&mut self) -> &IndexVec<ValueId, Option<(u128, u8)>> {
+        let func = self.func;
+        self.scalar_consts
+            .get_or_insert_with(|| collect_scalar_consts(func))
+    }
+
+    fn scalars_for_path(
+        &mut self,
+        path: &[Proj],
+    ) -> Option<&IndexVec<ValueId, Option<(u128, u8)>>> {
+        if path.iter().any(|p| matches!(p, Proj::Index(_))) {
+            Some(self.ensure_scalar_consts())
+        } else {
+            self.scalar_consts.as_ref()
         }
     }
 
@@ -566,15 +571,15 @@ impl<'a> ConstRefEnv<'a> {
         path: &[Proj],
         is_raw_view: bool,
     ) {
+        let table = self.table;
         if let [Proj::Deref, rest @ ..] = path {
             let Some(src_target) = self.const_refs[src] else {
                 return;
             };
-            let Some((to_pt, false, to_is_raw)) = ptr_info_fast(self.table, res_ty) else {
+            let Some((to_pt, false, to_is_raw)) = ptr_info_fast(table, res_ty) else {
                 return;
             };
-            if to_is_raw != is_raw_view
-                || contains_interior_mutability(self.table, self.interns, to_pt)
+            if to_is_raw != is_raw_view || contains_interior_mutability(table, self.interns, to_pt)
             {
                 return;
             }
@@ -601,13 +606,10 @@ impl<'a> ConstRefEnv<'a> {
                             raw_idx
                                 .and_then(|i| (i < len).then(|| usize::try_from(i).ok()).flatten())
                         }
-                        Proj::Index(idx_val) => const_unsigned_index(
-                            self.table,
-                            values,
-                            self.scalar_consts.as_ref(),
-                            idx_val,
-                            elems.len(),
-                        ),
+                        Proj::Index(idx_val) => {
+                            let scalars = Some(self.ensure_scalar_consts());
+                            const_unsigned_index(table, values, scalars, idx_val, elems.len())
+                        }
                         _ => None,
                     };
                     if let Some(elem_idx) = idx_opt {
@@ -621,30 +623,29 @@ impl<'a> ConstRefEnv<'a> {
                                     },
                                 );
                             }
-                        } else if let Some((sub_tree, sub_ty)) = project_const_tree(
-                            self.table,
-                            values,
-                            self.scalar_consts.as_ref(),
-                            &elems[elem_idx],
-                            elem_ty,
-                            tail,
-                        ) {
-                            if sub_ty == to_pt {
-                                self.push_single(result, sub_tree, sub_ty);
+                        } else {
+                            let scalars = self.scalars_for_path(tail);
+                            if let Some((sub_tree, sub_ty)) = project_const_tree(
+                                table,
+                                values,
+                                scalars,
+                                &elems[elem_idx],
+                                elem_ty,
+                                tail,
+                            ) {
+                                if sub_ty == to_pt {
+                                    self.push_single(result, sub_tree, sub_ty);
+                                }
                             }
                         }
                     }
                 }
                 ConstRefTarget::Single(s_idx) => {
                     let (base_tree, base_ty) = self.single_pool[s_idx as usize];
-                    if let Some((sub_tree, sub_ty)) = project_const_tree(
-                        self.table,
-                        values,
-                        self.scalar_consts.as_ref(),
-                        base_tree,
-                        base_ty,
-                        rest,
-                    ) {
+                    let scalars = self.scalars_for_path(rest);
+                    if let Some((sub_tree, sub_ty)) =
+                        project_const_tree(table, values, scalars, base_tree, base_ty, rest)
+                    {
                         if sub_ty == to_pt {
                             self.push_single(result, sub_tree, sub_ty);
                         }
@@ -653,14 +654,10 @@ impl<'a> ConstRefEnv<'a> {
                 ConstRefTarget::Elem { seq_idx, index } => {
                     let (elems, elem_ty) = self.seq_pool[seq_idx as usize];
                     if let Some(base_tree) = elems.get(index) {
-                        if let Some((sub_tree, sub_ty)) = project_const_tree(
-                            self.table,
-                            values,
-                            self.scalar_consts.as_ref(),
-                            base_tree,
-                            elem_ty,
-                            rest,
-                        ) {
+                        let scalars = self.scalars_for_path(rest);
+                        if let Some((sub_tree, sub_ty)) =
+                            project_const_tree(table, values, scalars, base_tree, elem_ty, rest)
+                        {
                             if sub_ty == to_pt {
                                 self.push_single(result, sub_tree, sub_ty);
                             }
@@ -672,21 +669,17 @@ impl<'a> ConstRefEnv<'a> {
             let Some(src_idx) = self.const_vals.as_ref().and_then(|vals| vals[src]) else {
                 return;
             };
-            let Some((to_pt, false, false)) = ptr_info_fast(self.table, res_ty) else {
+            let Some((to_pt, false, false)) = ptr_info_fast(table, res_ty) else {
                 return;
             };
-            if contains_interior_mutability(self.table, self.interns, to_pt) {
+            if contains_interior_mutability(table, self.interns, to_pt) {
                 return;
             }
             let (base_tree, base_ty) = self.val_pool[src_idx as usize];
-            if let Some((sub_tree, sub_ty)) = project_const_tree(
-                self.table,
-                values,
-                self.scalar_consts.as_ref(),
-                base_tree,
-                base_ty,
-                path,
-            ) {
+            let scalars = self.scalars_for_path(path);
+            if let Some((sub_tree, sub_ty)) =
+                project_const_tree(table, values, scalars, base_tree, base_ty, path)
+            {
                 if sub_ty == to_pt {
                     self.push_single(result, sub_tree, sub_ty);
                 }
@@ -752,20 +745,17 @@ impl<'a> ConstRefEnv<'a> {
         let Some(ConstRefTarget::Elem { seq_idx, index }) = self.const_refs[base] else {
             return;
         };
-        let (elems, elem_ty) = &self.seq_pool[seq_idx as usize];
+        let (elems, elem_ty) = self.seq_pool[seq_idx as usize];
         if !ptr_info_fast(self.table, res_ty)
-            .is_some_and(|(pt, is_mut, _)| !is_mut && pt == *elem_ty)
+            .is_some_and(|(pt, is_mut, _)| !is_mut && pt == elem_ty)
         {
             return;
         }
-        if let Some(new_idx) = apply_const_ptr_offset(
-            self.table,
-            values,
-            self.scalar_consts.as_ref(),
-            index,
-            elems.len(),
-            delta,
-        ) {
+        let table = self.table;
+        let scalars = Some(self.ensure_scalar_consts());
+        if let Some(new_idx) =
+            apply_const_ptr_offset(table, values, scalars, index, elems.len(), delta)
+        {
             self.record_ref(
                 result,
                 ConstRefTarget::Elem {
@@ -787,19 +777,13 @@ impl<'a> ConstRefEnv<'a> {
         let Some(ConstRefTarget::Seq { seq_idx, .. }) = self.const_refs[base] else {
             return;
         };
-        let (elems, elem_ty) = &self.seq_pool[seq_idx as usize];
-        if !ptr_info_fast(self.table, res_ty)
-            .is_some_and(|(pt, is_mut, _)| !is_mut && pt == *elem_ty)
-        {
+        let (elems, elem_ty) = self.seq_pool[seq_idx as usize];
+        let table = self.table;
+        if !ptr_info_fast(table, res_ty).is_some_and(|(pt, is_mut, _)| !is_mut && pt == elem_ty) {
             return;
         }
-        if let Some(elem_idx) = const_unsigned_index(
-            self.table,
-            values,
-            self.scalar_consts.as_ref(),
-            idx_val,
-            elems.len(),
-        ) {
+        let scalars = Some(self.ensure_scalar_consts());
+        if let Some(elem_idx) = const_unsigned_index(table, values, scalars, idx_val, elems.len()) {
             self.record_ref(
                 result,
                 ConstRefTarget::Elem {
@@ -1102,7 +1086,6 @@ pub(super) fn fold_const_ref_derefs(
     let mut has_const_ref = false;
     let mut has_const_val = false;
     let mut has_non_deref_imm_val_borrow = false;
-    let mut need_scalars = false;
     for (block_id, block) in func.blocks.iter_enumerated() {
         let plain_len = block.plain_ops.len();
         for (op_idx, op) in block.all_ops().enumerate() {
@@ -1117,36 +1100,25 @@ pub(super) fn fold_const_ref_derefs(
                         }
                     }
                 }
-                OpKind::Intrinsic { name, args, .. } => match args.len() {
-                    1 if op_idx < plain_len
+                OpKind::Intrinsic { name, args, .. }
+                    if args.len() == 1
+                        && op_idx < plain_len
                         && interns.is_some_and(|i| {
                             matches!(
                                 i.str(*name),
                                 Some("read_via_copy" | "volatile_load" | "unaligned_volatile_load")
                             )
                         }) =>
-                    {
-                        if let Some(res) = op.result {
-                            let res_def = func.values[res];
-                            if res_def.carrier == Carrier::Baseline
-                                && is_direct_non_cloned(table, res_def.ty)
-                            {
-                                read_ops.push((block_id, op_idx, true));
-                            }
+                {
+                    if let Some(res) = op.result {
+                        let res_def = func.values[res];
+                        if res_def.carrier == Carrier::Baseline
+                            && is_direct_non_cloned(table, res_def.ty)
+                        {
+                            read_ops.push((block_id, op_idx, true));
                         }
                     }
-                    2 if !need_scalars
-                        && interns.is_some_and(|i| {
-                            matches!(
-                                i.str(*name),
-                                Some("offset" | "arith_offset" | "slice_get_unchecked")
-                            )
-                        }) =>
-                    {
-                        need_scalars = true;
-                    }
-                    _ => {}
-                },
+                }
                 OpKind::Const(
                     ConstTree::Reference(_) | ConstTree::ConstSlot { .. } | ConstTree::Slice(_),
                 ) => {
@@ -1169,26 +1141,8 @@ pub(super) fn fold_const_ref_derefs(
                     root: Root::Value(_),
                     path,
                     mutable: false,
-                } => {
-                    if !matches!(path.first(), Some(Proj::Deref)) {
-                        has_non_deref_imm_val_borrow = true;
-                    }
-                    if !need_scalars && path.iter().any(|p| matches!(p, Proj::Index(_))) {
-                        need_scalars = true;
-                    }
-                }
-                OpKind::RawView {
-                    root: Root::Value(_),
-                    path,
-                    mutable: false,
-                } if !need_scalars && path.iter().any(|p| matches!(p, Proj::Index(_))) => {
-                    need_scalars = true;
-                }
-                OpKind::Binary {
-                    op: BinaryOp::Offset,
-                    ..
-                } => {
-                    need_scalars = true;
+                } if !matches!(path.first(), Some(Proj::Deref)) => {
+                    has_non_deref_imm_val_borrow = true;
                 }
                 _ => {}
             }
@@ -1201,7 +1155,7 @@ pub(super) fn fold_const_ref_derefs(
 
     let rewrites = {
         let f = func.as_func();
-        let mut env = ConstRefEnv::new(f, table, interns, need_scalars, has_const_val);
+        let mut env = ConstRefEnv::new(f, table, interns, has_const_val);
         let prop_ops = env.seed_and_collect_prop_ops(f);
         env.resolve_prop_ops(f, &prop_ops);
         env.collect_read_rewrites(f, &read_ops)
@@ -3353,12 +3307,15 @@ fn is_struct_or_tuple(table: &TypeTable, ty: TypeId) -> bool {
     )
 }
 
+const DISCR_PARAM_ENTRY: u8 = 1;
+const DISCR_PARAM_NON_ENTRY: u8 = 2;
+
 fn resolve_discr_place(
     func: &Func,
     table: &TypeTable,
     interns: Option<&Interns>,
     def_op: &IndexVec<ValueId, DefLoc>,
-    entry_params: &IndexVec<ValueId, u8>,
+    param_flags: &IndexVec<ValueId, u8>,
     base: ValueId,
 ) -> Option<DiscrPlace> {
     let mut fields_rev: Vec<u32> = Vec::new();
@@ -3367,7 +3324,7 @@ fn resolve_discr_place(
 
     for _ in 0..32 {
         if in_ptr_mode {
-            if entry_params[cur] != 0 {
+            if param_flags[cur] == DISCR_PARAM_ENTRY {
                 let (pointee, mutable, is_raw) = ptr_info_fast(table, func.values[cur].ty)?;
                 if is_raw {
                     return None;
@@ -4251,6 +4208,171 @@ fn collect_dom_discr_eligible_arms(
     eligible_arms
 }
 
+/// Fast O(switches) pre-check before resetting scratch vectors or building `Cfg`: requires at least
+/// one `RTerm::Switch` whose scrutinee peels (via <= 8 same-block `Copy`/`Move` ops) to a
+/// same-block `OpKind::Discriminant` with a valid integer scrutinee type, AND at least one other
+/// block containing a `Baseline` `OpKind::Discriminant` of the same `(peeled_enum,
+/// peeled_scrut_ty)`. Returns total `Discriminant` op count when the pre-check passes.
+fn precheck_dom_discr_candidates(func: &Func, table: &TypeTable) -> Option<usize> {
+    let mut sw_discr_shapes: Vec<(RBlockId, TypeId, TypeId)> = Vec::new();
+    for (bid, block) in func.blocks.iter_enumerated() {
+        let RTerm::Switch {
+            scrut, scrut_ty, ..
+        } = &block.term
+        else {
+            continue;
+        };
+        let Some((_, scrut_bits)) = table.int_info(*scrut_ty) else {
+            continue;
+        };
+        if IntBytes::from_bits(scrut_bits).is_none() {
+            continue;
+        }
+        let mut cur = *scrut;
+        let mut steps = 0u8;
+        let mut outer_base = None;
+        for op in block.plain_ops.iter().rev() {
+            if op.result == Some(cur) {
+                match op.kind {
+                    OpKind::Discriminant(base) => {
+                        outer_base = Some(base);
+                        break;
+                    }
+                    OpKind::Copy(src) | OpKind::Move(src) if steps < 8 => {
+                        cur = src;
+                        steps += 1;
+                    }
+                    _ => break,
+                }
+            }
+        }
+        if let Some(base) = outer_base {
+            sw_discr_shapes.push((
+                bid,
+                table.peeled(func.values[base].ty),
+                table.peeled(*scrut_ty),
+            ));
+        }
+    }
+    if sw_discr_shapes.is_empty() {
+        return None;
+    }
+
+    let mut discr_count = 0usize;
+    let mut any_matching_other_discr = false;
+    for (bid, block) in func.blocks.iter_enumerated() {
+        for op in &block.plain_ops {
+            if let (Some(res), OpKind::Discriminant(base)) = (op.result, &op.kind) {
+                discr_count += 1;
+                if !any_matching_other_discr {
+                    let rdef = func.values[res];
+                    if rdef.carrier == Carrier::Baseline {
+                        let base_peeled = table.peeled(func.values[*base].ty);
+                        let res_peeled = table.peeled(rdef.ty);
+                        if sw_discr_shapes.iter().any(|&(sw_bb, pe, ps)| {
+                            sw_bb != bid && pe == base_peeled && ps == res_peeled
+                        }) {
+                            any_matching_other_discr = true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    (discr_count >= 2 && any_matching_other_discr).then_some(discr_count)
+}
+
+enum InnerDiscrPlace {
+    Exact(DiscrPlace),
+    Wildcard,
+}
+
+struct InnerDiscr {
+    bb: RBlockId,
+    res: ValueId,
+    inner_base: ValueId,
+    peeled_enum: TypeId,
+    peeled_scrut_ty: TypeId,
+    place: InnerDiscrPlace,
+}
+
+#[inline]
+fn inner_place_matches(outer: &DiscrPlace, inner: &InnerDiscrPlace) -> bool {
+    match inner {
+        InnerDiscrPlace::Wildcard => true,
+        InnerDiscrPlace::Exact(p) => p.root == outer.root && p.fields == outer.fields,
+    }
+}
+
+/// Resolves inner `OpKind::Discriminant` places matching any candidate outer switch's
+/// `(peeled_enum, peeled_scrut_ty)` and retains only outer switches with a place-compatible
+/// inner discriminant in another block.
+fn filter_cand_switches_by_inner_places(
+    f: &Func,
+    table: &TypeTable,
+    interns: Option<&Interns>,
+    def_op: &IndexVec<ValueId, DefLoc>,
+    param_flags: &IndexVec<ValueId, u8>,
+    all_discrs: &[(RBlockId, ValueId, ValueId)],
+    cand_switches: &mut Vec<DomDiscrSwitchCand>,
+) -> Vec<InnerDiscr> {
+    let cand_shapes: Vec<(RBlockId, TypeId, TypeId)> = cand_switches
+        .iter()
+        .map(|c| {
+            (
+                c.sw_bb,
+                table.peeled(f.values[c.outer_base].ty),
+                table.peeled(c.scrut_ty),
+            )
+        })
+        .collect();
+    let mut inner_discrs: Vec<InnerDiscr> = Vec::new();
+    for &(db, res, inner_base) in all_discrs {
+        let rdef = f.values[res];
+        if rdef.carrier != Carrier::Baseline {
+            continue;
+        }
+        let pe = table.peeled(f.values[inner_base].ty);
+        let ps = table.peeled(rdef.ty);
+        if !cand_shapes
+            .iter()
+            .any(|&(sw_bb, cpe, cps)| sw_bb != db && cpe == pe && cps == ps)
+        {
+            continue;
+        }
+        let place = match resolve_discr_place(f, table, interns, def_op, param_flags, inner_base) {
+            Some(p)
+                if !matches!(
+                    p.root,
+                    DiscrRoot::Value(v) if param_flags[v] == DISCR_PARAM_NON_ENTRY
+                ) =>
+            {
+                InnerDiscrPlace::Exact(p)
+            }
+            _ => InnerDiscrPlace::Wildcard,
+        };
+        inner_discrs.push(InnerDiscr {
+            bb: db,
+            res,
+            inner_base,
+            peeled_enum: pe,
+            peeled_scrut_ty: ps,
+            place,
+        });
+    }
+    cand_switches.retain(|cand| {
+        let pe = table.peeled(f.values[cand.outer_base].ty);
+        let ps = table.peeled(cand.scrut_ty);
+        inner_discrs.iter().any(|inner| {
+            inner.bb != cand.sw_bb
+                && inner.peeled_enum == pe
+                && inner.peeled_scrut_ty == ps
+                && inner_place_matches(&cand.place, &inner.place)
+        })
+    });
+    inner_discrs
+}
+
 /// Folds dominated `OpKind::Discriminant` reloads inside a switch arm whose outer `RTerm::Switch`
 /// already fixed the discriminant of the same non-escaping place (entry `&mut T`/`&T` parameter or
 /// local `Cell`, optionally projected through struct/tuple fields).
@@ -4270,26 +4392,9 @@ pub(super) fn fold_dominating_discriminants(
         return false;
     }
 
-    // Fast allocation-free pre-scan: requires >= 2 `Discriminant` ops and at least one `Switch`
-    // block whose own `plain_ops` defines a `Discriminant`.
-    let mut discr_count = 0usize;
-    let mut any_sw_with_discr = false;
-    for block in &func.blocks {
-        let is_sw = matches!(block.term, RTerm::Switch { .. });
-        let mut block_has_discr = false;
-        for op in &block.plain_ops {
-            if op.result.is_some() && matches!(op.kind, OpKind::Discriminant(_)) {
-                discr_count += 1;
-                block_has_discr = true;
-            }
-        }
-        if is_sw && block_has_discr {
-            any_sw_with_discr = true;
-        }
-    }
-    if discr_count < 2 || !any_sw_with_discr {
+    let Some(discr_count) = precheck_dom_discr_candidates(func.as_func(), table) else {
         return false;
-    }
+    };
 
     let n_values = func.values.len();
     let n_blocks = func.blocks.len();
@@ -4297,7 +4402,12 @@ pub(super) fn fold_dominating_discriminants(
     reset_index_vec(&mut scratch.val_remap, n_values, None);
     reset_index_vec(&mut scratch.val_flags, n_values, 0);
     for &p in &func.blocks[RBlockId(0)].params {
-        scratch.val_flags[p] = 1;
+        scratch.val_flags[p] = DISCR_PARAM_ENTRY;
+    }
+    for block in func.blocks.iter().skip(1) {
+        for &p in &block.params {
+            scratch.val_flags[p] = DISCR_PARAM_NON_ENTRY;
+        }
     }
 
     let mut all_discrs: Vec<(RBlockId, ValueId, ValueId)> = Vec::with_capacity(discr_count);
@@ -4318,14 +4428,28 @@ pub(super) fn fold_dominating_discriminants(
 
     let def_op = &scratch.deletable_def;
     let copy_src = &scratch.val_remap;
-    let entry_params = &scratch.val_flags;
-    let cand_switches = collect_dom_discr_candidates(
+    let param_flags = &scratch.val_flags;
+    let mut cand_switches = collect_dom_discr_candidates(
         func.as_func(),
         table,
         interns,
         def_op,
         copy_src,
-        entry_params,
+        param_flags,
+    );
+    if cand_switches.is_empty() {
+        return false;
+    }
+
+    // Resolve inner discriminant places BEFORE constructing `Cfg` or running `compute_discr_aliases`.
+    let inner_discrs = filter_cand_switches_by_inner_places(
+        func.as_func(),
+        table,
+        interns,
+        def_op,
+        param_flags,
+        &all_discrs,
+        &mut cand_switches,
     );
     if cand_switches.is_empty() {
         return false;
@@ -4377,6 +4501,22 @@ pub(super) fn fold_dominating_discriminants(
             continue;
         }
 
+        // Skip `compute_discr_aliases` and clobber scans when no place-compatible `Discriminant`
+        // op in another reachable block is dominated by any eligible arm of this outer switch.
+        let has_dominated_match = inner_discrs.iter().any(|inner| {
+            inner.bb != sw_bb
+                && doms.is_reachable(inner.bb)
+                && inner.peeled_enum == peeled_enum
+                && inner.peeled_scrut_ty == peeled_scrut_ty
+                && inner_place_matches(&cand.place, &inner.place)
+                && eligible_arms
+                    .iter()
+                    .any(|&(target_bb, _)| doms.dominates(target_bb, inner.bb))
+        });
+        if !has_dominated_match {
+            continue;
+        }
+
         // Hoist alias analysis, post-load clobber check, matching-discriminant filter, and
         // value-root clobber scan ONCE per outer switch instead of once per arm.
         let Some(alias) = compute_discr_aliases(f, table, &cand.place, tag_enum_repr) else {
@@ -4389,20 +4529,17 @@ pub(super) fn fold_dominating_discriminants(
             continue;
         }
         let mut matching_discr_blocks: Vec<RBlockId> = Vec::new();
-        for &(db, res, inner_base) in &all_discrs {
-            if db == sw_bb || !doms.is_reachable(db) {
+        for inner in &inner_discrs {
+            if inner.bb == sw_bb || !doms.is_reachable(inner.bb) {
                 continue;
             }
-            if alias[inner_base] == DiscrAlias::ValAt(cand.place_depth)
-                && table.peeled(f.values[inner_base].ty) == peeled_enum
+            if alias[inner.inner_base] == DiscrAlias::ValAt(cand.place_depth)
+                && inner.peeled_enum == peeled_enum
+                && inner.peeled_scrut_ty == peeled_scrut_ty
+                && f.values[inner.res].carrier == Carrier::Baseline
+                && matching_discr_blocks.last() != Some(&inner.bb)
             {
-                let rdef = f.values[res];
-                if rdef.carrier == Carrier::Baseline
-                    && table.peeled(rdef.ty) == peeled_scrut_ty
-                    && matching_discr_blocks.last() != Some(&db)
-                {
-                    matching_discr_blocks.push(db);
-                }
+                matching_discr_blocks.push(inner.bb);
             }
         }
         if matching_discr_blocks.is_empty() {
@@ -4701,7 +4838,24 @@ pub(super) fn fold_dominating_switch_values(
     let cfg_ref = cfg.get(func.as_func());
     let doms = &cfg_ref.doms;
     let f = func.as_func();
-    let param_domains = if has_dup_param {
+    let need_param_domains = has_dup_param
+        && outer_switches.iter().any(|&(sw_bb, root_v, group_idx)| {
+            if scratch.val_flags[root_v] != 2 || !doms.is_reachable(sw_bb) {
+                return false;
+            }
+            let RTerm::Switch { default, .. } = &f.blocks[sw_bb].term else {
+                return false;
+            };
+            let def_bb = default.block;
+            if def_bb == sw_bb || def_bb == RBlockId(0) || !doms.is_reachable(def_bb) {
+                return false;
+            }
+            let (g_start, g_end) = group_ranges[group_idx];
+            group_blocks[g_start..g_end].iter().any(|&peer| {
+                peer != sw_bb && doms.is_reachable(peer) && doms.dominates(def_bb, peer)
+            })
+        });
+    let param_domains = if need_param_domains {
         collect_dup_switch_param_domains(f, table, doms, scratch)
     } else {
         BTreeMap::new()
@@ -6511,5 +6665,143 @@ mod tests {
         });
         assert_eq!(res_partial, CfgMutation::Unchanged);
         assert!(!dirty_partial);
+    }
+
+    #[test]
+    fn fold_dominating_discriminants_skips_cfg_on_distinct_roots_and_folds_same_root() {
+        use crate::jir::repr::{BlockTarget, SwitchCase};
+        use crate::jir::types::{EnumTagLayout, VariantDescriptor, WireEnumRepr};
+
+        const U8: TypeId = TypeId(20);
+        const OPT_ENUM: TypeId = TypeId(21);
+
+        let mut table = test_table();
+        table.insert(TypeDescriptor {
+            id: U8,
+            name: None,
+            kind: TypeKind::Integer {
+                signed: false,
+                width: IntWidth::W8,
+            },
+            layout: LayoutFacts::sized(1, std::num::NonZeroU64::MIN),
+            js: JsFacts {
+                shape: JsShape::Int(IntFacts {
+                    signed: false,
+                    width: IntWidth::W8,
+                }),
+                ..JsFacts::plain(U8)
+            },
+        });
+        let mut variants = IndexVec::new();
+        variants.push(VariantDescriptor {
+            name: mires_object::jir::StrId(0),
+            fields: IndexVec::new(),
+            logical_discr: 0,
+        });
+        variants.push(VariantDescriptor {
+            name: mires_object::jir::StrId(1),
+            fields: IndexVec::new(),
+            logical_discr: 1,
+        });
+        let mut opt_js = JsFacts::plain(OPT_ENUM);
+        opt_js.shape = JsShape::Enum(WireEnumRepr::Number {
+            width: IntWidth::W8,
+            signed: false,
+        });
+        table.insert(TypeDescriptor {
+            id: OPT_ENUM,
+            name: None,
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 0,
+                    local_hash: 202,
+                },
+                args: Vec::new(),
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Enum {
+                    variants,
+                    tag_layout: EnumTagLayout::Direct(IntWidth::W8),
+                    result_ok_variant: None,
+                    tag_key: None,
+                    meta: EnumMeta::default(),
+                },
+            },
+            layout: LayoutFacts::sized(1, std::num::NonZeroU64::MIN),
+            js: opt_js,
+        });
+
+        let build = |same_root: bool| {
+            let mut b = FuncBuilder::new(
+                ItemId {
+                    definition: DefinitionId {
+                        crate_id: 0,
+                        local_hash: 42,
+                    },
+                    instantiation: 0,
+                },
+                Signature {
+                    abi: AbiSignature {
+                        parameters: 2,
+                        ..AbiSignature::default()
+                    },
+                    arguments: vec![OPT_ENUM, OPT_ENUM],
+                    result: U8,
+                },
+            );
+            let e = FuncBuilder::ENTRY;
+            let p0 = b.param(OPT_ENUM, O);
+            let p1 = b.param(OPT_ENUM, O);
+            let d0 = b.op(e, OpKind::Discriminant(p0), U8, O);
+            let arm_a = b.block();
+            let arm_b = b.block();
+            b.terminate(
+                e,
+                RTerm::Switch {
+                    scrut: d0,
+                    scrut_ty: U8,
+                    cases: vec![SwitchCase::bare(0, arm_a)],
+                    default: BlockTarget::bare(arm_b),
+                },
+            );
+            let d1 = b.op(
+                arm_a,
+                OpKind::Discriminant(if same_root { p0 } else { p1 }),
+                U8,
+                O,
+            );
+            b.terminate(arm_a, RTerm::Return(Some(d1)));
+            b.terminate(arm_b, RTerm::Return(Some(d0)));
+            (b.finish(), arm_a)
+        };
+
+        // Distinct value roots (`p0` vs `p1`): must bail BEFORE building `Cfg`.
+        let (mut f_distinct, _) = build(false);
+        let mut cfg_distinct = CfgCache::new();
+        let mut scratch = DceScratch::default();
+        let (changed_distinct, _) = FuncMut::track(&mut f_distinct, |fm| {
+            fold_dominating_discriminants(fm, &table, None, &mut cfg_distinct, &mut scratch)
+        });
+        assert!(!changed_distinct);
+        assert!(
+            cfg_distinct.get_cached().is_none(),
+            "distinct DiscrRoot::Value roots must not construct Cfg"
+        );
+
+        // Same value root (`p0` dominated by outer switch on `p0`): must fold inner discriminant.
+        let (mut f_same, arm_a) = build(true);
+        let mut cfg_same = CfgCache::new();
+        let (changed_same, _) = FuncMut::track(&mut f_same, |fm| {
+            fold_dominating_discriminants(fm, &table, None, &mut cfg_same, &mut scratch)
+        });
+        assert!(changed_same);
+        f_same.verify(&table).expect("folded func verifies");
+        assert!(matches!(
+            f_same.blocks[arm_a].plain_ops[0].kind,
+            OpKind::Const(ConstTree::Scalar {
+                bits: 0,
+                width: IntWidth::W8
+            })
+        ));
     }
 }

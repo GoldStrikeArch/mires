@@ -12,6 +12,7 @@ mod decode;
 mod misses;
 mod persist;
 mod phase_o;
+pub(crate) mod post_o_cache;
 #[cfg(test)]
 mod tests;
 
@@ -492,6 +493,7 @@ pub(crate) fn run_thin_lto_with_cgu(
                 bigint_prefix: bigint_prefix.as_deref(),
                 cgu_map,
                 cache: cache.as_ref(),
+                ram_caches: caches,
             },
             runner,
         )));
@@ -625,6 +627,7 @@ pub(crate) fn run_thin_lto_with_cgu(
     }
 
     let had_misses = !spliced.miss_indices.is_empty() || !extra_miss_offered.is_empty();
+    let ram_caches = caches.filter(|_| crate::daemon::ram_ir_cache_enabled(opts));
     let miss_reachable = had_misses.then(|| {
         run_thin_lto_misses(
             ThinLtoMissCtx {
@@ -638,6 +641,7 @@ pub(crate) fn run_thin_lto_with_cgu(
                 opts,
                 runner,
                 cache: cache.as_ref(),
+                ram_caches,
                 bigint_names: bigint_names.as_ref(),
             },
             extra_miss_offered,
@@ -913,4 +917,1771 @@ fn apply_b1_meta_hit(
         }
     }
     react_report
+}
+
+// -------------------------------------------------------------------------------------------
+// Shared deterministic hashing & evicted-header helpers for Daemon-RAM Stage-2 IR caches
+// -------------------------------------------------------------------------------------------
+
+use std::collections::VecDeque;
+
+use mires_jir_ssa::repr::{BlockTarget, Func, Op, OpKind, Proj, RCallee, RTerm, Root};
+use mires_object::jir::hash::{Hash128, Hasher128};
+use mires_object::jir::interns::{BytesId, Interns, SigId, StrId};
+use mires_object::jir::semantic::{
+    AssertMessage, CallSemantic, Callee, ConstTree, DirectItemRef, DropGlue, FnBody,
+    GlobalReference, HostPayload, ItemId, StaticStep, Terminator,
+};
+use mires_object::jir::summary::ThinFlags;
+use mires_object::jir::types::{
+    AdtKind, FieldDescriptor, FieldKey, IntWidth, JsShape, SigAbi, SpecializedEnumRepr, TypeKind,
+    TypeTable,
+};
+use mires_object::object::{ItemKind, Object, SectionId};
+
+pub(super) const ZERO_HASH: Hash128 = Hash128 { lo: 0, hi: 0 };
+
+fn hash_specialized_enum_repr(hasher: &mut Hasher128, spec: SpecializedEnumRepr) {
+    match spec {
+        SpecializedEnumRepr::NullNiche {
+            none_variant,
+            some_variant,
+        } => {
+            hasher.write(&[1]);
+            hasher.write(&none_variant.as_u32().to_le_bytes());
+            hasher.write(&some_variant.as_u32().to_le_bytes());
+        }
+        SpecializedEnumRepr::IntTag { fieldless } => {
+            hasher.write(&[2, u8::from(fieldless)]);
+        }
+        SpecializedEnumRepr::SentinelNiche {
+            none_variant,
+            some_variant,
+            some_field,
+        } => {
+            hasher.write(&[3]);
+            hasher.write(&none_variant.as_u32().to_le_bytes());
+            hasher.write(&some_variant.as_u32().to_le_bytes());
+            hasher.write(&some_field.as_u32().to_le_bytes());
+        }
+        SpecializedEnumRepr::ErrBox {
+            ok_variant,
+            ok_field,
+            err_variant,
+            err_field,
+        } => {
+            hasher.write(&[4]);
+            hasher.write(&ok_variant.as_u32().to_le_bytes());
+            hasher.write(&ok_field.as_u32().to_le_bytes());
+            hasher.write(&err_variant.as_u32().to_le_bytes());
+            hasher.write(&err_field.as_u32().to_le_bytes());
+        }
+        SpecializedEnumRepr::TypeofUnion(tu) => {
+            hasher.write(&[5, tu.len() as u8]);
+            for tv in tu.variants() {
+                hasher.write(&[tv.tag.to_u8()]);
+                hasher.write(&tv.raw_field().to_le_bytes());
+            }
+        }
+        SpecializedEnumRepr::ZeroNicheU32 {
+            none_variant,
+            some_variant,
+            some_field,
+        } => {
+            hasher.write(&[6]);
+            hasher.write(&none_variant.as_u32().to_le_bytes());
+            hasher.write(&some_variant.as_u32().to_le_bytes());
+            hasher.write(&some_field.as_u32().to_le_bytes());
+        }
+        SpecializedEnumRepr::TaggedInt(ti) => {
+            hasher.write(&[7, ti.len() as u8, u8::from(ti.is_wide32())]);
+            for tv in ti.variants() {
+                hasher.write(&[tv.kind.to_u8()]);
+                hasher.write(&tv.raw_field().to_le_bytes());
+            }
+        }
+    }
+}
+
+use crate::daemon::{DirectCallBoundaryTys, PreAbiFnKey};
+use crate::item::FnBodyHeader;
+use crate::link::partition::cache::exe_fingerprint;
+use crate::opt::pass_config::PassConfig;
+
+#[inline]
+pub(super) fn hash_str_lp(hasher: &mut Hasher128, s: &str) {
+    let bytes = s.as_bytes();
+    hasher.write(&(bytes.len() as u64).to_le_bytes());
+    hasher.write(bytes);
+}
+
+#[inline]
+pub(super) fn hash_bytes_lp(hasher: &mut Hasher128, bytes: &[u8]) {
+    hasher.write(&(bytes.len() as u64).to_le_bytes());
+    hasher.write(bytes);
+}
+
+#[inline]
+pub(super) fn hash_opt_hash(hasher: &mut Hasher128, digest: Option<Hash128>) {
+    match digest {
+        Some(h) => {
+            hasher.write(&[1]);
+            hasher.write(&h.to_bytes());
+        }
+        None => hasher.write(&[0]),
+    }
+}
+
+pub(super) fn object_section_checksum(object: &Object, section: SectionId) -> Option<Hash128> {
+    let target_id = section as u16;
+    object
+        .sections
+        .iter()
+        .find(|entry| entry.id == target_id)
+        .map(|entry| entry.checksum)
+}
+
+/// Deterministic content key for a backing `Object` (zero pointer keys — ABA safe).
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+struct ObjectContentKey {
+    interns_checksum: Option<Hash128>,
+    summaries_checksum: Option<Hash128>,
+    bodies_checksum: Option<Hash128>,
+}
+
+impl ObjectContentKey {
+    fn of(object: &Object) -> Self {
+        Self {
+            interns_checksum: object_section_checksum(object, SectionId::Interns),
+            summaries_checksum: object_section_checksum(object, SectionId::Summaries),
+            bodies_checksum: object_section_checksum(object, SectionId::Bodies),
+        }
+    }
+}
+
+/// Per-CGU `Object` cache of the `EnumReprPlan` slice intersecting that CGU's `TypeTable`.
+///
+/// Keyed strictly by deterministic section checksums (zero pointer keys) so untouched dependency
+/// crates never get invalidated when an edited crate introduces an unrelated enum.
+pub(super) struct ObjectEnumReprHashCache<'a> {
+    enum_repr: &'a EnumReprPlan,
+    empty_plan: bool,
+    by_object: BTreeMap<ObjectContentKey, Hash128>,
+}
+
+impl<'a> ObjectEnumReprHashCache<'a> {
+    pub(super) fn new(enum_repr: &'a EnumReprPlan) -> Self {
+        let empty_plan = enum_repr.decisions.is_empty()
+            && enum_repr.newtype_erasures.is_empty()
+            && enum_repr.immutable_int_tag_enums.is_empty()
+            && enum_repr.immutable_structs.is_empty()
+            && enum_repr.sentinel_none.is_none()
+            && enum_repr.err_box_ctor.is_none();
+        Self {
+            enum_repr,
+            empty_plan,
+            by_object: BTreeMap::new(),
+        }
+    }
+
+    pub(super) fn hash_for_object(&mut self, object: &Object) -> Option<Hash128> {
+        if self.empty_plan {
+            return Some(ZERO_HASH);
+        }
+        let obj_key = ObjectContentKey::of(object);
+        if let Some(&cached) = self.by_object.get(&obj_key) {
+            return Some(cached);
+        }
+        let types = &object.interns().ok()?.types;
+        let digest = hash_enum_repr_slice_for_types(self.enum_repr, types);
+        self.by_object.insert(obj_key, digest);
+        Some(digest)
+    }
+
+    pub(super) fn get_cached(&self, object: &Object) -> Option<Hash128> {
+        if self.empty_plan {
+            return Some(ZERO_HASH);
+        }
+        self.by_object.get(&ObjectContentKey::of(object)).copied()
+    }
+}
+
+pub(super) fn hash_enum_repr_slice_for_types(
+    enum_repr: &EnumReprPlan,
+    types: &TypeTable,
+) -> Hash128 {
+    let mut hasher = Hasher128::new();
+    hasher.write(b"mires.daemon.enum_repr_slice.v1\0");
+    match &enum_repr.sentinel_none {
+        Some(s) => {
+            hasher.write(&[1]);
+            hash_str_lp(&mut hasher, s.as_str());
+        }
+        None => hasher.write(&[0]),
+    }
+    match &enum_repr.err_box_ctor {
+        Some(s) => {
+            hasher.write(&[1]);
+            hash_str_lp(&mut hasher, s.as_str());
+        }
+        None => hasher.write(&[0]),
+    }
+    hasher.write(&[1]);
+    for (&ty, tf) in &enum_repr.newtype_erasures {
+        if types.get(ty).is_some() {
+            hasher.write(&ty.0.to_le_bytes());
+            hasher.write(&tf.field.as_u32().to_le_bytes());
+            hasher.write(&tf.ty.0.to_le_bytes());
+        }
+    }
+    hasher.write(&[2]);
+    for (&ty, &spec) in &enum_repr.decisions {
+        if types.get(ty).is_some() {
+            hasher.write(&ty.0.to_le_bytes());
+            hash_specialized_enum_repr(&mut hasher, spec);
+        }
+    }
+    hasher.write(&[3]);
+    for &ty in &enum_repr.immutable_int_tag_enums {
+        if types.get(ty).is_some() {
+            hasher.write(&ty.0.to_le_bytes());
+        }
+    }
+    hasher.write(&[4]);
+    for &ty in &enum_repr.immutable_structs {
+        if types.get(ty).is_some() {
+            hasher.write(&ty.0.to_le_bytes());
+        }
+    }
+    hasher.finish()
+}
+
+/// Computes the deterministic [`PreAbiFnKey`] for `item`, or returns `None` (fail-closed) if the
+/// item lacks canonical `ThinSummary` hashes, a backing `Object`, or is ineligible for caching.
+pub(super) fn compute_pre_abi_fn_key(
+    item: &LinkItem,
+    opts: &Opts,
+    enum_cache: &mut ObjectEnumReprHashCache<'_>,
+) -> Option<PreAbiFnKey> {
+    if item.kind != ItemKind::Fn {
+        return None;
+    }
+    let summary = item.jir.summary()?;
+    if !summary.has_body() || summary.decline().is_some() {
+        return None;
+    }
+    let semantic_hash = summary.semantic_hash()?;
+    let thin = summary.thin().filter(|thin| thin.has_canonical_hashes())?;
+    let object = partition::backing_object(&item.jir)?;
+    let enum_repr_hash = enum_cache.hash_for_object(object)?;
+    let load_origins = partition::needs_origins(opts);
+    let fold_runtime_checks = PassConfig::from_opts(opts).fold_runtime_checks();
+
+    let mut hasher = Hasher128::new();
+    hasher.write(b"mires.daemon.pre_abi_fn.v1\0");
+    hasher.write(&exe_fingerprint().to_bytes());
+    hash_str_lp(&mut hasher, item.name.as_str());
+    let key_bytes =
+        postcard::to_allocvec(&summary.key).expect("SemanticKey serialization is infallible");
+    hash_bytes_lp(&mut hasher, &key_bytes);
+    hasher.write(&semantic_hash.to_bytes());
+    hasher.write(&thin.types_hash.to_bytes());
+    hasher.write(&enum_repr_hash.to_bytes());
+    hasher.write(&[u8::from(fold_runtime_checks)]);
+    let mut requires_origins = false;
+    if load_origins {
+        hasher.write(&[
+            1,
+            u8::from(opts.source_map()),
+            u8::from(opts.minify().is_enabled()),
+        ]);
+        hasher.write(&thin.origin_full_hash.to_bytes());
+    } else if thin.flags.contains(ThinFlags::MAY_READ_ORIGIN_SPANS) {
+        // `thin.origin_full_hash` canonically pins every resolved origin span/inline-stack entry;
+        // `CachedPreAbiFn.origins` carries this item's own CGU-matched `OriginTable` so CGU-wide
+        // `Interns`/`Origins` checksum churn from unrelated edits never invalidates untouched fns.
+        hasher.write(&[2]);
+        hasher.write(&thin.origin_full_hash.to_bytes());
+        requires_origins = summary.origin_blob().is_some();
+    } else {
+        hasher.write(&[0]);
+    }
+    Some(PreAbiFnKey::from_hash_with_origins_required(
+        hasher.finish(),
+        requires_origins,
+    ))
+}
+
+/// Builds a reusable `FnBodyHeader` plus per-direct-call boundary types so `LinkJir::EvictedFn`
+/// hits reconstruct exact link-specific `boundary_call_tys` without re-decoding S3.
+pub(super) fn build_cached_evicted_fn_header(
+    fn_body: &FnBody,
+    interns: Option<&Interns>,
+) -> (FnBodyHeader, Vec<DirectCallBoundaryTys>) {
+    let mut caller_location_tys = Vec::new();
+    let mut has_host_block_or_extern = false;
+    let mut boundary_call_tys = Vec::new();
+    let mut boundary_host_helpers = Vec::new();
+    let mut std_call_crates = Vec::new();
+    let mut direct_call_boundary_tys = Vec::new();
+    for block in &fn_body.blocks {
+        let Terminator::Call(call) = &block.terminator else {
+            continue;
+        };
+        if let CallSemantic::Standard(op) = call.semantic {
+            if let Callee::Direct(callee_ref) = &call.callee {
+                let entry = (op, callee_ref.item.definition.crate_id);
+                if !std_call_crates.contains(&entry) {
+                    std_call_crates.push(entry);
+                }
+            }
+        }
+        if crate::link::emit::host_call_may_expose_box_sym(interns, call) {
+            has_host_block_or_extern = true;
+        }
+        if let Some(interns) = interns {
+            let types = &interns.types;
+            if let Callee::Intrinsic { name, .. } = &call.callee {
+                if interns.str(*name) == Some("caller_location") {
+                    let loc_ty = crate::lower::js::value::pointee_of(types, call.destination.ty)
+                        .unwrap_or(call.destination.ty);
+                    caller_location_tys.push(types.peeled(loc_ty));
+                }
+            }
+            let non_direct_boundary =
+                matches!(
+                    call.semantic,
+                    CallSemantic::Host(_) | CallSemantic::RawParts
+                ) || (matches!(call.callee, Callee::Foreign { .. } | Callee::Runtime { .. })
+                    && !crate::plan::enum_repr::is_representation_opaque_runtime(
+                        &call.callee,
+                        interns,
+                    ));
+            if non_direct_boundary {
+                for arg in &call.arguments {
+                    boundary_call_tys.push(arg.ty);
+                }
+                boundary_call_tys.push(call.destination.ty);
+                if let Some(host) = call.semantic.host_payload() {
+                    for (_, helper) in host.helpers() {
+                        boundary_host_helpers.push(helper.item);
+                    }
+                }
+            } else if let Callee::Direct(target) = &call.callee {
+                let mut tys = Vec::with_capacity(call.arguments.len() + 1);
+                for arg in &call.arguments {
+                    tys.push(arg.ty);
+                }
+                tys.push(call.destination.ty);
+                let link_name = interns
+                    .str(target.link_name)
+                    .map(|s| JsName::new(s.to_owned()));
+                direct_call_boundary_tys.push(DirectCallBoundaryTys {
+                    item: target.item,
+                    link_name,
+                    tys,
+                });
+            }
+        }
+    }
+    let base_header = FnBodyHeader {
+        item: fn_body.item,
+        semantic: fn_body.semantic,
+        signature: fn_body.signature.clone(),
+        caller_location_tys,
+        has_host_block_or_extern,
+        boundary_call_tys,
+        boundary_host_helpers,
+        std_call_crates,
+    };
+    (base_header, direct_call_boundary_tys)
+}
+
+/// Appends direct-call boundary types whose callee is NOT lowered in the current link onto a
+/// cached `FnBodyHeader` (matching `phase_c::build_evicted_fn_header` identically).
+pub(super) fn finalize_evicted_fn_header(
+    base: &FnBodyHeader,
+    direct_calls: &[DirectCallBoundaryTys],
+    live_jir_fn_ids: &HashSet<ItemId>,
+    live_jir_fn_names: &HashSet<&str>,
+) -> FnBodyHeader {
+    let mut header = base.clone();
+    for call in direct_calls {
+        let lowered = live_jir_fn_ids.contains(&call.item)
+            || call
+                .link_name
+                .as_ref()
+                .is_some_and(|n| live_jir_fn_names.contains(n.as_str()));
+        if !lowered {
+            header.boundary_call_tys.extend(call.tys.iter().copied());
+        }
+    }
+    header
+}
+
+/// Zero-clone in-place variant of [`finalize_evicted_fn_header`] for an `EvictedFn` header
+/// already initialized from `base`: skips cloning completely when every direct call is lowered.
+pub(super) fn finalize_evicted_fn_header_in_place(
+    header: &mut FnBodyHeader,
+    base: &FnBodyHeader,
+    direct_calls: &[DirectCallBoundaryTys],
+    live_jir_fn_ids: &HashSet<ItemId>,
+    live_jir_fn_names: &HashSet<&str>,
+) {
+    let any_unlowered = direct_calls.iter().any(|call| {
+        !(live_jir_fn_ids.contains(&call.item)
+            || call
+                .link_name
+                .as_ref()
+                .is_some_and(|n| live_jir_fn_names.contains(n.as_str())))
+    });
+    if !any_unlowered {
+        if header.boundary_call_tys.len() != base.boundary_call_tys.len() {
+            header.boundary_call_tys.clone_from(&base.boundary_call_tys);
+        }
+        return;
+    }
+    if header.boundary_call_tys.len() >= base.boundary_call_tys.len() {
+        header
+            .boundary_call_tys
+            .truncate(base.boundary_call_tys.len());
+    } else {
+        header.boundary_call_tys.clone_from(&base.boundary_call_tys);
+    }
+    for call in direct_calls {
+        let lowered = live_jir_fn_ids.contains(&call.item)
+            || call
+                .link_name
+                .as_ref()
+                .is_some_and(|n| live_jir_fn_names.contains(n.as_str()));
+        if !lowered {
+            header.boundary_call_tys.extend(call.tys.iter().copied());
+        }
+    }
+}
+
+// -------------------------------------------------------------------------------------------
+// Canonical structural hashing for `Func` and `TypeTable` closures
+// -------------------------------------------------------------------------------------------
+
+struct StdHasher128<'a>(&'a mut Hasher128);
+
+impl std::hash::Hasher for StdHasher128<'_> {
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        self.0.write(bytes);
+    }
+
+    #[inline]
+    fn finish(&self) -> u64 {
+        0
+    }
+}
+
+fn hash_std<T: std::hash::Hash>(hasher: &mut Hasher128, value: &T) {
+    let mut adapter = StdHasher128(hasher);
+    value.hash(&mut adapter);
+}
+
+#[inline]
+fn hash_postcard_small<T: serde::Serialize>(hasher: &mut Hasher128, value: &T) {
+    let mut buf = [0u8; 64];
+    match postcard::to_slice(value, &mut buf) {
+        Ok(slice) => hash_bytes_lp(hasher, slice),
+        Err(_) => {
+            let bytes = postcard::to_allocvec(value).expect("postcard serialization is infallible");
+            hash_bytes_lp(hasher, &bytes);
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum InternsHashMode<'a> {
+    Canonical(&'a Interns),
+    Raw,
+}
+
+trait TypeCollector {
+    fn record(&mut self, ty: TypeId);
+}
+
+impl TypeCollector for BTreeSet<TypeId> {
+    #[inline]
+    fn record(&mut self, ty: TypeId) {
+        self.insert(ty);
+    }
+}
+
+impl TypeCollector for Vec<TypeId> {
+    #[inline]
+    fn record(&mut self, ty: TypeId) {
+        self.push(ty);
+    }
+}
+
+struct NoopTypeCollector;
+
+impl TypeCollector for NoopTypeCollector {
+    #[inline]
+    fn record(&mut self, _ty: TypeId) {}
+}
+
+fn hash_resolved_str(hasher: &mut Hasher128, id: StrId, interns: &Interns) {
+    match interns.str(id) {
+        Some(s) => {
+            hasher.write(&[1]);
+            hash_str_lp(hasher, s);
+        }
+        None => {
+            hasher.write(&[0]);
+            hasher.write(&id.0.to_le_bytes());
+        }
+    }
+}
+
+#[inline]
+fn hash_resolved_str_mode(hasher: &mut Hasher128, id: StrId, mode: InternsHashMode<'_>) {
+    match mode {
+        InternsHashMode::Canonical(interns) => hash_resolved_str(hasher, id, interns),
+        InternsHashMode::Raw => hasher.write(&id.0.to_le_bytes()),
+    }
+}
+
+#[inline]
+fn hash_resolved_bytes_mode(hasher: &mut Hasher128, id: BytesId, mode: InternsHashMode<'_>) {
+    match mode {
+        InternsHashMode::Canonical(interns) => match interns.bytes(id) {
+            Some(b) => {
+                hasher.write(&[1]);
+                hash_bytes_lp(hasher, b);
+            }
+            None => {
+                hasher.write(&[0]);
+                hasher.write(&id.0.to_le_bytes());
+            }
+        },
+        InternsHashMode::Raw => hasher.write(&id.0.to_le_bytes()),
+    }
+}
+
+fn hash_direct_item_ref(hasher: &mut Hasher128, target: DirectItemRef, interns: &Interns) {
+    hash_std(hasher, &target.item);
+    hash_resolved_str(hasher, target.link_name, interns);
+}
+
+#[inline]
+fn hash_direct_item_ref_mode(
+    hasher: &mut Hasher128,
+    target: DirectItemRef,
+    mode: InternsHashMode<'_>,
+) {
+    hash_std(hasher, &target.item);
+    hash_resolved_str_mode(hasher, target.link_name, mode);
+}
+
+fn hash_caller_location_mode(
+    hasher: &mut Hasher128,
+    loc: mires_object::jir::origin::CallerLocation,
+    mode: InternsHashMode<'_>,
+) {
+    match loc {
+        mires_object::jir::origin::CallerLocation::None => hasher.write(&[0]),
+        mires_object::jir::origin::CallerLocation::Forward => hasher.write(&[1]),
+        mires_object::jir::origin::CallerLocation::Site(fact_id) => {
+            hasher.write(&[2]);
+            match mode {
+                InternsHashMode::Canonical(interns) => match interns.source_fact(fact_id) {
+                    Some(fact) => {
+                        hasher.write(&[1]);
+                        hash_resolved_str(hasher, fact.file, interns);
+                        hasher.write(&fact.line.to_le_bytes());
+                        hasher.write(&fact.col.to_le_bytes());
+                    }
+                    None => {
+                        hasher.write(&[0]);
+                        hasher.write(&fact_id.0.to_le_bytes());
+                    }
+                },
+                InternsHashMode::Raw => hasher.write(&fact_id.0.to_le_bytes()),
+            }
+        }
+        mires_object::jir::origin::CallerLocation::NotTracked => hasher.write(&[3]),
+    }
+}
+
+fn hash_const_tree<T: TypeCollector>(
+    hasher: &mut Hasher128,
+    tree: &ConstTree,
+    mode: InternsHashMode<'_>,
+    tys: &mut T,
+) {
+    match tree {
+        ConstTree::Unit => hasher.write(&[0]),
+        ConstTree::Scalar { bits, width } => {
+            hasher.write(&[1]);
+            hasher.write(&bits.to_le_bytes());
+            hash_std(hasher, width);
+        }
+        ConstTree::Str(id) => {
+            hasher.write(&[2]);
+            hash_resolved_str_mode(hasher, *id, mode);
+        }
+        ConstTree::Aggregate(fields) => {
+            hasher.write(&[3]);
+            hasher.write(&(fields.len() as u64).to_le_bytes());
+            for f in fields {
+                hash_const_tree(hasher, f, mode, tys);
+            }
+        }
+        ConstTree::Variant { variant, fields } => {
+            hasher.write(&[4]);
+            hasher.write(&variant.0.to_le_bytes());
+            hasher.write(&(fields.len() as u64).to_le_bytes());
+            for f in fields {
+                hash_const_tree(hasher, f, mode, tys);
+            }
+        }
+        ConstTree::Reference(inner) => {
+            hasher.write(&[5]);
+            hash_const_tree(hasher, inner, mode, tys);
+        }
+        ConstTree::Slice(elems) => {
+            hasher.write(&[6]);
+            hasher.write(&(elems.len() as u64).to_le_bytes());
+            for e in elems {
+                hash_const_tree(hasher, e, mode, tys);
+            }
+        }
+        ConstTree::Global { target, offset } => {
+            hasher.write(&[7]);
+            match *target {
+                GlobalReference::Function(dir) => {
+                    hasher.write(&[0]);
+                    hash_direct_item_ref_mode(hasher, dir, mode);
+                }
+                GlobalReference::Static(sref) => {
+                    hasher.write(&[1]);
+                    hash_std(hasher, &sref.definition);
+                    hash_resolved_str_mode(hasher, sref.link_name, mode);
+                }
+                GlobalReference::Type(ty) => {
+                    hasher.write(&[2]);
+                    hasher.write(&ty.0.to_le_bytes());
+                    tys.record(ty);
+                }
+            }
+            hasher.write(&offset.to_le_bytes());
+        }
+        ConstTree::Address(addr) => {
+            hasher.write(&[8]);
+            hasher.write(&addr.to_le_bytes());
+        }
+        ConstTree::Dyn {
+            data,
+            concrete,
+            vtable,
+        } => {
+            hasher.write(&[9]);
+            hash_const_tree(hasher, data, mode, tys);
+            hasher.write(&concrete.0.to_le_bytes());
+            tys.record(*concrete);
+            hash_resolved_str_mode(hasher, *vtable, mode);
+        }
+        ConstTree::SliceAddress { address, length } => {
+            hasher.write(&[10]);
+            hasher.write(&address.to_le_bytes());
+            hasher.write(&length.to_le_bytes());
+        }
+        ConstTree::StaticField { target, path } => {
+            hasher.write(&[11]);
+            hash_std(hasher, &target.definition);
+            hash_resolved_str_mode(hasher, target.link_name, mode);
+            hasher.write(&(path.len() as u64).to_le_bytes());
+            for step in path {
+                match *step {
+                    StaticStep::Field(s) => {
+                        hasher.write(&[0]);
+                        hash_resolved_str_mode(hasher, s, mode);
+                    }
+                    StaticStep::Index(i) => {
+                        hasher.write(&[1]);
+                        hasher.write(&i.to_le_bytes());
+                    }
+                }
+            }
+        }
+        ConstTree::StaticSlice {
+            target,
+            path,
+            start,
+            length,
+        } => {
+            hasher.write(&[12]);
+            hash_std(hasher, &target.definition);
+            hash_resolved_str_mode(hasher, target.link_name, mode);
+            hasher.write(&(path.len() as u64).to_le_bytes());
+            for step in path {
+                match *step {
+                    StaticStep::Field(s) => {
+                        hasher.write(&[0]);
+                        hash_resolved_str_mode(hasher, s, mode);
+                    }
+                    StaticStep::Index(i) => {
+                        hasher.write(&[1]);
+                        hasher.write(&i.to_le_bytes());
+                    }
+                }
+            }
+            hasher.write(&start.to_le_bytes());
+            hasher.write(&length.to_le_bytes());
+        }
+        ConstTree::ConstSlot { index, elements } => {
+            hasher.write(&[13]);
+            hasher.write(&index.to_le_bytes());
+            hasher.write(&(elements.len() as u64).to_le_bytes());
+            for e in elements {
+                hash_const_tree(hasher, e, mode, tys);
+            }
+        }
+    }
+}
+
+fn hash_host_payload(hasher: &mut Hasher128, payload: &HostPayload, mode: InternsHashMode<'_>) {
+    match payload {
+        HostPayload::Extern(id) => {
+            hasher.write(&[0]);
+            hash_resolved_bytes_mode(hasher, *id, mode);
+        }
+        HostPayload::Block(id) => {
+            hasher.write(&[1]);
+            hash_resolved_bytes_mode(hasher, *id, mode);
+        }
+        HostPayload::Marker {
+            section,
+            def,
+            helpers,
+        } => {
+            hasher.write(&[2]);
+            hash_resolved_str_mode(hasher, *section, mode);
+            hash_std(hasher, def);
+            hasher.write(&(helpers.len() as u64).to_le_bytes());
+            for &(key, helper) in helpers {
+                hash_resolved_str_mode(hasher, key, mode);
+                hash_direct_item_ref_mode(hasher, helper, mode);
+            }
+        }
+        HostPayload::Map { marker } => {
+            hasher.write(&[3]);
+            hash_resolved_str_mode(hasher, *marker, mode);
+        }
+    }
+}
+
+fn hash_root_and_path<T: TypeCollector>(
+    hasher: &mut Hasher128,
+    root: Root,
+    path: &[Proj],
+    tys: &mut T,
+) {
+    match root {
+        Root::Value(v) => {
+            hasher.write(&[0]);
+            hasher.write(&v.0.to_le_bytes());
+        }
+        Root::Cell(c) => {
+            hasher.write(&[1]);
+            hasher.write(&c.0.to_le_bytes());
+        }
+    }
+    hasher.write(&(path.len() as u64).to_le_bytes());
+    for proj in path {
+        match *proj {
+            Proj::Deref => hasher.write(&[0]),
+            Proj::Field { field, ty } => {
+                hasher.write(&[1]);
+                hasher.write(&field.to_le_bytes());
+                hasher.write(&ty.0.to_le_bytes());
+                tys.record(ty);
+            }
+            Proj::Index(v) => {
+                hasher.write(&[2]);
+                hasher.write(&v.0.to_le_bytes());
+            }
+            Proj::ConstantIndex {
+                offset,
+                min_length,
+                from_end,
+            } => {
+                hasher.write(&[3]);
+                hasher.write(&offset.to_le_bytes());
+                hasher.write(&min_length.to_le_bytes());
+                hasher.write(&[u8::from(from_end)]);
+            }
+            Proj::Subslice { from, to, from_end } => {
+                hasher.write(&[4]);
+                hasher.write(&from.to_le_bytes());
+                hasher.write(&to.to_le_bytes());
+                hasher.write(&[u8::from(from_end)]);
+            }
+            Proj::Downcast { variant } => {
+                hasher.write(&[5]);
+                hasher.write(&variant.to_le_bytes());
+            }
+        }
+    }
+}
+
+fn hash_block_target(hasher: &mut Hasher128, target: &BlockTarget) {
+    hasher.write(&target.block.0.to_le_bytes());
+    hasher.write(&(target.args.len() as u64).to_le_bytes());
+    for v in &target.args {
+        hasher.write(&v.0.to_le_bytes());
+    }
+}
+
+fn hash_call_op<T: TypeCollector>(
+    hasher: &mut Hasher128,
+    callee: RCallee,
+    args: &[mires_jir_ssa::repr::ValueId],
+    track_caller: mires_object::jir::CallerLocation,
+    semantic: &CallSemantic,
+    mode: InternsHashMode<'_>,
+    tys: &mut T,
+) {
+    match callee {
+        RCallee::Direct { item, link_name } => {
+            hasher.write(&[0]);
+            hash_std(hasher, &item);
+            hash_resolved_str_mode(hasher, link_name, mode);
+        }
+        RCallee::Foreign { definition, symbol } => {
+            hasher.write(&[1]);
+            hash_std(hasher, &definition);
+            hash_resolved_str_mode(hasher, symbol, mode);
+        }
+        RCallee::Indirect {
+            function,
+            signature,
+        } => {
+            hasher.write(&[2]);
+            hasher.write(&function.0.to_le_bytes());
+            hasher.write(&signature.0.to_le_bytes());
+            tys.record(signature);
+        }
+        RCallee::Virtual { slot, receiver } => {
+            hasher.write(&[3]);
+            hasher.write(&slot.to_le_bytes());
+            hasher.write(&receiver.0.to_le_bytes());
+            tys.record(receiver);
+        }
+        RCallee::Runtime { member, sysroot } => {
+            hasher.write(&[4, u8::from(sysroot)]);
+            hash_resolved_str_mode(hasher, member, mode);
+        }
+        RCallee::Nop => hasher.write(&[5]),
+    }
+    hasher.write(&(args.len() as u64).to_le_bytes());
+    for a in args {
+        hasher.write(&a.0.to_le_bytes());
+    }
+    hash_caller_location_mode(hasher, track_caller, mode);
+    match semantic {
+        CallSemantic::Ordinary => hasher.write(&[0]),
+        CallSemantic::Standard(op) => {
+            hasher.write(&[1]);
+            hash_std(hasher, op);
+        }
+        CallSemantic::Host(payload) => {
+            hasher.write(&[2]);
+            hash_host_payload(hasher, payload, mode);
+        }
+        CallSemantic::RawParts => hasher.write(&[3]),
+        CallSemantic::GlobalAllocator => hasher.write(&[4]),
+    }
+}
+
+fn hash_assert_msg(hasher: &mut Hasher128, msg: &AssertMessage<mires_jir_ssa::repr::ValueId>) {
+    match msg {
+        AssertMessage::BoundsCheck { length, index } => {
+            hasher.write(&[0]);
+            hasher.write(&length.0.to_le_bytes());
+            hasher.write(&index.0.to_le_bytes());
+        }
+        AssertMessage::Overflow { op, left, right } => {
+            hasher.write(&[1]);
+            hash_postcard_small(hasher, op);
+            hasher.write(&left.0.to_le_bytes());
+            hasher.write(&right.0.to_le_bytes());
+        }
+        AssertMessage::OverflowNeg(v) => {
+            hasher.write(&[2]);
+            hasher.write(&v.0.to_le_bytes());
+        }
+        AssertMessage::DivisionByZero(v) => {
+            hasher.write(&[3]);
+            hasher.write(&v.0.to_le_bytes());
+        }
+        AssertMessage::RemainderByZero(v) => {
+            hasher.write(&[4]);
+            hasher.write(&v.0.to_le_bytes());
+        }
+        AssertMessage::ResumedAfterReturn(k) => {
+            hasher.write(&[5]);
+            hash_postcard_small(hasher, k);
+        }
+        AssertMessage::ResumedAfterPanic(k) => {
+            hasher.write(&[6]);
+            hash_postcard_small(hasher, k);
+        }
+        AssertMessage::ResumedAfterDrop(k) => {
+            hasher.write(&[7]);
+            hash_postcard_small(hasher, k);
+        }
+        AssertMessage::MisalignedPointer { required, found } => {
+            hasher.write(&[8]);
+            hasher.write(&required.0.to_le_bytes());
+            hasher.write(&found.0.to_le_bytes());
+        }
+        AssertMessage::NullPointer => hasher.write(&[9]),
+        AssertMessage::NullReference => hasher.write(&[10]),
+        AssertMessage::InvalidEnum(v) => {
+            hasher.write(&[11]);
+            hasher.write(&v.0.to_le_bytes());
+        }
+    }
+}
+
+#[inline]
+fn hash_opt_u32(hasher: &mut Hasher128, val: Option<u32>) {
+    match val {
+        Some(v) => {
+            hasher.write(&[1]);
+            hasher.write(&v.to_le_bytes());
+        }
+        None => hasher.write(&[0]),
+    }
+}
+
+fn hash_op<T: TypeCollector>(
+    hasher: &mut Hasher128,
+    op: &Op,
+    mode: InternsHashMode<'_>,
+    hash_origins: bool,
+    tys: &mut T,
+) {
+    hash_opt_u32(hasher, op.result.map(|v| v.0));
+    if hash_origins {
+        hasher.write(&op.origin.0.to_le_bytes());
+    }
+    match &op.kind {
+        OpKind::Const(tree) => {
+            hasher.write(&[0]);
+            hash_const_tree(hasher, tree, mode, tys);
+        }
+        OpKind::Copy(v) => {
+            hasher.write(&[1]);
+            hasher.write(&v.0.to_le_bytes());
+        }
+        OpKind::Move(v) => {
+            hasher.write(&[2]);
+            hasher.write(&v.0.to_le_bytes());
+        }
+        OpKind::Aggregate {
+            ty,
+            variant,
+            active_field,
+            fields,
+        } => {
+            hasher.write(&[3]);
+            hasher.write(&ty.0.to_le_bytes());
+            tys.record(*ty);
+            hasher.write(&variant.to_le_bytes());
+            hash_opt_u32(hasher, *active_field);
+            hasher.write(&(fields.len() as u64).to_le_bytes());
+            for f in fields {
+                hasher.write(&f.0.to_le_bytes());
+            }
+        }
+        OpKind::Repeat { v, count } => {
+            hasher.write(&[4]);
+            hasher.write(&v.0.to_le_bytes());
+            hasher.write(&count.to_le_bytes());
+        }
+        OpKind::Field {
+            base,
+            variant,
+            field,
+        } => {
+            hasher.write(&[5]);
+            hasher.write(&base.0.to_le_bytes());
+            hash_opt_u32(hasher, *variant);
+            hasher.write(&field.to_le_bytes());
+        }
+        OpKind::SetField {
+            base,
+            variant,
+            field,
+            v,
+        } => {
+            hasher.write(&[6]);
+            hasher.write(&base.0.to_le_bytes());
+            hash_opt_u32(hasher, *variant);
+            hasher.write(&field.to_le_bytes());
+            hasher.write(&v.0.to_le_bytes());
+        }
+        OpKind::Discriminant(v) => {
+            hasher.write(&[7]);
+            hasher.write(&v.0.to_le_bytes());
+        }
+        OpKind::SetDiscriminant { base, variant } => {
+            hasher.write(&[8]);
+            hasher.write(&base.0.to_le_bytes());
+            hasher.write(&variant.to_le_bytes());
+        }
+        OpKind::CellAlloc(c) => {
+            hasher.write(&[9]);
+            hasher.write(&c.0.to_le_bytes());
+        }
+        OpKind::CellLoad(c) => {
+            hasher.write(&[10]);
+            hasher.write(&c.0.to_le_bytes());
+        }
+        OpKind::CellStore { cell, v } => {
+            hasher.write(&[11]);
+            hasher.write(&cell.0.to_le_bytes());
+            hasher.write(&v.0.to_le_bytes());
+        }
+        OpKind::BorrowView {
+            root,
+            path,
+            mutable,
+        } => {
+            hasher.write(&[12, u8::from(*mutable)]);
+            hash_root_and_path(hasher, *root, path, tys);
+        }
+        OpKind::RawView {
+            root,
+            path,
+            mutable,
+        } => {
+            hasher.write(&[13, u8::from(*mutable)]);
+            hash_root_and_path(hasher, *root, path, tys);
+        }
+        OpKind::SliceView { ptr, len } => {
+            hasher.write(&[14]);
+            hasher.write(&ptr.0.to_le_bytes());
+            hasher.write(&len.0.to_le_bytes());
+        }
+        OpKind::Deref(v) => {
+            hasher.write(&[15]);
+            hasher.write(&v.0.to_le_bytes());
+        }
+        OpKind::StoreThrough { ptr, v } => {
+            hasher.write(&[16]);
+            hasher.write(&ptr.0.to_le_bytes());
+            hasher.write(&v.0.to_le_bytes());
+        }
+        OpKind::Binary { op, l, r, ty } => {
+            hasher.write(&[17]);
+            hash_postcard_small(hasher, op);
+            hasher.write(&l.0.to_le_bytes());
+            hasher.write(&r.0.to_le_bytes());
+            hasher.write(&ty.0.to_le_bytes());
+            tys.record(*ty);
+        }
+        OpKind::Unary { op, v, ty } => {
+            hasher.write(&[18]);
+            hash_postcard_small(hasher, op);
+            hasher.write(&v.0.to_le_bytes());
+            hasher.write(&ty.0.to_le_bytes());
+            tys.record(*ty);
+        }
+        OpKind::Cast { kind, v, from, to } => {
+            hasher.write(&[19]);
+            hash_postcard_small(hasher, kind);
+            hasher.write(&v.0.to_le_bytes());
+            hasher.write(&from.0.to_le_bytes());
+            hasher.write(&to.0.to_le_bytes());
+            tys.record(*from);
+            tys.record(*to);
+        }
+        OpKind::Call {
+            callee,
+            args,
+            track_caller,
+            semantic,
+        } => {
+            hasher.write(&[20]);
+            hash_call_op(hasher, *callee, args, *track_caller, semantic, mode, tys);
+        }
+        OpKind::Intrinsic {
+            name,
+            types,
+            fallback,
+            args,
+            track_caller,
+        } => {
+            hasher.write(&[21]);
+            hash_resolved_str_mode(hasher, *name, mode);
+            hasher.write(&(types.len() as u64).to_le_bytes());
+            for &ty in types {
+                hasher.write(&ty.0.to_le_bytes());
+                tys.record(ty);
+            }
+            match fallback {
+                Some(dir) => {
+                    hasher.write(&[1]);
+                    hash_direct_item_ref_mode(hasher, *dir, mode);
+                }
+                None => hasher.write(&[0]),
+            }
+            hasher.write(&(args.len() as u64).to_le_bytes());
+            for a in args {
+                hasher.write(&a.0.to_le_bytes());
+            }
+            hash_caller_location_mode(hasher, *track_caller, mode);
+        }
+        OpKind::Host { payload, args } => {
+            hasher.write(&[22]);
+            hash_host_payload(hasher, payload, mode);
+            hasher.write(&(args.len() as u64).to_le_bytes());
+            for a in args {
+                hasher.write(&a.0.to_le_bytes());
+            }
+        }
+        OpKind::Drop { root, path, glue } => {
+            hasher.write(&[23]);
+            hash_root_and_path(hasher, *root, path, tys);
+            match *glue {
+                DropGlue::None => hasher.write(&[0]),
+                DropGlue::Direct(dir) => {
+                    hasher.write(&[1]);
+                    hash_direct_item_ref_mode(hasher, dir, mode);
+                }
+                DropGlue::Dynamic => hasher.write(&[2]),
+            }
+        }
+        OpKind::Assert {
+            cond,
+            expected,
+            msg,
+            track_caller,
+        } => {
+            hasher.write(&[24, u8::from(*expected)]);
+            hasher.write(&cond.0.to_le_bytes());
+            hash_assert_msg(hasher, msg);
+            hash_caller_location_mode(hasher, *track_caller, mode);
+        }
+        OpKind::SpillRead(slot) => {
+            hasher.write(&[25]);
+            hasher.write(&slot.get().to_le_bytes());
+        }
+        OpKind::SpillWrite { index, v } => {
+            hasher.write(&[26]);
+            hasher.write(&index.get().to_le_bytes());
+            hasher.write(&v.0.to_le_bytes());
+        }
+        OpKind::NativeMap(op) => {
+            hasher.write(&[27]);
+            hash_std(hasher, op.as_ref());
+            tys.record(op.meta.map_ty);
+            tys.record(op.meta.key_ty);
+            if let Some(vty) = op.meta.val_ty() {
+                tys.record(vty);
+            }
+        }
+        OpKind::VtableEq { fat, vtable } => {
+            hasher.write(&[28]);
+            hasher.write(&fat.0.to_le_bytes());
+            hash_resolved_str_mode(hasher, *vtable, mode);
+        }
+    }
+}
+
+fn hash_func_impl<T: TypeCollector>(
+    hasher: &mut Hasher128,
+    func: &Func,
+    mode: InternsHashMode<'_>,
+    hash_origins: bool,
+    collected_tys: &mut T,
+) {
+    hash_std(hasher, &func.item);
+    hash_postcard_small(hasher, &func.sig.abi);
+    hasher.write(&(func.sig.arguments.len() as u64).to_le_bytes());
+    for &arg_ty in &func.sig.arguments {
+        hasher.write(&arg_ty.0.to_le_bytes());
+        collected_tys.record(arg_ty);
+    }
+    hasher.write(&func.sig.result.0.to_le_bytes());
+    collected_tys.record(func.sig.result);
+
+    hasher.write(&(func.values.len() as u64).to_le_bytes());
+    for vdef in &func.values {
+        hasher.write(&vdef.ty.0.to_le_bytes());
+        hasher.write(&[vdef.carrier as u8]);
+        if hash_origins {
+            hasher.write(&vdef.origin.0.to_le_bytes());
+        }
+        collected_tys.record(vdef.ty);
+    }
+
+    hasher.write(&(func.cells.len() as u64).to_le_bytes());
+    for cdef in &func.cells {
+        hasher.write(&cdef.ty.0.to_le_bytes());
+        hasher.write(&[u8::from(cdef.boxed)]);
+        if hash_origins {
+            hasher.write(&cdef.origin.0.to_le_bytes());
+        }
+        collected_tys.record(cdef.ty);
+    }
+
+    hasher.write(&(func.blocks.len() as u64).to_le_bytes());
+    for block in &func.blocks {
+        hasher.write(&(block.params.len() as u64).to_le_bytes());
+        for p in &block.params {
+            hasher.write(&p.0.to_le_bytes());
+        }
+        hasher.write(&(block.plain_ops.len() as u64).to_le_bytes());
+        for op in &block.plain_ops {
+            hash_op(hasher, op, mode, hash_origins, collected_tys);
+        }
+        match &block.term {
+            RTerm::Goto(target) => {
+                hasher.write(&[0]);
+                hash_block_target(hasher, target);
+            }
+            RTerm::Switch {
+                scrut,
+                scrut_ty,
+                cases,
+                default,
+            } => {
+                hasher.write(&[1]);
+                hasher.write(&scrut.0.to_le_bytes());
+                hasher.write(&scrut_ty.0.to_le_bytes());
+                collected_tys.record(*scrut_ty);
+                hasher.write(&(cases.len() as u64).to_le_bytes());
+                for case in cases {
+                    hasher.write(&case.value.to_le_bytes());
+                    hash_block_target(hasher, &case.target);
+                }
+                hash_block_target(hasher, default);
+            }
+            RTerm::Return(val) => {
+                hasher.write(&[2]);
+                match val {
+                    Some(v) => {
+                        hasher.write(&[1]);
+                        hasher.write(&v.0.to_le_bytes());
+                    }
+                    None => hasher.write(&[0]),
+                }
+            }
+            RTerm::Unreachable => hasher.write(&[3]),
+            RTerm::Throw(val) => {
+                hasher.write(&[4]);
+                match val {
+                    Some(v) => {
+                        hasher.write(&[1]);
+                        hasher.write(&v.0.to_le_bytes());
+                    }
+                    None => hasher.write(&[0]),
+                }
+            }
+            RTerm::Invoke { op, normal, unwind } => {
+                hasher.write(&[5]);
+                hash_op(hasher, op, mode, hash_origins, collected_tys);
+                hash_block_target(hasher, normal);
+                hash_block_target(hasher, unwind);
+            }
+        }
+    }
+}
+
+/// Exhaustively hashes `func`'s structure into `hasher`, resolving every `StrId` / `BytesId` /
+/// `SourceFactId` through `interns` so CGU-local index renumbering cannot trigger false misses,
+/// while recording all referenced `TypeId`s into `collected_tys`.
+pub(super) fn hash_func_canonical(
+    hasher: &mut Hasher128,
+    func: &Func,
+    interns: &Interns,
+    hash_origins: bool,
+    collected_tys: &mut BTreeSet<TypeId>,
+) {
+    hash_func_impl(
+        hasher,
+        func,
+        InternsHashMode::Canonical(interns),
+        hash_origins,
+        collected_tys,
+    );
+}
+
+/// Like [`hash_func_canonical`], appending referenced `TypeId`s into a reusable `Vec<TypeId>`
+/// (caller sorts + dedups once per function to avoid per-op `BTreeSet` allocations).
+pub(super) fn hash_func_canonical_vec(
+    hasher: &mut Hasher128,
+    func: &Func,
+    interns: &Interns,
+    hash_origins: bool,
+    collected_tys: &mut Vec<TypeId>,
+) {
+    hash_func_impl(
+        hasher,
+        func,
+        InternsHashMode::Canonical(interns),
+        hash_origins,
+        collected_tys,
+    );
+}
+
+/// Exhaustively hashes `func`'s raw structure using raw `StrId` / `BytesId` / `SourceFactId` /
+/// `TypeId` indices without resolving through `Interns` or collecting types. Valid ONLY when the
+/// caller independently proves identical immutable `Interns` via ABA-free `Arc::ptr_eq`.
+pub(super) fn hash_func_raw(hasher: &mut Hasher128, func: &Func) {
+    let mut noop = NoopTypeCollector;
+    hash_func_impl(hasher, func, InternsHashMode::Raw, false, &mut noop);
+}
+
+fn hash_sig_id(
+    hasher: &mut Hasher128,
+    sig_id: SigId,
+    interns: &Interns,
+    queue: &mut VecDeque<TypeId>,
+    visited: &mut BTreeSet<TypeId>,
+) {
+    match interns.sigs.get(sig_id) {
+        Some(sig) => {
+            hasher.write(&[1]);
+            hasher.write(&(sig.inputs.len() as u64).to_le_bytes());
+            for &ty in &sig.inputs {
+                hasher.write(&ty.0.to_le_bytes());
+                if visited.insert(ty) {
+                    queue.push_back(ty);
+                }
+            }
+            hasher.write(&sig.output.0.to_le_bytes());
+            if visited.insert(sig.output) {
+                queue.push_back(sig.output);
+            }
+            match sig.abi {
+                SigAbi::Rust => hasher.write(&[0]),
+                SigAbi::RustCall { spread_arity } => {
+                    hasher.write(&[1]);
+                    match spread_arity {
+                        Some(a) => {
+                            hasher.write(&[1]);
+                            hasher.write(&a.to_le_bytes());
+                        }
+                        None => hasher.write(&[0]),
+                    }
+                }
+                SigAbi::C => hasher.write(&[2]),
+                SigAbi::Other(s) => {
+                    hasher.write(&[3]);
+                    hash_resolved_str(hasher, s, interns);
+                }
+            }
+            hasher.write(&[u8::from(sig.track_caller), u8::from(sig.unwind)]);
+        }
+        None => hasher.write(&[0]),
+    }
+}
+
+fn hash_field_descriptors(
+    hasher: &mut Hasher128,
+    fields: &[FieldDescriptor],
+    interns: &Interns,
+    queue: &mut VecDeque<TypeId>,
+    visited: &mut BTreeSet<TypeId>,
+) {
+    hasher.write(&(fields.len() as u64).to_le_bytes());
+    for field in fields {
+        match field.key {
+            FieldKey::Name(s) => {
+                hasher.write(&[0]);
+                hash_resolved_str(hasher, s, interns);
+            }
+            FieldKey::Index(i) => {
+                hasher.write(&[1]);
+                hasher.write(&i.to_le_bytes());
+            }
+            FieldKey::Transparent => hasher.write(&[2]),
+        }
+        hasher.write(&field.ty.0.to_le_bytes());
+        hasher.write(&field.offset.to_le_bytes());
+        if visited.insert(field.ty) {
+            queue.push_back(field.ty);
+        }
+    }
+}
+
+fn hash_js_shape(
+    hasher: &mut Hasher128,
+    shape: &JsShape,
+    interns: &Interns,
+    queue: &mut VecDeque<TypeId>,
+    visited: &mut BTreeSet<TypeId>,
+) {
+    match shape {
+        JsShape::Plain => hasher.write(&[0]),
+        JsShape::Int(int) => {
+            hasher.write(&[1, u8::from(int.signed)]);
+            hash_std(hasher, &int.width);
+        }
+        JsShape::Pointer(form) => {
+            hasher.write(&[2]);
+            let b = postcard::to_allocvec(form).expect("PointerForm serialization is infallible");
+            hash_bytes_lp(hasher, &b);
+        }
+        JsShape::Enum(repr) => {
+            hasher.write(&[3]);
+            let b = postcard::to_allocvec(repr).expect("WireEnumRepr serialization is infallible");
+            hash_bytes_lp(hasher, &b);
+        }
+        JsShape::UnsizedTail(tf) => {
+            hasher.write(&[4]);
+            hasher.write(&tf.field.as_u32().to_le_bytes());
+            hasher.write(&tf.ty.0.to_le_bytes());
+            if visited.insert(tf.ty) {
+                queue.push_back(tf.ty);
+            }
+        }
+        JsShape::PositionalFields(fields) => {
+            hasher.write(&[5]);
+            hash_field_descriptors(hasher, fields.as_slice(), interns, queue, visited);
+        }
+        JsShape::Coroutine { upvar_fields } => {
+            hasher.write(&[6]);
+            hash_field_descriptors(hasher, upvar_fields.as_slice(), interns, queue, visited);
+        }
+    }
+}
+
+fn hash_type_kind(
+    hasher: &mut Hasher128,
+    kind: &TypeKind,
+    interns: &Interns,
+    queue: &mut VecDeque<TypeId>,
+    visited: &mut BTreeSet<TypeId>,
+) {
+    match kind {
+        TypeKind::Bool => hasher.write(&[0]),
+        TypeKind::Char => hasher.write(&[1]),
+        TypeKind::Integer { signed, width } => {
+            hasher.write(&[2, u8::from(*signed)]);
+            hash_std(hasher, width);
+        }
+        TypeKind::Float(w) => {
+            hasher.write(&[3]);
+            hash_std(hasher, w);
+        }
+        TypeKind::Str => hasher.write(&[4]),
+        TypeKind::Never => hasher.write(&[5]),
+        TypeKind::Tuple(elems) => {
+            hasher.write(&[6]);
+            hasher.write(&(elems.len() as u64).to_le_bytes());
+            for &el in elems {
+                hasher.write(&el.0.to_le_bytes());
+                if visited.insert(el) {
+                    queue.push_back(el);
+                }
+            }
+        }
+        TypeKind::Array { element, length } => {
+            hasher.write(&[7]);
+            hasher.write(&element.0.to_le_bytes());
+            hasher.write(&length.to_le_bytes());
+            if visited.insert(*element) {
+                queue.push_back(*element);
+            }
+        }
+        TypeKind::Slice(element) => {
+            hasher.write(&[8]);
+            hasher.write(&element.0.to_le_bytes());
+            if visited.insert(*element) {
+                queue.push_back(*element);
+            }
+        }
+        TypeKind::Reference { pointee, mutable } => {
+            hasher.write(&[9, u8::from(*mutable)]);
+            hasher.write(&pointee.0.to_le_bytes());
+            if visited.insert(*pointee) {
+                queue.push_back(*pointee);
+            }
+        }
+        TypeKind::RawPointer { pointee, mutable } => {
+            hasher.write(&[10, u8::from(*mutable)]);
+            hasher.write(&pointee.0.to_le_bytes());
+            if visited.insert(*pointee) {
+                queue.push_back(*pointee);
+            }
+        }
+        TypeKind::Adt {
+            def,
+            args,
+            abi,
+            boundary,
+            kind,
+        } => {
+            hasher.write(&[11]);
+            hash_std(hasher, def);
+            hasher.write(&(args.len() as u64).to_le_bytes());
+            for &arg in args {
+                hasher.write(&arg.0.to_le_bytes());
+                if visited.insert(arg) {
+                    queue.push_back(arg);
+                }
+            }
+            let abi_b =
+                postcard::to_allocvec(&(abi, boundary)).expect("ADT abi/boundary serializes");
+            hash_bytes_lp(hasher, &abi_b);
+            match kind {
+                AdtKind::Struct { name, fields, meta } => {
+                    hasher.write(&[0]);
+                    hash_resolved_str(hasher, *name, interns);
+                    hash_field_descriptors(hasher, fields.as_slice(), interns, queue, visited);
+                    let meta_b = postcard::to_allocvec(meta)
+                        .expect("StructMeta serialization is infallible");
+                    hash_bytes_lp(hasher, &meta_b);
+                }
+                AdtKind::Union {
+                    name,
+                    fields,
+                    opaque,
+                } => {
+                    hasher.write(&[1, u8::from(*opaque)]);
+                    hash_resolved_str(hasher, *name, interns);
+                    hash_field_descriptors(hasher, fields.as_slice(), interns, queue, visited);
+                }
+                AdtKind::Enum {
+                    variants,
+                    tag_layout,
+                    result_ok_variant,
+                    tag_key,
+                    meta,
+                } => {
+                    hasher.write(&[2]);
+                    hasher.write(&(variants.len() as u64).to_le_bytes());
+                    for var in variants {
+                        hash_resolved_str(hasher, var.name, interns);
+                        hasher.write(&var.logical_discr.to_le_bytes());
+                        hash_field_descriptors(
+                            hasher,
+                            var.fields.as_slice(),
+                            interns,
+                            queue,
+                            visited,
+                        );
+                    }
+                    let tl_b = postcard::to_allocvec(&(tag_layout, result_ok_variant, meta))
+                        .expect("Enum metadata serialization is infallible");
+                    hash_bytes_lp(hasher, &tl_b);
+                    match tag_key {
+                        Some(k) => {
+                            hasher.write(&[1]);
+                            hash_resolved_str(hasher, *k, interns);
+                        }
+                        None => hasher.write(&[0]),
+                    }
+                }
+                AdtKind::Opaque => hasher.write(&[3]),
+            }
+        }
+        TypeKind::Pattern(inner) => {
+            hasher.write(&[12]);
+            hasher.write(&inner.0.to_le_bytes());
+            if visited.insert(*inner) {
+                queue.push_back(*inner);
+            }
+        }
+        TypeKind::Opaque => hasher.write(&[13]),
+        TypeKind::FnDef { def, sig, instance } => {
+            hasher.write(&[14]);
+            hash_std(hasher, def);
+            hash_sig_id(hasher, *sig, interns, queue, visited);
+            match instance {
+                Some(dir) => {
+                    hasher.write(&[1]);
+                    hash_direct_item_ref(hasher, *dir, interns);
+                }
+                None => hasher.write(&[0]),
+            }
+        }
+        TypeKind::FnPtr { sig } => {
+            hasher.write(&[15]);
+            hash_sig_id(hasher, *sig, interns, queue, visited);
+        }
+        TypeKind::Dynamic { principal, auto } => {
+            hasher.write(&[16]);
+            hash_std(hasher, principal);
+            hasher.write(&(auto.len() as u64).to_le_bytes());
+            for a in auto {
+                hash_std(hasher, a);
+            }
+        }
+        TypeKind::Closure {
+            def,
+            upvars,
+            fn_pointer_shim,
+        } => {
+            hasher.write(&[17]);
+            hash_std(hasher, def);
+            hasher.write(&(upvars.len() as u64).to_le_bytes());
+            for &u in upvars {
+                hasher.write(&u.0.to_le_bytes());
+                if visited.insert(u) {
+                    queue.push_back(u);
+                }
+            }
+            match fn_pointer_shim {
+                Some(dir) => {
+                    hasher.write(&[1]);
+                    hash_direct_item_ref(hasher, *dir, interns);
+                }
+                None => hasher.write(&[0]),
+            }
+        }
+        TypeKind::Coroutine(coro) => {
+            hasher.write(&[18]);
+            hash_std(hasher, &coro.def);
+            hasher.write(&(coro.upvars.len() as u64).to_le_bytes());
+            for &u in &coro.upvars {
+                hasher.write(&u.0.to_le_bytes());
+                if visited.insert(u) {
+                    queue.push_back(u);
+                }
+            }
+            hasher.write(&(coro.saved_locals.len() as u64).to_le_bytes());
+            for sl in &coro.saved_locals {
+                hash_resolved_str(hasher, sl.key, interns);
+                hasher.write(&sl.ty.0.to_le_bytes());
+                if visited.insert(sl.ty) {
+                    queue.push_back(sl.ty);
+                }
+            }
+            hasher.write(&(coro.states.len() as u64).to_le_bytes());
+            for st in &coro.states {
+                hasher.write(&(st.len() as u64).to_le_bytes());
+                for id in st {
+                    hasher.write(&id.0.to_le_bytes());
+                }
+            }
+        }
+        TypeKind::CoroutineClosure { def, upvars } => {
+            hasher.write(&[19]);
+            hash_std(hasher, def);
+            hasher.write(&(upvars.len() as u64).to_le_bytes());
+            for &u in upvars {
+                hasher.write(&u.0.to_le_bytes());
+                if visited.insert(u) {
+                    queue.push_back(u);
+                }
+            }
+        }
+        TypeKind::Foreign(def) => {
+            hasher.write(&[20]);
+            hash_std(hasher, def);
+        }
+    }
+}
+
+/// Hashes the transitive `TypeTable` closure of `roots` (resolving all `StrId`/`SigId` indices
+/// through `interns`, including link-time `specialized_enum_repr` overlays and `opaque_types`
+/// membership) into `hasher`.
+pub(super) fn hash_type_closure(
+    hasher: &mut Hasher128,
+    roots: &BTreeSet<TypeId>,
+    interns: &Interns,
+    opaque_types: Option<&BTreeSet<TypeId>>,
+) {
+    let types = &interns.types;
+    match types.sentinel_none() {
+        Some(s) => {
+            hasher.write(&[1]);
+            hash_str_lp(hasher, s);
+        }
+        None => hasher.write(&[0]),
+    }
+    match types.err_box_ctor() {
+        Some(s) => {
+            hasher.write(&[1]);
+            hash_str_lp(hasher, s);
+        }
+        None => hasher.write(&[0]),
+    }
+    // `abi_flat` and `bstr_abi` look up canonical `u32` (`usize`) in `TypeTable`.
+    let u32_ty = types.iter().find_map(|d| {
+        matches!(
+            d.kind,
+            TypeKind::Integer {
+                signed: false,
+                width: IntWidth::W32,
+            }
+        )
+        .then_some(d.id)
+    });
+    match u32_ty {
+        Some(ty) => {
+            hasher.write(&[1]);
+            hasher.write(&ty.0.to_le_bytes());
+        }
+        None => hasher.write(&[0]),
+    }
+
+    let mut visited: BTreeSet<TypeId> = BTreeSet::new();
+    let mut queue: VecDeque<TypeId> = VecDeque::new();
+    for &root in roots {
+        if visited.insert(root) {
+            queue.push_back(root);
+        }
+    }
+    while let Some(ty) = queue.pop_front() {
+        hasher.write(&ty.0.to_le_bytes());
+        hasher.write(&[u8::from(opaque_types.is_some_and(|set| set.contains(&ty)))]);
+        match types.specialized_enum_repr(ty) {
+            Some(spec) => {
+                hasher.write(&[1]);
+                hash_specialized_enum_repr(hasher, spec);
+            }
+            None => hasher.write(&[0]),
+        }
+        let Some(desc) = types.get(ty) else {
+            hasher.write(&[0]);
+            continue;
+        };
+        hasher.write(&[1]);
+        match desc.name {
+            Some(n) => {
+                hasher.write(&[1]);
+                hash_resolved_str(hasher, n, interns);
+            }
+            None => hasher.write(&[0]),
+        }
+        let layout_bytes =
+            postcard::to_allocvec(&desc.layout).expect("LayoutFacts serialization is infallible");
+        hash_bytes_lp(hasher, &layout_bytes);
+        hasher.write(&[
+            u8::from(desc.js.is_indirect),
+            u8::from(desc.js.needs_clone),
+            u8::from(desc.js.crosses_transparent_union),
+            u8::from(desc.js.byte_element),
+        ]);
+        hasher.write(&desc.js.peeled.0.to_le_bytes());
+        if visited.insert(desc.js.peeled) {
+            queue.push_back(desc.js.peeled);
+        }
+        if let Some(tf) = desc.js.transparent {
+            hasher.write(&[1]);
+            hasher.write(&tf.field.as_u32().to_le_bytes());
+            hasher.write(&tf.ty.0.to_le_bytes());
+            if visited.insert(tf.ty) {
+                queue.push_back(tf.ty);
+            }
+        } else {
+            hasher.write(&[0]);
+        }
+        hash_js_shape(hasher, &desc.js.shape, interns, &mut queue, &mut visited);
+        hash_type_kind(hasher, &desc.kind, interns, &mut queue, &mut visited);
+    }
 }

@@ -36,8 +36,9 @@ use crate::lower::semantic_ops::{self, LowerCx, MapLowerConfig, SemanticDecline}
 use crate::lower::StrWireRepr;
 use crate::ptr_key::TypeTableKey;
 
+pub(crate) use self::audit::TypeAudit;
 use self::audit::{
-    audit_reachable_items, prove_map_extensions, user_reachable_excluding_maps, FuncUses, TypeAudit,
+    audit_reachable_items, prove_map_extensions, user_reachable_excluding_maps, FuncUses,
 };
 
 /// What one lane pass hands the whole-type native-container planner.
@@ -79,7 +80,7 @@ impl NativeBody {
 }
 
 /// Everything the whole-type planner decided. `bodies` and `touched` are empty unless applied.
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub(crate) struct ReprOutcome {
     pub block: ReprBlock,
     /// Every item whose printed body this plan replaces.
@@ -811,7 +812,19 @@ pub(crate) fn plan_and_commit<F: std::borrow::Borrow<Func>>(
     live: &BTreeSet<JsName>,
     cx: &ReprCx<'_>,
 ) -> ReprOutcome {
-    plan_and_commit_with_locked(table, funcs, live, cx, None, None)
+    plan_and_commit_with_locked(table, funcs, live, cx, None, None, None, None)
+}
+
+/// Like [`plan_and_commit`], reusing per-function audit results from `ram_cache` on warm builds.
+pub(crate) fn plan_and_commit_cached<F: std::borrow::Borrow<Func>>(
+    table: &BTreeMap<JsName, LinkItem>,
+    funcs: &BTreeMap<JsName, Result<F, Decline>>,
+    live: &BTreeSet<JsName>,
+    cx: &ReprCx<'_>,
+    ram_cache: Option<&crate::link::thin_lto::stage2::post_o_cache::PostOB1MemCache>,
+    digests: Option<&crate::link::thin_lto::stage2::post_o_cache::StageFnDigests>,
+) -> ReprOutcome {
+    plan_and_commit_with_locked(table, funcs, live, cx, None, None, ram_cache, digests)
 }
 
 /// Post-Phase-O re-planning entry point that pins already-committed collection lowering configs
@@ -825,6 +838,19 @@ pub(crate) fn plan_and_commit_post_o<F: std::borrow::Borrow<Func>>(
     cx: &ReprCx<'_>,
     prev: &ReprOutcome,
 ) -> ReprOutcome {
+    plan_and_commit_post_o_cached(table, funcs, live, cx, prev, None, None)
+}
+
+/// Like [`plan_and_commit_post_o`], reusing per-function audit results from `ram_cache`.
+pub(crate) fn plan_and_commit_post_o_cached<F: std::borrow::Borrow<Func>>(
+    table: &BTreeMap<JsName, LinkItem>,
+    funcs: &BTreeMap<JsName, Result<F, Decline>>,
+    live: &BTreeSet<JsName>,
+    cx: &ReprCx<'_>,
+    prev: &ReprOutcome,
+    ram_cache: Option<&crate::link::thin_lto::stage2::post_o_cache::PostOB1MemCache>,
+    digests: Option<&crate::link::thin_lto::stage2::post_o_cache::StageFnDigests>,
+) -> ReprOutcome {
     plan_and_commit_with_locked(
         table,
         funcs,
@@ -832,9 +858,15 @@ pub(crate) fn plan_and_commit_post_o<F: std::borrow::Borrow<Func>>(
         cx,
         Some(&prev.committed_map_configs),
         Some(&prev.committed_map_proofs),
+        ram_cache,
+        digests,
     )
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal native_types driver threads tables, locked post-O configs, and optional daemon cache"
+)]
 fn plan_and_commit_with_locked<F: std::borrow::Borrow<Func>>(
     table: &BTreeMap<JsName, LinkItem>,
     funcs: &BTreeMap<JsName, Result<F, Decline>>,
@@ -842,6 +874,8 @@ fn plan_and_commit_with_locked<F: std::borrow::Borrow<Func>>(
     cx: &ReprCx<'_>,
     locked_map_configs: Option<&BTreeMap<TypeId, (MapStorage, MapLowerConfig)>>,
     locked_map_proofs: Option<&BTreeMap<TypeId, MapProofs>>,
+    ram_cache: Option<&crate::link::thin_lto::stage2::post_o_cache::PostOB1MemCache>,
+    digests: Option<&crate::link::thin_lto::stage2::post_o_cache::StageFnDigests>,
 ) -> ReprOutcome {
     let empty_excluded = BTreeMap::new();
     let (outcome1, rc_only_bodies1, has_declined_maps1) = run_plan_and_commit_once(
@@ -852,6 +886,8 @@ fn plan_and_commit_with_locked<F: std::borrow::Borrow<Func>>(
         locked_map_configs,
         locked_map_proofs,
         &empty_excluded,
+        ram_cache,
+        digests,
     );
 
     // Joint `rc_cell` + `native_types` pass-2 refinement: when `rc_cell` replaced `Rc::drop` /
@@ -869,6 +905,8 @@ fn plan_and_commit_with_locked<F: std::borrow::Borrow<Func>>(
             locked_map_configs,
             locked_map_proofs,
             &rc_only_bodies1,
+            ram_cache,
+            digests,
         );
         let rc_assumptions_verified = outcome2.committed_collections.len()
             > outcome1.committed_collections.len()
@@ -889,6 +927,7 @@ fn plan_and_commit_with_locked<F: std::borrow::Borrow<Func>>(
 }
 
 #[expect(
+    clippy::too_many_arguments,
     clippy::too_many_lines,
     reason = "single-pass whole-type native-container planning fixpoint and commitment pipeline"
 )]
@@ -900,6 +939,8 @@ fn run_plan_and_commit_once<F: std::borrow::Borrow<Func>>(
     locked_map_configs: Option<&BTreeMap<TypeId, (MapStorage, MapLowerConfig)>>,
     locked_map_proofs: Option<&BTreeMap<TypeId, MapProofs>>,
     excluded_replaced_bodies: &BTreeMap<JsName, NativeBody>,
+    ram_cache: Option<&crate::link::thin_lto::stage2::post_o_cache::PostOB1MemCache>,
+    digests: Option<&crate::link::thin_lto::stage2::post_o_cache::StageFnDigests>,
 ) -> (ReprOutcome, BTreeMap<JsName, NativeBody>, bool) {
     let allocator_provider = table
         .values()
@@ -980,6 +1021,7 @@ fn run_plan_and_commit_once<F: std::borrow::Borrow<Func>>(
     //    `DropGlue` helpers that replaced bodies call. If any candidate collection `TypeId` is
     //    disqualified by user code or fails legality, demote it and re-run so its unreplaced
     //    bodies' callees are also audited.
+    let vtable_map = crate::analysis::byte_views::build_vtable_ref_map(table);
     let (final_audit, final_map_items, final_groups, validated_rewrites) = loop {
         let active_maps: BTreeSet<TypeId> = index
             .maps
@@ -1002,6 +1044,7 @@ fn run_plan_and_commit_once<F: std::borrow::Borrow<Func>>(
             table,
             funcs,
             live,
+            &vtable_map,
             cx,
             &index.supported_map_items,
             &index.maps,
@@ -1017,6 +1060,8 @@ fn run_plan_and_commit_once<F: std::borrow::Borrow<Func>>(
             &active_maps,
             &active_iter_types,
             excluded_replaced_bodies,
+            ram_cache,
+            digests,
         );
 
         let mut direct_map_items: BTreeMap<TypeId, Vec<JsName>> = BTreeMap::new();

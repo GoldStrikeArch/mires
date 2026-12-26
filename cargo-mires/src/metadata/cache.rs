@@ -18,9 +18,119 @@ use sha2::{Digest, Sha256};
 use crate::error::Result;
 use crate::util::{canonicalize_clean, write_file_atomic};
 
-const META_CACHE_SCHEMA: u32 = 2;
+const META_CACHE_SCHEMA: u32 = 3;
 const META_CACHE_DIR_NAME: &str = "mires-meta-cache";
 const RACY_MTIME_WINDOW: Duration = Duration::from_secs(2);
+
+/// Cargo auto-discovered target set inside a package's `src/` directory:
+/// `src/lib.rs`, `src/main.rs`, `src/bin/*.rs`, and `src/bin/*/main.rs`.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub(crate) struct SrcAutoTargets {
+    pub(crate) has_lib_rs: bool,
+    pub(crate) has_main_rs: bool,
+    pub(crate) bin_targets: Vec<String>,
+}
+
+impl SrcAutoTargets {
+    /// Render all discovered auto-targets as deterministic sorted crate-relative paths
+    /// (e.g. `src/bin/tool.rs`, `src/lib.rs`, `src/main.rs`).
+    pub(crate) fn to_sorted_paths(&self) -> Vec<String> {
+        let mut out = Vec::with_capacity(
+            usize::from(self.has_lib_rs) + usize::from(self.has_main_rs) + self.bin_targets.len(),
+        );
+        if self.has_lib_rs {
+            out.push("src/lib.rs".to_owned());
+        }
+        if self.has_main_rs {
+            out.push("src/main.rs".to_owned());
+        }
+        for bin in &self.bin_targets {
+            out.push(format!("src/bin/{bin}"));
+        }
+        out.sort();
+        out
+    }
+}
+
+fn file_exists_fail_closed(path: &Path) -> Option<bool> {
+    match fs::metadata(path) {
+        Ok(meta) => Some(meta.is_file()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Some(false),
+        Err(_) => None,
+    }
+}
+
+/// Scan `<pkg_dir>/src` for Cargo's auto-discovered library/binary targets without depending on
+/// raw `src/` directory mtime (which changes on every editor atomic save).
+///
+/// Returns `None` (fail closed) on unexpected I/O errors or non-UTF-8 `src/bin` entries.
+pub(crate) fn scan_src_auto_targets(src_dir: &Path) -> Option<SrcAutoTargets> {
+    match fs::metadata(src_dir) {
+        Ok(meta) if meta.is_dir() => {}
+        Ok(_) => return Some(SrcAutoTargets::default()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return Some(SrcAutoTargets::default());
+        }
+        Err(_) => return None,
+    }
+
+    let has_lib_rs = file_exists_fail_closed(&src_dir.join("lib.rs"))?;
+    let has_main_rs = file_exists_fail_closed(&src_dir.join("main.rs"))?;
+
+    let mut bin_targets = Vec::new();
+    let bin_dir = src_dir.join("bin");
+    match fs::read_dir(&bin_dir) {
+        Ok(entries) => {
+            for entry in entries {
+                let entry = entry.ok()?;
+                let ft = entry.file_type().ok()?;
+                let name = entry.file_name().to_str()?.to_owned();
+                let path = entry.path();
+                if ft.is_file() {
+                    if name.ends_with(".rs") {
+                        bin_targets.push(name);
+                    }
+                } else if ft.is_dir() {
+                    if file_exists_fail_closed(&path.join("main.rs"))? {
+                        bin_targets.push(format!("{name}/main.rs"));
+                    }
+                } else if ft.is_symlink() {
+                    match fs::metadata(&path) {
+                        Ok(meta) if meta.is_file() => {
+                            if name.ends_with(".rs") {
+                                bin_targets.push(name);
+                            }
+                        }
+                        Ok(meta) if meta.is_dir() => {
+                            if file_exists_fail_closed(&path.join("main.rs"))? {
+                                bin_targets.push(format!("{name}/main.rs"));
+                            }
+                        }
+                        Ok(_) => {}
+                        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                            if name.ends_with(".rs") {
+                                return None;
+                            }
+                        }
+                        Err(_) => return None,
+                    }
+                }
+            }
+            bin_targets.sort();
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(_) => match fs::metadata(&bin_dir) {
+            Ok(meta) if !meta.is_dir() => {}
+            _ => return None,
+        },
+    }
+
+    Some(SrcAutoTargets {
+        has_lib_rs,
+        has_main_rs,
+        bin_targets,
+    })
+}
 
 fn collect_metadata_env() -> BTreeMap<String, String> {
     let mut out = BTreeMap::new();
@@ -35,7 +145,7 @@ fn collect_metadata_env() -> BTreeMap<String, String> {
     out
 }
 
-fn default_cargo_home_dir() -> Option<PathBuf> {
+pub(crate) fn default_cargo_home_dir() -> Option<PathBuf> {
     #[cfg(windows)]
     let home = env::var_os("USERPROFILE").or_else(|| env::var_os("HOME"));
     #[cfg(not(windows))]
@@ -86,6 +196,12 @@ enum StampKind {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         racy_entries: Option<Vec<String>>,
     },
+    /// Tracks Cargo's auto-discovered targets inside `pkg_dir/src` (`src/lib.rs`, `src/main.rs`,
+    /// `src/bin/*.rs`, `src/bin/*/main.rs`) without invalidating on raw `src/` mtime bumps
+    /// caused by editor atomic temp-file saves.
+    AutoTargetDir {
+        targets: SrcAutoTargets,
+    },
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -94,6 +210,7 @@ enum StampExpectation {
     FileOrAbsent,
     Dir,
     DirOrAbsent,
+    AutoTargetDir,
 }
 
 #[derive(Debug, Deserialize)]
@@ -276,7 +393,7 @@ fn compute_cache_key(
     env_map: &BTreeMap<String, String>,
 ) -> Sha256Hex {
     let mut hasher = Sha256::new();
-    hasher.update(b"mires-cargo-meta-cache-v2\0");
+    hasher.update(b"mires-cargo-meta-cache-v3\0");
     hasher.update(manifest_canon.to_string_lossy().as_bytes());
     hasher.update([0u8]);
     if let Some(cwd) = cwd_canon {
@@ -371,12 +488,16 @@ fn insert_expectation(
     path: PathBuf,
     exp: StampExpectation,
 ) {
-    // Prefer stricter expectations (File > FileOrAbsent, Dir > DirOrAbsent) when duplicated.
+    // Prefer stricter expectations (File > Dir > AutoTargetDir > FileOrAbsent/DirOrAbsent)
+    // when duplicated (e.g. if a workspace member lives inside another member's `src/`).
     map.entry(path)
         .and_modify(|existing| {
             *existing = match (*existing, exp) {
                 (StampExpectation::File, _) | (_, StampExpectation::File) => StampExpectation::File,
                 (StampExpectation::Dir, _) | (_, StampExpectation::Dir) => StampExpectation::Dir,
+                (StampExpectation::AutoTargetDir, _) | (_, StampExpectation::AutoTargetDir) => {
+                    StampExpectation::AutoTargetDir
+                }
                 (a, _) => a,
             };
         })
@@ -498,11 +619,12 @@ fn collect_stamps(
             cursor = ancestor.parent();
         }
 
-        // Track target auto-discovery directories (`src/`, `src/bin/*/`, `tests/*/`, `benches/*/`,
-        // `examples/*/`).
+        // Track target auto-discovery directories: `src/` (via AutoTargetDir so editor atomic
+        // saves of `src/lib.rs` or other source files never thrash metadata cache while adding or
+        // removing `src/lib.rs`, `src/main.rs`, or `src/bin/*` still invalidates immediately),
+        // plus `tests/*/`, `benches/*/`, `examples/*/`.
         let src_dir = pkg_dir.join("src");
-        insert_expectation(&mut watched, src_dir.clone(), StampExpectation::DirOrAbsent);
-        watch_auto_target_dir_and_subdirs(&mut watched, src_dir.join("bin"));
+        insert_expectation(&mut watched, src_dir, StampExpectation::AutoTargetDir);
         for extra_dir in ["tests", "benches", "examples"] {
             watch_auto_target_dir_and_subdirs(&mut watched, pkg_dir.join(extra_dir));
         }
@@ -520,6 +642,13 @@ fn capture_stamp(
     expectation: StampExpectation,
     before_run: SystemTime,
 ) -> Option<PathStamp> {
+    if expectation == StampExpectation::AutoTargetDir {
+        let targets = scan_src_auto_targets(&path)?;
+        return Some(PathStamp {
+            path,
+            kind: StampKind::AutoTargetDir { targets },
+        });
+    }
     match fs::metadata(&path) {
         Ok(meta) => {
             let modified = meta.modified().ok()?;
@@ -575,7 +704,9 @@ fn capture_stamp(
                 path,
                 kind: StampKind::Absent,
             }),
-            StampExpectation::File | StampExpectation::Dir => None,
+            StampExpectation::File | StampExpectation::Dir | StampExpectation::AutoTargetDir => {
+                None
+            }
         },
         Err(_) => None,
     }
@@ -668,6 +799,14 @@ fn stamps_still_valid(stamps: &[PathStamp], now: SystemTime) -> bool {
                     if actual_entries != *expected_entries {
                         return false;
                     }
+                }
+            }
+            StampKind::AutoTargetDir { targets } => {
+                let Some(actual_targets) = scan_src_auto_targets(&stamp.path) else {
+                    return false;
+                };
+                if actual_targets != *targets {
+                    return false;
                 }
             }
         }

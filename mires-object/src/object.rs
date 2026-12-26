@@ -21,7 +21,7 @@ use crate::jir::decline::EncodeDecline;
 use crate::jir::hash::{Hash128, HashAlgorithm};
 use crate::jir::interns::Interns;
 use crate::jir::origin::OriginTable;
-use crate::jir::semantic::Body;
+use crate::jir::semantic::{Body, TypeId};
 use crate::jir::summary::{self, ItemClass, ItemSummary, SemanticKey, SummaryPayload};
 use crate::jir::JIR_SCHEMA;
 
@@ -445,6 +445,7 @@ pub struct Writer {
     records: Vec<ItemRecord>,
     blobs: Vec<BlobEntry>,
     blob_index: BTreeMap<Hash128, usize>,
+    type_hash_cache: BTreeMap<TypeId, (Hash128, Vec<TypeId>)>,
     /// The S3 blob bytes, before the table is prepended.
     body_bytes: Vec<u8>,
     origin_bytes: Vec<u8>,
@@ -459,6 +460,7 @@ impl Writer {
             records: Vec::new(),
             blobs: Vec::new(),
             blob_index: BTreeMap::new(),
+            type_hash_cache: BTreeMap::new(),
             body_bytes: Vec::new(),
             origin_bytes: Vec::new(),
         }
@@ -489,7 +491,13 @@ impl Writer {
                 };
                 let normalized = summary::semantic_hash(body, &self.interns);
                 let physical = summary::PhysicalSummary::of(body, &self.interns.types, normalized);
-                let thin = Some(summary::ThinSummary::of(body, &self.interns));
+                let thin = Some(summary::ThinSummary::of_with_origins_cached(
+                    body,
+                    Some(origins),
+                    &self.interns,
+                    !item.meta.zombies.is_empty(),
+                    &mut self.type_hash_cache,
+                ));
                 let body_ref = self.blobs[index].blob_ref();
 
                 let origin_plain = codec::encode_origins(origins);

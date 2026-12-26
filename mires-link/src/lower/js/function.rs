@@ -55,10 +55,13 @@ pub(crate) fn lower_final_verified(
     if let Some(lowered) = try_lower_float_from_str(input) {
         return lowered;
     }
+    let fuse_origins = crate::link::partition::needs_origins(input.opts)
+        .then_some(input.origins)
+        .flatten();
     let plan = crate::profile::time("lower.fuse", || {
         crate::lower::fuse::plan_with_policy(
             func,
-            input.origins,
+            fuse_origins,
             input.table,
             input.interns,
             input.opts,
@@ -82,10 +85,13 @@ pub(crate) fn lower_probe_verified<S: FuncStage>(
     if let Some(lowered) = try_lower_float_from_str(input) {
         return lowered;
     }
+    let fuse_origins = crate::link::partition::needs_origins(input.opts)
+        .then_some(input.origins)
+        .flatten();
     let plan = crate::profile::time("lower.fuse", || {
         crate::lower::fuse::plan_with_policy(
             func,
-            input.origins,
+            fuse_origins,
             input.table,
             input.interns,
             input.opts,
@@ -1424,11 +1430,15 @@ pub(super) fn finish(
         }
     });
     let (names, loc) = if phase.is_final() {
-        let debug_path = input
-            .origins
-            .and_then(|origins| input.interns.str(origins.item_path))
-            .unwrap_or("")
-            .to_owned();
+        let debug_path = if crate::link::partition::needs_origins(input.opts) {
+            input
+                .origins
+                .and_then(|origins| input.interns.str(origins.item_path))
+                .unwrap_or("")
+                .to_owned()
+        } else {
+            String::new()
+        };
         let mut names = vec![(input.name.as_str().to_owned(), debug_path)];
         names.extend(originals);
         let loc = if input.opts.source_map() {

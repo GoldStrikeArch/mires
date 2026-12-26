@@ -504,6 +504,15 @@ const fn current_rustc_filename() -> &'static str {
     }
 }
 
+/// Executable filename for `cargo` on the current host platform.
+const fn current_cargo_filename() -> &'static str {
+    if cfg!(windows) {
+        "cargo.exe"
+    } else {
+        "cargo"
+    }
+}
+
 fn rustup_home_dir() -> Option<PathBuf> {
     resolve_rustup_home_from(
         env::var_os("RUSTUP_HOME").map(PathBuf::from),
@@ -565,6 +574,45 @@ pub(crate) fn locate_rustup_rustc_bin(channel: &str) -> Option<PathBuf> {
     fs::metadata(&rustc)
         .is_ok_and(|m| m.is_file())
         .then_some(rustc)
+}
+
+/// Build a `cargo` [`Command`] for `channel`, invoking `<toolchain_dir>/bin/cargo` directly
+/// when resolvable (skipping the `rustup` proxy) and falling back cleanly to `cargo +<channel>`.
+pub(crate) fn cargo_command_for_channel(channel: &str) -> Command {
+    cargo_command_for_channel_in(
+        locate_rustup_toolchain_dir(channel).as_deref(),
+        channel,
+        env::var_os("RUSTC").is_some(),
+    )
+}
+
+pub(super) fn cargo_command_for_channel_in(
+    toolchain_dir: Option<&Path>,
+    channel: &str,
+    rustc_env_already_set: bool,
+) -> Command {
+    if let Some(tc_dir) = toolchain_dir {
+        let cargo_bin = tc_dir.join("bin").join(current_cargo_filename());
+        let rustc_bin = tc_dir.join("bin").join(current_rustc_filename());
+        if fs::metadata(&cargo_bin).is_ok_and(|m| m.is_file())
+            && fs::metadata(&rustc_bin).is_ok_and(|m| m.is_file())
+        {
+            let mut cmd = Command::new(cargo_bin);
+            if let Some(tc_name) = tc_dir.file_name() {
+                cmd.env("RUSTUP_TOOLCHAIN", tc_name);
+            } else {
+                cmd.env_remove("RUSTUP_TOOLCHAIN");
+            }
+            if !rustc_env_already_set {
+                cmd.env("RUSTC", rustc_bin);
+            }
+            return cmd;
+        }
+    }
+    let mut cmd = Command::new("cargo");
+    cmd.arg(format!("+{channel}"))
+        .env_remove("RUSTUP_TOOLCHAIN");
+    cmd
 }
 
 fn rustup_default_host_triple(toolchains_dir: &Path) -> Option<String> {

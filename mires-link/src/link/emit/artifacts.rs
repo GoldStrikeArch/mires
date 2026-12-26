@@ -453,30 +453,46 @@ pub(super) fn finalize_unit_outputs(
         return (item_bytes, artifacts);
     };
 
-    // Stage A: overlap source-map generation with item-byte accounting, metadata extraction, and
-    // `.d.ts` synthesis.
+    // Stage A: overlap parallel source-map generation (SWAR JSON escaping + multi-threaded VLQ)
+    // with item-byte accounting, metadata extraction, and `.d.ts` synthesis.
+    let workers = crate::par::num_threads();
     let (map_bytes, item_bytes, mut meta, dts_prep) = if parallel {
         std::thread::scope(|scope| {
-            let sm_handle = scope.spawn(|| {
-                let maps: Vec<&ItemMap> = renamed_refs.iter().map(|item| &item.map).collect();
-                crate::sourcemap::build_bytes_from_maps(
-                    sources, text, &maps, ctx.starts, &plan.file,
-                )
+            let side_handle = scope.spawn(|| {
+                let item_bytes = if want_item_bytes {
+                    build_item_bytes(renamed_refs)
+                } else {
+                    BTreeMap::new()
+                };
+                let meta = build_program_metadata(opts, unit, renamed_refs, &ctx);
+                let dts_prep = emit_dts.then(|| prepare_declarations(path, unit));
+                (item_bytes, meta, dts_prep)
             });
-            let item_bytes = if want_item_bytes {
-                build_item_bytes(renamed_refs)
-            } else {
-                BTreeMap::new()
-            };
-            let meta = build_program_metadata(opts, unit, renamed_refs, &ctx);
-            let dts_prep = emit_dts.then(|| prepare_declarations(path, unit));
-            let map_bytes = sm_handle.join().expect("source map worker panicked");
+            let maps: Vec<&ItemMap> = renamed_refs.iter().map(|item| &item.map).collect();
+            let map_bytes = crate::sourcemap::build_bytes_from_maps_configured(
+                sources,
+                text,
+                &maps,
+                ctx.starts,
+                &plan.file,
+                workers,
+                |_| None,
+            );
+            let (item_bytes, meta, dts_prep) =
+                side_handle.join().expect("unit metadata worker panicked");
             (map_bytes, item_bytes, meta, dts_prep)
         })
     } else {
         let maps: Vec<&ItemMap> = renamed_refs.iter().map(|item| &item.map).collect();
-        let map_bytes =
-            crate::sourcemap::build_bytes_from_maps(sources, text, &maps, ctx.starts, &plan.file);
+        let map_bytes = crate::sourcemap::build_bytes_from_maps_configured(
+            sources,
+            text,
+            &maps,
+            ctx.starts,
+            &plan.file,
+            1,
+            |_| None,
+        );
         let item_bytes = if want_item_bytes {
             build_item_bytes(renamed_refs)
         } else {

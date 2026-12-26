@@ -69,25 +69,18 @@ pub(super) fn op_direct_or_boxref_callee(
 }
 
 pub(super) fn propagate_callers_of(env: &KeyedProgramEnv<'_>, set: &mut BTreeSet<JsName>) {
-    loop {
-        let mut changed = false;
-        for fn_name in env.live {
-            if set.contains(fn_name) || env.facts.c0_anchors.contains_key(fn_name) {
-                continue;
+    if set.is_empty() {
+        return;
+    }
+    let rev = build_reverse_non_c0_callers(env, false);
+    let mut queue: Vec<JsName> = set.iter().cloned().collect();
+    while let Some(callee) = queue.pop() {
+        if let Some(callers) = rev.get(&callee) {
+            for caller in callers {
+                if set.insert(caller.clone()) {
+                    queue.push(caller.clone());
+                }
             }
-            let (Some(Ok(func)), Some(interns)) = (
-                env.funcs.get(fn_name),
-                env.table.get(fn_name).and_then(|it| it.jir.interns()),
-            ) else {
-                continue;
-            };
-            if func_calls_any(func, interns, env.items, set) {
-                set.insert(fn_name.clone());
-                changed = true;
-            }
-        }
-        if !changed {
-            break;
         }
     }
 }
@@ -99,36 +92,66 @@ pub(super) fn propagate_slot_box_lens(
     if lens.is_empty() {
         return lens;
     }
-    loop {
-        let mut changed = false;
-        for fn_name in env.live {
-            if env.facts.c0_anchors.contains_key(fn_name) {
-                continue;
+    let rev = build_reverse_non_c0_callers(env, false);
+    let mut queue: Vec<JsName> = lens.keys().cloned().collect();
+    while let Some(callee) = queue.pop() {
+        let Some(&clen) = lens.get(&callee) else {
+            continue;
+        };
+        if let Some(callers) = rev.get(&callee) {
+            for caller in callers {
+                let prev = lens.get(caller).copied().unwrap_or(0);
+                if clen > prev {
+                    lens.insert(caller.clone(), clen);
+                    queue.push(caller.clone());
+                }
+            }
+        }
+    }
+    lens
+}
+
+fn build_reverse_non_c0_callers<'a>(
+    env: &KeyedProgramEnv<'a>,
+    exclude_hooks: bool,
+) -> BTreeMap<JsName, Vec<JsName>> {
+    let work: Vec<(&'a JsName, &'a Func, &'a Interns)> = env
+        .live
+        .iter()
+        .filter_map(|fn_name| {
+            if env.facts.c0_anchors.contains_key(fn_name)
+                || (exclude_hooks && env.facts.calls_react_hook.contains(fn_name))
+            {
+                return None;
             }
             let (Some(Ok(func)), Some(interns)) = (
                 env.funcs.get(fn_name),
                 env.table.get(fn_name).and_then(|it| it.jir.interns()),
             ) else {
-                continue;
+                return None;
             };
-            let mut best = lens.get(fn_name).copied().unwrap_or(0);
-            for callee in direct_and_boxref_callees(func, interns, env.items) {
-                if let Some(&clen) = lens.get(&callee) {
-                    if clen > best {
-                        best = clen;
-                    }
-                }
-            }
-            if best > lens.get(fn_name).copied().unwrap_or(0) {
-                lens.insert(fn_name.clone(), best);
-                changed = true;
-            }
-        }
-        if !changed {
-            break;
+            Some((fn_name, func.as_func(), interns))
+        })
+        .collect();
+    let scan_one = |&(fn_name, func, interns): &(&'a JsName, &'a Func, &'a Interns)| {
+        let callees = direct_and_boxref_callees(func, interns, env.items);
+        (!callees.is_empty()).then_some((fn_name, callees))
+    };
+    let rows: Vec<(&JsName, Vec<JsName>)> = if work.len() >= 16 && crate::par::num_threads() > 1 {
+        crate::par::map(&work, scan_one)
+            .into_iter()
+            .flatten()
+            .collect()
+    } else {
+        work.iter().filter_map(scan_one).collect()
+    };
+    let mut rev: BTreeMap<JsName, Vec<JsName>> = BTreeMap::new();
+    for (caller, callees) in rows {
+        for callee in callees {
+            rev.entry(callee).or_default().push(caller.clone());
         }
     }
-    lens
+    rev
 }
 
 pub(super) fn collect_reachable_from_set(
@@ -271,57 +294,137 @@ pub(super) fn peer_keyed_site_callees(
 // Phase 1: Keyed Wrapper & Site Discovery
 // =================================================================================================
 
-pub(super) fn discover_keyed_wrappers(
-    env: &KeyedProgramEnv<'_>,
+pub(super) fn discover_keyed_wrappers<'a>(
+    env: &KeyedProgramEnv<'a>,
 ) -> BTreeMap<JsName, KeyedWrapperInfo> {
-    let mut wrappers: BTreeMap<JsName, KeyedWrapperInfo> = BTreeMap::new();
+    struct WrapperCandidate<'a> {
+        name: &'a JsName,
+        func: &'a Func,
+        interns: &'a Interns,
+        has_direct_elem_op: bool,
+        direct_callees: Vec<&'a str>,
+    }
 
-    for _ in 0..6 {
-        let mut changed = false;
-        for fn_name in env.live {
-            if wrappers.contains_key(fn_name) || env.facts.c0_anchors.contains_key(fn_name) {
-                continue;
+    let live_items: Vec<(&'a JsName, &'a Func, &'a Interns)> = env
+        .live
+        .iter()
+        .filter_map(|fn_name| {
+            if env.facts.c0_anchors.contains_key(fn_name) {
+                return None;
             }
             let (Some(Ok(func)), Some(interns)) = (
                 env.funcs.get(fn_name),
                 env.table.get(fn_name).and_then(|it| it.jir.interns()),
             ) else {
-                continue;
+                return None;
             };
-            if !is_host_handle_like(&interns.types, func.sig.result) {
+            is_host_handle_like(&interns.types, func.sig.result).then_some((
+                fn_name,
+                func.as_func(),
+                interns,
+            ))
+        })
+        .collect();
+    let filter_one = |&(fn_name, func, interns): &(&'a JsName, &'a Func, &'a Interns)| {
+        if blocks_in_loops(func).iter().any(|&b| b) {
+            return None;
+        }
+        let is_pure_wrapper_candidate = env.facts.render_pure.contains(fn_name)
+            || env.facts.arg_mut_pure.contains(fn_name)
+            || is_pure_once_element_wrapper(func, interns, env.facts);
+        if !is_pure_wrapper_candidate {
+            return None;
+        }
+        let mut has_direct_elem_op = false;
+        let mut direct_callees: Vec<&str> = Vec::new();
+        for blk in &func.blocks {
+            for op in blk.all_ops() {
+                if let Some(intr) = call_host_intrinsic(op, interns) {
+                    if matches!(intr, HostIntrinsic::ObjLit | HostIntrinsic::PropSet) {
+                        has_direct_elem_op = true;
+                    }
+                } else if let OpKind::Call {
+                    callee, semantic, ..
+                } = &op.kind
+                {
+                    if matches!(
+                        semantic.host_payload(),
+                        Some(mires_object::jir::semantic::HostPayload::Extern(_))
+                    ) {
+                        has_direct_elem_op = true;
+                    } else if let (RCallee::Direct { link_name, .. }, CallSemantic::Ordinary) =
+                        (callee, semantic)
+                    {
+                        if let Some(s) = interns.str(*link_name) {
+                            direct_callees.push(s);
+                        }
+                    }
+                }
+            }
+        }
+        if !has_direct_elem_op && direct_callees.is_empty() {
+            return None;
+        }
+        Some(WrapperCandidate {
+            name: fn_name,
+            func,
+            interns,
+            has_direct_elem_op,
+            direct_callees,
+        })
+    };
+    let candidates: Vec<WrapperCandidate<'_>> =
+        if live_items.len() >= 16 && crate::par::num_threads() > 1 {
+            crate::par::map(&live_items, filter_one)
+                .into_iter()
+                .flatten()
+                .collect()
+        } else {
+            live_items.iter().filter_map(filter_one).collect()
+        };
+
+    let mut wrappers: BTreeMap<JsName, KeyedWrapperInfo> = BTreeMap::new();
+    let mut prev_added: BTreeSet<JsName> = BTreeSet::new();
+
+    for round in 0..6 {
+        let mut newly_added: BTreeSet<JsName> = BTreeSet::new();
+        for cand in &candidates {
+            if wrappers.contains_key(cand.name) {
                 continue;
             }
-            if blocks_in_loops(func).iter().any(|&b| b) {
+            let should_check = if round == 0 {
+                cand.has_direct_elem_op
+            } else {
+                cand.direct_callees
+                    .iter()
+                    .any(|&c| prev_added.contains(c) || newly_added.contains(c))
+            };
+            if !should_check {
                 continue;
             }
-            let is_pure_wrapper_candidate = env.facts.render_pure.contains(fn_name)
-                || env.facts.arg_mut_pure.contains(fn_name)
-                || is_pure_once_element_wrapper(func, interns, env.facts);
-            if !is_pure_wrapper_candidate {
-                continue;
-            }
-            let du = build_defs_and_uses(func);
+            let du = build_defs_and_uses(cand.func);
             if let Some(key_param_idx) =
-                detect_wrapper_key_param(func, interns, env.heap, &du, &wrappers)
+                detect_wrapper_key_param(cand.func, cand.interns, env.heap, &du, &wrappers)
             {
-                let entry_params = &func.blocks[RBlockId(0)].params;
-                let kp_ty = func.values[entry_params[key_param_idx]].ty;
-                if !is_valid_wrapper_key_param_ty(interns, env.heap, kp_ty) {
+                let entry_params = &cand.func.blocks[RBlockId(0)].params;
+                let kp_ty = cand.func.values[entry_params[key_param_idx]].ty;
+                if !is_valid_wrapper_key_param_ty(cand.interns, env.heap, kp_ty) {
                     continue;
                 }
                 wrappers.insert(
-                    fn_name.clone(),
+                    cand.name.clone(),
                     KeyedWrapperInfo {
                         key_param_idx,
                         slot_box_len: 0,
                     },
                 );
-                changed = true;
+                newly_added.insert(cand.name.clone());
             }
         }
-        if !changed {
+        if newly_added.is_empty() {
             break;
         }
+        prev_added = newly_added;
     }
 
     wrappers
@@ -332,6 +435,17 @@ pub(super) fn discover_keyed_wrappers(
 /// materialize the component JS function via `HostIntrinsic::Once` / `Init` and never directly
 /// invoke any React hook or mutating operation.
 fn is_pure_once_element_wrapper(func: &Func, interns: &Interns, facts: &ProgramReactFacts) -> bool {
+    let has_once_or_init = func.blocks.iter().any(|blk| {
+        blk.all_ops().any(|op| {
+            matches!(
+                call_host_intrinsic(op, interns),
+                Some(HostIntrinsic::Once | HostIntrinsic::Init)
+            )
+        })
+    });
+    if !has_once_or_init {
+        return false;
+    }
     let doms = Dominators::of(func);
     let mut saw_once_or_init = false;
     for (bi, blk) in func.blocks.iter_enumerated() {
@@ -612,6 +726,77 @@ fn same_element_root(
     false
 }
 
+fn peel_one_copy_move_wrapper(
+    func: &Func,
+    interns: &Interns,
+    defs: &IndexVec<ValueId, Option<(RBlockId, usize)>>,
+    v: ValueId,
+) -> Option<ValueId> {
+    let Some((bi, oi)) = defs[v] else {
+        // Follow trivial single-incoming-arg non-entry block parameters (e.g. left by
+        // `prune_invoke` before `cleanup_c0_cfg_and_params` runs).
+        let mut single_in: Option<ValueId> = None;
+        let mut ambiguous = false;
+        'param_search: for (pbi, pblk) in func.blocks.iter_enumerated() {
+            if pbi == RBlockId(0) {
+                continue;
+            }
+            if let Some(pos) = pblk.params.iter().position(|&p| p == v) {
+                for sblk in &func.blocks {
+                    sblk.term.for_each_target(|t| {
+                        if t.block == pbi {
+                            if let Some(&arg) = t.args.get(pos) {
+                                if arg != v {
+                                    match single_in {
+                                        None => single_in = Some(arg),
+                                        Some(prev) if prev == arg => {}
+                                        Some(_) => ambiguous = true,
+                                    }
+                                }
+                            }
+                        }
+                    });
+                }
+                break 'param_search;
+            }
+        }
+        return (!ambiguous).then_some(single_in).flatten();
+    };
+    let op = func.blocks[bi].op(oi)?;
+    match &op.kind {
+        OpKind::Copy(s) | OpKind::Move(s) | OpKind::Cast { v: s, .. } => Some(*s),
+        OpKind::Aggregate { fields, .. } => {
+            let mut non_zst = fields
+                .iter()
+                .copied()
+                .filter(|&f| !interns.types.is_zst(func.values[f].ty));
+            match (non_zst.next(), non_zst.next()) {
+                (Some(only), None) => Some(only),
+                _ => None,
+            }
+        }
+        OpKind::Field {
+            base,
+            variant: None,
+            field,
+        } if single_non_zst_field(&interns.types, func.values[*base].ty).map(|(f, _)| f)
+            == Some(*field) =>
+        {
+            Some(*base)
+        }
+        OpKind::Call { args, .. }
+            if args.len() == 1
+                && matches!(
+                    call_host_intrinsic(op, interns),
+                    Some(HostIntrinsic::Erase | HostIntrinsic::Read)
+                ) =>
+        {
+            Some(args[0])
+        }
+        _ => None,
+    }
+}
+
 pub(super) fn peel_copy_move_wrappers(
     func: &Func,
     interns: &Interns,
@@ -619,77 +804,65 @@ pub(super) fn peel_copy_move_wrappers(
     mut v: ValueId,
 ) -> ValueId {
     for _ in 0..16 {
-        let Some((bi, oi)) = defs[v] else {
-            // Follow trivial single-incoming-arg non-entry block parameters (e.g. left by
-            // `prune_invoke` before `cleanup_c0_cfg_and_params` runs).
-            let mut single_in: Option<ValueId> = None;
-            let mut ambiguous = false;
-            'param_search: for (pbi, pblk) in func.blocks.iter_enumerated() {
-                if pbi == RBlockId(0) {
-                    continue;
-                }
-                if let Some(pos) = pblk.params.iter().position(|&p| p == v) {
-                    for sblk in &func.blocks {
-                        sblk.term.for_each_target(|t| {
-                            if t.block == pbi {
-                                if let Some(&arg) = t.args.get(pos) {
-                                    if arg != v {
-                                        match single_in {
-                                            None => single_in = Some(arg),
-                                            Some(prev) if prev == arg => {}
-                                            Some(_) => ambiguous = true,
-                                        }
-                                    }
-                                }
-                            }
-                        });
-                    }
-                    break 'param_search;
-                }
-            }
-            if !ambiguous {
-                if let Some(arg) = single_in {
-                    v = arg;
-                    continue;
-                }
-            }
+        let Some(next) = peel_one_copy_move_wrapper(func, interns, defs, v) else {
             break;
         };
-        let Some(op) = func.blocks[bi].op(oi) else {
-            break;
-        };
-        match &op.kind {
-            OpKind::Copy(s) | OpKind::Move(s) | OpKind::Cast { v: s, .. } => v = *s,
-            OpKind::Aggregate { fields, .. } => {
-                let mut non_zst = fields
-                    .iter()
-                    .copied()
-                    .filter(|&f| !interns.types.is_zst(func.values[f].ty));
-                match (non_zst.next(), non_zst.next()) {
-                    (Some(only), None) => v = only,
-                    _ => break,
-                }
-            }
-            OpKind::Field {
-                base,
-                variant: None,
-                field,
-            } if single_non_zst_field(&interns.types, func.values[*base].ty).map(|(f, _)| f)
-                == Some(*field) =>
-            {
-                v = *base;
-            }
-            OpKind::Call { args, .. }
-                if args.len() == 1
-                    && matches!(
-                        call_host_intrinsic(op, interns),
-                        Some(HostIntrinsic::Erase | HostIntrinsic::Read)
-                    ) =>
-            {
-                v = args[0];
-            }
-            _ => break,
+        v = next;
+    }
+    v
+}
+
+/// Peels transparent wrappers off `args[0]` of an inline `HostIntrinsic::PropSet(recv, "key", k)`
+/// site, stopping at the outermost defined host-handle-like wrapper value that itself has a
+/// reachable post-anchor use (dominated by `(anchor_bi, anchor_oi)`).
+///
+/// When an inner component (e.g. `IndexedRow`/`StatusRow`/`Card`) is inlined into a list loop,
+/// its returned `Element` wrapper (`Aggregate(Element, [Aggregate(JsValue, [ObjLit])])`) is
+/// unwrapped via `Field` for `PropSet(..., "key", k)` and then pushed to `Vec<Element>`. Stopping
+/// at that outer `Element` wrapper keeps it as `site.out_val` so `miss_bb` constructs and caches
+/// the full `Element` while `apply_dominated_val_subst` rewrites post-anchor uses cleanly.
+fn peel_inline_propset_el_val(
+    func: &Func,
+    interns: &Interns,
+    du: &DefsAndUses,
+    doms: &Dominators,
+    anchor_bi: RBlockId,
+    anchor_oi: usize,
+    mut v: ValueId,
+) -> ValueId {
+    let has_post_anchor_use = |cand: ValueId| -> bool {
+        if du.uses[cand].iter().any(|&(ub, uo)| {
+            doms.is_reachable(ub)
+                && doms.dominates(anchor_bi, ub)
+                && (ub != anchor_bi || uo > anchor_oi)
+        }) {
+            return true;
         }
+        du.term_uses[cand]
+            && func.blocks.iter_enumerated().any(|(tb, tblk)| {
+                if !doms.is_reachable(tb) || !doms.dominates(anchor_bi, tb) {
+                    return false;
+                }
+                let mut uses = false;
+                tblk.term.for_each_use(|u| {
+                    if u == cand {
+                        uses = true;
+                    }
+                });
+                uses
+            })
+    };
+    for _ in 0..16 {
+        if du.defs[v].is_some()
+            && is_host_handle_like(&interns.types, func.values[v].ty)
+            && has_post_anchor_use(v)
+        {
+            return v;
+        }
+        let Some(next) = peel_one_copy_move_wrapper(func, interns, &du.defs, v) else {
+            break;
+        };
+        v = next;
     }
     v
 }
@@ -956,7 +1129,8 @@ pub(super) fn discover_raw_keyed_sites(
                         && static_str_of(func, interns, &du.defs, args[1]).as_deref() == Some("key")
                         && !is_definitely_null_or_undef(func, interns, &du.defs, args[2])
                     {
-                        let el_val = peel_copy_move_wrappers(func, interns, &du.defs, args[0]);
+                        let el_val =
+                            peel_inline_propset_el_val(func, interns, &du, &doms, bi, oi, args[0]);
                         if du.defs[el_val].is_some()
                             && is_host_handle_like(&interns.types, func.values[el_val].ty)
                         {
@@ -1018,17 +1192,6 @@ pub(super) fn direct_and_boxref_callees(
     out
 }
 
-fn func_calls_any(
-    func: &Func,
-    interns: &Interns,
-    items: &ItemIndex,
-    targets: &BTreeSet<JsName>,
-) -> bool {
-    direct_and_boxref_callees(func, interns, items)
-        .iter()
-        .any(|c| targets.contains(c))
-}
-
 pub(super) fn propagate_reaches_keyed_site(
     env: &KeyedProgramEnv<'_>,
     raw_site_fns: &BTreeSet<JsName>,
@@ -1038,29 +1201,18 @@ pub(super) fn propagate_reaches_keyed_site(
         .filter(|n| !env.facts.c0_anchors.contains_key(*n))
         .cloned()
         .collect();
-
-    loop {
-        let mut changed = false;
-        for fn_name in env.live {
-            if reaches.contains(fn_name)
-                || env.facts.c0_anchors.contains_key(fn_name)
-                || env.facts.calls_react_hook.contains(fn_name)
-            {
-                continue;
+    if reaches.is_empty() {
+        return reaches;
+    }
+    let rev = build_reverse_non_c0_callers(env, true);
+    let mut queue: Vec<JsName> = reaches.iter().cloned().collect();
+    while let Some(callee) = queue.pop() {
+        if let Some(callers) = rev.get(&callee) {
+            for caller in callers {
+                if reaches.insert(caller.clone()) {
+                    queue.push(caller.clone());
+                }
             }
-            let (Some(Ok(func)), Some(interns)) = (
-                env.funcs.get(fn_name),
-                env.table.get(fn_name).and_then(|it| it.jir.interns()),
-            ) else {
-                continue;
-            };
-            if func_calls_any(func, interns, env.items, &reaches) {
-                reaches.insert(fn_name.clone());
-                changed = true;
-            }
-        }
-        if !changed {
-            break;
         }
     }
 

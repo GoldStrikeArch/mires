@@ -565,3 +565,46 @@ fn predict_program_output(args: &[String]) -> Option<ProgramOutputPaths> {
         cargo_expected: dir.join(format!("{name}{extra_filename}.wasm")),
     })
 }
+
+/// Predict the `.d` dep-info file written by `rustc` for a program invocation, returning `None`
+/// if `--emit` did not request `dep-info`.
+pub(crate) fn predict_dep_info_path(
+    args: &[String],
+    program_output: &ProgramOutputPaths,
+) -> Option<PathBuf> {
+    let mut has_dep_info = false;
+    let mut index = 0;
+    while index < args.len() {
+        let arg = args[index].as_str();
+        let emit_spec = if let Some(val) = arg.strip_prefix("--emit=") {
+            Some(val)
+        } else if arg == "--emit" {
+            index += 1;
+            args.get(index).map(String::as_str)
+        } else {
+            None
+        };
+        if let Some(spec) = emit_spec {
+            for item in spec.split(',') {
+                if let Some(explicit) = item.strip_prefix("dep-info=") {
+                    if !explicit.is_empty() {
+                        return Some(PathBuf::from(explicit));
+                    }
+                } else if item == "dep-info" {
+                    has_dep_info = true;
+                }
+            }
+        }
+        index += 1;
+    }
+
+    if !has_dep_info {
+        return None;
+    }
+
+    if program_output.raw_output == program_output.cargo_expected {
+        Some(program_output.raw_output.with_extension("d"))
+    } else {
+        Some(crate::util::append_ext(&program_output.raw_output, ".d"))
+    }
+}

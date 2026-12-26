@@ -393,9 +393,40 @@ impl DefLoc {
     }
 }
 
+#[derive(Clone, Copy, Default)]
+pub(super) struct DeadOpsFlags(u8);
+
+impl DeadOpsFlags {
+    pub(super) const DELETED_ANY_OP: u8 = 1 << 0;
+    pub(super) const DELETED_ANY_USE: u8 = 1 << 1;
+    pub(super) const DELETED_PINNING_USE: u8 = 1 << 2;
+    pub(super) const DELETED_CELL_OP: u8 = 1 << 3;
+    pub(super) const DELETED_MOVE: u8 = 1 << 4;
+    pub(super) const DELETED_CALL_OR_VIEW: u8 = 1 << 5;
+    pub(super) const EMPTIED_BLOCK: u8 = 1 << 6;
+    pub(super) const SHRUNK_TO_ONE_OP: u8 = 1 << 7;
+
+    #[inline]
+    pub(super) const fn has(self, mask: u8) -> bool {
+        (self.0 & mask) != 0
+    }
+
+    #[inline]
+    fn set(&mut self, bits: u8) {
+        self.0 |= bits;
+    }
+}
+
 pub(super) struct DeadOpsOutcome {
     pub(super) changed: bool,
     pub(super) all_values_alive: bool,
+    pub(super) flags: DeadOpsFlags,
+}
+
+#[derive(Clone, Copy, Default)]
+pub(super) struct TrivialParamsOutcome {
+    pub(super) changed: bool,
+    pub(super) inserted_const: bool,
 }
 
 #[inline]
@@ -800,6 +831,7 @@ pub(super) fn remove_dead_ops(
         return DeadOpsOutcome {
             changed: cleared_results,
             all_values_alive: !cleared_results && seen_defs == n_values,
+            flags: DeadOpsFlags::default(),
         };
     }
 
@@ -808,17 +840,58 @@ pub(super) fn remove_dead_ops(
     let block_offsets = &scratch.dead_block_offsets;
     let dead_mask = &scratch.dead_mask;
     let block_has_dead = &scratch.block_has_dead;
+    let mut flags = DeadOpsFlags::default();
     for (b_id, block) in func.blocks_mut().iter_enumerated_mut() {
         if !block_has_dead[b_id] {
             continue;
         }
         let base = block_offsets[b_id];
         let mut idx = 0usize;
-        block.plain_ops.retain(|_| {
+        block.plain_ops.retain(|op| {
             let keep = !dead_mask[base + idx];
             idx += 1;
+            if !keep {
+                flags.set(DeadOpsFlags::DELETED_ANY_OP);
+                let mut has_use = false;
+                op.kind.for_each_use(|_| has_use = true);
+                if has_use {
+                    flags.set(DeadOpsFlags::DELETED_ANY_USE);
+                    if !matches!(
+                        op.kind,
+                        OpKind::Discriminant(_) | OpKind::Field { .. } | OpKind::Copy(_)
+                    ) {
+                        flags.set(DeadOpsFlags::DELETED_PINNING_USE);
+                    }
+                }
+                match &op.kind {
+                    OpKind::Move(_) => flags.set(DeadOpsFlags::DELETED_MOVE),
+                    OpKind::CellAlloc(_) | OpKind::CellLoad(_) | OpKind::CellStore { .. } => {
+                        flags.set(DeadOpsFlags::DELETED_CELL_OP)
+                    }
+                    OpKind::BorrowView { root, .. }
+                    | OpKind::RawView { root, .. }
+                    | OpKind::Drop { root, .. } => {
+                        flags.set(DeadOpsFlags::DELETED_CALL_OR_VIEW);
+                        if matches!(root, Root::Cell(_)) {
+                            flags.set(DeadOpsFlags::DELETED_CELL_OP);
+                        }
+                    }
+                    OpKind::Call { .. }
+                    | OpKind::Intrinsic { .. }
+                    | OpKind::Host { .. }
+                    | OpKind::Cast { .. } => {
+                        flags.set(DeadOpsFlags::DELETED_CALL_OR_VIEW);
+                    }
+                    _ => {}
+                }
+            }
             keep
         });
+        match block.plain_ops.len() {
+            0 => flags.set(DeadOpsFlags::EMPTIED_BLOCK),
+            1 => flags.set(DeadOpsFlags::SHRUNK_TO_ONE_OP),
+            _ => {}
+        }
     }
     if has_opt_native_map_result {
         let _ = clear_unused_native_map_results(func, &scratch.val_uses);
@@ -826,6 +899,7 @@ pub(super) fn remove_dead_ops(
     DeadOpsOutcome {
         changed: true,
         all_values_alive: false,
+        flags,
     }
 }
 
@@ -1161,16 +1235,16 @@ pub(super) fn remove_trivial_params(
     table: &TypeTable,
     constant_merge: bool,
     scratch: &mut DceScratch,
-) -> bool {
+) -> TrivialParamsOutcome {
     if func.blocks.iter().skip(1).all(|b| b.params.is_empty()) {
-        return false;
+        return TrivialParamsOutcome::default();
     }
     let n_values = func.values.len();
     let (dead_params, candidates) =
         collect_trivial_param_candidates(func, table, constant_merge, scratch);
 
     if candidates.is_empty() && dead_params.is_empty() {
-        return false;
+        return TrivialParamsOutcome::default();
     }
 
     // A parameter replaced by another parameter that is itself going would end up standing for
@@ -1190,6 +1264,7 @@ pub(super) fn remove_trivial_params(
         IndexVec::from_elem(Vec::new(), func.blocks.len());
     reset_index_vec(&mut scratch.val_remap, n_values, None);
     let mut has_substitution = false;
+    let mut inserted_const = false;
     for (block_id, position, param, replacement) in candidates {
         let value = match replacement {
             Replacement::Value(value) => {
@@ -1206,6 +1281,7 @@ pub(super) fn remove_trivial_params(
                     origin: def.origin,
                     kind: OpKind::Const(tree),
                 });
+                inserted_const = true;
                 fresh
             }
         };
@@ -1214,7 +1290,7 @@ pub(super) fn remove_trivial_params(
         has_substitution = true;
     }
     if !has_substitution && dead_params.is_empty() {
-        return false;
+        return TrivialParamsOutcome::default();
     }
 
     for positions in &mut dropped {
@@ -1242,7 +1318,10 @@ pub(super) fn remove_trivial_params(
     if has_substitution {
         substitute(func.raw_mut(), &scratch.val_remap);
     }
-    true
+    TrivialParamsOutcome {
+        changed: true,
+        inserted_const,
+    }
 }
 
 /// Whether replacing a trivial parameter by `value` leaves `value` spelled as a name.

@@ -7792,4 +7792,248 @@ mod unit {
             );
         }
     }
+
+    #[test]
+    fn shared_def_use_cache_reuses_on_noop_and_invalidates_on_mutation() {
+        use super::super::copy_elide::{
+            elide_cross_block_copies, elide_non_scalarizable_copies, CopyElideCache, CopyElideOpts,
+        };
+        use super::super::slice_sink::{
+            forward_slice_views_with_presence, DefUseCache, SliceForwardPhase,
+        };
+        use super::super::{Cfg, PeaPresence, RefTypeCache};
+        use crate::jir::repr::FuncMut;
+        use mires_object::jir::types::{
+            AdtKind, FieldDescriptor, FieldKey, JsFacts, LayoutFacts, NominalAbi, PinnedBoundary,
+            StructMeta, TypeDescriptor,
+        };
+
+        const I32: TypeId = TypeId(1);
+        const ARR2: TypeId = TypeId(2);
+        const WRAP: TypeId = TypeId(3);
+        let mk_item = |local_hash: u64| ItemId {
+            definition: DefinitionId {
+                crate_id: 0,
+                local_hash,
+            },
+            instantiation: 0,
+        };
+
+        let mut tbl = TypeTable::new();
+        tbl.insert(TypeDescriptor {
+            id: I32,
+            name: None,
+            kind: TypeKind::Integer {
+                signed: true,
+                width: IntWidth::W32,
+            },
+            layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
+            js: JsFacts::plain(I32),
+        });
+        let mut arr_js = JsFacts::plain(ARR2);
+        arr_js.needs_clone = true;
+        tbl.insert(TypeDescriptor {
+            id: ARR2,
+            name: None,
+            kind: TypeKind::Array {
+                element: I32,
+                length: 2,
+            },
+            layout: LayoutFacts::sized(8, std::num::NonZeroU64::new(4).unwrap()),
+            js: arr_js,
+        });
+        let mut wrap_js = JsFacts::plain(WRAP);
+        wrap_js.needs_clone = true;
+        tbl.insert(TypeDescriptor {
+            id: WRAP,
+            name: None,
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 0,
+                    local_hash: 9301,
+                },
+                args: Vec::new(),
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: StrId(0),
+                    fields: IndexVec::from(vec![FieldDescriptor {
+                        key: FieldKey::Index(0),
+                        ty: ARR2,
+                        offset: 0,
+                    }]),
+                    meta: StructMeta::default(),
+                },
+            },
+            layout: LayoutFacts::sized(8, std::num::NonZeroU64::new(4).unwrap()),
+            js: wrap_js,
+        });
+
+        // 1. No-op sub-passes share a single `DefUse` build across `PrePea` + `copy_elide` + `PostPea`.
+        //    `a` is aliased in a returned `WRAP` alongside `c = Copy(a)` (with a `Tuple` return so
+        //    neither `Copy` can promote to `Move`, yet `DefUse` is queried by `copy_elide` and
+        //    `fold_immutable_aggregate_fields`).
+        const PAIR_ARR: TypeId = TypeId(4);
+        let mut pair_js = JsFacts::plain(PAIR_ARR);
+        pair_js.needs_clone = true;
+        tbl.insert(TypeDescriptor {
+            id: PAIR_ARR,
+            name: None,
+            kind: TypeKind::Tuple(vec![ARR2, ARR2]),
+            layout: LayoutFacts::sized(16, std::num::NonZeroU64::new(4).unwrap()),
+            js: pair_js,
+        });
+        {
+            let mut b = FuncBuilder::new(
+                mk_item(9302),
+                Signature {
+                    arguments: vec![ARR2],
+                    result: PAIR_ARR,
+                    abi: AbiSignature {
+                        parameters: 1,
+                        ..AbiSignature::default()
+                    },
+                },
+            );
+            let entry = FuncBuilder::ENTRY;
+            let a = b.param(ARR2, NO_ORIGIN);
+            let c = b.op(entry, OpKind::Copy(a), ARR2, NO_ORIGIN);
+            let out = b.op(
+                entry,
+                OpKind::Aggregate {
+                    ty: PAIR_ARR,
+                    variant: 0,
+                    active_field: None,
+                    fields: vec![a, c],
+                },
+                PAIR_ARR,
+                NO_ORIGIN,
+            );
+            b.terminate(entry, RTerm::Return(Some(out)));
+            let mut func = b.finish();
+            func.verify(&tbl).expect("pre verify");
+            let cfg = Cfg::of(&func);
+            let presence = PeaPresence::scan(&func, &tbl, None);
+            let mut du_cache = DefUseCache::new();
+            let mut copy_cache = CopyElideCache::new();
+            let mut reach = None;
+            let mut ref_cache = RefTypeCache::default();
+
+            let (changed, _) = FuncMut::track(&mut func, |fm| {
+                let c1 = forward_slice_views_with_presence(
+                    fm,
+                    &tbl,
+                    None,
+                    &cfg,
+                    SliceForwardPhase::PrePea,
+                    presence,
+                    false,
+                    &mut du_cache,
+                );
+                let c2 = elide_non_scalarizable_copies(
+                    fm,
+                    &tbl,
+                    &cfg,
+                    &mut reach,
+                    &mut ref_cache,
+                    &mut copy_cache,
+                    &mut du_cache,
+                    Some(presence),
+                )
+                .changed;
+                let c3 = elide_cross_block_copies(
+                    fm,
+                    &tbl,
+                    &cfg,
+                    &mut reach,
+                    &mut ref_cache,
+                    &mut copy_cache,
+                    &mut du_cache,
+                    CopyElideOpts {
+                        presence: Some(presence),
+                        post_clean_only_dead_copies: false,
+                    },
+                );
+                let c4 = forward_slice_views_with_presence(
+                    fm,
+                    &tbl,
+                    None,
+                    &cfg,
+                    SliceForwardPhase::PostPea,
+                    presence,
+                    false,
+                    &mut du_cache,
+                );
+                c1 || c2 || c3 || c4
+            });
+            assert!(!changed);
+            assert_eq!(
+                du_cache.build_count(),
+                1,
+                "DefUse must be built at most once across no-op sub-passes"
+            );
+        }
+
+        // 2. Mutating sub-pass (`elide_cross_block_copies`) strictly invalidates `du_cache`,
+        //    forcing a fresh `DefUse` build on the next sub-pass that queries it.
+        {
+            let mut b = FuncBuilder::new(
+                mk_item(9303),
+                Signature {
+                    arguments: vec![I32],
+                    result: WRAP,
+                    abi: AbiSignature {
+                        parameters: 1,
+                        ..AbiSignature::default()
+                    },
+                },
+            );
+            let entry = FuncBuilder::ENTRY;
+            let x = b.param(I32, NO_ORIGIN);
+            let arr = b.op(entry, OpKind::Repeat { v: x, count: 2 }, ARR2, NO_ORIGIN);
+            let copy = b.op(entry, OpKind::Copy(arr), ARR2, NO_ORIGIN);
+            let w = b.op(
+                entry,
+                OpKind::Aggregate {
+                    ty: WRAP,
+                    variant: 0,
+                    active_field: None,
+                    fields: vec![copy],
+                },
+                WRAP,
+                NO_ORIGIN,
+            );
+            b.terminate(entry, RTerm::Return(Some(w)));
+            let mut func = b.finish();
+            func.verify(&tbl).expect("pre verify");
+            let cfg = Cfg::of(&func);
+            let mut du_cache = DefUseCache::new();
+            let mut copy_cache = CopyElideCache::new();
+            let mut reach = None;
+            let mut ref_cache = RefTypeCache::default();
+
+            let (changed, _) = FuncMut::track(&mut func, |fm| {
+                elide_cross_block_copies(
+                    fm,
+                    &tbl,
+                    &cfg,
+                    &mut reach,
+                    &mut ref_cache,
+                    &mut copy_cache,
+                    &mut du_cache,
+                    CopyElideOpts {
+                        presence: None,
+                        post_clean_only_dead_copies: false,
+                    },
+                )
+            });
+            assert!(changed, "fresh Repeat Copy must promote to Move");
+            func.verify(&tbl).expect("post verify");
+            let builds_after_mutate = du_cache.build_count();
+            assert!(
+                builds_after_mutate >= 2,
+                "mutating pass must invalidate DefUseCache so subsequent fixpoint iter rebuilds it (got {builds_after_mutate})"
+            );
+        }
+    }
 }

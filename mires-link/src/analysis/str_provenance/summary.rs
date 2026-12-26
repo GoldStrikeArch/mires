@@ -411,7 +411,7 @@ pub(super) struct ActiveFunc<'a> {
 
 /// Per-function interprocedural provenance summary.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
-pub(super) struct FuncSummary {
+pub(crate) struct FuncSummary {
     /// Bit `i` (`i < 64`): parameter `i`'s pointer provenance/address is observed independently
     /// (not cancelled against the same parameter, and not a pure small-alignment/null check), or
     /// compared against a non-parameter pointer.

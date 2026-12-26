@@ -31,7 +31,7 @@ use super::callbacks::static_str_of;
 use super::common::{
     build_defs_and_uses, decode_extern_desc, ensure_memo_interns, host_handle_may_be_js_float,
     host_marker_op, is_fieldless_comparable_enum, is_host_handle_like, is_plain_primitive_scalar,
-    synthetic_def, MemoInternIds, SmallFieldPath,
+    synthetic_def, synthetic_type_id, MemoInternIds, SmallFieldPath,
 };
 
 /// Extended interned strings, descriptors, and types for synthesizing SSA memo caches, structural
@@ -68,12 +68,117 @@ pub(super) struct SynthIds {
     pub(super) object_fndef_ty: TypeId,
 }
 
+impl SynthIds {
+    pub(super) fn content_digest(&self) -> mires_object::jir::hash::Hash128 {
+        let mut h = mires_object::jir::hash::Hasher128::new();
+        h.write(b"mires.react.synth_ids.v1\0");
+        self.base.hash_into(&mut h);
+        for b in [
+            self.symbol_for_bytes,
+            self.object_is_bytes,
+            self.map_new_bytes,
+            self.map_get_bytes,
+            self.map_set_bytes,
+            self.map_entries_bytes,
+            self.iter_next_bytes,
+            self.map_delete_bytes,
+        ] {
+            h.write(&b.0.to_le_bytes());
+        }
+        for s in [
+            self.s_propget,
+            self.s_propset,
+            self.s_arrlit,
+            self.s_isundefined,
+            self.s_undefined,
+            self.s_init,
+            self.s_sentinel_str,
+            self.s_s,
+            self.s_v,
+            self.s_len,
+            self.s_length,
+            self.s_size,
+            self.s_done,
+            self.s_value,
+            self.s_buf,
+            self.s_box_val,
+        ] {
+            h.write(&s.0.to_le_bytes());
+        }
+        for t in [
+            self.str_ref_ty,
+            self.f64_ty,
+            self.array_fndef_ty,
+            self.object_fndef_ty,
+        ] {
+            h.write(&t.0.to_le_bytes());
+        }
+        h.finish()
+    }
+}
+
 fn encode_desc_body(desc: &Descriptor) -> String {
     let encoded = desc.encode();
     encoded
         .strip_prefix(mires_marker_abi::descriptor::PREFIX)
         .expect("encoded descriptor starts with prefix")
         .to_owned()
+}
+
+fn intern_synth_global_fndef(
+    interns: &mut Interns,
+    max_ty_id: &mut u128,
+    sig: mires_object::jir::SigId,
+    salt: u64,
+    tag: &[u8],
+    link_name: StrId,
+) -> TypeId {
+    let def = synthetic_def(salt);
+    let preferred = synthetic_type_id(tag);
+    let matches_fndef = |existing: &TypeDescriptor| {
+        matches!(
+            existing.kind,
+            TypeKind::FnDef {
+                def: existing_def,
+                sig: existing_sig,
+                instance: Some(DirectItemRef { link_name: existing_ln, .. }),
+            } if existing_def == def && existing_sig == sig && existing_ln == link_name
+        )
+    };
+    if let Some(existing) = interns.types.get(preferred) {
+        if matches_fndef(existing) {
+            return preferred;
+        }
+    }
+    for existing in interns.types.iter() {
+        if matches_fndef(existing) {
+            return existing.id;
+        }
+    }
+    let id = if interns.types.get(preferred).is_none() {
+        preferred
+    } else {
+        *max_ty_id = max_ty_id.saturating_add(1);
+        TypeId(*max_ty_id)
+    };
+    interns.intern_type(TypeDescriptor {
+        id,
+        name: None,
+        kind: TypeKind::FnDef {
+            def,
+            sig,
+            instance: Some(DirectItemRef {
+                item: ItemId {
+                    definition: def,
+                    instantiation: 0,
+                },
+                link_name,
+            }),
+        },
+        layout: LayoutFacts::zst(),
+        js: JsFacts::plain(id),
+    });
+    id
 }
 
 pub(super) fn ensure_synth_interns(interns: &mut Interns) -> SynthIds {
@@ -180,19 +285,21 @@ pub(super) fn ensure_synth_interns(interns: &mut Interns) -> SynthIds {
     let s_buf = interns.intern_str("buf");
     let s_box_val = interns.intern_str(PtrProp::BoxVal.as_str());
 
-    // Reuse an existing `&str` and `f64` type in `interns.types` if present; otherwise intern them.
+    // Reuse an existing `&str` and `f64` type in `interns.types` deterministically if present;
+    // otherwise intern them at fixed domain-hashed synthetic `TypeId`s so repeated calls and
+    // cross-partition `Interns_B ⊆ Interns_A` universes are 100% idempotent and conflict-free.
     let mut max_ty_id = 0u128;
-    let mut str_ty = None;
-    let mut str_ref_ty = None;
-    let mut f64_ty = None;
+    let mut str_ty: Option<TypeId> = None;
+    let mut str_ref_ty: Option<TypeId> = None;
+    let mut f64_ty: Option<TypeId> = None;
     for d in interns.types.iter() {
         max_ty_id = max_ty_id.max(d.id.0);
-        if str_ty.is_none() && matches!(d.kind, TypeKind::Str) {
+        if matches!(d.kind, TypeKind::Str) && str_ty.is_none_or(|cur| d.id < cur) {
             str_ty = Some(d.id);
         }
-        if f64_ty.is_none()
-            && matches!(d.kind, TypeKind::Float(FloatWidth::F64))
+        if matches!(d.kind, TypeKind::Float(FloatWidth::F64))
             && d.js.transparent.is_none()
+            && f64_ty.is_none_or(|cur| d.id < cur)
         {
             f64_ty = Some(d.id);
         }
@@ -206,17 +313,25 @@ pub(super) fn ensure_synth_interns(interns: &mut Interns) -> SynthIds {
                     mutable: false,
                 } if pointee == st
             ) && d.js.transparent.is_none()
+                && str_ref_ty.is_none_or(|cur| d.id < cur)
             {
                 str_ref_ty = Some(d.id);
-                break;
             }
         }
     }
     let plain_js = |id: TypeId| JsFacts::plain(id);
+    let mut alloc_synth_id = |tag: &[u8], types: &TypeTable| -> TypeId {
+        let preferred = synthetic_type_id(tag);
+        if types.get(preferred).is_none() {
+            preferred
+        } else {
+            max_ty_id = max_ty_id.saturating_add(1);
+            TypeId(max_ty_id)
+        }
+    };
     let str_ref_ty = str_ref_ty.unwrap_or_else(|| {
         let st = str_ty.unwrap_or_else(|| {
-            max_ty_id = max_ty_id.saturating_add(1);
-            let id = TypeId(max_ty_id);
+            let id = alloc_synth_id(b"str", &interns.types);
             interns.intern_type(TypeDescriptor {
                 id,
                 name: None,
@@ -226,8 +341,7 @@ pub(super) fn ensure_synth_interns(interns: &mut Interns) -> SynthIds {
             });
             id
         });
-        max_ty_id = max_ty_id.saturating_add(1);
-        let id = TypeId(max_ty_id);
+        let id = alloc_synth_id(b"str_ref", &interns.types);
         interns.intern_type(TypeDescriptor {
             id,
             name: None,
@@ -241,8 +355,7 @@ pub(super) fn ensure_synth_interns(interns: &mut Interns) -> SynthIds {
         id
     });
     let f64_ty = f64_ty.unwrap_or_else(|| {
-        max_ty_id = max_ty_id.saturating_add(1);
-        let id = TypeId(max_ty_id);
+        let id = alloc_synth_id(b"f64", &interns.types);
         interns.intern_type(TypeDescriptor {
             id,
             name: None,
@@ -255,7 +368,7 @@ pub(super) fn ensure_synth_interns(interns: &mut Interns) -> SynthIds {
 
     // Intern zero-sized `FnDef`s resolving to JS globals `Array` / `Object` so
     // `HostIntrinsic::Init` hoists module-scoped `$mires_init_<hash>` cells without adding extra
-    // Rust items.
+    // Rust items. Reuse an already-interned synthetic `FnDef` so repeated calls are idempotent.
     let array_sig = interns.intern_sig(SigDescriptor {
         inputs: Vec::new(),
         output: base.js_val_ty,
@@ -263,31 +376,22 @@ pub(super) fn ensure_synth_interns(interns: &mut Interns) -> SynthIds {
         track_caller: false,
         unwind: false,
     });
-    let mut intern_global_fndef = |salt: u64, link_name: StrId| -> TypeId {
-        max_ty_id = max_ty_id.saturating_add(1);
-        let id = TypeId(max_ty_id);
-        let def = synthetic_def(salt);
-        interns.intern_type(TypeDescriptor {
-            id,
-            name: None,
-            kind: TypeKind::FnDef {
-                def,
-                sig: array_sig,
-                instance: Some(DirectItemRef {
-                    item: ItemId {
-                        definition: def,
-                        instantiation: 0,
-                    },
-                    link_name,
-                }),
-            },
-            layout: LayoutFacts::zst(),
-            js: plain_js(id),
-        });
-        id
-    };
-    let array_fndef_ty = intern_global_fndef(120, s_array_fn);
-    let object_fndef_ty = intern_global_fndef(121, s_object_fn);
+    let array_fndef_ty = intern_synth_global_fndef(
+        interns,
+        &mut max_ty_id,
+        array_sig,
+        120,
+        b"array_fndef",
+        s_array_fn,
+    );
+    let object_fndef_ty = intern_synth_global_fndef(
+        interns,
+        &mut max_ty_id,
+        array_sig,
+        121,
+        b"object_fndef",
+        s_object_fn,
+    );
 
     SynthIds {
         base,
@@ -992,28 +1096,65 @@ pub(super) fn wrap_module_cached_sentinels(
     funcs: &mut BTreeMap<JsName, Result<VerifiedFunc<PreAbi>, Decline>>,
     targets: &BTreeSet<JsName>,
 ) {
+    // Share the cloned + `ensure_synth_interns`-extended `Arc<Interns>` across targets that enter
+    // with the same `Arc<Interns>` handle (retaining strong `orig_arc` so `Arc::ptr_eq` is ABA-free).
+    let mut synth_pool: Vec<(std::sync::Arc<Interns>, std::sync::Arc<Interns>, SynthIds)> =
+        Vec::new();
     for fn_name in targets {
-        let (Some(Ok(func)), Some(orig_interns)) = (
-            funcs.get(fn_name),
-            table.get(fn_name).and_then(|it| it.jir.interns()),
-        ) else {
+        let Some(item) = table.get(fn_name) else {
+            continue;
+        };
+        let (Some(Ok(func)), Some(orig_interns)) = (funcs.get(fn_name), item.jir.interns()) else {
             continue;
         };
         if find_unwrapped_sentinel(func, orig_interns).is_none() {
             continue;
         }
-        let mut next_interns = orig_interns.clone();
-        let ids = ensure_synth_interns(&mut next_interns);
+        let orig_arc_opt = super::extract_linked_interns_arc(item);
+        let (next_arc, ids_ref_idx): (Option<std::sync::Arc<Interns>>, Option<usize>) =
+            if let Some(orig_arc) = orig_arc_opt {
+                if let Some(pos) = synth_pool
+                    .iter()
+                    .position(|(a, _, _)| std::sync::Arc::ptr_eq(a, &orig_arc))
+                {
+                    (Some(std::sync::Arc::clone(&synth_pool[pos].1)), Some(pos))
+                } else {
+                    let mut cloned = (*orig_arc).clone();
+                    let ids = ensure_synth_interns(&mut cloned);
+                    let next_arc = std::sync::Arc::new(cloned);
+                    let pos = synth_pool.len();
+                    synth_pool.push((orig_arc, std::sync::Arc::clone(&next_arc), ids));
+                    (Some(next_arc), Some(pos))
+                }
+            } else {
+                (None, None)
+            };
+
+        let mut owned_fallback: Option<(Interns, SynthIds)> = None;
+        if next_arc.is_none() {
+            let mut cloned = orig_interns.clone();
+            let ids = ensure_synth_interns(&mut cloned);
+            owned_fallback = Some((cloned, ids));
+        }
+
+        let (next_ins_ref, ids_ref): (&Interns, &SynthIds) = match (&next_arc, ids_ref_idx) {
+            (Some(arc), Some(pos)) => (arc.as_ref(), &synth_pool[pos].2),
+            _ => {
+                let (ins, ids) = owned_fallback.as_ref().expect("populated above");
+                (ins, ids)
+            }
+        };
+
         let Some(Ok(func_mut)) = funcs.get_mut(fn_name) else {
             continue;
         };
-        let outcome = try_rewrite_func_with_interns(func_mut, &next_interns, |candidate| {
+        let outcome = try_rewrite_func_with_interns(func_mut, next_ins_ref, |candidate| {
             let mut wrapped = false;
             for _ in 0..8 {
-                let Some((bi, sv)) = find_unwrapped_sentinel(candidate, &next_interns) else {
+                let Some((bi, sv)) = find_unwrapped_sentinel(candidate, next_ins_ref) else {
                     break;
                 };
-                if wrap_sentinel_in_module_cache(candidate, &ids, bi, sv) {
+                if wrap_sentinel_in_module_cache(candidate, ids_ref, bi, sv) {
                     wrapped = true;
                 } else {
                     break;
@@ -1028,7 +1169,11 @@ pub(super) fn wrap_module_cached_sentinels(
         });
         if let TxOutcome::Committed { func: updated, .. } = outcome {
             if let Some(item) = table.get_mut(fn_name) {
-                item.jir.use_interns(next_interns);
+                if let Some(arc) = next_arc {
+                    item.jir.use_shared_interns(arc);
+                } else if let Some((ins, _)) = owned_fallback {
+                    item.jir.use_interns(ins);
+                }
             }
             *func_mut = updated;
         }
