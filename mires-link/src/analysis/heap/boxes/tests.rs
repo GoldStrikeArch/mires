@@ -1629,3 +1629,508 @@ fn buffer_derived_slice_decay_and_offset_avoid_weakmap_and_unknown_or_ref_offset
         );
     }
 }
+
+struct SplitAtFromRefFixture {
+    interns: Interns,
+    enum_def: DefinitionId,
+    usize_ty: TypeId,
+    bool_ty: TypeId,
+    ref_enum_ty: TypeId,
+    mut_ref_enum_ty: TypeId,
+    ptr_enum_ty: TypeId,
+    mut_ptr_enum_ty: TypeId,
+    ref_slice_ty: TypeId,
+    mut_ref_slice_ty: TypeId,
+    ptr_slice_ty: TypeId,
+    mut_ptr_slice_ty: TypeId,
+}
+
+fn build_split_at_from_ref_fixture() -> SplitAtFromRefFixture {
+    use mires_object::jir::types::{EnumMeta, EnumTagLayout, VariantDescriptor};
+
+    let mut interns = Interns::new();
+    let usize_ty = TypeId(1);
+    let bool_ty = TypeId(2);
+    let enum_ty = TypeId(3);
+    let ref_enum_ty = TypeId(4);
+    let mut_ref_enum_ty = TypeId(5);
+    let ptr_enum_ty = TypeId(6);
+    let mut_ptr_enum_ty = TypeId(7);
+    let slice_enum_ty = TypeId(8);
+    let ref_slice_ty = TypeId(9);
+    let mut_ref_slice_ty = TypeId(10);
+    let ptr_slice_ty = TypeId(11);
+    let mut_ptr_slice_ty = TypeId(12);
+    let enum_def = DefinitionId {
+        crate_id: 9,
+        local_hash: 77,
+    };
+    let s_text = interns.intern_str("Text");
+    let s_elem = interns.intern_str("Element");
+    let s_f0 = interns.intern_str("_0");
+
+    interns.types.insert(mk_desc(
+        usize_ty,
+        TypeKind::Integer {
+            signed: false,
+            width: IntWidth::W32,
+        },
+        4,
+        false,
+        None,
+    ));
+    interns
+        .types
+        .insert(mk_desc(bool_ty, TypeKind::Bool, 1, false, None));
+    interns.types.insert(mk_desc(
+        enum_ty,
+        TypeKind::Adt {
+            def: enum_def,
+            args: Vec::new(),
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
+            kind: AdtKind::Enum {
+                variants: IndexVec::from(vec![
+                    VariantDescriptor {
+                        name: s_text,
+                        fields: IndexVec::new(),
+                        logical_discr: 0,
+                    },
+                    VariantDescriptor {
+                        name: s_elem,
+                        fields: IndexVec::from(vec![FieldDescriptor {
+                            key: FieldKey::Name(s_f0),
+                            ty: usize_ty,
+                            offset: 0,
+                        }]),
+                        logical_discr: 1,
+                    },
+                ]),
+                tag_layout: EnumTagLayout::Direct(IntWidth::W8),
+                result_ok_variant: None,
+                tag_key: None,
+                meta: EnumMeta::default(),
+            },
+        },
+        8,
+        true,
+        None,
+    ));
+    interns.types.insert(mk_desc(
+        ref_enum_ty,
+        TypeKind::Reference {
+            mutable: false,
+            pointee: enum_ty,
+        },
+        4,
+        false,
+        Some(PointerForm::Thin),
+    ));
+    interns.types.insert(mk_desc(
+        mut_ref_enum_ty,
+        TypeKind::Reference {
+            mutable: true,
+            pointee: enum_ty,
+        },
+        4,
+        false,
+        Some(PointerForm::Thin),
+    ));
+    interns.types.insert(mk_desc(
+        ptr_enum_ty,
+        TypeKind::RawPointer {
+            mutable: false,
+            pointee: enum_ty,
+        },
+        4,
+        false,
+        Some(PointerForm::Slot),
+    ));
+    interns.types.insert(mk_desc(
+        mut_ptr_enum_ty,
+        TypeKind::RawPointer {
+            mutable: true,
+            pointee: enum_ty,
+        },
+        4,
+        false,
+        Some(PointerForm::Slot),
+    ));
+    interns.types.insert(TypeDescriptor {
+        id: slice_enum_ty,
+        name: None,
+        kind: TypeKind::Slice(enum_ty),
+        layout: LayoutFacts::unsized_layout(0, std::num::NonZeroU64::new(4).unwrap()),
+        js: JsFacts {
+            is_indirect: true,
+            needs_clone: true,
+            shape: JsShape::Plain,
+            ..JsFacts::plain(slice_enum_ty)
+        },
+    });
+    interns.types.insert(mk_desc(
+        ref_slice_ty,
+        TypeKind::Reference {
+            mutable: false,
+            pointee: slice_enum_ty,
+        },
+        8,
+        false,
+        Some(PointerForm::FatSlice),
+    ));
+    interns.types.insert(mk_desc(
+        mut_ref_slice_ty,
+        TypeKind::Reference {
+            mutable: true,
+            pointee: slice_enum_ty,
+        },
+        8,
+        false,
+        Some(PointerForm::FatSlice),
+    ));
+    interns.types.insert(mk_desc(
+        ptr_slice_ty,
+        TypeKind::RawPointer {
+            mutable: false,
+            pointee: slice_enum_ty,
+        },
+        8,
+        false,
+        Some(PointerForm::FatSlice),
+    ));
+    interns.types.insert(mk_desc(
+        mut_ptr_slice_ty,
+        TypeKind::RawPointer {
+            mutable: true,
+            pointee: slice_enum_ty,
+        },
+        8,
+        false,
+        Some(PointerForm::FatSlice),
+    ));
+    SplitAtFromRefFixture {
+        interns,
+        enum_def,
+        usize_ty,
+        bool_ty,
+        ref_enum_ty,
+        mut_ref_enum_ty,
+        ptr_enum_ty,
+        mut_ptr_enum_ty,
+        ref_slice_ty,
+        mut_ref_slice_ty,
+        ptr_slice_ty,
+        mut_ptr_slice_ty,
+    }
+}
+
+#[test]
+fn slice_split_at_and_split_at_mut_avoid_weakmap_and_keep_plain_box_only() {
+    for mutable in [false, true] {
+        let f = build_split_at_from_ref_fixture();
+        let o0 = OriginId(0);
+        let item = ItemId {
+            definition: DefinitionId {
+                crate_id: 9,
+                local_hash: 1,
+            },
+            instantiation: u128::from(mutable),
+        };
+        let (in_slice_ty, raw_slice_ty, raw_elem_ty) = if mutable {
+            (f.mut_ref_slice_ty, f.mut_ptr_slice_ty, f.mut_ptr_enum_ty)
+        } else {
+            (f.ref_slice_ty, f.ptr_slice_ty, f.ptr_enum_ty)
+        };
+        let args = vec![in_slice_ty, f.usize_ty];
+        let sig = Signature {
+            abi: AbiSignature {
+                parameters: args.len() as u16,
+                ..AbiSignature::default()
+            },
+            arguments: args,
+            result: f.usize_ty,
+        };
+        let mut fb = FuncBuilder::new(item, sig);
+        let p_slice = fb.param(in_slice_ty, o0);
+        let p_mid = fb.param(f.usize_ty, o0);
+        let one = fb.op(
+            FuncBuilder::ENTRY,
+            OpKind::Const(ConstTree::Scalar {
+                bits: 1,
+                width: IntWidth::W32,
+            }),
+            f.usize_ty,
+            o0,
+        );
+        let raw_slice = fb.op(
+            FuncBuilder::ENTRY,
+            OpKind::RawView {
+                root: Root::Value(p_slice),
+                path: vec![Proj::Deref],
+                mutable,
+            },
+            raw_slice_ty,
+            o0,
+        );
+        let ptr = fb.op(
+            FuncBuilder::ENTRY,
+            OpKind::Cast {
+                kind: CastKind::PtrToPtr,
+                v: raw_slice,
+                from: raw_slice_ty,
+                to: raw_elem_ty,
+            },
+            raw_elem_ty,
+            o0,
+        );
+        let _left = fb.op(
+            FuncBuilder::ENTRY,
+            OpKind::SliceView { ptr, len: p_mid },
+            raw_slice_ty,
+            o0,
+        );
+        let right_ptr = fb.op(
+            FuncBuilder::ENTRY,
+            OpKind::Binary {
+                op: BinaryOp::Offset,
+                l: ptr,
+                r: p_mid,
+                ty: raw_elem_ty,
+            },
+            raw_elem_ty,
+            o0,
+        );
+        let _right = fb.op(
+            FuncBuilder::ENTRY,
+            OpKind::SliceView {
+                ptr: right_ptr,
+                len: one,
+            },
+            raw_slice_ty,
+            o0,
+        );
+        fb.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(p_mid)));
+        let func = fb.finish();
+        let mut acc = BoxScanAcc::default();
+        scan_func_for_boxes(&func, &f.interns.types, &f.interns, false, &mut acc);
+        assert!(
+            !acc.needs_weakmap_box.contains(&f.enum_def),
+            "split_at(mutable={mutable}) must not mark indirect enum in needs_weakmap_box"
+        );
+        let fin = acc.finalize(BoxFinalizeCtx {
+            typed_heap_enabled: true,
+            raw_alloc_reach: RawAllocReach::None,
+            byte_views: ByteViewPlan::proxy_free_elide_scalar(),
+            has_fallback_fn: false,
+        });
+        assert!(
+            fin.plain_box_only,
+            "split_at(mutable={mutable}) must preserve plain_box_only = true"
+        );
+    }
+}
+
+#[test]
+fn slice_from_ref_avoids_weakmap_and_mutable_or_escaping_raw_views_fail_closed() {
+    #[derive(Clone, Copy)]
+    enum Case {
+        FromRefRawView,
+        FromRefPointerCoercion,
+        FromMutRawView,
+        EscapingRawView,
+        FromRefThenPtrEq,
+    }
+
+    let run = |case: Case| -> (BoxScanAcc, DefinitionId) {
+        let f = build_split_at_from_ref_fixture();
+        let o0 = OriginId(0);
+        let item = ItemId {
+            definition: DefinitionId {
+                crate_id: 9,
+                local_hash: 2,
+            },
+            instantiation: 0,
+        };
+        let args = vec![f.ref_enum_ty, f.mut_ref_enum_ty, f.usize_ty];
+        let sig = Signature {
+            abi: AbiSignature {
+                parameters: args.len() as u16,
+                ..AbiSignature::default()
+            },
+            arguments: args,
+            result: f.usize_ty,
+        };
+        let mut fb = FuncBuilder::new(item, sig);
+        let p_ref = fb.param(f.ref_enum_ty, o0);
+        let p_mut_ref = fb.param(f.mut_ref_enum_ty, o0);
+        let p_out = fb.param(f.usize_ty, o0);
+        let one = fb.op(
+            FuncBuilder::ENTRY,
+            OpKind::Const(ConstTree::Scalar {
+                bits: 1,
+                width: IntWidth::W32,
+            }),
+            f.usize_ty,
+            o0,
+        );
+
+        match case {
+            Case::FromRefRawView => {
+                let raw = fb.op(
+                    FuncBuilder::ENTRY,
+                    OpKind::RawView {
+                        root: Root::Value(p_ref),
+                        path: vec![Proj::Deref],
+                        mutable: false,
+                    },
+                    f.ptr_enum_ty,
+                    o0,
+                );
+                let _slice = fb.op(
+                    FuncBuilder::ENTRY,
+                    OpKind::SliceView { ptr: raw, len: one },
+                    f.ptr_slice_ty,
+                    o0,
+                );
+            }
+            Case::FromRefPointerCoercion => {
+                let raw = fb.op(
+                    FuncBuilder::ENTRY,
+                    OpKind::Cast {
+                        kind: CastKind::PointerCoercion,
+                        v: p_ref,
+                        from: f.ref_enum_ty,
+                        to: f.ptr_enum_ty,
+                    },
+                    f.ptr_enum_ty,
+                    o0,
+                );
+                let _slice = fb.op(
+                    FuncBuilder::ENTRY,
+                    OpKind::SliceView { ptr: raw, len: one },
+                    f.ptr_slice_ty,
+                    o0,
+                );
+            }
+            Case::FromMutRawView => {
+                let raw = fb.op(
+                    FuncBuilder::ENTRY,
+                    OpKind::RawView {
+                        root: Root::Value(p_mut_ref),
+                        path: vec![Proj::Deref],
+                        mutable: true,
+                    },
+                    f.mut_ptr_enum_ty,
+                    o0,
+                );
+                let _slice = fb.op(
+                    FuncBuilder::ENTRY,
+                    OpKind::SliceView { ptr: raw, len: one },
+                    f.mut_ptr_slice_ty,
+                    o0,
+                );
+            }
+            Case::EscapingRawView => {
+                let raw = fb.op(
+                    FuncBuilder::ENTRY,
+                    OpKind::RawView {
+                        root: Root::Value(p_ref),
+                        path: vec![Proj::Deref],
+                        mutable: false,
+                    },
+                    f.ptr_enum_ty,
+                    o0,
+                );
+                let _ = fb.op(
+                    FuncBuilder::ENTRY,
+                    OpKind::Cast {
+                        kind: CastKind::PointerExposeProvenance,
+                        v: raw,
+                        from: f.ptr_enum_ty,
+                        to: f.usize_ty,
+                    },
+                    f.usize_ty,
+                    o0,
+                );
+            }
+            Case::FromRefThenPtrEq => {
+                let raw = fb.op(
+                    FuncBuilder::ENTRY,
+                    OpKind::RawView {
+                        root: Root::Value(p_ref),
+                        path: vec![Proj::Deref],
+                        mutable: false,
+                    },
+                    f.ptr_enum_ty,
+                    o0,
+                );
+                let _slice = fb.op(
+                    FuncBuilder::ENTRY,
+                    OpKind::SliceView { ptr: raw, len: one },
+                    f.ptr_slice_ty,
+                    o0,
+                );
+                let _eq = fb.op(
+                    FuncBuilder::ENTRY,
+                    OpKind::Binary {
+                        op: BinaryOp::Eq,
+                        l: raw,
+                        r: raw,
+                        ty: f.ptr_enum_ty,
+                    },
+                    f.bool_ty,
+                    o0,
+                );
+            }
+        }
+
+        fb.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(p_out)));
+        let func = fb.finish();
+        let mut acc = BoxScanAcc::default();
+        scan_func_for_boxes(&func, &f.interns.types, &f.interns, false, &mut acc);
+        (acc, f.enum_def)
+    };
+
+    for (label, case) in [
+        ("FromRefRawView", Case::FromRefRawView),
+        ("FromRefPointerCoercion", Case::FromRefPointerCoercion),
+    ] {
+        let (acc, enum_def) = run(case);
+        assert!(
+            !acc.needs_weakmap_box.contains(&enum_def),
+            "{label}: immutable slice::from_ref must not mark indirect enum in needs_weakmap_box"
+        );
+        let fin = acc.finalize(BoxFinalizeCtx {
+            typed_heap_enabled: true,
+            raw_alloc_reach: RawAllocReach::None,
+            byte_views: ByteViewPlan::proxy_free_elide_scalar(),
+            has_fallback_fn: false,
+        });
+        assert!(
+            fin.plain_box_only,
+            "{label}: Tier A finalize must keep plain_box_only = true"
+        );
+    }
+
+    for (label, case) in [
+        ("FromMutRawView", Case::FromMutRawView),
+        ("EscapingRawView", Case::EscapingRawView),
+        ("FromRefThenPtrEq", Case::FromRefThenPtrEq),
+    ] {
+        let (acc, enum_def) = run(case);
+        assert!(
+            acc.needs_weakmap_box.contains(&enum_def),
+            "{label}: mutable, escaping, or ptr-compared raw view MUST mark needs_weakmap_box"
+        );
+        let fin = acc.finalize(BoxFinalizeCtx {
+            typed_heap_enabled: true,
+            raw_alloc_reach: RawAllocReach::None,
+            byte_views: ByteViewPlan::proxy_free_elide_scalar(),
+            has_fallback_fn: false,
+        });
+        assert!(
+            !fin.plain_box_only,
+            "{label}: Tier A finalize must fail closed (plain_box_only = false)"
+        );
+    }
+}

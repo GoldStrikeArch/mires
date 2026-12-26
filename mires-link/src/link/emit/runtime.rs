@@ -8,8 +8,8 @@ use mires_jsast::artifact::{Artifact, ArtifactKind};
 
 use crate::diag::Sink;
 use crate::item::{ItemKind, ItemMap, JsName, LinkItem, Linkage};
-use crate::jir::semantic::{BodySemantic, CallSemantic, Callee, HostPayload, Terminator};
-use crate::jir::types::{BoundaryKind, RepresentationCandidate, TypeId, TypeKind, TypeTable};
+use crate::jir::semantic::{BodySemantic, CallSemantic, Callee, HostPayload};
+use crate::jir::types::{BoundaryKind, TypeId, TypeKind, TypeTable};
 use crate::jsast;
 use crate::jslex::TokenKind;
 use crate::opts::Opts;
@@ -223,8 +223,108 @@ fn is_opaque_host_handle(table: &TypeTable, ty: TypeId) -> bool {
     check(ty) || check(table.peeled(ty))
 }
 
-fn is_box_sym_safe_host_ty(table: &TypeTable, ty: TypeId, depth: u8) -> bool {
-    if is_primitive_or_zst(table, ty) || is_opaque_host_handle(table, ty) {
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum HostTyPosition {
+    /// Argument to `#[js_extern]` or `js!{}`: `host_argument` unwraps `Option<T>` regardless of
+    /// `is_indirect`.
+    Arg,
+    /// Plain return of `#[js_extern]` or `js!{}`: `boundary_value` passes non-`&str` values
+    /// directly without wrapping into a fresh Rust aggregate.
+    PlainReturn,
+}
+
+fn is_box_sym_safe_scalar(table: &TypeTable, ty: TypeId) -> bool {
+    is_primitive_or_zst(table, ty) || table.is_primitive_enum(table.peeled(ty))
+}
+
+fn is_pinned_host_error(table: &TypeTable, ty: TypeId) -> bool {
+    is_opaque_host_handle(table, ty)
+        || table.get(ty).is_some_and(|d| {
+            !d.js.is_indirect && d.boundary() == mires_object::jir::types::PinnedBoundary::Host
+        })
+}
+
+fn option_non_zst_payload(table: &TypeTable, ty: TypeId) -> Option<Option<TypeId>> {
+    let peeled = table.peeled(ty);
+    let desc = table.get(peeled)?;
+    if desc.boundary_kind() != BoundaryKind::Option {
+        return None;
+    }
+    let TypeKind::Adt {
+        kind: mires_object::jir::types::AdtKind::Enum { variants, .. },
+        ..
+    } = &desc.kind
+    else {
+        return None;
+    };
+    if variants.len() != 2 {
+        return None;
+    }
+    let mut non_zst: Option<TypeId> = None;
+    for variant in variants {
+        for field in &variant.fields {
+            if !table.is_zst(field.ty) {
+                if non_zst.is_some() {
+                    return None;
+                }
+                non_zst = Some(field.ty);
+            }
+        }
+    }
+    Some(non_zst)
+}
+
+fn result_variant_payloads(
+    table: &TypeTable,
+    interns: &crate::jir::Interns,
+    ty: TypeId,
+) -> Option<(Option<TypeId>, TypeId)> {
+    let peeled = table.peeled(ty);
+    let desc = table.get(peeled)?;
+    if desc.boundary_kind() != BoundaryKind::Result {
+        return None;
+    }
+    let TypeKind::Adt {
+        kind: mires_object::jir::types::AdtKind::Enum { variants, .. },
+        ..
+    } = &desc.kind
+    else {
+        return None;
+    };
+    let variants = variants.as_slice();
+    if variants.len() != 2 {
+        return None;
+    }
+    let (ok_idx, err_idx) = match desc.result_ok_variant() {
+        Some(mires_object::jir::types::VariantIdx(0)) => (0usize, 1usize),
+        Some(mires_object::jir::types::VariantIdx(1)) => (1usize, 0usize),
+        _ => match (interns.str(variants[0].name), interns.str(variants[1].name)) {
+            (Some("Ok"), Some("Err")) => (0usize, 1usize),
+            (Some("Err"), Some("Ok")) => (1usize, 0usize),
+            _ => return None,
+        },
+    };
+    if variants[ok_idx].fields.len() > 1 || variants[err_idx].fields.len() != 1 {
+        return None;
+    }
+    let ok_ty = variants[ok_idx].fields.first().map(|f| f.ty);
+    let err_ty = variants[err_idx].fields.first()?.ty;
+    Some((ok_ty, err_ty))
+}
+
+fn variadic_slice_elem_ty(table: &TypeTable, ty: TypeId) -> Option<TypeId> {
+    let peeled = table.peeled(ty);
+    let TypeKind::Reference { pointee, .. } = table.get(peeled)?.kind else {
+        return None;
+    };
+    let TypeKind::Slice(elem) = table.get(table.peeled(pointee))?.kind else {
+        return None;
+    };
+    Some(elem)
+}
+
+fn is_box_sym_safe_host_ty(table: &TypeTable, ty: TypeId, pos: HostTyPosition, depth: u8) -> bool {
+    if is_box_sym_safe_scalar(table, ty) || is_opaque_host_handle(table, ty) {
         return true;
     }
     if depth >= 3 {
@@ -245,124 +345,226 @@ fn is_box_sym_safe_host_ty(table: &TypeTable, ty: TypeId, depth: u8) -> bool {
             ) || is_opaque_host_handle(table, *pointee)
         }
         TypeKind::Adt {
-            kind: mires_object::jir::types::AdtKind::Enum { variants, .. },
+            kind: mires_object::jir::types::AdtKind::Enum { .. },
             ..
-        } if !desc.js.is_indirect
-            && desc.boundary_kind() == BoundaryKind::Option
-            && variants.len() == 2 =>
+        } if desc.boundary_kind() == BoundaryKind::Option
+            && (pos == HostTyPosition::Arg || !desc.js.is_indirect) =>
         {
-            let non_zst_fields: Vec<TypeId> = variants
-                .iter()
-                .flat_map(|v| v.fields.iter().map(|f| f.ty))
-                .filter(|&fty| !table.is_zst(fty))
-                .collect();
-            non_zst_fields.len() <= 1
-                && non_zst_fields
-                    .into_iter()
-                    .all(|fty| is_box_sym_safe_host_ty(table, fty, depth + 1))
+            option_non_zst_payload(table, peeled).is_some_and(|payload| {
+                payload.is_none_or(|fty| is_box_sym_safe_host_ty(table, fty, pos, depth + 1))
+            })
         }
         _ => false,
     }
 }
 
-/// Whether a JIR call is a `Host(Block | Extern)` call whose arguments or return value could pass
-/// or receive a non-primitive Rust aggregate by identity (allowing external JS to observe an
-/// enumerable `Symbol("mires.box")` property via `{ ...obj }` or `assert.deepStrictEqual`). Pure
-/// scalar/ZST/opaque-host-handle calls (such as `RandomState` entropy, `js_getrandom_bytes`,
-/// `performance.now()`, or React/DOM `#[js_extern]` handle calls) cannot expose any boxed Rust
-/// aggregate.
+/// Whether a JIR call is a host crossing (`Host(Block | Extern | Marker)`) whose arguments or
+/// return value could pass or receive a non-primitive Rust aggregate by identity (allowing
+/// external JS to observe an enumerable `Symbol("mires.box")` property via `{ ...obj }` or
+/// `assert.deepStrictEqual`).
+///
+/// Pure scalar/ZST/opaque-host-handle calls (such as `RandomState` entropy, `js_getrandom_bytes`,
+/// `performance.now()`, React/DOM `#[js_extern]` handle calls, `#[js(nullable)]` `Option<safe>`,
+/// `#[js(fallible)]` `Result<safe, JsValue>`, `#[js(variadic)]` `&[safe]`, and representation-
+/// opaque `opaque_into_js` prop envelopes) cannot expose any boxed Rust aggregate.
 pub(crate) fn host_call_may_expose_box_sym(
     interns: Option<&crate::jir::Interns>,
     call: &mires_object::jir::semantic::Call,
 ) -> bool {
-    if !matches!(
-        call.semantic,
-        CallSemantic::Host(HostPayload::Block(_) | HostPayload::Extern(_))
-    ) {
-        return false;
-    }
-    let Some(interns) = interns else {
-        return true;
-    };
-    if is_js_getrandom_bytes_call(interns, call) {
-        return false;
-    }
-    let types = &interns.types;
-    !is_box_sym_safe_host_ty(types, call.destination.ty, 0)
-        || call
-            .arguments
-            .iter()
-            .any(|arg| !is_box_sym_safe_host_ty(types, arg.ty, 0))
-}
-
-/// Whether `ty` crossing an external JS↔Rust entry boundary is guaranteed to be a JS primitive,
-/// `undefined`, an opaque JS host handle (`JsValue`/`JsObject`/`#[js_opaque]`), or a
-/// freshly-marshaled JS string/array/null containing only safe values (never a Rust
-/// aggregate/object passed by identity that could enter `_boxes` / `_offset0_of` and have an
-/// enumerable Symbol property observed via `assert.deepStrictEqual` or `{ ...obj }`).
-fn is_box_sym_safe_boundary_ty(table: &TypeTable, ty: TypeId, is_wrapped_js_export: bool) -> bool {
-    is_box_sym_safe_boundary_ty_at(table, ty, is_wrapped_js_export, 0)
-}
-
-fn is_box_sym_safe_boundary_ty_at(
-    table: &TypeTable,
-    ty: TypeId,
-    is_wrapped_js_export: bool,
-    depth: u8,
-) -> bool {
-    if is_primitive_or_zst(table, ty) || is_opaque_host_handle(table, ty) {
-        return true;
-    }
-    if !is_wrapped_js_export || depth >= 4 {
-        return false;
-    }
-    let peeled = table.peeled(ty);
-    let Some(desc) = table.get(peeled) else {
-        return false;
-    };
-    match &desc.kind {
-        TypeKind::Reference {
-            pointee,
-            mutable: false,
-        } => matches!(
-            table.get(table.peeled(*pointee)).map(|d| &d.kind),
-            Some(TypeKind::Str)
-        ),
-        TypeKind::Adt { kind, .. } => {
-            if desc.candidate() == RepresentationCandidate::String
-                || desc.boundary_kind() == mires_object::jir::types::BoundaryKind::String
+    match &call.semantic {
+        CallSemantic::Host(HostPayload::Marker { section, .. }) => {
+            let Some(interns) = interns else {
+                return true;
+            };
+            let types = &interns.types;
+            match interns.str(*section) {
+                Some("mires.host.rawtojs") => !call.arguments.first().is_some_and(|arg| {
+                    is_box_sym_safe_scalar(types, arg.ty) || is_opaque_host_handle(types, arg.ty)
+                }),
+                Some("mires.host.rawfromjs") => {
+                    !(is_box_sym_safe_scalar(types, call.destination.ty)
+                        || is_opaque_host_handle(types, call.destination.ty))
+                }
+                // `nv_to_arr` returns `v.buf` by identity; opaque host handles cannot carry
+                // `_pbv_sym`/`_box_sym`/`_offset0_of`/`_fvs_sym`, while POD `Vec<T>` fails closed.
+                Some("mires.host.vecarr") => !call
+                    .arguments
+                    .first()
+                    .and_then(|arg| crate::analysis::heap::global_vec_elem_ty(types, arg.ty))
+                    .is_some_and(|elem| is_opaque_host_handle(types, elem)),
+                Some("mires.host.erase") => !call.arguments.first().is_some_and(|arg| {
+                    is_box_sym_safe_host_ty(types, arg.ty, HostTyPosition::Arg, 0)
+                }),
+                Some("mires.host.read") => !is_box_sym_safe_host_ty(
+                    types,
+                    call.destination.ty,
+                    HostTyPosition::PlainReturn,
+                    0,
+                ),
+                Some(
+                    "mires.host.objlit" | "mires.host.arrlit" | "mires.host.propset"
+                    | "mires.host.slotset",
+                ) => call
+                    .arguments
+                    .iter()
+                    .any(|arg| !is_box_sym_safe_host_ty(types, arg.ty, HostTyPosition::Arg, 0)),
+                _ => false,
+            }
+        }
+        CallSemantic::Host(HostPayload::Block(_)) => {
+            let Some(interns) = interns else {
+                return true;
+            };
+            let types = &interns.types;
+            !is_box_sym_safe_host_ty(types, call.destination.ty, HostTyPosition::PlainReturn, 0)
+                || call
+                    .arguments
+                    .iter()
+                    .any(|arg| !is_box_sym_safe_host_ty(types, arg.ty, HostTyPosition::Arg, 0))
+        }
+        CallSemantic::Host(HostPayload::Extern(bytes)) => {
+            let Some(interns) = interns else {
+                return true;
+            };
+            if is_js_getrandom_bytes_call(interns, call) {
+                return false;
+            }
+            let descriptor = interns
+                .bytes(*bytes)
+                .and_then(|raw| std::str::from_utf8(raw).ok())
+                .and_then(|text| crate::descriptor::Descriptor::decode(text).ok());
+            let types = &interns.types;
+            let ret_safe = match descriptor
+                .as_ref()
+                .map(crate::descriptor::Descriptor::return_kind)
             {
+                Some(crate::descriptor::ReturnKind::Nullable) => {
+                    is_box_sym_safe_host_ty(
+                        types,
+                        call.destination.ty,
+                        HostTyPosition::PlainReturn,
+                        0,
+                    ) || option_non_zst_payload(types, call.destination.ty).is_some_and(|payload| {
+                        payload.is_none_or(|inner| {
+                            is_box_sym_safe_host_ty(types, inner, HostTyPosition::PlainReturn, 1)
+                        })
+                    })
+                }
+                Some(crate::descriptor::ReturnKind::Fallible) => {
+                    is_box_sym_safe_host_ty(
+                        types,
+                        call.destination.ty,
+                        HostTyPosition::PlainReturn,
+                        0,
+                    ) || result_variant_payloads(types, interns, call.destination.ty).is_some_and(
+                        |(ok_ty, err_ty)| {
+                            ok_ty.is_none_or(|ok| {
+                                is_box_sym_safe_host_ty(types, ok, HostTyPosition::PlainReturn, 1)
+                            }) && is_pinned_host_error(types, err_ty)
+                        },
+                    )
+                }
+                Some(crate::descriptor::ReturnKind::Plain) | None => is_box_sym_safe_host_ty(
+                    types,
+                    call.destination.ty,
+                    HostTyPosition::PlainReturn,
+                    0,
+                ),
+            };
+            if !ret_safe {
                 return true;
             }
-            if let Some(elem_ty) = crate::analysis::heap::global_vec_elem_ty(table, ty) {
-                return is_box_sym_safe_boundary_ty_at(table, elem_ty, true, depth + 1);
-            }
-            if desc.boundary_kind() == mires_object::jir::types::BoundaryKind::Option {
-                if let mires_object::jir::types::AdtKind::Enum { variants, .. } = kind {
-                    if variants.len() == 2 {
-                        let non_zst_fields: Vec<TypeId> = variants
-                            .iter()
-                            .flat_map(|v| v.fields.iter().map(|f| f.ty))
-                            .filter(|&fty| !table.is_zst(fty))
-                            .collect();
-                        if non_zst_fields.len() <= 1 {
-                            return non_zst_fields.into_iter().all(|fty| {
-                                is_box_sym_safe_boundary_ty_at(table, fty, true, depth + 1)
-                            });
-                        }
+            let is_variadic = descriptor
+                .as_ref()
+                .is_some_and(crate::descriptor::Descriptor::is_variadic);
+            let last_idx = call.arguments.len().saturating_sub(1);
+            call.arguments.iter().enumerate().any(|(idx, arg)| {
+                if is_variadic && idx == last_idx {
+                    if let Some(elem_ty) = variadic_slice_elem_ty(types, arg.ty) {
+                        return !is_box_sym_safe_host_ty(types, elem_ty, HostTyPosition::Arg, 1);
                     }
                 }
-            }
-            false
+                !is_box_sym_safe_host_ty(types, arg.ty, HostTyPosition::Arg, 0)
+            })
         }
         _ => false,
     }
 }
 
+fn marshal_semantic_needs_box_sym_non_enum(
+    semantic: BodySemantic,
+    sig: &mires_object::jir::semantic::Signature,
+    interns: Option<&crate::jir::Interns>,
+) -> bool {
+    if !matches!(
+        semantic,
+        BodySemantic::JsExportOut
+            | BodySemantic::JsMarshalToJs
+            | BodySemantic::JsMarshalFromJs
+            | BodySemantic::JsCodecToJs
+            | BodySemantic::JsCodecFromJs
+    ) {
+        return false;
+    }
+    let body = crate::jir::Body::Function(mires_object::jir::semantic::FnBody {
+        item: mires_object::jir::semantic::ItemId {
+            definition: mires_object::jir::semantic::DefinitionId {
+                crate_id: 0,
+                local_hash: 0,
+            },
+            instantiation: 0,
+        },
+        signature: sig.clone(),
+        locals: Default::default(),
+        blocks: Default::default(),
+        semantic,
+    });
+    crate::link::partition::body_needs_box_sym_non_enum(Some(&body), interns)
+}
+
+fn is_json_marshal_owned_struct(interns: &crate::jir::Interns, ty: TypeId) -> bool {
+    let Some(desc) = interns.types.get(ty) else {
+        return false;
+    };
+    matches!(
+        &desc.kind,
+        TypeKind::Adt {
+            kind: mires_object::jir::types::AdtKind::Struct { name, fields, .. },
+            ..
+        } if interns.str(*name) == Some("__MiresJsonOwned") && fields.len() == 1
+    )
+}
+
+/// Whether `arg_ty` crossing an external `#[js_export]` wrapper parameter is guaranteed to be a
+/// primitive, opaque host handle, or freshly decoded Rust value (never an external JS object or
+/// zero-copy `TypedArray`/slice retained by identity in Rust storage).
+fn is_box_sym_safe_wrapped_export_arg(interns: &crate::jir::Interns, arg_ty: TypeId) -> bool {
+    if is_json_marshal_owned_struct(interns, arg_ty) {
+        return false;
+    }
+    let sig = mires_object::jir::semantic::Signature {
+        arguments: vec![arg_ty],
+        result: arg_ty,
+        abi: mires_object::jir::semantic::AbiSignature::default(),
+    };
+    !marshal_semantic_needs_box_sym_non_enum(BodySemantic::JsMarshalFromJs, &sig, Some(interns))
+}
+
+/// Whether `ret_ty` crossing an external `#[js_export]` wrapper return is guaranteed to be a
+/// primitive, opaque host handle, unwrapped `Result<safe, safe>`, or freshly marshaled JS value
+/// (never an internal Rust aggregate returned by identity).
+fn is_box_sym_safe_wrapped_export_return(interns: &crate::jir::Interns, ret_ty: TypeId) -> bool {
+    let sig = mires_object::jir::semantic::Signature {
+        arguments: vec![ret_ty],
+        result: ret_ty,
+        abi: mires_object::jir::semantic::AbiSignature::default(),
+    };
+    !marshal_semantic_needs_box_sym_non_enum(BodySemantic::JsExportOut, &sig, Some(interns))
+}
+
 /// Selects [`BoxSymMode::FastDirect`] iff the unit is an optimized single-unit bundle whose
-/// externally visible entry points cannot pass or return any Rust aggregate/reference/opaque
-/// object by identity (e.g. scalar/void/`#[js_export]` string-only entry points with no user JS
-/// imports or `marshal_to_js` / async export bridges). Falls back conservatively to
+/// externally visible entry points and marshal/host crossings cannot pass or return any Rust
+/// aggregate/reference/zero-copy slice by identity. Falls back conservatively to
 /// [`BoxSymMode::NonEnumerable`] whenever any uncertainty exists.
 #[cfg(test)]
 pub(in super::super) fn select_box_sym_mode(
@@ -389,8 +591,7 @@ pub(in super::super) fn select_box_sym_mode(
 /// [`BoxSymMode::NonEnumerable`]. When [`super::super::BoxSymPrescan::BodiesSafe`], skips per-item
 /// JIR body scanning (already aggregated across cache-hit and cache-miss partitions) while still
 /// checking non-shim `Import` items and verifying every exported, root, or `test_main` entry
-/// point's boundary signature via [`is_box_sym_safe_boundary_ty`] (failing closed if any entry
-/// lacks `fn_signature` or `interns`).
+/// point's boundary signature (failing closed if any entry lacks `fn_signature` or `interns`).
 pub(in super::super) fn select_box_sym_mode_with_prescan(
     opts: &Opts,
     total_units: usize,
@@ -421,25 +622,21 @@ pub(in super::super) fn select_box_sym_mode_with_prescan(
         }
         if !skip_body_scan {
             if let Some(body_ref) = item.jir.body_ref() {
-                if matches!(
-                    body_ref.semantic(),
-                    Some(BodySemantic::JsMarshalToJs | BodySemantic::JsExportOut)
-                ) {
-                    return BoxSymMode::NonEnumerable;
-                }
                 let interns = item.jir.interns();
-                let has_host_block_or_extern = match body_ref {
-                    crate::item::BodyRef::EvictedFn(header) => header.has_host_block_or_extern,
-                    crate::item::BodyRef::Decoded(body) => body.as_fn().is_some_and(|fn_body| {
-                        fn_body.blocks.iter().any(|block| {
-                            matches!(
-                                &block.terminator,
-                                Terminator::Call(call) if host_call_may_expose_box_sym(interns, call)
+                let body_needs_non_enum = match body_ref {
+                    crate::item::BodyRef::EvictedFn(header) => {
+                        header.has_host_block_or_extern
+                            || marshal_semantic_needs_box_sym_non_enum(
+                                header.semantic,
+                                &header.signature,
+                                interns,
                             )
-                        })
-                    }),
+                    }
+                    crate::item::BodyRef::Decoded(body) => {
+                        crate::link::partition::body_needs_box_sym_non_enum(Some(body), interns)
+                    }
                 };
-                if has_host_block_or_extern {
+                if body_needs_non_enum {
                     return BoxSymMode::NonEnumerable;
                 }
             }
@@ -501,13 +698,21 @@ pub(in super::super) fn select_box_sym_mode_with_prescan(
         if fn_sig.abi.spread.is_some() {
             return BoxSymMode::NonEnumerable;
         }
-        let types = &interns.types;
-        let all_safe = fn_sig
-            .arguments
-            .iter()
-            .copied()
-            .chain(std::iter::once(fn_sig.result))
-            .all(|ty| is_box_sym_safe_boundary_ty(types, ty, is_wrapped_js_export));
+        let all_safe = if is_wrapped_js_export {
+            fn_sig
+                .arguments
+                .iter()
+                .all(|&arg_ty| is_box_sym_safe_wrapped_export_arg(interns, arg_ty))
+                && is_box_sym_safe_wrapped_export_return(interns, fn_sig.result)
+        } else {
+            let types = &interns.types;
+            fn_sig
+                .arguments
+                .iter()
+                .copied()
+                .chain(std::iter::once(fn_sig.result))
+                .all(|ty| is_box_sym_safe_scalar(types, ty) || is_opaque_host_handle(types, ty))
+        };
         if !all_safe {
             return BoxSymMode::NonEnumerable;
         }

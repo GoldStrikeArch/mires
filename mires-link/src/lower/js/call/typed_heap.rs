@@ -3198,4 +3198,355 @@ mod tests {
             js_unfused_tracked,
         );
     }
+
+    struct RcSliceEnumFixture {
+        interns: Interns,
+        hook_sym: mires_object::jir::interns::StrId,
+        t_usize: TypeId,
+        rc_inner_def: DefinitionId,
+        ptr_side_u8: TypeId,
+        ptr_side_tag: TypeId,
+        ptr_wide_u16: TypeId,
+        ptr_wide_u32: TypeId,
+        ptr_bool: TypeId,
+    }
+
+    fn build_rc_slice_enum_fixture() -> RcSliceEnumFixture {
+        use mires_object::jir::types::{
+            AdtKind, EnumMeta, EnumTagLayout, FieldIdx, IntWidth, JsShape, NominalAbi,
+            PinnedBoundary, SpecializedEnumRepr, StructMeta, TransparentField, VariantDescriptor,
+            WireEnumRepr,
+        };
+
+        let mut interns = Interns::new();
+        let hook_sym = interns.intern_str("rc_alloc_hook");
+        let s_north = interns.intern_str("North");
+        let s_south = interns.intern_str("South");
+        let s_east = interns.intern_str("East");
+        let s_strong = interns.intern_str("strong");
+        let s_weak = interns.intern_str("weak");
+        let s_value = interns.intern_str("value");
+        let s_rc_inner = interns.intern_str("RcInner");
+
+        let align1 = std::num::NonZeroU64::new(1).expect("align 1");
+        let align2 = std::num::NonZeroU64::new(2).expect("align 2");
+        let align4 = std::num::NonZeroU64::new(4).expect("align 4");
+        let (t_usize, t_bool, t_side_u8, t_side_tag, t_wide_u16, t_wide_u32) = (
+            TypeId(1),
+            TypeId(2),
+            TypeId(3),
+            TypeId(4),
+            TypeId(5),
+            TypeId(6),
+        );
+
+        interns.types.insert(mk_desc(
+            t_usize.0,
+            TypeKind::Integer {
+                signed: false,
+                width: IntWidth::W32,
+            },
+            4,
+            false,
+        ));
+        interns
+            .types
+            .insert(mk_desc(t_bool.0, TypeKind::Bool, 1, false));
+
+        let mut add_enum = |id: TypeId, local_hash: u64, size: u64, width: IntWidth, int_tag| {
+            let mut d = mk_desc(
+                id.0,
+                TypeKind::Adt {
+                    def: DefinitionId {
+                        crate_id: 2,
+                        local_hash,
+                    },
+                    args: Vec::new(),
+                    abi: NominalAbi::Rust,
+                    boundary: PinnedBoundary::None,
+                    kind: AdtKind::Enum {
+                        variants: IndexVec::from(vec![
+                            VariantDescriptor {
+                                name: s_north,
+                                fields: IndexVec::new(),
+                                logical_discr: 0,
+                            },
+                            VariantDescriptor {
+                                name: s_south,
+                                fields: IndexVec::new(),
+                                logical_discr: 1,
+                            },
+                            VariantDescriptor {
+                                name: s_east,
+                                fields: IndexVec::new(),
+                                logical_discr: 2,
+                            },
+                        ]),
+                        tag_layout: EnumTagLayout::Direct(width),
+                        result_ok_variant: None,
+                        tag_key: None,
+                        meta: EnumMeta::default(),
+                    },
+                },
+                size,
+                false,
+            );
+            d.js.shape = JsShape::Enum(WireEnumRepr::Tag { fieldless: true });
+            interns.types.insert(d);
+            if int_tag {
+                interns
+                    .types
+                    .set_specialized_enum_repr(id, SpecializedEnumRepr::IntTag { fieldless: true });
+            }
+        };
+        add_enum(t_side_u8, 10, 1, IntWidth::W8, true);
+        add_enum(t_side_tag, 11, 1, IntWidth::W8, false);
+        add_enum(t_wide_u16, 12, 2, IntWidth::W16, true);
+        add_enum(t_wide_u32, 13, 4, IntWidth::W32, true);
+
+        let rc_inner_def = DefinitionId {
+            crate_id: 1,
+            local_hash: 700,
+        };
+        let mut next_id = 20u128;
+        let mut add_ptr = |elem_ty: TypeId, elem_align: std::num::NonZeroU64| -> TypeId {
+            let (slice_ty, inner_ty, ptr_ty) =
+                (TypeId(next_id), TypeId(next_id + 1), TypeId(next_id + 2));
+            next_id += 3;
+            let mut sl = mk_desc(slice_ty.0, TypeKind::Slice(elem_ty), 0, false);
+            sl.layout = LayoutFacts::unsized_layout(0, elem_align);
+            interns.types.insert(sl);
+
+            let mut inner = mk_desc(
+                inner_ty.0,
+                TypeKind::Adt {
+                    def: rc_inner_def,
+                    args: vec![slice_ty],
+                    abi: NominalAbi::Rust,
+                    boundary: PinnedBoundary::None,
+                    kind: AdtKind::Struct {
+                        name: s_rc_inner,
+                        fields: IndexVec::from(vec![
+                            FieldDescriptor {
+                                key: FieldKey::Name(s_strong),
+                                ty: t_usize,
+                                offset: 0,
+                            },
+                            FieldDescriptor {
+                                key: FieldKey::Name(s_weak),
+                                ty: t_usize,
+                                offset: 4,
+                            },
+                            FieldDescriptor {
+                                key: FieldKey::Name(s_value),
+                                ty: slice_ty,
+                                offset: 8,
+                            },
+                        ]),
+                        meta: StructMeta::default(),
+                    },
+                },
+                8,
+                true,
+            );
+            inner.layout = LayoutFacts::unsized_layout(8, align4);
+            inner.js.shape = JsShape::UnsizedTail(TransparentField {
+                field: FieldIdx(2),
+                ty: slice_ty,
+            });
+            interns.types.insert(inner);
+
+            let mut ptr = mk_desc(
+                ptr_ty.0,
+                TypeKind::RawPointer {
+                    pointee: inner_ty,
+                    mutable: true,
+                },
+                8,
+                false,
+            );
+            ptr.js.shape = JsShape::Pointer(PointerForm::FatTail);
+            interns.types.insert(ptr);
+            ptr_ty
+        };
+
+        let ptr_side_u8 = add_ptr(t_side_u8, align1);
+        let ptr_side_tag = add_ptr(t_side_tag, align1);
+        let ptr_wide_u16 = add_ptr(t_wide_u16, align2);
+        let ptr_wide_u32 = add_ptr(t_wide_u32, align4);
+        let ptr_bool = add_ptr(t_bool, align1);
+
+        RcSliceEnumFixture {
+            interns,
+            hook_sym,
+            t_usize,
+            rc_inner_def,
+            ptr_side_u8,
+            ptr_side_tag,
+            ptr_wide_u16,
+            ptr_wide_u32,
+            ptr_bool,
+        }
+    }
+
+    #[test]
+    fn rc_and_arc_alloc_slice_lower_fieldless_enums_and_bool() {
+        use crate::analysis::heap::{TrackedSet, TypedHeapMode};
+
+        let fx = build_rc_slice_enum_fixture();
+        let lower_alloc = |ptr_ty: TypeId, std_op: StandardOperation, heap: &HeapPlan| -> String {
+            let hook_item = mk_item(50);
+            let mut items = host::ItemIndex::new();
+            items.insert(
+                hook_item,
+                host::ItemEntry {
+                    name: "rc_alloc_hook".to_owned(),
+                    params: Some(1),
+                    result: Some(ptr_ty),
+                    arguments: vec![fx.t_usize],
+                    caller_location: false,
+                    caller_location_def: None,
+                    is_core: false,
+                    is_zst_closure_receiver: false,
+                    standard: Some(std_op),
+                },
+            );
+            let mut values: IndexVec<ValueId, ValueDef> = IndexVec::new();
+            let v_len = values.push(mk_val(fx.t_usize));
+            let v_res = values.push(mk_val(ptr_ty));
+            let func = Func {
+                item: mk_item(51),
+                sig: Signature {
+                    arguments: vec![fx.t_usize],
+                    result: ptr_ty,
+                    abi: AbiSignature {
+                        parameters: 1,
+                        ..AbiSignature::default()
+                    },
+                },
+                cells: IndexVec::new(),
+                values,
+                blocks: IndexVec::from(vec![RBlock {
+                    params: vec![v_len],
+                    plain_ops: vec![Op {
+                        result: Some(v_res),
+                        kind: OpKind::Call {
+                            callee: RCallee::Direct {
+                                item: hook_item,
+                                link_name: fx.hook_sym,
+                            },
+                            args: vec![v_len],
+                            track_caller: CallerLocation::None,
+                            semantic: CallSemantic::Standard(std_op),
+                        },
+                        origin: OriginId(0),
+                    }],
+                    term: RTerm::Return(Some(v_res)),
+                }]),
+            };
+            lower_with(&fx.interns, &func, heap, &items, NestedClone::default())
+        };
+
+        let unreg = HeapPlan::test_unregistered();
+        let js_rc_side_u8 = lower_alloc(fx.ptr_side_u8, StandardOperation::RcAllocSlice, &unreg);
+        let js_arc_side_u8 = lower_alloc(fx.ptr_side_u8, StandardOperation::ArcAllocSlice, &unreg);
+        let js_rc_side_tag = lower_alloc(fx.ptr_side_tag, StandardOperation::RcAllocSlice, &unreg);
+        let js_rc_u16 = lower_alloc(fx.ptr_wide_u16, StandardOperation::RcAllocSlice, &unreg);
+        let js_rc_u32 = lower_alloc(fx.ptr_wide_u32, StandardOperation::RcAllocSlice, &unreg);
+        let js_rc_bool = lower_alloc(fx.ptr_bool, StandardOperation::RcAllocSlice, &unreg);
+
+        assert!(
+            js_rc_side_u8.contains("new Uint8Array(") && !js_rc_side_u8.contains("rc_alloc_hook"),
+            "Rc<[Side]> (IntTag u8) must allocate Uint8Array tail under header record:\n{js_rc_side_u8}"
+        );
+        assert!(
+            js_arc_side_u8.contains("new Uint8Array(") && !js_arc_side_u8.contains("rc_alloc_hook"),
+            "Arc<[Side]> (IntTag u8) must allocate Uint8Array tail under header record:\n{js_arc_side_u8}"
+        );
+        assert!(
+            js_rc_u16.contains("new Uint16Array(") && !js_rc_u16.contains("rc_alloc_hook"),
+            "Rc<[WideU16]> must allocate Uint16Array tail:\n{js_rc_u16}"
+        );
+        assert!(
+            js_rc_u32.contains("new Uint32Array(") && !js_rc_u32.contains("rc_alloc_hook"),
+            "Rc<[WideU32]> must allocate Uint32Array tail:\n{js_rc_u32}"
+        );
+        assert!(
+            js_rc_side_tag.contains("new Array(")
+                && !js_rc_side_tag.contains("Uint8Array")
+                && !js_rc_side_tag.contains("rc_alloc_hook"),
+            "Rc<[Side]> (WireTag dev) must allocate JS Array tail:\n{js_rc_side_tag}"
+        );
+        assert!(
+            js_rc_bool.contains("new Array(")
+                && !js_rc_bool.contains("Uint8Array")
+                && !js_rc_bool.contains("rc_alloc_hook"),
+            "Rc<[bool]> must allocate JS Array tail:\n{js_rc_bool}"
+        );
+
+        let tracked = HeapPlan::test_unregistered()
+            .with_boxed_defs(TrackedSet::Exact(BTreeSet::from([fx.rc_inner_def])));
+        let js_tracked = lower_alloc(fx.ptr_side_u8, StandardOperation::RcAllocSlice, &tracked);
+        assert!(
+            js_tracked.contains("__rt.t_box_new_tracked("),
+            "tracked RcInner<[Side]> must register record in _boxes:\n{js_tracked}"
+        );
+
+        let blk_reg = HeapPlan::default().with_typed_heap_mode(TypedHeapMode::BlkRegistered);
+        let js_blk = lower_alloc(fx.ptr_side_u8, StandardOperation::RcAllocSlice, &blk_reg);
+        assert!(
+            js_blk.contains("rc_alloc_hook("),
+            "BlkRegistered must decline RcAllocSlice to retype_rc hook:\n{js_blk}"
+        );
+
+        let rc_retyped = HeapPlan::test_unregistered().with_rc_retype_reachable(true);
+        let js_retyped = lower_alloc(fx.ptr_side_u8, StandardOperation::RcAllocSlice, &rc_retyped);
+        assert!(
+            js_retyped.contains("rc_alloc_hook("),
+            "rc_retyped must decline RcAllocSlice to retype_rc hook:\n{js_retyped}"
+        );
+
+        let script = format!(
+            "'use strict';\n\
+             const assert = require('node:assert/strict');\n\
+             const allocU8 = (() => {{ {js_rc_side_u8}\n return test_fn; }})();\n\
+             const allocTag = (() => {{ {js_rc_side_tag}\n return test_fn; }})();\n\
+             const allocBool = (() => {{ {js_rc_bool}\n return test_fn; }})();\n\
+             const r1 = allocU8(3);\n\
+             assert.strictEqual(r1.$m, 3);\n\
+             const hdr1 = r1.$p.$b[r1.$p.$o];\n\
+             assert.strictEqual(hdr1.strong, 1);\n\
+             assert.strictEqual(hdr1.weak, 1);\n\
+             assert.ok(hdr1.value instanceof Uint8Array && hdr1.value.length === 3);\n\
+             hdr1.value[0] = 0; hdr1.value[1] = 1; hdr1.value[2] = 2;\n\
+             hdr1.strong += 1;\n\
+             assert.strictEqual(hdr1.strong, 2);\n\
+             assert.strictEqual(hdr1.weak, 1);\n\
+             assert.deepStrictEqual(Array.from(hdr1.value), [0, 1, 2]);\n\
+             const r2 = allocTag(2);\n\
+             const hdr2 = r2.$p.$b[r2.$p.$o];\n\
+             assert.ok(Array.isArray(hdr2.value) && hdr2.value.length === 2);\n\
+             hdr2.value[0] = 'North'; hdr2.value[1] = 'East';\n\
+             assert.strictEqual(hdr2.strong, 1);\n\
+             assert.strictEqual(hdr2.weak, 1);\n\
+             const r3 = allocBool(2);\n\
+             const hdr3 = r3.$p.$b[r3.$p.$o];\n\
+             assert.ok(Array.isArray(hdr3.value) && hdr3.value.length === 2);\n\
+             hdr3.value[0] = false; hdr3.value[1] = true;\n\
+             assert.strictEqual(hdr3.weak, 1);\n"
+        );
+        let out = std::process::Command::new("node")
+            .arg("-e")
+            .arg(&script)
+            .output()
+            .expect("node must execute");
+        assert!(
+            out.status.success(),
+            "Node Rc<[FieldlessEnum]> / Rc<[bool]> lowering test failed:\n{}\n{}\n{}\n{}",
+            String::from_utf8_lossy(&out.stderr),
+            js_rc_side_u8,
+            js_rc_side_tag,
+            js_rc_bool,
+        );
+    }
 }

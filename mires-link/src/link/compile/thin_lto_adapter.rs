@@ -528,15 +528,6 @@ fn body_ref_needs_box_sym_non_enum(
     let Some(body_ref) = body_ref else {
         return true;
     };
-    if matches!(
-        body_ref.semantic(),
-        Some(
-            mires_object::jir::semantic::BodySemantic::JsMarshalToJs
-                | mires_object::jir::semantic::BodySemantic::JsExportOut
-        )
-    ) {
-        return true;
-    }
     match body_ref {
         crate::item::BodyRef::EvictedFn(header) => header.has_host_block_or_extern,
         crate::item::BodyRef::Decoded(body) => {

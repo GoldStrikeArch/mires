@@ -7,9 +7,14 @@ use mires_jir_ssa::repr::{Func, OpKind, RCallee, RTerm};
 use mires_object::jir::interns::Interns;
 use mires_object::jir::semantic::{
     BinaryOp, Body, BodySemantic, BorrowKind, CallSemantic, CastKind, ConstTree, DropGlue,
-    GlobalReference, Terminator,
+    GlobalReference, Signature, Terminator,
 };
-use mires_object::jir::types::{AdtKind, RepresentationCandidate, TypeId, TypeKind, TypeTable};
+use mires_object::jir::types::{
+    AdtKind, AllocatorIdentity, BoundaryKind, EnumRepr, ExportFieldPolicy, FieldDescriptor,
+    FieldIdx, FieldKey, FloatWidth, PinnedBoundary, PointerForm, RepresentationCandidate,
+    SpecializedEnumRepr, TypeDescriptor, TypeId, TypeKind, TypeTable, VariantDescriptor,
+    VariantIdx, WireEnumRepr,
+};
 
 use crate::item::LinkItem;
 use crate::rt_helper::ShimHelper;
@@ -452,8 +457,1008 @@ pub(crate) fn compute_fn_body_meta_facts(
     facts
 }
 
+const DEFAULT_ENUM_TAG: &str = "TAG";
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ExportDir {
+    In,
+    Out,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum MarshalSafetyMode {
+    /// Unchecked `#[js_export]` parameter or `mires::marshal_from_js` (`InputStyle::Export`).
+    ExportIn,
+    /// `#[js_export]` / `mires::marshal_to_js` value output (`OutputStyle::Export`, `Result`
+    /// not unwrapped to throw).
+    ExportOut,
+    /// `#[derive(FromJs)]` / `marshal_from_json` (`InputStyle::JsonCodec`).
+    CodecIn,
+    /// `#[derive(ToJs)]` / `marshal_to_json` (`OutputStyle::JsonCodec`).
+    CodecOut,
+}
+
+impl MarshalSafetyMode {
+    const fn is_codec(self) -> bool {
+        matches!(self, Self::CodecIn | Self::CodecOut)
+    }
+
+    const fn dir(self) -> ExportDir {
+        match self {
+            Self::ExportIn | Self::CodecIn => ExportDir::In,
+            Self::ExportOut | Self::CodecOut => ExportDir::Out,
+        }
+    }
+}
+
+fn has_export_schema_meta(interns: &Interns, ty: TypeId) -> bool {
+    interns.export_schema(ty).is_some_and(|s| !s.is_empty())
+}
+
+fn field_schema_meta(interns: &Interns, ty: TypeId, v_idx: u32, f_idx: u32) -> ExportFieldPolicy {
+    interns
+        .export_schema(ty)
+        .and_then(|s| s.field(VariantIdx(v_idx), FieldIdx(f_idx)))
+        .copied()
+        .unwrap_or_default()
+}
+
+fn field_key_str_meta(interns: &Interns, key: FieldKey) -> Option<String> {
+    match key {
+        FieldKey::Name(id) => interns.str(id).map(str::to_owned),
+        FieldKey::Index(i) => Some(format!("_{i}")),
+        FieldKey::Transparent => None,
+    }
+}
+
+fn is_tuple_fields_meta(
+    interns: &Interns,
+    ty: TypeId,
+    v_idx: u32,
+    fields: &[FieldDescriptor],
+) -> bool {
+    if fields.is_empty() {
+        return false;
+    }
+    if fields.len() == 1 && fields[0].key == FieldKey::Transparent {
+        return field_schema_meta(interns, ty, v_idx, 0).rename().is_none();
+    }
+    fields.iter().enumerate().all(|(i, f)| {
+        field_schema_meta(interns, ty, v_idx, i as u32)
+            .rename()
+            .is_none()
+            && field_key_str_meta(interns, f.key).as_deref() == Some(format!("_{i}").as_str())
+    })
+}
+
+fn should_peel_transparent_meta(
+    interns: &Interns,
+    ty: TypeId,
+    desc: &TypeDescriptor,
+    is_json_codec: bool,
+) -> bool {
+    !(has_export_schema_meta(interns, ty)
+        || (is_json_codec
+            && matches!(
+                desc.kind,
+                TypeKind::Adt {
+                    kind: AdtKind::Struct { .. },
+                    ..
+                }
+            )))
+}
+
+fn canonical_key_for_meta(interns: &Interns, mut ty: TypeId, is_json_codec: bool) -> TypeId {
+    let table = &interns.types;
+    let mut seen = BTreeSet::new();
+    while seen.insert(ty) {
+        let Some(desc) = table.get(ty) else {
+            break;
+        };
+        if desc.boundary_kind() != BoundaryKind::None
+            || desc.boundary() == PinnedBoundary::Host
+            || desc.js.crosses_transparent_union
+        {
+            break;
+        }
+        if let TypeKind::Pattern(inner) = desc.kind {
+            ty = inner;
+            continue;
+        }
+        if let Some(transparent) = desc.js.transparent {
+            if should_peel_transparent_meta(interns, ty, desc, is_json_codec) {
+                ty = transparent.ty;
+                continue;
+            }
+        }
+        if let TypeKind::Reference {
+            pointee,
+            mutable: false,
+        } = desc.kind
+        {
+            if table.pointer_form(ty) == Some(PointerForm::Thin) {
+                ty = pointee;
+                continue;
+            }
+        }
+        break;
+    }
+    ty
+}
+
+fn is_opaque_host_handle_desc(desc: &TypeDescriptor) -> bool {
+    !desc.js.is_indirect
+        && matches!(
+            desc.boundary_kind(),
+            BoundaryKind::HostAny
+                | BoundaryKind::JsString
+                | BoundaryKind::JsObject
+                | BoundaryKind::JsArray
+                | BoundaryKind::JsUint8Array
+                | BoundaryKind::JsFn
+                | BoundaryKind::Promise
+                | BoundaryKind::TypedPromise
+                | BoundaryKind::Opaque
+                | BoundaryKind::DisposableCallback
+                | BoundaryKind::JsCallback
+        )
+}
+
+fn struct_adt_args_meta(
+    table: &TypeTable,
+    ty: TypeId,
+    expected_args: usize,
+) -> Option<(&TypeDescriptor, &[TypeId])> {
+    let desc = table.get(ty)?;
+    let TypeKind::Adt {
+        args,
+        kind: AdtKind::Struct { .. },
+        ..
+    } = &desc.kind
+    else {
+        return None;
+    };
+    (args.len() == expected_args).then_some((desc, args.as_slice()))
+}
+
+fn non_custom_vec_elem_ty(table: &TypeTable, ty: TypeId) -> Option<TypeId> {
+    let desc = table.get(ty)?;
+    if desc.boundary_kind() != BoundaryKind::Vec || desc.allocator() == AllocatorIdentity::Custom {
+        return None;
+    }
+    let TypeKind::Adt { args, .. } = &desc.kind else {
+        return None;
+    };
+    args.first().copied()
+}
+
+fn sized_non_custom_box_inner_ty(table: &TypeTable, ty: TypeId) -> Option<TypeId> {
+    let desc = table.get(ty)?;
+    if desc.boundary_kind() != BoundaryKind::Box || desc.allocator() == AllocatorIdentity::Custom {
+        return None;
+    }
+    let TypeKind::Adt { args, .. } = &desc.kind else {
+        return None;
+    };
+    let inner_ty = *args.first()?;
+    let inner_desc = table.get(inner_ty)?;
+    inner_desc.layout.is_sized().then_some(inner_ty)
+}
+
+fn map_entries_tys(table: &TypeTable, ty: TypeId) -> Option<(TypeId, TypeId)> {
+    let (desc, args) = struct_adt_args_meta(table, ty, 2)?;
+    if !matches!(
+        desc.boundary_kind(),
+        BoundaryKind::JsMapEntries | BoundaryKind::JsBTreeMapEntries
+    ) {
+        return None;
+    }
+    let transparent = desc.js.transparent?;
+    non_custom_vec_elem_ty(table, transparent.ty)?;
+    Some((args[0], args[1]))
+}
+
+fn set_entries_elem_ty(table: &TypeTable, ty: TypeId) -> Option<TypeId> {
+    let (desc, _) = struct_adt_args_meta(table, ty, 1)?;
+    if !matches!(
+        desc.boundary_kind(),
+        BoundaryKind::JsSetEntries | BoundaryKind::JsBTreeSetEntries
+    ) {
+        return None;
+    }
+    let transparent = desc.js.transparent?;
+    non_custom_vec_elem_ty(table, transparent.ty)
+}
+
+fn host_hashmap_tys(table: &TypeTable, ty: TypeId) -> Option<(TypeId, TypeId)> {
+    let (desc, args) = struct_adt_args_meta(table, ty, 2)?;
+    (desc.boundary_kind() == BoundaryKind::HostHashMap).then_some((args[0], args[1]))
+}
+
+fn host_hashset_elem_ty(table: &TypeTable, ty: TypeId) -> Option<TypeId> {
+    let (desc, args) = struct_adt_args_meta(table, ty, 1)?;
+    (desc.boundary_kind() == BoundaryKind::HostHashSet).then_some(args[0])
+}
+
+fn find_field_by_name_meta<'a>(
+    interns: &Interns,
+    fields: &'a [FieldDescriptor],
+    name: &str,
+) -> Option<&'a FieldDescriptor> {
+    fields
+        .iter()
+        .find(|f| field_key_str_meta(interns, f.key).as_deref() == Some(name))
+}
+
+fn std_hashmap_tys(interns: &Interns, ty: TypeId) -> Option<(TypeId, TypeId)> {
+    let table = &interns.types;
+    let peeled = table.peeled(ty);
+    if table.get(peeled)?.boundary_kind() != BoundaryKind::StdHashMap {
+        return None;
+    }
+    let fields = table.struct_fields(peeled)?;
+    let keys = find_field_by_name_meta(interns, fields, "keys")?;
+    let vals = find_field_by_name_meta(interns, fields, "vals")?;
+    find_field_by_name_meta(interns, fields, "ctrl")?;
+    find_field_by_name_meta(interns, fields, "tombstones")?;
+    let key_ty = non_custom_vec_elem_ty(table, keys.ty)?;
+    let val_ty = non_custom_vec_elem_ty(table, vals.ty)?;
+    Some((key_ty, val_ty))
+}
+
+fn std_hashset_elem_ty(interns: &Interns, ty: TypeId) -> Option<TypeId> {
+    let table = &interns.types;
+    let peeled = table.peeled(ty);
+    if table.get(peeled)?.boundary_kind() != BoundaryKind::StdHashSet {
+        return None;
+    }
+    let fields = table.struct_fields(peeled)?;
+    let map_field = find_field_by_name_meta(interns, fields, "map")
+        .or_else(|| fields.iter().find(|f| !table.is_zst(f.ty)))?;
+    std_hashmap_tys(interns, map_field.ty).map(|(key_ty, _)| key_ty)
+}
+
+fn option_inner_ty(interns: &Interns, ty: TypeId) -> Option<TypeId> {
+    let table = &interns.types;
+    let peeled = table.peeled(ty);
+    let desc = table.get(peeled)?;
+    if desc.boundary_kind() != BoundaryKind::Option {
+        return None;
+    }
+    let TypeKind::Adt {
+        kind: AdtKind::Enum { variants, .. },
+        ..
+    } = &desc.kind
+    else {
+        return None;
+    };
+    if variants.len() != 2 || table.enum_repr(peeled).is_none() {
+        return None;
+    }
+    let mut saw_none = false;
+    let mut some_ty = None;
+    for variant in variants {
+        match interns.str(variant.name) {
+            Some("None") if variant.fields.is_empty() => saw_none = true,
+            Some("Some") if variant.fields.len() == 1 => {
+                some_ty = Some(variant.fields[FieldIdx(0)].ty);
+            }
+            _ => return None,
+        }
+    }
+    saw_none.then_some(some_ty?)
+}
+
+fn result_ok_err_tys(interns: &Interns, ty: TypeId) -> Option<(TypeId, TypeId)> {
+    let table = &interns.types;
+    let peeled = table.peeled(ty);
+    let desc = table.get(peeled)?;
+    if desc.boundary_kind() != BoundaryKind::Result {
+        return None;
+    }
+    let TypeKind::Adt {
+        kind: AdtKind::Enum { variants, .. },
+        ..
+    } = &desc.kind
+    else {
+        return None;
+    };
+    if variants.len() != 2 || table.enum_repr(peeled).is_none() {
+        return None;
+    }
+    let (ok_idx, err_idx) = match desc.result_ok_variant() {
+        Some(VariantIdx(0)) => (0usize, 1usize),
+        Some(VariantIdx(1)) => (1usize, 0usize),
+        _ => match (
+            interns.str(variants[VariantIdx(0)].name),
+            interns.str(variants[VariantIdx(1)].name),
+        ) {
+            (Some("Ok"), Some("Err")) => (0usize, 1usize),
+            (Some("Err"), Some("Ok")) => (1usize, 0usize),
+            _ => return None,
+        },
+    };
+    let ok_ty = variants[VariantIdx(ok_idx as u32)].fields.first()?.ty;
+    let err_ty = variants[VariantIdx(err_idx as u32)].fields.first()?.ty;
+    Some((ok_ty, err_ty))
+}
+
+fn custom_tag_key<'a>(interns: &'a Interns, desc: &TypeDescriptor) -> Option<&'a str> {
+    desc.tag_key()
+        .and_then(|id| interns.str(id))
+        .filter(|tag| !tag.is_empty())
+}
+
+fn niche_payload_ty(variants: &[VariantDescriptor], repr: EnumRepr) -> Option<TypeId> {
+    let (_, some_variant, some_field) = repr.niche_variants()?;
+    variants
+        .get(some_variant.as_usize())
+        .and_then(|v| v.fields.get(some_field))
+        .map(|f| f.ty)
+}
+
+/// Conservative least-fixed-point mirror of `export_boundary::classify::needs_conversion` for
+/// unchecked `Export` style (`InputStyle::Export` / `OutputStyle::Export`).
+///
+/// Returns `true` only when `export_boundary` is guaranteed to emit a non-identity conversion for
+/// `ty` (constructing a fresh outer JS/Rust container for aggregates instead of passing by
+/// identity).
+fn ty_converts_export(
+    interns: &Interns,
+    ty: TypeId,
+    dir: ExportDir,
+    visited: &mut BTreeSet<TypeId>,
+) -> bool {
+    let table = &interns.types;
+    if table.is_zst(ty) {
+        return false;
+    }
+    let key_ty = canonical_key_for_meta(interns, ty, false);
+    if table.is_zst(key_ty) || !visited.insert(key_ty) {
+        return false;
+    }
+    let Some(desc) = table.get(key_ty) else {
+        return false;
+    };
+    match desc.boundary_kind() {
+        BoundaryKind::JsMapEntries | BoundaryKind::JsBTreeMapEntries => {
+            return map_entries_tys(table, key_ty).is_some();
+        }
+        BoundaryKind::JsSetEntries | BoundaryKind::JsBTreeSetEntries => {
+            return set_entries_elem_ty(table, key_ty).is_some();
+        }
+        BoundaryKind::HostHashMap => return host_hashmap_tys(table, key_ty).is_some(),
+        BoundaryKind::HostHashSet => return host_hashset_elem_ty(table, key_ty).is_some(),
+        BoundaryKind::StdHashMap => {
+            return dir == ExportDir::Out && std_hashmap_tys(interns, key_ty).is_some();
+        }
+        BoundaryKind::StdHashSet => {
+            return dir == ExportDir::Out && std_hashset_elem_ty(interns, key_ty).is_some();
+        }
+        BoundaryKind::String => return true,
+        BoundaryKind::Vec => return non_custom_vec_elem_ty(table, key_ty).is_some(),
+        BoundaryKind::Box => return sized_non_custom_box_inner_ty(table, key_ty).is_some(),
+        BoundaryKind::Option => return option_inner_ty(interns, key_ty).is_some(),
+        BoundaryKind::JsString
+        | BoundaryKind::JsObject
+        | BoundaryKind::JsArray
+        | BoundaryKind::JsUint8Array
+        | BoundaryKind::JsFn
+        | BoundaryKind::DisposableCallback
+        | BoundaryKind::JsCallback
+        | BoundaryKind::BTreeMap
+        | BoundaryKind::BTreeSet
+        | BoundaryKind::HostAny
+        | BoundaryKind::Promise
+        | BoundaryKind::TypedPromise
+        | BoundaryKind::Opaque
+        | BoundaryKind::HostBox => return false,
+        BoundaryKind::None | BoundaryKind::Result => {}
+    }
+    if desc.boundary() == PinnedBoundary::Host || desc.js.crosses_transparent_union {
+        return false;
+    }
+    match &desc.kind {
+        TypeKind::Char => true,
+        TypeKind::Float(FloatWidth::F32) => dir == ExportDir::In,
+        TypeKind::Reference {
+            pointee,
+            mutable: false,
+        } => match table.pointer_form(key_ty) {
+            Some(PointerForm::Str) => true,
+            Some(PointerForm::FatSlice) => {
+                matches!(
+                    table.get(table.peeled(*pointee)).map(|d| &d.kind),
+                    Some(TypeKind::Slice(_))
+                )
+            }
+            _ => false,
+        },
+        TypeKind::Tuple(elems) => {
+            !elems.is_empty()
+                && elems
+                    .iter()
+                    .any(|&e| ty_converts_export(interns, e, dir, visited))
+        }
+        TypeKind::Array { element, .. } => {
+            dir == ExportDir::Out || ty_converts_export(interns, *element, dir, visited)
+        }
+        TypeKind::Adt {
+            kind: AdtKind::Struct { fields, .. },
+            ..
+        } => {
+            !fields.is_empty()
+                && (has_export_schema_meta(interns, key_ty)
+                    || is_tuple_fields_meta(interns, key_ty, 0, fields.as_slice())
+                    || fields.iter().enumerate().any(|(idx, f)| {
+                        !field_schema_meta(interns, key_ty, 0, idx as u32).is_omit()
+                            && ty_converts_export(interns, f.ty, dir, visited)
+                    }))
+        }
+        TypeKind::Adt {
+            kind: AdtKind::Enum { variants, .. },
+            ..
+        } => match table.enum_repr(key_ty) {
+            Some(
+                EnumRepr::Wire(WireEnumRepr::Number { .. } | WireEnumRepr::Tag { fieldless: true })
+                | EnumRepr::Specialized(SpecializedEnumRepr::IntTag { fieldless: true }),
+            ) => has_export_schema_meta(interns, key_ty) || custom_tag_key(interns, desc).is_some(),
+            Some(
+                repr @ EnumRepr::Specialized(
+                    SpecializedEnumRepr::NullNiche { .. }
+                    | SpecializedEnumRepr::SentinelNiche { .. }
+                    | SpecializedEnumRepr::ZeroNicheU32 { .. },
+                ),
+            ) => {
+                has_export_schema_meta(interns, key_ty)
+                    || custom_tag_key(interns, desc).is_some()
+                    || niche_payload_ty(variants.as_slice(), repr)
+                        .is_some_and(|p| ty_converts_export(interns, p, dir, visited))
+            }
+            Some(
+                EnumRepr::Wire(WireEnumRepr::Tag { fieldless: false })
+                | EnumRepr::Specialized(SpecializedEnumRepr::IntTag { fieldless: false }),
+            ) => {
+                has_export_schema_meta(interns, key_ty)
+                    || custom_tag_key(interns, desc).is_some_and(|t| t != DEFAULT_ENUM_TAG)
+                    || variants.iter().enumerate().any(|(v_idx, v)| {
+                        v.fields.iter().enumerate().any(|(f_idx, f)| {
+                            !field_schema_meta(interns, key_ty, v_idx as u32, f_idx as u32)
+                                .is_omit()
+                                && ty_converts_export(interns, f.ty, dir, visited)
+                        })
+                    })
+            }
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+fn push_non_omitted_fields(
+    interns: &Interns,
+    ty: TypeId,
+    v_idx: u32,
+    fields: &[FieldDescriptor],
+    worklist: &mut Vec<TypeId>,
+) {
+    for (f_idx, field) in fields.iter().enumerate() {
+        if !field_schema_meta(interns, ty, v_idx, f_idx as u32).is_omit() {
+            worklist.push(field.ty);
+        }
+    }
+}
+
+fn check_marshal_boundary_kind(
+    interns: &Interns,
+    key_ty: TypeId,
+    desc: &TypeDescriptor,
+    dir: ExportDir,
+    worklist: &mut Vec<TypeId>,
+) -> Option<bool> {
+    let table = &interns.types;
+    match desc.boundary_kind() {
+        BoundaryKind::JsMapEntries | BoundaryKind::JsBTreeMapEntries => {
+            let Some((k, v)) = map_entries_tys(table, key_ty) else {
+                return Some(false);
+            };
+            worklist.push(k);
+            worklist.push(v);
+            Some(true)
+        }
+        BoundaryKind::JsSetEntries | BoundaryKind::JsBTreeSetEntries => {
+            let Some(e) = set_entries_elem_ty(table, key_ty) else {
+                return Some(false);
+            };
+            worklist.push(e);
+            Some(true)
+        }
+        BoundaryKind::HostHashMap => {
+            let Some((k, v)) = host_hashmap_tys(table, key_ty) else {
+                return Some(false);
+            };
+            worklist.push(k);
+            worklist.push(v);
+            Some(true)
+        }
+        BoundaryKind::HostHashSet => {
+            let Some(e) = host_hashset_elem_ty(table, key_ty) else {
+                return Some(false);
+            };
+            worklist.push(e);
+            Some(true)
+        }
+        BoundaryKind::StdHashMap => {
+            if dir != ExportDir::Out {
+                return Some(false);
+            }
+            let Some((k, v)) = std_hashmap_tys(interns, key_ty) else {
+                return Some(false);
+            };
+            worklist.push(k);
+            worklist.push(v);
+            Some(true)
+        }
+        BoundaryKind::StdHashSet => {
+            if dir != ExportDir::Out {
+                return Some(false);
+            }
+            let Some(e) = std_hashset_elem_ty(interns, key_ty) else {
+                return Some(false);
+            };
+            worklist.push(e);
+            Some(true)
+        }
+        BoundaryKind::String => Some(true),
+        BoundaryKind::Vec => {
+            let Some(elem) = non_custom_vec_elem_ty(table, key_ty) else {
+                return Some(false);
+            };
+            worklist.push(elem);
+            Some(true)
+        }
+        BoundaryKind::Box => {
+            let Some(inner) = sized_non_custom_box_inner_ty(table, key_ty) else {
+                return Some(false);
+            };
+            worklist.push(inner);
+            Some(true)
+        }
+        BoundaryKind::Option => {
+            let Some(inner) = option_inner_ty(interns, key_ty) else {
+                return Some(false);
+            };
+            worklist.push(inner);
+            Some(true)
+        }
+        BoundaryKind::HostAny
+        | BoundaryKind::JsString
+        | BoundaryKind::JsObject
+        | BoundaryKind::JsArray
+        | BoundaryKind::JsUint8Array
+        | BoundaryKind::JsFn
+        | BoundaryKind::Promise
+        | BoundaryKind::TypedPromise
+        | BoundaryKind::Opaque
+        | BoundaryKind::DisposableCallback
+        | BoundaryKind::JsCallback => Some(is_opaque_host_handle_desc(desc)),
+        BoundaryKind::HostBox | BoundaryKind::BTreeMap | BoundaryKind::BTreeSet => Some(false),
+        BoundaryKind::None | BoundaryKind::Result => None,
+    }
+}
+
+fn check_marshal_enum(
+    interns: &Interns,
+    key_ty: TypeId,
+    desc: &TypeDescriptor,
+    variants: &[VariantDescriptor],
+    mode: MarshalSafetyMode,
+    worklist: &mut Vec<TypeId>,
+) -> bool {
+    let table = &interns.types;
+    let repr = table.enum_repr(key_ty);
+    if matches!(repr, Some(EnumRepr::Wire(WireEnumRepr::State))) {
+        return false;
+    }
+    if mode.is_codec() {
+        if variants.is_empty()
+            || (variants.len() > 1 && repr.is_none())
+            || matches!(
+                repr,
+                Some(EnumRepr::Specialized(
+                    SpecializedEnumRepr::ErrBox { .. } | SpecializedEnumRepr::TypeofUnion(_)
+                ))
+            )
+        {
+            return false;
+        }
+        for (v_idx, variant) in variants.iter().enumerate() {
+            push_non_omitted_fields(
+                interns,
+                key_ty,
+                v_idx as u32,
+                variant.fields.as_slice(),
+                worklist,
+            );
+        }
+        return true;
+    }
+    let Some(repr) = repr else {
+        return false;
+    };
+    match repr {
+        EnumRepr::Wire(WireEnumRepr::Number { .. } | WireEnumRepr::Tag { fieldless: true })
+        | EnumRepr::Specialized(SpecializedEnumRepr::IntTag { fieldless: true }) => true,
+        EnumRepr::Specialized(
+            SpecializedEnumRepr::NullNiche { .. }
+            | SpecializedEnumRepr::SentinelNiche { .. }
+            | SpecializedEnumRepr::ZeroNicheU32 { .. },
+        ) => {
+            if has_export_schema_meta(interns, key_ty) || custom_tag_key(interns, desc).is_some() {
+                if variants.is_empty() {
+                    return false;
+                }
+                for (v_idx, variant) in variants.iter().enumerate() {
+                    push_non_omitted_fields(
+                        interns,
+                        key_ty,
+                        v_idx as u32,
+                        variant.fields.as_slice(),
+                        worklist,
+                    );
+                }
+            } else {
+                let Some(payload) = niche_payload_ty(variants, repr) else {
+                    return false;
+                };
+                worklist.push(payload);
+            }
+            true
+        }
+        EnumRepr::Wire(WireEnumRepr::Tag { fieldless: false })
+        | EnumRepr::Specialized(SpecializedEnumRepr::IntTag { fieldless: false }) => {
+            if variants.is_empty() {
+                return false;
+            }
+            let dir = mode.dir();
+            let converts_all_variants = has_export_schema_meta(interns, key_ty)
+                || custom_tag_key(interns, desc).is_some_and(|tag| tag != DEFAULT_ENUM_TAG);
+            if !converts_all_variants {
+                // Default `"TAG"` without ExportSchema skips non-converting variants
+                // in `enum_tagged_convert` and returns the Rust object by identity.
+                let every_variant_converts = variants.iter().enumerate().all(|(v_idx, v)| {
+                    v.fields.iter().enumerate().any(|(f_idx, f)| {
+                        !field_schema_meta(interns, key_ty, v_idx as u32, f_idx as u32).is_omit()
+                            && ty_converts_export(interns, f.ty, dir, &mut BTreeSet::new())
+                    })
+                });
+                if !every_variant_converts {
+                    return false;
+                }
+            }
+            for (v_idx, variant) in variants.iter().enumerate() {
+                push_non_omitted_fields(
+                    interns,
+                    key_ty,
+                    v_idx as u32,
+                    variant.fields.as_slice(),
+                    worklist,
+                );
+            }
+            true
+        }
+        EnumRepr::Wire(WireEnumRepr::State)
+        | EnumRepr::Specialized(
+            SpecializedEnumRepr::ErrBox { .. }
+            | SpecializedEnumRepr::TypeofUnion(_)
+            | SpecializedEnumRepr::TaggedInt(_),
+        ) => false,
+    }
+}
+
+/// Iterative worklist proof that marshaling `root_ty` under `mode` never exposes an internal Rust
+/// aggregate by identity (on `Out`) and never stores an external JS object/array/TypedArray by
+/// identity into Rust storage that could enter `_boxes`, `_offset0_of`, `_fvs_sym`, or `_pbv_sym`
+/// (on `In`). Fails closed on every identity-passed aggregate, zero-copy slice input, `HostBox`,
+/// custom-allocator container, or unrecognized shape.
+fn is_box_sym_safe_marshal_ty(interns: &Interns, root_ty: TypeId, mode: MarshalSafetyMode) -> bool {
+    let table = &interns.types;
+    let is_codec = mode.is_codec();
+    let dir = mode.dir();
+    let mut visited = BTreeSet::new();
+    let mut worklist = vec![root_ty];
+
+    while let Some(ty) = worklist.pop() {
+        if table.is_zst(ty) {
+            continue;
+        }
+        let key_ty = canonical_key_for_meta(interns, ty, is_codec);
+        if table.is_zst(key_ty) {
+            continue;
+        }
+        if !visited.insert(key_ty) {
+            continue;
+        }
+        let Some(desc) = table.get(key_ty) else {
+            return false;
+        };
+
+        if let Some(handled) =
+            check_marshal_boundary_kind(interns, key_ty, desc, dir, &mut worklist)
+        {
+            if !handled {
+                return false;
+            }
+            continue;
+        }
+
+        if desc.boundary() == PinnedBoundary::Host || desc.js.crosses_transparent_union {
+            return false;
+        }
+
+        match &desc.kind {
+            TypeKind::Bool
+            | TypeKind::Char
+            | TypeKind::Integer { .. }
+            | TypeKind::Float(_)
+            | TypeKind::Never => {}
+            TypeKind::Reference {
+                pointee,
+                mutable: false,
+            } => match table.pointer_form(key_ty) {
+                Some(PointerForm::Str) => {}
+                Some(PointerForm::FatSlice) => {
+                    // Incoming `&[T]` is zero-copy over caller TypedArrays/Arrays (`emit_in.rs`),
+                    // so fail closed on `In`; outgoing `&[T]` always allocates a fresh Array/Uint8Array.
+                    if dir != ExportDir::Out {
+                        return false;
+                    }
+                    let Some(TypeKind::Slice(elem)) =
+                        table.get(table.peeled(*pointee)).map(|d| &d.kind)
+                    else {
+                        return false;
+                    };
+                    worklist.push(*elem);
+                }
+                _ => return false,
+            },
+            TypeKind::Tuple(elems) => {
+                if elems.is_empty() {
+                    continue;
+                }
+                if !is_codec && !ty_converts_export(interns, key_ty, dir, &mut BTreeSet::new()) {
+                    return false;
+                }
+                worklist.extend(elems.iter().copied());
+            }
+            TypeKind::Array { element, length } => {
+                if *length == 0 || table.is_zst(*element) {
+                    continue;
+                }
+                if mode == MarshalSafetyMode::ExportIn
+                    && !ty_converts_export(interns, *element, ExportDir::In, &mut BTreeSet::new())
+                {
+                    return false;
+                }
+                worklist.push(*element);
+            }
+            TypeKind::Adt {
+                kind: AdtKind::Struct { fields, .. },
+                ..
+            } => {
+                if fields.is_empty() {
+                    // Non-ZST fieldless struct under Export style classifies as Identity.
+                    if !is_codec {
+                        return false;
+                    }
+                    continue;
+                }
+                if !is_codec && !ty_converts_export(interns, key_ty, dir, &mut BTreeSet::new()) {
+                    return false;
+                }
+                push_non_omitted_fields(interns, key_ty, 0, fields.as_slice(), &mut worklist);
+            }
+            TypeKind::Adt {
+                kind: AdtKind::Enum { variants, .. },
+                ..
+            } => {
+                if !check_marshal_enum(
+                    interns,
+                    key_ty,
+                    desc,
+                    variants.as_slice(),
+                    mode,
+                    &mut worklist,
+                ) {
+                    return false;
+                }
+            }
+            _ => return false,
+        }
+    }
+
+    true
+}
+
+fn is_box_sym_safe_export_return(interns: &Interns, ret_ty: TypeId) -> bool {
+    if interns.types.is_zst(ret_ty) {
+        return true;
+    }
+    if let Some((ok_ty, err_ty)) = result_ok_err_tys(interns, ret_ty) {
+        return is_box_sym_safe_marshal_ty(interns, ok_ty, MarshalSafetyMode::ExportOut)
+            && is_box_sym_safe_marshal_ty(interns, err_ty, MarshalSafetyMode::ExportOut);
+    }
+    is_box_sym_safe_marshal_ty(interns, ret_ty, MarshalSafetyMode::ExportOut)
+}
+
+fn unwrap_json_marshal_ref_ty(interns: &Interns, value_ty: TypeId) -> Option<TypeId> {
+    let table = &interns.types;
+    let ref_desc = table.get(value_ty)?;
+    let TypeKind::Reference {
+        pointee,
+        mutable: false,
+    } = ref_desc.kind
+    else {
+        return None;
+    };
+    if !matches!(
+        table.pointer_form(value_ty),
+        Some(PointerForm::Slot | PointerForm::Thin)
+    ) {
+        return None;
+    }
+    let pointee_desc = table.get(pointee)?;
+    let TypeKind::Adt {
+        kind: AdtKind::Struct { name, fields, .. },
+        ..
+    } = &pointee_desc.kind
+    else {
+        return None;
+    };
+    if interns.str(*name) != Some("__MiresJsonRef") || fields.len() != 1 {
+        return None;
+    }
+    Some(fields[FieldIdx(0)].ty)
+}
+
+fn unwrap_json_marshal_owned_ty(interns: &Interns, ret_ty: TypeId) -> Option<TypeId> {
+    let desc = interns.types.get(ret_ty)?;
+    let TypeKind::Adt {
+        kind: AdtKind::Struct { name, fields, .. },
+        ..
+    } = &desc.kind
+    else {
+        return None;
+    };
+    if interns.str(*name) != Some("__MiresJsonOwned") || fields.len() != 1 {
+        return None;
+    }
+    Some(fields[FieldIdx(0)].ty)
+}
+
+fn unwrap_shared_ref_for_marshal_ty(
+    interns: &Interns,
+    value_ty: TypeId,
+    is_json_codec: bool,
+) -> Option<TypeId> {
+    let table = &interns.types;
+    let mut ty = value_ty;
+    let mut seen = BTreeSet::new();
+    while seen.insert(ty) {
+        if !is_json_codec && table.is_zst(ty) {
+            return None;
+        }
+        let Some(desc) = table.get(ty) else {
+            break;
+        };
+        if desc.boundary_kind() != BoundaryKind::None
+            || desc.boundary() == PinnedBoundary::Host
+            || desc.js.crosses_transparent_union
+        {
+            break;
+        }
+        if let TypeKind::Pattern(inner) = desc.kind {
+            ty = inner;
+            continue;
+        }
+        if let Some(transparent) = desc.js.transparent {
+            if should_peel_transparent_meta(interns, ty, desc, is_json_codec) {
+                ty = transparent.ty;
+                continue;
+            }
+        }
+        let TypeKind::Reference {
+            pointee,
+            mutable: false,
+        } = desc.kind
+        else {
+            break;
+        };
+        if !matches!(
+            table.pointer_form(ty),
+            Some(PointerForm::Slot | PointerForm::Thin)
+        ) {
+            break;
+        }
+        if table.is_zst(pointee) {
+            if is_json_codec {
+                ty = pointee;
+                break;
+            }
+            return None;
+        }
+        ty = pointee;
+    }
+    if !is_json_codec && table.is_zst(ty) {
+        return None;
+    }
+    Some(ty)
+}
+
+fn marshal_body_needs_box_sym_non_enum(
+    semantic: BodySemantic,
+    sig: &Signature,
+    interns: Option<&Interns>,
+) -> bool {
+    match semantic {
+        BodySemantic::JsExportOut => {
+            let (Some(interns), Some(&value_ty)) = (interns, sig.arguments.first()) else {
+                return true;
+            };
+            !is_box_sym_safe_export_return(interns, value_ty)
+        }
+        BodySemantic::JsMarshalToJs => {
+            let (Some(interns), Some(&value_ty)) = (interns, sig.arguments.first()) else {
+                return true;
+            };
+            if let Some(inner_ref_ty) = unwrap_json_marshal_ref_ty(interns, value_ty) {
+                let Some(target_ty) = unwrap_shared_ref_for_marshal_ty(interns, inner_ref_ty, true)
+                else {
+                    return false;
+                };
+                !is_box_sym_safe_marshal_ty(interns, target_ty, MarshalSafetyMode::CodecOut)
+            } else {
+                let Some(target_ty) = unwrap_shared_ref_for_marshal_ty(interns, value_ty, false)
+                else {
+                    return false;
+                };
+                !is_box_sym_safe_marshal_ty(interns, target_ty, MarshalSafetyMode::ExportOut)
+            }
+        }
+        BodySemantic::JsMarshalFromJs => {
+            let Some(interns) = interns else {
+                return true;
+            };
+            if let Some(inner_ty) = unwrap_json_marshal_owned_ty(interns, sig.result) {
+                !is_box_sym_safe_marshal_ty(interns, inner_ty, MarshalSafetyMode::CodecIn)
+            } else {
+                !is_box_sym_safe_marshal_ty(interns, sig.result, MarshalSafetyMode::ExportIn)
+            }
+        }
+        BodySemantic::JsCodecToJs => {
+            let (Some(interns), Some(&value_ty)) = (interns, sig.arguments.first()) else {
+                return true;
+            };
+            let Some(target_ty) = unwrap_shared_ref_for_marshal_ty(interns, value_ty, true) else {
+                return false;
+            };
+            !is_box_sym_safe_marshal_ty(interns, target_ty, MarshalSafetyMode::CodecOut)
+        }
+        BodySemantic::JsCodecFromJs => {
+            let Some(interns) = interns else {
+                return true;
+            };
+            let Some((ok_ty, _)) = result_ok_err_tys(interns, sig.result) else {
+                return true;
+            };
+            !is_box_sym_safe_marshal_ty(interns, ok_ty, MarshalSafetyMode::CodecIn)
+        }
+        _ => false,
+    }
+}
+
 /// Whether `body` forces [`crate::runtime_emit::BoxSymMode::NonEnumerable`] (mirrors
-/// `link/emit.rs::select_box_sym_mode`).
+/// `link/emit/runtime.rs::select_box_sym_mode_with_prescan`).
 pub(crate) fn body_needs_box_sym_non_enum(
     body: Option<&Body>,
     interns: Option<&crate::jir::Interns>,
@@ -461,19 +1466,17 @@ pub(crate) fn body_needs_box_sym_non_enum(
     let Some(body) = body else {
         return false;
     };
-    if matches!(
-        body.semantic(),
-        Some(BodySemantic::JsMarshalToJs | BodySemantic::JsExportOut)
-    ) {
+    let Some(fn_body) = body.as_fn() else {
+        return false;
+    };
+    if marshal_body_needs_box_sym_non_enum(fn_body.semantic, &fn_body.signature, interns) {
         return true;
     }
-    body.as_fn().is_some_and(|fn_body| {
-        fn_body.blocks.iter().any(|block| {
-            matches!(
-                &block.terminator,
-                Terminator::Call(call)
-                    if crate::link::emit::host_call_may_expose_box_sym(interns, call)
-            )
-        })
+    fn_body.blocks.iter().any(|block| {
+        matches!(
+            &block.terminator,
+            Terminator::Call(call)
+                if crate::link::emit::host_call_may_expose_box_sym(interns, call)
+        )
     })
 }

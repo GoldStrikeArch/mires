@@ -91,11 +91,21 @@ impl JsCx<'_> {
         let peeled = table.peeled(elem_ty);
         if !self.plans.byte_views.proxy_free()
             || !value::is_slot_pointee(table, peeled)
+            || table.crosses_transparent_union(elem_ty)
             || matches!(value::kind(table, peeled), Some(TypeKind::Array { .. }))
+            || self.soa_layout(elem_ty).is_some()
+            || self.pod_flat_layout(peeled).is_some()
+            || self.flat_array_shape(elem_ty).is_some()
         {
             return None;
         }
-        if table.is_indirect(peeled) && !self.can_inline_copy_one(elem_ty) {
+        // Tracked indirect elements (`_boxes` live) cannot swap raw JS array slots directly
+        // across disjoint ranges because `__rt.sync_boxes` only tracks single-slice permutations;
+        // fail closed to element-wise `core::ptr::swap_nonoverlapping`.
+        if table.is_indirect(peeled)
+            && (!self.can_inline_copy_one(elem_ty)
+                || self.heap().ty_needs_box_tracking(table, elem_ty))
+        {
             return None;
         }
         Some(false)
@@ -286,6 +296,12 @@ impl JsCx<'_> {
         let [x_v, y_v, n_v] = args else {
             return Ok(None);
         };
+        if self.func.values[*x_v].carrier != Carrier::Baseline
+            || self.func.values[*y_v].carrier != Carrier::Baseline
+            || self.interns.contains_str("__proto__")
+        {
+            return Ok(None);
+        }
         let table = self.table;
         let (
             Some(TypeKind::RawPointer {
@@ -303,16 +319,19 @@ impl JsCx<'_> {
         else {
             return Ok(None);
         };
-        if table.peeled(*elem_x) != table.peeled(*elem_y) {
+        if table.peeled(*elem_x) != table.peeled(*elem_y)
+            || table.crosses_transparent_union(*elem_x)
+            || table.crosses_transparent_union(*elem_y)
+        {
             return Ok(None);
         }
         let Some(is_zst) = self.slice_reverse_elem_is_zst(*elem_x) else {
             return Ok(None);
         };
-        let x_expr = self.expr_of(*x_v)?;
-        let y_expr = self.expr_of(*y_v)?;
-        let n_expr = self.expr_of(*n_v)?;
         if is_zst {
+            let x_expr = self.expr_of(*x_v)?;
+            let y_expr = self.expr_of(*y_v)?;
+            let n_expr = self.expr_of(*n_v)?;
             let mut setup = Vec::new();
             for expr in [x_expr, y_expr, n_expr] {
                 if !jsast::is_droppable(&expr) {
@@ -321,6 +340,20 @@ impl JsCx<'_> {
             }
             return Ok(Some(Lowered::Done(setup)));
         }
+        let x_summary = self.ptr_summary_of_val(Some(*x_v));
+        let y_summary = self.ptr_summary_of_val(Some(*y_v));
+        if x_summary.byte_view.raw_byte_derefs()
+            || y_summary.byte_view.raw_byte_derefs()
+            || x_summary.world.is_world2_linear()
+            || y_summary.world.is_world2_linear()
+            || x_summary.world.needs_w2_guard()
+            || y_summary.world.needs_w2_guard()
+        {
+            return Ok(None);
+        }
+        let x_expr = self.expr_of(*x_v)?;
+        let y_expr = self.expr_of(*y_v)?;
+        let n_expr = self.expr_of(*n_v)?;
 
         let mut setup = Vec::new();
         let x_id = if matches!(x_expr, Expr::Ident(_)) {
@@ -2106,6 +2139,240 @@ mod tests {
              swap_f64({{ $b: obj, $o: 'a' }}, {{ $b: obj, $o: 'a' }});\n\
              if (obj.a !== -2.25) throw new Error('self-swap');\n\
              swap_zst(undefined, undefined);\n\
+             console.log('OK');\n"
+        );
+        let out = test_node::run(test_node::Node::Stdin(&script)).expect("node failed");
+        assert!(
+            out.status.success(),
+            "stderr: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "OK");
+    }
+
+    #[test]
+    fn ptr_swap_nonoverlapping_handles_untracked_and_tracked_indirect_structs() {
+        use std::collections::BTreeSet;
+
+        use crate::analysis::heap::{HeapPlan, TrackedSet, TypedHeapMode};
+        use mires_object::jir::types::{FieldDescriptor, FieldKey};
+
+        let mut interns = Interns::new();
+        let swap_link = "core$ptr$swap_nonoverlapping$h0123456789abcdef";
+        let swap_sym = interns.intern_str(swap_link);
+        let str_name = interns.intern_str("String");
+        let f_s = interns.intern_str("s");
+        let f_cap = interns.intern_str("cap");
+
+        let (t_unit, t_usize, t_str_struct, t_ptr_str) =
+            (TypeId(1), TypeId(2), TypeId(3), TypeId(4));
+        let str_def = DefinitionId {
+            crate_id: 2,
+            local_hash: 99,
+        };
+
+        interns
+            .types
+            .insert(mk_desc(1, TypeKind::Tuple(Vec::new()), 0));
+        interns.types.insert(mk_desc(
+            2,
+            TypeKind::Integer {
+                signed: false,
+                width: mires_object::jir::types::IntWidth::W32,
+            },
+            4,
+        ));
+        let mut str_desc = mk_desc(
+            3,
+            TypeKind::Adt {
+                def: str_def,
+                args: Vec::new(),
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: str_name,
+                    fields: IndexVec::from(vec![
+                        FieldDescriptor {
+                            key: FieldKey::Name(f_s),
+                            ty: t_usize,
+                            offset: 0,
+                        },
+                        FieldDescriptor {
+                            key: FieldKey::Name(f_cap),
+                            ty: t_usize,
+                            offset: 4,
+                        },
+                    ]),
+                    meta: StructMeta::default(),
+                },
+            },
+            12,
+        );
+        str_desc.layout = LayoutFacts::sized(12, std::num::NonZeroU64::new(4).expect("align 4"));
+        str_desc.js.is_indirect = true;
+        str_desc.js.needs_clone = true;
+        interns.types.insert(str_desc);
+        interns.types.insert(mk_desc(
+            4,
+            TypeKind::RawPointer {
+                pointee: t_str_struct,
+                mutable: true,
+            },
+            4,
+        ));
+
+        let callee_item = ItemId {
+            definition: DefinitionId {
+                crate_id: 1,
+                local_hash: 56,
+            },
+            instantiation: 1,
+        };
+        let lower_case = |name: &str, case_interns: &Interns, heap: &HeapPlan| -> String {
+            let mk_v = |ty| ValueDef {
+                ty,
+                carrier: Carrier::Baseline,
+                origin: OriginId(0),
+            };
+            let func = Func {
+                item: ItemId {
+                    definition: DefinitionId {
+                        crate_id: 9,
+                        local_hash: 2,
+                    },
+                    instantiation: 1,
+                },
+                sig: Signature {
+                    arguments: vec![t_ptr_str, t_ptr_str, t_usize],
+                    result: t_unit,
+                    abi: AbiSignature {
+                        parameters: 3,
+                        ..AbiSignature::default()
+                    },
+                },
+                cells: IndexVec::new(),
+                values: IndexVec::from(vec![mk_v(t_ptr_str), mk_v(t_ptr_str), mk_v(t_usize)]),
+                blocks: IndexVec::from(vec![RBlock {
+                    params: vec![ValueId(0), ValueId(1), ValueId(2)],
+                    plain_ops: vec![Op {
+                        result: None,
+                        origin: OriginId(0),
+                        kind: OpKind::Call {
+                            callee: RCallee::Direct {
+                                item: callee_item,
+                                link_name: swap_sym,
+                            },
+                            args: vec![ValueId(0), ValueId(1), ValueId(2)],
+                            track_caller: mires_object::jir::origin::CallerLocation::None,
+                            semantic: CallSemantic::Standard(
+                                StandardOperation::PtrSwapNonOverlapping,
+                            ),
+                        },
+                    }],
+                    term: RTerm::Return(None),
+                }]),
+            };
+            let body = Body::Function(FnBody {
+                item: func.item,
+                locals: IndexVec::new(),
+                blocks: IndexVec::new(),
+                semantic: BodySemantic::Ordinary,
+                signature: func.sig.clone(),
+            });
+            let summary = ItemSummary::synthetic_available(JsName::from(name), None);
+            let mut items = host::ItemIndex::new();
+            items.insert(
+                callee_item,
+                host::ItemEntry {
+                    name: swap_link.to_owned(),
+                    params: Some(3),
+                    result: Some(t_unit),
+                    arguments: vec![t_ptr_str, t_ptr_str, t_usize],
+                    caller_location: false,
+                    caller_location_def: None,
+                    is_core: true,
+                    is_zst_closure_receiver: false,
+                    standard: Some(StandardOperation::PtrSwapNonOverlapping),
+                },
+            );
+            let js_name = JsName::new(name.to_owned());
+            let opts = crate::opts::Opts::default()
+                .with_optimized()
+                .with_profile(Some(Profile::ReleaseSpeed));
+            let vtables = unsize::VtableIndex::new();
+            let plans = crate::lower::WholeProgramPlans {
+                items: &items,
+                drop_glue: host::EMPTY_DROP_GLUE,
+                vtables: &vtables,
+                byte_views: ByteViewPlan::ProxyFreeElideScalar,
+                heap,
+                track_panic_unwind: false,
+                ..crate::lower::WholeProgramPlans::default()
+            };
+            let input = LowerInput {
+                name: &js_name,
+                summary: &summary,
+                body: crate::item::BodyRef::Decoded(&body),
+                origins: None,
+                interns: case_interns,
+                table: &case_interns.types,
+                opts: &opts,
+                call_retargets: crate::lower::EMPTY_CALL_RETARGETS,
+                str_repr: crate::lower::StrWireRepr::Bytes,
+                origin_object: None,
+                plans: &plans,
+                ascii: None,
+            };
+            let verified = func
+                .into_verified::<crate::jir::repr::AnyStage>(input.table)
+                .expect("valid test func");
+            jsast::stmt_to_string(
+                &crate::lower::lower_func_probe(&input, &verified)
+                    .expect("lower")
+                    .decl,
+            )
+        };
+
+        let unregistered = HeapPlan::test_unregistered();
+        let js_untracked = lower_case("swap_str_untracked", &interns, &unregistered);
+        assert!(
+            js_untracked.contains("while (")
+                && js_untracked.contains("!== 0")
+                && !js_untracked.contains(swap_link),
+            "untracked indirect String swap must inline element-wise loop: {js_untracked}"
+        );
+        let tracked = HeapPlan::test_unregistered()
+            .with_boxed_defs(TrackedSet::Exact(BTreeSet::from([str_def])));
+        let js_tracked = lower_case("swap_str_tracked", &interns, &tracked);
+        assert!(
+            js_tracked.contains(swap_link) && !js_tracked.contains("while ("),
+            "tracked indirect String swap must fail closed to patched swap_nonoverlapping: {js_tracked}"
+        );
+        let blk_reg = HeapPlan::default().with_typed_heap_mode(TypedHeapMode::BlkRegistered);
+        let js_blk = lower_case("swap_str_blk", &interns, &blk_reg);
+        assert!(
+            js_blk.contains(swap_link) && !js_blk.contains("while ("),
+            "BlkRegistered indirect String swap must fail closed to patched swap_nonoverlapping: {js_blk}"
+        );
+        let mut proto_interns = interns.clone();
+        proto_interns.intern_str("__proto__");
+        let js_proto = lower_case("swap_str_proto", &proto_interns, &unregistered);
+        assert!(
+            js_proto.contains(swap_link) && !js_proto.contains("while ("),
+            "polluted __proto__ interns must fail closed: {js_proto}"
+        );
+
+        let script = format!(
+            "{js_untracked}\n\
+             const a = [{{ s: 'a0', cap: 2 }}, {{ s: 'a1', cap: 2 }}, {{ s: 'a2', cap: 2 }}];\n\
+             const b = [{{ s: 'b0', cap: 2 }}, {{ s: 'b1', cap: 2 }}, {{ s: 'b2', cap: 2 }}];\n\
+             swap_str_untracked({{ $b: a, $o: 1 }}, {{ $b: b, $o: 0 }}, 2);\n\
+             if (a.map(x => x.s).join(',') !== 'a0,b0,b1') throw new Error('a: ' + a.map(x => x.s));\n\
+             if (b.map(x => x.s).join(',') !== 'a1,a2,b2') throw new Error('b: ' + b.map(x => x.s));\n\
+             const ring = [{{ s: 'r0', cap: 2 }}, {{ s: 'r1', cap: 2 }}, {{ s: 'r2', cap: 2 }}, {{ s: 'r3', cap: 2 }}, {{ s: 'r4', cap: 2 }}];\n\
+             swap_str_untracked({{ $b: ring, $o: 0 }}, {{ $b: ring, $o: 3 }}, 2);\n\
+             if (ring.map(x => x.s).join(',') !== 'r3,r4,r2,r0,r1') throw new Error('ring: ' + ring.map(x => x.s));\n\
+             swap_str_untracked(4, 4, 0);\n\
              console.log('OK');\n"
         );
         let out = test_node::run(test_node::Node::Stdin(&script)).expect("node failed");

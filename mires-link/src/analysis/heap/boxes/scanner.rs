@@ -24,8 +24,8 @@ use super::field_refs::{
     is_align_mask_or_null_check, is_direct_slot_pointee, is_known_buffer_elem_ptr,
     mark_raw_view_containers, path_may_yield_field_slot, raw_dyn_cast_only_global_dealloc,
     raw_field_ptr_only_in_place_access, raw_view_may_box, record_field_slot_containers,
-    ref_val_may_be_field_slot, zst_field_boxed_container, FnRefUses, PendingFieldSlotBorrow,
-    RawFieldPtrUseKind, SafeFieldRefParams,
+    ref_val_may_be_field_slot, zst_field_boxed_container, FieldRefUse, FnRefUses,
+    PendingFieldSlotBorrow, RawFieldPtrUseKind, SafeFieldRefParams,
 };
 use super::{peel_unsize_pointee, target_is_dynamic, zst_key_of, BoxScanAcc, BoxedSet};
 use crate::analysis::heap::ZstKey;
@@ -296,7 +296,138 @@ impl<'a> BoxFuncScanner<'a> {
             })
     }
 
-    fn record_ref_to_raw_box(&mut self, op: &Op, from_pt: TypeId) {
+    /// Returns `true` when every transitive use of immutable raw pointer `start: *const pt`
+    /// flows exclusively into an immutable same-element `OpKind::SliceView` producing
+    /// `*const [pt]` or `&[pt]` (the `core::slice::from_ref` pattern).
+    ///
+    /// In that shape the raw pointer never escapes, is never mutated through, and never has its
+    /// address compared directly; any downstream address observation on the resulting slice
+    /// marks `pt` via its own scanner path.
+    fn raw_ptr_only_immut_same_elem_slice_view(&mut self, start: ValueId, pt: TypeId) -> bool {
+        let func = self.env.func;
+        let table = self.env.table;
+        let uses = self.ref_uses.get_or_insert_with(|| FnRefUses::build(func));
+        let want_elem = table.peeled(pt);
+        let mut work = vec![start];
+        let mut visited = BTreeSet::new();
+        let mut saw_slice_view = false;
+
+        while let Some(cur) = work.pop() {
+            if !visited.insert(cur) {
+                continue;
+            }
+            let Some(cur_uses) = uses.val_uses.get(cur.0 as usize) else {
+                return false;
+            };
+            for &u in cur_uses {
+                match u {
+                    FieldRefUse::EdgeArg(param) => work.push(param),
+                    FieldRefUse::Return | FieldRefUse::Escape => return false,
+                    FieldRefUse::Op(use_op) => match &use_op.kind {
+                        OpKind::Copy(src) | OpKind::Move(src) if *src == cur => {
+                            let Some(r) = use_op.result else {
+                                return false;
+                            };
+                            work.push(r);
+                        }
+                        OpKind::Cast {
+                            kind: CastKind::Subtype,
+                            v,
+                            ..
+                        } if *v == cur => {
+                            let Some(r) = use_op.result else {
+                                return false;
+                            };
+                            work.push(r);
+                        }
+                        OpKind::Cast {
+                            kind: CastKind::PtrToPtr,
+                            v,
+                            to,
+                            ..
+                        } if *v == cur => {
+                            let same_immut_ptr = matches!(
+                                value::kind(table, table.peeled(*to)),
+                                Some(TypeKind::RawPointer {
+                                    pointee,
+                                    mutable: false,
+                                }) if table.peeled(*pointee) == want_elem
+                            );
+                            if !same_immut_ptr {
+                                return false;
+                            }
+                            let Some(r) = use_op.result else {
+                                return false;
+                            };
+                            work.push(r);
+                        }
+                        OpKind::SliceView { ptr, len } if *ptr == cur && *len != cur => {
+                            let Some(res) = use_op.result else {
+                                return false;
+                            };
+                            let Some(res_ty) = func.ty(res) else {
+                                return false;
+                            };
+                            let Some(
+                                TypeKind::Reference {
+                                    pointee,
+                                    mutable: false,
+                                }
+                                | TypeKind::RawPointer {
+                                    pointee,
+                                    mutable: false,
+                                },
+                            ) = value::kind(table, table.peeled(res_ty))
+                            else {
+                                return false;
+                            };
+                            let Some(TypeKind::Slice(el)) =
+                                value::kind(table, table.peeled(*pointee))
+                            else {
+                                return false;
+                            };
+                            if table.peeled(*el) != want_elem {
+                                return false;
+                            }
+                            saw_slice_view = true;
+                        }
+                        OpKind::Copy(_)
+                        | OpKind::Move(_)
+                        | OpKind::Cast { .. }
+                        | OpKind::SliceView { .. }
+                        | OpKind::Const(_)
+                        | OpKind::Aggregate { .. }
+                        | OpKind::Repeat { .. }
+                        | OpKind::Field { .. }
+                        | OpKind::SetField { .. }
+                        | OpKind::Discriminant(_)
+                        | OpKind::SetDiscriminant { .. }
+                        | OpKind::CellAlloc(_)
+                        | OpKind::CellLoad(_)
+                        | OpKind::CellStore { .. }
+                        | OpKind::BorrowView { .. }
+                        | OpKind::RawView { .. }
+                        | OpKind::Deref(_)
+                        | OpKind::StoreThrough { .. }
+                        | OpKind::Binary { .. }
+                        | OpKind::Unary { .. }
+                        | OpKind::Call { .. }
+                        | OpKind::Intrinsic { .. }
+                        | OpKind::Host { .. }
+                        | OpKind::Drop { .. }
+                        | OpKind::Assert { .. }
+                        | OpKind::SpillRead(_)
+                        | OpKind::SpillWrite { .. }
+                        | OpKind::NativeMap(_)
+                        | OpKind::VtableEq { .. } => return false,
+                    },
+                }
+            }
+        }
+        saw_slice_view
+    }
+
+    fn record_ref_to_raw_box(&mut self, op: &Op, from: TypeId, to: TypeId, from_pt: TypeId) {
         let table = self.env.table;
         if (table.is_indirect(from_pt) && value::is_slot_pointee(table, from_pt))
             || table.unsized_tail(from_pt).is_some()
@@ -309,7 +440,29 @@ impl<'a> BoxFuncScanner<'a> {
                     .copy_one_boxed
                     .record(table, self.env.pod_flat, from_pt);
             } else {
-                self.mark(from_pt);
+                let from_immut_ref = matches!(
+                    value::kind(table, table.peeled(from)),
+                    Some(TypeKind::Reference { mutable: false, .. })
+                );
+                let to_immut_same_raw = matches!(
+                    value::kind(table, table.peeled(to)),
+                    Some(TypeKind::RawPointer {
+                        pointee,
+                        mutable: false,
+                    }) if table.peeled(*pointee) == table.peeled(from_pt)
+                );
+                if from_immut_ref
+                    && to_immut_same_raw
+                    && !self.is_dyn_ty(from_pt)
+                    && table.unsized_tail(from_pt).is_none()
+                    && op
+                        .result
+                        .is_some_and(|r| self.raw_ptr_only_immut_same_elem_slice_view(r, from_pt))
+                {
+                    self.acc.boxed.record(table, self.env.pod_flat, from_pt);
+                } else {
+                    self.mark(from_pt);
+                }
             }
         }
     }
@@ -406,7 +559,7 @@ impl<'a> BoxFuncScanner<'a> {
             return;
         }
         if from_is_ref && !to_is_ref {
-            self.record_ref_to_raw_box(op, from_pt);
+            self.record_ref_to_raw_box(op, from, to, from_pt);
         }
         if !to_is_dyn {
             if let Some(tp) = to_pt {
@@ -508,7 +661,7 @@ impl<'a> BoxFuncScanner<'a> {
             }
         }
         if from_is_ref && !to_is_ref {
-            self.record_ref_to_raw_box(op, from_pt);
+            self.record_ref_to_raw_box(op, from, to, from_pt);
         }
         // Type-erased `*const ()` cast back to `*const T` calls `ref_to_raw(to, value)`;
         // `*const ()` -> `&T` does not.
@@ -852,6 +1005,12 @@ impl<'a> BoxFuncScanner<'a> {
                             .record(table, pod_flat, pt);
                     } else if self.direct_copy_casts.contains(&res) {
                         self.acc.copy_one_boxed.record(table, pod_flat, pt);
+                    } else if matches!(op.kind, OpKind::RawView { mutable: false, .. })
+                        && !self.is_dyn_ty(pt)
+                        && table.unsized_tail(pt).is_none()
+                        && self.raw_ptr_only_immut_same_elem_slice_view(res, pt)
+                    {
+                        self.acc.boxed.record(table, pod_flat, pt);
                     } else {
                         self.mark(pt);
                     }
@@ -884,6 +1043,10 @@ impl<'a> BoxFuncScanner<'a> {
                     }
                 });
                 let is_ref = matches!(value::kind(table, dt), Some(TypeKind::Reference { .. }));
+                let is_immut_ref = matches!(
+                    value::kind(table, dt),
+                    Some(TypeKind::Reference { mutable: false, .. })
+                );
                 let same_elem =
                     res_slice.is_some_and(|(el, _)| table.peeled(pt) == table.peeled(el));
                 let res_is_immut_same_elem = res_slice
@@ -907,7 +1070,15 @@ impl<'a> BoxFuncScanner<'a> {
                         Some(TypeKind::Array { .. } | TypeKind::Slice(_) | TypeKind::Str)
                     )
                 {
-                    self.mark(pt);
+                    if is_immut_ref
+                        && res_is_immut_same_elem
+                        && !self.is_dyn_ty(pt)
+                        && table.unsized_tail(pt).is_none()
+                    {
+                        self.acc.boxed.record(table, self.env.pod_flat, pt);
+                    } else {
+                        self.mark(pt);
+                    }
                 }
             }
         }

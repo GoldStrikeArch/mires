@@ -179,7 +179,8 @@ impl OptimizerPassMask {
     ///
     /// Accepts absolute masks (`all`, `none`, or comma-separated pass names) as well as relative
     /// delta lists whose entries each start with `+` or `-` (for example `+link-dedup` to
-    /// re-enable `link-dedup` on top of `js-profile=release-speed`).
+    /// re-enable `link-dedup` on top of `js-profile=release-fast`, or `-link-dedup` to disable it
+    /// on top of `js-profile=release-speed`).
     pub fn apply_spec(self, value: &str) -> Option<Self> {
         if value.is_empty() {
             return None;
@@ -1288,7 +1289,7 @@ impl RawOpts {
             }
             Profile::ReleaseSpeed => {
                 self.optimizer = OptimizerMode::On;
-                self.optimizer_passes = OptimizerPassMask::ALL.without(OptimizerPass::LinkDedup);
+                self.optimizer_passes = OptimizerPassMask::ALL;
                 self.minify = MinifyMode::All;
             }
             Profile::ReleaseSize => {
@@ -1770,20 +1771,19 @@ mod tests {
         assert_eq!(Profile::parse("release-size"), Some(Profile::ReleaseSize));
         assert_eq!(Profile::parse("report"), None);
 
-        let speed_passes = OptimizerPassMask::ALL.without(OptimizerPass::LinkDedup);
         for (name, expected_profile, expected_target, expected_passes, expected_var) in [
             (
                 "release",
                 Profile::ReleaseSpeed,
                 EcmaTarget::Es2020,
-                speed_passes,
+                OptimizerPassMask::ALL,
                 true,
             ),
             (
                 "release-speed",
                 Profile::ReleaseSpeed,
                 EcmaTarget::Es2020,
-                speed_passes,
+                OptimizerPassMask::ALL,
                 true,
             ),
             (
@@ -1903,16 +1903,11 @@ mod tests {
         assert!(unprofiled_opt.applies(OptimizerPass::LinkDedup));
         assert!(!unprofiled_opt.esm_var_statics());
 
-        // `ReleaseSpeed` defaults to `Es2020` and disables `LinkDedup` while keeping all other
-        // optimizer passes enabled.
+        // `ReleaseSpeed` defaults to `Es2020` and enables all optimizer passes (including
+        // shape-safe `LinkDedup`).
         let speed = opts_of("js-profile=release-speed");
         assert_eq!(speed.ecma_target(), EcmaTarget::Es2020);
-        assert!(!speed.applies(OptimizerPass::LinkDedup));
-        for pass in [
-            OptimizerPass::Sroa,
-            OptimizerPass::AstDce,
-            OptimizerPass::NativeRepresentations,
-        ] {
+        for pass in OptimizerPass::ORDERED {
             assert!(speed.applies(pass), "{pass:?}");
         }
         assert!(speed.esm_var_statics());
@@ -1930,22 +1925,22 @@ mod tests {
             (
                 "js-profile=release-speed js-ecma-target=2018",
                 EcmaTarget::Es2018,
-                false,
+                true,
             ),
             (
                 "js-ecma-target=2018 js-profile=release-speed",
                 EcmaTarget::Es2018,
-                false,
+                true,
             ),
             (
                 "js-profile=release-speed js-ecma-target=latest",
                 EcmaTarget::Latest,
-                false,
+                true,
             ),
             (
                 "js-ecma-target=latest js-profile=release-speed",
                 EcmaTarget::Latest,
-                false,
+                true,
             ),
             (
                 "js-profile=release-size js-ecma-target=2020",
@@ -1977,10 +1972,10 @@ mod tests {
             assert!(!opts.applies(OptimizerPass::Sroa), "{line}");
         }
 
-        // Relative `+link-dedup` re-enables `LinkDedup` while preserving the rest of `release-speed`.
+        // Relative `+link-dedup` re-enables `LinkDedup` while preserving the rest of `release-fast`.
         for line in [
-            "js-profile=release-speed js-opt-passes=+link-dedup",
-            "js-opt-passes=+link-dedup js-profile=release-speed",
+            "js-profile=release-fast js-opt-passes=+link-dedup",
+            "js-opt-passes=+link-dedup js-profile=release-fast",
             "js-profile=release-speed js-opt-passes=all",
         ] {
             let opts = opts_of(line);
@@ -1993,8 +1988,10 @@ mod tests {
             assert!(opts.applies(OptimizerPass::Sroa), "{line}");
         }
 
-        // Relative `-link-dedup` disables `LinkDedup` on top of `release-size`.
+        // Relative `-link-dedup` disables `LinkDedup` on top of `release-speed` and `release-size`.
         for line in [
+            "js-profile=release-speed js-opt-passes=-link-dedup",
+            "js-opt-passes=-link-dedup js-profile=release-speed",
             "js-profile=release-size js-opt-passes=-link-dedup",
             "js-opt-passes=-link-dedup js-profile=release-size",
         ] {
