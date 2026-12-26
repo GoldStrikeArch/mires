@@ -6,6 +6,7 @@
 #   4. Real `vite-plugin-mires` build, Fast Refresh HMR transform, Rollup production
 #      bundling, live Node ESM execution, and auto-generated `src/mires-env.d.ts`
 #   5. Strict `tsc --noEmit` on the scaffolded TSX application
+#   6. `cargo mires add --init-rust --react --vite` (`--dry-run` + apply) in a JS-only Vite 8 dir
 
 set -euo pipefail
 unset CARGO_INCREMENTAL
@@ -40,7 +41,7 @@ target_dir="$tmp/target"
 mkdir -p "$target_dir"
 app_dir="$tmp/onboarding-app"
 
-echo "==> [onboarding-e2e] 1/5: cargo mires new --template vite-react"
+echo "==> [onboarding-e2e] 1/6: cargo mires new --template vite-react"
 "$cargo_mires" new "$app_dir" --template vite-react --mires-path "$root"
 cp "$root/Cargo.lock" "$app_dir/Cargo.lock"
 for expected in Cargo.toml src/lib.rs src/App.tsx vite.config.ts tsconfig.json; do
@@ -49,9 +50,22 @@ for expected in Cargo.toml src/lib.rs src/App.tsx vite.config.ts tsconfig.json; 
 		exit 1
 	fi
 done
+APP_DIR="$app_dir" node --input-type=module <<'EOF'
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
+
+const pkg = JSON.parse(fs.readFileSync(path.join(process.env.APP_DIR, "package.json"), "utf8"));
+assert.equal(pkg.devDependencies?.vite, "^8.0.0", JSON.stringify(pkg.devDependencies));
+assert.equal(
+  pkg.devDependencies?.["@vitejs/plugin-react"],
+  "^6.0.0",
+  JSON.stringify(pkg.devDependencies)
+);
+EOF
 "${cargo_host[@]}" test --manifest-path "$app_dir/Cargo.toml" --target-dir "$target_dir"
 
-echo "==> [onboarding-e2e] 2/5: cargo mires bindgen --react (extern_components!)"
+echo "==> [onboarding-e2e] 2/6: cargo mires bindgen --react (extern_components!)"
 mkdir -p "$app_dir/node_modules/onboarding-ui"
 cat >"$app_dir/node_modules/onboarding-ui/package.json" <<'EOF'
 {
@@ -93,12 +107,13 @@ if ! grep -q 'ActionBanner' "$app_dir/src/onboarding_ui.rs"; then
 	exit 1
 fi
 
-echo "==> [onboarding-e2e] 3/5: wire extern_components! + JsCallback into scaffolded crate"
+echo "==> [onboarding-e2e] 3/6: wire extern_components! + JsCallback into scaffolded crate"
 cat >>"$app_dir/src/lib.rs" <<'EOF'
 
 pub mod onboarding_ui;
 
 use crate::onboarding_ui::ActionBanner;
+use mires::prelude::*;
 
 #[js_export(rename_all = "camelCase")]
 pub fn format_banner_label(label: String, formatter: JsCallback<(String,), String>) -> String {
@@ -129,7 +144,7 @@ EOF
 
 "${cargo_host[@]}" test --manifest-path "$app_dir/Cargo.toml" --target-dir "$target_dir"
 
-echo "==> [onboarding-e2e] 4/5: vite-plugin-mires build + Fast Refresh + Rollup bundle + Node run"
+echo "==> [onboarding-e2e] 4/6: vite-plugin-mires build + Fast Refresh + Rollup bundle + Node run"
 APP_DIR="$app_dir" TARGET_DIR="$target_dir" CARGO_MIRES="$cargo_mires" MIRES_ROOT="$root" \
 	node --input-type=module <<'EOF'
 import assert from "node:assert/strict";
@@ -302,7 +317,7 @@ assert.deepEqual(triggered, ["clicked-ok"]);
 console.log("ONBOARDING_RUNTIME_AND_BUNDLE_OK");
 EOF
 
-echo "==> [onboarding-e2e] 5/5: strict tsc --noEmit on scaffolded TSX + virtual:mires"
+echo "==> [onboarding-e2e] 5/6: strict tsc --noEmit on scaffolded TSX + virtual:mires"
 mkdir -p \
 	"$app_dir/node_modules/@types/react" \
 	"$app_dir/node_modules/@types/react-dom" \
@@ -341,7 +356,7 @@ export interface Root { render(children: ReactNode): void; unmount(): void; }
 export declare function createRoot(container: Element | DocumentFragment): Root;
 EOF
 cat >"$app_dir/node_modules/vite/package.json" <<'EOF'
-{"name":"vite","version":"6.0.0","types":"client.d.ts","exports":{"./client":{"types":"./client.d.ts"}}}
+{"name":"vite","version":"8.0.0","types":"client.d.ts","exports":{"./client":{"types":"./client.d.ts"}}}
 EOF
 : >"$app_dir/node_modules/vite/client.d.ts"
 
@@ -365,4 +380,88 @@ export function GreetingSmoke() {
 EOF
 
 "$tsc_bin" -p "$app_dir/tsconfig.json"
+
+echo "==> [onboarding-e2e] 6/6: cargo mires add --init-rust --react --vite (--dry-run + real apply)"
+js_only_dir="$tmp/js-only-vite8"
+mkdir -p "$js_only_dir/src"
+cat >"$js_only_dir/package.json" <<'EOF'
+{
+  "name": "js-only-vite8",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "vite",
+    "build": "vite build"
+  },
+  "dependencies": {
+    "react": "^19.0.0",
+    "react-dom": "^19.0.0"
+  },
+  "devDependencies": {
+    "@vitejs/plugin-react": "^6.0.0",
+    "vite": "^8.0.0"
+  }
+}
+EOF
+cat >"$js_only_dir/vite.config.ts" <<'EOF'
+import { defineConfig } from "vite";
+import react from "@vitejs/plugin-react";
+
+export default defineConfig({
+  plugins: [react()],
+});
+EOF
+cat >"$js_only_dir/src/App.tsx" <<'EOF'
+export function App() {
+  return null;
+}
+EOF
+
+cp "$js_only_dir/package.json" "$tmp/js-only-pkg.orig.json"
+cp "$js_only_dir/vite.config.ts" "$tmp/js-only-vite.orig.ts"
+
+(
+	cd "$js_only_dir"
+	"$cargo_mires" add --init-rust --react --vite --mires-path "$root" --dry-run
+)
+if [ -e "$js_only_dir/rust" ]; then
+	echo "onboarding-e2e.sh: --init-rust --dry-run must not create ./rust" >&2
+	exit 1
+fi
+diff -u "$tmp/js-only-pkg.orig.json" "$js_only_dir/package.json"
+diff -u "$tmp/js-only-vite.orig.ts" "$js_only_dir/vite.config.ts"
+
+(
+	cd "$js_only_dir"
+	"$cargo_mires" add --init-rust --react --vite --mires-path "$root"
+)
+for expected in rust/Cargo.toml rust/src/lib.rs; do
+	if [ ! -f "$js_only_dir/$expected" ]; then
+		echo "onboarding-e2e.sh: --init-rust did not create $expected" >&2
+		exit 1
+	fi
+done
+if ! grep -Fq 'js-dir = ".."' "$js_only_dir/rust/Cargo.toml"; then
+	echo "onboarding-e2e.sh: expected js-dir = \"..\" in rust/Cargo.toml" >&2
+	exit 1
+fi
+if ! grep -Fq 'unplugin-mires' "$js_only_dir/package.json"; then
+	echo "onboarding-e2e.sh: expected unplugin-mires in js-only package.json" >&2
+	exit 1
+fi
+if ! grep -Fq 'crateDir: "./rust"' "$js_only_dir/vite.config.ts"; then
+	echo "onboarding-e2e.sh: expected crateDir: \"./rust\" in js-only vite.config.ts" >&2
+	exit 1
+fi
+cp "$root/Cargo.lock" "$js_only_dir/rust/Cargo.lock"
+"${cargo_host[@]}" check --manifest-path "$js_only_dir/rust/Cargo.toml" --target-dir "$target_dir"
+"$cargo_mires" types \
+	--manifest-path "$js_only_dir/rust/Cargo.toml" \
+	--target-dir "$target_dir" \
+	--mires-root "$root"
+if [ ! -f "$js_only_dir/src/mires-env.d.ts" ]; then
+	echo "onboarding-e2e.sh: expected cargo mires types to emit src/mires-env.d.ts via js-dir = \"..\"" >&2
+	exit 1
+fi
+echo "ONBOARDING_ADD_INIT_RUST_OK"
 echo "=== FULL DX ONBOARDING E2E SMOKE SUITE PASSED ==="

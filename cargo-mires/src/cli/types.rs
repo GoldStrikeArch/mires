@@ -347,6 +347,7 @@ pub struct BuildOverrides {
     pub discover_chunks: Option<DiscoverChunks>,
     pub message_format: Option<MessageFormat>,
     pub react_report: bool,
+    pub verify: bool,
 }
 
 /// CLI options for `cargo mires build` and `cargo mires watch`.
@@ -355,6 +356,12 @@ pub struct BuildCliOptions {
     pub cargo: CargoSelection,
     pub compile: SharedCompileOptions,
     pub emit: BuildOverrides,
+}
+
+/// CLI options for `cargo mires pack [--verify] [build flags...]`.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct PackCliOptions {
+    pub build: BuildCliOptions,
 }
 
 /// Explicit Cargo test target selection flags for `cargo mires test`.
@@ -582,8 +589,18 @@ pub struct BindgenCliOptions {
     pub strict: bool,
     pub check: bool,
     pub sync: bool,
+    pub save: bool,
     pub manifest_path: Option<PathBuf>,
     pub package: Option<String>,
+    pub js_dir: Option<PathBuf>,
+}
+
+/// Configuration for `cargo mires add --init-rust` (makes `--name` and `--example`
+/// unrepresentable without `--init-rust`).
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct AddInitRustOptions {
+    pub name: Option<String>,
+    pub example: bool,
 }
 
 /// CLI options for `cargo mires add` (integrate Mires into an existing project).
@@ -591,31 +608,17 @@ pub struct BindgenCliOptions {
     clippy::struct_excessive_bools,
     reason = "CLI flag struct with orthogonal framework, bundler, and dry-run toggles"
 )]
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct AddCliOptions {
     pub path: PathBuf,
     pub js_dir: Option<PathBuf>,
+    pub init_rust: Option<AddInitRustOptions>,
     pub react: bool,
     pub vite: bool,
     pub nextjs: bool,
     pub esbuild: bool,
     pub mires_path: Option<PathBuf>,
     pub dry_run: bool,
-}
-
-impl Default for AddCliOptions {
-    fn default() -> Self {
-        Self {
-            path: PathBuf::from("."),
-            js_dir: None,
-            react: false,
-            vite: false,
-            nextjs: false,
-            esbuild: false,
-            mires_path: None,
-            dry_run: false,
-        }
-    }
 }
 
 /// Ambient `mires-env.d.ts` shim destination override for `cargo mires types`
@@ -668,6 +671,7 @@ impl Default for TypesCliOptions {
 pub struct DoctorCliOptions {
     pub manifest_path: Option<PathBuf>,
     pub package: Option<String>,
+    pub js_dir: Option<PathBuf>,
     pub mires_root: Option<PathBuf>,
     pub project: bool,
     pub json: bool,
@@ -677,6 +681,7 @@ pub struct DoctorCliOptions {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Command {
     Build(BuildCliOptions),
+    Pack(PackCliOptions),
     Check(CheckCliOptions),
     Compile(CompileCliOptions),
     Link(LinkCliOptions),

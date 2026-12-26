@@ -22,6 +22,10 @@ pub(crate) const ENV_DAEMON_DISABLE: &str = "MIRES_DAEMON_DISABLE";
 /// so the OS reclaims whole-program arenas on clean exit.
 pub(crate) const ENV_LINK_ONESHOT_EXIT: &str = "MIRES_LINK_ONESHOT_EXIT";
 
+/// Environment variable enabling automatic per-export React Server/Client splitting for mixed
+/// primary ES modules (`cargo-mires --use-client` / `mires-link --rsc-split`).
+pub(crate) const ENV_RSC_SPLIT: &str = "MIRES_RSC_SPLIT";
+
 #[expect(
     clippy::disallowed_methods,
     reason = "crate::env is the sole sanctioned environment-read seam in mires-link"
@@ -93,6 +97,18 @@ pub(crate) fn daemon_socket_path() -> Option<PathBuf> {
 #[must_use]
 pub(crate) fn oneshot_exit_enabled() -> bool {
     read_raw(ENV_LINK_ONESHOT_EXIT).is_some_and(|raw| parse_env_bool(&raw) == Some(true))
+}
+
+/// Reads the raw `MIRES_RSC_SPLIT` environment variable, if set.
+#[must_use]
+pub(crate) fn read_rsc_split_raw() -> Option<String> {
+    read_raw(ENV_RSC_SPLIT)
+}
+
+/// Returns `true` when `MIRES_RSC_SPLIT` is set to a truthy value (`"1"`, `"true"`, `"on"`, `"yes"`).
+#[must_use]
+pub(crate) fn rsc_split_enabled() -> bool {
+    read_raw(ENV_RSC_SPLIT).is_some_and(|raw| parse_env_bool(&raw) == Some(true))
 }
 
 /// Reads a test-harness environment variable not registered in [`EnvKnob`]

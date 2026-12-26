@@ -321,6 +321,7 @@ fn chart_js_style_classes_generics_extends_and_interfaces() {
             source_name: Some("chart.js/dist/types/index.d.ts".to_owned()),
             follow_imports: true,
             ts_resolve: true,
+            js_root: None,
         },
     )
     .expect("chart.js bindgen succeeds");
@@ -370,10 +371,11 @@ fn chart_js_style_classes_generics_extends_and_interfaces() {
         "{}",
         out.code
     );
+    // `TType` only appears in self-referential `Chart<TType, TData>`, so whole-graph fixed-point
+    // phantom pruning strips `TType` cleanly while preserving live `TData = JsArray<f64>`.
     assert!(
-        out.code.contains(
-            "#[js(extends = BaseWidget)]\n    pub type Chart<TType = JsString, TData = JsArray<f64>>;"
-        ),
+        out.code
+            .contains("#[js(extends = BaseWidget)]\n    pub type Chart<TData = JsArray<f64>>;"),
         "{}",
         out.code
     );
@@ -406,9 +408,8 @@ fn chart_js_style_classes_generics_extends_and_interfaces() {
     );
     assert!(
         out.code.contains(r#"#[js(method = "update")]"#)
-            && out
-                .code
-                .contains("pub fn update(&self, mode: Option<&str>);"),
+            && out.code.contains("pub fn update(&self);")
+            && out.code.contains("pub fn update_with(&self, mode: &str);"),
         "{}",
         out.code
     );
@@ -435,7 +436,7 @@ fn chart_js_style_classes_generics_extends_and_interfaces() {
             .contains(r#"#[js(nullable, static_method = "getChart")]"#)
             && out
                 .code
-                .contains("pub fn get_chart(id: &str) -> Option<Chart<TType, TData>>;"),
+                .contains("pub fn get_chart(id: &str) -> Option<Chart<TData>>;"),
         "{}",
         out.code
     );
@@ -534,7 +535,7 @@ fn marked_style_overloads_nullable_variadic_promises_and_bytes() {
         "{}",
         out.code
     );
-    // Overloads deduplicated cleanly while preserving JS target `"parse"`.
+    // Overloads named descriptively from parameter names while preserving JS target `"parse"`.
     assert!(
         out.code.contains("pub fn parse(src: &str) -> JsString;"),
         "{}",
@@ -542,7 +543,7 @@ fn marked_style_overloads_nullable_variadic_promises_and_bytes() {
     );
     assert!(
         out.code.contains(
-            "pub fn parse_2(src: &str, options: MarkedOptions) -> TypedPromise<JsString>;"
+            "pub fn parse_options(src: &str, options: MarkedOptions) -> TypedPromise<JsString>;"
         ),
         "{}",
         out.code
@@ -550,7 +551,7 @@ fn marked_style_overloads_nullable_variadic_promises_and_bytes() {
     assert!(
         out.code.contains(r#"#[js(nullable, call = "parse")]"#)
             && out.code.contains(
-                "pub fn parse_3(src: &str, options: Option<MarkedOptions>, raw: JsUint8Array) -> Option<JsString>;"
+                "pub fn parse_raw(src: &str, options: Option<MarkedOptions>, raw: JsUint8Array) -> Option<JsString>;"
             ),
         "{}",
         out.code
@@ -590,6 +591,7 @@ fn solid_js_style_generics_callbacks_and_method_generic_shadowing() {
         export function onClick(this: HTMLElement, ev: MouseEvent): void;
 
         export class SignalBox<T> {
+            get(): T;
             map<T>(transform: (value: T) => T): SignalBox<T>;
         }
     "#;
@@ -1217,13 +1219,11 @@ fn nullable_aliases_container_inlining_default_class_and_multi_module() {
         "{}",
         out.code
     );
-    // Missing generic arguments padded with `JsValue`.
+    // Phantom param `U` pruned, omitted default arg elided cleanly, explicit arg kept.
     assert!(
-        out.code
-            .contains("pub fn default_store() -> Store<JsValue, JsValue>;")
-            && out
-                .code
-                .contains("pub fn partial_store() -> Store<bool, JsValue>;"),
+        out.code.contains("pub type Store<T = JsString>;")
+            && out.code.contains("pub fn default_store() -> Store;")
+            && out.code.contains("pub fn partial_store() -> Store<bool>;"),
         "{}",
         out.code
     );
@@ -1850,6 +1850,7 @@ fn compile_hygiene_unused_alias_generics_prelude_shadowing_and_cycles() {
         export interface ReqBuilder { tag: string; }
         export class GenericBox<Option, Default> {
             get(key?: string): Option;
+            fallback(): Default;
         }
         export function make(x: PartialUsed<string, number>, y: Unused<string, boolean>): Option | null;
     "#;
@@ -3118,7 +3119,8 @@ fn typed_arrays_tuples_mapped_optional_preserve_and_tanstack_use_query() {
         "view: JsDataView",
         ") -> JsUint8Array;",
         "pub fn get_point() -> JsArray<f64>;",
-        "pub fn use_toggle(initial: Option<bool>) -> JsTuple2<bool, JsFn<(), ()>>;",
+        "pub fn use_toggle() -> JsTuple2<bool, JsFn<(), ()>>;",
+        "pub fn use_toggle_with(initial: bool) -> JsTuple2<bool, JsFn<(), ()>>;",
         "pub type JsTuple2<T0, T1>;",
         "pub fn to_tuple(&self) -> (T0, T1)",
     ] {
@@ -3158,10 +3160,10 @@ fn typed_arrays_tuples_mapped_optional_preserve_and_tanstack_use_query() {
     assert!(required.contains("pub nickname: JsString,"), "{required}");
     assert!(required.contains("pub score: f64,"), "{required}");
 
-    // UseQueryOptions keeps all flattened fields (minus `suspense`) AND generic defaults!
+    // UseQueryOptions keeps all flattened fields (minus `suspense`), prunes dead `TError`, and preserves defaults!
     let opts = out
         .code
-        .split("pub struct UseQueryOptions<TQueryFnData = JsValue, TError = JsValue, TData = TQueryFnData> {")
+        .split("pub struct UseQueryOptions<TQueryFnData = JsValue, TData = TQueryFnData> {")
         .nth(1)
         .expect("UseQueryOptions")
         .split('}')
@@ -4794,6 +4796,7 @@ fn generic_defaults_substituted_on_components_and_preserved_on_structs_and_hooks
             val: T;
         }
         export declare class Client<TConfig = RegisteredRouter> {
+            config(): TConfig;
             dispatch<TUnused = string>(event: string): void;
             fetch<TResult>(url: string): Promise<TResult>;
         }
@@ -4840,16 +4843,18 @@ fn generic_defaults_substituted_on_components_and_preserved_on_structs_and_hooks
     assert!(out.code.contains("pub fn PhantomLink("), "{}", out.code);
     assert!(out.code.contains("pub fn DataTable<T>("), "{}", out.code);
 
-    // 3. Functions drop unreferenced/optional-only defaulted generics while keeping return/required ones!
+    // 3. Optional-param-only defaulted functions instantiate to defaults + split `_with` + emit `_typed`!
     assert!(
         out.code.contains("pub fn navigate(to: &str);"),
         "{}",
         out.code
     );
     assert!(
-        out.code.contains(
-            "pub fn use_search<TSelected>(opts: Option<SearchOpts<RegisteredRouter, JsString, TSelected>>) -> TSelected;"
-        ),
+        out.code.contains("pub fn use_search() -> JsValue;")
+            && out.code.contains("pub fn use_search_with(opts: SearchOpts) -> JsValue;")
+            && out.code.contains(
+                "pub fn use_search_typed<TRouter, TFrom, TSelected>(opts: Option<SearchOpts<TRouter, TFrom, TSelected>>) -> TSelected;"
+            ),
         "{}",
         out.code
     );
@@ -4996,4 +5001,1533 @@ fn empty_string_union_literals_and_empty_object_keys_emit_valid_bindings() {
         "missing RecordComp empty-key warning: {:?}",
         out.warnings
     );
+}
+
+#[test]
+fn children_or_function_alias_promotes_to_react_node_in_rust_and_tsc() {
+    // 1. Pure-Rust `.d.ts` path: generic `ChildrenOrFunction<T>` alias resolving to `JsValue`
+    //    must unwrap/promote to `mires_react::ReactNode` for component `children` props.
+    let dts = r#"
+        import * as React from "react";
+
+        export interface RenderProps {
+            isPressed: boolean;
+        }
+        export type ChildrenOrFunction<T> = React.ReactNode | ((values: T) => React.ReactNode);
+        export type NullableChildren<T> = ChildrenOrFunction<T> | null | undefined;
+
+        export interface AriaButtonProps {
+            label?: string;
+            children?: ChildrenOrFunction<RenderProps>;
+        }
+        export interface RequiredChildProps {
+            children: ChildrenOrFunction<RenderProps>;
+        }
+        export interface NullableChildProps {
+            children: NullableChildren<RenderProps>;
+        }
+
+        export declare const AriaButton: React.FC<AriaButtonProps>;
+        export declare const RequiredChild: React.FC<RequiredChildProps>;
+        export declare const NullableChild: React.FC<NullableChildProps>;
+    "#;
+
+    let out = generate_from_dts(
+        dts,
+        &BindgenOptions {
+            module: Some("react-aria-like".to_owned()),
+            use_mires_react: true,
+            ..BindgenOptions::default()
+        },
+    )
+    .expect("ChildrenOrFunction bindgen succeeds");
+
+    assert_valid_generated_rust(&out.code);
+    let aria_btn = out
+        .code
+        .split("pub fn AriaButton(")
+        .nth(1)
+        .expect("AriaButton")
+        .split(");")
+        .next()
+        .expect("AriaButton params");
+    assert!(
+        aria_btn.contains("children: Option<mires_react::ReactNode>,"),
+        "expected promoted Option<ReactNode> for AriaButton:\n{aria_btn}"
+    );
+    let req_child = out
+        .code
+        .split("pub fn RequiredChild(")
+        .nth(1)
+        .expect("RequiredChild")
+        .split(");")
+        .next()
+        .expect("RequiredChild params");
+    assert!(
+        req_child.contains("children: mires_react::ReactNode,"),
+        "expected promoted ReactNode for RequiredChild:\n{req_child}"
+    );
+    let null_child = out
+        .code
+        .split("pub fn NullableChild(")
+        .nth(1)
+        .expect("NullableChild")
+        .split(");")
+        .next()
+        .expect("NullableChild params");
+    assert!(
+        null_child.contains("children: Option<mires_react::ReactNode>,"),
+        "expected promoted Option<ReactNode> for NullableChild:\n{null_child}"
+    );
+
+    // 2. `ts_resolve.cjs` path with real TypeScript compiler API: simplifies
+    //    `ReactNode | ((values: T) => ReactNode)` on `children` directly to `React.ReactNode`.
+    let unique = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("time")
+        .as_nanos();
+    let root = std::env::temp_dir().join(format!("mires-bindgen-children-fn-{unique}"));
+    let write_rel = |rel: &str, body: &str| {
+        let full = root.join(rel);
+        std::fs::create_dir_all(full.parent().expect("parent")).expect("mkdir");
+        std::fs::write(&full, body).expect("write");
+    };
+    write_rel(
+        "node_modules/@types/react/package.json",
+        r#"{"name":"@types/react","types":"index.d.ts"}"#,
+    );
+    write_rel(
+        "node_modules/@types/react/index.d.ts",
+        r#"
+            export interface ReactElement { type: any; props: any; key: string | null; }
+            export type ReactNode = ReactElement | string | number | boolean | null | undefined;
+            export type FC<P = {}> = (props: P) => ReactElement | null;
+            export namespace JSX { export interface Element extends ReactElement {} }
+        "#,
+    );
+    write_rel(
+        "index.d.ts",
+        r#"
+            import * as React from "react";
+            export interface PressState { isPressed: boolean; }
+            export type ChildrenOrFunction<T> = React.ReactNode | ((values: T) => React.ReactNode);
+            export declare const PressButton: React.FC<{
+                label?: string;
+                children?: ChildrenOrFunction<PressState>;
+            }>;
+        "#,
+    );
+    let entry = root.join("index.d.ts");
+    let tsc_dts = ts_resolve::resolve_with_tsc(&entry, true, &[]).expect("tsc resolve succeeds");
+    assert!(
+        tsc_dts.contains("children?: React.ReactNode"),
+        "expected ts_resolve.cjs to simplify ChildrenOrFunction to React.ReactNode:\n{tsc_dts}"
+    );
+    let tsc_out = generate_from_file(
+        &entry,
+        &BindgenOptions {
+            module: Some("aria-tsc".to_owned()),
+            use_mires_react: true,
+            ts_resolve: true,
+            ..BindgenOptions::default()
+        },
+    )
+    .expect("bindgen with tsc succeeds");
+    let _ = std::fs::remove_dir_all(&root);
+    assert_valid_generated_rust(&tsc_out.code);
+    assert!(
+        tsc_out
+            .code
+            .contains("children: Option<mires_react::ReactNode>,"),
+        "{}",
+        tsc_out.code
+    );
+}
+
+#[test]
+fn multi_namespace_barrel_avoids_e0255_skips_react_class_imports_and_disambiguates_support_types() {
+    // 1. Pure-Rust multi-namespace barrel (Radix UI pattern):
+    //    - Root defines `Root`, `Trigger`, `TriggerComponent`, `SharedConfig`, and a React class
+    //      component `LegacyWidget extends React.Component<...>`.
+    //    - Nested `Dialog` defines const component `Root` and fn component `Trigger` -> `use super`
+    //      must NOT import `Root`, `Trigger`, or `LegacyWidget` (zero E0255 / zero E0432).
+    //    - Nested `Popover` defines both `interface Trigger` and `const Trigger: React.FC<...>`
+    //      while inheriting `super::TriggerComponent` -> `allocate_component_ident` checks
+    //      imported names and picks `Trigger2` cleanly.
+    let dts = r#"
+        import * as React from "react";
+
+        export interface Root { id: string; }
+        export interface Trigger { tag: string; }
+        export interface TriggerComponent { weight: number; }
+        export interface SharedConfig { enabled: boolean; }
+        export declare class LegacyWidget extends React.Component<{ title: string }> {}
+
+        export namespace Dialog {
+            export interface DialogProps {
+                config?: SharedConfig;
+                open?: boolean;
+            }
+            export interface TriggerProps {
+                asChild?: boolean;
+            }
+            export const Root: React.FC<DialogProps>;
+            export function Trigger(props: TriggerProps): React.JSX.Element;
+        }
+
+        export namespace Popover {
+            export interface Trigger { own: boolean; }
+            export const Trigger: React.FC<{ open?: boolean }>;
+        }
+    "#;
+
+    let out = generate_from_dts(
+        dts,
+        &BindgenOptions {
+            module: Some("ui-barrel".to_owned()),
+            use_mires_react: true,
+            ..BindgenOptions::default()
+        },
+    )
+    .expect("barrel bindgen succeeds");
+
+    assert_valid_generated_rust(&out.code);
+
+    let dialog_mod = out
+        .code
+        .split("pub mod dialog {")
+        .nth(1)
+        .expect("dialog mod")
+        .split("\npub mod popover {")
+        .next()
+        .expect("dialog mod body");
+    let dialog_use_line = dialog_mod
+        .lines()
+        .find(|l| l.trim_start().starts_with("use super::"))
+        .expect("dialog should import SharedConfig from super");
+    assert!(
+        dialog_use_line.contains("SharedConfig"),
+        "expected SharedConfig import:\n{dialog_use_line}"
+    );
+    for forbidden in ["Root", "Trigger,", "Trigger}", "LegacyWidget"] {
+        assert!(
+            !dialog_use_line.contains(forbidden),
+            "dialog `use super` must not import `{forbidden}`:\n{dialog_use_line}"
+        );
+    }
+    assert!(
+        dialog_mod.contains("pub fn Root(") && dialog_mod.contains("pub fn Trigger("),
+        "expected Dialog Root & Trigger components:\n{dialog_mod}"
+    );
+
+    let popover_mod = out
+        .code
+        .split("pub mod popover {")
+        .nth(1)
+        .expect("popover mod");
+    let popover_use_line = popover_mod
+        .lines()
+        .find(|l| l.trim_start().starts_with("use super::"))
+        .expect("popover should have use super");
+    assert!(
+        !popover_use_line.contains("LegacyWidget"),
+        "skipped React class component must not be imported:\n{popover_use_line}"
+    );
+    assert!(
+        popover_mod.contains("pub struct Trigger {") && popover_mod.contains("pub fn Trigger2("),
+        "Popover Trigger component must avoid colliding with local Trigger AND imported TriggerComponent:\n{popover_mod}"
+    );
+
+    // 2. `ts_resolve.cjs` symbol-identity support types & lifted > 200 cap:
+    //    Two distinct sub-packages both define internal `interface InternalScope` with different
+    //    fields, PLUS 215 distinct referenced internal support types.
+    let unique = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("time")
+        .as_nanos();
+    let root = std::env::temp_dir().join(format!("mires-bindgen-support-cap-{unique}"));
+    let write_rel = |rel: &str, body: &str| {
+        let full = root.join(rel);
+        std::fs::create_dir_all(full.parent().expect("parent")).expect("mkdir");
+        std::fs::write(&full, body).expect("write");
+    };
+    write_rel(
+        "node_modules/@pkg/a/package.json",
+        r#"{"name":"@pkg/a","types":"index.d.ts"}"#,
+    );
+    write_rel(
+        "node_modules/@pkg/a/index.d.ts",
+        r#"
+            interface InternalScope { fromA: string; }
+            export interface DialogA { scope: InternalScope; }
+        "#,
+    );
+    write_rel(
+        "node_modules/@pkg/b/package.json",
+        r#"{"name":"@pkg/b","types":"index.d.ts"}"#,
+    );
+    let mut pkg_b_src = String::from("interface InternalScope { fromB: number; }\n");
+    for i in 0..215 {
+        pkg_b_src.push_str(&format!("interface SupportItem{i} {{ id{i}: number; }}\n"));
+    }
+    pkg_b_src.push_str("export interface DialogB {\n    scope: InternalScope;\n");
+    for i in 0..215 {
+        pkg_b_src.push_str(&format!("    item{i}: SupportItem{i};\n"));
+    }
+    pkg_b_src.push_str("}\n");
+    write_rel("node_modules/@pkg/b/index.d.ts", &pkg_b_src);
+    write_rel(
+        "index.d.ts",
+        r#"
+            export * as A from "@pkg/a";
+            export * as B from "@pkg/b";
+        "#,
+    );
+    let entry = root.join("index.d.ts");
+    let barrel_out = generate_from_file(
+        &entry,
+        &BindgenOptions {
+            module: Some("pkg-barrel".to_owned()),
+            ts_resolve: true,
+            ..BindgenOptions::default()
+        },
+    )
+    .expect("barrel with >200 support types and colliding internals succeeds");
+    let _ = std::fs::remove_dir_all(&root);
+
+    assert_valid_generated_rust(&barrel_out.code);
+    assert!(
+        barrel_out.code.contains("pub struct InternalScope {")
+            && barrel_out.code.contains("pub from_a: JsString,")
+            && barrel_out.code.contains("pub struct InternalScope_2 {")
+            && barrel_out.code.contains("pub from_b: f64,"),
+        "identically named internal types from distinct packages must disambiguate instead of clobbering:\n{}",
+        barrel_out.code
+    );
+    assert!(
+        barrel_out.code.contains("pub struct SupportItem214 {"),
+        "support types beyond 200 must be emitted cleanly"
+    );
+}
+
+#[test]
+fn zod_style_generic_alias_inlining_nested_namespaces_3seg_extends_and_jsobject_dedup() {
+    let dts = r#"
+        export interface Item { label: string; }
+
+        // Generic type aliases to container / callback / JsValue types used in #[js_interface] fields.
+        export type List<T> = T[];
+        export type Maybe<T> = T | null;
+        export type Async<T> = Promise<T>;
+        export type Handler<T> = (v: T) => void;
+        export type OpaqueCond<T> = T extends string ? number : boolean;
+        export type DefaultedList<T = Item> = T[];
+
+        export interface Container {
+            items: List<string>;
+            maybeItem: Maybe<number>;
+            asyncVal: Async<Item>;
+            onChange?: Handler<string>;
+            invoke: Handler<string>;
+            raw: OpaqueCond<string>;
+            defaulted: DefaultedList;
+        }
+
+        // Nested namespaces with identical leaf names (`core` vs `z.core`) + 3-segment `extends`.
+        export namespace core {
+            export interface CoreOnly { a: string; }
+        }
+        export namespace z {
+            export namespace core {
+                export interface ZCoreBase { b: number; }
+            }
+        }
+        export namespace a {
+            export namespace b {
+                export interface DeepBase { d: string; }
+            }
+        }
+        export interface RootChild extends z.core.ZCoreBase {
+            c: boolean;
+        }
+        export interface ThreeSegChild extends a.b.DeepBase {
+            e: number;
+        }
+
+        // Alias-to-JsObject in `extends` must resolve directly to `JsObject` (avoiding E0119).
+        export type RecordBase = Record<string, unknown>;
+        export type ChainedRecordBase = RecordBase;
+        export interface DynamicShape extends ChainedRecordBase {
+            tag: string;
+        }
+
+        // Lowercase class alongside same-named function.
+        export declare class schema {
+            parse(v: unknown): string;
+        }
+        export function schema(): schema;
+    "#;
+
+    let out = generate_from_dts(
+        dts,
+        &BindgenOptions {
+            module: Some("zod-like".to_owned()),
+            ..BindgenOptions::default()
+        },
+    )
+    .expect("zod-style bindings succeed");
+
+    assert_valid_generated_rust(&out.code);
+
+    // 1. Parameterized container/callback/JsValue aliases inlined in `#[js_interface]` fields.
+    let container = out
+        .code
+        .split("pub struct Container {")
+        .nth(1)
+        .expect("Container")
+        .split("\n}\n")
+        .next()
+        .expect("Container body");
+    for expected in [
+        "pub items: JsArray<JsString>,",
+        "pub maybe_item: Option<f64>,",
+        "pub async_val: TypedPromise<Item>,",
+        "pub on_change: Option<JsFn<(JsString,), ()>>,",
+        "pub raw: JsValue,",
+        "pub defaulted: JsArray<Item>,",
+    ] {
+        assert!(
+            container.contains(expected),
+            "missing inlined field `{expected}` in Container:\n{container}"
+        );
+    }
+    // Non-optional pure callable property promoted to direct `#[js(method = "invoke")]`!
+    assert!(
+        out.code.contains("impl Container")
+            && out.code.contains(r#"#[js(method = "invoke")]"#)
+            && out.code.contains("pub fn invoke(&self, v: &str);"),
+        "{}",
+        out.code
+    );
+
+    // 2. Nested `z.core` isolated from root `core`, and 3-segment `extends` resolved cleanly.
+    assert!(
+        out.code
+            .contains("#[js_interface(extends = z::core_ns::ZCoreBase)]\npub struct RootChild {"),
+        "expected 3-segment extends z::core_ns::ZCoreBase:\n{}",
+        out.code
+    );
+    assert!(
+        out.code
+            .contains("#[js_interface(extends = a::b::DeepBase)]\npub struct ThreeSegChild {"),
+        "expected 3-segment extends a::b::DeepBase:\n{}",
+        out.code
+    );
+    let root_core_mod = out
+        .code
+        .split("\npub mod core_ns {")
+        .nth(1)
+        .expect("root core_ns")
+        .split("\npub mod z {")
+        .next()
+        .expect("root core_ns body");
+    assert!(
+        root_core_mod.contains("pub struct CoreOnly {")
+            && !root_core_mod.contains("pub struct ZCoreBase"),
+        "root core_ns must stay isolated from z.core:\n{root_core_mod}"
+    );
+
+    // 3. Alias pointing to JsObject emits `extends = JsObject` directly (no duplicate From).
+    assert!(
+        out.code
+            .contains("#[js_interface(extends = JsObject)]\npub struct DynamicShape {"),
+        "expected extends = JsObject on DynamicShape:\n{}",
+        out.code
+    );
+
+    // 4. Lowercase opaque type alongside free function emitted cleanly.
+    assert!(
+        out.code.contains("pub type schema;") && out.code.contains("pub fn schema() -> schema;"),
+        "{}",
+        out.code
+    );
+}
+
+#[test]
+fn mui_style_overridable_string_union_and_discriminated_defaulted_textfield_props() {
+    // 1. Pure-Rust `.d.ts` path: defaulted generic discriminated union (`TextFieldProps<Variant>`),
+    //    open string union (`'primary' | 'secondary' | (string & {})`), and strict non-defaulted
+    //    discriminated union.
+    let dts = r#"
+        import * as React from "react";
+
+        export type TextFieldVariants = "outlined" | "filled" | "standard";
+        export interface BaseTextFieldProps {
+            label?: string;
+            color?: "primary" | "secondary" | (string & {});
+        }
+        export interface OutlinedTextFieldProps extends BaseTextFieldProps {
+            variant: "outlined";
+            notched?: boolean;
+        }
+        export interface FilledTextFieldProps extends BaseTextFieldProps {
+            variant: "filled";
+            hiddenLabel?: boolean;
+        }
+        export interface StandardTextFieldProps extends BaseTextFieldProps {
+            variant: "standard";
+            underline?: boolean;
+        }
+        export type TextFieldProps<Variant extends TextFieldVariants = TextFieldVariants> =
+            Variant extends "filled"
+                ? FilledTextFieldProps
+                : Variant extends "standard"
+                    ? StandardTextFieldProps
+                    : OutlinedTextFieldProps;
+
+        export declare function TextField<Variant extends TextFieldVariants = "outlined">(
+            props: TextFieldProps<Variant>
+        ): React.JSX.Element;
+
+        export type StrictUnionProps =
+            | { kind: "alpha"; aOnly: number }
+            | { kind: "beta"; bOnly: string };
+        export declare const StrictComp: React.FC<StrictUnionProps>;
+    "#;
+
+    let out = generate_from_dts(
+        dts,
+        &BindgenOptions {
+            module: Some("mui-like".to_owned()),
+            use_mires_react: true,
+            ..BindgenOptions::default()
+        },
+    )
+    .expect("MUI-like pure-Rust bindgen succeeds");
+
+    assert_valid_generated_rust(&out.code);
+
+    let tf_params = out
+        .code
+        .split("pub fn TextField(")
+        .nth(1)
+        .expect("TextField")
+        .split(");")
+        .next()
+        .expect("TextField params");
+    assert!(
+        tf_params.contains("variant: Option<String>,"),
+        "defaulted generic discriminant `variant` must be optional:\n{tf_params}"
+    );
+    assert!(
+        tf_params.contains("notched: Option<bool>,")
+            && tf_params.contains("hidden_label: Option<bool>,")
+            && tf_params.contains("underline: Option<bool>,"),
+        "props from every arm of Variant constraint union must be available:\n{tf_params}"
+    );
+    assert!(
+        tf_params.contains("Known values: `\"primary\"` | `\"secondary\"` (or any string)")
+            && tf_params.contains("color: Option<String>,"),
+        "open string union must normalize to String with Known values doc:\n{tf_params}"
+    );
+
+    // Non-generic discriminated union where every arm requires `kind` must keep `kind` required.
+    let strict_params = out
+        .code
+        .split("pub fn StrictComp(")
+        .nth(1)
+        .expect("StrictComp")
+        .split(");")
+        .next()
+        .expect("StrictComp params");
+    assert!(
+        strict_params.contains("kind: String,") && !strict_params.contains("kind: Option<String>,"),
+        "strict non-defaulted discriminant must stay required:\n{strict_params}"
+    );
+
+    // 2. Real `ts_resolve.cjs` path: generic `OverridableStringUnion` alias + `TextField`
+    //    defaulted generic conditional props evaluated across all union arms.
+    let unique = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("time")
+        .as_nanos();
+    let root = std::env::temp_dir().join(format!("mires-bindgen-mui-tsc-{unique}"));
+    let write_rel = |rel: &str, body: &str| {
+        let full = root.join(rel);
+        std::fs::create_dir_all(full.parent().expect("parent")).expect("mkdir");
+        std::fs::write(&full, body).expect("write");
+    };
+    write_rel(
+        "node_modules/@types/react/package.json",
+        r#"{"name":"@types/react","types":"index.d.ts"}"#,
+    );
+    write_rel(
+        "node_modules/@types/react/index.d.ts",
+        r#"
+            export interface ReactElement { type: any; props: any; key: string | null; }
+            export type ReactNode = ReactElement | string | number | boolean | null | undefined;
+            export type FC<P = {}> = (props: P) => ReactElement | null;
+            export namespace JSX { export interface Element extends ReactElement {} }
+        "#,
+    );
+    write_rel(
+        "index.d.ts",
+        r#"
+            import * as React from "react";
+
+            type Overwrite<T, U> = Omit<T, keyof U> & U;
+            type GenerateStringUnion<T> = Extract<
+                { [Key in keyof T]: true extends T[Key] ? Key : never }[keyof T],
+                string
+            >;
+            type OverridableStringUnion<T extends string | number, U = {}> =
+                GenerateStringUnion<Overwrite<Record<T, true>, U>>;
+
+            export interface ButtonPropsVariantOverrides {}
+            export interface ButtonPropsColorOverrides {}
+            export interface ButtonPropsSizeOverrides {}
+
+            export declare const MuiButton: React.FC<{
+                variant?: OverridableStringUnion<"text" | "outlined" | "contained", ButtonPropsVariantOverrides>;
+                color?: OverridableStringUnion<"primary" | "secondary" | "error", ButtonPropsColorOverrides>;
+                size?: OverridableStringUnion<"small" | "medium" | "large", ButtonPropsSizeOverrides>;
+                tone?: "warm" | "cool" | (string & {});
+                disabled?: boolean;
+            }>;
+
+            export type TextFieldVariants = "outlined" | "filled" | "standard";
+            interface BaseTF { label?: string; }
+            interface OutlinedTF extends BaseTF { variant: "outlined"; notched?: boolean; }
+            interface FilledTF extends BaseTF { variant: "filled"; hiddenLabel?: boolean; }
+            interface StandardTF extends BaseTF { variant: "standard"; underline?: boolean; }
+            type TextFieldProps<Variant extends TextFieldVariants = TextFieldVariants> =
+                Variant extends "filled" ? FilledTF :
+                Variant extends "standard" ? StandardTF :
+                OutlinedTF;
+
+            export declare function MuiTextField<Variant extends TextFieldVariants = "outlined">(
+                props: TextFieldProps<Variant>
+            ): React.JSX.Element;
+        "#,
+    );
+
+    let entry = root.join("index.d.ts");
+    let tsc_out = generate_from_file(
+        &entry,
+        &BindgenOptions {
+            module: Some("mui-tsc".to_owned()),
+            use_mires_react: true,
+            ts_resolve: true,
+            ..BindgenOptions::default()
+        },
+    )
+    .expect("MUI tsc bindgen succeeds");
+    let _ = std::fs::remove_dir_all(&root);
+
+    assert_valid_generated_rust(&tsc_out.code);
+
+    let btn_params = tsc_out
+        .code
+        .split("pub fn MuiButton(")
+        .nth(1)
+        .expect("MuiButton")
+        .split(");")
+        .next()
+        .expect("MuiButton params");
+    for expected in [
+        "variant: Option<String>,",
+        "color: Option<String>,",
+        "size: Option<String>,",
+        "Known values: `\"warm\"` | `\"cool\"` (or any string)",
+        "tone: Option<String>,",
+    ] {
+        assert!(
+            btn_params.contains(expected),
+            "missing `{expected}` on MuiButton:\n{btn_params}"
+        );
+    }
+    for lit in [
+        "`\"text\"`",
+        "`\"outlined\"`",
+        "`\"contained\"`",
+        "`\"primary\"`",
+        "`\"secondary\"`",
+        "`\"error\"`",
+        "`\"small\"`",
+        "`\"medium\"`",
+        "`\"large\"`",
+    ] {
+        assert!(
+            btn_params.contains(lit),
+            "missing literal {lit} in Allowed values doc on MuiButton:\n{btn_params}"
+        );
+    }
+    assert!(
+        !btn_params.contains("JsValue"),
+        "MuiButton variant/color/size must not degrade to JsValue:\n{btn_params}"
+    );
+
+    let tf_tsc = tsc_out
+        .code
+        .split("pub fn MuiTextField(")
+        .nth(1)
+        .expect("MuiTextField")
+        .split(");")
+        .next()
+        .expect("MuiTextField params");
+    assert!(
+        tf_tsc.contains("variant: Option<String>,")
+            && tf_tsc.contains("notched: Option<bool>,")
+            && tf_tsc.contains("hidden_label: Option<bool>,")
+            && tf_tsc.contains("underline: Option<bool>,"),
+        "MuiTextField must emit optional variant and all arm props:\n{tf_tsc}"
+    );
+}
+
+#[test]
+fn bloat_overhaul_dom_omit_csstype_collapse_stdlib_non_flattening_jsdoc_and_warning_hygiene() {
+    // 1. `ts_resolve.cjs` bloat overhaul:
+    //    - Custom `Omit<HTMLAttributes, ...>` mapped DOM props deduplicated to `#[props(html)]`
+    //    - `csstype` interfaces collapsed to `mires_react::Style` / `extends = mires_react::Style`
+    //    - Stdlib types (`String` branded, `Date`, `Blob`, `CustomEvent<D>`) never flattened
+    //    - Giant MDN browser-compat tables & `**Syntax**:` stripped from JSDoc
+    let unique = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("time")
+        .as_nanos();
+    let root = std::env::temp_dir().join(format!("mires-bindgen-bloat-{unique}"));
+    let write_rel = |rel: &str, body: &str| {
+        let full = root.join(rel);
+        std::fs::create_dir_all(full.parent().expect("parent")).expect("mkdir");
+        std::fs::write(&full, body).expect("write");
+    };
+    write_rel(
+        "node_modules/csstype/package.json",
+        r#"{"name":"csstype","types":"index.d.ts"}"#,
+    );
+    write_rel(
+        "node_modules/csstype/index.d.ts",
+        r#"
+            export interface StandardProperties<TLength = string | number> {
+                /**
+                 * Sets the foreground color.
+                 *
+                 * **Syntax**: `<color>`
+                 *
+                 * **Initial value**: `canvastext`
+                 *
+                 * | Chrome | Firefox | Safari | Edge |
+                 * | :---: | :---: | :---: | :---: |
+                 * | **1** | **1** | **1** | **12** |
+                 *
+                 * @see https://developer.mozilla.org/docs/Web/CSS/color
+                 */
+                color?: string;
+                backgroundColor?: string;
+                display?: string;
+                margin?: TLength;
+                padding?: TLength;
+                width?: TLength;
+                height?: TLength;
+                opacity?: number;
+                zIndex?: number;
+                flexDirection?: string;
+                justifyContent?: string;
+                alignItems?: string;
+            }
+            export interface Properties<TLength = string | number> extends StandardProperties<TLength> {}
+        "#,
+    );
+    write_rel(
+        "node_modules/@types/react/package.json",
+        r#"{"name":"@types/react","types":"index.d.ts"}"#,
+    );
+    write_rel(
+        "node_modules/@types/react/index.d.ts",
+        r#"
+            import * as CSS from "csstype";
+            export interface CSSProperties extends CSS.Properties<string | number> {}
+            export interface AriaAttributes {
+                "aria-label"?: string;
+                "aria-hidden"?: boolean;
+                "aria-expanded"?: boolean;
+            }
+            export interface DOMAttributes<T> {
+                children?: ReactNode;
+                onClick?: (e: any) => void;
+                onKeyDown?: (e: any) => void;
+            }
+            export interface HTMLAttributes<T> extends AriaAttributes, DOMAttributes<T> {
+                id?: string;
+                className?: string;
+                title?: string;
+                role?: string;
+                tabIndex?: number;
+                hidden?: boolean;
+                draggable?: boolean;
+                style?: CSSProperties;
+            }
+            export interface ReactElement { type: any; props: any; key: string | null; }
+            export type ReactNode = ReactElement | string | number | boolean | null | undefined;
+            export type FC<P = {}> = (props: P) => ReactElement | null;
+            export namespace JSX { export interface Element extends ReactElement {} }
+        "#,
+    );
+    write_rel(
+        "index.d.ts",
+        r#"
+            import * as React from "react";
+            import * as CSS from "csstype";
+
+            type CustomOmit<T, K extends keyof any> = { [P in Exclude<keyof T, K>]: T[P] };
+            type MakeCustom<T> = { [K in keyof T]?: T[K] | { get(): T[K] } };
+
+            /**
+             * Animated style bag.
+             *
+             * **Syntax**: `auto | <length>`
+             *
+             * | Chrome | Firefox | Safari |
+             * | :---: | :---: | :---: |
+             * | **21** | **28** | **9** |
+             *
+             * @see https://developer.mozilla.org/docs/Web/CSS/transform
+             */
+            export type MotionStyle = MakeCustom<CSS.Properties<string | number>> & {
+                x?: number;
+                y?: number;
+            };
+
+            export type PureCss = CSS.Properties<string | number>;
+
+            export type BrandedId = string & { readonly __brand: unique symbol };
+            export type MyDate = Date;
+            export type MyBlob = Blob;
+            export type MyCustomEvent<D> = CustomEvent<D>;
+            export interface AppEvent extends CustomEvent<{ ok: boolean }> {
+                source: string;
+            }
+
+            type MotionDivProps = CustomOmit<React.HTMLAttributes<HTMLDivElement>, "style"> & {
+                animate?: number;
+                style?: MotionStyle;
+            };
+            export declare const MotionDiv: React.FC<MotionDivProps>;
+        "#,
+    );
+
+    let entry = root.join("index.d.ts");
+    let out = generate_from_file(
+        &entry,
+        &BindgenOptions {
+            module: Some("bloat-free".to_owned()),
+            use_mires_react: true,
+            use_mires_web: true,
+            ts_resolve: true,
+            ..BindgenOptions::default()
+        },
+    )
+    .expect("bloat overhaul bindgen succeeds");
+    let _ = std::fs::remove_dir_all(&root);
+
+    assert_valid_generated_rust(&out.code);
+
+    // 1. CustomOmit<HTMLAttributes, ...> collapsed to #[props(html)] + own motion props only.
+    assert!(
+        out.code.contains("#[props(html)]\n    pub fn MotionDiv("),
+        "expected #[props(html)] on MotionDiv:\n{}",
+        out.code
+    );
+    let motion_params = out
+        .code
+        .split("pub fn MotionDiv(")
+        .nth(1)
+        .expect("MotionDiv")
+        .split(");")
+        .next()
+        .expect("MotionDiv params");
+    assert!(
+        motion_params.contains("animate: Option<f64>,")
+            && motion_params.contains("style: Option<MotionStyle>,"),
+        "expected own MotionDiv props:\n{motion_params}"
+    );
+    for redundant_dom in [
+        "class_name",
+        "aria_label",
+        "tab_index",
+        "title",
+        "role",
+        "draggable",
+    ] {
+        assert!(
+            !motion_params.contains(redundant_dom),
+            "redundant omitted DOM prop `{redundant_dom}` leaked into MotionDiv:\n{motion_params}"
+        );
+    }
+
+    // 2. MotionStyle collapsed to `extends = mires_react::Style` with ONLY x/y own props,
+    //    and PureCss collapsed to `mires_react::Style`.
+    assert!(
+        out.code
+            .contains("#[js_interface(extends = mires_react::Style)]\npub struct MotionStyle {"),
+        "expected MotionStyle to extend mires_react::Style:\n{}",
+        out.code
+    );
+    let motion_style = out
+        .code
+        .split("pub struct MotionStyle {")
+        .nth(1)
+        .expect("MotionStyle")
+        .split("\n}\n")
+        .next()
+        .expect("MotionStyle body");
+    assert!(
+        motion_style.contains("pub x: Option<f64>,")
+            && motion_style.contains("pub y: Option<f64>,")
+            && !motion_style.contains("background_color")
+            && !motion_style.contains("flex_direction"),
+        "MotionStyle must contain only non-CSS own props:\n{motion_style}"
+    );
+    assert!(
+        out.code.contains("pub type PureCss = mires_react::Style;"),
+        "PureCss must collapse to mires_react::Style:\n{}",
+        out.code
+    );
+
+    // 3. Stdlib types never flattened into String.prototype / Date.prototype / Event.prototype.
+    assert!(
+        out.code.contains("pub type BrandedId = JsString;"),
+        "{}",
+        out.code
+    );
+    assert!(
+        out.code.contains("pub type MyDate = JsValue;")
+            && out.code.contains("pub type MyBlob = JsValue;"),
+        "{}",
+        out.code
+    );
+    assert!(
+        out.code
+            .contains("#[js_interface(extends = mires_web::Event)]\npub struct MyCustomEvent<D> {")
+            && out.code.contains("pub detail: D,"),
+        "CustomEvent<D> must extend Event and preserve detail:\n{}",
+        out.code
+    );
+    assert!(
+        out.code
+            .contains("#[js_interface(extends = mires_web::Event)]\npub struct AppEvent {"),
+        "AppEvent must extend Event without flattening Event.prototype:\n{}",
+        out.code
+    );
+    for forbidden_proto in [
+        "anchor",
+        "blink",
+        "to_date_string",
+        "array_buffer",
+        "stop_propagation",
+    ] {
+        assert!(
+            !out.code.contains(forbidden_proto),
+            "stdlib prototype member `{forbidden_proto}` must not be flattened:\n{}",
+            out.code
+        );
+    }
+
+    // 4. Giant MDN tables / `**Syntax**:` / `@see developer.mozilla.org` stripped from JSDoc.
+    assert!(
+        out.code.contains("/// Animated style bag."),
+        "summary JSDoc line should be kept:\n{}",
+        out.code
+    );
+    for noisy_doc in ["| Chrome |", "**Syntax**:", "developer.mozilla.org"] {
+        assert!(
+            !out.code.contains(noisy_doc),
+            "MDN bloat `{noisy_doc}` must be trimmed from JSDoc:\n{}",
+            out.code
+        );
+    }
+}
+
+#[test]
+fn warning_deduplication_and_include_parser_warning_pruning() {
+    // 1. Parser warnings from pruned declarations (`DeadIface`) are discarded under `--include`,
+    //    while repeated warnings on retained items collapse into counted summaries.
+    let noisy_dts = r#"
+        export interface DeadIface {
+            [Symbol.iterator](): Iterator<string>;
+            [Symbol.toStringTag]: string;
+            bad: MissingDead;
+        }
+        export interface LiveIface {
+            [Symbol.iterator](): Iterator<string>;
+            [Symbol.toStringTag]: string;
+            a: MissingLive;
+            b: MissingLive;
+            c: MissingLive;
+            d: MissingLive;
+        }
+    "#;
+    let pruned_out = generate_from_dts(
+        noisy_dts,
+        &BindgenOptions {
+            module: Some("warn-hygiene".to_owned()),
+            include: vec!["LiveIface".to_owned()],
+            ..BindgenOptions::default()
+        },
+    )
+    .expect("warning hygiene bindgen succeeds");
+
+    assert_valid_generated_rust(&pruned_out.code);
+    assert!(
+        !pruned_out
+            .warnings
+            .iter()
+            .any(|w| w.contains("MissingDead")),
+        "warnings from pruned DeadIface must not appear: {:?}",
+        pruned_out.warnings
+    );
+    assert_eq!(
+        pruned_out.warnings.len(),
+        2,
+        "expected exactly 2 deduplicated warnings (computed key x2 + MissingLive x4), got: {:?}",
+        pruned_out.warnings
+    );
+    assert!(
+        pruned_out.warnings.iter().any(|w| {
+            w.contains("skipped computed interface member key")
+                && w.contains("(2 occurrences; first at line")
+        }),
+        "expected deduplicated parser warning with count and first line: {:?}",
+        pruned_out.warnings
+    );
+    assert!(
+        pruned_out
+            .warnings
+            .iter()
+            .any(|w| w.contains("MissingLive") && w.contains("(4 occurrences)")),
+        "expected deduplicated MissingLive warning with count: {:?}",
+        pruned_out.warnings
+    );
+
+    // 2. React prop-prefixed identical degradations across multiple components collapse with
+    //    `(N occurrences; first at `Comp.prop`)`.
+    let react_dts = r#"
+        import * as React from "react";
+        export declare const First: React.FC<{ val?: UnknownShared }>;
+        export declare const Second: React.FC<{ val?: UnknownShared }>;
+        export declare const Third: React.FC<{ other?: UnknownShared }>;
+    "#;
+    let react_out = generate_from_dts(
+        react_dts,
+        &BindgenOptions {
+            module: Some("react-warn".to_owned()),
+            use_mires_react: true,
+            ..BindgenOptions::default()
+        },
+    )
+    .expect("react warning dedup succeeds");
+    assert_eq!(
+        react_out.warnings.len(),
+        1,
+        "expected 3 identical prop degradations to collapse into 1 summary: {:?}",
+        react_out.warnings
+    );
+    assert!(
+        react_out.warnings[0].contains("UnknownShared")
+            && react_out.warnings[0].contains("(3 occurrences; first at `First.val`)"),
+        "{:?}",
+        react_out.warnings
+    );
+}
+
+#[test]
+fn v2_generic_hook_form_builder_callable_props_and_watch_overloads() {
+    let dts = r#"
+        export type FieldValues = Record<string, unknown>;
+
+        export interface RegisterOptions {
+            required?: boolean;
+            minLength?: number;
+        }
+
+        export interface UseFormRegisterReturn {
+            name: string;
+        }
+
+        export type UseFormRegister<TFieldValues extends FieldValues> = (
+            name: string,
+            options?: RegisterOptions
+        ) => UseFormRegisterReturn;
+
+        export interface UseFormWatch<TFieldValues extends FieldValues> {
+            (): TFieldValues;
+            (name: string): unknown;
+            (names: string[]): unknown[];
+        }
+
+        export interface UseFormProps<
+            TFieldValues extends FieldValues = FieldValues,
+            TContext = any,
+            TTransformedValues = TFieldValues
+        > {
+            defaultValues?: TFieldValues;
+            mode?: string;
+            onReset?: () => void;
+        }
+
+        export interface UseFormReturn<
+            TFieldValues extends FieldValues = FieldValues,
+            TContext = any,
+            TTransformedValues = TFieldValues
+        > {
+            register: UseFormRegister<TFieldValues>;
+            watch: UseFormWatch<TFieldValues>;
+            reset(values?: TTransformedValues): void;
+        }
+
+        export function useForm<
+            TFieldValues extends FieldValues = FieldValues,
+            TContext = any,
+            TTransformedValues = TFieldValues
+        >(
+            props?: UseFormProps<TFieldValues, TContext, TTransformedValues>
+        ): UseFormReturn<TFieldValues, TContext, TTransformedValues>;
+    "#;
+
+    let out = generate_from_dts(
+        dts,
+        &BindgenOptions {
+            module: Some("form-kit".to_owned()),
+            emit_header: true,
+            ..BindgenOptions::default()
+        },
+    )
+    .expect("v2 form-hook bindgen succeeds");
+
+    assert_valid_generated_rust(&out.code);
+
+    // 1. Dead `TContext` pruned across `UseFormProps` & `UseFormReturn`, and `TTransformedValues`
+    //    pruned from `UseFormProps` where it never appears!
+    assert!(
+        out.code
+            .contains("pub struct UseFormProps<TFieldValues = FieldValues> {"),
+        "expected dead TContext & TTransformedValues pruned from UseFormProps:\n{}",
+        out.code
+    );
+    assert!(
+        out.code.contains(
+            "pub struct UseFormReturn<TFieldValues = FieldValues, TTransformedValues = TFieldValues> {"
+        ),
+        "expected dead TContext pruned from UseFormReturn:\n{}",
+        out.code
+    );
+
+    // 2. Optional callback property `onReset?` stays a builder field on `UseFormProps`.
+    assert!(
+        out.code.contains("pub on_reset: Option<JsFn<(), ()>>,"),
+        "optional callback property should stay a struct field:\n{}",
+        out.code
+    );
+
+    // 3. `useForm` instantiates defaulted optional-only generics to zero-turbofish primary
+    //    `use_form()` + `use_form_with(props: UseFormProps)` AND emits `use_form_typed<...>`.
+    for expected in [
+        "pub fn use_form() -> UseFormReturn;",
+        "pub fn use_form_with(props: UseFormProps) -> UseFormReturn;",
+        "pub fn use_form_typed<TFieldValues, TTransformedValues>(props: Option<UseFormProps<TFieldValues>>) -> UseFormReturn<TFieldValues, TTransformedValues>;",
+    ] {
+        assert!(
+            out.code.contains(expected),
+            "missing `{expected}` in:\n{}",
+            out.code
+        );
+    }
+
+    // 4. Non-optional pure callable properties (`register`, `watch`) promoted to direct
+    //    `#[js(method = "...")]` methods with trailing-optional split and descriptive overloads!
+    for expected in [
+        r#"#[js(method = "register")]"#,
+        "pub fn register(&self, name: &str) -> UseFormRegisterReturn;",
+        "pub fn register_with(&self, name: &str, options: RegisterOptions) -> UseFormRegisterReturn;",
+        r#"#[js(method = "watch")]"#,
+        "pub fn watch(&self) -> TFieldValues;",
+        "pub fn watch_name(&self, name: &str) -> JsValue;",
+        "pub fn watch_names(&self, names: JsArray<JsString>) -> JsArray<JsValue>;",
+        r#"#[js(method = "reset")]"#,
+        "pub fn reset(&self);",
+        "pub fn reset_with(&self, values: TTransformedValues);",
+    ] {
+        assert!(
+            out.code.contains(expected),
+            "missing `{expected}` in:\n{}",
+            out.code
+        );
+    }
+
+    // 5. Verify `ts_resolve.cjs` preserves multi-overload callable properties end-to-end too!
+    let root = make_temp_test_dir("v2-form-tsc");
+    let entry = root.join("index.d.ts");
+    std::fs::write(&entry, dts).expect("write index.d.ts");
+    let tsc_out = generate_from_file(
+        &entry,
+        &BindgenOptions {
+            module: Some("form-kit".to_owned()),
+            emit_header: true,
+            ts_resolve: true,
+            ..BindgenOptions::default()
+        },
+    )
+    .expect("v2 form-hook with ts_resolve succeeds");
+    let _ = std::fs::remove_dir_all(&root);
+    assert_valid_generated_rust(&tsc_out.code);
+    for expected in [
+        "pub fn use_form() -> UseFormReturn;",
+        "pub fn use_form_with(props: UseFormProps) -> UseFormReturn;",
+        "pub fn register(&self, name: &str) -> UseFormRegisterReturn;",
+        "pub fn register_with(&self, name: &str, options: RegisterOptions) -> UseFormRegisterReturn;",
+        "pub fn watch(&self) -> TFieldValues;",
+        "pub fn watch_name(&self, name: &str) -> JsValue;",
+        "pub fn watch_names(&self, names: JsArray<JsString>) -> JsArray<JsValue>;",
+    ] {
+        assert!(
+            tsc_out.code.contains(expected),
+            "missing `{expected}` in ts_resolve output:\n{}",
+            tsc_out.code
+        );
+    }
+}
+
+#[test]
+fn v2_generic_hook_query_4_generics_3_overloads_dedup_and_linked_unification() {
+    let dts = r#"
+        export interface DefaultError {
+            message: string;
+        }
+        export type QueryKey = ReadonlyArray<unknown>;
+        export declare class QueryClient {
+            invalidateQueries(): void;
+        }
+
+        export interface UseQueryOptions<
+            TQueryFnData = unknown,
+            TError = DefaultError,
+            TData = TQueryFnData,
+            TQueryKey extends QueryKey = QueryKey
+        > {
+            queryKey: TQueryKey;
+            queryFn?: () => Promise<TQueryFnData>;
+            select?: (data: TQueryFnData) => TData;
+            onError?: (err: TError) => void;
+            enabled?: boolean;
+        }
+
+        export interface UseQueryResult<
+            TData = unknown,
+            TError = DefaultError
+        > {
+            data: TData | undefined;
+            error: TError | null;
+            isLoading: boolean;
+        }
+
+        export function useQuery<
+            TQueryFnData = unknown,
+            TError = DefaultError,
+            TData = TQueryFnData,
+            TQueryKey extends QueryKey = QueryKey
+        >(
+            options: UseQueryOptions<TQueryFnData, TError, TData, TQueryKey>,
+            queryClient?: QueryClient
+        ): UseQueryResult<TData, TError>;
+        export function useQuery<
+            TQueryFnData = unknown,
+            TError = DefaultError,
+            TData = TQueryFnData,
+            TQueryKey extends QueryKey = QueryKey
+        >(
+            options: UseQueryOptions<TQueryFnData, TError, TData, TQueryKey>,
+            queryClient?: QueryClient
+        ): UseQueryResult<TData, TError>;
+        export function useQuery<
+            TQueryFnData = unknown,
+            TError = DefaultError,
+            TData = TQueryFnData,
+            TQueryKey extends QueryKey = QueryKey
+        >(
+            options: UseQueryOptions<TQueryFnData, TError, TData, TQueryKey>,
+            queryClient?: QueryClient
+        ): UseQueryResult<TData, TError>;
+    "#;
+
+    let out = generate_from_dts(
+        dts,
+        &BindgenOptions {
+            module: Some("query-kit".to_owned()),
+            emit_header: true,
+            ..BindgenOptions::default()
+        },
+    )
+    .expect("v2 query-hook bindgen succeeds");
+
+    assert_valid_generated_rust(&out.code);
+
+    // 1. All 3 identical-after-lowering overloads collapse to 1 (zero `use_query_2`/`use_query_3`).
+    assert!(
+        !out.code.contains("use_query_2") && !out.code.contains("use_query_3"),
+        "duplicate overloads must collapse:\n{}",
+        out.code
+    );
+
+    // 2. Primary binding unifies `TData = TQueryFnData`, defaults `TError = DefaultError` and
+    //    `TQueryKey = QueryKey`, splits optional `queryClient?`, and emits `use_query_typed`.
+    for expected in [
+        "pub fn use_query<TQueryFnData>(options: UseQueryOptions<TQueryFnData>) -> UseQueryResult<TQueryFnData>;",
+        "pub fn use_query_with<TQueryFnData>(options: UseQueryOptions<TQueryFnData>, query_client: QueryClient) -> UseQueryResult<TQueryFnData>;",
+        "pub fn use_query_typed<TQueryFnData, TError, TData, TQueryKey>(options: UseQueryOptions<TQueryFnData, TError, TData, TQueryKey>, query_client: Option<QueryClient>) -> UseQueryResult<TData, TError>;",
+    ] {
+        assert!(
+            out.code.contains(expected),
+            "missing `{expected}` in:\n{}",
+            out.code
+        );
+    }
+}
+
+#[test]
+fn v2_hybrid_callable_const_module_and_value_level_store_handle() {
+    let dts = r#"
+        export interface ToastData {
+            duration?: number;
+            description?: string;
+        }
+
+        export declare const toast: ((message: string, data?: ToastData) => string) & {
+            success(message: string, data?: ToastData): string;
+            error(message: string, data?: ToastData): string;
+            dismiss(id?: string): void;
+        };
+
+        export interface StoreApi<T> {
+            getState(): T;
+            setState(partial: T, replace?: boolean): void;
+            subscribe(listener: (state: T) => void): () => void;
+        }
+
+        export interface UseBoundStore<T> extends StoreApi<T> {
+            (): T;
+            <U>(selector: (state: T) => U): U;
+        }
+
+        export function create<T>(initializer: () => T): UseBoundStore<T>;
+    "#;
+
+    let check_code = |code: &str, label: &str| {
+        assert_valid_generated_rust(code);
+
+        // 1. Module-exported hybrid callable `const toast`: value-namespace `pub fn toast` +
+        //    `pub fn toast_with` AND module-namespace `pub mod toast { success, success_with, ... }`.
+        for expected in [
+            r#"#[js(call = "toast")]"#,
+            "pub fn toast(message: &str) -> JsString;",
+            "pub fn toast_with(message: &str, data: ToastData) -> JsString;",
+            "pub mod toast {",
+            r#"#[js(call = "toast.success")]"#,
+            "pub fn success(message: &str) -> JsString;",
+            "pub fn success_with(message: &str, data: ToastData) -> JsString;",
+            r#"#[js(call = "toast.error")]"#,
+            "pub fn error(message: &str) -> JsString;",
+            "pub fn error_with(message: &str, data: ToastData) -> JsString;",
+            r#"#[js(call = "toast.dismiss")]"#,
+            "pub fn dismiss();",
+            "pub fn dismiss_with(id: &str);",
+        ] {
+            assert!(
+                code.contains(expected),
+                "[{label}] missing `{expected}` in:\n{code}"
+            );
+        }
+
+        // 2. Value-level hybrid callable handle `UseBoundStore<T>`: opaque handle with `.call()`
+        //    + `.call_selector<U>(...)` AND `#[js(method = "...")]` (`get_state`, `set_state`,
+        //    `set_state_with`, `subscribe`).
+        for expected in [
+            "pub type UseBoundStore<T>;",
+            r#"#[js(method = "getState")]"#,
+            "pub fn get_state(&self) -> T;",
+            r#"#[js(method = "setState")]"#,
+            "pub fn set_state(&self, partial: T);",
+            "pub fn set_state_with(&self, partial: T, replace: bool);",
+            r#"#[js(method = "subscribe")]"#,
+            "pub fn subscribe(&self, listener: JsFn<(T,), ()>) -> JsFn<(), ()>;",
+            "pub fn call(&self) -> T",
+            "pub fn call_selector<U>(&self, selector: JsFn<(T,), U>) -> U",
+            "pub fn create<T>(initializer: JsFn<(), T>) -> UseBoundStore<T>;",
+        ] {
+            assert!(
+                code.contains(expected),
+                "[{label}] missing `{expected}` in:\n{code}"
+            );
+        }
+    };
+
+    // Pure-Rust `.d.ts` pipeline
+    let pure_out = generate_from_dts(
+        dts,
+        &BindgenOptions {
+            module: Some("hybrid-kit".to_owned()),
+            emit_header: true,
+            ..BindgenOptions::default()
+        },
+    )
+    .expect("pure-Rust hybrid bindgen succeeds");
+    check_code(&pure_out.code, "pure-rust");
+
+    // `ts_resolve.cjs` end-to-end pipeline
+    let root = make_temp_test_dir("v2-hybrid-tsc");
+    let entry = root.join("index.d.ts");
+    std::fs::write(&entry, dts).expect("write index.d.ts");
+    let tsc_out = generate_from_file(
+        &entry,
+        &BindgenOptions {
+            module: Some("hybrid-kit".to_owned()),
+            emit_header: true,
+            ts_resolve: true,
+            ..BindgenOptions::default()
+        },
+    )
+    .expect("tsc hybrid bindgen succeeds");
+    let _ = std::fs::remove_dir_all(&root);
+    check_code(&tsc_out.code, "ts-resolve");
+}
+
+#[test]
+fn v2_whole_graph_phantom_generic_pruning_and_trailing_opt_collision_guard() {
+    let dts = r#"
+        // Chained phantom generics across Interface -> TypeAliasObject -> Class + self-cycle.
+        export interface Inner<TLive, TDead> {
+            value: TLive;
+        }
+        export type Wrapper<TLive, TDead = string> = {
+            inner: Inner<TLive, TDead>;
+        };
+        export declare class GraphNode<TKeep, TPhantom = number> {
+            item(): Wrapper<TKeep, TPhantom>;
+            next(): GraphNode<TKeep, TPhantom> | null;
+        }
+
+        // Trailing optional collision guard: real `connectWith` already exists!
+        export function connect(url: string, timeout?: number): void;
+        export function connectWith(url: string, token: string): void;
+
+        // Multi-optional (`o >= 2`) keeps Option<...> parameters on `_with`.
+        export function send(payload: string, retries?: number, compress?: boolean): void;
+    "#;
+
+    let out = generate_from_dts(
+        dts,
+        &BindgenOptions {
+            module: Some("graph-kit".to_owned()),
+            emit_header: true,
+            ..BindgenOptions::default()
+        },
+    )
+    .expect("v2 phantom + collision guard bindgen succeeds");
+
+    assert_valid_generated_rust(&out.code);
+
+    // 1. Whole-graph fixed-point pruning strips `TDead` & `TPhantom` at declarations AND sites!
+    for expected in [
+        "pub struct Inner<TLive> {",
+        "pub struct Wrapper<TLive> {",
+        "pub inner: Inner<TLive>,",
+        "pub type GraphNode<TKeep>;",
+        "pub fn item(&self) -> Wrapper<TKeep>;",
+        "pub fn next(&self) -> Option<GraphNode<TKeep>>;",
+    ] {
+        assert!(
+            out.code.contains(expected),
+            "missing `{expected}` in:\n{}",
+            out.code
+        );
+    }
+    assert!(
+        !out.code.contains("TDead") && !out.code.contains("TPhantom"),
+        "phantom generic params must be completely pruned:\n{}",
+        out.code
+    );
+
+    // 2. Real `connectWith` keeps `pub fn connect_with`, while `connect`'s optional companion
+    //    avoids colliding by allocating `connect_with_2`.
+    for expected in [
+        "pub fn connect(url: &str);",
+        "pub fn connect_with_2(url: &str, timeout: f64);",
+        r#"#[js(call = "connectWith")]"#,
+        "pub fn connect_with(url: &str, token: &str);",
+    ] {
+        assert!(
+            out.code.contains(expected),
+            "missing `{expected}` in:\n{}",
+            out.code
+        );
+    }
+
+    // 3. Multi-optional (`o == 2`) emits required-only `send` + `send_with` with `Option<...>`.
+    for expected in [
+        "pub fn send(payload: &str);",
+        "pub fn send_with(payload: &str, retries: Option<f64>, compress: Option<bool>);",
+    ] {
+        assert!(
+            out.code.contains(expected),
+            "missing `{expected}` in:\n{}",
+            out.code
+        );
+    }
+}
+
+#[test]
+fn v2_local_source_infer_module_specifier_uses_relative_posix_path() {
+    // 1. Relative local source paths normalize to `./...` (or `../...`).
+    assert_eq!(
+        infer_module_specifier(Path::new("src/bridge.tsx")).as_deref(),
+        Some("./src/bridge.tsx")
+    );
+    assert_eq!(
+        infer_module_specifier(Path::new("./src/bridge.ts")).as_deref(),
+        Some("./src/bridge.ts")
+    );
+    assert_eq!(
+        infer_module_specifier(Path::new("../web/bridge.jsx")).as_deref(),
+        Some("../web/bridge.jsx")
+    );
+
+    // 2. Absolute local `.tsx` inside a project with `package.json` must return `./src/bridge.tsx`,
+    //    NEVER the app's own npm package name from `package.json`!
+    let root = make_temp_test_dir("v2-local-specifier");
+    std::fs::write(root.join("package.json"), r#"{"name": "my-app-root"}"#).expect("pkg.json");
+    std::fs::create_dir_all(root.join("src")).expect("mkdir src");
+    let bridge = root.join("src").join("bridge.tsx");
+    std::fs::write(&bridge, "export function hello(): void {}\n").expect("write bridge.tsx");
+    let dts = root.join("src").join("types.d.ts");
+    std::fs::write(&dts, "export declare function hello(): void;\n").expect("write types.d.ts");
+    let nm_ts = root.join("node_modules").join("dep-pkg").join("index.ts");
+    std::fs::create_dir_all(nm_ts.parent().expect("parent")).expect("mkdir nm");
+    std::fs::write(&nm_ts, "export function dep(): void {}\n").expect("write dep");
+
+    assert_eq!(
+        infer_module_specifier(&bridge).as_deref(),
+        Some("./src/bridge.tsx")
+    );
+    let resolved = resolve_entry_point_from("src/bridge.tsx", &root).expect("resolve bridge.tsx");
+    assert_eq!(
+        resolved.inferred_module.as_deref(),
+        Some("./src/bridge.tsx")
+    );
+
+    // 3. `.d.ts` files outside `node_modules/` continue to resolve from ancestor `package.json`.
+    assert_eq!(infer_module_specifier(&dts).as_deref(), Some("my-app-root"));
+
+    // 4. `.ts` files inside `node_modules/` still resolve to their bare npm package name.
+    assert_eq!(infer_module_specifier(&nm_ts).as_deref(), Some("dep-pkg"));
+
+    let _ = std::fs::remove_dir_all(&root);
 }

@@ -8,7 +8,7 @@ use core::task::{Context, Poll, Waker};
 
 use crate::{
     js_bindings, on_settled, promise_from_future, task, HostCallReturn, HostHandle, HostReturn,
-    HostValue, JsValue,
+    HostValue, JsError, JsValue,
 };
 
 /// A native JavaScript `Promise`.
@@ -49,6 +49,47 @@ impl Promise {
         F: Future<Output = Result<JsValue, JsValue>> + 'static,
     {
         future_to_promise(future).read()
+    }
+
+    /// Converts a fallible Rust future producing `Result<T, JsError>` into a native JavaScript
+    /// `Promise`, marshaling `T` via [`marshal_to_js`](crate::marshal_to_js) (no
+    /// `#[derive(ToJs)]` required) and rejecting with a JavaScript `Error` on `Err`.
+    #[must_use]
+    pub fn from_rust_future<T, F>(future: F) -> Self
+    where
+        T: 'static,
+        F: Future<Output = Result<T, JsError>> + 'static,
+    {
+        Self::from_future(async move {
+            match future.await {
+                Ok(value) => Ok(crate::marshal_to_js(&value)),
+                Err(err) => Err(err.to_js_value()),
+            }
+        })
+    }
+
+    /// Awaits this `Promise` and decodes its resolved value into `T` via
+    /// [`marshal_from_js`](crate::marshal_from_js) (no `#[derive(FromJs)]` required).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`JsError`] if the promise rejects or if decoding the resolved value into `T`
+    /// fails.
+    pub async fn await_rust<T>(self) -> Result<T, JsError> {
+        let raw = self.await.map_err(JsError::from_js_value)?;
+        crate::marshal_from_js(raw)
+    }
+
+    /// Awaits this `Promise` and decodes its JSON-parsed resolved value into `T` via
+    /// [`marshal_from_js_json`](crate::marshal_from_js_json) (no `#[derive(FromJs)]` required).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`JsError`] if the promise rejects or if decoding the resolved value into `T`
+    /// fails.
+    pub async fn await_rust_json<T>(self) -> Result<T, JsError> {
+        let raw = self.await.map_err(JsError::from_js_value)?;
+        crate::marshal_from_js_json(raw)
     }
 
     /// Erases this `Promise` handle to an opaque [`JsValue`].
@@ -114,6 +155,15 @@ impl<T> Clone for TypedPromise<T> {
 
 impl<T> Copy for TypedPromise<T> {}
 
+impl<T> crate::host::sealed::Sealed for TypedPromise<T> {}
+
+impl<T> HostValue for TypedPromise<T> {
+    #[inline(always)]
+    fn accepts(value: JsValue) -> bool {
+        Promise::accepts(value)
+    }
+}
+
 impl<T> TypedPromise<T> {
     /// Wraps an untyped host [`Promise`] as a [`TypedPromise<T>`].
     #[must_use]
@@ -128,6 +178,38 @@ impl<T> TypedPromise<T> {
     #[must_use]
     pub const fn into_promise(self) -> Promise {
         self.inner
+    }
+
+    /// Erases the static resolved type parameter `T`, viewing this promise as
+    /// `TypedPromise<JsValue>`.
+    #[inline(always)]
+    #[must_use]
+    pub const fn as_untyped(self) -> TypedPromise<JsValue> {
+        TypedPromise::from_promise(self.inner)
+    }
+
+    /// Creates a [`TypedPromise<T>`] resolved with `value` (`Promise.resolve(value)`).
+    #[must_use]
+    pub fn resolve(value: T) -> Self
+    where
+        T: HostReturn,
+    {
+        Self::from_promise(Promise::resolve(value.into_js_value()))
+    }
+
+    /// Creates a [`TypedPromise<T>`] resolved with `value`, marshaled via
+    /// [`marshal_to_js`](crate::marshal_to_js) (no `#[derive(ToJs)]` required).
+    #[must_use]
+    pub fn resolve_rust(value: &T) -> Self {
+        Self::from_promise(Promise::resolve(crate::marshal_to_js(value)))
+    }
+
+    /// Creates a [`TypedPromise<T>`] rejected with `reason` (`Promise.reject(reason)`).
+    ///
+    /// To reject with a [`JsError`], pass `err.to_js_value()`.
+    #[must_use]
+    pub fn reject(reason: impl Into<JsValue>) -> Self {
+        Self::from_promise(Promise::reject(reason.into()))
     }
 
     /// Converts a Rust future producing `Result<T, JsValue>` into a [`TypedPromise<T>`].
@@ -153,18 +235,91 @@ impl<T> TypedPromise<T> {
         }))
     }
 
+    /// Converts a fallible Rust future producing `Result<T, JsError>` into a [`TypedPromise<T>`],
+    /// marshaling `T` via [`marshal_to_js`](crate::marshal_to_js) (no `#[derive(ToJs)]` or
+    /// `serde` required) and rejecting with a JavaScript `Error` on `Err`.
+    ///
+    /// Unlike [`from_future`](Self::from_future), `T` may be any Rust struct, enum, `String`, or
+    /// `Vec<U>`. Call [`as_untyped`](Self::as_untyped) if a host hook expects
+    /// `TypedPromise<JsValue>`.
+    ///
+    /// ```no_run
+    /// use mires::prelude::*;
+    ///
+    /// struct User {
+    ///     id: u32,
+    ///     name: String,
+    /// }
+    ///
+    /// let query_fn: JsFn<(), TypedPromise<User>> = JsFn::new(|| {
+    ///     TypedPromise::from_rust_future(async move {
+    ///         Ok(User {
+    ///             id: 1,
+    ///             name: String::from("Ada"),
+    ///         })
+    ///     })
+    /// });
+    /// let _ = query_fn;
+    /// ```
+    ///
+    /// ```compile_fail
+    /// use mires::{JsError, TypedPromise};
+    ///
+    /// struct User {
+    ///     id: u32,
+    /// }
+    ///
+    /// // Mismatched future output (`i32` instead of `User`) is rejected at compile time.
+    /// let _bad: TypedPromise<User> =
+    ///     TypedPromise::from_rust_future(async { Ok::<i32, JsError>(42) });
+    /// ```
+    #[must_use]
+    pub fn from_rust_future<F>(future: F) -> Self
+    where
+        T: 'static,
+        F: Future<Output = Result<T, JsError>> + 'static,
+    {
+        Self::from_promise(Promise::from_rust_future(future))
+    }
+
     /// Converts an already-erased Rust future producing `Result<JsValue, JsValue>` into a
     /// [`TypedPromise<T>`] without checking that the resolved value matches `T`.
     ///
-    /// Prefer [`from_future`](Self::from_future) in application code. This escape hatch exists for
-    /// macro-generated export wrappers that marshal `T` to a host [`JsValue`] before resolving the
-    /// promise.
+    /// Prefer [`from_future`](Self::from_future) or [`from_rust_future`](Self::from_rust_future)
+    /// in application code. This escape hatch exists for macro-generated export wrappers that
+    /// marshal `T` to a host [`JsValue`] before resolving the promise.
     #[must_use]
     pub fn from_raw_future<F>(future: F) -> Self
     where
         F: Future<Output = Result<JsValue, JsValue>> + 'static,
     {
         Self::from_promise(Promise::from_future(future))
+    }
+
+    /// Awaits this [`TypedPromise<T>`] and decodes its resolved value into `T` via
+    /// [`marshal_from_js`](crate::marshal_from_js) (no `#[derive(FromJs)]` or `serde` required).
+    ///
+    /// Unlike `.await` ([`IntoFuture`]), which requires `T: HostCallReturn`, this works for
+    /// arbitrary Rust structs, enums, `String`, `Vec<U>`, etc.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`JsError`] if the promise rejects or if decoding the resolved value into `T`
+    /// fails.
+    pub async fn await_rust(self) -> Result<T, JsError> {
+        self.inner.await_rust::<T>().await
+    }
+
+    /// Awaits this [`TypedPromise<T>`] and decodes its JSON-parsed resolved value into `T` via
+    /// [`marshal_from_js_json`](crate::marshal_from_js_json) (no `#[derive(FromJs)]` or `serde`
+    /// required).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`JsError`] if the promise rejects or if decoding the resolved value into `T`
+    /// fails.
+    pub async fn await_rust_json(self) -> Result<T, JsError> {
+        self.inner.await_rust_json::<T>().await
     }
 
     /// Erases this `TypedPromise` handle to an opaque [`JsValue`].
@@ -213,6 +368,15 @@ impl<T> From<TypedPromise<T>> for Promise {
 impl<T> From<TypedPromise<T>> for JsValue {
     fn from(value: TypedPromise<T>) -> Self {
         value.as_value()
+    }
+}
+
+impl<T> TryFrom<JsValue> for TypedPromise<T> {
+    type Error = JsValue;
+
+    #[inline(always)]
+    fn try_from(value: JsValue) -> Result<Self, Self::Error> {
+        value.try_read()
     }
 }
 
@@ -665,6 +829,7 @@ mod tests {
         )]
         let cloned = Clone::clone(&copied);
         assert_eq!(typed.into_promise().raw(), 123);
+        assert_eq!(typed.as_untyped().into_promise().raw(), 123);
         let as_promise: Promise = cloned.into();
         assert_eq!(as_promise.raw(), 123);
 
@@ -678,7 +843,20 @@ mod tests {
             p_unit: TypedPromise<()>,
             p_i32: TypedPromise<i32>,
             p_str: TypedPromise<crate::JsString>,
+            p_raw: Promise,
         ) {
+            struct PlainUser {
+                #[expect(dead_code, reason = "zero-derive promise payload test fixture")]
+                id: u32,
+                #[expect(dead_code, reason = "zero-derive promise payload test fixture")]
+                name: String,
+            }
+
+            fn assert_host_value<T: HostValue + Copy>() {}
+            assert_host_value::<TypedPromise<()>>();
+            assert_host_value::<TypedPromise<JsValue>>();
+            assert_host_value::<TypedPromise<PlainUser>>();
+
             let _: TypedPromise<()> = TypedPromise::from_future(async { Ok(()) });
             let _: TypedPromise<i32> = TypedPromise::from_future(async { Ok(42_i32) });
             let _: TypedPromise<String> =
@@ -686,8 +864,60 @@ mod tests {
             let _f_unit: TypedPromiseFuture<()> = p_unit.into_future();
             let _f_i32: TypedPromiseFuture<i32> = p_i32.into_future();
             let _f_str: TypedPromiseFuture<crate::JsString> = p_str.into_future();
+
+            // `TypedPromise` zero-derive Rust future / resolve / reject / untyped / JsFn helpers.
+            let _resolved_i32: TypedPromise<i32> = TypedPromise::resolve(7);
+            let _resolved_unit: TypedPromise<()> = TypedPromise::resolve(());
+            let _resolved_rust: TypedPromise<PlainUser> = TypedPromise::resolve_rust(&PlainUser {
+                id: 1,
+                name: String::from("Ada"),
+            });
+            let _rejected: TypedPromise<PlainUser> = TypedPromise::reject("denied");
+
+            let p_user: TypedPromise<PlainUser> = TypedPromise::from_rust_future(async move {
+                let raw_val = p_raw.await?;
+                let _ = raw_val;
+                Ok(PlainUser {
+                    id: 1,
+                    name: String::from("Ada"),
+                })
+            });
+            let p_untyped: TypedPromise<JsValue> = p_user.as_untyped();
+            let _ = p_untyped;
+
+            // `TypedPromise<T>: HostValue` enables `JsFn<(), TypedPromise<T>>` (e.g. `useQuery`'s `queryFn`).
+            let _query_fn_typed: crate::JsFn<(), TypedPromise<PlainUser>> =
+                crate::JsFn::new(|| {
+                    TypedPromise::from_rust_future(async {
+                        Ok(PlainUser {
+                            id: 2,
+                            name: String::from("Grace"),
+                        })
+                    })
+                });
+            let _query_fn_untyped: crate::JsFn<(), TypedPromise<JsValue>> =
+                crate::JsFn::new(|| {
+                    TypedPromise::from_rust_future(async {
+                        Ok(PlainUser {
+                            id: 3,
+                            name: String::from("Linus"),
+                        })
+                    })
+                    .as_untyped()
+                });
+
+            let _try_from: Result<TypedPromise<PlainUser>, JsValue> =
+                TypedPromise::try_from(JsValue::undefined());
+
+            let _await_user = async move {
+                let _u1: PlainUser = p_user.await_rust().await?;
+                let _u2: PlainUser = p_user.await_rust_json().await?;
+                let _u3: PlainUser = p_raw.await_rust::<PlainUser>().await?;
+                let _u4: PlainUser = p_raw.await_rust_json::<PlainUser>().await?;
+                Ok::<(), JsError>(())
+            };
         }
-        let _keep: fn(TypedPromise<()>, TypedPromise<i32>, TypedPromise<crate::JsString>) =
+        let _keep: fn(TypedPromise<()>, TypedPromise<i32>, TypedPromise<crate::JsString>, Promise) =
             check_typed_promise_futures;
     }
 }

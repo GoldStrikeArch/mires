@@ -1,0 +1,49 @@
+{
+  "name": "@mires/cli",
+  "version": "0.2.2",
+  "description": "Prebuilt cargo-mires CLI binaries distributed via npm optionalDependencies (zero postinstall scripts)",
+  "license": "MIT OR Apache-2.0",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/GoldStrikeArch/mires.git",
+    "directory": "packages/mires-cli"
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "type": "module",
+  "publishConfig": {
+    "access": "public"
+  },
+  "bin": {
+    "cargo-mires": "./bin/cargo-mires.mjs",
+    "mires": "./bin/cargo-mires.mjs"
+  },
+  "exports": {
+    ".": "./index.mjs",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "index.mjs",
+    "bin/cargo-mires.mjs",
+    "README.md"
+  ],
+  "optionalDependencies": {
+    "@mires/cli-darwin-arm64": "0.2.2",
+    "@mires/cli-darwin-x64": "0.2.2",
+    "@mires/cli-linux-arm64-gnu": "0.2.2",
+    "@mires/cli-linux-x64-gnu": "0.2.2",
+    "@mires/cli-win32-arm64-msvc": "0.2.2",
+    "@mires/cli-win32-x64-msvc": "0.2.2"
+  },
+  "scripts": {
+    "test": "node --test test.mjs"
+  },
+  "keywords": [
+    "mires",
+    "cargo-mires",
+    "rust",
+    "esm",
+    "cli"
+  ]
+}

@@ -566,8 +566,8 @@ assert.ok(!counterDts.includes("mountSearch"), "counter.d.mts must only describe
 assert.ok(counterDts.includes("initialCount: number"), "camelCase struct field missing:\n" + counterDts);
 assert.ok(counterDts.includes("labelText: string"), "camelCase struct field missing:\n" + counterDts);
 assert.ok(counterDts.includes("type: string"), "renamed field `type` missing:\n" + counterDts);
-assert.ok(counterDts.includes("onClick?: ((arg0: HTMLElement) => void) | undefined"), "typed JsFn onClick missing:\n" + counterDts);
-assert.ok(counterDts.includes("onChange: (arg0: string) => number"), "typed JsFn onChange missing:\n" + counterDts);
+assert.ok(counterDts.includes("onClick?: ((domNode: HTMLElement) => void) | undefined"), "typed JsFn onClick missing:\n" + counterDts);
+assert.ok(counterDts.includes("onChange: (value: string) => number"), "typed JsFn onChange missing:\n" + counterDts);
 assert.ok(counterDts.includes("newValue: string; key: string"), "renamed enum variant fields missing:\n" + counterDts);
 
 const widgetDts = fs.readFileSync(widgetChunk.dts, "utf8");
@@ -616,9 +616,9 @@ if (typeof Symbol.dispose !== "undefined") {
 }
 
 const storeDts = fs.readFileSync(storeBuild.dts, "utf8");
-assert.ok(storeDts.includes("export declare function makeAdder(offset: number): (arg0: number) => number;"), storeDts);
-assert.ok(storeDts.includes("((arg0: number) => number)[]"), "parenthesized fn array type missing:\n" + storeDts);
-assert.ok(storeDts.includes("((arg0: number) => number) | undefined"), "parenthesized optional fn type missing:\n" + storeDts);
+assert.ok(storeDts.includes("export declare function makeAdder(offset: number): (value: number) => number;"), storeDts);
+assert.ok(storeDts.includes("((value: number) => number)[]"), "parenthesized fn array type missing:\n" + storeDts);
+assert.ok(storeDts.includes("((value: number) => number) | undefined"), "parenthesized optional fn type missing:\n" + storeDts);
 assert.ok(storeDts.includes("__MiresDisposableBase"), "conditional Symbol.dispose base missing from .d.mts:\n" + storeDts);
 assert.ok(storeDts.includes("export declare class Store extends __MiresDisposableBase"), "Store must extend __MiresDisposableBase:\n" + storeDts);
 assert.ok(storeDts.includes("addItem("), "camelCase method addItem missing:\n" + storeDts);

@@ -1,0 +1,2676 @@
+//! Local JS/TS/TSX/JSX asset resolution, pure-Rust ESM graph walking, specifier rewriting,
+//! and isolated local subgraph compilation for `--npm` packages.
+
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::convert::Infallible;
+use std::fs;
+use std::io::Write as _;
+use std::ops::ControlFlow;
+use std::path::{Component, Path, PathBuf};
+use std::process::{Command, Stdio};
+
+use mires_config::{ArtifactManifest, SafeRelPath, Sha256Hex};
+use serde::{Deserialize, Serialize};
+
+use crate::error::{command_failed, io_err, MiresError, Result};
+use crate::metadata::{normalize_lexical_path, ResolvedNpmConfig};
+use crate::npm;
+use crate::util::{canonicalize_clean, fingerprint, TempFileGuard};
+
+use super::manifest::{
+    classify_non_portable_npm_import, extract_local_asset_candidates, NonPortableImportReason,
+};
+use super::publish::same_existing_file;
+
+const LOCAL_BUNDLE_SCRIPT: &str = include_str!("local_bundle.cjs");
+
+/// Subdirectory inside `out_dir` where compiled local TS/TSX/JSX/CSS bundles are staged.
+pub(crate) const LOCAL_BUNDLE_SUBDIR: &str = "_mires_local";
+
+const TS_JS_RESOLVE_EXTS: &[&str] = &[".tsx", ".ts", ".mts", ".cts", ".jsx", ".js", ".mjs", ".cjs"];
+
+// ============================================================================
+// Pure-Rust JS/ESM Lexer, Specifier Extractor, Rewriter, and Export Detector
+// ============================================================================
+
+/// Kind of ES module specifier statement encountered in JS/TS source.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum EsmSpecifierKind {
+    StaticImport,
+    StaticReexport,
+    DynamicImport,
+}
+
+/// Extracted ES module specifier along with the exact byte span of its string literal token
+/// (including opening and closing quotes).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct EsmSpecifierSpan {
+    pub(crate) specifier: String,
+    pub(crate) literal_start: usize,
+    pub(crate) literal_end: usize,
+    pub(crate) kind: EsmSpecifierKind,
+}
+
+/// Result of a single streaming pass over JS/ESM source extracting both all ESM specifiers and
+/// whether any top-level `export` declaration exists.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub(crate) struct EsmScanSummary {
+    pub(crate) specifiers: Vec<EsmSpecifierSpan>,
+    pub(crate) has_any_export: bool,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum JsToken<'a> {
+    Ident(&'a str),
+    String { start: usize, end: usize },
+    Punct(u8),
+    OtherValue,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum TemplateState {
+    Text,
+    Interp(usize),
+}
+
+fn is_ident_start(b: u8) -> bool {
+    b.is_ascii_alphabetic() || b == b'_' || b == b'$' || b >= 0x80
+}
+
+fn is_ident_continue(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_' || b == b'$' || b >= 0x80
+}
+
+fn keyword_allows_regex(ident: &str) -> bool {
+    matches!(
+        ident,
+        "return"
+            | "case"
+            | "throw"
+            | "typeof"
+            | "void"
+            | "delete"
+            | "in"
+            | "instanceof"
+            | "new"
+            | "of"
+            | "await"
+            | "yield"
+            | "else"
+            | "do"
+            | "export"
+            | "default"
+            | "from"
+            | "as"
+    )
+}
+
+fn skip_line_comment(b: &[u8], mut i: usize) -> usize {
+    i += 2;
+    while i < b.len() && b[i] != b'\n' {
+        i += 1;
+    }
+    i
+}
+
+fn skip_block_comment(b: &[u8], mut i: usize) -> usize {
+    i += 2;
+    while i + 1 < b.len() {
+        if b[i] == b'*' && b[i + 1] == b'/' {
+            return i + 2;
+        }
+        i += 1;
+    }
+    b.len()
+}
+
+fn scan_quoted(b: &[u8], start: usize, quote: u8) -> usize {
+    let mut i = start + 1;
+    while i < b.len() {
+        if b[i] == b'\\' {
+            i = (i + 2).min(b.len());
+            continue;
+        }
+        if b[i] == quote {
+            return i + 1;
+        }
+        i += 1;
+    }
+    b.len()
+}
+
+/// Attempt to scan a JS regex literal `/pattern/flags` starting at `start`.
+/// Returns `None` if an unescaped newline or EOF is reached before closing `/` (indicating
+/// division rather than a regex literal).
+fn try_scan_regex(b: &[u8], start: usize) -> Option<usize> {
+    let mut i = start + 1;
+    let mut in_class = false;
+    while i < b.len() {
+        match b[i] {
+            b'\\' => {
+                if i + 1 >= b.len() || matches!(b[i + 1], b'\n' | b'\r') {
+                    return None;
+                }
+                i += 2;
+            }
+            b'\n' | b'\r' => return None,
+            b'[' => {
+                in_class = true;
+                i += 1;
+            }
+            b']' => {
+                in_class = false;
+                i += 1;
+            }
+            b'/' if !in_class => {
+                i += 1;
+                while i < b.len() && is_ident_continue(b[i]) {
+                    i += 1;
+                }
+                return Some(i);
+            }
+            _ => i += 1,
+        }
+    }
+    None
+}
+
+/// Streaming byte-level JS/ESM lexer yielding one token at a time with O(template nesting)
+/// memory and zero `Vec<JsToken>` allocation. Skips BOM, `#!` shebang, comments, string
+/// interiors, regex literals, and template text while tokenizing expressions inside template
+/// `${ ... }` interpolations.
+#[derive(Clone)]
+struct JsTokenCursor<'a> {
+    src: &'a str,
+    bytes: &'a [u8],
+    pos: usize,
+    prev_allows_regex: bool,
+    tpl_stack: Vec<TemplateState>,
+}
+
+impl<'a> JsTokenCursor<'a> {
+    fn new(src: &'a str) -> Self {
+        let bytes = src.as_bytes();
+        let len = bytes.len();
+        let mut pos = if bytes.starts_with(b"\xef\xbb\xbf") {
+            3
+        } else {
+            0
+        };
+        if pos + 1 < len && bytes[pos] == b'#' && bytes[pos + 1] == b'!' {
+            while pos < len && bytes[pos] != b'\n' {
+                pos += 1;
+            }
+        }
+        Self {
+            src,
+            bytes,
+            pos,
+            prev_allows_regex: true,
+            tpl_stack: Vec::new(),
+        }
+    }
+
+    fn next_token(&mut self) -> Option<JsToken<'a>> {
+        let b = self.bytes;
+        let len = b.len();
+
+        while self.pos < len {
+            if matches!(self.tpl_stack.last(), Some(TemplateState::Text)) {
+                match b[self.pos] {
+                    b'\\' => {
+                        self.pos = (self.pos + 2).min(len);
+                    }
+                    b'`' => {
+                        self.tpl_stack.pop();
+                        self.pos += 1;
+                        self.prev_allows_regex = false;
+                        return Some(JsToken::OtherValue);
+                    }
+                    b'$' if self.pos + 1 < len && b[self.pos + 1] == b'{' => {
+                        self.tpl_stack.push(TemplateState::Interp(1));
+                        self.prev_allows_regex = true;
+                        self.pos += 2;
+                        return Some(JsToken::Punct(b'{'));
+                    }
+                    _ => self.pos += 1,
+                }
+                continue;
+            }
+
+            let c = b[self.pos];
+            if c.is_ascii_whitespace() {
+                self.pos += 1;
+                continue;
+            }
+            if c == b'/' && self.pos + 1 < len && b[self.pos + 1] == b'/' {
+                self.pos = skip_line_comment(b, self.pos);
+                continue;
+            }
+            if c == b'/' && self.pos + 1 < len && b[self.pos + 1] == b'*' {
+                self.pos = skip_block_comment(b, self.pos);
+                continue;
+            }
+            if c == b'/' && self.prev_allows_regex {
+                if let Some(end) = try_scan_regex(b, self.pos) {
+                    self.pos = end;
+                    self.prev_allows_regex = false;
+                    return Some(JsToken::OtherValue);
+                }
+            }
+            if c == b'\'' || c == b'"' {
+                let start = self.pos;
+                let end = scan_quoted(b, start, c);
+                self.pos = end;
+                self.prev_allows_regex = false;
+                return Some(JsToken::String { start, end });
+            }
+            if c == b'`' {
+                self.tpl_stack.push(TemplateState::Text);
+                self.pos += 1;
+                continue;
+            }
+            if c.is_ascii_digit() {
+                self.pos += 1;
+                while self.pos < len && (is_ident_continue(b[self.pos]) || b[self.pos] == b'.') {
+                    self.pos += 1;
+                }
+                self.prev_allows_regex = false;
+                return Some(JsToken::OtherValue);
+            }
+            if is_ident_start(c) {
+                let start = self.pos;
+                self.pos += 1;
+                while self.pos < len && is_ident_continue(b[self.pos]) {
+                    self.pos += 1;
+                }
+                let ident = &self.src[start..self.pos];
+                self.prev_allows_regex = keyword_allows_regex(ident);
+                return Some(JsToken::Ident(ident));
+            }
+
+            if let Some(TemplateState::Interp(braces)) = self.tpl_stack.last_mut() {
+                if c == b'{' {
+                    *braces += 1;
+                } else if c == b'}' {
+                    *braces -= 1;
+                    if *braces == 0 {
+                        self.tpl_stack.pop();
+                        self.pos += 1;
+                        return Some(JsToken::Punct(b'}'));
+                    }
+                }
+            }
+
+            // Handle `++` / `--` so `/` after postfix increment is division.
+            if (c == b'+' || c == b'-') && self.pos + 1 < len && b[self.pos + 1] == c {
+                self.pos += 2;
+                return Some(JsToken::Punct(c));
+            }
+
+            self.pos += 1;
+            self.prev_allows_regex = !matches!(c, b')' | b']');
+            return Some(JsToken::Punct(c));
+        }
+
+        None
+    }
+}
+
+fn decode_js_string_literal(raw_literal: &str) -> Option<String> {
+    let bytes = raw_literal.as_bytes();
+    if bytes.len() < 2 {
+        return None;
+    }
+    let quote = bytes[0];
+    if !matches!(quote, b'\'' | b'"') || bytes[bytes.len() - 1] != quote {
+        return None;
+    }
+    let inner = &raw_literal[1..raw_literal.len() - 1];
+    if !inner.contains('\\') {
+        return Some(inner.to_owned());
+    }
+    let mut out = String::with_capacity(inner.len());
+    let mut chars = inner.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch != '\\' {
+            out.push(ch);
+            continue;
+        }
+        let Some(esc) = chars.next() else {
+            break;
+        };
+        match esc {
+            '\n' => {}
+            '\r' => {
+                if chars.peek() == Some(&'\n') {
+                    chars.next();
+                }
+            }
+            'n' => out.push('\n'),
+            'r' => out.push('\r'),
+            't' => out.push('\t'),
+            '0' => out.push('\0'),
+            '\\' => out.push('\\'),
+            '\'' => out.push('\''),
+            '"' => out.push('"'),
+            'x' => {
+                let h1 = chars.next()?;
+                let h2 = chars.next()?;
+                let hex = format!("{h1}{h2}");
+                let code = u32::from_str_radix(&hex, 16).ok()?;
+                out.push(char::from_u32(code)?);
+            }
+            'u' => {
+                if chars.peek() == Some(&'{') {
+                    chars.next();
+                    let mut hex = String::new();
+                    for c in chars.by_ref() {
+                        if c == '}' {
+                            break;
+                        }
+                        hex.push(c);
+                    }
+                    let code = u32::from_str_radix(&hex, 16).ok()?;
+                    out.push(char::from_u32(code)?);
+                } else {
+                    let mut hex = String::with_capacity(4);
+                    for _ in 0..4 {
+                        hex.push(chars.next()?);
+                    }
+                    let code = u32::from_str_radix(&hex, 16).ok()?;
+                    out.push(char::from_u32(code)?);
+                }
+            }
+            other => out.push(other),
+        }
+    }
+    Some(out)
+}
+
+fn is_valid_export_next(tok: Option<JsToken<'_>>) -> bool {
+    matches!(
+        tok,
+        Some(
+            JsToken::Punct(b'*' | b'{')
+                | JsToken::Ident(
+                    "default"
+                        | "function"
+                        | "async"
+                        | "class"
+                        | "const"
+                        | "let"
+                        | "var"
+                        | "type"
+                        | "interface"
+                        | "declare"
+                        | "enum"
+                        | "namespace"
+                        | "abstract"
+                )
+        )
+    )
+}
+
+fn visit_esm_stream<B>(
+    src: &str,
+    mut on_export_decl: impl FnMut() -> ControlFlow<B>,
+    mut on_specifier: impl FnMut(EsmSpecifierSpan) -> ControlFlow<B>,
+) -> ControlFlow<B> {
+    let mut cursor = JsTokenCursor::new(src);
+    let mut depth = 0usize;
+    let mut prev_is_dot = false;
+
+    while let Some(tok) = cursor.next_token() {
+        match tok {
+            JsToken::Punct(b'{' | b'(' | b'[') => {
+                depth += 1;
+                prev_is_dot = false;
+            }
+            JsToken::Punct(b'}' | b')' | b']') => {
+                depth = depth.saturating_sub(1);
+                prev_is_dot = false;
+            }
+            JsToken::Ident("import") if !prev_is_dot => {
+                let mut look = cursor.clone();
+                let t1 = look.next_token();
+
+                // Dynamic import: `import("...")` or `import("...", ...)` at any depth.
+                if matches!(t1, Some(JsToken::Punct(b'('))) {
+                    if let Some(JsToken::String { start, end }) = look.next_token() {
+                        let after_string = look.clone();
+                        if matches!(look.next_token(), Some(JsToken::Punct(b')' | b','))) {
+                            cursor = after_string;
+                            depth += 1; // consumed `(`
+                            prev_is_dot = false;
+                            if let Some(specifier) = decode_js_string_literal(&src[start..end]) {
+                                on_specifier(EsmSpecifierSpan {
+                                    specifier,
+                                    literal_start: start,
+                                    literal_end: end,
+                                    kind: EsmSpecifierKind::DynamicImport,
+                                })?;
+                            }
+                            continue;
+                        }
+                    }
+                } else if depth == 0 {
+                    // Static import declarations only occur at top level (`depth == 0`).
+                    if let Some(JsToken::String { start, end }) = t1 {
+                        cursor = look;
+                        prev_is_dot = false;
+                        if let Some(specifier) = decode_js_string_literal(&src[start..end]) {
+                            on_specifier(EsmSpecifierSpan {
+                                specifier,
+                                literal_start: start,
+                                literal_end: end,
+                                kind: EsmSpecifierKind::StaticImport,
+                            })?;
+                        }
+                        continue;
+                    }
+                    if !matches!(t1, Some(JsToken::Punct(b'.'))) {
+                        if let Some(spec_span) = scan_static_import_from(src, t1, &mut look) {
+                            cursor = look;
+                            prev_is_dot = false;
+                            on_specifier(spec_span)?;
+                            continue;
+                        }
+                    }
+                }
+                prev_is_dot = false;
+            }
+            JsToken::Ident("export") if depth == 0 && !prev_is_dot => {
+                let mut look = cursor.clone();
+                let t1 = look.next_token();
+                if is_valid_export_next(t1) {
+                    on_export_decl()?;
+                }
+                if let Some(spec_span) = scan_static_export_from(src, t1, &mut look) {
+                    cursor = look;
+                    prev_is_dot = false;
+                    on_specifier(spec_span)?;
+                    continue;
+                }
+                prev_is_dot = false;
+            }
+            _ => {
+                prev_is_dot = matches!(tok, JsToken::Punct(b'.'));
+            }
+        }
+    }
+
+    ControlFlow::Continue(())
+}
+
+/// Stream every static `import ... from "..."`, side-effect `import "..."`, `export ... from "..."`,
+/// and static string-literal dynamic `import("...")` specifier in `src` with O(1) extra memory.
+pub(crate) fn for_each_esm_specifier(src: &str, mut visit: impl FnMut(EsmSpecifierSpan)) {
+    match visit_esm_stream::<Infallible>(
+        src,
+        || ControlFlow::Continue(()),
+        |span| {
+            visit(span);
+            ControlFlow::Continue(())
+        },
+    ) {
+        ControlFlow::Continue(()) => {}
+    }
+}
+
+/// Return `true` as soon as any ESM specifier in `src` satisfies `predicate`, streaming in O(1)
+/// memory and short-circuiting on the first match.
+#[must_use]
+pub(crate) fn any_esm_specifier(
+    src: &str,
+    mut predicate: impl FnMut(&EsmSpecifierSpan) -> bool,
+) -> bool {
+    visit_esm_stream(
+        src,
+        || ControlFlow::Continue(()),
+        |span| {
+            if predicate(&span) {
+                ControlFlow::Break(())
+            } else {
+                ControlFlow::Continue(())
+            }
+        },
+    )
+    .is_break()
+}
+
+/// Scan `src` in a single streaming pass, returning all ESM specifiers and whether `src` contains
+/// at least one top-level `export` declaration.
+#[must_use]
+pub(crate) fn scan_esm_module(src: &str) -> EsmScanSummary {
+    let mut summary = EsmScanSummary::default();
+    match visit_esm_stream::<Infallible>(
+        src,
+        || {
+            summary.has_any_export = true;
+            ControlFlow::Continue(())
+        },
+        |span| {
+            summary.specifiers.push(span);
+            ControlFlow::Continue(())
+        },
+    ) {
+        ControlFlow::Continue(()) => {}
+    }
+    summary
+}
+
+/// Extract all static `import ... from "..."`, side-effect `import "..."`, `export ... from "..."`,
+/// and static string-literal dynamic `import("...")` specifiers with exact byte spans.
+#[must_use]
+pub(crate) fn extract_esm_specifiers(src: &str) -> Vec<EsmSpecifierSpan> {
+    let mut out = Vec::new();
+    for_each_esm_specifier(src, |span| out.push(span));
+    out
+}
+
+fn scan_static_import_from<'a>(
+    src: &'a str,
+    first: Option<JsToken<'a>>,
+    cursor: &mut JsTokenCursor<'a>,
+) -> Option<EsmSpecifierSpan> {
+    let mut brace_depth = 0usize;
+    let mut current = first;
+    while let Some(tok) = current {
+        match tok {
+            JsToken::Punct(b'{') => brace_depth += 1,
+            JsToken::Punct(b'}') => {
+                if brace_depth == 0 {
+                    return None;
+                }
+                brace_depth -= 1;
+            }
+            JsToken::Ident("from") if brace_depth == 0 => {
+                if let Some(JsToken::String { start, end }) = cursor.next_token() {
+                    let specifier = decode_js_string_literal(&src[start..end])?;
+                    return Some(EsmSpecifierSpan {
+                        specifier,
+                        literal_start: start,
+                        literal_end: end,
+                        kind: EsmSpecifierKind::StaticImport,
+                    });
+                }
+                return None;
+            }
+            JsToken::Punct(b';' | b'(' | b')' | b'[' | b']' | b'=') if brace_depth == 0 => {
+                return None;
+            }
+            _ => {}
+        }
+        current = cursor.next_token();
+    }
+    None
+}
+
+fn scan_static_export_from<'a>(
+    src: &'a str,
+    mut first: Option<JsToken<'a>>,
+    cursor: &mut JsTokenCursor<'a>,
+) -> Option<EsmSpecifierSpan> {
+    if matches!(first, Some(JsToken::Ident("type"))) {
+        first = cursor.next_token();
+    }
+    let after_clause = match first? {
+        JsToken::Punct(b'*') => {
+            let next = cursor.next_token()?;
+            if matches!(next, JsToken::Ident("as")) {
+                match cursor.next_token()? {
+                    JsToken::Ident(_) | JsToken::String { .. } => cursor.next_token()?,
+                    _ => return None,
+                }
+            } else {
+                next
+            }
+        }
+        JsToken::Punct(b'{') => {
+            let mut brace_depth = 1usize;
+            while brace_depth > 0 {
+                match cursor.next_token()? {
+                    JsToken::Punct(b'{') => brace_depth += 1,
+                    JsToken::Punct(b'}') => brace_depth -= 1,
+                    _ => {}
+                }
+            }
+            cursor.next_token()?
+        }
+        _ => return None,
+    };
+    if !matches!(after_clause, JsToken::Ident("from")) {
+        return None;
+    }
+    let JsToken::String { start, end } = cursor.next_token()? else {
+        return None;
+    };
+    let specifier = decode_js_string_literal(&src[start..end])?;
+    Some(EsmSpecifierSpan {
+        specifier,
+        literal_start: start,
+        literal_end: end,
+        kind: EsmSpecifierKind::StaticReexport,
+    })
+}
+
+/// Rewrite exact `import` / `export ... from` / dynamic `import("...")` string literal spans
+/// according to `rewrites`, leaving all other strings, comments, templates, and line numbers
+/// untouched.
+#[must_use]
+pub(crate) fn rewrite_esm_specifiers(
+    src: &str,
+    rewrites: &BTreeMap<String, String>,
+) -> (String, bool) {
+    if rewrites.is_empty() {
+        return (src.to_owned(), false);
+    }
+    let mut edits: Vec<(usize, usize, String)> = Vec::new();
+    for_each_esm_specifier(src, |span| {
+        if let Some(new_spec) = rewrites.get(&span.specifier) {
+            let quote = src
+                .as_bytes()
+                .get(span.literal_start)
+                .copied()
+                .unwrap_or(b'"');
+            let formatted = format_single_line_js_string(new_spec, quote);
+            edits.push((span.literal_start, span.literal_end, formatted));
+        }
+    });
+    if edits.is_empty() {
+        return (src.to_owned(), false);
+    }
+    edits.sort_by_key(|(start, _, _)| *start);
+
+    let mut out = String::with_capacity(src.len() + edits.len() * 16);
+    let mut cursor = 0usize;
+    for (start, end, replacement) in edits {
+        if start < cursor {
+            continue;
+        }
+        out.push_str(&src[cursor..start]);
+        out.push_str(&replacement);
+        cursor = end;
+    }
+    out.push_str(&src[cursor..]);
+    (out, true)
+}
+
+fn format_single_line_js_string(value: &str, preferred_quote: u8) -> String {
+    let quote = if preferred_quote == b'\'' { '\'' } else { '"' };
+    let mut out = String::with_capacity(value.len() + 2);
+    out.push(quote);
+    for ch in value.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            c if c == quote => {
+                out.push('\\');
+                out.push(c);
+            }
+            c => out.push(c),
+        }
+    }
+    out.push(quote);
+    out
+}
+
+/// Returns `true` when `src` contains at least one top-level ES module `export` declaration.
+#[must_use]
+pub(crate) fn has_any_js_export(src: &str) -> bool {
+    visit_esm_stream(
+        src,
+        || ControlFlow::Break(()),
+        |_| ControlFlow::Continue(()),
+    )
+    .is_break()
+}
+
+// ============================================================================
+// JSONC Stripper & `tsconfig.json` / `tsconfig.app.json` Path Alias Discovery
+// ============================================================================
+
+fn strip_jsonc(raw: &str) -> String {
+    let text = raw.strip_prefix('\u{feff}').unwrap_or(raw);
+    let bytes = text.as_bytes();
+    let len = bytes.len();
+    let mut no_comments = String::with_capacity(len);
+    let mut i = 0usize;
+    let mut in_string = false;
+
+    while i < len {
+        let c = bytes[i];
+        if in_string {
+            let ch = text[i..].chars().next().unwrap_or('\0');
+            no_comments.push(ch);
+            if c == b'\\' && i + 1 < len {
+                let next_ch = text[i + 1..].chars().next().unwrap_or('\0');
+                no_comments.push(next_ch);
+                i += 1 + next_ch.len_utf8();
+                continue;
+            }
+            if c == b'"' {
+                in_string = false;
+            }
+            i += ch.len_utf8();
+            continue;
+        }
+        if c == b'"' {
+            in_string = true;
+            no_comments.push('"');
+            i += 1;
+            continue;
+        }
+        if c == b'/' && i + 1 < len && bytes[i + 1] == b'/' {
+            i = skip_line_comment(bytes, i);
+            continue;
+        }
+        if c == b'/' && i + 1 < len && bytes[i + 1] == b'*' {
+            i = skip_block_comment(bytes, i);
+            continue;
+        }
+        // Preserve multi-byte UTF-8 safely by slicing char boundary.
+        let ch = text[i..].chars().next().unwrap_or('\0');
+        no_comments.push(ch);
+        i += ch.len_utf8();
+    }
+
+    // Remove trailing commas before `}` or `]` outside strings.
+    let nb = no_comments.as_bytes();
+    let nlen = nb.len();
+    let mut cleaned = String::with_capacity(nlen);
+    let mut j = 0usize;
+    in_string = false;
+    while j < nlen {
+        let c = nb[j];
+        if in_string {
+            let ch = no_comments[j..].chars().next().unwrap_or('\0');
+            cleaned.push(ch);
+            if c == b'\\' && j + 1 < nlen {
+                let next_ch = no_comments[j + 1..].chars().next().unwrap_or('\0');
+                cleaned.push(next_ch);
+                j += 1 + next_ch.len_utf8();
+                continue;
+            }
+            if c == b'"' {
+                in_string = false;
+            }
+            j += ch.len_utf8();
+            continue;
+        }
+        if c == b'"' {
+            in_string = true;
+            cleaned.push('"');
+            j += 1;
+            continue;
+        }
+        if c == b',' {
+            let mut k = j + 1;
+            while k < nlen && nb[k].is_ascii_whitespace() {
+                k += 1;
+            }
+            if k < nlen && matches!(nb[k], b'}' | b']') {
+                j += 1;
+                continue;
+            }
+        }
+        let ch = no_comments[j..].chars().next().unwrap_or('\0');
+        cleaned.push(ch);
+        j += ch.len_utf8();
+    }
+    cleaned
+}
+
+#[derive(Clone, Debug)]
+struct TsConfigData {
+    config_path: PathBuf,
+    dir: PathBuf,
+    base_url: Option<PathBuf>,
+    paths_base: PathBuf,
+    paths: BTreeMap<String, Vec<String>>,
+    files_empty: bool,
+    references: Vec<String>,
+}
+
+impl TsConfigData {
+    fn has_path_options(&self) -> bool {
+        !self.paths.is_empty() || self.base_url.is_some()
+    }
+
+    fn resolve_alias(&self, spec: &str, allowed_roots: &[PathBuf]) -> Option<Result<PathBuf>> {
+        for (pattern, targets) in &self.paths {
+            let matched_wildcard = if let Some((prefix, suffix)) = pattern.split_once('*') {
+                if spec.len() < prefix.len() + suffix.len()
+                    || !spec.starts_with(prefix)
+                    || !spec.ends_with(suffix)
+                {
+                    continue;
+                }
+                Some(&spec[prefix.len()..spec.len() - suffix.len()])
+            } else {
+                if spec != pattern {
+                    continue;
+                }
+                None
+            };
+
+            for target in targets {
+                let replaced = match matched_wildcard {
+                    Some(wild) => target.replace('*', wild),
+                    None => target.clone(),
+                };
+                let candidate = join_posix_relative(&self.paths_base, &replaced);
+                if let Some(found) = resolve_file_with_extensions(&candidate) {
+                    return Some(validate_within_roots(
+                        &found,
+                        allowed_roots,
+                        &format!("tsconfig alias `{spec}`"),
+                    ));
+                }
+            }
+            return Some(Err(MiresError::Build(format!(
+                "path alias `{spec}` matched `{pattern}` in `{}` but no target file exists",
+                self.config_path.display()
+            ))));
+        }
+        None
+    }
+}
+
+fn resolve_tsconfig_ref(base_dir: &Path, raw_ref: &str) -> Option<PathBuf> {
+    let trimmed = raw_ref.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let full = join_posix_relative(base_dir, trimmed);
+    if full.is_file() {
+        return Some(full);
+    }
+    let with_json = crate::util::append_ext(&full, ".json");
+    if with_json.is_file() {
+        return Some(with_json);
+    }
+    let nested = full.join("tsconfig.json");
+    nested.is_file().then_some(nested)
+}
+
+fn load_tsconfig_data(path: &Path, visited: &mut BTreeSet<PathBuf>) -> Option<TsConfigData> {
+    let canon = canonicalize_clean(path);
+    if !visited.insert(canon.clone()) {
+        return None;
+    }
+    let raw = fs::read_to_string(&canon).ok()?;
+    let doc: serde_json::Value = serde_json::from_str(&strip_jsonc(&raw)).ok()?;
+    let dir = canon.parent()?.to_path_buf();
+
+    let mut base_url: Option<PathBuf> = None;
+    let mut paths_base = dir.clone();
+    let mut paths: BTreeMap<String, Vec<String>> = BTreeMap::new();
+
+    if let Some(ext_raw) = doc.get("extends").and_then(serde_json::Value::as_str) {
+        if ext_raw.starts_with('.') {
+            if let Some(parent_path) = resolve_tsconfig_ref(&dir, ext_raw) {
+                if let Some(parent) = load_tsconfig_data(&parent_path, visited) {
+                    base_url = parent.base_url;
+                    paths_base = parent.paths_base;
+                    paths = parent.paths;
+                }
+            }
+        }
+    }
+
+    if let Some(opts) = doc
+        .get("compilerOptions")
+        .and_then(serde_json::Value::as_object)
+    {
+        if let Some(bu) = opts
+            .get("baseUrl")
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let resolved_bu = join_posix_relative(&dir, bu);
+            paths_base = resolved_bu.clone();
+            base_url = Some(resolved_bu);
+        }
+        if let Some(p_obj) = opts.get("paths").and_then(serde_json::Value::as_object) {
+            for (k, v) in p_obj {
+                if let Some(arr) = v.as_array() {
+                    let targets: Vec<String> = arr
+                        .iter()
+                        .filter_map(serde_json::Value::as_str)
+                        .map(str::to_owned)
+                        .collect();
+                    if !targets.is_empty() {
+                        paths.insert(k.clone(), targets);
+                    }
+                }
+            }
+            if base_url.is_none() {
+                paths_base = dir.clone();
+            }
+        }
+    }
+
+    let files_empty = doc
+        .get("files")
+        .and_then(serde_json::Value::as_array)
+        .is_some_and(Vec::is_empty);
+
+    let references: Vec<String> = doc
+        .get("references")
+        .and_then(serde_json::Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|item| item.get("path").and_then(serde_json::Value::as_str))
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default();
+
+    Some(TsConfigData {
+        config_path: canon,
+        dir,
+        base_url,
+        paths_base,
+        paths,
+        files_empty,
+        references,
+    })
+}
+
+fn discover_tsconfig(dirs: &[PathBuf]) -> Option<TsConfigData> {
+    let root_path = dirs
+        .iter()
+        .map(|d| d.join("tsconfig.json"))
+        .find(|p| p.is_file())?;
+
+    let mut visited = BTreeSet::new();
+    let root = load_tsconfig_data(&root_path, &mut visited)?;
+    if root.has_path_options() && !root.files_empty {
+        return Some(root);
+    }
+
+    let mut refs = Vec::new();
+    let mut queue = VecDeque::new();
+    queue.push_back(root.clone());
+    while let Some(cur) = queue.pop_front() {
+        for raw_ref in &cur.references {
+            if let Some(ref_path) = resolve_tsconfig_ref(&cur.dir, raw_ref) {
+                if let Some(ref_data) = load_tsconfig_data(&ref_path, &mut visited) {
+                    refs.push(ref_data.clone());
+                    queue.push_back(ref_data);
+                }
+            }
+        }
+    }
+
+    let is_app = |c: &TsConfigData| {
+        c.config_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.eq_ignore_ascii_case("tsconfig.app.json"))
+    };
+    refs.iter()
+        .find(|c| is_app(c) && c.has_path_options())
+        .or_else(|| refs.iter().find(|c| c.has_path_options()))
+        .or_else(|| refs.iter().find(|c| is_app(c)))
+        .or_else(|| refs.first())
+        .cloned()
+        .or(Some(root))
+}
+
+// ============================================================================
+// Path Resolution & Boundary Checks
+// ============================================================================
+
+pub(super) fn join_posix_relative(base: &Path, rel: &str) -> PathBuf {
+    let mut path = base.to_path_buf();
+    for seg in rel.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                path.push("..");
+            }
+            normal => path.push(normal),
+        }
+    }
+    normalize_lexical_path(&path)
+}
+
+/// Join a POSIX-delimited relative path onto `base` component-by-component without altering
+/// `base`'s lexical prefix (so `strip_prefix(base)` stays valid across platforms and Windows
+/// never observes mixed `/` and `\` separators).
+pub(super) fn join_posix_segments(base: &Path, rel: &str) -> PathBuf {
+    let mut path = base.to_path_buf();
+    for seg in rel.split('/') {
+        if !seg.is_empty() && seg != "." {
+            path.push(seg);
+        }
+    }
+    path
+}
+
+fn resolve_file_with_extensions(candidate: &Path) -> Option<PathBuf> {
+    if candidate.is_file() {
+        return Some(candidate.to_path_buf());
+    }
+    if let Some(ext) = candidate.extension().and_then(|e| e.to_str()) {
+        // Support TS NodeNext `.js`/`.mjs` specifiers pointing to `.ts`/`.tsx`/`.mts` source files.
+        let ts_fallbacks: &[&str] = match ext {
+            "js" => &["ts", "tsx"],
+            "jsx" => &["tsx", "ts"],
+            "mjs" => &["mts", "ts", "tsx"],
+            "cjs" => &["cts", "ts"],
+            _ => &[],
+        };
+        for fallback_ext in ts_fallbacks {
+            let alt = candidate.with_extension(fallback_ext);
+            if alt.is_file() {
+                return Some(alt);
+            }
+        }
+    }
+    for ext in TS_JS_RESOLVE_EXTS {
+        let mut os = candidate.as_os_str().to_os_string();
+        os.push(ext);
+        let with_ext = PathBuf::from(os);
+        if with_ext.is_file() {
+            return Some(with_ext);
+        }
+    }
+    if candidate.is_dir() {
+        for ext in TS_JS_RESOLVE_EXTS {
+            let idx = candidate.join(format!("index{ext}"));
+            if idx.is_file() {
+                return Some(idx);
+            }
+        }
+    }
+    None
+}
+
+fn validate_within_roots(
+    target: &Path,
+    allowed_roots: &[PathBuf],
+    context: &str,
+) -> Result<PathBuf> {
+    let canon = canonicalize_clean(target);
+    if allowed_roots.iter().any(|root| canon.starts_with(root)) {
+        return Ok(canon);
+    }
+    Err(MiresError::Build(format!(
+        "{context} resolves to `{}` which escapes the enclosing project/workspace boundary",
+        canon.display()
+    )))
+}
+
+fn is_plain_esm_extension(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| matches!(ext, "js" | "mjs"))
+}
+
+fn relative_posix_between(from_dir: &Path, to_file: &Path) -> Option<String> {
+    let from_comps: Vec<Component<'_>> = from_dir.components().collect();
+    let to_comps: Vec<Component<'_>> = to_file.components().collect();
+    if from_comps.first() != to_comps.first() {
+        return None;
+    }
+    let mut common = 0usize;
+    while common < from_comps.len()
+        && common < to_comps.len()
+        && from_comps[common] == to_comps[common]
+    {
+        common += 1;
+    }
+    let mut parts: Vec<String> = Vec::new();
+    for comp in &from_comps[common..] {
+        if matches!(comp, Component::Normal(_)) {
+            parts.push("..".to_owned());
+        }
+    }
+    for comp in &to_comps[common..] {
+        if let Component::Normal(seg) = comp {
+            parts.push(seg.to_string_lossy().into_owned());
+        }
+    }
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join("/"))
+    }
+}
+
+fn relative_import_specifier(from_artifact_rel: &str, to_target_rel: &str) -> String {
+    let from_dir = from_artifact_rel
+        .rsplit_once('/')
+        .map_or("", |(dir, _)| dir);
+    let from_parts: Vec<&str> = from_dir.split('/').filter(|s| !s.is_empty()).collect();
+    let to_parts: Vec<&str> = to_target_rel.split('/').filter(|s| !s.is_empty()).collect();
+    let mut common = 0usize;
+    while common < from_parts.len()
+        && common < to_parts.len()
+        && from_parts[common] == to_parts[common]
+    {
+        common += 1;
+    }
+    let ups = from_parts.len() - common;
+    let mut rel_parts: Vec<&str> = vec![".."; ups];
+    rel_parts.extend_from_slice(&to_parts[common..]);
+    let joined = rel_parts.join("/");
+    if ups == 0 {
+        format!("./{joined}")
+    } else {
+        joined
+    }
+}
+
+fn compute_allowed_roots_and_bases(
+    manifest_dir: &Path,
+    js_dir: Option<&Path>,
+    workspace_root: &Path,
+) -> (Vec<PathBuf>, Vec<PathBuf>, Vec<PathBuf>) {
+    let canon_manifest = canonicalize_clean(manifest_dir);
+    let mut allowed_roots = vec![canon_manifest.clone()];
+    let mut search_bases = vec![canon_manifest.clone()];
+    let src_dir = canon_manifest.join("src");
+    if src_dir.is_dir() {
+        search_bases.push(src_dir);
+    }
+
+    let mut tsconfig_dirs = Vec::new();
+    if let Some(js) = js_dir.filter(|d| d.is_dir()) {
+        let canon_js = canonicalize_clean(js);
+        if !allowed_roots.contains(&canon_js) {
+            allowed_roots.push(canon_js.clone());
+        }
+        if !search_bases.contains(&canon_js) {
+            search_bases.push(canon_js.clone());
+        }
+        tsconfig_dirs.push(canon_js);
+    }
+    if !tsconfig_dirs.contains(&canon_manifest) {
+        tsconfig_dirs.push(canon_manifest.clone());
+    }
+
+    if workspace_root.is_dir() {
+        let canon_ws = canonicalize_clean(workspace_root);
+        if canon_manifest.starts_with(&canon_ws) {
+            if !allowed_roots.contains(&canon_ws) {
+                allowed_roots.push(canon_ws.clone());
+            }
+            if !search_bases.contains(&canon_ws) {
+                search_bases.push(canon_ws);
+            }
+        }
+    }
+
+    (allowed_roots, search_bases, tsconfig_dirs)
+}
+
+fn is_installed_in_node_modules(pkg_name: &str, search_dirs: &[PathBuf]) -> bool {
+    let mut pkg_rel = PathBuf::new();
+    for seg in pkg_name.split('/') {
+        pkg_rel.push(seg);
+    }
+    for dir in search_dirs {
+        for ancestor in dir.ancestors() {
+            let candidate = ancestor.join("node_modules").join(&pkg_rel);
+            if candidate.is_dir() {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+// ============================================================================
+// Pure-Rust Iterative Static ESM Graph Walker
+// ============================================================================
+
+/// Result of walking a candidate plain `.js`/`.mjs` entrypoint's transitive relative graph.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) enum PlainGraphWalk {
+    /// Entire transitive relative graph is pure `.js`/`.mjs` with no aliases or CSS.
+    Plain {
+        /// Map from `out_dir`-relative POSIX path -> canonical source path on disk.
+        files: BTreeMap<String, PathBuf>,
+        /// Transitive bare/non-local external specifiers discovered across walked files.
+        external_imports: BTreeSet<String>,
+    },
+    /// At least one transitive edge requires transpilation or bundling (`.ts`/`.tsx`/`.jsx`,
+    /// extensionless import, TS path alias, CSS, or parent traversal outside the entry's base dir).
+    NeedsBundler,
+}
+
+/// Walk a plain `.js`/`.mjs` entrypoint using an iterative worklist, validating every transitive
+/// relative edge stays within `allowed_roots` and exists on disk.
+fn walk_plain_esm_graph(
+    entry_src: &Path,
+    entry_base_dir: &Path,
+    entry_label: &str,
+    allowed_roots: &[PathBuf],
+    tsconfig: Option<&TsConfigData>,
+    known_emitted: &BTreeSet<String>,
+) -> Result<PlainGraphWalk> {
+    let canon_entry = validate_within_roots(entry_src, allowed_roots, entry_label)?;
+    let canon_base = canonicalize_clean(entry_base_dir);
+    let Some(entry_out_rel) = relative_posix_between(&canon_base, &canon_entry) else {
+        return Ok(PlainGraphWalk::NeedsBundler);
+    };
+    if SafeRelPath::parse(&entry_out_rel).is_err() || known_emitted.contains(&entry_out_rel) {
+        return Ok(PlainGraphWalk::NeedsBundler);
+    }
+
+    let mut files: BTreeMap<String, PathBuf> = BTreeMap::new();
+    let mut external_imports: BTreeSet<String> = BTreeSet::new();
+    let mut visited: BTreeSet<PathBuf> = BTreeSet::new();
+    let mut queue: VecDeque<(PathBuf, Vec<String>)> = VecDeque::new();
+
+    visited.insert(canon_entry.clone());
+    files.insert(entry_out_rel, canon_entry.clone());
+    queue.push_back((canon_entry, vec![entry_label.to_owned()]));
+
+    while let Some((cur_abs, chain)) = queue.pop_front() {
+        let content = fs::read_to_string(&cur_abs).map_err(|err| {
+            io_err(
+                format!("failed to read local JS asset `{}`", cur_abs.display()),
+                err,
+            )
+        })?;
+        let cur_dir = cur_abs.parent().unwrap_or(entry_base_dir);
+        let specs = extract_esm_specifiers(&content);
+
+        for span in specs {
+            let spec = span.specifier.as_str();
+            let chain_display = || {
+                let mut parts = chain.clone();
+                parts.push(spec.to_owned());
+                parts.join(" -> ")
+            };
+
+            if spec == "." || spec == ".." || spec.starts_with("./") || spec.starts_with("../") {
+                if spec.contains('\\') || spec.contains('\0') {
+                    return Err(MiresError::Build(format!(
+                        "invalid relative import `{spec}` in local JS asset (import chain: {})",
+                        chain_display()
+                    )));
+                }
+                let exact = join_posix_relative(cur_dir, spec);
+                if exact.is_file() {
+                    let target_canon = validate_within_roots(
+                        &exact,
+                        allowed_roots,
+                        &format!("local import `{spec}` (chain: {})", chain_display()),
+                    )?;
+                    if !is_plain_esm_extension(&target_canon) {
+                        return Ok(PlainGraphWalk::NeedsBundler);
+                    }
+                    let Some(target_out_rel) = relative_posix_between(&canon_base, &target_canon)
+                    else {
+                        return Ok(PlainGraphWalk::NeedsBundler);
+                    };
+                    if SafeRelPath::parse(&target_out_rel).is_err()
+                        || known_emitted.contains(&target_out_rel)
+                    {
+                        return Ok(PlainGraphWalk::NeedsBundler);
+                    }
+                    if visited.insert(target_canon.clone()) {
+                        files.insert(target_out_rel, target_canon.clone());
+                        let mut next_chain = chain.clone();
+                        next_chain.push(spec.to_owned());
+                        queue.push_back((target_canon, next_chain));
+                    }
+                } else if let Some(resolved_alt) = resolve_file_with_extensions(&exact) {
+                    // Extensionless or `.js` -> `.ts`/`.tsx` import: verify inside boundary and
+                    // promote to the bundler.
+                    validate_within_roots(
+                        &resolved_alt,
+                        allowed_roots,
+                        &format!("local import `{spec}` (chain: {})", chain_display()),
+                    )?;
+                    return Ok(PlainGraphWalk::NeedsBundler);
+                } else {
+                    // Fail closed: distinguish escaping path traversal vs missing file.
+                    let norm_exact = normalize_lexical_path(&exact);
+                    if !allowed_roots
+                        .iter()
+                        .any(|root| norm_exact.starts_with(root))
+                    {
+                        return Err(MiresError::Build(format!(
+                            "relative import `{spec}` escapes enclosing project/workspace boundary (import chain: {})",
+                            chain_display()
+                        )));
+                    }
+                    return Err(MiresError::Build(format!(
+                        "missing local module `{spec}` imported from `{}` (import chain: {})",
+                        cur_abs.display(),
+                        chain_display()
+                    )));
+                }
+                continue;
+            }
+
+            if tsconfig
+                .and_then(|ts| ts.resolve_alias(spec, allowed_roots))
+                .is_some()
+            {
+                return Ok(PlainGraphWalk::NeedsBundler);
+            }
+
+            if spec.starts_with("@/")
+                || spec.starts_with("@@/")
+                || spec == "~"
+                || spec.starts_with("~/")
+                || spec.starts_with("~~/")
+                || spec.starts_with('#')
+            {
+                return Ok(PlainGraphWalk::NeedsBundler);
+            }
+
+            if let Some(reason) =
+                classify_non_portable_npm_import(spec, "", "", known_emitted, entry_base_dir)
+            {
+                return Err(MiresError::Build(format!(
+                    "non-portable import `{spec}` in local JS asset (import chain: {}): {}",
+                    chain_display(),
+                    reason.explanation()
+                )));
+            }
+
+            external_imports.insert(spec.to_owned());
+        }
+    }
+
+    Ok(PlainGraphWalk::Plain {
+        files,
+        external_imports,
+    })
+}
+
+// ============================================================================
+// High-Level Local Asset Publishing Orchestrator
+// ============================================================================
+
+/// Context required to resolve, walk, compile, and publish local JS/TS/TSX/CSS assets.
+pub(super) struct LocalAssetsPlan<'a> {
+    pub(super) package_name: &'a str,
+    pub(super) out_dir: &'a Path,
+    pub(super) manifest_dir: &'a Path,
+    pub(super) js_dir: Option<&'a Path>,
+    pub(super) workspace_root: &'a Path,
+    pub(super) npm_config: Option<&'a ResolvedNpmConfig>,
+    pub(super) doc: &'a ArtifactManifest,
+    pub(super) primary_raw_name: Option<&'a str>,
+    pub(super) primary_out_name: &'a str,
+    pub(super) rewrite_parts_from: Option<&'a str>,
+    pub(super) out_parts_name: &'a str,
+    pub(super) known_emitted: &'a BTreeSet<String>,
+}
+
+/// Files, CSS outputs, dependency sources, external imports, and rewritten Rust artifacts produced
+/// by local asset resolution & compilation.
+#[derive(Clone, Debug, Default)]
+pub(super) struct LocalAssetsOutcome {
+    pub(super) copied_outputs: Vec<(PathBuf, String, u64)>,
+    pub(super) css_files: Vec<String>,
+    pub(super) source_dep_files: Vec<PathBuf>,
+    pub(super) extra_external_imports: Vec<String>,
+    pub(super) rewritten_artifacts: BTreeMap<String, (u64, Sha256Hex)>,
+}
+
+struct DiscoveredLocalEntry {
+    raw_specifier: String,
+    source_path: PathBuf,
+    base_dir: PathBuf,
+    force_bundle: bool,
+    importers: Vec<String>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct BundleRequestEntry {
+    name: String,
+    input_path: String,
+    specifiers: Vec<String>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct BundleRequest {
+    entries: Vec<BundleRequestEntry>,
+    out_dir: String,
+    search_dirs: Vec<String>,
+    tsconfig_dirs: Vec<String>,
+    allowed_roots: Vec<String>,
+    declared_packages: Vec<String>,
+    tsconfig_path: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct BundleResponse {
+    entry_outputs: BTreeMap<String, String>,
+    emitted_files: Vec<String>,
+    css_files: Vec<String>,
+    external_imports: Vec<String>,
+    input_files: Vec<String>,
+}
+
+/// Resolve and publish local JS/TS/TSX/JSX/CSS assets referenced by `plan.doc`.
+pub(super) fn publish_local_assets(plan: &LocalAssetsPlan<'_>) -> Result<LocalAssetsOutcome> {
+    if plan.npm_config.is_none() {
+        return publish_local_assets_non_npm(plan);
+    }
+    publish_local_assets_npm(plan)
+}
+
+/// Non-`--npm` (bundler/dev) local asset copy: preserves existing crate-local `./...` copying
+/// while tolerating app-local aliases and missing bundler-resolved paths.
+fn publish_local_assets_non_npm(plan: &LocalAssetsPlan<'_>) -> Result<LocalAssetsOutcome> {
+    let candidates = extract_local_asset_candidates(plan.doc, plan.known_emitted);
+    let mut outcome = LocalAssetsOutcome::default();
+    let mut dep_set: BTreeSet<PathBuf> = BTreeSet::new();
+    let mut copied_rel: BTreeSet<String> = BTreeSet::new();
+
+    for rel in candidates {
+        let root_candidate = join_posix_relative(plan.manifest_dir, &rel);
+        let src = if root_candidate.is_file() {
+            Some(root_candidate)
+        } else {
+            let src_candidate = join_posix_relative(&plan.manifest_dir.join("src"), &rel);
+            src_candidate.is_file().then_some(src_candidate)
+        };
+        let Some(src) = src else {
+            continue;
+        };
+
+        let dst = join_posix_relative(plan.out_dir, &rel);
+        if let Some(parent) = dst.parent() {
+            fs::create_dir_all(parent)
+                .map_err(|err| io_err(format!("failed to create `{}`", parent.display()), err))?;
+        }
+        if !same_existing_file(&src, &dst) {
+            fs::copy(&src, &dst).map_err(|err| {
+                io_err(
+                    format!(
+                        "failed to copy crate-local JS asset `{}` to `{}`",
+                        src.display(),
+                        dst.display()
+                    ),
+                    err,
+                )
+            })?;
+        }
+        let bytes = fs::metadata(&dst).map(|m| m.len()).unwrap_or(0);
+        if copied_rel.insert(rel.clone()) {
+            outcome.copied_outputs.push((dst, rel, bytes));
+        }
+        dep_set.insert(src);
+    }
+
+    outcome.source_dep_files = dep_set.into_iter().collect();
+    Ok(outcome)
+}
+
+struct NpmProjectEnv {
+    effective_pkg_name: String,
+    allowed_roots: Vec<PathBuf>,
+    search_bases: Vec<PathBuf>,
+    tsconfig_dirs: Vec<PathBuf>,
+    tsconfig: Option<TsConfigData>,
+    declared_packages: BTreeSet<String>,
+    has_js_project: bool,
+    search_node_dirs: Vec<PathBuf>,
+}
+
+fn prepare_npm_project_env(
+    plan: &LocalAssetsPlan<'_>,
+    npm_config: &ResolvedNpmConfig,
+) -> NpmProjectEnv {
+    let effective_pkg_name = npm_config
+        .name
+        .as_deref()
+        .unwrap_or(plan.package_name)
+        .to_owned();
+    let (allowed_roots, search_bases, tsconfig_dirs) =
+        compute_allowed_roots_and_bases(plan.manifest_dir, plan.js_dir, plan.workspace_root);
+    let tsconfig = discover_tsconfig(&tsconfig_dirs);
+
+    let mut project_pkg_dirs: Vec<&Path> = Vec::with_capacity(3);
+    if let Some(js) = plan.js_dir.filter(|d| d.is_dir()) {
+        project_pkg_dirs.push(js);
+    }
+    project_pkg_dirs.push(plan.manifest_dir);
+    if plan.workspace_root.is_dir()
+        && canonicalize_clean(plan.manifest_dir)
+            .starts_with(canonicalize_clean(plan.workspace_root))
+    {
+        project_pkg_dirs.push(plan.workspace_root);
+    }
+    let (mut declared_packages, has_js_project) =
+        npm::collect_local_declared_packages(&project_pkg_dirs);
+    declared_packages.extend(npm_config.dependencies.keys().cloned());
+    declared_packages.extend(npm_config.peer_dependencies.keys().cloned());
+
+    let mut search_node_dirs = search_bases.clone();
+    if let Ok(cwd) = std::env::current_dir() {
+        let canon_cwd = canonicalize_clean(&cwd);
+        if !search_node_dirs.contains(&canon_cwd) {
+            search_node_dirs.push(canon_cwd);
+        }
+    }
+
+    NpmProjectEnv {
+        effective_pkg_name,
+        allowed_roots,
+        search_bases,
+        tsconfig_dirs,
+        tsconfig,
+        declared_packages,
+        has_js_project,
+        search_node_dirs,
+    }
+}
+
+fn discover_npm_local_entries(
+    plan: &LocalAssetsPlan<'_>,
+    env: &NpmProjectEnv,
+) -> Result<(BTreeMap<String, DiscoveredLocalEntry>, Vec<String>)> {
+    let rewrite_prefix = plan.rewrite_parts_from.map(|from| format!("./{from}/"));
+    let mut violations: Vec<String> = Vec::new();
+    let mut entries_by_spec: BTreeMap<String, DiscoveredLocalEntry> = BTreeMap::new();
+    let mut published_js_artifacts: Vec<String> = Vec::new();
+
+    for (artifact_name, artifact) in &plan.doc.artifacts {
+        let display_name = if plan.primary_raw_name == Some(artifact_name.as_str()) {
+            plan.primary_out_name
+        } else if plan.known_emitted.contains(artifact_name) {
+            artifact_name.as_str()
+        } else {
+            continue;
+        };
+        if Path::new(display_name)
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|ext| matches!(ext, "js" | "mjs"))
+        {
+            published_js_artifacts.push(display_name.to_owned());
+        }
+        if artifact.imports.is_empty() {
+            continue;
+        }
+        let artifact_dir = display_name.rsplit_once('/').map_or("", |(dir, _)| dir);
+
+        for (raw_spec, target) in &artifact.imports {
+            if target.is_some() {
+                continue;
+            }
+            let effective_spec = if let Some(prefix) = rewrite_prefix.as_deref() {
+                if let Some(rest) = raw_spec.strip_prefix(prefix) {
+                    format!("./{}/{rest}", plan.out_parts_name)
+                } else {
+                    raw_spec.clone()
+                }
+            } else {
+                raw_spec.clone()
+            };
+
+            if is_already_emitted_relative(
+                &effective_spec,
+                artifact_dir,
+                plan.out_parts_name,
+                plan.known_emitted,
+                plan.out_dir,
+            ) {
+                continue;
+            }
+
+            if let Some(existing) = entries_by_spec.get_mut(&effective_spec) {
+                if !existing.importers.iter().any(|n| n == display_name) {
+                    existing.importers.push(display_name.to_owned());
+                }
+                continue;
+            }
+
+            classify_and_discover_entry(
+                &mut EntryDiscoveryCtx {
+                    display_name,
+                    spec: &effective_spec,
+                    effective_pkg_name: &env.effective_pkg_name,
+                    allowed_roots: &env.allowed_roots,
+                    search_bases: &env.search_bases,
+                    search_node_dirs: &env.search_node_dirs,
+                    tsconfig: env.tsconfig.as_ref(),
+                    declared_packages: &env.declared_packages,
+                    has_js_project: env.has_js_project,
+                    known_emitted: plan.known_emitted,
+                    out_dir: plan.out_dir,
+                },
+                &mut entries_by_spec,
+                &mut violations,
+            );
+        }
+    }
+
+    if !violations.is_empty() {
+        let mut msg = String::from(
+            "cannot build portable npm package (`--npm`): emitted JavaScript contains non-portable or unresolved import(s) that will break downstream npm consumers:\n",
+        );
+        for item in &violations {
+            msg.push_str(&format!("  - {item}\n"));
+        }
+        msg.push_str(
+            "Ensure relative JS/TS assets exist within the project, configure `compilerOptions.paths` in `tsconfig.json` (or `tsconfig.app.json`) for path aliases, or declare external npm packages in `package.json` / `[package.metadata.mires.npm]`.",
+        );
+        return Err(MiresError::Build(msg));
+    }
+
+    Ok((entries_by_spec, published_js_artifacts))
+}
+
+fn copy_plain_esm_files(
+    out_dir: &Path,
+    plain_files: &BTreeMap<String, PathBuf>,
+    outcome: &mut LocalAssetsOutcome,
+    dep_files: &mut BTreeSet<PathBuf>,
+) -> Result<()> {
+    for (out_rel, src_abs) in plain_files {
+        let dst = join_posix_relative(out_dir, out_rel);
+        if let Some(parent) = dst.parent() {
+            fs::create_dir_all(parent)
+                .map_err(|err| io_err(format!("failed to create `{}`", parent.display()), err))?;
+        }
+        if !same_existing_file(src_abs, &dst) {
+            fs::copy(src_abs, &dst).map_err(|err| {
+                io_err(
+                    format!(
+                        "failed to copy local JS asset `{}` to `{}`",
+                        src_abs.display(),
+                        dst.display()
+                    ),
+                    err,
+                )
+            })?;
+        }
+        let bytes = fs::metadata(&dst).map(|m| m.len()).unwrap_or(0);
+        outcome.copied_outputs.push((dst, out_rel.clone(), bytes));
+        dep_files.insert(src_abs.clone());
+    }
+    Ok(())
+}
+
+fn publish_local_assets_npm(plan: &LocalAssetsPlan<'_>) -> Result<LocalAssetsOutcome> {
+    let npm_config = plan
+        .npm_config
+        .expect("publish_local_assets_npm requires npm_config");
+    let env = prepare_npm_project_env(plan, npm_config);
+    let (entries_by_spec, published_js_artifacts) = discover_npm_local_entries(plan, &env)?;
+
+    // Partition discovered local entries into pure plain ESM `.js`/`.mjs` graphs vs
+    // transpilable/bundlable subgraphs.
+    let mut plain_files: BTreeMap<String, PathBuf> = BTreeMap::new();
+    let mut spec_to_out_rel: BTreeMap<String, String> = BTreeMap::new();
+    let mut extra_externals: BTreeSet<String> = BTreeSet::new();
+    let mut transpilable: Vec<DiscoveredLocalEntry> = Vec::new();
+
+    for (_, entry) in entries_by_spec {
+        if entry.force_bundle {
+            transpilable.push(entry);
+            continue;
+        }
+        let label = format!(
+            "{} -> {}",
+            entry
+                .importers
+                .first()
+                .map_or(plan.primary_out_name, String::as_str),
+            entry.raw_specifier
+        );
+        let is_sibling_rel = entry.raw_specifier.starts_with("../");
+        let walk_base = if is_sibling_rel {
+            env.allowed_roots
+                .iter()
+                .find(|root| entry.source_path.starts_with(root))
+                .cloned()
+                .unwrap_or_else(|| entry.base_dir.clone())
+        } else {
+            entry.base_dir.clone()
+        };
+        match walk_plain_esm_graph(
+            &entry.source_path,
+            &walk_base,
+            &label,
+            &env.allowed_roots,
+            env.tsconfig.as_ref(),
+            plan.known_emitted,
+        )? {
+            PlainGraphWalk::Plain {
+                files,
+                external_imports,
+            } => {
+                for (out_rel, src_abs) in files {
+                    let effective_out_rel = if is_sibling_rel {
+                        let prefixed = format!("{LOCAL_BUNDLE_SUBDIR}/sibling/{out_rel}");
+                        if src_abs == entry.source_path {
+                            spec_to_out_rel.insert(entry.raw_specifier.clone(), prefixed.clone());
+                        }
+                        prefixed
+                    } else {
+                        out_rel
+                    };
+                    plain_files.insert(effective_out_rel, src_abs);
+                }
+                for ext_spec in external_imports {
+                    validate_bare_external_spec(
+                        &ext_spec,
+                        &label,
+                        &env.effective_pkg_name,
+                        &env.declared_packages,
+                        env.has_js_project,
+                        &env.search_node_dirs,
+                        env.tsconfig.as_ref(),
+                    )?;
+                    extra_externals.insert(ext_spec);
+                }
+            }
+            PlainGraphWalk::NeedsBundler => {
+                transpilable.push(entry);
+            }
+        }
+    }
+
+    let mut outcome = LocalAssetsOutcome::default();
+    let mut dep_files: BTreeSet<PathBuf> = BTreeSet::new();
+
+    // Remove stale `_mires_local` outputs from any prior build before staging new files.
+    let local_bundle_dir = plan.out_dir.join(LOCAL_BUNDLE_SUBDIR);
+    if local_bundle_dir.exists() {
+        fs::remove_dir_all(&local_bundle_dir).map_err(|err| {
+            io_err(
+                format!(
+                    "failed to clean stale local bundle directory `{}`",
+                    local_bundle_dir.display()
+                ),
+                err,
+            )
+        })?;
+    }
+
+    copy_plain_esm_files(plan.out_dir, &plain_files, &mut outcome, &mut dep_files)?;
+
+    if !transpilable.is_empty() {
+        let bundle_res = run_local_bundler(
+            &transpilable,
+            &local_bundle_dir,
+            &env.search_node_dirs,
+            &env.tsconfig_dirs,
+            &env.allowed_roots,
+            &env.declared_packages,
+            env.tsconfig.as_ref().map(|t| t.config_path.as_path()),
+        )?;
+
+        let mut emitted_seen = BTreeSet::new();
+        for rel in &bundle_res.emitted_files {
+            let safe_rel = SafeRelPath::parse(rel).map_err(|err| {
+                MiresError::Build(format!(
+                    "local bundler emitted unsafe output path `{rel}`: {err}"
+                ))
+            })?;
+            let full = join_posix_segments(plan.out_dir, safe_rel.as_str());
+            if !full.is_file() {
+                return Err(MiresError::Build(format!(
+                    "local bundler reported output `{}` which does not exist on disk",
+                    full.display()
+                )));
+            }
+            let bytes = fs::metadata(&full).map(|m| m.len()).unwrap_or(0);
+            if emitted_seen.insert(rel.clone()) {
+                outcome.copied_outputs.push((full, rel.clone(), bytes));
+            }
+        }
+        outcome.css_files = bundle_res.css_files;
+        for ext in bundle_res.external_imports {
+            extra_externals.insert(ext);
+        }
+        for input_str in bundle_res.input_files {
+            dep_files.insert(PathBuf::from(input_str));
+        }
+
+        let assigned_names = assign_entry_names(&transpilable);
+        for entry in &transpilable {
+            let name = &assigned_names[&entry.source_path];
+            let Some(out_rel) = bundle_res.entry_outputs.get(name) else {
+                return Err(MiresError::Build(format!(
+                    "local bundler did not emit an output mapping for `{}` (`{name}`)",
+                    entry.raw_specifier
+                )));
+            };
+            spec_to_out_rel.insert(entry.raw_specifier.clone(), out_rel.clone());
+        }
+    }
+
+    if !spec_to_out_rel.is_empty() {
+        rewrite_published_rust_artifacts(
+            plan.out_dir,
+            &published_js_artifacts,
+            &spec_to_out_rel,
+            &mut outcome.rewritten_artifacts,
+        )?;
+    }
+
+    outcome.source_dep_files = dep_files.into_iter().collect();
+    outcome.extra_external_imports = extra_externals.into_iter().collect();
+    Ok(outcome)
+}
+
+struct EntryDiscoveryCtx<'a> {
+    display_name: &'a str,
+    spec: &'a str,
+    effective_pkg_name: &'a str,
+    allowed_roots: &'a [PathBuf],
+    search_bases: &'a [PathBuf],
+    search_node_dirs: &'a [PathBuf],
+    tsconfig: Option<&'a TsConfigData>,
+    declared_packages: &'a BTreeSet<String>,
+    has_js_project: bool,
+    known_emitted: &'a BTreeSet<String>,
+    out_dir: &'a Path,
+}
+
+fn classify_and_discover_entry(
+    ctx: &mut EntryDiscoveryCtx<'_>,
+    entries_by_spec: &mut BTreeMap<String, DiscoveredLocalEntry>,
+    violations: &mut Vec<String>,
+) {
+    let spec = ctx.spec;
+    let trimmed = spec.trim();
+    if trimmed.is_empty() || trimmed != spec || trimmed.chars().any(char::is_whitespace) {
+        violations.push(format!(
+            "`{}` imports `{spec}` (empty or whitespace-padded import specifier)",
+            ctx.display_name
+        ));
+        return;
+    }
+
+    if spec == "." || spec == ".." || spec.starts_with("./") || spec.starts_with("../") {
+        if spec.contains('\\') || spec.contains('\0') {
+            violations.push(format!(
+                "`{}` imports `{spec}` (invalid relative import path)",
+                ctx.display_name
+            ));
+            return;
+        }
+        match resolve_relative_entry(spec, ctx.search_bases, ctx.allowed_roots) {
+            RelativeResolution::Found {
+                source_path,
+                base_dir,
+                exact_match,
+            } => {
+                let is_safe_plain_rel = SafeRelPath::parse_dot_slash(spec).is_some()
+                    || (spec.starts_with("../") && !spec.contains("/./") && !spec.ends_with('/'));
+                let is_plain_candidate =
+                    exact_match && is_safe_plain_rel && is_plain_esm_extension(&source_path);
+                entries_by_spec.insert(
+                    spec.to_owned(),
+                    DiscoveredLocalEntry {
+                        raw_specifier: spec.to_owned(),
+                        source_path,
+                        base_dir,
+                        force_bundle: !is_plain_candidate,
+                        importers: vec![ctx.display_name.to_owned()],
+                    },
+                );
+            }
+            RelativeResolution::Escaped(path) => {
+                violations.push(format!(
+                    "`{}` imports `{spec}` (path traversal to `{}` escapes project/workspace boundary)",
+                    ctx.display_name,
+                    path.display()
+                ));
+            }
+            RelativeResolution::Missing => {
+                violations.push(format!(
+                    "`{}` imports `{spec}` ({})",
+                    ctx.display_name,
+                    NonPortableImportReason::UnresolvedRelative.explanation()
+                ));
+            }
+        }
+        return;
+    }
+
+    // Check tsconfig `paths` aliases (e.g. `@/...`, `~/...`, `@ui/...`) before rejecting.
+    if let Some(ts) = ctx.tsconfig {
+        if let Some(res) = ts.resolve_alias(spec, ctx.allowed_roots) {
+            match res {
+                Ok(source_path) => {
+                    entries_by_spec.insert(
+                        spec.to_owned(),
+                        DiscoveredLocalEntry {
+                            raw_specifier: spec.to_owned(),
+                            source_path,
+                            base_dir: ts.paths_base.clone(),
+                            force_bundle: true,
+                            importers: vec![ctx.display_name.to_owned()],
+                        },
+                    );
+                }
+                Err(err) => {
+                    violations.push(format!("`{}` imports `{spec}` ({err})", ctx.display_name));
+                }
+            }
+            return;
+        }
+    }
+
+    if let Some(reason) =
+        classify_non_portable_npm_import(spec, "", "", ctx.known_emitted, ctx.out_dir)
+    {
+        violations.push(format!(
+            "`{}` imports `{spec}` ({})",
+            ctx.display_name,
+            reason.explanation()
+        ));
+        return;
+    }
+
+    if let Err(err) = validate_bare_external_spec(
+        spec,
+        ctx.display_name,
+        ctx.effective_pkg_name,
+        ctx.declared_packages,
+        ctx.has_js_project,
+        ctx.search_node_dirs,
+        ctx.tsconfig,
+    ) {
+        violations.push(err.to_string());
+    }
+}
+
+fn validate_bare_external_spec(
+    spec: &str,
+    importer_label: &str,
+    effective_pkg_name: &str,
+    declared_packages: &BTreeSet<String>,
+    has_js_project: bool,
+    search_node_dirs: &[PathBuf],
+    tsconfig: Option<&TsConfigData>,
+) -> Result<()> {
+    if !has_js_project {
+        return Ok(());
+    }
+    if matches!(spec, "react/jsx-runtime" | "react/jsx-dev-runtime") {
+        return Ok(());
+    }
+    let Some(pkg_name) = npm::npm_package_from_specifier(spec) else {
+        return Ok(());
+    };
+    if pkg_name == effective_pkg_name
+        || declared_packages.contains(&pkg_name)
+        || is_installed_in_node_modules(&pkg_name, search_node_dirs)
+    {
+        return Ok(());
+    }
+    let ts_note = tsconfig.map_or_else(String::new, |t| {
+        format!("not matched by `{}` `paths`, ", t.config_path.display())
+    });
+    Err(MiresError::Build(format!(
+        "`{importer_label}` imports `{spec}` ({ts_note}not found in `node_modules` and not declared in `package.json` or `[package.metadata.mires.npm]`; if this is a path alias, configure `compilerOptions.paths` in `tsconfig.json`, or declare the npm package)"
+    )))
+}
+
+enum RelativeResolution {
+    Found {
+        source_path: PathBuf,
+        base_dir: PathBuf,
+        exact_match: bool,
+    },
+    Escaped(PathBuf),
+    Missing,
+}
+
+fn resolve_relative_entry(
+    spec: &str,
+    search_bases: &[PathBuf],
+    allowed_roots: &[PathBuf],
+) -> RelativeResolution {
+    let mut saw_escape: Option<PathBuf> = None;
+
+    for base in search_bases {
+        let candidate = join_posix_relative(base, spec);
+        if candidate.is_file() {
+            let canon = canonicalize_clean(&candidate);
+            if allowed_roots.iter().any(|root| canon.starts_with(root)) {
+                return RelativeResolution::Found {
+                    source_path: canon,
+                    base_dir: base.clone(),
+                    exact_match: true,
+                };
+            }
+            saw_escape.get_or_insert(canon);
+            continue;
+        }
+        if let Some(resolved) = resolve_file_with_extensions(&candidate) {
+            let canon = canonicalize_clean(&resolved);
+            if allowed_roots.iter().any(|root| canon.starts_with(root)) {
+                return RelativeResolution::Found {
+                    source_path: canon,
+                    base_dir: base.clone(),
+                    exact_match: false,
+                };
+            }
+            saw_escape.get_or_insert(canon);
+            continue;
+        }
+    }
+
+    if let Some(escaped) = saw_escape {
+        return RelativeResolution::Escaped(escaped);
+    }
+    RelativeResolution::Missing
+}
+
+fn is_already_emitted_relative(
+    spec: &str,
+    artifact_dir: &str,
+    out_parts_name: &str,
+    known_emitted: &BTreeSet<String>,
+    out_dir: &Path,
+) -> bool {
+    if !(spec.starts_with("./") || spec.starts_with("../")) || spec.contains('\\') {
+        return false;
+    }
+    let mut parts: Vec<&str> = artifact_dir
+        .split('/')
+        .filter(|seg| !seg.is_empty())
+        .collect();
+    for seg in spec.split('/') {
+        match seg {
+            "" => return false,
+            "." => {}
+            ".." => {
+                if parts.pop().is_none() {
+                    return false;
+                }
+            }
+            normal => parts.push(normal),
+        }
+    }
+    if parts.is_empty() {
+        return false;
+    }
+    let resolved = parts.join("/");
+    known_emitted.contains(&resolved)
+        || (parts.first().copied() == Some(out_parts_name)
+            && known_emitted.contains(out_parts_name)
+            && join_posix_relative(out_dir, &resolved).is_file())
+}
+
+fn assign_entry_names(entries: &[DiscoveredLocalEntry]) -> BTreeMap<PathBuf, String> {
+    let mut by_source: BTreeMap<PathBuf, String> = BTreeMap::new();
+    let mut stem_counts: BTreeMap<String, usize> = BTreeMap::new();
+
+    for entry in entries {
+        if by_source.contains_key(&entry.source_path) {
+            continue;
+        }
+        let stem = sanitize_entry_stem(&entry.source_path);
+        *stem_counts.entry(stem.clone()).or_insert(0) += 1;
+        by_source.insert(entry.source_path.clone(), stem);
+    }
+
+    let mut used = BTreeSet::new();
+    let mut assigned = BTreeMap::new();
+    for (source_path, stem) in by_source {
+        let candidate =
+            if stem_counts.get(&stem).copied().unwrap_or(0) == 1 && !used.contains(&stem) {
+                stem
+            } else {
+                let hash = fingerprint(&[&source_path.to_string_lossy()]);
+                format!("{stem}-{}", &hash[..8])
+            };
+        used.insert(candidate.clone());
+        assigned.insert(source_path, candidate);
+    }
+    assigned
+}
+
+fn sanitize_entry_stem(path: &Path) -> String {
+    let raw = path.file_stem().and_then(|s| s.to_str()).unwrap_or("entry");
+    let sanitized: String = raw
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    if sanitized.is_empty() {
+        "entry".to_owned()
+    } else {
+        sanitized
+    }
+}
+
+fn run_local_bundler(
+    entries: &[DiscoveredLocalEntry],
+    local_bundle_dir: &Path,
+    search_dirs: &[PathBuf],
+    tsconfig_dirs: &[PathBuf],
+    allowed_roots: &[PathBuf],
+    declared_packages: &BTreeSet<String>,
+    tsconfig_path: Option<&Path>,
+) -> Result<BundleResponse> {
+    let assigned_names = assign_entry_names(entries);
+    let mut grouped: BTreeMap<String, (PathBuf, Vec<String>)> = BTreeMap::new();
+    for entry in entries {
+        let name = assigned_names[&entry.source_path].clone();
+        let slot = grouped
+            .entry(name)
+            .or_insert_with(|| (entry.source_path.clone(), Vec::new()));
+        if !slot.1.contains(&entry.raw_specifier) {
+            slot.1.push(entry.raw_specifier.clone());
+        }
+    }
+
+    let req_entries: Vec<BundleRequestEntry> = grouped
+        .into_iter()
+        .map(|(name, (input_path, specifiers))| BundleRequestEntry {
+            name,
+            input_path: input_path.to_string_lossy().into_owned(),
+            specifiers,
+        })
+        .collect();
+
+    let request = BundleRequest {
+        entries: req_entries,
+        out_dir: local_bundle_dir.to_string_lossy().into_owned(),
+        search_dirs: search_dirs
+            .iter()
+            .map(|p| p.to_string_lossy().into_owned())
+            .collect(),
+        tsconfig_dirs: tsconfig_dirs
+            .iter()
+            .map(|p| p.to_string_lossy().into_owned())
+            .collect(),
+        allowed_roots: allowed_roots
+            .iter()
+            .map(|p| p.to_string_lossy().into_owned())
+            .collect(),
+        declared_packages: declared_packages.iter().cloned().collect(),
+        tsconfig_path: tsconfig_path.map(|p| p.to_string_lossy().into_owned()),
+    };
+
+    let req_json = serde_json::to_vec(&request).map_err(|err| {
+        MiresError::Build(format!("failed to serialize local bundle request: {err}"))
+    })?;
+    let cfg_dir = std::env::temp_dir();
+    let cfg_path = cfg_dir.join(format!(
+        "cargo-mires-local-bundle-{}-{}.json",
+        std::process::id(),
+        fingerprint(&[&local_bundle_dir.to_string_lossy()])
+    ));
+    let cfg_guard = TempFileGuard::new(cfg_path);
+    fs::write(cfg_guard.path(), &req_json).map_err(|err| {
+        io_err(
+            format!(
+                "failed to write local bundle request `{}`",
+                cfg_guard.path().display()
+            ),
+            err,
+        )
+    })?;
+
+    let mut child = Command::new("node")
+        .arg("--no-warnings")
+        .arg("-")
+        .arg(cfg_guard.path())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|err| {
+            io_err(
+                "failed to start `node` to compile local TS/TSX/JSX assets for `--npm` (ensure Node.js is on PATH)",
+                err,
+            )
+        })?;
+
+    if let Some(mut stdin) = child.stdin.take() {
+        if let Err(err) = stdin.write_all(LOCAL_BUNDLE_SCRIPT.as_bytes()) {
+            drop(child.kill());
+            drop(child.wait());
+            return Err(io_err("failed to pipe local bundler script to `node`", err));
+        }
+    }
+
+    let output = child
+        .wait_with_output()
+        .map_err(|err| io_err("failed while waiting for local asset bundler (`node`)", err))?;
+    drop(cfg_guard);
+
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+        return Err(command_failed(
+            "local asset bundler",
+            if stderr.is_empty() {
+                format!("exited with {}", output.status)
+            } else {
+                stderr
+            },
+        ));
+    }
+
+    serde_json::from_slice(&output.stdout).map_err(|err| {
+        let raw = String::from_utf8_lossy(&output.stdout);
+        MiresError::Build(format!(
+            "failed to decode local bundler JSON output: {err} (stdout: `{}`)",
+            raw.trim()
+        ))
+    })
+}
+
+fn rewrite_published_rust_artifacts(
+    out_dir: &Path,
+    published_js_artifacts: &[String],
+    spec_to_out_rel: &BTreeMap<String, String>,
+    rewritten_artifacts: &mut BTreeMap<String, (u64, Sha256Hex)>,
+) -> Result<()> {
+    for artifact_rel in published_js_artifacts {
+        let full_path = join_posix_relative(out_dir, artifact_rel);
+        if !full_path.is_file() {
+            continue;
+        }
+        let rewrites: BTreeMap<String, String> = spec_to_out_rel
+            .iter()
+            .map(|(old_spec, target_out_rel)| {
+                (
+                    old_spec.clone(),
+                    relative_import_specifier(artifact_rel, target_out_rel),
+                )
+            })
+            .collect();
+        let original = fs::read_to_string(&full_path).map_err(|err| {
+            io_err(
+                format!(
+                    "failed to read published JS artifact `{}`",
+                    full_path.display()
+                ),
+                err,
+            )
+        })?;
+        let (updated, changed) = rewrite_esm_specifiers(&original, &rewrites);
+        if changed {
+            fs::write(&full_path, updated.as_bytes()).map_err(|err| {
+                io_err(
+                    format!(
+                        "failed to write rewritten JS artifact `{}`",
+                        full_path.display()
+                    ),
+                    err,
+                )
+            })?;
+            let bytes = updated.len() as u64;
+            let sha = mires_config::sha256_bytes(updated.as_bytes());
+            rewritten_artifacts.insert(artifact_rel.clone(), (bytes, sha));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::util::TempDirGuard;
+
+    #[test]
+    fn esm_scanner_extracts_imports_reexports_dynamic_and_ignores_comments_strings_templates() {
+        let js = r#"
+// import { fake } from "./comment-line.mjs";
+/* export * from "./comment-block.mjs";
+   import("./comment-dyn.mjs"); */
+const fake1 = "import { a } from './in-double-string.mjs'";
+const fake2 = 'export { b } from "./in-single-string.mjs"';
+const fake3 = `import { c } from "./in-template.mjs"`;
+const re = /import "in-regex.mjs"/g;
+const obj = { import(x) { return x; } };
+obj.import("./member-call.mjs");
+export const from = "./not-a-reexport.mjs";
+
+import "./side-effect.mjs";
+import React, { useState, from as fromAlias } from "react";
+import * as ns from './ns-local.mjs';
+export { Foo, default as Bar } from "./reexport-named.mjs";
+export * from "./reexport-star.mjs";
+export * as utilNs from "./reexport-ns.mjs";
+const meta = import.meta.url;
+async function load() {
+  const m1 = await import("./dynamic-one.mjs");
+  const m2 = await import(/* webpackChunkName: "x" */ "./dynamic-attr.mjs", { with: { type: "json" } });
+  const m3 = `${await import("./dynamic-in-tpl.mjs")}`;
+  const nonStatic = await import("./prefix-" + name);
+  return [m1, m2, m3, nonStatic, meta, React, useState, fromAlias, ns, fake1, fake2, fake3, re, obj];
+}
+"#;
+        let specs: Vec<(String, EsmSpecifierKind)> = extract_esm_specifiers(js)
+            .into_iter()
+            .map(|s| (s.specifier, s.kind))
+            .collect();
+        assert_eq!(
+            specs,
+            vec![
+                (
+                    "./side-effect.mjs".to_owned(),
+                    EsmSpecifierKind::StaticImport
+                ),
+                ("react".to_owned(), EsmSpecifierKind::StaticImport),
+                ("./ns-local.mjs".to_owned(), EsmSpecifierKind::StaticImport),
+                (
+                    "./reexport-named.mjs".to_owned(),
+                    EsmSpecifierKind::StaticReexport
+                ),
+                (
+                    "./reexport-star.mjs".to_owned(),
+                    EsmSpecifierKind::StaticReexport
+                ),
+                (
+                    "./reexport-ns.mjs".to_owned(),
+                    EsmSpecifierKind::StaticReexport
+                ),
+                (
+                    "./dynamic-one.mjs".to_owned(),
+                    EsmSpecifierKind::DynamicImport
+                ),
+                (
+                    "./dynamic-attr.mjs".to_owned(),
+                    EsmSpecifierKind::DynamicImport
+                ),
+                (
+                    "./dynamic-in-tpl.mjs".to_owned(),
+                    EsmSpecifierKind::DynamicImport
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn rewrites_only_import_export_specifiers_and_preserves_line_count() {
+        let js = "\
+\"use client\";
+const label = \"./src/button.tsx\";
+// import { Button } from \"./src/button.tsx\";
+import { Button } from \"./src/button.tsx\";
+export { Button as Btn } from './src/button.tsx';
+export async function lazy() { return import(\"./src/button.tsx\"); }
+//# sourceMappingURL=demo.mjs.map
+";
+        let rewrites = BTreeMap::from([(
+            "./src/button.tsx".to_owned(),
+            "./_mires_local/button.mjs".to_owned(),
+        )]);
+        let (rewritten, changed) = rewrite_esm_specifiers(js, &rewrites);
+        assert!(changed);
+        assert_eq!(
+            js.lines().count(),
+            rewritten.lines().count(),
+            "line count must be preserved for source maps"
+        );
+        assert!(rewritten.starts_with("\"use client\";\n"));
+        assert!(rewritten.contains("const label = \"./src/button.tsx\";"));
+        assert!(rewritten.contains("// import { Button } from \"./src/button.tsx\";"));
+        assert!(rewritten.contains("import { Button } from \"./_mires_local/button.mjs\";"));
+        assert!(rewritten.contains("export { Button as Btn } from './_mires_local/button.mjs';"));
+        assert!(rewritten.contains("return import(\"./_mires_local/button.mjs\");"));
+        assert!(rewritten.ends_with("//# sourceMappingURL=demo.mjs.map\n"));
+    }
+
+    #[test]
+    fn detects_top_level_js_exports_and_ignores_comments_or_strings() {
+        assert!(!has_any_js_export(
+            "// export function fake() {}\nconst x = \"export const y = 1;\";\nobj.export = 1;\n"
+        ));
+        assert!(!has_any_js_export("function internal() { return 1; }\n"));
+        assert!(has_any_js_export("export function greet() {}\n"));
+        assert!(has_any_js_export("export default class App {}\n"));
+        assert!(has_any_js_export("const a = 1; export { a };\n"));
+        assert!(has_any_js_export("export * from \"./sub.mjs\";\n"));
+    }
+
+    #[test]
+    fn pure_rust_esm_walker_walks_multi_hop_plain_graph_and_rejects_missing_or_escape() {
+        let dir =
+            TempDirGuard::create_unique(&std::env::temp_dir(), "cargo-mires-esm-walk").unwrap();
+        let proj = dir.path().join("proj");
+        let sub = proj.join("sub");
+        fs::create_dir_all(&sub).unwrap();
+
+        fs::write(
+            proj.join("a.mjs"),
+            "import { b } from \"./sub/b.mjs\";\nimport \"clsx\";\nexport const a = b;\n",
+        )
+        .unwrap();
+        fs::write(
+            sub.join("b.mjs"),
+            "import { c } from \"../c.js\";\nimport \"tailwind-merge\";\nexport const b = c;\n",
+        )
+        .unwrap();
+        fs::write(proj.join("c.js"), "export const c = 42;\n").unwrap();
+
+        let allowed = vec![canonicalize_clean(&proj)];
+        let walk = walk_plain_esm_graph(
+            &proj.join("a.mjs"),
+            &proj,
+            "demo.mjs -> ./a.mjs",
+            &allowed,
+            None,
+            &BTreeSet::new(),
+        )
+        .unwrap();
+
+        let PlainGraphWalk::Plain {
+            files,
+            external_imports,
+        } = walk
+        else {
+            panic!("expected plain ESM walk result");
+        };
+        assert_eq!(
+            files.keys().cloned().collect::<Vec<_>>(),
+            vec!["a.mjs", "c.js", "sub/b.mjs"]
+        );
+        assert_eq!(
+            external_imports,
+            BTreeSet::from(["clsx".to_owned(), "tailwind-merge".to_owned()])
+        );
+
+        // Missing target fails closed with import chain.
+        fs::write(
+            proj.join("broken.mjs"),
+            "import { nope } from \"./does_not_exist.mjs\";\nexport { nope };\n",
+        )
+        .unwrap();
+        let miss_err = walk_plain_esm_graph(
+            &proj.join("broken.mjs"),
+            &proj,
+            "demo.mjs -> ./broken.mjs",
+            &allowed,
+            None,
+            &BTreeSet::new(),
+        )
+        .expect_err("missing target must fail closed")
+        .to_string();
+        assert!(miss_err.contains("./does_not_exist.mjs"), "{miss_err}");
+        assert!(miss_err.contains("./broken.mjs"), "{miss_err}");
+
+        // Escaping `../` outside allowed root fails closed.
+        fs::write(dir.path().join("secret.mjs"), "export const s = 1;\n").unwrap();
+        fs::write(
+            proj.join("escape.mjs"),
+            "import { s } from \"../secret.mjs\";\nexport { s };\n",
+        )
+        .unwrap();
+        let esc_err = walk_plain_esm_graph(
+            &proj.join("escape.mjs"),
+            &proj,
+            "demo.mjs -> ./escape.mjs",
+            &allowed,
+            None,
+            &BTreeSet::new(),
+        )
+        .expect_err("escaping ../ must fail closed")
+        .to_string();
+        assert!(esc_err.contains("escapes"), "{esc_err}");
+
+        // Transitive `.ts` import promotes the entrypoint to NeedsBundler.
+        fs::write(proj.join("cn.ts"), "export const cn = (s: string) => s;\n").unwrap();
+        fs::write(
+            proj.join("mixed.mjs"),
+            "import { cn } from \"./cn.ts\";\nexport { cn };\n",
+        )
+        .unwrap();
+        let mixed = walk_plain_esm_graph(
+            &proj.join("mixed.mjs"),
+            &proj,
+            "demo.mjs -> ./mixed.mjs",
+            &allowed,
+            None,
+            &BTreeSet::new(),
+        )
+        .unwrap();
+        assert_eq!(mixed, PlainGraphWalk::NeedsBundler);
+    }
+
+    #[test]
+    fn discovers_vite_tsconfig_app_json_references_and_resolves_alias() {
+        let dir =
+            TempDirGuard::create_unique(&std::env::temp_dir(), "cargo-mires-tsconfig").unwrap();
+        let src = dir.path().join("src").join("components");
+        fs::create_dir_all(&src).unwrap();
+        fs::write(
+            src.join("button.tsx"),
+            "export const Button = () => null;\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.path().join("tsconfig.json"),
+            r#"{
+              // Vite root tsconfig with empty files array
+              "files": [],
+              "references": [
+                { "path": "./tsconfig.app.json" },
+                { "path": "./tsconfig.node.json" },
+              ]
+            }"#,
+        )
+        .unwrap();
+        fs::write(
+            dir.path().join("tsconfig.app.json"),
+            r#"{
+              "compilerOptions": {
+                /* Path alias */
+                "baseUrl": ".",
+                "paths": {
+                  "@/*": ["./src/*"],
+                }
+              }
+            }"#,
+        )
+        .unwrap();
+
+        let ts = discover_tsconfig(&[dir.path().to_path_buf()])
+            .expect("should resolve referenced tsconfig.app.json");
+        assert!(ts.config_path.ends_with("tsconfig.app.json"));
+        let allowed = vec![canonicalize_clean(dir.path())];
+        let resolved = ts
+            .resolve_alias("@/components/button", &allowed)
+            .expect("alias should match")
+            .expect("target should resolve");
+        assert_eq!(resolved, canonicalize_clean(&src.join("button.tsx")));
+    }
+
+    #[test]
+    fn streaming_cursor_handles_bom_shebang_regex_vs_division_nested_templates_and_asi_exports() {
+        let js = "\u{feff}#!/usr/bin/env node\n\
+// import './commented.mjs';\n\
+/* export * from './block-commented.mjs'; */\n\
+const div1 = x++ / 2 / import(\"./after-div-dyn.mjs\");\n\
+const re1 = return_val ? /import \"in-regex\"\\/[a/b]/gi : /x/;\n\
+const nested = `outer ${`inner ${await import(\"./nested-tpl-dyn.mjs\")} ${\"'\" + `deep`}`} tail`;\n\
+export { localOnly }\n\
+import \"./after-asi-export.mjs\";\n\
+export type { Foo } from \"./types.mjs\";\n\
+export * as \"quoted-ns\" from './quoted-ns.mjs';\n\
+";
+        let summary = scan_esm_module(js);
+        assert!(summary.has_any_export);
+        let specs: Vec<(String, EsmSpecifierKind)> = summary
+            .specifiers
+            .iter()
+            .map(|s| (s.specifier.clone(), s.kind))
+            .collect();
+        assert_eq!(
+            specs,
+            vec![
+                (
+                    "./after-div-dyn.mjs".to_owned(),
+                    EsmSpecifierKind::DynamicImport
+                ),
+                (
+                    "./nested-tpl-dyn.mjs".to_owned(),
+                    EsmSpecifierKind::DynamicImport
+                ),
+                (
+                    "./after-asi-export.mjs".to_owned(),
+                    EsmSpecifierKind::StaticImport
+                ),
+                ("./types.mjs".to_owned(), EsmSpecifierKind::StaticReexport),
+                (
+                    "./quoted-ns.mjs".to_owned(),
+                    EsmSpecifierKind::StaticReexport
+                ),
+            ]
+        );
+        assert_eq!(extract_esm_specifiers(js), summary.specifiers);
+        assert!(has_any_js_export(js));
+
+        let no_exports = "\u{feff}#!/usr/bin/env node\nimport \"./only-import.mjs\";\nconst re = /export default 1/g;\n";
+        let summary_no_exp = scan_esm_module(no_exports);
+        assert!(!summary_no_exp.has_any_export);
+        assert!(!has_any_js_export(no_exports));
+        assert_eq!(summary_no_exp.specifiers.len(), 1);
+        assert_eq!(summary_no_exp.specifiers[0].specifier, "./only-import.mjs");
+    }
+
+    #[test]
+    fn join_posix_helpers_push_native_components_without_mixed_separators() {
+        let base = Path::new("base_dir").join("nested");
+        let joined_rel = join_posix_relative(&base, "sub/dir/helper.mjs");
+        assert_eq!(
+            joined_rel,
+            Path::new("base_dir")
+                .join("nested")
+                .join("sub")
+                .join("dir")
+                .join("helper.mjs")
+        );
+
+        let joined_parent = join_posix_relative(&base, "../sibling/util.mjs");
+        assert_eq!(
+            joined_parent,
+            Path::new("base_dir").join("sibling").join("util.mjs")
+        );
+
+        let dot_base = Path::new(".").join("dist");
+        let joined_seg = join_posix_segments(&dot_base, "demo.parts/p_00.mjs");
+        assert_eq!(
+            joined_seg.strip_prefix(&dot_base).unwrap(),
+            Path::new("demo.parts").join("p_00.mjs")
+        );
+    }
+}

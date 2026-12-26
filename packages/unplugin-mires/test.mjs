@@ -17,6 +17,7 @@ import {
   extractRustErrorHeadline,
   formatCargoBuildError,
   indexEmittedFiles,
+  resolveCargoMiresCommand,
   resolveMiresLinkBinary,
   runCargoMiresBuild,
   runCargoMiresBuildSync,
@@ -4426,6 +4427,757 @@ test("Cargo/rustc build errors surface the Rust diagnostic and source location a
     assert.equal(turboLines[1], "error[E0308]: mismatched types (src/lib.rs:8:34)");
     assert.ok(turboErr.message.includes("Compiling existing v0.1.0 (/Users/dev/app)"));
     assert.ok(fs.existsSync(fx.rsFile));
+  } finally {
+    tmp.cleanup();
+  }
+});
+
+test("sibling crate bare-specifier re-anchoring works across Rollup, Webpack, esbuild, and Bun", async () => {
+  const tmp = makeTempWorkspace("unplugin-sibling-reanchor-");
+  try {
+    const webDir = path.join(tmp.dir, "web");
+    const rustDir = path.join(tmp.dir, "rust");
+    const rustSrc = path.join(rustDir, "src");
+    const rustOut = path.join(rustDir, "target", "mires");
+    const webNodePkg = path.join(webDir, "node_modules", "sibling-ui");
+    fs.mkdirSync(path.join(webDir, "src"), { recursive: true });
+    fs.mkdirSync(webNodePkg, { recursive: true });
+    fs.mkdirSync(rustSrc, { recursive: true });
+    fs.mkdirSync(rustOut, { recursive: true });
+
+    const pkgEntry = path.join(webNodePkg, "index.js");
+    fs.writeFileSync(
+      path.join(webNodePkg, "package.json"),
+      JSON.stringify({ name: "sibling-ui", main: "index.js" }),
+      "utf8"
+    );
+    fs.writeFileSync(pkgEntry, "export const ui = 'ok';\n", "utf8");
+    fs.writeFileSync(path.join(webDir, "package.json"), JSON.stringify({ name: "web" }), "utf8");
+
+    const bridgePath = path.join(rustSrc, "bridge.tsx");
+    const entryPath = path.join(rustOut, "demo.mjs");
+    fs.writeFileSync(bridgePath, 'import { ui } from "sibling-ui";\nexport { ui };\n', "utf8");
+    fs.writeFileSync(entryPath, 'import { ui } from "sibling-ui";\nexport { ui };\n', "utf8");
+
+    const report = {
+      schema: 2,
+      package: "demo",
+      profile: "dev",
+      format: "esm",
+      runtime: "inline",
+      out_dir: rustOut,
+      program: entryPath,
+      source_map: null,
+      dts: null,
+      runtime_file: null,
+      package_json: null,
+      manifest_path: null,
+      manifest: null,
+      chunks: [],
+      external_imports: ["sibling-ui"],
+      dep_files: [bridgePath],
+      elapsed_secs: 0.01,
+    };
+
+    const expectedAnchor = path.join(webDir, "__mires_resolve_anchor__.mjs");
+
+    // 1. Rollup adapter delegates bare/alias imports from emitted artifacts and crate-local sources.
+    const rollupPlugin = miresRollupPlugin({
+      crateDir: "../rust",
+      projectRoot: webDir,
+      execBuild: async (inv) => {
+        assert.equal(inv.cwd, rustDir);
+        return report;
+      },
+    });
+    await rollupPlugin.buildStart.call({ addWatchFile() {} });
+    const rollupResolveCalls = [];
+    const rollupCtx = {
+      async resolve(source, importer, opts) {
+        rollupResolveCalls.push({ source, importer, opts });
+        return { id: pkgEntry };
+      },
+    };
+    assert.deepEqual(
+      await rollupPlugin.resolveId.call(rollupCtx, "sibling-ui", entryPath, { isEntry: false }),
+      { id: pkgEntry }
+    );
+    assert.deepEqual(
+      await rollupPlugin.resolveId.call(rollupCtx, "@/utils/cn", bridgePath),
+      { id: pkgEntry }
+    );
+    assert.equal(rollupResolveCalls[0].importer, expectedAnchor);
+    assert.equal(rollupResolveCalls[0].opts.skipSelf, true);
+    assert.equal(rollupResolveCalls[1].importer, expectedAnchor);
+    assert.equal(await rollupPlugin.resolveId.call(rollupCtx, "sibling-ui", expectedAnchor), null);
+    assert.equal(rollupResolveCalls.length, 2);
+
+    // 2. Webpack adapter rewrites `resolveData.context = projectRoot` for out-of-root issuers.
+    let beforeResolveCb = null;
+    const wpPlugin = new MiresWebpackPlugin({
+      crateDir: "../rust",
+      execBuild: async (inv) => {
+        assert.equal(inv.cwd, rustDir);
+        return report;
+      },
+    });
+    wpPlugin.apply({
+      context: webDir,
+      options: { mode: "development" },
+      hooks: {
+        beforeCompile: { tapPromise(_name, fn) { this._fn = fn; } },
+        normalModuleFactory: {
+          tap(_name, fn) {
+            fn({
+              hooks: {
+                beforeResolve: { tapPromise(_n, cb) { beforeResolveCb = cb; } },
+                afterResolve: { tap() {} },
+              },
+            });
+          },
+        },
+      },
+    });
+    await wpPlugin.session.build();
+    const wpFromArtifact = {
+      request: "sibling-ui",
+      context: rustOut,
+      contextInfo: { issuer: entryPath },
+    };
+    await beforeResolveCb(wpFromArtifact);
+    assert.equal(wpFromArtifact.context, webDir);
+
+    const wpFromBridge = {
+      request: "@/components/Button",
+      context: rustSrc,
+      contextInfo: { issuer: bridgePath },
+    };
+    await beforeResolveCb(wpFromBridge);
+    assert.equal(wpFromBridge.context, webDir);
+
+    const wpInRoot = {
+      request: "sibling-ui",
+      context: path.join(webDir, "src"),
+      contextInfo: { issuer: path.join(webDir, "src", "App.tsx") },
+    };
+    await beforeResolveCb(wpInRoot);
+    assert.equal(wpInRoot.context, path.join(webDir, "src"));
+
+    const wpInlineLoader = {
+      request: "!style-loader!css-loader!./a.css",
+      context: rustSrc,
+      contextInfo: { issuer: bridgePath },
+    };
+    await beforeResolveCb(wpInlineLoader);
+    assert.equal(wpInlineLoader.context, rustSrc);
+
+    // 3. esbuild adapter re-anchors bare imports from crate-local `.tsx` files outside `projectRoot`.
+    const esbuildResolvers = [];
+    const esbuildResolveCalls = [];
+    const esbuildPlugin = miresEsbuildPlugin({
+      crateDir: "../rust",
+      execBuild: async (inv) => {
+        assert.equal(inv.cwd, rustDir);
+        return report;
+      },
+    });
+    let esbuildOnStart = null;
+    esbuildPlugin.setup({
+      initialOptions: { absWorkingDir: webDir },
+      onStart(cb) {
+        esbuildOnStart = cb;
+      },
+      onResolve(opts, cb) {
+        esbuildResolvers.push({ opts, cb });
+      },
+      onLoad() {},
+      async resolve(spec, opts) {
+        esbuildResolveCalls.push({ spec, opts });
+        return { path: pkgEntry, namespace: "file" };
+      },
+    });
+    await esbuildOnStart();
+    const esbuildHit = await esbuildResolvers[0].cb({
+      path: "sibling-ui",
+      importer: bridgePath,
+      namespace: "file",
+      kind: "import-statement",
+    });
+    assert.deepEqual(esbuildHit, { path: pkgEntry, namespace: "file" });
+    assert.equal(esbuildResolveCalls.length, 1);
+    assert.equal(esbuildResolveCalls[0].opts.resolveDir, webDir);
+    assert.equal(esbuildResolveCalls[0].opts.pluginData.miresReanchored, true);
+    // Recursion guard stops re-entry when `pluginData.miresReanchored` is set.
+    assert.equal(
+      await esbuildResolvers[0].cb({
+        path: "sibling-ui",
+        importer: bridgePath,
+        namespace: "file",
+        kind: "import-statement",
+        pluginData: { miresReanchored: true },
+      }),
+      null
+    );
+    assert.equal(esbuildResolveCalls.length, 1);
+
+    // 4. Bun adapter resolves bare imports from out-of-root emitted artifacts and crate sources against `projectRoot`.
+    const bunResolvers = [];
+    let bunOnStart = null;
+    const bunPlugin = miresBunPlugin({
+      crateDir: "../rust",
+      projectRoot: webDir,
+      execBuild: async (inv) => {
+        assert.equal(inv.cwd, rustDir);
+        return report;
+      },
+    });
+    bunPlugin.setup({
+      config: { external: ["kept-external"] },
+      onStart(cb) {
+        bunOnStart = cb;
+      },
+      onResolve(opts, cb) {
+        bunResolvers.push({ opts, cb });
+      },
+      onLoad() {},
+    });
+    await bunOnStart();
+    const bareResolver = bunResolvers.find((r) => String(r.opts.filter) === "/^[^./\\\\]/");
+    assert.ok(bareResolver, "bun plugin must register a bare-specifier onResolve hook");
+    const bunFromArtifact = bareResolver.cb({ path: "sibling-ui", importer: entryPath });
+    assert.deepEqual(bunFromArtifact, { path: fs.realpathSync(pkgEntry), namespace: "file" });
+    const bunFromBridge = bareResolver.cb({ path: "sibling-ui", importer: bridgePath });
+    assert.deepEqual(bunFromBridge, { path: fs.realpathSync(pkgEntry), namespace: "file" });
+    assert.equal(bareResolver.cb({ path: "kept-external", importer: entryPath }), undefined);
+    assert.equal(
+      bareResolver.cb({ path: "sibling-ui", importer: path.join(webDir, "src", "App.tsx") }),
+      undefined
+    );
+  } finally {
+    tmp.cleanup();
+  }
+});
+
+test("Next.js Turbopack defaults outDir inside projectRoot for out-of-root crates so all emitted files resolve projectRoot/node_modules natively", () => {
+  const tmp = makeTempWorkspace("unplugin-turbopack-outdir-");
+  try {
+    const webDir = path.join(tmp.dir, "web");
+    const rustDir = path.join(tmp.dir, "rust");
+    fs.mkdirSync(webDir, { recursive: true });
+    fs.mkdirSync(path.join(rustDir, "src"), { recursive: true });
+    fs.writeFileSync(path.join(rustDir, "Cargo.toml"), '[package]\nname = "demo"\n', "utf8");
+    fs.writeFileSync(path.join(rustDir, "src", "lib.rs"), "pub fn f() {}\n", "utf8");
+
+    // Mock cargo-mires CLI that honors `--out-dir` and writes entry + chunk + `.parts/*.mjs` there.
+    const mockBin = path.join(tmp.dir, "mock-cargo-mires.cjs");
+    fs.writeFileSync(
+      mockBin,
+      [
+        'const fs = require("node:fs");',
+        'const path = require("node:path");',
+        'const idx = process.argv.indexOf("--out-dir");',
+        'const outDir = idx !== -1 ? process.argv[idx + 1] : path.join(process.cwd(), "target", "mires");',
+        'fs.mkdirSync(path.join(outDir, "demo.parts"), { recursive: true });',
+        'const program = path.join(outDir, "demo.mjs");',
+        'const chunk = path.join(outDir, "ssr.mjs");',
+        'const part = path.join(outDir, "demo.parts", "p0.mjs");',
+        'fs.writeFileSync(part, "export const p = 1;\\n", "utf8");',
+        'fs.writeFileSync(program, "import { p } from \\"./demo.parts/p0.mjs\\";\\nexport { p };\\n", "utf8");',
+        'fs.writeFileSync(chunk, "export const ssr = 2;\\n", "utf8");',
+        'process.stdout.write(JSON.stringify({',
+        '  schema: 2, package: "demo", profile: "dev", format: "esm", runtime: "inline",',
+        '  out_dir: outDir, program, source_map: null, dts: null, runtime_file: null,',
+        '  package_json: null, manifest_path: null, manifest: null,',
+        '  chunks: [{ name: "ssr", kind: "entry", path: chunk, source_map: null, dts: null, sha256: "0".repeat(64), bytes: 20 }],',
+        '  external_imports: [], dep_files: [path.join(process.cwd(), "src", "lib.rs")], elapsed_secs: 0.01',
+        '}));',
+      ].join("\n"),
+      "utf8"
+    );
+
+    const cfg = getMiresTurbopackConfig({
+      projectRoot: webDir,
+      crateDir: "../rust",
+      cargoMiresBin: [process.execPath, mockBin],
+    });
+
+    const loaderOpts = cfg.rules["*.mires-entry.mjs"].loaders[0].options;
+    const expectedPrefix = path.join(webDir, "target", "mires-turbopack", "out") + path.sep;
+    assert.ok(
+      typeof loaderOpts.outDir === "string" && loaderOpts.outDir.startsWith(expectedPrefix),
+      `expected default outDir under ${expectedPrefix}, got: ${loaderOpts.outDir}`
+    );
+    assert.ok(fs.existsSync(path.join(loaderOpts.outDir, "demo.mjs")));
+    assert.ok(fs.existsSync(path.join(loaderOpts.outDir, "ssr.mjs")));
+    assert.ok(fs.existsSync(path.join(loaderOpts.outDir, "demo.parts", "p0.mjs")));
+    // Sentinel lives beside the in-root emitted entry inside `target/mires-turbopack/out/<key>/`.
+    assert.ok(
+      cfg.resolveAlias["virtual:mires"].startsWith("./target/mires-turbopack/out/"),
+      cfg.resolveAlias["virtual:mires"]
+    );
+    assert.ok(
+      cfg.resolveAlias["virtual:mires/ssr"].startsWith("./target/mires-turbopack/out/"),
+      cfg.resolveAlias["virtual:mires/ssr"]
+    );
+
+    // Explicit `outDir` is preserved verbatim.
+    const explicitOut = path.join(webDir, "custom-out");
+    const explicitCfg = getMiresTurbopackConfig({
+      projectRoot: webDir,
+      crateDir: "../rust",
+      outDir: explicitOut,
+      cargoMiresBin: [process.execPath, mockBin],
+    });
+    assert.equal(explicitCfg.rules["*.mires-entry.mjs"].loaders[0].options.outDir, explicitOut);
+
+    // In-root crate leaves `outDir` unset.
+    const inRootCrate = path.join(webDir, "rust-in-root");
+    fs.mkdirSync(path.join(inRootCrate, "src"), { recursive: true });
+    const inRootCfg = getMiresTurbopackConfig({
+      projectRoot: webDir,
+      crateDir: "./rust-in-root",
+      cargoMiresBin: [process.execPath, mockBin],
+    });
+    assert.equal(inRootCfg.rules["*.mires-entry.mjs"].loaders[0].options.outDir, undefined);
+  } finally {
+    tmp.cleanup();
+  }
+});
+
+test("mixed RSC barrel keeps use client off barrel, preserves client chunk boundary, and resolves cleanly in Turbopack", async () => {
+  const tmp = makeTempWorkspace("unplugin-rsc-split-");
+  try {
+    const outDir = path.join(tmp.dir, "target", "mires");
+    fs.mkdirSync(path.join(tmp.dir, "src"), { recursive: true });
+    fs.mkdirSync(outDir, { recursive: true });
+    const rsFile = path.join(tmp.dir, "src", "lib.rs");
+    fs.writeFileSync(rsFile, "pub fn compute_tax(x: f64) -> f64 { x * 0.2 }\n", "utf8");
+
+    const barrelPath = path.join(outDir, "demo.mjs");
+    const clientPath = path.join(outDir, "demo.client.mjs");
+    const sharedPath = path.join(outDir, "shared.mjs");
+
+    const barrelCode = [
+      'import { round } from "./shared.mjs";',
+      "export function computeTax(x) { return round(x * 0.2); }",
+      'export { CounterPanel, Toggle } from "./demo.client.mjs";',
+      'export { default } from "./demo.client.mjs";',
+      "",
+    ].join("\n");
+    const clientCode = [
+      '"use client";',
+      'import { c } from "react/compiler-runtime";',
+      'import { createPortal } from "react-dom";',
+      'import { round } from "./shared.mjs";',
+      "export function CounterPanel() { return c(1) || createPortal(round(1), null); }",
+      "export function Toggle() { return null; }",
+      "export default function App() { return CounterPanel(); }",
+      "",
+    ].join("\n");
+    const sharedCode = "export function round(x) { return Math.round(x); }\n";
+
+    fs.writeFileSync(barrelPath, barrelCode, "utf8");
+    fs.writeFileSync(clientPath, clientCode, "utf8");
+    fs.writeFileSync(sharedPath, sharedCode, "utf8");
+
+    // 1. `shouldPrependUseClient` in `"auto"` mode MUST NOT tag the mixed barrel even though
+    //    `./demo.client.mjs` exists beside it and imports React client runtimes.
+    assert.equal(shouldPrependUseClient(barrelCode, "auto", barrelPath), false);
+    // Already-tagged client chunk is not double-tagged.
+    assert.equal(shouldPrependUseClient(clientCode, "auto", clientPath), false);
+    // Untyped client chunk importing `react/compiler-runtime` or `react-dom` IS detected.
+    assert.equal(
+      shouldPrependUseClient('import { c } from "react/compiler-runtime";\nexport const X = () => c(1);\n', "auto"),
+      true
+    );
+    assert.equal(
+      shouldPrependUseClient('import { createPortal } from "react-dom";\nexport const P = createPortal;\n', "auto"),
+      true
+    );
+    assert.equal(
+      shouldPrependUseClient('import { renderToString } from "react-dom/server";\nexport const R = renderToString;\n', "auto"),
+      false
+    );
+
+    // 2. `indexEmittedFiles` marks `demo.client` (`kind: "shared"`) as refreshEligible while
+    //    leaving `shared` non-refresh-eligible, and `getVirtualAliases` does NOT leak
+    //    `virtual:mires/demo.client`.
+    const report = {
+      schema: 2,
+      package: "demo",
+      profile: "dev",
+      format: "esm",
+      runtime: "inline",
+      out_dir: outDir,
+      program: barrelPath,
+      source_map: null,
+      dts: null,
+      runtime_file: null,
+      package_json: null,
+      manifest_path: null,
+      manifest: null,
+      chunks: [
+        { name: "demo.client", kind: "shared", path: clientPath, source_map: null, dts: null, sha256: "0".repeat(64), bytes: clientCode.length },
+        { name: "shared", kind: "shared", path: sharedPath, source_map: null, dts: null, sha256: "0".repeat(64), bytes: sharedCode.length },
+      ],
+      external_imports: ["react-dom", "react/compiler-runtime"],
+      dep_files: [rsFile],
+      elapsed_secs: 0.01,
+    };
+
+    const session = createMiresBuildSession({
+      crateDir: tmp.dir,
+      projectRoot: tmp.dir,
+      useClient: "auto",
+      execBuild: async () => report,
+    });
+    await session.build();
+    const emitted = session.getEmittedFiles();
+    assert.equal(emitted.get(clientPath)?.refreshEligible, true);
+    assert.equal(emitted.get(sharedPath)?.refreshEligible, false);
+    assert.equal(session.getVirtualAliases()["virtual:mires/demo.client"], undefined);
+
+    const loadedBarrel = await session.loadModule(barrelPath);
+    assert.ok(!loadedBarrel.code.includes('"use client"'), loadedBarrel.code);
+    const loadedClient = await session.loadModule(clientPath);
+    assert.equal(loadedClient.code.match(/"use client"/g)?.length, 1);
+
+    // 3. `buildCargoMiresArgs` forwards `--use-client` for `useClient: "auto"` / `true`,
+    //    `--no-use-client` for `false`, and omits both when `undefined`.
+    assert.ok(buildCargoMiresArgs({ crateDir: tmp.dir, useClient: "auto" }, "dev").includes("--use-client"));
+    assert.ok(buildCargoMiresArgs({ crateDir: tmp.dir, useClient: true }, "dev").includes("--use-client"));
+    assert.ok(buildCargoMiresArgs({ crateDir: tmp.dir, useClient: false }, "dev").includes("--no-use-client"));
+    const defaultArgs = buildCargoMiresArgs({ crateDir: tmp.dir }, "dev");
+    assert.ok(!defaultArgs.includes("--use-client") && !defaultArgs.includes("--no-use-client"));
+
+    // 4. `getMiresTurbopackConfig` + `turbopack-loader.cjs`: passes `--use-client`, omits bogus
+    //    `virtual:mires/demo.client` alias, resolves `./demo.client.mjs` relative to sentinel (and
+    //    rewrites cleanly when sentinel lives in a different dir), and rebuilds `demo.client.mjs`
+    //    on Rust source edits!
+    const argsLogFile = path.join(tmp.dir, "turbo-args.json");
+    const countFile = path.join(tmp.dir, "turbo-count.txt");
+    fs.writeFileSync(countFile, "0", "utf8");
+    const mockBin = path.join(tmp.dir, "mock-rsc-cargo-mires.cjs");
+    fs.writeFileSync(
+      mockBin,
+      [
+        'const fs = require("node:fs");',
+        `const argsLogFile = ${JSON.stringify(argsLogFile)};`,
+        `const countFile = ${JSON.stringify(countFile)};`,
+        `const clientPath = ${JSON.stringify(clientPath)};`,
+        `const report = ${JSON.stringify(report)};`,
+        'const n = Number(fs.readFileSync(countFile, "utf8") || "0") + 1;',
+        'fs.writeFileSync(countFile, String(n), "utf8");',
+        'fs.writeFileSync(argsLogFile, JSON.stringify(process.argv.slice(2)), "utf8");',
+        'const curClient = fs.readFileSync(clientPath, "utf8").replace(/build-\\d+/g, `build-${n}`);',
+        'fs.writeFileSync(clientPath, curClient.includes("build-") ? curClient : `${curClient}// build-${n}\\n`, "utf8");',
+        "process.stdout.write(JSON.stringify(report));",
+      ].join("\n"),
+      "utf8"
+    );
+
+    const turboCfg = getMiresTurbopackConfig({
+      projectRoot: tmp.dir,
+      crateDir: tmp.dir,
+      cargoMiresBin: [process.execPath, mockBin],
+    });
+    const startupArgs = JSON.parse(fs.readFileSync(argsLogFile, "utf8"));
+    assert.ok(startupArgs.includes("--use-client"), `expected --use-client in ${JSON.stringify(startupArgs)}`);
+    assert.equal(turboCfg.resolveAlias["virtual:mires/demo.client"], undefined);
+
+    const entrySentinelAbs = path.resolve(tmp.dir, turboCfg.resolveAlias["virtual:mires"]);
+    assert.equal(path.dirname(entrySentinelAbs), outDir);
+
+    const ruleLoader = turboCfg.rules["*.mires-entry.mjs"].loaders[0];
+    const turboLoader = require(
+      path.isAbsolute(ruleLoader.loader) ? ruleLoader.loader : path.resolve(tmp.dir, ruleLoader.loader)
+    );
+    const invokeLoader = (resourcePath) => {
+      const sentinelSource = fs.readFileSync(entrySentinelAbs, "utf8");
+      const deps = [];
+      let outCode = null;
+      turboLoader.call(
+        {
+          resourcePath,
+          getOptions: () => ruleLoader.options,
+          addDependency: (d) => deps.push(d),
+          addContextDependency: () => {},
+          callback: (err, code) => {
+            if (err) throw err;
+            outCode = code;
+          },
+        },
+        sentinelSource
+      );
+      return { code: outCode, deps };
+    };
+
+    // Cached startup load: zero extra builds, barrel stays non-client and keeps `./demo.client.mjs`.
+    const firstLoad = invokeLoader(entrySentinelAbs);
+    assert.equal(Number(fs.readFileSync(countFile, "utf8")), 1);
+    assert.ok(!firstLoad.code.includes('"use client"'), firstLoad.code);
+    assert.ok(firstLoad.code.includes('export { CounterPanel, Toggle } from "./demo.client.mjs";'));
+    assert.ok(firstLoad.code.includes('export { default } from "./demo.client.mjs";'));
+    assert.ok(firstLoad.deps.includes(rsFile));
+
+    // When sentinel lives in a separate directory (e.g. cold-start cacheDir), re-export specifiers
+    // are rewritten accurately to reach `demo.client.mjs` on disk!
+    const altSentinel = path.join(tmp.dir, "target", "mires-turbopack", "entry.mires-entry.mjs");
+    const rewrittenLoad = invokeLoader(altSentinel);
+    assert.ok(
+      rewrittenLoad.code.includes('export { CounterPanel, Toggle } from "../mires/demo.client.mjs";'),
+      rewrittenLoad.code
+    );
+    assert.ok(
+      rewrittenLoad.code.includes('export { default } from "../mires/demo.client.mjs";'),
+      rewrittenLoad.code
+    );
+
+    // Editing `src/lib.rs` invalidates the loader cache and rebuilds `demo.client.mjs` cleanly!
+    const nextMtime = new Date(Date.now() + 2000);
+    fs.writeFileSync(rsFile, "pub fn compute_tax(x: f64) -> f64 { x * 0.25 }\n", "utf8");
+    fs.utimesSync(rsFile, nextMtime, nextMtime);
+    invokeLoader(entrySentinelAbs);
+    assert.equal(Number(fs.readFileSync(countFile, "utf8")), 2);
+    assert.match(fs.readFileSync(clientPath, "utf8"), /\/\/ build-2/);
+  } finally {
+    tmp.cleanup();
+  }
+});
+
+test("resolveCargoMiresCommand enforces precedence: explicit option > MIRES_CLI_BINARY > @mires/cli > ancestor node_modules/.bin > global fallback", () => {
+  const tmp = makeTempWorkspace("unplugin-cli-discover-");
+  try {
+    const appDir = path.join(tmp.dir, "apps", "web");
+    const crateDir = path.join(tmp.dir, "crates", "core");
+    fs.mkdirSync(appDir, { recursive: true });
+    fs.mkdirSync(crateDir, { recursive: true });
+    fs.writeFileSync(path.join(appDir, "package.json"), '{"name":"web","private":true}\n', "utf8");
+
+    const buildArgs = ["build", "--message-format", "json"];
+
+    // 1. Clean project falls back to global `cargo-mires` with `cargo mires` fallback enabled.
+    const fallback = resolveCargoMiresCommand(
+      { projectRoot: appDir, crateDir },
+      buildArgs,
+      {},
+      "darwin",
+      "arm64"
+    );
+    assert.deepEqual(fallback, {
+      command: "cargo-mires",
+      args: buildArgs,
+      allowCargoFallback: true,
+    });
+
+    // 2. Ancestor `node_modules/.bin/cargo-mires` is discovered from `projectRoot` on Unix.
+    const rootBinDir = path.join(tmp.dir, "node_modules", ".bin");
+    fs.mkdirSync(rootBinDir, { recursive: true });
+    const unixLocalBin = path.join(rootBinDir, "cargo-mires");
+    fs.writeFileSync(unixLocalBin, "#!/bin/sh\n", "utf8");
+
+    const fromLocalBin = resolveCargoMiresCommand(
+      { projectRoot: appDir, crateDir },
+      buildArgs,
+      {},
+      "linux",
+      "x64"
+    );
+    assert.deepEqual(fromLocalBin, {
+      command: unixLocalBin,
+      args: buildArgs,
+      allowCargoFallback: false,
+    });
+
+    // 3. Cross-platform Windows `.cmd` and `.exe` handling in `node_modules/.bin/` (`.exe` wins over `.cmd`).
+    const winCmdBin = path.join(rootBinDir, "cargo-mires.cmd");
+    fs.writeFileSync(winCmdBin, "@echo off\r\n", "utf8");
+    const fromWinCmd = resolveCargoMiresCommand(
+      { projectRoot: appDir, crateDir },
+      buildArgs,
+      {},
+      "win32",
+      "x64"
+    );
+    assert.equal(fromWinCmd.command, winCmdBin);
+    assert.equal(fromWinCmd.allowCargoFallback, false);
+
+    const winExeBin = path.join(rootBinDir, "cargo-mires.exe");
+    fs.writeFileSync(winExeBin, "MZ-stub", "utf8");
+    const fromWinExe = resolveCargoMiresCommand(
+      { projectRoot: appDir, crateDir },
+      buildArgs,
+      {},
+      "win32",
+      "x64"
+    );
+    assert.equal(fromWinExe.command, winExeBin);
+    assert.equal(fromWinExe.allowCargoFallback, false);
+
+    // 4. Installed `@mires/cli` + platform optional package (including nested pnpm-style layout)
+    //    takes precedence over `node_modules/.bin/cargo-mires` and resolves the native binary directly.
+    const cliPkgDir = path.join(tmp.dir, "node_modules", "@mires", "cli");
+    const darwinArmDir = path.join(cliPkgDir, "node_modules", "@mires", "cli-darwin-arm64");
+    const winArmDir = path.join(tmp.dir, "node_modules", "@mires", "cli-win32-arm64-msvc");
+    fs.mkdirSync(path.join(darwinArmDir, "bin"), { recursive: true });
+    fs.mkdirSync(path.join(winArmDir, "bin"), { recursive: true });
+    fs.writeFileSync(
+      path.join(cliPkgDir, "package.json"),
+      JSON.stringify({ name: "@mires/cli", version: "0.2.2", exports: { "./package.json": "./package.json" } }),
+      "utf8"
+    );
+    fs.writeFileSync(
+      path.join(darwinArmDir, "package.json"),
+      JSON.stringify({ name: "@mires/cli-darwin-arm64", version: "0.2.2" }),
+      "utf8"
+    );
+    const darwinNativeBin = path.join(darwinArmDir, "bin", "cargo-mires");
+    fs.writeFileSync(darwinNativeBin, "macho-stub", "utf8");
+
+    fs.writeFileSync(
+      path.join(winArmDir, "package.json"),
+      JSON.stringify({ name: "@mires/cli-win32-arm64-msvc", version: "0.2.2" }),
+      "utf8"
+    );
+    const winArmNativeBin = path.join(winArmDir, "bin", "cargo-mires.exe");
+    fs.writeFileSync(winArmNativeBin, "pe-stub", "utf8");
+
+    const fromDarwinPkg = resolveCargoMiresCommand(
+      { projectRoot: appDir, crateDir },
+      buildArgs,
+      {},
+      "darwin",
+      "arm64"
+    );
+    assert.equal(fs.realpathSync(fromDarwinPkg.command), fs.realpathSync(darwinNativeBin));
+    assert.equal(fromDarwinPkg.allowCargoFallback, false);
+
+    const fromWinArmPkg = resolveCargoMiresCommand(
+      { projectRoot: appDir, crateDir },
+      buildArgs,
+      {},
+      "win32",
+      "arm64"
+    );
+    assert.equal(fs.realpathSync(fromWinArmPkg.command), fs.realpathSync(winArmNativeBin));
+    assert.equal(fromWinArmPkg.allowCargoFallback, false);
+
+    // 5. `MIRES_CLI_BINARY` overrides `@mires/cli` and `node_modules/.bin/cargo-mires`.
+    const fromEnv = resolveCargoMiresCommand(
+      { projectRoot: appDir, crateDir },
+      buildArgs,
+      { MIRES_CLI_BINARY: "/custom/env/cargo-mires" },
+      "darwin",
+      "arm64"
+    );
+    assert.deepEqual(fromEnv, {
+      command: "/custom/env/cargo-mires",
+      args: buildArgs,
+      allowCargoFallback: false,
+    });
+
+    const fromOptionsEnv = resolveCargoMiresCommand(
+      { projectRoot: appDir, crateDir, env: { MIRES_CLI_BINARY: "/from/options/env/cargo-mires" } },
+      buildArgs,
+      { MIRES_CLI_BINARY: "/from/process/env/cargo-mires" },
+      "darwin",
+      "arm64"
+    );
+    assert.equal(fromOptionsEnv.command, "/from/options/env/cargo-mires");
+    assert.equal(fromOptionsEnv.allowCargoFallback, false);
+
+    // 6. Explicit `options.cargoMiresBin` and `options.cargoMires` beat everything else.
+    const fromExplicitStr = resolveCargoMiresCommand(
+      { projectRoot: appDir, crateDir, cargoMiresBin: "/explicit/bin/cargo-mires" },
+      buildArgs,
+      { MIRES_CLI_BINARY: "/custom/env/cargo-mires" },
+      "darwin",
+      "arm64"
+    );
+    assert.deepEqual(fromExplicitStr, {
+      command: "/explicit/bin/cargo-mires",
+      args: buildArgs,
+      allowCargoFallback: false,
+    });
+
+    const fromExplicitTuple = resolveCargoMiresCommand(
+      { projectRoot: appDir, crateDir, cargoMiresBin: ["cargo", "mires"] },
+      buildArgs,
+      { MIRES_CLI_BINARY: "/custom/env/cargo-mires" },
+      "darwin",
+      "arm64"
+    );
+    assert.deepEqual(fromExplicitTuple, {
+      command: "cargo",
+      args: ["mires", ...buildArgs],
+      allowCargoFallback: false,
+    });
+
+    const fromExplicitAlias = resolveCargoMiresCommand(
+      { projectRoot: appDir, crateDir, cargoMires: "/explicit/alias/cargo-mires" },
+      buildArgs,
+      { MIRES_CLI_BINARY: "/custom/env/cargo-mires" },
+      "darwin",
+      "arm64"
+    );
+    assert.equal(fromExplicitAlias.command, "/explicit/alias/cargo-mires");
+    assert.equal(fromExplicitAlias.allowCargoFallback, false);
+  } finally {
+    tmp.cleanup();
+  }
+});
+
+test("resolveCargoMiresCommand supports @mires/cli resolveBinaryPath() helper and runCargoMiresBuild executes auto-discovered local CLI", async () => {
+  const tmp = makeTempWorkspace("unplugin-cli-exec-");
+  try {
+    const fixture = writeFixtureArtifacts(tmp.dir);
+    const cliPkgDir = path.join(tmp.dir, "node_modules", "@mires", "cli");
+    fs.mkdirSync(cliPkgDir, { recursive: true });
+
+    const mockNative = path.join(tmp.dir, "mock-native-cargo-mires.mjs");
+    fs.writeFileSync(
+      mockNative,
+      `#!${process.execPath}\nprocess.stdout.write(${JSON.stringify(JSON.stringify(fixture.report))});\n`,
+      "utf8"
+    );
+    if (process.platform !== "win32") {
+      fs.chmodSync(mockNative, 0o755);
+    }
+
+    fs.writeFileSync(
+      path.join(cliPkgDir, "package.json"),
+      JSON.stringify({
+        name: "@mires/cli",
+        version: "0.2.2",
+        main: "./index.cjs",
+      }),
+      "utf8"
+    );
+    fs.writeFileSync(
+      path.join(cliPkgDir, "index.cjs"),
+      `exports.resolveBinaryPath = () => ${JSON.stringify(mockNative)};\n`,
+      "utf8"
+    );
+
+    const resolved = resolveCargoMiresCommand({ projectRoot: tmp.dir, crateDir: tmp.dir }, ["build"], {});
+    assert.equal(resolved.command, mockNative);
+    assert.equal(resolved.allowCargoFallback, false);
+
+    if (process.platform !== "win32") {
+      const asyncReport = await runCargoMiresBuild({
+        projectRoot: tmp.dir,
+        crateDir: tmp.dir,
+        env: { MIRES_CLI_BINARY: "" },
+      });
+      assert.equal(asyncReport.program, fixture.report.program);
+
+      const syncReport = runCargoMiresBuildSync({
+        projectRoot: tmp.dir,
+        crateDir: tmp.dir,
+        env: { MIRES_CLI_BINARY: "" },
+      });
+      assert.equal(syncReport.program, fixture.report.program);
+    }
   } finally {
     tmp.cleanup();
   }

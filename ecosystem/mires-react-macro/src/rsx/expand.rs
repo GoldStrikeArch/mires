@@ -497,6 +497,9 @@ fn expand_component_children<E: NodeExpander>(
 ) -> TokenStream {
     match children {
         [] => quote! {},
+        [RsxChild::Text(lit)] => {
+            quote_spanned! { lit.span() => .__mires_lit_children(#lit) }
+        }
         [single] => {
             let child_expr = expand_child_into_react_node(single, expander);
             quote! { .children(#child_expr) }

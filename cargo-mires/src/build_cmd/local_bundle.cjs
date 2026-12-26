@@ -1,0 +1,1037 @@
+"use strict";
+
+const fs = require("fs");
+const path = require("path");
+const Module = require("module");
+const { pathToFileURL } = require("url");
+
+const NODE_BUILTINS = new Set([
+  "assert",
+  "async_hooks",
+  "buffer",
+  "child_process",
+  "cluster",
+  "console",
+  "constants",
+  "crypto",
+  "dgram",
+  "diagnostics_channel",
+  "dns",
+  "domain",
+  "events",
+  "fs",
+  "http",
+  "http2",
+  "https",
+  "inspector",
+  "module",
+  "net",
+  "os",
+  "path",
+  "perf_hooks",
+  "process",
+  "punycode",
+  "querystring",
+  "readline",
+  "repl",
+  "stream",
+  "string_decoder",
+  "sys",
+  "test",
+  "timers",
+  "tls",
+  "trace_events",
+  "tty",
+  "url",
+  "util",
+  "v8",
+  "vm",
+  "wasi",
+  "worker_threads",
+  "zlib",
+]);
+
+const RESOLVE_EXTENSIONS = [
+  ".tsx",
+  ".ts",
+  ".mts",
+  ".cts",
+  ".jsx",
+  ".js",
+  ".mjs",
+  ".cjs",
+  ".json",
+];
+
+function fail(message) {
+  process.stderr.write(`${message}\n`);
+  process.exit(2);
+}
+
+function toPosix(filePath) {
+  return filePath.replace(/\\/g, "/");
+}
+
+function realpathOrResolve(p) {
+  const abs = path.resolve(p);
+  try {
+    return fs.realpathSync(abs);
+  } catch {
+    return abs;
+  }
+}
+
+function isWithinRoot(targetPath, rootPath) {
+  const normTarget = realpathOrResolve(targetPath);
+  const normRoot = realpathOrResolve(rootPath);
+  if (normTarget === normRoot) return true;
+  const rel = path.relative(normRoot, normTarget);
+  return Boolean(rel) && !rel.startsWith("..") && !path.isAbsolute(rel);
+}
+
+function isInsideNodeModules(filePath) {
+  const parts = toPosix(filePath).split("/");
+  return parts.includes("node_modules");
+}
+
+function isWithinAllowedRoots(filePath, allowedRoots) {
+  for (const root of allowedRoots) {
+    if (isWithinRoot(filePath, root)) return true;
+  }
+  return false;
+}
+
+function stripJsonc(text) {
+  let out = "";
+  let i = 0;
+  const len = text.length;
+  let inString = false;
+  while (i < len) {
+    const ch = text[i];
+    if (inString) {
+      out += ch;
+      if (ch === "\\" && i + 1 < len) {
+        out += text[i + 1];
+        i += 2;
+        continue;
+      }
+      if (ch === '"') {
+        inString = false;
+      }
+      i += 1;
+      continue;
+    }
+    if (ch === '"') {
+      inString = true;
+      out += ch;
+      i += 1;
+      continue;
+    }
+    if (ch === "/" && i + 1 < len && text[i + 1] === "/") {
+      i += 2;
+      while (i < len && text[i] !== "\n") i += 1;
+      continue;
+    }
+    if (ch === "/" && i + 1 < len && text[i + 1] === "*") {
+      i += 2;
+      while (i + 1 < len && !(text[i] === "*" && text[i + 1] === "/")) {
+        if (text[i] === "\n") out += "\n";
+        i += 1;
+      }
+      i += 2;
+      continue;
+    }
+    out += ch;
+    i += 1;
+  }
+  // Strip trailing commas outside string literals.
+  let cleaned = "";
+  inString = false;
+  for (let j = 0; j < out.length; j += 1) {
+    const ch = out[j];
+    if (inString) {
+      cleaned += ch;
+      if (ch === "\\" && j + 1 < out.length) {
+        cleaned += out[j + 1];
+        j += 1;
+        continue;
+      }
+      if (ch === '"') inString = false;
+      continue;
+    }
+    if (ch === '"') {
+      inString = true;
+      cleaned += ch;
+      continue;
+    }
+    if (ch === ",") {
+      let k = j + 1;
+      while (k < out.length && /\s/.test(out[k])) k += 1;
+      if (k < out.length && (out[k] === "}" || out[k] === "]")) {
+        continue;
+      }
+    }
+    cleaned += ch;
+  }
+  return cleaned;
+}
+
+function readJsoncFile(filePath) {
+  try {
+    const raw = fs.readFileSync(filePath, "utf8");
+    const stripped = raw.charCodeAt(0) === 0xfeff ? raw.slice(1) : raw;
+    return JSON.parse(stripJsonc(stripped));
+  } catch {
+    return null;
+  }
+}
+
+function resolveRefConfigPath(baseDir, refPath) {
+  if (typeof refPath !== "string" || !refPath.trim()) return null;
+  const full = path.resolve(baseDir, refPath);
+  if (fs.existsSync(full) && fs.statSync(full).isFile()) return full;
+  if (fs.existsSync(`${full}.json`) && fs.statSync(`${full}.json`).isFile()) {
+    return `${full}.json`;
+  }
+  const nested = path.join(full, "tsconfig.json");
+  if (fs.existsSync(nested) && fs.statSync(nested).isFile()) return nested;
+  return null;
+}
+
+function loadMergedTsConfigData(configPath, visited = new Set()) {
+  const resolved = path.resolve(configPath);
+  if (visited.has(resolved)) return null;
+  visited.add(resolved);
+  const doc = readJsoncFile(resolved);
+  if (!doc || typeof doc !== "object") return null;
+  const dir = path.dirname(resolved);
+  let mergedBaseUrl = null;
+  let mergedPaths = null;
+  let pathsBaseDir = dir;
+
+  if (typeof doc.extends === "string" && doc.extends.startsWith(".")) {
+    const parentPath = resolveRefConfigPath(dir, doc.extends);
+    if (parentPath) {
+      const parentData = loadMergedTsConfigData(parentPath, visited);
+      if (parentData) {
+        mergedBaseUrl = parentData.baseUrl;
+        mergedPaths = parentData.paths ? { ...parentData.paths } : null;
+        pathsBaseDir = parentData.pathsBaseDir;
+      }
+    }
+  }
+
+  const opts = doc.compilerOptions && typeof doc.compilerOptions === "object"
+    ? doc.compilerOptions
+    : null;
+  if (opts) {
+    if (typeof opts.baseUrl === "string" && opts.baseUrl.trim()) {
+      mergedBaseUrl = path.resolve(dir, opts.baseUrl);
+      pathsBaseDir = mergedBaseUrl;
+    }
+    if (opts.paths && typeof opts.paths === "object") {
+      mergedPaths = { ...(mergedPaths || {}), ...opts.paths };
+      if (!opts.baseUrl) {
+        pathsBaseDir = mergedBaseUrl || dir;
+      }
+    }
+  }
+
+  return {
+    path: resolved,
+    dir,
+    doc,
+    baseUrl: mergedBaseUrl,
+    paths: mergedPaths,
+    pathsBaseDir,
+  };
+}
+
+function hasPathOptions(data) {
+  if (!data) return false;
+  return Boolean(
+    (data.paths && Object.keys(data.paths).length > 0) || data.baseUrl
+  );
+}
+
+function discoverTsConfig(tsconfigDirs, explicitPath) {
+  if (explicitPath && fs.existsSync(explicitPath)) {
+    return loadMergedTsConfigData(explicitPath);
+  }
+  let rootPath = null;
+  for (const dir of tsconfigDirs || []) {
+    if (!dir) continue;
+    const candidate = path.join(dir, "tsconfig.json");
+    if (fs.existsSync(candidate) && fs.statSync(candidate).isFile()) {
+      rootPath = candidate;
+      break;
+    }
+  }
+  if (!rootPath) return null;
+
+  const root = loadMergedTsConfigData(rootPath);
+  if (!root) return null;
+  const rootHasEmptyFiles =
+    Array.isArray(root.doc.files) && root.doc.files.length === 0;
+  if (hasPathOptions(root) && !rootHasEmptyFiles) {
+    return root;
+  }
+
+  // Honor Vite-style project references (e.g. tsconfig.json with `files: []` referencing `tsconfig.app.json`).
+  const refs = [];
+  const seen = new Set([root.path]);
+  const queue = [root];
+  while (queue.length > 0) {
+    const cur = queue.shift();
+    const rawRefs = Array.isArray(cur.doc.references) ? cur.doc.references : [];
+    for (const ref of rawRefs) {
+      if (!ref || typeof ref.path !== "string") continue;
+      const refPath = resolveRefConfigPath(cur.dir, ref.path);
+      if (!refPath || seen.has(refPath)) continue;
+      seen.add(refPath);
+      const refData = loadMergedTsConfigData(refPath);
+      if (!refData) continue;
+      refs.push(refData);
+      queue.push(refData);
+    }
+  }
+
+  const isAppRef = (c) => path.basename(c.path).toLowerCase() === "tsconfig.app.json";
+  return (
+    refs.find((c) => isAppRef(c) && hasPathOptions(c)) ||
+    refs.find((c) => hasPathOptions(c)) ||
+    refs.find((c) => isAppRef(c)) ||
+    refs[0] ||
+    root
+  );
+}
+
+function resolveFileWithExtensions(candidatePath) {
+  if (fs.existsSync(candidatePath) && fs.statSync(candidatePath).isFile()) {
+    return candidatePath;
+  }
+  for (const ext of RESOLVE_EXTENSIONS) {
+    const withExt = `${candidatePath}${ext}`;
+    if (fs.existsSync(withExt) && fs.statSync(withExt).isFile()) {
+      return withExt;
+    }
+  }
+  if (fs.existsSync(candidatePath) && fs.statSync(candidatePath).isDirectory()) {
+    for (const ext of RESOLVE_EXTENSIONS) {
+      const idx = path.join(candidatePath, `index${ext}`);
+      if (fs.existsSync(idx) && fs.statSync(idx).isFile()) {
+        return idx;
+      }
+    }
+  }
+  return null;
+}
+
+function matchTsConfigPath(specifier, tsConfig) {
+  if (!tsConfig || !tsConfig.paths) return null;
+  const baseDir = tsConfig.pathsBaseDir || tsConfig.baseUrl || tsConfig.dir;
+  for (const [pattern, targets] of Object.entries(tsConfig.paths)) {
+    if (!Array.isArray(targets)) continue;
+    const starIdx = pattern.indexOf("*");
+    let wildcard = null;
+    if (starIdx === -1) {
+      if (specifier !== pattern) continue;
+    } else {
+      const prefix = pattern.slice(0, starIdx);
+      const suffix = pattern.slice(starIdx + 1);
+      if (
+        specifier.length < prefix.length + suffix.length ||
+        !specifier.startsWith(prefix) ||
+        !specifier.endsWith(suffix)
+      ) {
+        continue;
+      }
+      wildcard = specifier.slice(prefix.length, specifier.length - suffix.length);
+    }
+    for (const target of targets) {
+      if (typeof target !== "string") continue;
+      const mapped =
+        wildcard !== null ? target.replace("*", wildcard) : target;
+      const full = path.resolve(baseDir, mapped);
+      const found = resolveFileWithExtensions(full);
+      if (found) return found;
+    }
+  }
+  return null;
+}
+
+function isNodeBuiltinSpecifier(spec) {
+  if (spec.startsWith("node:")) return true;
+  if (typeof Module.isBuiltin === "function" && Module.isBuiltin(spec)) {
+    return true;
+  }
+  const head = spec.split("/")[0];
+  return NODE_BUILTINS.has(head);
+}
+
+function isExplicitAliasOrNonPortable(spec) {
+  const trimmed = spec.trim();
+  if (!trimmed || trimmed !== spec || /\s/.test(trimmed)) return true;
+  if (
+    trimmed.startsWith("@/") ||
+    trimmed.startsWith("@@/") ||
+    trimmed === "~" ||
+    trimmed.startsWith("~/") ||
+    trimmed.startsWith("~~/") ||
+    trimmed.startsWith("#") ||
+    trimmed.startsWith("/") ||
+    trimmed.startsWith("\\") ||
+    trimmed.includes("\\")
+  ) {
+    return true;
+  }
+  const colonIdx = trimmed.indexOf(":");
+  if (colonIdx !== -1) {
+    const scheme = trimmed.slice(0, colonIdx);
+    if (scheme.length === 1 && /^[A-Za-z]$/.test(scheme)) return true;
+    if (
+      !["node", "bun", "deno", "cloudflare", "http", "https", "data"].includes(
+        scheme
+      )
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function extractNpmPackageName(spec) {
+  const trimmed = spec.trim();
+  if (
+    !trimmed ||
+    trimmed.startsWith(".") ||
+    trimmed.startsWith("/") ||
+    trimmed.startsWith("#") ||
+    trimmed.startsWith("~") ||
+    trimmed.includes(":")
+  ) {
+    return null;
+  }
+  if (trimmed.startsWith("@")) {
+    const parts = trimmed.split("/");
+    if (parts.length < 2 || !parts[0] || parts[0] === "@" || !parts[1]) {
+      return null;
+    }
+    return `${parts[0]}/${parts[1]}`;
+  }
+  const pkg = trimmed.split("/")[0];
+  return pkg || null;
+}
+
+function isResolvableInNodeModules(spec, pkgName, searchDirs) {
+  for (const dir of searchDirs) {
+    if (!dir) continue;
+    try {
+      const req = Module.createRequire(path.join(dir, "package.json"));
+      try {
+        req.resolve(spec);
+        return true;
+      } catch {
+        // Fallback to resolving `<pkg>/package.json` for ESM-only or subpath-exported packages.
+      }
+      if (pkgName) {
+        try {
+          req.resolve(`${pkgName}/package.json`);
+          return true;
+        } catch {
+          // Walk up ancestor node_modules manually in case `exports` hides `./package.json`.
+        }
+        let cur = path.resolve(dir);
+        while (true) {
+          const pkgDir = path.join(cur, "node_modules", ...pkgName.split("/"));
+          if (fs.existsSync(pkgDir) && fs.statSync(pkgDir).isDirectory()) {
+            return true;
+          }
+          const parent = path.dirname(cur);
+          if (parent === cur) break;
+          cur = parent;
+        }
+      }
+    } catch {
+      // Ignore unresolvable anchor directory.
+    }
+  }
+  return false;
+}
+
+function tryLoadFromAnchor(anchorPath, pkgName) {
+  try {
+    const req = Module.createRequire(anchorPath);
+    return { mod: req(pkgName), resolvedPath: null };
+  } catch (err) {
+    if (err && err.code === "ERR_REQUIRE_ESM") {
+      try {
+        const req = Module.createRequire(anchorPath);
+        const resolved = req.resolve(pkgName);
+        return { mod: null, resolvedPath: resolved };
+      } catch {
+        return null;
+      }
+    }
+    if (
+      err &&
+      [
+        "MODULE_NOT_FOUND",
+        "ERR_PACKAGE_PATH_NOT_EXPORTED",
+        "ERR_PACKAGE_IMPORT_NOT_DEFINED",
+      ].includes(err.code)
+    ) {
+      return null;
+    }
+    throw err;
+  }
+}
+
+async function resolvePackageApi(pkgName, searchDirs, validator) {
+  const anchors = [];
+  for (const dir of searchDirs || []) {
+    if (!dir) continue;
+    const abs = path.resolve(dir);
+    anchors.push(path.join(abs, "package.json"));
+    // Also inspect `vite`'s dependency context for strict pnpm node_modules layouts.
+    try {
+      const req = Module.createRequire(path.join(abs, "package.json"));
+      const vitePkg = req.resolve("vite/package.json");
+      anchors.push(vitePkg);
+    } catch {
+      // Vite not installed at this anchor.
+    }
+  }
+
+  const seen = new Set();
+  for (const anchor of anchors) {
+    if (seen.has(anchor)) continue;
+    seen.add(anchor);
+    const loaded = tryLoadFromAnchor(anchor, pkgName);
+    if (!loaded) continue;
+    let api = loaded.mod;
+    if (!api && loaded.resolvedPath) {
+      api = await import(pathToFileURL(loaded.resolvedPath).href);
+    }
+    if (api && validator(api)) {
+      return api;
+    }
+  }
+  return null;
+}
+
+function buildImportChain(entryMap, adjacency, startTarget) {
+  // BFS from all entry points to find shortest chain to `startTarget`.
+  const queue = [];
+  const visited = new Set();
+  for (const [entryRealPath, label] of entryMap.entries()) {
+    queue.push({ node: entryRealPath, chain: [label] });
+    visited.add(entryRealPath);
+  }
+  while (queue.length > 0) {
+    const { node, chain } = queue.shift();
+    const neighbors = adjacency.get(node);
+    if (!neighbors) continue;
+    for (const edge of neighbors) {
+      if (edge.target === startTarget || edge.specifier === startTarget) {
+        return [...chain, edge.specifier];
+      }
+      if (edge.target && !visited.has(edge.target)) {
+        visited.add(edge.target);
+        queue.push({
+          node: edge.target,
+          chain: [...chain, edge.label || edge.specifier],
+        });
+      }
+    }
+  }
+  return [startTarget];
+}
+
+function validateExternalSpecifiers({
+  externalEdges,
+  entryMap,
+  adjacency,
+  declaredPackages,
+  searchDirs,
+  tsconfigPath,
+}) {
+  const errors = [];
+  const reported = new Set();
+
+  for (const { specifier, importer } of externalEdges) {
+    if (specifier.startsWith("./") || specifier.startsWith("../")) {
+      continue;
+    }
+    if (isNodeBuiltinSpecifier(specifier)) {
+      continue;
+    }
+    if (
+      specifier.startsWith("bun:") ||
+      specifier.startsWith("deno:") ||
+      specifier.startsWith("cloudflare:") ||
+      specifier.startsWith("http:") ||
+      specifier.startsWith("https:") ||
+      specifier.startsWith("data:")
+    ) {
+      continue;
+    }
+    const key = `${importer || ""}::${specifier}`;
+    if (reported.has(key)) continue;
+
+    const chain = buildImportChain(entryMap, adjacency, specifier);
+    const chainStr = chain.join(" -> ");
+
+    if (isExplicitAliasOrNonPortable(specifier)) {
+      reported.add(key);
+      const tsHint = tsconfigPath
+        ? ` (checked tsconfig \`${tsconfigPath}\`)`
+        : " (no `tsconfig.json` found)";
+      errors.push(
+        `unresolved path alias or non-portable import \`${specifier}\` (import chain: ${chainStr})${tsHint}; configure \`compilerOptions.paths\` in \`tsconfig.json\` (or \`tsconfig.app.json\`) or use a relative import.`
+      );
+      continue;
+    }
+
+    const pkgName = extractNpmPackageName(specifier);
+    if (!pkgName) {
+      reported.add(key);
+      errors.push(
+        `invalid external import specifier \`${specifier}\` (import chain: ${chainStr}).`
+      );
+      continue;
+    }
+
+    // Automatic JSX runtime (`jsx: "automatic"`) injects `react/jsx-runtime`.
+    if (
+      specifier === "react/jsx-runtime" ||
+      specifier === "react/jsx-dev-runtime"
+    ) {
+      continue;
+    }
+
+    if (
+      declaredPackages.has(pkgName) ||
+      isResolvableInNodeModules(specifier, pkgName, searchDirs)
+    ) {
+      continue;
+    }
+
+    reported.add(key);
+    const tsHint = tsconfigPath
+      ? `not matched by \`${path.basename(tsconfigPath)}\` \`paths\`, `
+      : "";
+    errors.push(
+      `unresolved import \`${specifier}\` (import chain: ${chainStr}): ${tsHint}not found in \`node_modules\` and not declared in \`package.json\` or \`[package.metadata.mires.npm]\`. If this is a path alias (such as \`@ui/...\`), configure \`compilerOptions.paths\` in \`tsconfig.json\` / \`tsconfig.app.json\`; if it is an npm dependency, declare it in \`package.json\` or \`[package.metadata.mires.npm]\`.`
+    );
+  }
+
+  if (errors.length > 0) {
+    fail(
+      `cannot compile local assets for --npm due to unresolved alias or undeclared import(s):\n${errors
+        .map((e) => `  - ${e}`)
+        .join("\n")}`
+    );
+  }
+}
+
+function validateInputBoundaries({ inputFiles, allowedRoots, entryMap, adjacency }) {
+  if (!allowedRoots || allowedRoots.length === 0) return;
+  const escaped = [];
+  for (const absInput of inputFiles) {
+    if (isInsideNodeModules(absInput)) continue;
+    if (!isWithinAllowedRoots(absInput, allowedRoots)) {
+      const chain = buildImportChain(entryMap, adjacency, realpathOrResolve(absInput));
+      escaped.push(
+        `local asset \`${absInput}\` escapes enclosing project/workspace boundary (import chain: ${chain.join(
+          " -> "
+        )})`
+      );
+    }
+  }
+  if (escaped.length > 0) {
+    fail(
+      `cannot compile local assets for --npm: path traversal outside project/workspace:\n${escaped
+        .map((e) => `  - ${e}`)
+        .join("\n")}`
+    );
+  }
+}
+
+async function bundleWithEsbuild(esbuild, config, tsConfig) {
+  const outParentDir = path.dirname(config.outDir);
+  const entryPoints = {};
+  const entryByRealPath = new Map();
+  const entryMap = new Map();
+
+  for (const entry of config.entries) {
+    entryPoints[entry.name] = entry.inputPath;
+    const real = realpathOrResolve(entry.inputPath);
+    entryByRealPath.set(real, entry.name);
+    const label =
+      (entry.specifiers && entry.specifiers[0]) || path.basename(entry.inputPath);
+    entryMap.set(real, label);
+  }
+
+  let result;
+  try {
+    const buildOptions = {
+      entryPoints,
+      bundle: true,
+      splitting: true,
+      format: "esm",
+      jsx: "automatic",
+      packages: "external",
+      outdir: config.outDir,
+      outExtension: { ".js": ".mjs" },
+      chunkNames: "chunk-[name]-[hash]",
+      entryNames: "[name]",
+      absWorkingDir: outParentDir,
+      metafile: true,
+      write: true,
+      logLevel: "silent",
+    };
+    if (tsConfig && tsConfig.path) {
+      buildOptions.tsconfig = tsConfig.path;
+    }
+    result = await esbuild.build(buildOptions);
+  } catch (err) {
+    if (err && Array.isArray(err.errors) && err.errors.length > 0) {
+      const formatted = err.errors
+        .map((e) => {
+          const loc =
+            e.location && e.location.file
+              ? `${e.location.file}:${e.location.line}:${e.location.column}: `
+              : "";
+          return `  - ${loc}${e.text}`;
+        })
+        .join("\n");
+      fail(`esbuild failed while compiling local assets:\n${formatted}`);
+    }
+    fail(`esbuild failed while compiling local assets: ${err && err.message ? err.message : String(err)}`);
+  }
+
+  const metafile = result && result.metafile;
+  if (!metafile || !metafile.outputs) {
+    fail("esbuild completed without returning a metafile");
+  }
+
+  const adjacency = new Map();
+  const inputFiles = [];
+  const externalFromInputs = [];
+
+  for (const [relInput, info] of Object.entries(metafile.inputs || {})) {
+    const absInput = realpathOrResolve(path.resolve(outParentDir, relInput));
+    inputFiles.push(absInput);
+    const edges = [];
+    for (const imp of info.imports || []) {
+      if (imp.external) {
+        const spec = imp.original || imp.path;
+        edges.push({ target: spec, specifier: spec, label: spec });
+        externalFromInputs.push({ specifier: spec, importer: absInput });
+      } else if (imp.path) {
+        const targetAbs = realpathOrResolve(path.resolve(outParentDir, imp.path));
+        edges.push({
+          target: targetAbs,
+          specifier: imp.original || imp.path,
+          label: imp.original || path.basename(targetAbs),
+        });
+      }
+    }
+    adjacency.set(absInput, edges);
+  }
+
+  validateInputBoundaries({
+    inputFiles,
+    allowedRoots: config.allowedRoots,
+    entryMap,
+    adjacency,
+  });
+
+  const emittedFiles = [];
+  const cssFiles = [];
+  const entryOutputs = {};
+  const externalImports = new Set();
+  const runtimeExternalEdges = [];
+
+  for (const [rawOutKey, outInfo] of Object.entries(metafile.outputs)) {
+    const relOut = toPosix(rawOutKey).replace(/^\.\//, "");
+    emittedFiles.push(relOut);
+    if (relOut.endsWith(".css")) {
+      cssFiles.push(relOut);
+    }
+    if (outInfo.entryPoint) {
+      const entryReal = realpathOrResolve(
+        path.resolve(outParentDir, outInfo.entryPoint)
+      );
+      const entryName = entryByRealPath.get(entryReal);
+      if (entryName) {
+        // Prefer `.mjs`/`.js` output as the JS entry mapping over sidecar `.css`.
+        if (!entryOutputs[entryName] || !relOut.endsWith(".css")) {
+          entryOutputs[entryName] = relOut;
+        }
+      }
+    }
+    for (const imp of outInfo.imports || []) {
+      if (!imp.external) continue;
+      if (imp.path.startsWith("./") || imp.path.startsWith("../")) continue;
+      externalImports.add(imp.path);
+      runtimeExternalEdges.push({ specifier: imp.path, importer: relOut });
+    }
+  }
+
+  // Validate every runtime external import that survived into emitted outputs.
+  validateExternalSpecifiers({
+    externalEdges: runtimeExternalEdges,
+    entryMap,
+    adjacency,
+    declaredPackages: new Set(config.declaredPackages || []),
+    searchDirs: config.searchDirs || [],
+    tsconfigPath: tsConfig ? tsConfig.path : null,
+  });
+
+  emittedFiles.sort();
+  cssFiles.sort();
+  inputFiles.sort();
+
+  return {
+    bundler: "esbuild",
+    entryOutputs,
+    emittedFiles,
+    cssFiles,
+    externalImports: Array.from(externalImports).sort(),
+    inputFiles: Array.from(new Set(inputFiles)).sort(),
+  };
+}
+
+async function bundleWithRolldown(rolldownApi, config, tsConfig) {
+  const rolldownFn =
+    typeof rolldownApi.rolldown === "function"
+      ? rolldownApi.rolldown
+      : typeof rolldownApi.default === "function"
+      ? rolldownApi.default
+      : null;
+  if (!rolldownFn) {
+    fail("resolved `rolldown` module does not export a callable `rolldown()` function");
+  }
+
+  const outParentDir = path.dirname(config.outDir);
+  const outSubDirRel = toPosix(path.relative(outParentDir, config.outDir));
+  const input = {};
+  const entryMap = new Map();
+  const entryNameByRealPath = new Map();
+
+  for (const entry of config.entries) {
+    input[entry.name] = entry.inputPath;
+    const real = realpathOrResolve(entry.inputPath);
+    entryNameByRealPath.set(real, entry.name);
+    const label =
+      (entry.specifiers && entry.specifiers[0]) || path.basename(entry.inputPath);
+    entryMap.set(real, label);
+  }
+
+  const adjacency = new Map();
+  const recordEdge = (importer, edge) => {
+    const key = realpathOrResolve(importer);
+    if (!adjacency.has(key)) adjacency.set(key, []);
+    adjacency.get(key).push(edge);
+  };
+
+  const miresPlugin = {
+    name: "mires-local-assets",
+    resolveId(source, importer) {
+      if (!importer) return null;
+      if (
+        source.startsWith("./") ||
+        source.startsWith("../") ||
+        path.isAbsolute(source)
+      ) {
+        const candidate = path.resolve(path.dirname(importer), source);
+        const resolved = resolveFileWithExtensions(candidate);
+        if (resolved) {
+          recordEdge(importer, {
+            target: realpathOrResolve(resolved),
+            specifier: source,
+            label: source,
+          });
+        }
+        return null;
+      }
+      const mapped = matchTsConfigPath(source, tsConfig);
+      if (mapped) {
+        recordEdge(importer, {
+          target: realpathOrResolve(mapped),
+          specifier: source,
+          label: source,
+        });
+        return mapped;
+      }
+      recordEdge(importer, { target: source, specifier: source, label: source });
+      return { id: source, external: true };
+    },
+  };
+
+  let bundle = null;
+  let generated;
+  try {
+    const rolldownOpts = {
+      input,
+      cwd: outParentDir,
+      transform: { jsx: "react-jsx" },
+      plugins: [miresPlugin],
+    };
+    if (tsConfig && tsConfig.path) {
+      rolldownOpts.tsconfig = tsConfig.path;
+    }
+    bundle = await rolldownFn(rolldownOpts);
+    generated = await bundle.write({
+      dir: config.outDir,
+      format: "esm",
+      entryFileNames: "[name].mjs",
+      chunkFileNames: "chunk-[name]-[hash].mjs",
+      assetFileNames: "[name][extname]",
+    });
+  } catch (err) {
+    fail(
+      `rolldown failed while compiling local assets: ${
+        err && err.message ? err.message : String(err)
+      }`
+    );
+  } finally {
+    if (bundle && typeof bundle.close === "function") {
+      try {
+        await bundle.close();
+      } catch {
+        // Ignore close errors after bundle write.
+      }
+    }
+  }
+
+  const emittedFiles = [];
+  const cssFiles = [];
+  const entryOutputs = {};
+  const externalImports = new Set();
+  const runtimeExternalEdges = [];
+  const inputFiles = new Set();
+
+  for (const entry of config.entries) {
+    inputFiles.add(realpathOrResolve(entry.inputPath));
+  }
+
+  for (const item of (generated && generated.output) || []) {
+    const relOut = toPosix(path.posix.join(outSubDirRel, toPosix(item.fileName)));
+    emittedFiles.push(relOut);
+    if (relOut.endsWith(".css")) {
+      cssFiles.push(relOut);
+    }
+    if (item.type === "chunk") {
+      if (item.isEntry) {
+        const entryName =
+          item.name ||
+          (item.facadeModuleId &&
+            entryNameByRealPath.get(realpathOrResolve(item.facadeModuleId)));
+        if (entryName) {
+          entryOutputs[entryName] = relOut;
+        }
+      }
+      for (const modId of Object.keys(item.modules || {})) {
+        if (!modId.startsWith("\0") && fs.existsSync(modId)) {
+          inputFiles.add(realpathOrResolve(modId));
+        }
+      }
+      const allImports = [
+        ...(item.imports || []),
+        ...(item.dynamicImports || []),
+      ];
+      for (const imp of allImports) {
+        if (imp.startsWith("./") || imp.startsWith("../")) continue;
+        externalImports.add(imp);
+        runtimeExternalEdges.push({ specifier: imp, importer: relOut });
+      }
+    }
+  }
+
+  validateInputBoundaries({
+    inputFiles: Array.from(inputFiles),
+    allowedRoots: config.allowedRoots,
+    entryMap,
+    adjacency,
+  });
+
+  validateExternalSpecifiers({
+    externalEdges: runtimeExternalEdges,
+    entryMap,
+    adjacency,
+    declaredPackages: new Set(config.declaredPackages || []),
+    searchDirs: config.searchDirs || [],
+    tsconfigPath: tsConfig ? tsConfig.path : null,
+  });
+
+  emittedFiles.sort();
+  cssFiles.sort();
+
+  return {
+    bundler: "rolldown",
+    entryOutputs,
+    emittedFiles,
+    cssFiles,
+    externalImports: Array.from(externalImports).sort(),
+    inputFiles: Array.from(inputFiles).sort(),
+  };
+}
+
+async function main() {
+  const configArg = process.argv[2];
+  if (!configArg) {
+    fail("local_bundle.cjs requires a JSON config path argument");
+  }
+  let config;
+  try {
+    config = JSON.parse(fs.readFileSync(configArg, "utf8"));
+  } catch (err) {
+    fail(`failed to read local_bundle config \`${configArg}\`: ${err.message}`);
+  }
+
+  if (!Array.isArray(config.entries) || config.entries.length === 0) {
+    fail("local_bundle.cjs received no entries to compile");
+  }
+
+  fs.mkdirSync(config.outDir, { recursive: true });
+
+  const tsConfig = discoverTsConfig(
+    config.tsconfigDirs || [],
+    config.tsconfigPath || null
+  );
+
+  const esbuild = await resolvePackageApi(
+    "esbuild",
+    config.searchDirs,
+    (api) => typeof api.build === "function"
+  );
+  if (esbuild) {
+    const out = await bundleWithEsbuild(esbuild, config, tsConfig);
+    process.stdout.write(`${JSON.stringify(out)}\n`);
+    return;
+  }
+
+  const rolldown = await resolvePackageApi(
+    "rolldown",
+    config.searchDirs,
+    (api) =>
+      typeof api.rolldown === "function" || typeof api.default === "function"
+  );
+  if (rolldown) {
+    const out = await bundleWithRolldown(rolldown, config, tsConfig);
+    process.stdout.write(`${JSON.stringify(out)}\n`);
+    return;
+  }
+
+  fail(
+    "cannot compile local TS/TSX/JSX assets for `--npm`: neither `esbuild` nor `rolldown` was found in project `node_modules`.\n" +
+      "Install `esbuild` as a devDependency (`npm install -D esbuild`) or precompile local modules to plain `.mjs`."
+  );
+}
+
+main().catch((err) => {
+  fail(err && err.stack ? err.stack : String(err));
+});

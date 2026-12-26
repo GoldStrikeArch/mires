@@ -204,7 +204,7 @@ for f in ${changed_files[@]+"${changed_files[@]}"}; do
 			;;
 		esac
 		;;
-	packages/unplugin-mires/* | packages/vite-plugin-mires/* | scripts/bundler-e2e.sh)
+	packages/unplugin-mires/* | packages/vite-plugin-mires/* | packages/mires-cli/* | scripts/bundler-e2e.sh)
 		touch_plugins=1
 		;;
 	mires-build/*)
@@ -394,8 +394,8 @@ if [ "$touch_runtime" -eq 1 ]; then
 fi
 
 if [ "$touch_plugins" -eq 1 ]; then
-	step "JS bundler plugin unit & integration tests (unplugin-mires + vite-plugin-mires)"
-	node --test packages/unplugin-mires/test.mjs packages/vite-plugin-mires/test.mjs
+	step "JS bundler plugin & CLI wrapper unit tests (unplugin-mires + vite-plugin-mires + mires-cli)"
+	node --test packages/unplugin-mires/test.mjs packages/vite-plugin-mires/test.mjs packages/mires-cli/test.mjs
 	if [ -x "$root/node_modules/.bin/tsc" ]; then
 		step "Strict TypeScript check on plugin .d.mts declarations"
 		"$root/node_modules/.bin/tsc" --noEmit --strict --target es2022 --module esnext \

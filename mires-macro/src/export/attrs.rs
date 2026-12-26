@@ -1,16 +1,22 @@
 //! Position-specific attribute parsing, validation, and identifier checks for `#[js_export]`
 //! items (`fn`, `struct`, `enum`, `impl`) and members (methods, fields, variants).
 
-use mires_marker_abi::export::{is_js_reserved_word, ChunkName, ExportSection, RenameRule};
+use std::collections::BTreeSet;
+
+use mires_marker_abi::export::{
+    is_js_param_reserved_word, is_js_reserved_word, is_valid_js_param_ident, ChunkName,
+    ExportSection, RenameRule,
+};
 use proc_macro2::{Span, TokenStream};
 use syn::{
     parse::{Parse, ParseStream, Parser},
-    Attribute, Ident, Path, Token,
+    Attribute, GenericArgument, Ident, LitStr, Path, PathArguments, Token, Type,
 };
 
 use crate::attr_common::{
-    parse_rename_rule, parse_required_str, reject_flag_value, set_once, try_parse_crate_attr,
-    validate_js_variant_rename, JsFieldOpts, JsVariantOpts,
+    extract_option_inner, parse_one_js_field_attr, parse_rename_rule, parse_required_str,
+    reject_flag_value, set_once, try_parse_crate_attr, unwrap_type_parens,
+    validate_js_variant_rename, AttrParseOutcome, JsFieldOpts, JsVariantOpts, UnknownJsEntry,
 };
 use crate::is_js_ident;
 
@@ -233,6 +239,20 @@ fn parse_tag_attr(
     Ok(())
 }
 
+/// Field-level `#[js_export(..)]` / `#[js(..)]` options including optional explicit callback
+/// parameter names (`arg = ".."` / `args(..)`).
+#[derive(Default)]
+pub(super) struct FieldExportOpts {
+    pub(super) base: JsFieldOpts,
+    pub(super) arg_names: Option<(Span, Vec<String>)>,
+}
+
+impl FieldExportOpts {
+    pub(super) fn is_empty(&self) -> bool {
+        self.base.is_empty() && self.arg_names.is_none()
+    }
+}
+
 /// Returns a targeted diagnostic when a member-only `#[js_export]` key is placed on a top-level
 /// `fn`, `struct`, `enum`, or `impl` item.
 fn reject_top_level_member_only_key(key: &Ident) -> Option<syn::Error> {
@@ -250,6 +270,9 @@ fn reject_top_level_member_only_key(key: &Ident) -> Option<syn::Error> {
         "skip_serializing_if_none" => {
             "`skip_serializing_if_none` can only be used on named fields of a \
              `#[js_export]` struct or enum"
+        }
+        "arg" | "args" => {
+            "`arg` / `args` can only be used on callback fields of a `#[js_export]` struct or enum"
         }
         _ => return None,
     };
@@ -705,23 +728,24 @@ impl Parse for MethodExportAttr {
     }
 }
 
-/// Parses a field-level `#[js_export(..)]` attribute into [`JsFieldOpts`].
-pub(super) fn parse_field_export_attr(attr: &Attribute) -> syn::Result<JsFieldOpts> {
+/// Parses a field-level `#[js_export(..)]` attribute into [`FieldExportOpts`].
+pub(super) fn parse_field_export_attr(attr: &Attribute) -> syn::Result<FieldExportOpts> {
     attr.parse_args_with(|input: ParseStream<'_>| {
-        let mut out = JsFieldOpts::default();
+        let mut out = FieldExportOpts::default();
         parse_export_entries(input, |input| {
             if input.peek(Token![crate]) {
                 let kw: Token![crate] = input.parse()?;
                 return Err(syn::Error::new(
                     kw.span,
-                    "only `rename = \"..\"`, `skip`, `default`, and `skip_serializing_if_none` \
-                     are supported on struct/enum field `#[js_export(..)]`",
+                    "only `rename = \"..\"`, `skip`, `default`, `skip_serializing_if_none`, \
+                     `arg = \"..\"`, and `args(..)` are supported on struct/enum field \
+                     `#[js_export(..)]`",
                 ));
             }
             let key: Ident = input.parse()?;
             match key.to_string().as_str() {
                 "rename" => parse_rename_attr(
-                    &mut out.rename,
+                    &mut out.base.rename,
                     key.span(),
                     input,
                     "duplicate `rename` in field `#[js_export(..)]`",
@@ -729,11 +753,11 @@ pub(super) fn parse_field_export_attr(attr: &Attribute) -> syn::Result<JsFieldOp
                 ),
                 "skip" => {
                     reject_flag_value(key.span(), input, "skip", Some("js_export"))?;
-                    out.mode.set_skip(key.span(), "js_export")
+                    out.base.mode.set_skip(key.span(), "js_export")
                 }
                 "default" => {
                     reject_flag_value(key.span(), input, "default", Some("js_export"))?;
-                    out.mode.set_default(key.span(), "js_export")
+                    out.base.mode.set_default(key.span(), "js_export")
                 }
                 "skip_serializing_if_none" => {
                     reject_flag_value(
@@ -742,7 +766,13 @@ pub(super) fn parse_field_export_attr(attr: &Attribute) -> syn::Result<JsFieldOp
                         "skip_serializing_if_none",
                         Some("js_export"),
                     )?;
-                    out.mode.set_skip_if_none(key.span(), "js_export")
+                    out.base.mode.set_skip_if_none(key.span(), "js_export")
+                }
+                "arg" => {
+                    parse_callback_arg_attr(&mut out.arg_names, key.span(), input, "js_export")
+                }
+                "args" => {
+                    parse_callback_args_attr(&mut out.arg_names, key.span(), input, "js_export")
                 }
                 "name" => Err(syn::Error::new(
                     key.span(),
@@ -751,19 +781,309 @@ pub(super) fn parse_field_export_attr(attr: &Attribute) -> syn::Result<JsFieldOp
                 "raw" | "unchecked" | "chunk" | "rename_all" | "tag" | "getter" | "setter" => {
                     Err(syn::Error::new(
                         key.span(),
-                        "only `rename = \"..\"`, `skip`, `default`, and \
-                         `skip_serializing_if_none` are supported on struct/enum field \
+                        "only `rename = \"..\"`, `skip`, `default`, `skip_serializing_if_none`, \
+                         `arg = \"..\"`, and `args(..)` are supported on struct/enum field \
                          `#[js_export(..)]`",
                     ))
                 }
                 _ => Err(unknown_export_arg_err(
                     &key,
-                    "`rename = \"..\"`, `skip`, `default`, or `skip_serializing_if_none`",
+                    "`rename = \"..\"`, `skip`, `default`, `skip_serializing_if_none`, \
+                     `arg = \"..\"`, or `args(..)`",
                 )),
             }
         })?;
         Ok(out)
     })
+}
+
+/// Parses a field-level `#[js(..)]` attribute on a `#[js_export]` struct/enum, recognizing both
+/// shared codec options (`rename`, `skip`, `default`, `skip_serializing_if_none`) and `.d.ts`
+/// callback parameter names (`arg = ".."`, `args(..)`).
+///
+/// Always strips `arg` / `args` from any retained `#[js(..)]` attribute so sibling
+/// `#[derive(ToJs, FromJs)]` derives never see `.d.ts`-only callback parameter entries.
+pub(super) fn parse_field_js_attr_for_export(
+    attr: &Attribute,
+    keep_js_attrs: bool,
+) -> syn::Result<(FieldExportOpts, Option<Attribute>)> {
+    let syn::Meta::List(list) = &attr.meta else {
+        return Ok((FieldExportOpts::default(), Some(attr.clone())));
+    };
+    let entries = split_top_level_commas(list.tokens.clone());
+    let mut out = FieldExportOpts::default();
+    let mut kept_entries: Vec<TokenStream> = Vec::new();
+    let mut stripped_any = false;
+
+    for entry_ts in entries {
+        if entry_ts.is_empty() {
+            continue;
+        }
+        let is_arg_entry = (|input: ParseStream<'_>| -> syn::Result<bool> {
+            let fork = input.fork();
+            if let Ok(key) = fork.parse::<Ident>() {
+                let s = key.to_string();
+                if s == "arg" {
+                    let key: Ident = input.parse()?;
+                    parse_callback_arg_attr(&mut out.arg_names, key.span(), input, "js")?;
+                    if !input.is_empty() {
+                        return Err(input.error("unexpected token after `arg` in `#[js(..)]`"));
+                    }
+                    return Ok(true);
+                }
+                if s == "args" {
+                    let key: Ident = input.parse()?;
+                    parse_callback_args_attr(&mut out.arg_names, key.span(), input, "js")?;
+                    if !input.is_empty() {
+                        return Err(input.error("unexpected token after `args` in `#[js(..)]`"));
+                    }
+                    return Ok(true);
+                }
+            }
+            let _: TokenStream = input.parse()?;
+            Ok(false)
+        })
+        .parse2(entry_ts.clone())?;
+
+        if is_arg_entry {
+            stripped_any = true;
+            continue;
+        }
+
+        let sub_attr: Attribute = syn::parse_quote!(#[js(#entry_ts)]);
+        let outcome = parse_one_js_field_attr(&sub_attr, &mut out.base, UnknownJsEntry::Preserve)?;
+        if keep_js_attrs || outcome != AttrParseOutcome::RecognizedOnly {
+            kept_entries.push(entry_ts);
+        } else {
+            stripped_any = true;
+        }
+    }
+
+    if let Some((span, value)) = &out.base.rename {
+        validate_js_field_ident(value, *span)?;
+    }
+
+    let retained = if kept_entries.is_empty() {
+        if stripped_any {
+            None
+        } else {
+            Some(attr.clone())
+        }
+    } else if !stripped_any {
+        Some(attr.clone())
+    } else {
+        Some(syn::parse_quote!(#[js(#(#kept_entries),*)]))
+    };
+
+    Ok((out, retained))
+}
+
+fn split_top_level_commas(tokens: TokenStream) -> Vec<TokenStream> {
+    let mut parts = Vec::new();
+    let mut current = Vec::new();
+    for tree in tokens {
+        if matches!(&tree, proc_macro2::TokenTree::Punct(p) if p.as_char() == ',') {
+            parts.push(current.drain(..).collect());
+        } else {
+            current.push(tree);
+        }
+    }
+    if !current.is_empty() {
+        parts.push(current.into_iter().collect());
+    }
+    parts
+}
+
+fn validate_js_callback_param_ident(name: &str, span: Span) -> syn::Result<()> {
+    if name.is_empty() {
+        return Err(syn::Error::new(
+            span,
+            "callback parameter name in `arg` / `args` must not be empty",
+        ));
+    }
+    if is_js_param_reserved_word(name) {
+        return Err(syn::Error::new(
+            span,
+            format!(
+                "`{name}` is a JavaScript reserved word and cannot be used as a callback \
+                 parameter name"
+            ),
+        ));
+    }
+    if !is_valid_js_param_ident(name) {
+        return Err(syn::Error::new(
+            span,
+            format!(
+                "`{name}` is not a valid JavaScript parameter identifier: it must start with an \
+                 ASCII letter, `_`, or `$`, and contain only ASCII alphanumerics, `_`, or `$`"
+            ),
+        ));
+    }
+    Ok(())
+}
+
+fn parse_callback_arg_attr(
+    slot: &mut Option<(Span, Vec<String>)>,
+    key_span: Span,
+    input: ParseStream<'_>,
+    attr_name: &str,
+) -> syn::Result<()> {
+    let lit = parse_required_str(
+        key_span,
+        input,
+        &format!(
+            "`arg` in `#[{attr_name}(..)]` requires a JavaScript parameter name string, \
+             e.g. `#[{attr_name}(arg = \"next\")]`"
+        ),
+    )?;
+    if slot.is_some() {
+        return Err(syn::Error::new(
+            lit.span(),
+            format!(
+                "duplicate callback parameter names: specify either `arg = \"..\"` or `args(..)` \
+                 once in `#[{attr_name}(..)]`"
+            ),
+        ));
+    }
+    let value = lit.value();
+    validate_js_callback_param_ident(&value, lit.span())?;
+    *slot = Some((lit.span(), vec![value]));
+    Ok(())
+}
+
+fn parse_callback_args_attr(
+    slot: &mut Option<(Span, Vec<String>)>,
+    key_span: Span,
+    input: ParseStream<'_>,
+    attr_name: &str,
+) -> syn::Result<()> {
+    if input.peek(Token![=]) {
+        return Err(syn::Error::new(
+            key_span,
+            format!(
+                "use `#[{attr_name}(args(\"a\", \"b\"))]` with parentheses, or \
+                 `#[{attr_name}(arg = \"a\")]` for a single parameter"
+            ),
+        ));
+    }
+    if !input.peek(syn::token::Paren) {
+        return Err(syn::Error::new(
+            key_span,
+            format!(
+                "`args` in `#[{attr_name}(..)]` requires a parenthesized list of parameter names, \
+                 e.g. `#[{attr_name}(args(\"min\", \"max\"))]`"
+            ),
+        ));
+    }
+    let content;
+    let paren = syn::parenthesized!(content in input);
+    if slot.is_some() {
+        return Err(syn::Error::new(
+            paren.span.join(),
+            format!(
+                "duplicate callback parameter names: specify either `arg = \"..\"` or `args(..)` \
+                 once in `#[{attr_name}(..)]`"
+            ),
+        ));
+    }
+    let mut names = Vec::new();
+    let mut seen = BTreeSet::new();
+    while !content.is_empty() {
+        let lit: LitStr = content.parse()?;
+        let value = lit.value();
+        validate_js_callback_param_ident(&value, lit.span())?;
+        if !seen.insert(value.clone()) {
+            return Err(syn::Error::new(
+                lit.span(),
+                format!("duplicate callback parameter name `{value}` in `args(..)`"),
+            ));
+        }
+        names.push(value);
+        if content.is_empty() {
+            break;
+        }
+        content.parse::<Token![,]>()?;
+    }
+    *slot = Some((paren.span.join(), names));
+    Ok(())
+}
+
+/// Extracts the JS callback argument arity from a field's Rust type (unwrapping `Option<...>`).
+///
+/// Recognizes `JsCallback<Args, Ret>`, `JsFn<Args, Ret>`, `DisposableCallback<Args, Ret>`, and
+/// `Callback<T>` (bare or path-qualified).
+fn callback_field_arity(ty: &Type) -> Option<usize> {
+    let inner = extract_option_inner(ty).unwrap_or(ty);
+    let Type::Path(type_path) = unwrap_type_parens(inner) else {
+        return None;
+    };
+    if type_path.qself.is_some() {
+        return None;
+    }
+    let last = type_path.path.segments.last()?;
+    let ident = last.ident.to_string();
+    match ident.as_str() {
+        "JsCallback" | "JsFn" | "DisposableCallback" => {
+            let PathArguments::AngleBracketed(args) = &last.arguments else {
+                return None;
+            };
+            let first_ty = args.args.iter().find_map(|arg| match arg {
+                GenericArgument::Type(t) => Some(t),
+                _ => None,
+            })?;
+            Some(match unwrap_type_parens(first_ty) {
+                Type::Tuple(tuple) => tuple.elems.len(),
+                _ => 1,
+            })
+        }
+        "Callback" => match &last.arguments {
+            PathArguments::None => Some(0),
+            PathArguments::AngleBracketed(args) if args.args.len() == 1 => {
+                match args.args.first()? {
+                    GenericArgument::Type(arg_ty) => Some(match unwrap_type_parens(arg_ty) {
+                        Type::Tuple(tuple) => tuple.elems.len(),
+                        _ => 1,
+                    }),
+                    _ => None,
+                }
+            }
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// Validates that `arg` / `args` is attached to a callback field and that its parameter-name count
+/// matches the callback's argument arity.
+pub(super) fn validate_callback_field_arg_names(
+    field_ty: &Type,
+    arg_names: &[String],
+    span: Span,
+) -> syn::Result<()> {
+    let Some(expected) = callback_field_arity(field_ty) else {
+        return Err(syn::Error::new(
+            span,
+            "`arg` / `args` can only be used on callback fields (`JsCallback`, `JsFn`, \
+             `DisposableCallback`, or `Option<...>`)",
+        ));
+    };
+    let actual = arg_names.len();
+    if actual != expected {
+        let expected_noun = if expected == 1 {
+            "argument"
+        } else {
+            "arguments"
+        };
+        let actual_noun = if actual == 1 { "name" } else { "names" };
+        return Err(syn::Error::new(
+            span,
+            format!(
+                "callback takes {expected} {expected_noun}, but {actual} parameter {actual_noun} \
+                 were provided"
+            ),
+        ));
+    }
+    Ok(())
 }
 
 /// Parses a variant-level `#[js_export(..)]` attribute into [`JsVariantOpts`].

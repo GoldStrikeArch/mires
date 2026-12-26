@@ -369,13 +369,20 @@ export class MiresWebpackPlugin {
               }
               return;
             }
+            const issuer = resolveData?.contextInfo?.issuer;
             if (request.startsWith("./") || request.startsWith("../")) {
-              const issuer = resolveData?.contextInfo?.issuer;
               if (typeof issuer === "string" && issuer.length > 0) {
                 const localTarget = session.resolveRelativeLocalAsset(request, issuer);
                 if (localTarget) {
                   resolveData.request = localTarget;
                 }
+              }
+              return;
+            }
+            if (typeof issuer === "string" && issuer.length > 0) {
+              const projectRoot = session.getProjectRoot();
+              if (projectRoot && session.shouldReanchorBareImport(request, issuer)) {
+                resolveData.context = projectRoot;
               }
             }
           });

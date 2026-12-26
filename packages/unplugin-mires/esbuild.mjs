@@ -1,6 +1,6 @@
 import path from "node:path";
 
-import { createMiresBuildSession } from "./core.mjs";
+import { createMiresBuildSession, MIRES_RESOLVE_ANCHOR_FILENAME } from "./core.mjs";
 
 const MIRES_ESBUILD_NAMESPACE = "mires-file";
 
@@ -62,9 +62,6 @@ export function miresEsbuildPlugin(options = {}) {
           const resolved = await session.resolveId(source, args.importer);
           return resolved ? { path: resolved, namespace: MIRES_ESBUILD_NAMESPACE } : null;
         }
-        if (session.getExternalImports().has(source)) {
-          return null;
-        }
         const localResolved = session.resolveRelativeLocalAsset(source, args.importer);
         if (localResolved) {
           if (session.getEmittedFiles().has(localResolved)) {
@@ -73,6 +70,52 @@ export function miresEsbuildPlugin(options = {}) {
           // User source file in `crateDir/src/` (`.tsx`/`.ts`/`.jsx`/`.css`, etc.): omit custom
           // namespace so esbuild's native file loader compiles TypeScript/JSX/CSS cleanly.
           return { path: localResolved };
+        }
+        if (
+          args.pluginData?.miresReanchored !== true &&
+          args.namespace !== MIRES_ESBUILD_NAMESPACE &&
+          session.shouldReanchorBareImport(source, args.importer, { onlyOutOfRoot: true })
+        ) {
+          const projectRoot = session.getProjectRoot();
+          if (projectRoot && typeof build.resolve === "function") {
+            const resolveOpts = {
+              kind: args.kind,
+              resolveDir: projectRoot,
+              importer:
+                session.getResolveAnchorPath() ??
+                path.join(projectRoot, MIRES_RESOLVE_ANCHOR_FILENAME),
+              pluginData: { ...(args.pluginData ?? {}), miresReanchored: true },
+            };
+            if (args.with && Object.keys(args.with).length > 0) {
+              resolveOpts.with = args.with;
+            }
+            const reanchored = await build.resolve(source, resolveOpts);
+            if (
+              reanchored &&
+              (reanchored.path ||
+                reanchored.external ||
+                (Array.isArray(reanchored.errors) && reanchored.errors.length > 0))
+            ) {
+              const out = {};
+              if (reanchored.path !== undefined) out.path = reanchored.path;
+              if (reanchored.external !== undefined) out.external = reanchored.external;
+              if (reanchored.namespace !== undefined && reanchored.namespace !== "") {
+                out.namespace = reanchored.namespace;
+              }
+              if (reanchored.suffix !== undefined) out.suffix = reanchored.suffix;
+              if (reanchored.sideEffects !== undefined) out.sideEffects = reanchored.sideEffects;
+              if (Array.isArray(reanchored.errors) && reanchored.errors.length > 0) {
+                out.errors = reanchored.errors;
+              }
+              if (Array.isArray(reanchored.warnings) && reanchored.warnings.length > 0) {
+                out.warnings = reanchored.warnings;
+              }
+              return out;
+            }
+          }
+        }
+        if (session.getExternalImports().has(source)) {
+          return null;
         }
         return null;
       });

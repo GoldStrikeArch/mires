@@ -34,7 +34,7 @@ import { PHASE_DEVELOPMENT_SERVER, PHASE_PRODUCTION_BUILD } from "next/constants
 
 export default async function nextConfig(phase) {
   const config = { reactStrictMode: true };
-  // Next 15 also validates the dev config during Turbopack production startup.
+  // Next.js also validates the dev config during Turbopack production startup.
   const dev = phase === PHASE_DEVELOPMENT_SERVER && process.env.NODE_ENV !== "production";
   if (!dev && phase !== PHASE_PRODUCTION_BUILD) return config;
 
@@ -96,6 +96,11 @@ await Bun.build({
   plugins: [miresBunPlugin({ crateDir: "." })],
 });
 ```
+
+## Sibling Directories, pnpm Monorepos & `@mires/cli`
+
+- **Sibling / monorepo crates**: Pointing `crateDir` outside the JS app root (for example `crateDir: "../rust"` or `crateDir: "../../crates/ui"`) works out of the box across all adapters, including strict `pnpm` workspaces. `unplugin-mires` automatically re-anchors bare npm imports emitted from out-of-root Rust output back to your JS project root (and honors `[package.metadata.mires].js-dir`), while `unplugin-mires/next` stages out-of-root Turbopack outputs inside the project root automatically. Pass `outDir` to override where compiled artifacts are written.
+- **Automatic `@mires/cli` discovery**: When `cargoMiresBin` is not explicitly set, `unplugin-mires` checks for a local `node_modules/.bin/cargo-mires` (installed via `npm i -D @mires/cli`) before falling back to `cargo-mires` on `PATH`.
 
 ## Testing
 

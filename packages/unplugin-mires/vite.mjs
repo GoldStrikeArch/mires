@@ -9,23 +9,31 @@ import {
   isExistingFile,
   isPathInsideDir,
   renderVirtualDtsShim,
+  resolveCrateDir,
   resolveEffectiveOutDir,
   resolveFrom,
   runCargoMiresBuild,
   stripQuery,
+  stripSourceMappingUrl,
 } from "./core.mjs";
 import {
   buildReactRefreshPreambleScript,
+  computeNonComponentExportFingerprints,
   DEFAULT_REFRESH_RUNTIME_ID,
   extractMiresComponentFactories,
+  extractModuleExports,
   extractReactComponentExports,
+  isDevEsmPartsSpecifier,
+  nonComponentFingerprintsEqual,
   normalizeReactRefreshOption,
   normalizeRefreshRuntimeId,
   REACT_JSX_RUNTIMES,
+  tokenizeJs,
   wrapWithReactRefresh,
 } from "./react-refresh.mjs";
 
 const DEFAULT_DEBOUNCE_MS = 100;
+const MAX_REFRESH_META_CACHE_ENTRIES = 512;
 const VIRTUAL_BUILTIN_REFRESH_ID = "\0mires:react-refresh-runtime";
 
 function toGlobPrefix(dirPath) {
@@ -78,28 +86,69 @@ function hashFileIfExists(filePath) {
   }
 }
 
+function sha256Text(text) {
+  return crypto.createHash("sha256").update(text, "utf8").digest("hex");
+}
+
+function normalizeCodeForRefreshCache(code) {
+  let text = stripSourceMappingUrl(code);
+  if (text.startsWith('"use client";\n')) {
+    text = text.slice('"use client";\n'.length);
+  }
+  return text;
+}
+
 function isPartsModulePath(filePath) {
   const parentName = path.basename(path.dirname(filePath));
   return parentName === ".parts" || parentName.endsWith(".parts");
 }
 
-function inspectReactRefreshTargets(code) {
-  const components = extractReactComponentExports(code);
-  const componentFactories = extractMiresComponentFactories(code);
+function inspectReactRefreshTargets(code, filePath = null) {
+  const tokens = typeof code === "string" && code.length > 0 ? tokenizeJs(code) : [];
+  const {
+    components,
+    nonComponentExports,
+    hasOpaqueNonComponentExports,
+    hasNonComponentExports,
+  } = extractModuleExports(code, tokens);
+  const componentFactories = extractMiresComponentFactories(code, tokens);
   const hasTargets =
     components.length > 0 ||
     componentFactories.length > 0 ||
     (typeof code === "string" && code.includes("__miresRefreshRegister"));
-  return { components, componentFactories, hasTargets };
-}
-
-function fileHasReactRefreshTarget(filePath) {
-  try {
-    const raw = fs.readFileSync(filePath, "utf8");
-    return inspectReactRefreshTargets(raw).hasTargets;
-  } catch {
-    return false;
+  const nonComponentParts = new Set();
+  let hasLocalNonComponentExports = hasOpaqueNonComponentExports;
+  const baseDir = filePath ? path.dirname(path.resolve(filePath)) : null;
+  for (const exp of nonComponentExports) {
+    if (typeof exp.from === "string" && isDevEsmPartsSpecifier(exp.from)) {
+      if (baseDir) {
+        nonComponentParts.add(path.resolve(baseDir, exp.from));
+      }
+    } else {
+      hasLocalNonComponentExports = true;
+    }
   }
+  const nonComponentFingerprints = computeNonComponentExportFingerprints(
+    code,
+    {
+      components,
+      nonComponentExports,
+      hasOpaqueNonComponentExports,
+    },
+    tokens,
+    componentFactories
+  );
+  return {
+    components,
+    nonComponentExports,
+    hasOpaqueNonComponentExports,
+    hasNonComponentExports,
+    nonComponentParts,
+    hasLocalNonComponentExports,
+    nonComponentFingerprints,
+    componentFactories,
+    hasTargets,
+  };
 }
 
 function hasExternalReactRefreshPlugin(plugins) {
@@ -304,6 +353,7 @@ function buildViteErrorPayload(err, baseDir) {
 
 export {
   extractMiresComponentFactories,
+  extractModuleExports,
   extractReactComponentExports,
   renderVirtualDtsShim,
   runCargoMiresBuild,
@@ -334,13 +384,62 @@ export function miresPlugin(options = {}) {
   let ownsRefreshPreamble = true;
   let warnedMissingRefreshProvider = false;
   let addedToWatcher = new Set();
-  let clientRefreshStatus = new Map();
+  let clientModuleMeta = new Map();
+  let fileRefreshMetaCache = new Map();
   let ssrLoadedPaths = new Set();
-  let runtimeDigests = null;
+  let emittedDigests = null;
   let devServer = null;
   let debounceTimer = null;
   let rebuildPending = false;
   let activeRebuild = false;
+
+  function setCachedRefreshMeta(filePath, entry) {
+    if (fileRefreshMetaCache.size >= MAX_REFRESH_META_CACHE_ENTRIES && !fileRefreshMetaCache.has(filePath)) {
+      const oldestKey = fileRefreshMetaCache.keys().next().value;
+      if (oldestKey !== undefined) {
+        fileRefreshMetaCache.delete(oldestKey);
+      }
+    }
+    fileRefreshMetaCache.set(filePath, entry);
+  }
+
+  function inspectFileRefreshMeta(filePath) {
+    const knownHash = emittedDigests?.get(filePath)?.hash ?? null;
+    const cached = fileRefreshMetaCache.get(filePath);
+    if (cached && knownHash !== null && cached.rawHash === knownHash) {
+      return cached.meta;
+    }
+    let raw;
+    try {
+      raw = fs.readFileSync(filePath, "utf8");
+    } catch {
+      fileRefreshMetaCache.delete(filePath);
+      return null;
+    }
+    const rawHash = knownHash ?? sha256Text(raw);
+    if (cached && cached.rawHash === rawHash) {
+      return cached.meta;
+    }
+    const normalizedHash = sha256Text(normalizeCodeForRefreshCache(raw));
+    if (cached && cached.normalizedHash === normalizedHash) {
+      cached.rawHash = rawHash;
+      return cached.meta;
+    }
+    const meta = inspectReactRefreshTargets(raw, filePath);
+    setCachedRefreshMeta(filePath, { rawHash, normalizedHash, meta });
+    return meta;
+  }
+
+  function inspectLoadedCodeRefreshMeta(filePath, code) {
+    const normalizedHash = sha256Text(normalizeCodeForRefreshCache(code));
+    const cached = fileRefreshMetaCache.get(filePath);
+    if (cached && cached.normalizedHash === normalizedHash) {
+      return cached.meta;
+    }
+    const meta = inspectReactRefreshTargets(code, filePath);
+    setCachedRefreshMeta(filePath, { rawHash: null, normalizedHash, meta });
+    return meta;
+  }
 
   function isReactRefreshActive() {
     if (!isServe || reactRefreshMode === false) {
@@ -391,38 +490,62 @@ export function miresPlugin(options = {}) {
     }
   }
 
-  function snapshotRuntimeDigests() {
+  function snapshotEmittedDigests() {
     const digests = new Map();
     for (const [filePath, entry] of session.getEmittedFiles().entries()) {
-      if (entry.kind === "runtime") {
-        digests.set(filePath, hashFileIfExists(filePath));
-      }
+      digests.set(filePath, {
+        hash: hashFileIfExists(filePath),
+        kind: entry.kind,
+      });
     }
     return digests;
   }
 
-  function diffRuntimeDigests(prevDigests, nextDigests) {
+  function diffEmittedDigests(prevDigests, nextDigests) {
     const changedPaths = new Set();
+    const runtimeChangedPaths = new Set();
     if (prevDigests === null) {
-      for (const filePath of nextDigests.keys()) {
+      for (const [filePath, info] of nextDigests.entries()) {
         changedPaths.add(filePath);
+        if (info.kind === "runtime") {
+          runtimeChangedPaths.add(filePath);
+        }
       }
-      return { changed: true, changedPaths };
+      return {
+        changed: changedPaths.size > 0,
+        changedPaths,
+        runtimeDiff: {
+          changed: runtimeChangedPaths.size > 0,
+          changedPaths: runtimeChangedPaths,
+        },
+      };
     }
-    let changed = false;
-    for (const [filePath, prevHash] of prevDigests.entries()) {
-      if (!nextDigests.has(filePath) || nextDigests.get(filePath) !== prevHash) {
-        changed = true;
+    for (const [filePath, prevInfo] of prevDigests.entries()) {
+      const nextInfo = nextDigests.get(filePath);
+      if (!nextInfo || nextInfo.hash !== prevInfo.hash) {
         changedPaths.add(filePath);
+        if (prevInfo.kind === "runtime" || nextInfo?.kind === "runtime") {
+          runtimeChangedPaths.add(filePath);
+        }
       }
     }
-    for (const [filePath, nextHash] of nextDigests.entries()) {
-      if (!prevDigests.has(filePath) || prevDigests.get(filePath) !== nextHash) {
-        changed = true;
+    for (const [filePath, nextInfo] of nextDigests.entries()) {
+      const prevInfo = prevDigests.get(filePath);
+      if (!prevInfo || prevInfo.hash !== nextInfo.hash) {
         changedPaths.add(filePath);
+        if (nextInfo.kind === "runtime" || prevInfo?.kind === "runtime") {
+          runtimeChangedPaths.add(filePath);
+        }
       }
     }
-    return { changed, changedPaths };
+    return {
+      changed: changedPaths.size > 0,
+      changedPaths,
+      runtimeDiff: {
+        changed: runtimeChangedPaths.size > 0,
+        changedPaths: runtimeChangedPaths,
+      },
+    };
   }
 
   function isEmittedOutputFile(filePath) {
@@ -456,13 +579,21 @@ export function miresPlugin(options = {}) {
   }
 
   async function executeBuild() {
-    const prevRuntimeDigests = runtimeDigests;
+    const prevEmittedDigests = emittedDigests;
     const res = await session.build();
-    const nextRuntimeDigests = snapshotRuntimeDigests();
-    runtimeDigests = nextRuntimeDigests;
-    const runtimeDiff = diffRuntimeDigests(prevRuntimeDigests, nextRuntimeDigests);
+    const nextEmittedDigests = snapshotEmittedDigests();
+    emittedDigests = nextEmittedDigests;
+    // Prune stale refresh metadata entries from prior rebuild cycles while retaining entries
+    // whose on-disk SHA-256 digest is unchanged.
+    for (const [cachedPath, cachedEntry] of fileRefreshMetaCache.entries()) {
+      const nextInfo = nextEmittedDigests.get(cachedPath);
+      if (!nextInfo || nextInfo.hash === null || cachedEntry.rawHash !== nextInfo.hash) {
+        fileRefreshMetaCache.delete(cachedPath);
+      }
+    }
+    const emittedDiff = diffEmittedDigests(prevEmittedDigests, nextEmittedDigests);
     syncServerWatcher();
-    return { ...res, runtimeDiff };
+    return { ...res, emittedDiff, runtimeDiff: emittedDiff.runtimeDiff };
   }
 
   function clearDebounceTimer() {
@@ -472,37 +603,98 @@ export function miresPlugin(options = {}) {
     }
   }
 
-  function invalidateViteModules(server, ids, timestamp = Date.now()) {
-    const graph = server.moduleGraph;
-    const invalidated = new Set();
-    if (!graph) {
-      return invalidated;
-    }
-    const invalidateNode = (mod) => {
-      if (!mod || invalidated.has(mod)) {
+  function collectServerModuleGraphs(server) {
+    const graphs = [];
+    const seen = new Set();
+    const pushGraph = (graph, isServerEnv) => {
+      if (!graph || seen.has(graph)) {
         return;
       }
-      invalidated.add(mod);
-      if (typeof graph.invalidateModule === "function") {
-        graph.invalidateModule(mod, undefined, timestamp, true);
-      }
+      seen.add(graph);
+      graphs.push({ graph, isServerEnv });
     };
 
-    for (const id of ids) {
-      if (typeof graph.getModuleById === "function") {
-        invalidateNode(graph.getModuleById(id));
+    pushGraph(server?.moduleGraph, false);
+    if (server?.environments && typeof server.environments === "object") {
+      for (const [envName, env] of Object.entries(server.environments)) {
+        const isServerEnv =
+          env?.config?.consumer === "server" ||
+          envName === "ssr" ||
+          envName === "server";
+        pushGraph(env?.moduleGraph, isServerEnv);
       }
-      if (typeof graph.getModulesByFile === "function") {
-        const byFile = graph.getModulesByFile(id);
-        if (byFile) {
-          for (const mod of byFile) {
-            invalidateNode(mod);
+    }
+    return graphs;
+  }
+
+  function invalidateViteModules(server, ids, timestamp = Date.now()) {
+    const graphs = collectServerModuleGraphs(server);
+    const invalidated = new Set();
+    const serverEnvNodes = new Set();
+    const nodeToGraph = new WeakMap();
+    if (graphs.length === 0) {
+      return { invalidated, serverEnvNodes, nodeToGraph };
+    }
+
+    for (const { graph, isServerEnv } of graphs) {
+      const graphInvalidated = new Set();
+      const invalidateNode = (mod) => {
+        if (!mod) {
+          return;
+        }
+        if (isServerEnv) {
+          serverEnvNodes.add(mod);
+        }
+        if (graphInvalidated.has(mod)) {
+          return;
+        }
+        graphInvalidated.add(mod);
+        invalidated.add(mod);
+        nodeToGraph.set(mod, graph);
+        if (typeof graph.invalidateModule === "function") {
+          graph.invalidateModule(mod, undefined, timestamp, true);
+        }
+      };
+
+      for (const id of ids) {
+        if (typeof graph.getModuleById === "function") {
+          invalidateNode(graph.getModuleById(id));
+        }
+        if (typeof graph.getModulesByFile === "function") {
+          const byFile = graph.getModulesByFile(id);
+          if (byFile) {
+            for (const mod of byFile) {
+              invalidateNode(mod);
+            }
           }
         }
       }
     }
 
-    return invalidated;
+    return { invalidated, serverEnvNodes, nodeToGraph };
+  }
+
+  function invalidateModuleNodes(server, nodes, timestamp, nodeToGraph = null) {
+    const graphs = collectServerModuleGraphs(server);
+    for (const mod of nodes) {
+      const ownerGraph = nodeToGraph?.get(mod);
+      if (ownerGraph && typeof ownerGraph.invalidateModule === "function") {
+        ownerGraph.invalidateModule(mod, undefined, timestamp, true);
+        continue;
+      }
+      if (typeof mod?.id !== "string" || mod.id.length === 0) {
+        continue;
+      }
+      for (const { graph } of graphs) {
+        if (typeof graph.invalidateModule !== "function" || typeof graph.getModuleById !== "function") {
+          continue;
+        }
+        const owned = graph.getModuleById(mod.id);
+        if (owned) {
+          graph.invalidateModule(owned, undefined, timestamp, true);
+        }
+      }
+    }
   }
 
   function getCanonicalModulePaths(mod) {
@@ -546,42 +738,127 @@ export function miresPlugin(options = {}) {
     );
   }
 
-  function isSsrOnlyModuleNode(mod) {
+  function isSsrOnlyModuleNode(mod, serverEnvNodes = null) {
     if (!mod || typeof mod !== "object") {
       return false;
+    }
+    const paths = getCanonicalModulePaths(mod);
+    if (serverEnvNodes && serverEnvNodes.has(mod)) {
+      return !paths.some((p) => clientModuleMeta.has(p));
     }
     if (mod.transformResult === null && mod.ssrTransformResult != null) {
       return true;
     }
-    for (const candidate of getCanonicalModulePaths(mod)) {
-      if (!clientRefreshStatus.has(candidate) && ssrLoadedPaths.has(candidate)) {
+    for (const candidate of paths) {
+      if (!clientModuleMeta.has(candidate) && ssrLoadedPaths.has(candidate)) {
         return true;
       }
     }
     return false;
   }
 
-  function isRefreshBoundaryModuleNode(mod) {
-    if (isSsrOnlyModuleNode(mod)) {
+  function isServerEnvShadowNode(mod, serverEnvNodes) {
+    if (!serverEnvNodes || !serverEnvNodes.has(mod)) {
+      return false;
+    }
+    const paths = getCanonicalModulePaths(mod);
+    return paths.some((p) => clientModuleMeta.has(p));
+  }
+
+  function isRefreshBoundaryModuleNode(mod, changedPaths, serverEnvNodes) {
+    if (
+      isSsrOnlyModuleNode(mod, serverEnvNodes) ||
+      isServerEnvShadowNode(mod, serverEnvNodes)
+    ) {
       return false;
     }
     const entry = getEmittedEntryForModuleNode(mod);
     if (!entry || entry.refreshEligible !== true) {
       return false;
     }
-    if (clientRefreshStatus.has(entry.path)) {
-      if (clientRefreshStatus.get(entry.path) !== true) {
+    if (!clientModuleMeta.has(entry.path)) {
+      const meta = inspectFileRefreshMeta(entry.path);
+      return Boolean(meta && meta.hasTargets && !meta.hasNonComponentExports);
+    }
+    const prevMeta = clientModuleMeta.get(entry.path);
+    if (!prevMeta.wrapped) {
+      return false;
+    }
+    // Fail closed if the newly rebuilt module no longer defines/registers React components.
+    const nextMeta = inspectFileRefreshMeta(entry.path);
+    if (!nextMeta || !nextMeta.hasTargets) {
+      return false;
+    }
+    // Pure-component modules remain self-accepting React Fast Refresh boundaries.
+    if (!prevMeta.hasNonComponentExports && !nextMeta.hasNonComponentExports) {
+      return true;
+    }
+    // Single-file mixed modules (exporting components alongside loaders/actions/helpers):
+    // allow Fast Refresh ONLY when every non-component export's transitive non-component
+    // declaration fingerprint is byte-for-byte unchanged (e.g. editing only a React component).
+    // Whenever any non-component export is added, removed, or edited (e.g. a Rust route loader),
+    // return false so HMR propagates through Vite's importer graph or reloads cleanly.
+    if (prevMeta.hasLocalNonComponentExports || nextMeta.hasLocalNonComponentExports) {
+      if (
+        prevMeta.hasOpaqueNonComponentExports ||
+        nextMeta.hasOpaqueNonComponentExports ||
+        !nonComponentFingerprintsEqual(
+          prevMeta.nonComponentFingerprints,
+          nextMeta.nonComponentFingerprints
+        )
+      ) {
         return false;
       }
-      // Fail closed if the newly rebuilt module no longer defines/registers React components.
-      return fileHasReactRefreshTarget(entry.path);
+      if (prevMeta.nonComponentParts.size === 0 && nextMeta.nonComponentParts.size === 0) {
+        return true;
+      }
+    }
+    // Mixed `.parts/` barrel: allow Fast Refresh ONLY when the barrel itself did not change,
+    // none of its non-component `.parts/` changed, and every changed file is a pure-component `.parts/`.
+    if (changedPaths.has(entry.path)) {
+      return false;
+    }
+    for (const partPath of prevMeta.nonComponentParts) {
+      if (changedPaths.has(partPath)) {
+        return false;
+      }
+    }
+    for (const partPath of nextMeta.nonComponentParts) {
+      if (changedPaths.has(partPath)) {
+        return false;
+      }
+    }
+    for (const changedPath of changedPaths) {
+      if (!isPartsModulePath(changedPath)) {
+        return false;
+      }
+      const changedMeta = inspectFileRefreshMeta(changedPath);
+      if (!changedMeta || !changedMeta.hasTargets || changedMeta.hasNonComponentExports) {
+        return false;
+      }
     }
     return true;
   }
 
-  function isCoveredByRefreshBoundaries(startMod, invalidatedNodes, boundaryNodes) {
-    if (isSsrOnlyModuleNode(startMod)) {
+  function isCoveredByRefreshBoundaries(
+    startMod,
+    invalidatedNodes,
+    boundaryNodes,
+    changedPaths,
+    serverEnvNodes,
+    externalBoundaryNodes,
+    externalIntermediateNodes,
+    nodeToGraph = null
+  ) {
+    const ownerGraph = nodeToGraph?.get(startMod) ?? null;
+    if (isServerEnvShadowNode(startMod, serverEnvNodes)) {
       return true;
+    }
+    if (isSsrOnlyModuleNode(startMod, serverEnvNodes)) {
+      // Unchanged SSR-only chunks preserve client Fast Refresh; changed SSR-only chunks
+      // (such as edited Rust server loaders) must NOT be silently swallowed as covered.
+      const paths = getCanonicalModulePaths(startMod);
+      return !paths.some((p) => changedPaths.has(p));
     }
     const entry = getEmittedEntryForModuleNode(startMod);
     const hasImporters =
@@ -615,14 +892,18 @@ export function miresPlugin(options = {}) {
     let hadClientImporter = false;
     for (const imp of startMod.importers) {
       hadAnyImporter = true;
-      if (isSsrOnlyModuleNode(imp)) {
+      if (
+        isSsrOnlyModuleNode(imp, serverEnvNodes) ||
+        isServerEnvShadowNode(imp, serverEnvNodes)
+      ) {
         continue;
       }
       hadClientImporter = true;
       stack.push(imp);
     }
     if (hadAnyImporter && !hadClientImporter) {
-      return true;
+      const paths = getCanonicalModulePaths(startMod);
+      return !paths.some((p) => changedPaths.has(p));
     }
     if (!hadClientImporter) {
       return false;
@@ -640,9 +921,44 @@ export function miresPlugin(options = {}) {
         continue;
       }
       if (!invalidatedNodes.has(current)) {
-        // Propagation escaped into a non-Mires importer (e.g. App.tsx / main.ts) that is not
-        // receiving a targeted update from this plugin; fail closed to full-reload.
-        return false;
+        // Propagate into external Vite HMR boundaries (such as React Router v7's route modules
+        // with `isSelfAccepting === true`) so route loaders automatically revalidate; fail closed
+        // to full-reload when propagation escapes into non-accepting entrypoints.
+        if (current.isSelfAccepting === true) {
+          externalBoundaryNodes.add(current);
+          if (ownerGraph && nodeToGraph) {
+            nodeToGraph.set(current, ownerGraph);
+          }
+          reachedBoundary = true;
+          continue;
+        }
+        if (
+          !current.importers ||
+          typeof current.importers[Symbol.iterator] !== "function"
+        ) {
+          return false;
+        }
+        let hasClientParent = false;
+        for (const imp of current.importers) {
+          if (
+            isSsrOnlyModuleNode(imp, serverEnvNodes) ||
+            isServerEnvShadowNode(imp, serverEnvNodes)
+          ) {
+            continue;
+          }
+          hasClientParent = true;
+          if (!visited.has(imp)) {
+            stack.push(imp);
+          }
+        }
+        if (!hasClientParent) {
+          return false;
+        }
+        externalIntermediateNodes.add(current);
+        if (ownerGraph && nodeToGraph) {
+          nodeToGraph.set(current, ownerGraph);
+        }
+        continue;
       }
       if (
         !current.importers ||
@@ -652,7 +968,10 @@ export function miresPlugin(options = {}) {
       }
       let hasClientParent = false;
       for (const imp of current.importers) {
-        if (isSsrOnlyModuleNode(imp)) {
+        if (
+          isSsrOnlyModuleNode(imp, serverEnvNodes) ||
+          isServerEnvShadowNode(imp, serverEnvNodes)
+        ) {
           continue;
         }
         hasClientParent = true;
@@ -702,77 +1021,146 @@ export function miresPlugin(options = {}) {
       do {
         rebuildPending = false;
         try {
-          const { prevEmitted, runtimeDiff } = await executeBuild();
+          const { prevEmitted, emittedDiff, runtimeDiff } = await executeBuild();
           if (devServer !== owner) {
             return;
           }
           const currentEmitted = session.getEmittedFiles();
-          const idsToInvalidate = new Set([session.virtualId]);
-          // Keep byte-identical runtime modules (`shared.runtime.mjs`, `runtime_file`,
-          // `.parts/runtime.mjs`) cached so browser Fast Refresh keeps a single live runtime
-          // heap and symbol table; invalidate and full-reload whenever any runtime file changes.
-          for (const filePath of prevEmitted) {
-            const entry = currentEmitted.get(filePath);
-            if (entry && entry.kind === "runtime" && !runtimeDiff.changedPaths.has(filePath)) {
-              continue;
+          const changedPaths = emittedDiff.changedPaths;
+          const allChangedAreParts =
+            changedPaths.size > 0 &&
+            !runtimeDiff.changed &&
+            Array.from(changedPaths).every((filePath) => isPartsModulePath(filePath));
+          const onlyPureComponentPartsChanged =
+            allChangedAreParts &&
+            Array.from(changedPaths).every((filePath) => {
+              const meta = inspectFileRefreshMeta(filePath);
+              return Boolean(meta && meta.hasTargets && !meta.hasNonComponentExports);
+            });
+
+          const buildFullInvalidateSet = () => {
+            const ids = new Set([session.virtualId]);
+            // Keep byte-identical runtime modules (`shared.runtime.mjs`, `runtime_file`,
+            // `.parts/runtime.mjs`) cached so browser Fast Refresh keeps a single live runtime
+            // heap and symbol table; invalidate and full-reload whenever any runtime file changes.
+            for (const filePath of prevEmitted) {
+              const entry = currentEmitted.get(filePath);
+              if (entry && entry.kind === "runtime" && !runtimeDiff.changedPaths.has(filePath)) {
+                continue;
+              }
+              if (
+                allChangedAreParts &&
+                isPartsModulePath(filePath) &&
+                !changedPaths.has(filePath)
+              ) {
+                continue;
+              }
+              ids.add(filePath);
             }
-            idsToInvalidate.add(filePath);
-          }
-          for (const [filePath, entry] of currentEmitted.entries()) {
-            if (entry.kind === "runtime" && !runtimeDiff.changedPaths.has(filePath)) {
-              continue;
+            for (const [filePath, entry] of currentEmitted.entries()) {
+              if (entry.kind === "runtime" && !runtimeDiff.changedPaths.has(filePath)) {
+                continue;
+              }
+              if (
+                allChangedAreParts &&
+                isPartsModulePath(filePath) &&
+                !changedPaths.has(filePath)
+              ) {
+                continue;
+              }
+              ids.add(filePath);
             }
-            idsToInvalidate.add(filePath);
-          }
-          for (const runtimePath of runtimeDiff.changedPaths) {
-            idsToInvalidate.add(runtimePath);
-          }
-          for (const [chunkName, chunk] of session.getChunksByName().entries()) {
-            if (chunk.kind !== "shared") {
-              idsToInvalidate.add(`${session.virtualChunkPrefix}${chunkName}`);
+            for (const runtimePath of runtimeDiff.changedPaths) {
+              ids.add(runtimePath);
             }
-          }
+            for (const [chunkName, chunk] of session.getChunksByName().entries()) {
+              if (chunk.kind !== "shared") {
+                ids.add(`${session.virtualChunkPrefix}${chunkName}`);
+              }
+            }
+            return ids;
+          };
+
           const timestamp = Date.now();
-          const invalidatedNodes = invalidateViteModules(owner, idsToInvalidate, timestamp);
-          if (devServer === owner && owner.ws && typeof owner.ws.send === "function") {
+          let invalidation = onlyPureComponentPartsChanged
+            ? invalidateViteModules(owner, changedPaths, timestamp)
+            : invalidateViteModules(owner, buildFullInvalidateSet(), timestamp);
+          if (onlyPureComponentPartsChanged && invalidation.invalidated.size === 0) {
+            invalidation = invalidateViteModules(owner, buildFullInvalidateSet(), timestamp);
+          }
+          const { invalidated: invalidatedNodes, serverEnvNodes, nodeToGraph } = invalidation;
+
+          const sendWs =
+            typeof owner.ws?.send === "function"
+              ? (payload) => owner.ws.send(payload)
+              : typeof owner.hot?.send === "function"
+                ? (payload) => owner.hot.send(payload)
+                : null;
+          if (devServer === owner && sendWs) {
             let hmrUpdates = [];
-            if (isReactRefreshActive() && !runtimeDiff.changed) {
+            if (isReactRefreshActive() && !runtimeDiff.changed && invalidatedNodes.size > 0) {
               const boundaryNodes = new Set();
+              const externalBoundaryNodes = new Set();
+              const externalIntermediateNodes = new Set();
               for (const mod of invalidatedNodes) {
-                if (isRefreshBoundaryModuleNode(mod)) {
+                if (isRefreshBoundaryModuleNode(mod, changedPaths, serverEnvNodes)) {
                   boundaryNodes.add(mod);
                 }
               }
-              if (boundaryNodes.size > 0) {
-                let allCovered = true;
-                for (const mod of invalidatedNodes) {
-                  if (boundaryNodes.has(mod) || isVirtualAliasNode(mod)) {
-                    continue;
-                  }
-                  if (!isCoveredByRefreshBoundaries(mod, invalidatedNodes, boundaryNodes)) {
-                    allCovered = false;
-                    break;
-                  }
+              let allCovered = true;
+              for (const mod of invalidatedNodes) {
+                if (
+                  boundaryNodes.has(mod) ||
+                  isVirtualAliasNode(mod) ||
+                  isServerEnvShadowNode(mod, serverEnvNodes)
+                ) {
+                  continue;
                 }
-                if (allCovered) {
-                  hmrUpdates = collectHmrUpdates(boundaryNodes, timestamp);
+                if (
+                  !isCoveredByRefreshBoundaries(
+                    mod,
+                    invalidatedNodes,
+                    boundaryNodes,
+                    changedPaths,
+                    serverEnvNodes,
+                    externalBoundaryNodes,
+                    externalIntermediateNodes,
+                    nodeToGraph
+                  )
+                ) {
+                  allCovered = false;
+                  break;
                 }
+              }
+              if (allCovered && (boundaryNodes.size > 0 || externalBoundaryNodes.size > 0)) {
+                if (externalIntermediateNodes.size > 0 || externalBoundaryNodes.size > 0) {
+                  invalidateModuleNodes(
+                    owner,
+                    new Set([...externalIntermediateNodes, ...externalBoundaryNodes]),
+                    timestamp,
+                    nodeToGraph
+                  );
+                }
+                hmrUpdates = collectHmrUpdates(
+                  new Set([...boundaryNodes, ...externalBoundaryNodes]),
+                  timestamp
+                );
               }
             }
             if (hmrUpdates.length > 0) {
-              owner.ws.send({
+              sendWs({
                 type: "update",
                 updates: hmrUpdates,
               });
             } else {
-              owner.ws.send({ type: "full-reload", path: "*" });
+              sendWs({ type: "full-reload", path: "*" });
             }
           }
         } catch (err) {
           if (devServer !== owner) {
             return;
           }
-          const baseDir = options.crateDir ? path.resolve(options.crateDir) : process.cwd();
+          const baseDir = session.getCrateDir();
           const errPayload = buildViteErrorPayload(err, baseDir);
           if (owner.config?.logger?.error) {
             owner.config.logger.error(`[vite-plugin-mires] ${errPayload.message}`);
@@ -818,7 +1206,8 @@ export function miresPlugin(options = {}) {
         typeof userConfig?.root === "string" && userConfig.root.trim().length > 0
           ? path.resolve(userConfig.root)
           : process.cwd();
-      const crateDirAbs = options.crateDir ? path.resolve(options.crateDir) : viteRoot;
+      const baseRoot = options.projectRoot ? path.resolve(options.projectRoot) : viteRoot;
+      const crateDirAbs = resolveCrateDir(options, baseRoot);
       const extraAllow = [crateDirAbs, path.join(crateDirAbs, "target")];
       const watchIgnored = [];
       const effectiveOutDir = resolveEffectiveOutDir(options, crateDirAbs);
@@ -865,7 +1254,7 @@ export function miresPlugin(options = {}) {
     configResolved(config) {
       commandResolved = true;
       isServe = config.command === "serve";
-      if (typeof config.root === "string" && config.root.trim().length > 0) {
+      if (!options.projectRoot && typeof config.root === "string" && config.root.trim().length > 0) {
         session.setProjectRoot(config.root);
       }
       session.setProfile(config.command === "build" ? "release-speed" : "dev");
@@ -887,7 +1276,7 @@ export function miresPlugin(options = {}) {
         canResolveReactRefreshRuntime([
           config.root,
           options.projectRoot,
-          options.crateDir,
+          session.getCrateDir(),
           process.cwd(),
         ])
       ) {
@@ -950,7 +1339,7 @@ export function miresPlugin(options = {}) {
         // instead of leaving the dev server permanently stuck.
         session.seedFallbackWatchPaths();
         syncServerWatcher();
-        const baseDir = options.crateDir ? path.resolve(options.crateDir) : process.cwd();
+        const baseDir = session.getCrateDir();
         const errPayload = buildViteErrorPayload(err, baseDir);
         if (devServer.config?.logger?.error) {
           devServer.config.logger.error(`[vite-plugin-mires] ${errPayload.message}`);
@@ -966,17 +1355,29 @@ export function miresPlugin(options = {}) {
       }
     },
 
-    async resolveId(source, importer) {
+    async resolveId(source, importer, resolveOptions) {
       if (refreshProvider === "builtin" && source === refreshRuntimeId) {
         return VIRTUAL_BUILTIN_REFRESH_ID;
       }
       const hadReport = Boolean(session.getReport());
       const resolved = await session.resolveId(source, importer);
       if (!hadReport && session.getReport()) {
-        runtimeDigests = snapshotRuntimeDigests();
+        emittedDigests = snapshotEmittedDigests();
         syncServerWatcher();
       }
-      return resolved;
+      if (resolved) {
+        return resolved;
+      }
+      if (typeof this?.resolve === "function" && session.shouldReanchorBareImport(source, importer)) {
+        const anchor = session.getResolveAnchorPath();
+        if (anchor) {
+          return this.resolve(source, anchor, {
+            ...(resolveOptions ?? {}),
+            skipSelf: true,
+          });
+        }
+      }
+      return null;
     },
 
     async load(id, loadOptions) {
@@ -1002,19 +1403,46 @@ export function miresPlugin(options = {}) {
       if (isSsr) {
         ssrLoadedPaths.add(loaded.entry.path);
       } else if (isReactRefreshActive() && loaded.entry.refreshEligible === true) {
-        const { components, componentFactories, hasTargets } = inspectReactRefreshTargets(code);
-        if (hasTargets) {
+        const meta = inspectLoadedCodeRefreshMeta(loaded.entry.path, code);
+        if (meta.hasTargets) {
           code = wrapWithReactRefresh(code, loaded.entry.path, {
             refreshRuntimeId,
-            components,
-            componentFactories,
+            components: meta.components,
+            nonComponentExports: meta.nonComponentExports,
+            hasOpaqueNonComponentExports: meta.hasOpaqueNonComponentExports,
+            componentFactories: meta.componentFactories,
+            nonComponentFingerprints: meta.nonComponentFingerprints,
           });
-          clientRefreshStatus.set(loaded.entry.path, true);
+          clientModuleMeta.set(loaded.entry.path, {
+            wrapped: true,
+            hasTargets: true,
+            hasNonComponentExports: meta.hasNonComponentExports,
+            hasOpaqueNonComponentExports: meta.hasOpaqueNonComponentExports,
+            nonComponentParts: meta.nonComponentParts,
+            hasLocalNonComponentExports: meta.hasLocalNonComponentExports,
+            nonComponentFingerprints: meta.nonComponentFingerprints,
+          });
         } else {
-          clientRefreshStatus.set(loaded.entry.path, false);
+          clientModuleMeta.set(loaded.entry.path, {
+            wrapped: false,
+            hasTargets: false,
+            hasNonComponentExports: meta.hasNonComponentExports,
+            hasOpaqueNonComponentExports: meta.hasOpaqueNonComponentExports,
+            nonComponentParts: meta.nonComponentParts,
+            hasLocalNonComponentExports: meta.hasLocalNonComponentExports,
+            nonComponentFingerprints: meta.nonComponentFingerprints,
+          });
         }
       } else {
-        clientRefreshStatus.set(loaded.entry.path, false);
+        clientModuleMeta.set(loaded.entry.path, {
+          wrapped: false,
+          hasTargets: false,
+          hasNonComponentExports: true,
+          hasOpaqueNonComponentExports: true,
+          nonComponentParts: new Set(),
+          hasLocalNonComponentExports: true,
+          nonComponentFingerprints: null,
+        });
       }
       return { code, map: loaded.map };
     },
@@ -1033,7 +1461,8 @@ export function miresPlugin(options = {}) {
       devServer = server;
       rebuildPending = false;
       addedToWatcher = new Set();
-      clientRefreshStatus = new Map();
+      clientModuleMeta = new Map();
+      fileRefreshMetaCache = new Map();
       ssrLoadedPaths = new Set();
       session.seedFallbackWatchPaths();
       session.startDevDaemon();

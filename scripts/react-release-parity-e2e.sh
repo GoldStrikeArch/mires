@@ -352,6 +352,84 @@ export function incV() {
   vSnap = { c: V.c, o: { t: V.o.t } };
   for (const l of [...vListeners]) l();
 }
+
+// Radix `@radix-ui/react-slot`-style `SlotTrigger` component supporting `asChild`:
+// clones `aria-expanded`, `data-state`, `className`, composed `onClick`, and composed `ref`
+// directly onto its single child React element.
+function composeSlotRefs(...refs) {
+  return (node) => {
+    for (const ref of refs) {
+      if (typeof ref === "function") {
+        ref(node);
+      } else if (ref && typeof ref === "object" && "current" in ref) {
+        ref.current = node;
+      }
+    }
+  };
+}
+
+function mergeSlotProps(slotProps, childProps) {
+  const overrideProps = { ...childProps };
+  for (const propName of Object.keys(childProps)) {
+    const slotVal = slotProps[propName];
+    const childVal = childProps[propName];
+    if (/^on[A-Z]/.test(propName)) {
+      if (typeof slotVal === "function" && typeof childVal === "function") {
+        overrideProps[propName] = (...args) => {
+          const res = childVal(...args);
+          slotVal(...args);
+          return res;
+        };
+      } else if (typeof slotVal === "function") {
+        overrideProps[propName] = slotVal;
+      }
+    } else if (propName === "style") {
+      overrideProps[propName] = { ...(slotVal ?? {}), ...(childVal ?? {}) };
+    } else if (propName === "className") {
+      overrideProps[propName] = [slotVal, childVal].filter(Boolean).join(" ");
+    }
+  }
+  return { ...slotProps, ...overrideProps };
+}
+
+export function SlotTrigger({ asChild, children, onSlotClick, slotRef, className, ...rest }) {
+  const [open, setOpen] = useState(false);
+  const injected = {
+    ...rest,
+    "aria-expanded": open,
+    "data-state": open ? "open" : "closed",
+    className: className ?? "radix-slot-trigger",
+    onClick: (ev) => {
+      setOpen((prev) => !prev);
+      if (typeof onSlotClick === "function") onSlotClick(ev);
+    },
+  };
+  if (!asChild) {
+    return {
+      $$typeof: Symbol.for("react.transitional.element"),
+      type: "button",
+      key: null,
+      ref: slotRef ?? null,
+      props: { ...injected, ref: slotRef, children },
+    };
+  }
+  if (!children || typeof children !== "object" || !("type" in children)) {
+    return null;
+  }
+  const childProps = children.props ?? {};
+  const childRef = childProps.ref ?? children.ref ?? null;
+  const merged = mergeSlotProps(injected, childProps);
+  const combinedRef =
+    slotRef && childRef ? composeSlotRefs(slotRef, childRef) : (slotRef ?? childRef ?? undefined);
+  if (combinedRef !== undefined) {
+    merged.ref = combinedRef;
+  }
+  return {
+    ...children,
+    ref: combinedRef ?? null,
+    props: merged,
+  };
+}
 EOF
 
 cat >"$crate_dir/src/lib.rs" <<'EOF'
@@ -377,6 +455,17 @@ extern_components! {
     module = "react";
     #[js(name = "Fragment")]
     pub fn Frag(children: ReactNode);
+}
+
+extern_components! {
+    module = "./host.mjs";
+    #[props(html)]
+    pub fn SlotTrigger(
+        as_child: Option<bool>,
+        on_slot_click: Option<Callback<MouseEvent>>,
+        slot_ref: Option<JsValue>,
+        children: ReactNode,
+    );
 }
 
 js_bindings! {
@@ -518,6 +607,79 @@ pub fn InternalHost(
             data-testid="inner-action-btn"
             {...extra}
         />
+    }
+}
+
+/// Rust component with `#[props(html = "button")] rest: RestProps` invoked directly under a
+/// Radix `Slot`-style wrapper (`<SlotTrigger as_child>`) in `rsx!`.
+#[component]
+pub fn SlotRustBtn(
+    label: String,
+    on_local_click: Callback<String>,
+    #[props(html = "button")] rest: RestProps,
+) -> Element {
+    let click_label = label.clone();
+    let merged = rest
+        .merge_class("inner-btn")
+        .compose_event("onClick", move |_ev: MouseEvent| {
+            on_local_click.emit(click_label.clone());
+        });
+    rsx! {
+        <button {...merged} type="button">
+            {label}
+        </button>
+    }
+}
+
+/// Renders `<SlotTrigger as_child><SlotRustBtn .../></SlotTrigger>` directly in `rsx!`.
+#[component(export)]
+pub fn SlotAsChildHost(
+    label: String,
+    on_caller_click: Callback<MouseEvent>,
+    on_slot_click: Callback<MouseEvent>,
+    on_local_click: Callback<String>,
+    slot_ref: JsValue,
+    child_ref: JsValue,
+) -> Element {
+    rsx! {
+        <SlotTrigger
+            as_child={true}
+            class="slot-trigger"
+            slot_ref={slot_ref}
+            on_slot_click={on_slot_click}
+        >
+            <SlotRustBtn
+                label={label}
+                on_local_click={on_local_click}
+                class="caller-btn"
+                data-testid="slot-rust-btn"
+                on_click={on_caller_click}
+                node_ref={child_ref}
+            />
+        </SlotTrigger>
+    }
+}
+
+/// Non-`RestProps` stateful Rust component invoked under `<SlotTrigger as_child>` to verify the
+/// dev-only `console.warn` dropped-props diagnostic (and zero warnings in release builds).
+#[component]
+pub fn NonRestSlotBtn(label: String) -> Element {
+    let (renders, _) = use_state(|| 0_i32);
+    let text = format!("{label}:{}", renders.get());
+    rsx! {
+        <button type="button" data-testid="non-rest-slot-btn">
+            {text}
+        </button>
+    }
+}
+
+/// Renders `<SlotTrigger as_child><NonRestSlotBtn .../></SlotTrigger>` directly in `rsx!`.
+#[component(export)]
+pub fn SlotDroppedPropsHost(label: String) -> Element {
+    rsx! {
+        <SlotTrigger as_child={true} class="slot-dropped">
+            <NonRestSlotBtn label={label} />
+        </SlotTrigger>
     }
 }
 
@@ -1673,7 +1835,9 @@ function createTreeRenderer(rootComp) {
         props: el.props ?? {},
         children,
       };
-      if (el.props?.ref && typeof el.props.ref === "object" && "current" in el.props.ref) {
+      if (typeof el.props?.ref === "function") {
+        el.props.ref({ tag: el.type });
+      } else if (el.props?.ref && typeof el.props.ref === "object" && "current" in el.props.ref) {
         el.props.ref.current = { tag: el.type };
       }
       return node;
@@ -2182,6 +2346,91 @@ for (const profile of ["dev", "release-fast", "release-speed", "release-size"]) 
     assert.equal(inner.props["data-from-spread"], "yes", `${profile}: Rust spread into rest`);
     inner.props.onClick({});
     assert.deepEqual(pressed, ["Inner"], `${profile}: Rust internal ActionButton click`);
+  }
+
+  // 6b. Radix `Slot` `asChild` directly in `rsx!`: `<SlotTrigger as_child><SlotRustBtn .../></SlotTrigger>`.
+  //     Verifies `Slot`-cloned `onClick` (composed with caller `onClick` + `RestProps::compose_event`),
+  //     `aria-expanded`, `data-state`, `className`, and composed `ref` ALL arrive on `<button>` in
+  //     BOTH dev and release builds.
+  {
+    const r = createTreeRenderer(mod.SlotAsChildHost);
+    const events = [];
+    const slotRef = { current: null };
+    const childRef = { current: null };
+    r.render({
+      label: "Menu",
+      onCallerClick: () => events.push("caller"),
+      onSlotClick: () => events.push("slot"),
+      onLocalClick: (lbl) => events.push(`local:${lbl}`),
+      slotRef,
+      childRef,
+    });
+    const btn1 = byTestId(r.tree, "slot-rust-btn");
+    assert.equal(btn1.tag, "button", `${profile}: Slot asChild rendered <button>`);
+    assert.equal(textOf(btn1), "Menu", `${profile}: Slot asChild button text`);
+    assert.equal(btn1.props["aria-expanded"], false, `${profile}: Slot aria-expanded initial`);
+    assert.equal(btn1.props["data-state"], "closed", `${profile}: Slot data-state initial`);
+    assert.equal(
+      btn1.props.className,
+      "slot-trigger caller-btn inner-btn",
+      `${profile}: Slot + caller + RestProps::merge_class className`
+    );
+    assert.deepEqual(slotRef.current, { tag: "button" }, `${profile}: Slot ref reached <button>`);
+    assert.deepEqual(childRef.current, { tag: "button" }, `${profile}: Rust child ref reached <button>`);
+    assert.equal(typeof btn1.props.onClick, "function", `${profile}: composed onClick present`);
+
+    btn1.props.onClick({});
+    assert.deepEqual(
+      events,
+      ["caller", "slot", "local:Menu"],
+      `${profile}: Slot-cloned onClick composed with caller onClick and RestProps::compose_event`
+    );
+    const btn2 = byTestId(r.tree, "slot-rust-btn");
+    assert.equal(btn2.props["aria-expanded"], true, `${profile}: Slot aria-expanded updated on click`);
+    assert.equal(btn2.props["data-state"], "open", `${profile}: Slot data-state updated on click`);
+    assert.equal(
+      btn2.props.className,
+      "slot-trigger caller-btn inner-btn",
+      `${profile}: Slot className preserved after state update`
+    );
+  }
+
+  // 6c. Non-`RestProps` component invoked under `<SlotTrigger as_child>` in `rsx!`:
+  //     must emit the `[mires-react]` dropped-props `console.warn` in `dev`, and MUST NOT emit it
+  //     in release builds.
+  {
+    const warnings = [];
+    const origWarn = console.warn;
+    console.warn = (...args) => {
+      warnings.push(args.map(String).join(" "));
+    };
+    try {
+      const r = createTreeRenderer(mod.SlotDroppedPropsHost);
+      r.render({ label: "Plain" });
+      const btn = byTestId(r.tree, "non-rest-slot-btn");
+      assert.equal(textOf(btn), "Plain:0", `${profile}: NonRestSlotBtn rendered`);
+    } finally {
+      console.warn = origWarn;
+    }
+    if (profile === "dev") {
+      assert.ok(
+        warnings.some(
+          (w) =>
+            w.includes("[mires-react]") &&
+            w.includes("NonRestSlotBtn") &&
+            w.includes("aria-expanded") &&
+            w.includes("data-state") &&
+            w.includes("RestProps")
+        ),
+        `${profile}: expected dev-mode dropped-props console.warn for NonRestSlotBtn, got: ${JSON.stringify(warnings)}`
+      );
+    } else {
+      assert.equal(
+        warnings.length,
+        0,
+        `${profile}: expected zero dropped-props console.warn in release mode, got: ${JSON.stringify(warnings)}`
+      );
+    }
   }
 
   // 7. Comprehensive 212-component mutation/freeze parity matrix (step-by-step dev vs optimized).

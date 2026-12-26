@@ -6,6 +6,9 @@ use core::marker::PhantomData;
 
 use mires::{js_bindings, js_opaque, HostHandle, JsArray, JsFn, JsObject, JsString, JsValue};
 
+use crate::events::IntoEventHandler;
+use crate::style::Style;
+
 /// An opaque React 19 element handle (`React.ReactElement`).
 #[js_opaque(ts = "React.ReactElement", ts_import = "* as React from \"react\"")]
 #[derive(Clone, Copy)]
@@ -31,6 +34,27 @@ impl From<Element> for ReactNode {
     #[inline(always)]
     fn from(element: Element) -> Self {
         element.as_node()
+    }
+}
+
+impl From<&str> for ReactNode {
+    #[inline(always)]
+    fn from(text: &str) -> Self {
+        Self::text(text)
+    }
+}
+
+impl From<String> for ReactNode {
+    #[inline(always)]
+    fn from(text: String) -> Self {
+        Self::text(&text)
+    }
+}
+
+impl From<&String> for ReactNode {
+    #[inline(always)]
+    fn from(text: &String) -> Self {
+        Self::text(text.as_str())
     }
 }
 
@@ -338,6 +362,11 @@ impl<T: Clone + IntoReactNode> IntoReactNode for &[T] {
 }
 
 /// Converts a Rust value into a JavaScript property value for an intrinsic HTML/SVG element.
+#[diagnostic::on_unimplemented(
+    message = "`{Self}` cannot be passed as a React prop value (`IntoPropValue`)",
+    label = "`{Self}` does not implement `IntoPropValue`",
+    note = "supported prop values include booleans, numbers, strings (`&str`/`String`), `Option<T>`, `JsValue`, `JsObject`, `JsArray<T>`, `Element`, `ReactNode`, `Style`, `Classes`, `NodeRef`, `Callback<T>`, `JsFn`, and string-union enums"
+)]
 pub trait IntoPropValue {
     /// Converts `self` into a [`JsValue`] suitable for assigning onto a React props object.
     fn into_prop_value(self) -> JsValue;
@@ -448,6 +477,229 @@ impl<T: IntoPropValue> IntoPropValue for Option<T> {
 }
 
 #[doc(hidden)]
+pub struct ExternJsFrom;
+
+#[doc(hidden)]
+pub struct ExternJsDirect;
+
+/// Converts a non-`Option` Rust value into a [`JsValue`] for `JsValue` and `Option<JsValue>` props
+/// on `extern_components!` builders.
+///
+/// Accepts any [`Into<JsValue>`] type (booleans, numbers, `&str`, [`JsValue`], [`JsObject`],
+/// [`JsArray`], [`JsString`], [`Element`], [`ReactNode`], [`Component`], [`JsFn`],
+/// [`crate::Callback`], [`Style`], `&Style`, [`crate::Classes`], `&Classes`, [`crate::NodeRef`],
+/// [`NumOrStr`], [`RestProps`], and `mires-bindgen` string-union enums) as well as `String` and
+/// `&String`. Deliberately excludes `Option<T>` so required `JsValue` props reject `None` and
+/// optional `Option<JsValue>` props reject nested `Option<Option<T>>` while preserving bare `None`
+/// type inference.
+///
+/// ```compile_fail
+/// use mires::JsValue;
+/// use mires_react::prelude::*;
+///
+/// struct UnsupportedProp;
+///
+/// extern_components! {
+///     module = "demo";
+///     pub fn Widget(data: JsValue);
+/// }
+///
+/// fn bad() -> Element {
+///     rsx! { <Widget data={UnsupportedProp} /> }
+/// }
+/// ```
+///
+/// ```compile_fail
+/// use mires::JsValue;
+/// use mires_react::prelude::*;
+///
+/// extern_components! {
+///     module = "demo";
+///     pub fn Widget(data: JsValue);
+/// }
+///
+/// fn bad_none_on_required() -> Element {
+///     rsx! { <Widget data={None::<bool>} /> }
+/// }
+/// ```
+#[diagnostic::on_unimplemented(
+    message = "`{Self}` cannot be passed to a `JsValue` external component prop",
+    label = "`{Self}` does not implement `IntoExternJsProp`",
+    note = "supported values include booleans, numbers, strings (`&str`/`String`), `JsValue`, `JsObject`, `JsArray<T>`, `Element`, `ReactNode`, `Style`, `Classes`, `Callback<T>`, `JsFn`, string-union enums (`From<T> for JsValue`), or `mires::marshal_to_js(&val)` for custom structs"
+)]
+pub trait IntoExternJsProp<M = ExternJsDirect> {
+    /// Converts `self` into a JavaScript [`JsValue`].
+    fn into_extern_js_prop(self) -> JsValue;
+}
+
+impl<T: Into<JsValue>> IntoExternJsProp<ExternJsFrom> for T {
+    #[inline(always)]
+    fn into_extern_js_prop(self) -> JsValue {
+        self.into()
+    }
+}
+
+impl IntoExternJsProp<ExternJsDirect> for String {
+    #[inline(always)]
+    fn into_extern_js_prop(self) -> JsValue {
+        JsValue::erase(self.as_str())
+    }
+}
+
+impl IntoExternJsProp<ExternJsDirect> for &String {
+    #[inline(always)]
+    fn into_extern_js_prop(self) -> JsValue {
+        JsValue::erase(self.as_str())
+    }
+}
+
+#[doc(hidden)]
+pub struct OptExternJsSome<M>(PhantomData<M>);
+
+#[doc(hidden)]
+pub struct OptExternJsOption;
+
+/// Converts any [`IntoExternJsProp`] leaf value, `Option<JsValue>`, or bare `None` into an
+/// optional [`JsValue`] prop for `extern_components!` builders.
+///
+/// Because `Option<JsValue>` is the unique `Option` implementation, bare `{None}` compiles without
+/// turbofish while double-wrapped `Option<Option<T>>` is rejected at compile time:
+///
+/// ```no_run
+/// use mires::JsValue;
+/// use mires_react::prelude::*;
+///
+/// extern_components! {
+///     module = "demo";
+///     pub fn Widget(data: Option<JsValue>);
+/// }
+///
+/// fn ok() -> Element {
+///     rsx! {
+///         <>
+///             <Widget data={None} />
+///             <Widget data={false} />
+///             <Widget data={0} />
+///             <Widget data={1.5} />
+///             <Widget data={"contained"} />
+///             <Widget data={Some(JsValue::from(false))} />
+///             <Widget data={Some("x".into())} />
+///         </>
+///     }
+/// }
+/// ```
+///
+/// ```compile_fail
+/// use mires::JsValue;
+/// use mires_react::prelude::*;
+///
+/// struct UnsupportedProp;
+///
+/// extern_components! {
+///     module = "demo";
+///     pub fn Widget(data: Option<JsValue>);
+/// }
+///
+/// fn bad() -> Element {
+///     rsx! { <Widget data={UnsupportedProp} /> }
+/// }
+/// ```
+///
+/// ```compile_fail
+/// use mires::JsValue;
+/// use mires_react::prelude::*;
+///
+/// extern_components! {
+///     module = "demo";
+///     pub fn Widget(data: Option<JsValue>);
+/// }
+///
+/// fn bad_nested_option() -> Element {
+///     rsx! { <Widget data={Some(Some(false))} /> }
+/// }
+/// ```
+///
+/// ```compile_fail
+/// use mires::JsValue;
+/// use mires_react::prelude::*;
+///
+/// extern_components! {
+///     module = "demo";
+///     pub fn Widget(data: Option<JsValue>);
+/// }
+///
+/// fn bad_nested_option_js() -> Element {
+///     rsx! { <Widget data={Some(Some(JsValue::null()))} /> }
+/// }
+/// ```
+#[diagnostic::on_unimplemented(
+    message = "`{Self}` cannot be passed to an optional `JsValue` external component prop",
+    label = "expected a JS-convertible value (`bool`, number, `&str`/`String`, `JsValue`, `JsObject`, `Style`, `Callback<T>`, ...), `Option<JsValue>`, or `None`",
+    note = "for typed `Option<T>` values, pass `opt.map(JsValue::from)` or `Some(val.into())`; nested `Option<Option<T>>` is not accepted"
+)]
+pub trait IntoOptionalExternJsProp<M> {
+    /// Returns the JS value when present, or `None` when omitted (`None` or `JsValue::undefined()`).
+    fn into_optional_extern_js_prop(self) -> Option<JsValue>;
+}
+
+impl<M, T: IntoExternJsProp<M>> IntoOptionalExternJsProp<OptExternJsSome<M>> for T {
+    #[inline(always)]
+    fn into_optional_extern_js_prop(self) -> Option<JsValue> {
+        let val = self.into_extern_js_prop();
+        if val.is_undefined() {
+            None
+        } else {
+            Some(val)
+        }
+    }
+}
+
+impl IntoOptionalExternJsProp<OptExternJsOption> for Option<JsValue> {
+    #[inline(always)]
+    fn into_optional_extern_js_prop(self) -> Option<JsValue> {
+        self.filter(|v| !v.is_undefined())
+    }
+}
+
+/// Converts `T` or `Option<T>` into `Option<T>` for optional props on `extern_components!`
+/// builders with concise type-mismatch diagnostics.
+///
+/// ```compile_fail
+/// use mires_react::prelude::*;
+///
+/// extern_components! {
+///     module = "demo";
+///     pub fn Toggle(disabled: Option<bool>);
+/// }
+///
+/// fn bad() -> Element {
+///     rsx! { <Toggle disabled={42_i32} /> }
+/// }
+/// ```
+#[diagnostic::on_unimplemented(
+    message = "`{Self}` cannot be passed to an optional `{T}` external component prop",
+    label = "expected `{T}`, `Option<{T}>`, or `None`"
+)]
+pub trait IntoExternOptionalProp<T> {
+    /// Converts `self` into `Option<T>`.
+    fn into_extern_optional_prop(self) -> Option<T>;
+}
+
+impl<T> IntoExternOptionalProp<T> for T {
+    #[inline(always)]
+    fn into_extern_optional_prop(self) -> Option<T> {
+        Some(self)
+    }
+}
+
+impl<T> IntoExternOptionalProp<T> for Option<T> {
+    #[inline(always)]
+    fn into_extern_optional_prop(self) -> Option<T> {
+        self
+    }
+}
+
+#[doc(hidden)]
 pub struct OptStrSome;
 
 #[doc(hidden)]
@@ -455,6 +707,10 @@ pub struct OptStrOption;
 
 /// Converts `&str`, `String`, `Option<&str>`, or `Option<String>` into an optional JS string prop
 /// for `extern_components!` builders.
+#[diagnostic::on_unimplemented(
+    message = "`{Self}` cannot be passed to an optional string external component prop",
+    label = "expected `&str`, `String`, `JsString`, `Classes`, `Option<...>`, or `None`"
+)]
 pub trait IntoOptionalString<M> {
     /// Returns the JS string value when present, or `None` when omitted.
     fn into_optional_string(self) -> Option<JsValue>;
@@ -705,16 +961,169 @@ impl RestProps {
         }
     }
 
-    /// Shallow-merges all own enumerable properties of `source` onto this props object.
+    /// Shallow-merges all own enumerable properties of `source` onto this props object, skipping
+    /// `"__proto__"` to prevent prototype mutation.
     #[inline(always)]
     pub fn assign(&self, source: impl Into<JsValue>) {
         #[cfg(mires)]
         {
-            crate::__private::props_assign(&self.as_object(), source);
+            crate::__private::copy_own_props_safe(&self.as_object(), source.into());
         }
         #[cfg(not(mires))]
         {
             let _ = source;
+        }
+    }
+
+    #[cfg(mires)]
+    #[inline(always)]
+    fn shallow_clone(&self) -> JsObject {
+        let out = mires::js_obj0();
+        crate::__private::copy_own_props_safe(&out, self.as_value());
+        out
+    }
+
+    /// Returns a new [`RestProps`] combining any existing `className` with `extra` separated by a
+    /// space, without mutating `self`.
+    ///
+    /// Empty or whitespace-only inputs are ignored so no stray spaces are introduced.
+    ///
+    /// ```
+    /// use mires_react::RestProps;
+    ///
+    /// let base = RestProps::new().with("className", "from-caller");
+    /// let merged = base.merge_class("btn primary");
+    /// let _ = (base, merged);
+    /// ```
+    #[inline]
+    #[must_use]
+    pub fn merge_class(&self, extra: &str) -> Self {
+        #[cfg(mires)]
+        {
+            let out = self.shallow_clone();
+            let extra_trimmed = extra.trim();
+            if extra_trimmed.is_empty() {
+                return Self::from_object(out);
+            }
+            let raw = self.as_value();
+            let merged = if crate::__private::has_own_prop(raw, "className") {
+                let existing = mires::js_prop_get(raw, "className");
+                if existing.is_string() {
+                    let existing_trimmed = js_str_trim(existing);
+                    if existing_trimmed.strictly_equals(JsValue::erase("")) {
+                        JsValue::erase(extra_trimmed)
+                    } else {
+                        existing_trimmed + JsValue::erase(" ") + JsValue::erase(extra_trimmed)
+                    }
+                } else {
+                    JsValue::erase(extra_trimmed)
+                }
+            } else {
+                JsValue::erase(extra_trimmed)
+            };
+            mires::js_prop_set(out.as_value(), "className", merged);
+            Self::from_object(out)
+        }
+        #[cfg(not(mires))]
+        {
+            let _ = extra;
+            *self
+        }
+    }
+
+    /// Returns a new [`RestProps`] shallow-merging any existing `style` object with `extra`
+    /// (`{ ...existingStyle, ...extra }`), without mutating `self`, `self.style`, or `extra`.
+    ///
+    /// ```
+    /// use mires_react::{RestProps, Style};
+    ///
+    /// let base = RestProps::new();
+    /// let merged = base.merge_style(Style::new().display("flex").gap("8px"));
+    /// let _ = (base, merged);
+    /// ```
+    #[inline]
+    #[must_use]
+    pub fn merge_style(&self, extra: Style) -> Self {
+        #[cfg(mires)]
+        {
+            let out = self.shallow_clone();
+            let merged = mires::js_obj0();
+            let raw = self.as_value();
+            if crate::__private::has_own_prop(raw, "style") {
+                let existing = mires::js_prop_get(raw, "style");
+                if existing.is_object() && !existing.is_null() {
+                    crate::__private::copy_own_props_safe(&merged, existing);
+                }
+            }
+            crate::__private::copy_own_props_safe(&merged, extra.as_value());
+            mires::js_prop_set(out.as_value(), "style", merged.as_value());
+            Self::from_object(out)
+        }
+        #[cfg(not(mires))]
+        {
+            let _ = extra;
+            *self
+        }
+    }
+
+    /// Returns a new [`RestProps`] composing `handler` after any existing JS event handler stored
+    /// under `event_name` (such as `"onClick"` or `"onKeyDown"`), without mutating `self`.
+    ///
+    /// The existing handler runs first; `handler` runs next unless `event.defaultPrevented` is
+    /// `true`. Accepts closures (`move |ev: MouseEvent| ...`), [`crate::Callback<E>`],
+    /// `Option<Callback<E>>`, or [`JsFn<(E,), ()>`].
+    ///
+    /// ```
+    /// use mires_react::{MouseEvent, RestProps};
+    ///
+    /// let base = RestProps::new();
+    /// let merged = base.compose_event("onClick", move |ev: MouseEvent| {
+    ///     ev.prevent_default();
+    /// });
+    /// let _ = (base, merged);
+    /// ```
+    #[inline]
+    #[must_use]
+    pub fn compose_event<E, H>(&self, event_name: &str, handler: H) -> Self
+    where
+        E: mires::HostValue + Copy + 'static,
+        H: IntoEventHandler<E>,
+    {
+        #[cfg(mires)]
+        {
+            let out = self.shallow_clone();
+            let ours = handler.into_event_handler();
+            if !ours.is_function() {
+                return Self::from_object(out);
+            }
+            let raw = self.as_value();
+            let final_handler = if crate::__private::has_own_prop(raw, event_name) {
+                let existing = mires::js_prop_get(raw, event_name);
+                if existing.is_function() {
+                    let compose = mires::js_once(|| {
+                        mires::js!(
+                            r#"((orig, ours) => function(ev) {
+  orig.call(this, ev);
+  if (!(ev && ev.defaultPrevented)) {
+    return ours.call(this, ev);
+  }
+})"#
+                        )
+                    });
+                    js_fn_call2(compose, JsValue::undefined(), existing, ours)
+                } else {
+                    ours
+                }
+            } else {
+                ours
+            };
+            mires::js_prop_set(out.as_value(), event_name, final_handler);
+            Self::from_object(out)
+        }
+        #[cfg(not(mires))]
+        {
+            let _ = (event_name, handler);
+            *self
         }
     }
 }
@@ -762,6 +1171,10 @@ impl IntoPropValue for RestProps {
 
 /// Converts Rust integer or floating-point values into JS `number` (`f64`) for numeric
 /// `extern_components!` props so integer literals like `size={16}` compile without `.0`.
+#[diagnostic::on_unimplemented(
+    message = "`{Self}` cannot be passed to a numeric external component prop",
+    label = "expected a Rust integer or floating-point number (e.g. `16`, `1.5`)"
+)]
 pub trait IntoJsNum {
     fn into_js_num(self) -> f64;
 }
@@ -789,6 +1202,10 @@ pub struct OptNumOption;
 
 /// Converts numeric primitives (`16`, `16.5`, `usize`, etc.) or `Option<f64>` into an optional JS
 /// `number` prop for `extern_components!` builders.
+#[diagnostic::on_unimplemented(
+    message = "`{Self}` cannot be passed to an optional numeric external component prop",
+    label = "expected a number (`i32`, `f64`, ...), `Option<f64>`, or `None`"
+)]
 pub trait IntoOptionalJsNum<M> {
     fn into_optional_js_num(self) -> Option<f64>;
 }
@@ -815,6 +1232,10 @@ pub struct OptNumOrStrOption;
 
 /// Converts strings, numeric primitives, [`NumOrStr`], or `Option<NumOrStr>` into an optional
 /// `number | string` JS prop for `extern_components!` builders.
+#[diagnostic::on_unimplemented(
+    message = "`{Self}` cannot be passed to an optional `number | string` external component prop",
+    label = "expected a number, string (`&str`/`String`), `NumOrStr`, `Option<NumOrStr>`, or `None`"
+)]
 pub trait IntoOptionalNumOrStr<M> {
     fn into_optional_num_or_str(self) -> Option<JsValue>;
 }
@@ -1119,4 +1540,13 @@ js_bindings! {
 
     #[js(get = "Fragment")]
     pub(crate) fn raw_fragment() -> JsValue;
+}
+
+#[cfg(mires)]
+js_bindings! {
+    #[js(method = "trim")]
+    fn js_str_trim(s: JsValue) -> JsValue;
+
+    #[js(method = "call")]
+    fn js_fn_call2(func: JsValue, this_arg: JsValue, a0: JsValue, a1: JsValue) -> JsValue;
 }

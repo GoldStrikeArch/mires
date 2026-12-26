@@ -93,6 +93,46 @@ pub(super) enum PluginsConfigKind {
     Esbuild,
 }
 
+fn line_indent_at(text: &str, pos: usize) -> &str {
+    let line_start = text[..pos].rfind('\n').map_or(0, |nl| nl + 1);
+    let line_prefix = &text[line_start..pos];
+    let indent_len = line_prefix
+        .bytes()
+        .take_while(|&b| b == b' ' || b == b'\t')
+        .count();
+    &line_prefix[..indent_len]
+}
+
+fn entry_indent_for(line_indent: &str) -> String {
+    if line_indent.contains('\t') {
+        format!("{line_indent}\t")
+    } else if line_indent.len() >= 2 {
+        format!("{line_indent}  ")
+    } else {
+        "    ".to_owned()
+    }
+}
+
+fn format_plugin_entry(entry: &str, entry_indent: &str) -> String {
+    if entry_indent == "    " || !entry.contains('\n') {
+        return entry.to_owned();
+    }
+    entry
+        .lines()
+        .enumerate()
+        .map(|(idx, line)| {
+            if idx == 0 {
+                line.to_owned()
+            } else if let Some(rest) = line.strip_prefix("    ") {
+                format!("{entry_indent}{rest}")
+            } else {
+                line.to_owned()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 pub(super) fn patch_plugins_array_config(
     raw: &str,
     kind: PluginsConfigKind,
@@ -104,17 +144,49 @@ pub(super) fn patch_plugins_array_config(
         PluginsConfigKind::Esbuild => find_esbuild_plugins_array_open(raw)?,
     };
     let (with_imports, shift) = insert_esm_imports(raw, imports);
-    let insert_pos = bracket_pos + shift + 1;
+    let open_pos = bracket_pos + shift;
+    let close_pos = find_matching_delim(with_imports.as_bytes(), open_pos, b'[', b']')?;
+    let insert_pos = open_pos + 1;
+
+    let line_indent = line_indent_at(&with_imports, open_pos);
+    let entry_indent = entry_indent_for(line_indent);
+    let inner = &with_imports[insert_pos..close_pos];
 
     let mut out = String::with_capacity(with_imports.len() + 128);
     out.push_str(&with_imports[..insert_pos]);
     for entry in entries {
         out.push('\n');
-        out.push_str("    ");
-        out.push_str(entry);
+        out.push_str(&entry_indent);
+        out.push_str(&format_plugin_entry(entry, &entry_indent));
         out.push(',');
     }
-    out.push_str(&with_imports[insert_pos..]);
+
+    if inner.trim().is_empty() {
+        out.push('\n');
+        out.push_str(line_indent);
+        out.push_str(&with_imports[close_pos..]);
+    } else {
+        let horiz_len = inner
+            .bytes()
+            .take_while(|&b| b == b' ' || b == b'\t')
+            .count();
+        let after_horiz = &inner[horiz_len..];
+        if after_horiz.starts_with('\n') || after_horiz.starts_with("\r\n") {
+            out.push_str(&with_imports[insert_pos + horiz_len..]);
+        } else if !after_horiz.contains('\n') {
+            let trimmed_inner = after_horiz.trim_end_matches([' ', '\t']);
+            out.push('\n');
+            out.push_str(&entry_indent);
+            out.push_str(trimmed_inner);
+            out.push('\n');
+            out.push_str(line_indent);
+            out.push_str(&with_imports[close_pos..]);
+        } else {
+            out.push('\n');
+            out.push_str(&entry_indent);
+            out.push_str(&with_imports[insert_pos + horiz_len..]);
+        }
+    }
     Some(out)
 }
 

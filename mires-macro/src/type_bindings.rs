@@ -3,8 +3,10 @@
 //! Extends `js_bindings! { ... }` to accept a mix of:
 //! - Optional block-level `module = "..";` and `crate = <path>;` headers
 //! - Free `fn` declarations carrying `#[js(..)]` (expanded through [`crate::marker`])
-//! - Opaque host-handle `type Foo;` / `type Signal<T>;` declarations (expanded through
-//!   [`crate::opaque::expand_opaque`] with automatic `Clone` / `Copy` and `HostValue`)
+//! - Opaque host-handle `type Foo;` / `type Signal<T>;` declarations (expanded as
+//!   `#[repr(transparent)]` braced structs wrapping `HostHandle` with automatic `Clone` / `Copy`
+//!   and `HostValue`, keeping the type name out of Rust's value namespace so lowercase types can
+//!   coexist with same-named free functions)
 //! - Inherent `impl Foo { ... }` / `impl<T> Signal<T> { ... }` blocks declaring constructors,
 //!   instance methods, getters, setters, indexers, and static methods/getters/setters (expanded
 //!   through [`crate::inline_marker`] with zero duplicated descriptor logic).
@@ -12,7 +14,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use mires_marker_abi::descriptor::{ModuleSpecifier, Shape};
-use mires_marker_abi::export::RenameRule;
+use mires_marker_abi::export::{RenameRule, OPAQUE_TS_CONST_NAME, OPAQUE_TS_IMPORT_CONST_NAME};
 use proc_macro2::{Span, TokenStream};
 use quote::{format_ident, quote};
 use syn::{
@@ -25,13 +27,14 @@ use syn::{
 };
 
 use crate::attr_common::{
-    cfg_conjuncts, cfg_sets_contradict, check_existing_clone_copy, extract_cfg_attrs,
-    parse_extends_arg, parse_rename_rule, parse_required_str, parse_ts_attr, parse_ts_import_attr,
-    push_extends_bases, reject_flag_value, rt_support_path, set_once, strip_raw_ident,
-    try_parse_crate_attr, unwrap_type_parens, validate_and_set_ts, validate_ts_import,
-    where_clause_with_predicate, CfgAtom, ExtendsAttrSyntax, OpaqueTsSpec, TsEmptyPolicy,
+    cfg_conjuncts, cfg_sets_contradict, check_existing_clone_copy, check_existing_repr,
+    emit_extends_impls, extract_cfg_attrs, parse_extends_arg, parse_rename_rule,
+    parse_required_str, parse_ts_attr, parse_ts_import_attr, push_extends_bases, reject_flag_value,
+    rt_support_path, set_once, strip_raw_ident, try_parse_crate_attr, unwrap_type_parens,
+    validate_and_set_ts, validate_ts_import, where_clause_with_predicate, CfgAtom,
+    ExtendsAttrSyntax, ExtendsFromStyle, OpaqueTsSpec, TsEmptyPolicy,
 };
-use crate::{inline_marker, is_js_name, marker, opaque, JsAttr, RootOverride, ValidatedShape};
+use crate::{inline_marker, is_js_name, marker, JsAttr, RootOverride, ValidatedShape};
 
 const TYPE_EXTENDS_SYNTAX: ExtendsAttrSyntax = ExtendsAttrSyntax {
     attr_name: "js",
@@ -887,8 +890,13 @@ pub(crate) fn expand_bindings(bindings: &Bindings) -> syn::Result<TokenStream> {
     Ok(out)
 }
 
-/// Expands one `pub type Foo;` / `pub type Signal<T>;` declaration by delegating to
-/// [`opaque::expand_opaque`] and emitting `Clone` / `Copy` without extraneous bounds on generics.
+/// Expands one `pub type Foo;` / `pub type Signal<T>;` declaration into a `#[repr(transparent)]`
+/// braced struct wrapping `HostHandle`, emitting `as_value` / `from_value_unchecked`, `extends`
+/// upcasts, `HostValue`, and `Clone` / `Copy` without extraneous bounds on generics.
+///
+/// Using a braced struct (rather than a tuple struct) places `#ident` solely in Rust's type
+/// namespace so lowercase JS types (e.g. `pub type foo;`) never collide (E0428) with a
+/// same-named free function (`pub fn foo();`) in the value namespace.
 fn expand_binding_type(
     binding_type: &BindingType,
     type_attr: &TypeAttr,
@@ -917,48 +925,64 @@ fn expand_binding_type(
         }
     }
 
+    let has_transparent = check_existing_repr(&binding_type.attrs, "#[js_opaque]")?;
+    let repr_attr = if has_transparent {
+        quote! {}
+    } else {
+        quote! { #[repr(transparent)] }
+    };
+
     let effective_crate = type_attr.crate_path.as_ref().or(block_crate_path);
     let rt = rt_support_path(effective_crate);
     let ident = &binding_type.ident;
+    let vis = &binding_type.visibility;
+    let generics = &binding_type.generics;
+    let (impl_generics, ty_generics, where_clause) = generics.split_for_impl();
+    let is_generic = !generics.params.is_empty();
+    let (has_clone, has_copy) = check_existing_clone_copy(kept_attrs.iter().copied());
 
     // Omitted `ts` (or explicit `ts = ""`) maps to a distinct branded opaque TypeScript type
     // (`__MIRES_TS_TYPE = ""`), matching standalone `#[js_opaque]` so emitted `.d.mts` files are
     // self-contained and pass `tsc --strict`. Ambient DOM/Web globals or imported TS types opt in
     // explicitly via `#[js(ts = "...")]` (and optional `ts_import = "..."`).
-    let mut opaque_parts = Vec::<TokenStream>::new();
-    if let OpaqueTsSpec::Explicit { ts, ts_import } = &type_attr.ts {
-        opaque_parts.push(quote! { ts = #ts });
-        if let Some(ts_import) = ts_import {
-            opaque_parts.push(quote! { ts_import = #ts_import });
-        }
-    }
-    if !type_attr.extends.is_empty() {
-        let bases = &type_attr.extends;
-        opaque_parts.push(quote! { extends(#(#bases),*) });
-    }
-    if let Some(path) = effective_crate {
-        opaque_parts.push(quote! { crate = #path });
-    }
-    let opaque_attr = quote! { #(#opaque_parts),* };
+    let ts_const_ident = Ident::new(OPAQUE_TS_CONST_NAME, Span::call_site());
+    let (ts_literal, ts_import_const) = match &type_attr.ts {
+        OpaqueTsSpec::Branded => ("", None),
+        OpaqueTsSpec::Explicit { ts, ts_import } => (
+            ts.as_str(),
+            ts_import.as_ref().map(|imp| {
+                let ts_import_const_ident =
+                    Ident::new(OPAQUE_TS_IMPORT_CONST_NAME, Span::call_site());
+                quote! {
+                    #[doc(hidden)]
+                    pub const #ts_import_const_ident: &'static str = #imp;
+                }
+            }),
+        ),
+    };
 
-    let vis = &binding_type.visibility;
-    let is_generic = !binding_type.generics.params.is_empty();
-    let (has_clone, has_copy) = check_existing_clone_copy(kept_attrs.iter().copied());
-
-    let struct_tokens = if is_generic {
+    let (struct_decl, from_value_init) = if is_generic {
         let phantom_tuple = match phantom_elems.as_slice() {
             [single] => quote! { (#single,) },
             many => quote! { (#(#many),*) },
         };
-        let generics = &binding_type.generics;
-        let where_clause = &binding_type.generics.where_clause;
-        quote! {
-            #(#kept_attrs)*
-            #vis struct #ident #generics (
-                #rt::HostHandle,
-                ::core::marker::PhantomData<fn() -> #phantom_tuple>,
-            ) #where_clause;
-        }
+        (
+            quote! {
+                #(#kept_attrs)*
+                #repr_attr
+                #vis struct #ident #generics #where_clause {
+                    #[allow(dead_code, reason = "opaque host handle lowered by backend")]
+                    handle: #rt::HostHandle,
+                    _marker: ::core::marker::PhantomData<fn() -> #phantom_tuple>,
+                }
+            },
+            quote! {
+                Self {
+                    handle: #rt::HostHandle::from_value(value),
+                    _marker: ::core::marker::PhantomData,
+                }
+            },
+        )
     } else {
         let derive_attr = match (has_clone, has_copy) {
             (true, true) => quote! {},
@@ -966,17 +990,83 @@ fn expand_binding_type(
             (false, true) => quote! { #[derive(::core::clone::Clone)] },
             (false, false) => quote! { #[derive(::core::clone::Clone, ::core::marker::Copy)] },
         };
-        quote! {
-            #(#kept_attrs)*
-            #derive_attr
-            #vis struct #ident(#rt::HostHandle);
+        (
+            quote! {
+                #(#kept_attrs)*
+                #repr_attr
+                #derive_attr
+                #vis struct #ident {
+                    #[allow(dead_code, reason = "opaque host handle lowered by backend")]
+                    handle: #rt::HostHandle,
+                }
+            },
+            quote! {
+                Self {
+                    handle: #rt::HostHandle::from_value(value),
+                }
+            },
+        )
+    };
+
+    let extends_impls = emit_extends_impls(
+        ident,
+        generics,
+        &type_attr.extends,
+        "#[js_opaque]",
+        ExtendsFromStyle::Plain,
+        cfg_attrs,
+    )?;
+
+    let hv_where =
+        where_clause_with_predicate(where_clause, syn::parse_quote!(Self: ::core::marker::Copy));
+
+    let mut expanded = quote! {
+        #struct_decl
+
+        #(#cfg_attrs)*
+        impl #impl_generics #ident #ty_generics #where_clause {
+            #[doc(hidden)]
+            pub const #ts_const_ident: &'static str = #ts_literal;
+            #ts_import_const
+
+            /// Erases this opaque host handle to a [`JsValue`].
+            #[inline(always)]
+            #[must_use]
+            pub fn as_value(self) -> #rt::JsValue {
+                self.handle.as_value()
+            }
+
+            /// Wraps a [`JsValue`] as this opaque host handle without runtime type checks.
+            #[inline(always)]
+            #[must_use]
+            pub fn from_value_unchecked(value: #rt::JsValue) -> Self {
+                #from_value_init
+            }
+        }
+
+        #(#cfg_attrs)*
+        impl #impl_generics ::core::convert::From<#ident #ty_generics> for #rt::JsValue #where_clause {
+            #[inline(always)]
+            fn from(value: #ident #ty_generics) -> Self {
+                value.as_value()
+            }
+        }
+
+        #(#extends_impls)*
+
+        #(#cfg_attrs)*
+        impl #impl_generics #rt::HostSealed for #ident #ty_generics #hv_where {}
+
+        #(#cfg_attrs)*
+        impl #impl_generics #rt::HostValue for #ident #ty_generics #hv_where {
+            #[inline(always)]
+            fn accepts(_value: #rt::JsValue) -> bool {
+                true
+            }
         }
     };
 
-    let mut expanded = opaque::expand_opaque(opaque_attr, struct_tokens)?;
-
     if is_generic {
-        let (impl_generics, ty_generics, where_clause) = binding_type.generics.split_for_impl();
         if !has_clone {
             let clone_where = if has_copy {
                 Some(where_clause_with_predicate(
@@ -1951,7 +2041,8 @@ mod tests {
             "{expanded}"
         );
         assert!(
-            expanded.contains("pub struct Chart (:: mires :: __export :: HostHandle) ;"),
+            expanded.contains("pub struct Chart {")
+                && expanded.contains("handle : :: mires :: __export :: HostHandle"),
             "{expanded}"
         );
         assert!(
@@ -2402,11 +2493,12 @@ mod tests {
         syn::parse_file(&expanded).expect("generic expansion parses as valid Rust");
         assert_no_unsafe_outside_link_section(&expanded);
 
-        // Generic Signal<T> uses PhantomData<fn() -> (T,)> and manual Clone/Copy (no T: Copy).
+        // Generic Signal<T> uses a braced struct with PhantomData<fn() -> (T,)> and manual Clone/Copy (no T: Copy).
         assert!(
-            expanded.contains(
-                "pub struct Signal < T > (crate :: __export :: HostHandle , :: core :: marker :: PhantomData < fn () -> (T ,) > ,) ;"
-            ),
+            expanded.contains("pub struct Signal < T > {")
+                && expanded.contains("handle : crate :: __export :: HostHandle")
+                && expanded
+                    .contains("_marker : :: core :: marker :: PhantomData < fn () -> (T ,) >"),
             "{expanded}"
         );
         assert!(
@@ -2437,9 +2529,10 @@ mod tests {
             "{expanded}"
         );
         assert!(
-            expanded.contains(
-                "pub struct BrandedHandle < A , B > (mires_js :: __export :: HostHandle , :: core :: marker :: PhantomData < fn () -> (A , B) > ,) where A : 'static ;"
-            ),
+            expanded.contains("pub struct BrandedHandle < A , B > where A : 'static {")
+                && expanded.contains("handle : mires_js :: __export :: HostHandle")
+                && expanded
+                    .contains("_marker : :: core :: marker :: PhantomData < fn () -> (A , B) >"),
             "{expanded}"
         );
 
@@ -3032,5 +3125,53 @@ mod tests {
         assert_eq!(descriptors[0].1.name, "ClientA.extra");
         assert_eq!(descriptors[1].1.module(), Some("mod-b"));
         assert_eq!(descriptors[1].1.name, "ClientB.fallback");
+    }
+
+    #[test]
+    fn lowercase_opaque_type_uses_braced_struct_avoiding_value_namespace_collision() {
+        let expanded = expand_str(
+            r#"
+            module = "schema-lib";
+
+            pub type string;
+
+            #[js(call = "string")]
+            pub fn string() -> string;
+
+            pub type schema<T>;
+
+            #[js(call = "schema")]
+            pub fn schema<T>() -> schema<T>;
+            "#,
+        )
+        .expect("lowercase opaque type alongside same-named free fn expands cleanly");
+
+        let file = syn::parse_file(&expanded).expect("valid Rust");
+        assert_no_unsafe_outside_link_section(&expanded);
+
+        // Both opaque structs must use braced named fields (type namespace only, never value
+        // namespace) so `pub fn string()` / `pub fn schema()` never trigger E0428.
+        let mut saw_string_struct = false;
+        let mut saw_schema_struct = false;
+        for item in &file.items {
+            if let syn::Item::Struct(s) = item {
+                if s.ident == "string" {
+                    assert!(
+                        matches!(s.fields, syn::Fields::Named(_)),
+                        "expected braced struct for `string`, got: {}",
+                        quote!(#s)
+                    );
+                    saw_string_struct = true;
+                } else if s.ident == "schema" {
+                    assert!(
+                        matches!(s.fields, syn::Fields::Named(_)),
+                        "expected braced struct for `schema`, got: {}",
+                        quote!(#s)
+                    );
+                    saw_schema_struct = true;
+                }
+            }
+        }
+        assert!(saw_string_struct && saw_schema_struct, "{expanded}");
     }
 }

@@ -39,8 +39,9 @@ pub fn ssr_bailout() -> ! {
     crate::ssr::bailout_to_react_ssr()
 }
 pub use crate::element::{
-    IntoJsNum, IntoOptionalJsNum, IntoOptionalNumOrStr, IntoOptionalPropInto, IntoOptionalString,
-    NumOrStr, RestProps,
+    IntoExternJsProp, IntoExternOptionalProp, IntoJsNum, IntoOptionalExternJsProp,
+    IntoOptionalJsNum, IntoOptionalNumOrStr, IntoOptionalPropInto, IntoOptionalString, NumOrStr,
+    RestProps,
 };
 pub use crate::{
     Component, Element, IntoEventHandler, IntoKey, IntoPropValue, IntoReactNode, ReactNode,
@@ -53,7 +54,18 @@ mires::js_bindings! {
     pub(crate) fn symbol_for(key: &str) -> mires::JsValue;
 
     #[js(call = "Object.assign", global)]
-    fn js_object_assign(target: mires::JsValue, source: mires::JsValue) -> mires::JsValue;
+    fn js_object_assign(target: mires::JsValue, source: mires::JsValue);
+}
+
+#[cfg(all(mires, debug_assertions))]
+mires::js_bindings! {
+    #[js(method = "call")]
+    fn js_call2_str(
+        func: mires::JsValue,
+        this_arg: mires::JsValue,
+        a0: mires::JsValue,
+        a1: &str,
+    );
 }
 
 #[cfg(all(mires, feature = "ssr"))]
@@ -111,7 +123,7 @@ fn coerce_element_key(key: mires::JsValue) -> mires::JsValue {
 
 #[cfg(all(mires, not(debug_assertions)))]
 mod jsx_impl {
-    use super::{coerce_element_key, symbol_for, Element};
+    use super::{coerce_element_key, has_own_prop, symbol_for, Element};
     use crate::element::raw_fragment;
 
     #[inline(always)]
@@ -172,6 +184,34 @@ mod jsx_impl {
     }
 
     #[inline(always)]
+    fn extract_own_ref(props: mires::JsObject) -> mires::JsValue {
+        let props_val = props.as_value();
+        if has_own_prop(props_val, "ref") {
+            let prop_ref = mires::js_prop_get(props_val, "ref");
+            if !prop_ref.is_undefined() {
+                return prop_ref;
+            }
+        }
+        mires::JsValue::null()
+    }
+
+    #[inline(always)]
+    pub(super) fn jsx_type_with_ref(el_type: mires::JsValue, props: mires::JsObject) -> Element {
+        let el_ref = extract_own_ref(props);
+        direct_element_with_ref(el_type, props, mires::JsValue::null(), el_ref)
+    }
+
+    #[inline(always)]
+    pub(super) fn jsx_type_with_ref_keyed(
+        el_type: mires::JsValue,
+        props: mires::JsObject,
+        key: mires::JsValue,
+    ) -> Element {
+        let el_ref = extract_own_ref(props);
+        direct_element_with_ref(el_type, props, coerce_element_key(key), el_ref)
+    }
+
+    #[inline(always)]
     pub(super) fn jsx_tag(tag: &str, props: mires::JsObject) -> Element {
         jsx_type(mires::JsValue::erase(tag), props)
     }
@@ -223,8 +263,9 @@ mod jsx_impl {
     use super::Element;
     pub(super) use crate::element::{
         raw_fragment as fragment_type, raw_jsx_tag as jsx_tag, raw_jsx_tag_keyed as jsx_tag_keyed,
-        raw_jsx_type as jsx_type, raw_jsx_type_keyed as jsx_type_keyed, raw_jsxs_tag as jsxs_tag,
-        raw_jsxs_tag_keyed as jsxs_tag_keyed, raw_jsxs_type as jsxs_type,
+        raw_jsx_type as jsx_type, raw_jsx_type as jsx_type_with_ref,
+        raw_jsx_type_keyed as jsx_type_keyed, raw_jsx_type_keyed as jsx_type_with_ref_keyed,
+        raw_jsxs_tag as jsxs_tag, raw_jsxs_tag_keyed as jsxs_tag_keyed, raw_jsxs_type as jsxs_type,
         raw_jsxs_type_keyed as jsxs_type_keyed,
     };
 
@@ -334,7 +375,7 @@ pub fn props_set_style<S: IntoStyle>(props: &mires::JsObject, value: S) {
 pub fn props_assign(target: &mires::JsObject, source: impl Into<mires::JsValue>) {
     let src = source.into();
     if !src.is_null() && !src.is_undefined() {
-        let _ = js_object_assign(target.as_value(), src);
+        js_object_assign(target.as_value(), src);
     }
 }
 
@@ -521,17 +562,86 @@ mires::js_bindings! {
     fn js_reflect_get_val(target: mires::JsValue, key: mires::JsValue) -> mires::JsValue;
 
     #[js(call = "Reflect.set", global)]
-    fn js_reflect_set_val(
-        target: mires::JsValue,
-        key: mires::JsValue,
-        value: mires::JsValue,
-    ) -> bool;
+    fn js_reflect_set_val(target: mires::JsValue, key: mires::JsValue, value: mires::JsValue);
+
+    #[js(call = "Object.prototype.hasOwnProperty.call", global)]
+    fn js_has_own_prop(target: mires::JsValue, key: &str) -> bool;
+
+    #[js(method = "call")]
+    fn js_call2_val(
+        func: mires::JsValue,
+        this_arg: mires::JsValue,
+        a0: mires::JsValue,
+        a1: mires::JsValue,
+    );
+}
+
+/// Returns whether `key` is an own property on `obj` (`Object.prototype.hasOwnProperty.call`,
+/// ES3+/ES2018-safe), returning `false` when `obj` is `null` or `undefined`.
+#[cfg(mires)]
+#[inline(always)]
+pub(crate) fn has_own_prop(obj: mires::JsValue, key: &str) -> bool {
+    !obj.is_null() && !obj.is_undefined() && js_has_own_prop(obj, key)
+}
+
+#[cfg(mires)]
+#[inline(always)]
+fn copy_own_props_fn() -> mires::JsValue {
+    mires::js_once(|| {
+        mires::js!(
+            r#"(() => {
+  const hasOwn = Object.prototype.hasOwnProperty;
+  return (target, source) => {
+    for (const k in source) {
+      if (hasOwn.call(source, k) && k !== "__proto__") {
+        target[k] = source[k];
+      }
+    }
+  };
+})()"#
+        )
+    })
+}
+
+#[cfg(mires)]
+#[inline(always)]
+fn copy_own_props_skip_p_fn() -> mires::JsValue {
+    mires::js_once(|| {
+        mires::js!(
+            r#"(() => {
+  const hasOwn = Object.prototype.hasOwnProperty;
+  return (target, source) => {
+    for (const k in source) {
+      if (hasOwn.call(source, k) && k !== "__proto__" && k !== "__p") {
+        target[k] = source[k];
+      }
+    }
+  };
+})()"#
+        )
+    })
+}
+
+/// Copies all own enumerable string properties of `source` onto `target` in a single pass without
+/// allocating an intermediate key array and skipping `"__proto__"` to prevent prototype mutation.
+#[cfg(mires)]
+#[inline(always)]
+pub(crate) fn copy_own_props_safe(target: &mires::JsObject, source: mires::JsValue) {
+    if !source.is_null() && !source.is_undefined() && source.is_object() {
+        js_call2_val(
+            copy_own_props_fn(),
+            mires::JsValue::undefined(),
+            target.as_value(),
+            source,
+        );
+    }
 }
 
 /// Extracts all own enumerable string properties from `raw` except those listed in `excluded`
 /// (and `"__proto__"`) into a fresh [`RestProps`] object.
 ///
-/// Returns an empty [`RestProps`] when `raw` is `null`, `undefined`, or not an object. Kept
+/// Returns an empty [`RestProps`] when `raw` is `null`, `undefined`, not an object, has no own
+/// enumerable keys, or has only the single excluded key (O(1) fast path for `&["__p"]`). Kept
 /// `#[inline(never)]` so the enclosing React component body stays straight-line for SSA
 /// memoization.
 #[inline(never)]
@@ -539,14 +649,25 @@ mires::js_bindings! {
 pub fn extract_rest_props(raw: mires::JsValue, excluded: &[&str]) -> RestProps {
     #[cfg(mires)]
     {
-        let out = mires::js_obj0();
         if raw.is_null() || raw.is_undefined() || !raw.is_object() {
-            return RestProps::from_object(out);
+            return RestProps::from_object(mires::js_obj0());
         }
         let keys = mires::JsObject::from_value_unchecked(raw).keys();
+        let len = keys.len();
+        if len == 0 {
+            return RestProps::from_object(mires::js_obj0());
+        }
+        if len == 1
+            && excluded.len() == 1
+            && keys
+                .get(0)
+                .strictly_equals(mires::JsValue::erase(excluded[0]))
+        {
+            return RestProps::from_object(mires::js_obj0());
+        }
+        let out = mires::js_obj0();
         let out_val = out.as_value();
         let proto_key = mires::JsValue::erase("__proto__");
-        let len = keys.len();
         let mut i = 0;
         while i < len {
             let key = keys.get(i);
@@ -560,7 +681,7 @@ pub fn extract_rest_props(raw: mires::JsValue, excluded: &[&str]) -> RestProps {
                 }
                 if !skip {
                     let val = js_reflect_get_val(raw, key);
-                    let _ = js_reflect_set_val(out_val, key, val);
+                    js_reflect_set_val(out_val, key, val);
                 }
             }
             i += 1;
@@ -1015,6 +1136,26 @@ pub fn jsx_type_keyed(
     jsx_impl::jsx_type_keyed(element_type, props, key)
 }
 
+/// Creates an unkeyed React element for an arbitrary dynamic element type while preserving
+/// `props.ref` onto `element.ref` in release builds for React 18 / 19 compatibility.
+#[inline(always)]
+#[must_use]
+pub fn jsx_type_with_ref_unkeyed(element_type: mires::JsValue, props: mires::JsObject) -> Element {
+    jsx_impl::jsx_type_with_ref(element_type, props)
+}
+
+/// Creates a keyed React element for an arbitrary dynamic element type while preserving
+/// `props.ref` onto `element.ref` in release builds for React 18 / 19 compatibility.
+#[inline(always)]
+#[must_use]
+pub fn jsx_type_with_ref_keyed(
+    element_type: mires::JsValue,
+    props: mires::JsObject,
+    key: mires::JsValue,
+) -> Element {
+    jsx_impl::jsx_type_with_ref_keyed(element_type, props, key)
+}
+
 /// Creates an unkeyed multi-child React element for an arbitrary dynamic element type (`jsxs`),
 /// marking static sibling children as validated in React dev mode.
 #[inline(always)]
@@ -1078,6 +1219,26 @@ pub fn jsx_component_keyed<P>(
     key: mires::JsValue,
 ) -> Element {
     jsx_impl::jsx_type_keyed(comp.as_value(), props, key)
+}
+
+/// Creates an unkeyed React element for a typed [`Component`] with hoisted [`RestProps`],
+/// preserving `props.ref` onto `element.ref` in release builds for React 18 / 19 compatibility.
+#[inline(always)]
+#[must_use]
+pub fn jsx_component_with_ref_unkeyed<P>(comp: Component<P>, props: mires::JsObject) -> Element {
+    jsx_impl::jsx_type_with_ref(comp.as_value(), props)
+}
+
+/// Creates a keyed React element for a typed [`Component`] with hoisted [`RestProps`],
+/// preserving `props.ref` onto `element.ref` in release builds for React 18 / 19 compatibility.
+#[inline(always)]
+#[must_use]
+pub fn jsx_component_with_ref_keyed<P>(
+    comp: Component<P>,
+    props: mires::JsObject,
+    key: mires::JsValue,
+) -> Element {
+    jsx_impl::jsx_type_with_ref_keyed(comp.as_value(), props, key)
 }
 
 /// Creates an unkeyed multi-child React element for a typed [`Component`].
@@ -1147,16 +1308,154 @@ pub fn pack_rust_props<P: 'static>(props: P) -> mires::JsObject {
     }
 }
 
-/// Unpacks Rust component props from `{ __p: props }` and borrows them immutably for the duration
-/// of `f` without `HostBox` or `Expr::Raw`.
+/// Converts a static string literal child into a custom `#[prop(into)] children: T` type via
+/// `From<ReactNode>` without requiring `From<&str>` on `T` and without forcing a `From<ReactNode>`
+/// bound on unrelated `#[prop(into)]` components unless string-literal children are passed.
+pub trait IntoLitReactChild<T> {
+    fn into_lit_react_child(self) -> T;
+}
+
+impl<T: From<ReactNode>> IntoLitReactChild<T> for &'static str {
+    #[inline(always)]
+    fn into_lit_react_child(self) -> T {
+        T::from(ReactNode::text(self))
+    }
+}
+
+/// Compile-time HTML-escaped SSR counterpart to [`IntoLitReactChild`].
+#[cfg(feature = "ssr")]
+pub trait IntoSsrLitReactChild<T> {
+    fn into_ssr_lit_react_child(self) -> T;
+}
+
+#[cfg(feature = "ssr")]
+impl<T: From<ReactNode>> IntoSsrLitReactChild<T> for &'static str {
+    #[inline(always)]
+    fn into_ssr_lit_react_child(self) -> T {
+        T::from(crate::ssr::ssr_html_node(crate::ssr::ssr_html_from_str(
+            self,
+        )))
+    }
+}
+
+/// Packs declared Rust component props alongside hoisted [`RestProps`] onto the top-level React
+/// element props object so Radix `Slot` (`asChild`) and `React.cloneElement` can inspect and merge
+/// caller HTML/event/ref props natively while preserving `__p`.
+///
+/// - Fast path when `rest` is `None`: allocates `{ __p: props }` (or `{}` for ZST).
+/// - When `rest` is `Some`: allocates `{ __p: props }` (or `{}` for ZST) once and copies own
+///   enumerable properties in a single pass without allocating a key array, skipping `"__proto__"`
+///   and `"__p"`.
 #[inline(always)]
-pub fn unpack_rust_props<P: 'static, R>(raw: mires::JsValue, mut f: impl FnMut(&P) -> R) -> R {
+#[must_use]
+pub fn pack_rust_props_with_rest<P: 'static>(props: P, rest: Option<RestProps>) -> mires::JsObject {
+    match rest {
+        None => pack_rust_props(props),
+        Some(rest) => pack_rust_props_with_rest_some(props, rest),
+    }
+}
+
+/// Packs declared Rust component props alongside a present [`RestProps`] bag in a single pass
+/// (1 object allocation, 0 array allocations, skipping `"__proto__"` and `"__p"`).
+#[inline]
+#[must_use]
+pub fn pack_rust_props_with_rest_some<P: 'static>(props: P, rest: RestProps) -> mires::JsObject {
+    let out = pack_rust_props(props);
+    #[cfg(mires)]
+    {
+        let raw = rest.as_value();
+        if !raw.is_null() && !raw.is_undefined() && raw.is_object() {
+            js_call2_val(
+                copy_own_props_skip_p_fn(),
+                mires::JsValue::undefined(),
+                out.as_value(),
+                raw,
+            );
+        }
+    }
+    #[cfg(not(mires))]
+    {
+        let _ = rest;
+    }
+    out
+}
+
+#[cfg(all(mires, debug_assertions))]
+#[cold]
+#[inline(never)]
+fn warn_dropped_props_dev_impl(raw: mires::JsValue, component: &'static str) {
+    if raw.is_null() || raw.is_undefined() || !raw.is_object() {
+        return;
+    }
+    let warn_fn = mires::js_once(|| {
+        mires::js!(
+            r#"(() => {
+  const seen = new Set();
+  return (raw, name) => {
+    const keys = Object.keys(raw);
+    if (keys.length === 0 || (keys.length === 1 && keys[0] === "__p")) return;
+    const extra = [];
+    for (let i = 0; i < keys.length; i++) {
+      if (keys[i] !== "__p") extra.push(keys[i]);
+    }
+    if (extra.length === 0) return;
+    extra.sort();
+    const joined = extra.join(", ");
+    const dedupeKey = name + "\0" + joined;
+    if (seen.has(dedupeKey)) return;
+    seen.add(dedupeKey);
+    if (typeof console !== "undefined" && typeof console.warn === "function") {
+      console.warn(
+        "[mires-react] Component <" + name + " /> received unexpected props (" + joined + ") that will be dropped (for example from Radix `asChild` or `React.cloneElement`). Add a `#[props(html)] rest: RestProps` or `#[prop(rest)] rest: RestProps` parameter and spread `{...rest}` onto the inner element to forward them."
+      );
+    }
+  };
+})()"#
+        )
+    });
+    js_call2_str(warn_fn, mires::JsValue::undefined(), raw, component);
+}
+
+/// Dev-mode guard for non-[`RestProps`] components: warns once per `(component, dropped_keys)`
+/// when `raw` carries own enumerable properties other than `"__p"` (e.g. props injected by Radix
+/// `asChild` or `React.cloneElement` that would otherwise be silently dropped).
+///
+/// Compiles to a zero-cost no-op outside `#[cfg(all(mires, debug_assertions))]`.
+#[inline(always)]
+pub fn warn_dropped_props_dev(raw: mires::JsValue, component: &'static str) {
+    #[cfg(all(mires, debug_assertions))]
+    warn_dropped_props_dev_impl(raw, component);
+    #[cfg(not(all(mires, debug_assertions)))]
+    let _ = (raw, component);
+}
+
+/// Unpacks declared Rust component props from `{ __p: props }` without checking for extra keys on
+/// `raw` (used by [`RestProps`] components where top-level keys are forwarded via
+/// [`extract_rest_props`]).
+#[inline(always)]
+pub fn unpack_rust_props_declared<P: 'static, R>(
+    raw: mires::JsValue,
+    f: impl FnOnce(&P) -> R,
+) -> R {
     let val: core::mem::ManuallyDrop<P> = if core::mem::size_of::<P>() == 0 {
         mires::opaque_from_js(mires::JsValue::undefined())
     } else {
         mires::opaque_from_js(mires::js_prop_get(raw, "__p"))
     };
     f(&val)
+}
+
+/// Unpacks Rust component props from `{ __p: props }` and borrows them immutably for the duration
+/// of `f` without `HostBox` or `Expr::Raw`, warning in debug `mires` builds if unexpected extra
+/// props are present on `raw`.
+#[inline(always)]
+pub fn unpack_rust_props<P: 'static, R>(
+    raw: mires::JsValue,
+    component: &'static str,
+    f: impl FnOnce(&P) -> R,
+) -> R {
+    warn_dropped_props_dev(raw, component);
+    unpack_rust_props_declared(raw, f)
 }
 
 /// Attaches `displayName` and registers a React component function with React Fast Refresh when
@@ -1288,10 +1587,20 @@ mod tests {
 
     #[test]
     fn named_export_prop_helpers_type_check_on_host() {
-        fn check_types(raw: mires::JsValue) {
+        fn check_types(raw: mires::JsValue, comp: Component<i32>) {
             assert_props_object_named(raw, "GreetingCard");
             let _: i32 = export_decode_prop_named::<i32>(raw, "GreetingCard", "count");
+            warn_dropped_props_dev(raw, "GreetingCard");
+            let packed = pack_rust_props_with_rest(1_i32, Some(RestProps::new()));
+            let packed_some = pack_rust_props_with_rest_some(1_i32, RestProps::new());
+            let _ = jsx_component_with_ref_unkeyed(comp, packed);
+            let _ = jsx_component_with_ref_keyed(comp, packed_some, raw);
+            let _ = jsx_type_with_ref_unkeyed(raw, packed);
+            let _ = jsx_type_with_ref_keyed(raw, packed, raw);
+            let _: i32 = unpack_rust_props_declared::<i32, i32>(raw, |v| *v);
+            let _: i32 = unpack_rust_props::<i32, i32>(raw, "GreetingCard", |v| *v);
         }
-        let _keep: fn(mires::JsValue) = check_types;
+        let _keep: fn(mires::JsValue, Component<i32>) = check_types;
+        warn_dropped_props_dev(mires::HostHandle::__host_stub(0).as_value(), "GreetingCard");
     }
 }

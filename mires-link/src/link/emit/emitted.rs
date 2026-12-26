@@ -9,6 +9,18 @@ use mires_jsast::artifact::Artifact;
 
 use crate::item::{ItemKind, ItemMap, JsName, LinkItem, Linkage};
 
+/// Explicit named re-exports emitted on a mixed RSC primary barrel pointing at its synthesized
+/// client boundary chunk (never `export *`).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(in super::super) struct ClientReexport {
+    /// Relative sibling specifier, e.g. `"./my_crate.client.mjs"`.
+    pub(in super::super) specifier: String,
+    /// Sorted public named exports to re-export explicitly (`export { A, B } from "...";`).
+    pub(in super::super) named: BTreeSet<String>,
+    /// Whether to emit `export { default } from "...";`.
+    pub(in super::super) default: bool,
+}
+
 /// Where a printed [`Unit`] is written.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(in super::super) enum UnitDest {
@@ -16,6 +28,16 @@ pub(in super::super) enum UnitDest {
     Stdout,
     /// Entry unit written to a file on disk (emits public exports, classes, and `.d.ts` sidecars).
     File(PathBuf),
+    /// Mixed RSC primary barrel written to a file on disk: emits public exports, classes,
+    /// explicit named re-exports from its synthesized client boundary chunk, and unified `.d.ts`.
+    RscBarrelFile {
+        path: PathBuf,
+        client_reexport: ClientReexport,
+    },
+    /// Synthesized RSC client boundary chunk written to a file on disk: emits `"use client";\n`,
+    /// public exports, and classes, omitting a separate `.d.ts` sidecar because the primary barrel
+    /// owns the unified declaration file.
+    ClientBoundaryFile(PathBuf),
     /// Shared internal chunk written to a file on disk: emits only cross-chunk `unit.exports`
     /// bindings, never public `#[js_export]` clauses, synthesized classes, or public `.d.ts` files.
     SharedFile(PathBuf),
@@ -32,12 +54,37 @@ impl UnitDest {
     pub(in super::super) fn path(&self) -> Option<&Path> {
         match self {
             Self::Stdout => None,
-            Self::File(path) | Self::SharedFile(path) => Some(path.as_path()),
+            Self::File(path)
+            | Self::RscBarrelFile { path, .. }
+            | Self::ClientBoundaryFile(path)
+            | Self::SharedFile(path) => Some(path.as_path()),
         }
     }
 
     pub(in super::super) const fn emits_public_exports(&self) -> bool {
         !matches!(self, Self::SharedFile(_))
+    }
+
+    pub(in super::super) const fn emits_dts(&self) -> bool {
+        matches!(self, Self::File(_) | Self::RscBarrelFile { .. })
+    }
+
+    pub(in super::super) const fn leading_directive(&self) -> Option<&'static str> {
+        match self {
+            Self::ClientBoundaryFile(_) => Some("\"use client\";\n"),
+            Self::Stdout | Self::File(_) | Self::RscBarrelFile { .. } | Self::SharedFile(_) => None,
+        }
+    }
+
+    pub(in super::super) const fn client_reexport(&self) -> Option<&ClientReexport> {
+        match self {
+            Self::RscBarrelFile {
+                client_reexport, ..
+            } => Some(client_reexport),
+            Self::Stdout | Self::File(_) | Self::ClientBoundaryFile(_) | Self::SharedFile(_) => {
+                None
+            }
+        }
     }
 }
 

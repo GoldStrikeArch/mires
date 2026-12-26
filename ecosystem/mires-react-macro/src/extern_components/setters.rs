@@ -5,7 +5,10 @@ use quote::{format_ident, quote};
 use syn::spanned::Spanned;
 use syn::{GenericArgument, Ident, Lifetime, PathArguments, Type};
 
-use crate::props_common::{strip_raw_ident, unwrap_type_group, ParamSlot, PropShape};
+use crate::props_common::{
+    is_owned_string_type, is_react_node_type, strip_raw_ident, unwrap_type_group, ParamSlot,
+    PropShape,
+};
 
 use super::emit::ExternBuilderLayout;
 
@@ -284,6 +287,23 @@ fn emit_required_prop_methods(
             quote! { self.#field_ident(__mires_value) },
             "generated external component required NumOrStr literal prop setter",
         )
+    } else if is_js_value_type(ty) {
+        (
+            quote! { <__MiresM, __MiresV: ::mires_react::__private::IntoExternJsProp<__MiresM>> },
+            quote! { __MiresV },
+            quote! {},
+            quote! {
+                let __mires_val =
+                    ::mires_react::__private::IntoExternJsProp::into_extern_js_prop(
+                        __mires_value,
+                    );
+            },
+            "generated external component required JsValue prop setter",
+            quote! {},
+            quote! { &str },
+            quote! { self.#field_ident(__mires_value) },
+            "generated external component required JsValue string-literal prop setter",
+        )
     } else {
         let (lts, named_ty) = inject_elided_lifetimes(ty);
         let lt_params = if lts.is_empty() {
@@ -327,6 +347,56 @@ fn emit_required_prop_methods(
             #store_and_ret
         },
     });
+
+    #[cfg(feature = "ssr")]
+    let ssr_lit_children_method = if strip_raw_ident(field_ident) == "children" {
+        if is_react_node_type(ty) {
+            quote! {
+                #[doc(hidden)]
+                #[inline(always)]
+                #[allow(
+                    dead_code,
+                    non_snake_case,
+                    reason = "generated external component required SSR string-literal children setter"
+                )]
+                pub fn __mires_lit_children_ssr(
+                    self,
+                    _raw: &'static str,
+                    __mires_escaped_html: &'static str,
+                ) -> #ret_ty
+                #where_clause
+                {
+                    self.#field_ident(::mires_react::__private::ssr_html_node(
+                        ::mires_react::__private::ssr_html_from_str(__mires_escaped_html),
+                    ))
+                }
+            }
+        } else {
+            quote! {
+                #[doc(hidden)]
+                #[inline(always)]
+                #[allow(
+                    dead_code,
+                    non_snake_case,
+                    reason = "generated external component required SSR string-literal children setter"
+                )]
+                pub fn __mires_lit_children_ssr #lit_generics(
+                    self,
+                    __mires_raw: #lit_param_ty,
+                    _escaped_html: &'static str,
+                ) -> #ret_ty
+                #where_clause
+                {
+                    self.#lit_setter(__mires_raw)
+                }
+            }
+        }
+    } else {
+        quote! {}
+    };
+    #[cfg(not(feature = "ssr"))]
+    let ssr_lit_children_method = quote! {};
+
     let lit_method = emit_setter_method(SetterMethodSpec {
         method_ident: lit_setter,
         fn_generics: lit_generics,
@@ -341,6 +411,7 @@ fn emit_required_prop_methods(
     quote! {
         #main_method
         #lit_method
+        #ssr_lit_children_method
     }
 }
 
@@ -441,6 +512,7 @@ pub(super) enum OptionalSetterKind<'a> {
     OwnedString,
     JsNum,
     NumOrStr,
+    JsValue,
     Bool,
     Ref,
     Generic(&'a Type),
@@ -468,6 +540,8 @@ fn classify_optional_prop(inner_ty: &Type, has_generics: bool) -> OptionalSetter
         OptionalSetterKind::JsNum
     } else if is_num_or_str_type(inner_ty) {
         OptionalSetterKind::NumOrStr
+    } else if is_js_value_type(inner_ty) {
+        OptionalSetterKind::JsValue
     } else {
         OptionalSetterKind::Generic(inner_ty)
     }
@@ -601,13 +675,40 @@ pub(super) fn emit_optional_setter(
                 "generated external component optional NumOrStr literal prop setter",
             )),
         ),
+        OptionalSetterKind::JsValue => (
+            quote! {
+                <__MiresM, __MiresV: ::mires_react::__private::IntoOptionalExternJsProp<__MiresM>>
+            },
+            quote! { __MiresV },
+            quote! {},
+            target.emit_if_some(
+                quote! { __mires_val },
+                quote! {
+                    ::mires_react::__private::IntoOptionalExternJsProp::into_optional_extern_js_prop(
+                        __mires_value,
+                    )
+                },
+                quote! { __mires_val },
+            ),
+            "generated external component optional JsValue prop setter",
+            Some((
+                quote! {},
+                quote! { &str },
+                quote! { self.#field_ident(__mires_value) },
+                "generated external component optional JsValue string-literal prop setter",
+            )),
+        ),
         OptionalSetterKind::Bool => (
-            quote! { <__MiresV: ::core::convert::Into<::core::option::Option<bool>>> },
+            quote! { <__MiresV: ::mires_react::__private::IntoExternOptionalProp<bool>> },
             quote! { __MiresV },
             quote! {},
             target.emit_if_some(
                 quote! { __mires_b },
-                quote! { ::core::convert::Into::into(__mires_value) },
+                quote! {
+                    ::mires_react::__private::IntoExternOptionalProp::into_extern_optional_prop(
+                        __mires_value,
+                    )
+                },
                 quote! { ::mires_react::__private::mires::JsValue::erase(__mires_b) },
             ),
             "generated external component HTML/SVG mixin bool prop setter",
@@ -624,9 +725,9 @@ pub(super) fn emit_optional_setter(
         OptionalSetterKind::Generic(inner_ty) => {
             let (lts, named_inner) = inject_elided_lifetimes(inner_ty);
             let val_generics = if lts.is_empty() {
-                quote! { <__MiresV: ::core::convert::Into<::core::option::Option<#named_inner>>> }
+                quote! { <__MiresV: ::mires_react::__private::IntoExternOptionalProp<#named_inner>> }
             } else {
-                quote! { <#(#lts,)* __MiresV: ::core::convert::Into<::core::option::Option<#named_inner>>> }
+                quote! { <#(#lts,)* __MiresV: ::mires_react::__private::IntoExternOptionalProp<#named_inner>> }
             };
             let lit_generics = if lts.is_empty() {
                 quote! { <__MiresS: ::core::convert::Into<#named_inner>> }
@@ -639,7 +740,11 @@ pub(super) fn emit_optional_setter(
                 quote! {},
                 target.emit_if_some(
                     quote! { __mires_v },
-                    quote! { ::core::convert::Into::into(__mires_value) },
+                    quote! {
+                        ::mires_react::__private::IntoExternOptionalProp::into_extern_optional_prop(
+                            __mires_value,
+                        )
+                    },
                     quote! {{
                         let __mires_ep = __mires_v;
                         ::mires_react::__private::extern_prop_probe(&__mires_ep)
@@ -670,6 +775,17 @@ pub(super) fn emit_optional_setter(
         reason,
         body,
     });
+    #[cfg(feature = "ssr")]
+    let ssr_lit_children_method = emit_optional_ssr_lit_children(
+        field_ident,
+        lit_setter,
+        kind,
+        lit_spec.as_ref(),
+        &where_clause,
+    );
+    #[cfg(not(feature = "ssr"))]
+    let ssr_lit_children_method = quote! {};
+
     let lit_method = lit_spec.map(|(lit_gen, lit_param, lit_body, lit_reason)| {
         emit_setter_method(SetterMethodSpec {
             method_ident: lit_setter,
@@ -686,6 +802,63 @@ pub(super) fn emit_optional_setter(
     quote! {
         #main_method
         #lit_method
+        #ssr_lit_children_method
+    }
+}
+
+#[cfg(feature = "ssr")]
+fn emit_optional_ssr_lit_children(
+    field_ident: &Ident,
+    lit_setter: &Ident,
+    kind: &OptionalSetterKind<'_>,
+    lit_spec: Option<&(TokenStream, TokenStream, TokenStream, &'static str)>,
+    where_clause: &TokenStream,
+) -> TokenStream {
+    if strip_raw_ident(field_ident) != "children" {
+        return quote! {};
+    }
+    if matches!(kind, OptionalSetterKind::ReactNode) {
+        quote! {
+            #[doc(hidden)]
+            #[inline(always)]
+            #[allow(
+                dead_code,
+                non_snake_case,
+                reason = "generated external component optional SSR string-literal children setter"
+            )]
+            pub fn __mires_lit_children_ssr(
+                self,
+                _raw: &'static str,
+                __mires_escaped_html: &'static str,
+            ) -> Self
+            #where_clause
+            {
+                self.#field_ident(::mires_react::__private::ssr_html_node(
+                    ::mires_react::__private::ssr_html_from_str(__mires_escaped_html),
+                ))
+            }
+        }
+    } else if let Some((lit_gen, lit_param, _, _)) = lit_spec {
+        quote! {
+            #[doc(hidden)]
+            #[inline(always)]
+            #[allow(
+                dead_code,
+                non_snake_case,
+                reason = "generated external component optional SSR string-literal children setter"
+            )]
+            pub fn __mires_lit_children_ssr #lit_gen(
+                self,
+                __mires_raw: #lit_param,
+                _escaped_html: &'static str,
+            ) -> Self
+            #where_clause
+            {
+                self.#lit_setter(__mires_raw)
+            }
+        }
+    } else {
+        quote! {}
     }
 }
 
@@ -703,10 +876,6 @@ fn type_last_ident_matches(ty: &Type, target: &str) -> bool {
 
 pub(super) fn is_element_type(ty: &Type) -> bool {
     type_last_ident_matches(ty, "Element")
-}
-
-fn is_react_node_type(ty: &Type) -> bool {
-    type_last_ident_matches(ty, "ReactNode")
 }
 
 fn is_style_type(ty: &Type) -> bool {
@@ -748,7 +917,7 @@ fn is_num_or_str_type(ty: &Type) -> bool {
     type_last_ident_matches(ty, "NumOrStr")
 }
 
-fn is_owned_string_type(ty: &Type) -> bool {
+fn is_js_value_type(ty: &Type) -> bool {
     let Type::Path(tp) = unwrap_type_group(ty) else {
         return false;
     };
@@ -757,12 +926,12 @@ fn is_owned_string_type(ty: &Type) -> bool {
     }
     let segs: Vec<&syn::PathSegment> = tp.path.segments.iter().collect();
     match segs.as_slice() {
-        [s] => s.ident == "String" && s.arguments.is_empty(),
-        [a, b] => a.ident == "string" && b.ident == "String" && b.arguments.is_empty(),
+        [s] => s.ident == "JsValue" && s.arguments.is_empty(),
+        [a, b] => a.ident == "mires" && b.ident == "JsValue" && b.arguments.is_empty(),
         [a, b, c] => {
-            (a.ident == "std" || a.ident == "alloc")
-                && b.ident == "string"
-                && c.ident == "String"
+            a.ident == "mires"
+                && b.ident == "prelude"
+                && c.ident == "JsValue"
                 && c.arguments.is_empty()
         }
         _ => false,

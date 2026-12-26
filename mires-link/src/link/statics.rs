@@ -1697,6 +1697,7 @@ mod tests {
         evaluation_cycles(&dcx, &table, &eval_units, &owner, |at| match at {
             ChunkOwner::Entry(id) => format!("unit{}", id.index()),
             ChunkOwner::Shared => "unit_shared".to_owned(),
+            ChunkOwner::SharedReact => "unit_shared_react".to_owned(),
         });
         dcx.errors()
     }
@@ -1737,6 +1738,7 @@ mod tests {
         let label = |at: ChunkOwner| match at {
             ChunkOwner::Entry(id) => format!("chunk{}", id.index()),
             ChunkOwner::Shared => "shared".to_owned(),
+            ChunkOwner::SharedReact => "shared.react".to_owned(),
         };
         let together: BTreeMap<&JsName, ChunkOwner> = [(&a, shared), (&b, shared), (&c, entry0)]
             .into_iter()

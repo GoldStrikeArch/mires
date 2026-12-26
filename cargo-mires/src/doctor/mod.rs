@@ -17,7 +17,7 @@ use env_checks::{
     check_js_runtimes, check_pinned_nightly, check_stable_rust, check_sysroot_cache,
     check_toolchain_and_binaries,
 };
-use project::{check_project_health, locate_project_manifest, run_project_audit};
+use project::{check_project_health_with_options, locate_project_manifest, run_project_audit};
 
 /// Diagnostic severity for a single `cargo mires doctor` check.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
@@ -119,7 +119,7 @@ pub fn collect_doctor_report(opts: &DoctorCliOptions) -> DoctorReport {
     if opts.project {
         run_project_audit(opts, &mut checks);
     } else if let Some(manifest_path) = locate_project_manifest(opts.manifest_path.as_deref()) {
-        check_project_health(&manifest_path, &mut checks);
+        check_project_health_with_options(&manifest_path, opts, &mut checks);
     }
 
     DoctorReport::from_checks(checks)

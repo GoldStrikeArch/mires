@@ -1214,6 +1214,9 @@ pub fn collect_forwarded_env() -> BTreeMap<String, String> {
             env.insert(knob.name().to_owned(), value);
         }
     }
+    if let Some(val) = crate::env::read_rsc_split_raw() {
+        env.insert(crate::env::ENV_RSC_SPLIT.to_owned(), val);
+    }
     env
 }
 
@@ -1444,10 +1447,19 @@ impl DaemonProcessor {
             None
         };
 
+        let rsc_split = env
+            .get(crate::env::ENV_RSC_SPLIT)
+            .is_some_and(|raw| crate::env::parse_env_bool(raw) == Some(true));
         let _env_guard = ScopedEnvGuard::apply(env);
         let _strict_guard = crate::StrictZeroFailuresGuard::scoped(effective_strict);
-        let errors =
-            crate::link::run_with_caches(&manifest, test_main_sym.as_deref(), Some(&self.caches));
+        let errors = crate::link::run_with_options(
+            &manifest,
+            crate::link::LinkRunOptions {
+                test_main: test_main_sym.as_deref(),
+                caches: Some(&self.caches),
+                rsc_split,
+            },
+        );
 
         DaemonResponse::LinkResult {
             exit_code: u8::from(errors > 0),
@@ -1707,12 +1719,20 @@ pub fn try_run_manifest_via_daemon(socket_path: &Path, args: &ManifestCliArgs) -
         args.manifest.clone()
     };
 
+    let mut env = collect_forwarded_env();
+    if let Some(enabled) = args.rsc_split {
+        env.insert(
+            crate::env::ENV_RSC_SPLIT.to_owned(),
+            if enabled { "1" } else { "0" }.to_owned(),
+        );
+    }
+
     let request = DaemonRequest::RunManifest {
         manifest_path,
         cwd,
         test_main: args.test_main.clone(),
         assert_zero_witness_failures: args.assert_zero_witness_failures,
-        env: collect_forwarded_env(),
+        env,
     };
 
     match transport::send_link_request(socket_path, &request) {
@@ -2272,6 +2292,7 @@ mod tests {
             manifest: dir.join("missing.manifest"),
             test_main: None,
             assert_zero_witness_failures: None,
+            rsc_split: None,
         };
         assert_eq!(
             try_run_manifest_via_daemon(&sock, &dummy_args),
@@ -2335,6 +2356,7 @@ mod tests {
             manifest: manifest_path.clone(),
             test_main: None,
             assert_zero_witness_failures: None,
+            rsc_split: None,
         };
         let attempt = try_run_manifest_via_daemon(&sock, &cli_args);
         assert_eq!(
@@ -2385,6 +2407,7 @@ mod tests {
                     manifest: stdout_manifest_path,
                     test_main: None,
                     assert_zero_witness_failures: None,
+                    rsc_split: None,
                 }
             ),
             DaemonAttempt::Fallback
@@ -2485,5 +2508,115 @@ mod tests {
                 "sticky mismatch on {knob} must return FallbackRequired, got {resp:?}"
             );
         }
+    }
+
+    #[test]
+    fn daemon_processor_forwards_rsc_split_per_request_without_protocol_bump() {
+        let dir = temp_dir("rsc_split_daemon");
+        let obj_path = dir.join("mixed.o");
+        let out_path = dir.join("mixed.mjs");
+        let manifest_path = dir.join("mixed.manifest");
+
+        let react_imp = mires_object::item::JsItem {
+            name: JsName::new("$__ext_jsx".to_owned()),
+            kind: ItemKind::Import,
+            payload: mires_object::item::JsItemPayload::Synthesized(
+                mires_object::item::SynthesizedItem::ExternImport {
+                    exported_name: "jsx".to_owned(),
+                    module: "react/jsx-runtime".to_owned(),
+                },
+            ),
+            refs: std::collections::BTreeSet::new(),
+            zombies: Vec::new(),
+            linkage: Linkage::fixed(JsName::new("$__ext_jsx".to_owned())),
+            debug_path: "react/jsx-runtime".to_owned(),
+            dts: None,
+            allocator_provider: Default::default(),
+        };
+        let (mut jir_items, interns) = test_jir_i32_object_items(&[
+            TestJirFnSpec {
+                name: "computeTax",
+                kind: TestJirFnKind::Const(42),
+                linkage: Linkage::exported(JsName::new("computeTax".to_owned())),
+                debug_path: "mixed::compute_tax",
+                dts: None,
+            },
+            TestJirFnSpec {
+                name: "CounterPanel",
+                kind: TestJirFnKind::Const(7),
+                linkage: Linkage::exported(JsName::new("CounterPanel".to_owned())),
+                debug_path: "mixed::CounterPanel",
+                dts: None,
+            },
+        ]);
+        jir_items
+            .iter_mut()
+            .find(|it| it.name.as_str() == "CounterPanel")
+            .unwrap()
+            .refs
+            .insert(JsName::new("$__ext_jsx".to_owned()));
+        jir_items.insert(0, react_imp);
+
+        let obj_bytes = write_object(
+            &jir_items,
+            "mixed",
+            &ObjectIdentity::default(),
+            interns,
+            &BTreeMap::new(),
+        );
+        fs::write(&obj_path, obj_bytes).expect("write mixed.o");
+
+        let manifest = Manifest {
+            version: MANIFEST_VERSION,
+            opts: Opts::default()
+                .with_chunk_ext(crate::opts::ChunkExt::Mjs)
+                .with_runtime(RuntimeDelivery::None),
+            crate_name: "mixed".to_owned(),
+            crate_type: "cdylib".to_owned(),
+            output: Some(out_path.clone()),
+            rlibs: Vec::new(),
+            objects: vec![obj_path],
+            sources: Vec::new(),
+        };
+        fs::write(
+            &manifest_path,
+            postcard::to_allocvec(&manifest).expect("encode manifest"),
+        )
+        .expect("write manifest");
+
+        let processor = DaemonProcessor::new(Arc::new(LinkCaches::new()));
+        let mut env = processor.startup_sticky_env.clone();
+        env.insert(crate::env::ENV_RSC_SPLIT.to_owned(), "1".to_owned());
+
+        let (resp, should_shutdown) = processor.handle(DaemonRequest::RunManifest {
+            manifest_path,
+            cwd: None,
+            test_main: None,
+            assert_zero_witness_failures: None,
+            env,
+        });
+        assert!(!should_shutdown);
+        assert_eq!(
+            resp,
+            DaemonResponse::LinkResult {
+                exit_code: 0,
+                stderr: String::new(),
+                stdout: String::new(),
+            }
+        );
+
+        let barrel = fs::read_to_string(&out_path).expect("read barrel");
+        assert!(!barrel.starts_with("\"use client\""));
+        assert!(
+            barrel.contains("export { CounterPanel } from \"./mixed.client.mjs\";"),
+            "expected RSC re-export from daemon link:\n{barrel}"
+        );
+        let client = fs::read_to_string(dir.join("mixed.client.mjs")).expect("read client chunk");
+        assert!(
+            client.starts_with("\"use client\";\n"),
+            "expected use client directive on client chunk:\n{client}"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -841,6 +841,66 @@ fn parses_bindgen_bare_package_specifier() {
     assert_eq!(opts.output, Some(PathBuf::from("src/pkg.rs")));
     assert!(!opts.no_follow);
     assert_eq!(opts.target, BindgenTarget::Auto);
+    assert_eq!(opts.js_dir, None);
+
+    let Command::Bindgen(with_js_dir) =
+        parse_args(["cargo-mires", "bindgen", "marked", "--js-dir", "../web"]).unwrap()
+    else {
+        panic!("expected Bindgen command with --js-dir");
+    };
+    assert_eq!(with_js_dir.js_dir, Some(PathBuf::from("../web")));
+
+    let Command::Bindgen(sync_js_dir) =
+        parse_args(["cargo-mires", "bindgen", "--sync", "--js-dir=../shop ui"]).unwrap()
+    else {
+        panic!("expected Bindgen --sync with --js-dir");
+    };
+    assert!(sync_js_dir.sync);
+    assert_eq!(sync_js_dir.js_dir, Some(PathBuf::from("../shop ui")));
+    assert!(parse_args(["cargo-mires", "bindgen", "marked", "--js-dir"]).is_err());
+    assert!(parse_args(["cargo-mires", "bindgen", "marked", "--js-dir="]).is_err());
+    assert!(help_text(Some("bindgen")).contains("--js-dir <DIR>"));
+    assert!(help_text(Some("bindgen")).contains("--save"));
+
+    let Command::Bindgen(saved) = parse_args([
+        "cargo-mires",
+        "bindgen",
+        "src/bridge.tsx",
+        "--react",
+        "--strict",
+        "-o",
+        "src/bridge.rs",
+        "--save",
+    ])
+    .unwrap() else {
+        panic!("expected Bindgen command with --save");
+    };
+    assert!(saved.save);
+    assert!(saved.use_mires_react);
+    assert!(saved.strict);
+    assert_eq!(saved.output, Some(PathBuf::from("src/bridge.rs")));
+
+    assert!(parse_args(["cargo-mires", "bindgen", "src/bridge.tsx", "--save"]).is_err());
+    assert!(parse_args(["cargo-mires", "bindgen", "--sync", "--save"]).is_err());
+    assert!(parse_args([
+        "cargo-mires",
+        "bindgen",
+        "src/bridge.tsx",
+        "-o",
+        "src/bridge.rs",
+        "--check",
+        "--save"
+    ])
+    .is_err());
+    assert!(parse_args([
+        "cargo-mires",
+        "bindgen",
+        "src/bridge.tsx",
+        "-o",
+        "src/bridge.rs",
+        "--save=1"
+    ])
+    .is_err());
 }
 
 #[test]
@@ -1068,6 +1128,8 @@ fn parses_doctor_subcommand() {
             "--mires-root",
             "/opt/mires",
             "--manifest-path=app/Cargo.toml",
+            "--js-dir",
+            "../web",
             "--project",
             "-p",
             "demo",
@@ -1076,11 +1138,21 @@ fn parses_doctor_subcommand() {
         Command::Doctor(DoctorCliOptions {
             manifest_path: Some(PathBuf::from("app/Cargo.toml")),
             package: Some("demo".to_owned()),
+            js_dir: Some(PathBuf::from("../web")),
             mires_root: Some(PathBuf::from("/opt/mires")),
             project: true,
             json: true,
         })
     );
+    let Command::Doctor(doc_js_eq) =
+        parse_args(["cargo-mires", "doctor", "--js-dir=../frontend"]).unwrap()
+    else {
+        panic!("expected Doctor with --js-dir=");
+    };
+    assert_eq!(doc_js_eq.js_dir, Some(PathBuf::from("../frontend")));
+    assert!(parse_args(["cargo-mires", "doctor", "--js-dir"]).is_err());
+    assert!(parse_args(["cargo-mires", "doctor", "--js-dir="]).is_err());
+    assert!(help_text(Some("doctor")).contains("--js-dir <DIR>"));
     assert_eq!(
         parse_args(["cargo-mires", "doctor", "--help"]).unwrap(),
         Command::Help(Some("doctor".to_owned()))
@@ -1116,6 +1188,7 @@ fn rejects_build_only_flags_on_check_and_message_format_on_watch() {
         "--reexport",
         "--message-format",
         "--react-report",
+        "--verify",
     ] {
         let err = parse_args(["cargo-mires", "check", flag]).unwrap_err();
         assert_eq!(
@@ -1157,10 +1230,88 @@ fn rejects_build_only_flags_on_check_and_message_format_on_watch() {
     assert_eq!(checked.compile.panic, Some(PanicMode::Unwind));
     assert_eq!(checked.compile.cfgs, vec![CfgSpec::Flag("web".to_owned())]);
 
-    // Help text for `build` documents `--use-client` and `--no-boundary-checks`.
+    // Help text for `build` documents `--use-client`, `--no-boundary-checks`, and `--verify`.
     let build_help = help_text(Some("build"));
     assert!(build_help.contains("--use-client"), "{build_help}");
     assert!(build_help.contains("--no-boundary-checks"), "{build_help}");
+    assert!(build_help.contains("--verify"), "{build_help}");
+}
+
+#[test]
+fn parses_build_verify_and_pack_subcommand() {
+    let Command::Build(b) = parse_args(["cargo-mires", "build", "--npm", "--verify"]).unwrap()
+    else {
+        panic!("expected Build command");
+    };
+    assert_eq!(b.emit.npm, Some(true));
+    assert!(b.emit.verify);
+    assert!(parse_args(["cargo-mires", "build", "--verify=true"]).is_err());
+
+    let watch_verify_err = parse_args(["cargo-mires", "watch", "--verify"])
+        .unwrap_err()
+        .to_string();
+    assert_eq!(
+        watch_verify_err,
+        "option `--verify` is not supported by `watch` (use `cargo mires build`)"
+    );
+
+    // `cargo mires pack` defaults to `--release --npm`.
+    let Command::Pack(pack_default) = parse_args(["cargo-mires", "mires", "pack"]).unwrap() else {
+        panic!("expected Pack command");
+    };
+    assert_eq!(
+        pack_default.build.compile.profile,
+        Some(ProfileSelection::Release)
+    );
+    assert_eq!(pack_default.build.emit.npm, Some(true));
+    assert!(!pack_default.build.emit.verify);
+
+    // `cargo mires pack --verify` forwards build flags and enables tarball verification.
+    let Command::Pack(pack_full) = parse_args([
+        "cargo-mires",
+        "pack",
+        "--verify",
+        "--profile",
+        "release-size",
+        "--out-dir",
+        "dist/pkg",
+        "--use-client",
+        "-p",
+        "ui-kit",
+    ])
+    .unwrap() else {
+        panic!("expected Pack command");
+    };
+    assert!(pack_full.build.emit.verify);
+    assert_eq!(pack_full.build.emit.npm, Some(true));
+    assert_eq!(
+        pack_full.build.compile.profile,
+        Some(ProfileSelection::Explicit {
+            profile: Profile::ReleaseSize,
+            cargo_release: true,
+        })
+    );
+    assert_eq!(
+        pack_full.build.emit.out_dir,
+        Some(PathBuf::from("dist/pkg"))
+    );
+    assert_eq!(pack_full.build.emit.use_client, Some(true));
+    assert_eq!(pack_full.build.cargo.package.as_deref(), Some("ui-kit"));
+
+    // `--no-npm` is rejected on `pack`.
+    let no_npm_err = parse_args(["cargo-mires", "pack", "--no-npm"])
+        .unwrap_err()
+        .to_string();
+    assert!(no_npm_err.contains("--no-npm"), "{no_npm_err}");
+    assert!(parse_args(["cargo-mires", "pack", "--verify=1"]).is_err());
+
+    assert_eq!(
+        parse_args(["cargo-mires", "pack", "--help"]).unwrap(),
+        Command::Help(Some("pack".to_owned()))
+    );
+    let pack_help = help_text(Some("pack"));
+    assert!(pack_help.contains("--verify"), "{pack_help}");
+    assert!(help_text(None).contains("pack"), "{}", help_text(None));
 }
 
 #[test]
@@ -1260,8 +1411,66 @@ fn parses_boundary_checks_types_target_test_extras_bindgen_sync_and_add_bundlers
     assert!(parse_args(["cargo-mires", "add", "--vite", "--js-dir="]).is_err());
     assert!(parse_args(["cargo-mires", "add", "--vite", "--js-dir", ""]).is_err());
 
+    let Command::Add(add_init) = parse_args([
+        "cargo-mires",
+        "add",
+        "--init-rust",
+        "--name",
+        "my-ui",
+        "--example",
+        "--react",
+        "--vite",
+        "--dry-run",
+    ])
+    .unwrap() else {
+        panic!("expected Add with --init-rust");
+    };
+    assert!(add_init.path.as_os_str().is_empty());
+    assert_eq!(
+        add_init.init_rust,
+        Some(AddInitRustOptions {
+            name: Some("my-ui".to_owned()),
+            example: true,
+        })
+    );
+    assert!(add_init.react);
+    assert!(add_init.vite);
+    assert!(add_init.dry_run);
+
+    let Command::Add(add_init_dot) = parse_args([
+        "cargo-mires",
+        "add",
+        ".",
+        "--init-rust",
+        "--name=demo_pkg",
+        "--react",
+        "--nextjs",
+    ])
+    .unwrap() else {
+        panic!("expected Add . with --init-rust");
+    };
+    assert_eq!(add_init_dot.path, PathBuf::from("."));
+    assert_eq!(
+        add_init_dot.init_rust,
+        Some(AddInitRustOptions {
+            name: Some("demo_pkg".to_owned()),
+            example: false,
+        })
+    );
+    assert!(add_init_dot.nextjs);
+
+    assert!(parse_args(["cargo-mires", "add", "--name", "demo"]).is_err());
+    assert!(parse_args(["cargo-mires", "add", "--example"]).is_err());
+    assert!(parse_args(["cargo-mires", "add", "--init-rust=1"]).is_err());
+    assert!(parse_args(["cargo-mires", "add", "--init-rust", "--example=1"]).is_err());
+    assert!(parse_args(["cargo-mires", "add", "--init-rust", "--name="]).is_err());
+    assert!(parse_args(["cargo-mires", "add", ""]).is_err());
+
     let add_help = help_text(Some("add"));
     assert!(add_help.contains("--js-dir <DIR>"), "{add_help}");
+    assert!(add_help.contains("--init-rust"), "{add_help}");
+    assert!(add_help.contains("--name <PKG>"), "{add_help}");
+    assert!(add_help.contains("--example"), "{add_help}");
 
     let Command::Types(types_default) = parse_args(["cargo-mires", "types"]).unwrap() else {
         panic!("expected Types");

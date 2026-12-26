@@ -42,6 +42,7 @@ pub(super) struct FinalizeUnitContext<'a> {
     pub(super) starts: &'a [u32],
     pub(super) renames: &'a BTreeMap<String, String>,
     pub(super) extra_slices: &'a [&'a str],
+    pub(super) extra_dts_items: &'a [&'a EmittedItem],
     pub(super) non_inline_members: Option<BTreeSet<String>>,
     pub(super) synthesized_test_main: bool,
 }
@@ -241,6 +242,15 @@ fn build_program_metadata(
     if ctx.synthesized_test_main {
         exports.insert("main".to_owned());
     }
+    if let Some(reexport) = unit.dest.client_reexport() {
+        imports.insert(reexport.specifier.clone(), None);
+        for name in &reexport.named {
+            exports.insert(name.clone());
+        }
+        if reexport.default {
+            exports.insert("default".to_owned());
+        }
+    }
     let mut dynamic_imports = BTreeSet::new();
     let workers = crate::par::num_threads();
     if renamed_refs.len() > 256 && workers > 1 {
@@ -316,7 +326,11 @@ fn dts_path_for(program_path: &Path) -> PathBuf {
     }
 }
 
-fn prepare_declarations(path: &Path, unit: &Unit<'_>) -> Result<PreparedDeclarations, String> {
+fn prepare_declarations(
+    path: &Path,
+    unit: &Unit<'_>,
+    extra_dts_items: &[&EmittedItem],
+) -> Result<PreparedDeclarations, String> {
     let dts_path = dts_path_for(path);
     let file_name = ArtifactPath::from_file_name(&dts_path).map_err(|err| {
         format!(
@@ -324,8 +338,12 @@ fn prepare_declarations(path: &Path, unit: &Unit<'_>) -> Result<PreparedDeclarat
             dts_path.display()
         )
     })?;
-    let dts_entries: Vec<crate::dts::DtsEntry<'_>> =
-        unit.items.iter().map(|item| item.as_dts_entry()).collect();
+    let dts_entries: Vec<crate::dts::DtsEntry<'_>> = unit
+        .items
+        .iter()
+        .chain(extra_dts_items.iter())
+        .map(|item| item.as_dts_entry())
+        .collect();
     let contents = crate::dts::module_dts_entries(&unit.label, &dts_entries).into_bytes();
     Ok(PreparedDeclarations {
         dts_path,
@@ -382,7 +400,7 @@ pub(super) fn finalize_unit_outputs(
     mut ctx: FinalizeUnitContext<'_>,
 ) -> (BTreeMap<JsName, usize>, BTreeMap<String, Artifact>) {
     let want_item_bytes = opts.optimization_report().is_some();
-    let emit_dts = opts.dts() && unit.dest.emits_public_exports();
+    let emit_dts = opts.dts() && unit.dest.emits_dts();
     let Some(path) = unit.dest.path() else {
         let item_bytes = if want_item_bytes {
             build_item_bytes(renamed_refs)
@@ -406,7 +424,13 @@ pub(super) fn finalize_unit_outputs(
                         .map(|file| (file, Artifact::new(ArtifactKind::Program, text.as_bytes())))
                 });
                 let dts_handle = emit_dts.then(|| {
-                    scope.spawn(|| write_and_hash_declarations(prepare_declarations(path, unit)))
+                    scope.spawn(|| {
+                        write_and_hash_declarations(prepare_declarations(
+                            path,
+                            unit,
+                            ctx.extra_dts_items,
+                        ))
+                    })
                 });
                 let meta = build_program_metadata(opts, unit, renamed_refs, &ctx);
                 let item_bytes = if want_item_bytes {
@@ -425,8 +449,9 @@ pub(super) fn finalize_unit_outputs(
             } else {
                 BTreeMap::new()
             };
-            let dts_outcome =
-                emit_dts.then(|| write_and_hash_declarations(prepare_declarations(path, unit)));
+            let dts_outcome = emit_dts.then(|| {
+                write_and_hash_declarations(prepare_declarations(path, unit, ctx.extra_dts_items))
+            });
             let meta = build_program_metadata(opts, unit, renamed_refs, &ctx);
             let program_entry = program_file
                 .map(|file| (file, Artifact::new(ArtifactKind::Program, text.as_bytes())));
@@ -460,7 +485,7 @@ pub(super) fn finalize_unit_outputs(
                 BTreeMap::new()
             };
             let meta = build_program_metadata(opts, unit, renamed_refs, &ctx);
-            let dts_prep = emit_dts.then(|| prepare_declarations(path, unit));
+            let dts_prep = emit_dts.then(|| prepare_declarations(path, unit, ctx.extra_dts_items));
             let map_bytes = sm_handle.join().expect("source map worker panicked");
             (map_bytes, item_bytes, meta, dts_prep)
         })
@@ -474,7 +499,7 @@ pub(super) fn finalize_unit_outputs(
             BTreeMap::new()
         };
         let meta = build_program_metadata(opts, unit, renamed_refs, &ctx);
-        let dts_prep = emit_dts.then(|| prepare_declarations(path, unit));
+        let dts_prep = emit_dts.then(|| prepare_declarations(path, unit, ctx.extra_dts_items));
         (map_bytes, item_bytes, meta, dts_prep)
     };
 

@@ -12,7 +12,7 @@ use crate::ast::{
 };
 use crate::emit::collect_item_type_refs;
 use crate::parser::ParsedDtsFile;
-use crate::{infer_module_specifier, BindgenError};
+use crate::{infer_module_specifier, infer_module_specifier_from, BindgenError};
 
 /// Resolved `.d.ts` entry point and inferred ES module specifier.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -30,12 +30,26 @@ pub fn resolve_entry_point(input: &str) -> Result<ResolvedEntry, BindgenError> {
         path: PathBuf::from("."),
         source,
     })?;
-    resolve_entry_point_from(input, &cwd)
+    resolve_entry_point_in(input, &[cwd.as_path()])
 }
 
 /// Resolves an input (file path, package directory, or bare npm package specifier) using `cwd` as
 /// the starting directory for relative paths and upward `node_modules/` lookup.
 pub fn resolve_entry_point_from(input: &str, cwd: &Path) -> Result<ResolvedEntry, BindgenError> {
+    resolve_entry_point_in(input, &[cwd])
+}
+
+/// Resolves an input (file path, package directory, or bare npm package specifier) across an
+/// ordered list of search roots (e.g. `[js_root, cwd, manifest_dir]`).
+///
+/// Relative file/directory inputs and bare npm specifiers are searched in `search_roots` order so
+/// an explicit JS project root (`--js-dir` or `[package.metadata.mires].js-dir`) takes precedence
+/// over fallback directories while still finding crate-local `.d.ts` paths when absent from the JS
+/// directory.
+pub fn resolve_entry_point_in(
+    input: &str,
+    search_roots: &[&Path],
+) -> Result<ResolvedEntry, BindgenError> {
     let trimmed = input.trim();
     if trimmed.is_empty() {
         return Err(BindgenError::Resolve {
@@ -43,40 +57,87 @@ pub fn resolve_entry_point_from(input: &str, cwd: &Path) -> Result<ResolvedEntry
         });
     }
 
-    let raw_path = Path::new(trimmed);
-    let candidate = if raw_path.is_absolute() {
-        raw_path.to_path_buf()
-    } else {
-        cwd.join(raw_path)
-    };
-
-    if candidate.is_file() {
-        let inferred_module = infer_module_specifier(&candidate);
-        return Ok(ResolvedEntry {
-            dts_path: candidate,
-            inferred_module,
-        });
+    let mut roots: Vec<&Path> = Vec::with_capacity(search_roots.len().max(1));
+    for root in search_roots {
+        if !roots.contains(root) {
+            roots.push(*root);
+        }
+    }
+    if roots.is_empty() {
+        roots.push(Path::new("."));
     }
 
-    if candidate.is_dir() {
-        if let Some(dts_path) = resolve_package_dir_entry(&candidate, None) {
-            let inferred_module =
-                infer_module_specifier(&candidate).or_else(|| infer_module_specifier(&dts_path));
+    let raw_path = Path::new(trimmed);
+    if raw_path.is_absolute() {
+        if raw_path.is_file() {
+            let inferred_module = infer_module_specifier_from(raw_path, roots.first().copied());
             return Ok(ResolvedEntry {
-                dts_path,
+                dts_path: raw_path.to_path_buf(),
                 inferred_module,
             });
         }
+        if raw_path.is_dir() {
+            if let Some(dts_path) = resolve_package_dir_entry(raw_path, None) {
+                let inferred_module =
+                    infer_module_specifier(raw_path).or_else(|| infer_module_specifier(&dts_path));
+                return Ok(ResolvedEntry {
+                    dts_path,
+                    inferred_module,
+                });
+            }
+            return Err(BindgenError::Resolve {
+                message: format!(
+                    "no TypeScript declaration entry found in directory `{}`",
+                    raw_path.display()
+                ),
+            });
+        }
+        let err = std::fs::metadata(raw_path)
+            .err()
+            .unwrap_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, "not found"));
+        return Err(BindgenError::Io {
+            path: raw_path.to_path_buf(),
+            source: err,
+        });
+    }
+
+    let mut first_empty_dir: Option<PathBuf> = None;
+    for root in &roots {
+        let candidate = root.join(raw_path);
+        if candidate.is_file() {
+            let inferred_module = infer_module_specifier_from(&candidate, Some(root));
+            return Ok(ResolvedEntry {
+                dts_path: candidate,
+                inferred_module,
+            });
+        }
+        if candidate.is_dir() {
+            if let Some(dts_path) = resolve_package_dir_entry(&candidate, None) {
+                let inferred_module = infer_module_specifier(&candidate)
+                    .or_else(|| infer_module_specifier(&dts_path));
+                return Ok(ResolvedEntry {
+                    dts_path,
+                    inferred_module,
+                });
+            }
+            if first_empty_dir.is_none() {
+                first_empty_dir = Some(candidate);
+            }
+        }
+    }
+
+    if let Some(dir) = first_empty_dir {
         return Err(BindgenError::Resolve {
             message: format!(
                 "no TypeScript declaration entry found in directory `{}`",
-                candidate.display()
+                dir.display()
             ),
         });
     }
 
     // Explicit filesystem path or `.d.*ts` filename that does not exist on disk -> IO error.
     if looks_like_file_path(trimmed) {
+        let candidate = roots[0].join(raw_path);
         let err = std::fs::metadata(&candidate)
             .err()
             .unwrap_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, "not found"));
@@ -94,21 +155,32 @@ pub fn resolve_entry_point_from(input: &str, cwd: &Path) -> Result<ResolvedEntry
     };
     let dt_name = to_definitely_typed_dir(&pkg_name);
 
-    if let Some(dts_path) =
-        resolve_bare_package_dts_in_ancestors(cwd, &pkg_name, subpath.as_deref(), &dt_name)
-    {
-        return Ok(ResolvedEntry {
-            dts_path,
-            inferred_module: Some(trimmed.to_owned()),
-        });
+    for root in &roots {
+        if let Some(dts_path) =
+            resolve_bare_package_dts_in_ancestors(root, &pkg_name, subpath.as_deref(), &dt_name)
+        {
+            return Ok(ResolvedEntry {
+                dts_path,
+                inferred_module: Some(trimmed.to_owned()),
+            });
+        }
     }
+
+    let searched = if roots.len() == 1 {
+        format!("`{}`", roots[0].display())
+    } else {
+        roots
+            .iter()
+            .map(|r| format!("`{}`", r.display()))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
 
     Err(BindgenError::Resolve {
         message: format!(
-            "could not resolve package `{trimmed}` from `{}` (checked `node_modules/{pkg_name}` \
+            "could not resolve package `{trimmed}` from {searched} (checked `node_modules/{pkg_name}` \
              and `node_modules/@types/{dt_name}`); run `npm install {pkg_name}` (or \
-             `npm install -D @types/{dt_name}`) or pass a `.d.ts` path directly",
-            cwd.display()
+             `npm install -D @types/{dt_name}`) or pass a `.d.ts` path directly"
         ),
     })
 }
@@ -765,7 +837,10 @@ fn load_and_merge_file(
             .files
             .remove(&entry_canon)
             .expect("entry file was loaded");
-        entry.warnings.extend(loader.warnings);
+        for w in loader.warnings {
+            entry.decl_warnings.push((None, w.clone()));
+            entry.warnings.push(w);
+        }
         apply_single_file_export_directives(&mut entry);
         return Ok(entry);
     }
@@ -776,7 +851,10 @@ fn load_and_merge_file(
         bare_external_files: &loader.bare_external_files,
     };
     let mut merged = merger.merge(&entry_canon);
-    merged.warnings.extend(loader.warnings);
+    for w in loader.warnings {
+        merged.decl_warnings.push((None, w.clone()));
+        merged.warnings.push(w);
+    }
     Ok(merged)
 }
 
@@ -792,6 +870,11 @@ fn read_and_parse_dts(path: &Path) -> Result<DtsFile, BindgenError> {
         .map(str::to_owned)
         .unwrap_or_else(|| path.display().to_string());
     for warning in &mut file.warnings {
+        if !warning.starts_with(&label) {
+            *warning = format!("{label}: {warning}");
+        }
+    }
+    for (_, warning) in &mut file.decl_warnings {
         if !warning.starts_with(&label) {
             *warning = format!("{label}: {warning}");
         }
@@ -1119,18 +1202,6 @@ impl<'a> GraphMerger<'a> {
         let mut active_stack = BTreeSet::new();
         let public_items = self.collect_module_exports(entry_canon, &mut active_stack);
 
-        // Gather all warnings across entry-package files in deterministic order (ignore noisy
-        // parse warnings from best-effort external sibling node_modules packages).
-        let mut warnings = Vec::new();
-        if let Some(entry_file) = self.files.get(entry_canon) {
-            warnings.extend(entry_file.warnings.iter().cloned());
-        }
-        for (path, file) in self.files {
-            if path != entry_canon && !self.bare_external_files.contains(path) {
-                warnings.extend(file.warnings.iter().cloned());
-            }
-        }
-
         // Preserve React import declarations across loaded files so downstream React component
         // detection recognizes aliased React namespaces (`import * as React$1 from "react"`).
         let mut react_imports = Vec::new();
@@ -1198,12 +1269,38 @@ impl<'a> GraphMerger<'a> {
         let mut merged_items = public_items;
         merged_items.extend(needed_supporting);
 
+        let kept_decl_names: BTreeSet<String> = merged_items
+            .iter()
+            .filter_map(|item| item.name().map(str::to_owned))
+            .collect();
+
+        // Gather warnings across entry-package files in deterministic order, dropping parser
+        // warnings owned by dead sibling declarations that were never pulled into `merged_items`.
+        let mut decl_warnings = Vec::new();
+        if let Some(entry_file) = self.files.get(entry_canon) {
+            decl_warnings.extend(entry_file.decl_warnings.iter().cloned());
+        }
+        for (path, file) in self.files {
+            if path != entry_canon && !self.bare_external_files.contains(path) {
+                for (owner, msg) in &file.decl_warnings {
+                    let keep = owner
+                        .as_deref()
+                        .is_none_or(|name| kept_decl_names.contains(name));
+                    if keep {
+                        decl_warnings.push((owner.clone(), msg.clone()));
+                    }
+                }
+            }
+        }
+        let warnings = decl_warnings.iter().map(|(_, m)| m.clone()).collect();
+
         DtsFile {
             items: merged_items,
             imports: react_imports,
             exports: Vec::new(),
             references: Vec::new(),
             warnings,
+            decl_warnings,
         }
     }
 
@@ -2007,5 +2104,79 @@ impl<'a> JsonParser<'a> {
             }
         }
         Some(JsonValue::Number)
+    }
+}
+
+#[cfg(test)]
+mod js_root_tests {
+    use std::fs;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    use super::*;
+    use crate::{generate_from_entry_in, BindgenOptions};
+
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    fn temp_dir(label: &str) -> PathBuf {
+        let id = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "mires-bindgen-resolve-js-root-{label}-{}-{id}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn resolve_entry_point_in_prefers_explicit_js_root_and_falls_back_to_crate_root() {
+        let repo = temp_dir("search-roots");
+        let rust_dir = repo.join("rust");
+        let rust_types = rust_dir.join("types");
+        let web_dir = repo.join("web");
+        let pkg_dir = web_dir.join("node_modules").join("demo-pkg");
+        fs::create_dir_all(&rust_types).unwrap();
+        fs::create_dir_all(&pkg_dir).unwrap();
+
+        fs::write(
+            pkg_dir.join("package.json"),
+            r#"{"name": "demo-pkg", "types": "index.d.ts"}"#,
+        )
+        .unwrap();
+        fs::write(
+            pkg_dir.join("index.d.ts"),
+            "export declare function renderLabel(text: string): string;\n",
+        )
+        .unwrap();
+        fs::write(
+            rust_types.join("local.d.ts"),
+            "export declare function localHelper(): number;\n",
+        )
+        .unwrap();
+
+        // Bare npm package resolves from explicit `web_dir` even when invoked from `rust_dir`.
+        let bare = resolve_entry_point_in("demo-pkg", &[web_dir.as_path(), rust_dir.as_path()])
+            .expect("bare package should resolve via js_root");
+        assert_eq!(bare.dts_path, pkg_dir.join("index.d.ts"));
+        assert_eq!(bare.inferred_module.as_deref(), Some("demo-pkg"));
+
+        // Relative `.d.ts` missing from `web_dir` falls back cleanly to `rust_dir`.
+        let local =
+            resolve_entry_point_in("types/local.d.ts", &[web_dir.as_path(), rust_dir.as_path()])
+                .expect("relative d.ts should fall back to crate dir");
+        assert_eq!(local.dts_path, rust_types.join("local.d.ts"));
+
+        // `generate_from_entry_in` honors `BindgenOptions::with_js_root`.
+        let opts = BindgenOptions {
+            ts_resolve: false,
+            ..BindgenOptions::default()
+        }
+        .with_js_root(&web_dir);
+        let (entry, out) =
+            generate_from_entry_in("demo-pkg", &rust_dir, &opts).expect("generate from js_root");
+        assert_eq!(entry.dts_path, pkg_dir.join("index.d.ts"));
+        assert!(out.code.contains("pub fn render_label("), "{}", out.code);
+
+        let _ = fs::remove_dir_all(&repo);
     }
 }

@@ -1,0 +1,19 @@
+[package]
+name = "nextjs_rsc_crate"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+mires = { path = "../../../../mires" }
+mires-react = { path = "../../../../ecosystem/mires-react" }
+
+[package.metadata.mires]
+format = "esm"
+dts = true
+use-client = true
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(mires)'] }

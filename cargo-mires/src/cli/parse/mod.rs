@@ -18,7 +18,8 @@ use super::types::{
     Command, MessageFormat, ProfileSelection, ScaffoldMode, SharedCompileOptions, TargetSelection,
 };
 use build::{
-    parse_build_or_watch, parse_check, parse_compile, parse_link, parse_sysroot, parse_test,
+    parse_build_or_watch, parse_check, parse_compile, parse_link, parse_pack, parse_sysroot,
+    parse_test,
 };
 use commands::{
     parse_add, parse_bindgen, parse_doctor, parse_scaffold, parse_setup, parse_toolchain,
@@ -55,6 +56,7 @@ where
             parse_build_or_watch("build", true, rest),
             Command::Build,
         ),
+        "pack" => finish_subcommand("pack", parse_pack(rest), Command::Pack),
         "check" => finish_subcommand("check", parse_check(rest), Command::Check),
         "compile" => finish_subcommand("compile", parse_compile(rest), Command::Compile),
         "link" => finish_subcommand("link", parse_link(rest), Command::Link),
@@ -82,7 +84,7 @@ where
         "types" => finish_subcommand("types", parse_types(rest), Command::Types),
         "doctor" => finish_subcommand("doctor", parse_doctor(rest), Command::Doctor),
         other => Err(MiresError::Cli(format!(
-            "unknown subcommand `{other}` (expected `new`, `init`, `add`, `build`, `check`, `types`, `compile`, `link`, `test`, `watch`, `sysroot`, `setup`, `toolchain`, `bindgen`, or `doctor`)"
+            "unknown subcommand `{other}` (expected `new`, `init`, `add`, `build`, `pack`, `check`, `types`, `compile`, `link`, `test`, `watch`, `sysroot`, `setup`, `toolchain`, `bindgen`, or `doctor`)"
         ))),
     }
 }
@@ -467,6 +469,7 @@ pub(super) enum EmitFlag {
     DiscoverChunks,
     MessageFormat,
     ReactReport,
+    Verify,
 }
 
 impl EmitFlag {
@@ -496,6 +499,7 @@ impl EmitFlag {
             "--discover-chunks" => Some(Self::DiscoverChunks),
             "--message-format" => Some(Self::MessageFormat),
             "--react-report" => Some(Self::ReactReport),
+            "--verify" => Some(Self::Verify),
             _ => None,
         }
     }
@@ -603,6 +607,10 @@ impl EmitFlag {
             Self::ReactReport => {
                 reject_value(flag, inline_value)?;
                 emit.react_report = true;
+            }
+            Self::Verify => {
+                reject_value(flag, inline_value)?;
+                emit.verify = true;
             }
         }
         Ok(())

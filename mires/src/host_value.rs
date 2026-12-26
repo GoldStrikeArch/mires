@@ -8,6 +8,18 @@ use crate::{js_bindings, HostHandle, HostValue, JsValue};
 ///
 /// This is not a Rust [`str`] or [`alloc::string::String`]. Its indices and length are UTF-16
 /// code units, matching JavaScript's native string operations.
+///
+/// Implements [`core::fmt::Display`], [`core::fmt::Debug`], [`Default`], [`PartialEq`], [`Eq`],
+/// and direct equality comparisons against `str`, `&str`, and [`alloc::string::String`].
+///
+/// ```no_run
+/// use mires::prelude::*;
+///
+/// let title = JsString::new("mires");
+/// assert_eq!(title, "mires");
+/// assert_eq!(format!("hello, {title}!"), "hello, mires!");
+/// assert_eq!(JsString::default(), "");
+/// ```
 #[repr(transparent)]
 #[derive(Clone, Copy)]
 pub struct JsString {
@@ -172,6 +184,79 @@ impl From<JsString> for JsValue {
     #[inline(always)]
     fn from(value: JsString) -> Self {
         value.as_value()
+    }
+}
+
+impl Default for JsString {
+    #[inline(always)]
+    fn default() -> Self {
+        Self::new("")
+    }
+}
+
+impl core::fmt::Display for JsString {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        // Sound: on `cfg(mires)`, `JsValue::read::<&str>()` encodes the JS UTF-16 string via
+        // `__rt.bstr_in` (WHATWG `TextEncoder`), producing valid UTF-8 with zero intermediate
+        // `String` allocation while preserving width, alignment, and precision flags in `f`.
+        core::fmt::Display::fmt(self.as_value().read::<&str>(), f)
+    }
+}
+
+impl core::fmt::Debug for JsString {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        core::fmt::Debug::fmt(self.as_value().read::<&str>(), f)
+    }
+}
+
+impl PartialEq for JsString {
+    #[inline(always)]
+    fn eq(&self, other: &Self) -> bool {
+        self.as_value().strictly_equals(other.as_value())
+    }
+}
+
+impl Eq for JsString {}
+
+impl PartialEq<str> for JsString {
+    #[inline(always)]
+    fn eq(&self, other: &str) -> bool {
+        self.as_value().strictly_equals(JsValue::erase(other))
+    }
+}
+
+impl PartialEq<&str> for JsString {
+    #[inline(always)]
+    fn eq(&self, other: &&str) -> bool {
+        self.as_value().strictly_equals(JsValue::erase(*other))
+    }
+}
+
+impl PartialEq<JsString> for str {
+    #[inline(always)]
+    fn eq(&self, other: &JsString) -> bool {
+        <JsString as PartialEq<str>>::eq(other, self)
+    }
+}
+
+impl PartialEq<JsString> for &str {
+    #[inline(always)]
+    fn eq(&self, other: &JsString) -> bool {
+        <JsString as PartialEq<str>>::eq(other, *self)
+    }
+}
+
+impl PartialEq<alloc::string::String> for JsString {
+    #[inline(always)]
+    fn eq(&self, other: &alloc::string::String) -> bool {
+        <Self as PartialEq<str>>::eq(self, other.as_str())
+    }
+}
+
+impl PartialEq<JsString> for alloc::string::String {
+    #[inline(always)]
+    fn eq(&self, other: &JsString) -> bool {
+        <JsString as PartialEq<str>>::eq(other, self.as_str())
     }
 }
 
@@ -425,4 +510,54 @@ js_bindings! {
 
     #[js(method = "pop")]
     fn array_pop(value: JsArray<JsValue>) -> JsValue;
+}
+
+#[cfg(test)]
+#[forbid(unsafe_code)]
+mod tests {
+    use alloc::format;
+    use alloc::string::String;
+    use core::fmt::{Debug, Display};
+
+    use super::*;
+
+    #[derive(Debug, Default, PartialEq, Eq)]
+    struct Labelled {
+        title: JsString,
+        tag: Option<JsString>,
+    }
+
+    #[test]
+    fn js_string_traits_compile_under_forbid_unsafe() {
+        fn assert_traits<T: Display + Debug + PartialEq + Eq + Default + Copy>() {}
+        assert_traits::<JsString>();
+
+        fn check_js_string_ergonomics(a: JsString, b: JsString, owned: String) {
+            let _eq_self: bool = a == b;
+            let _ne_self: bool = a != b;
+            let _eq_str_ref: bool = a == "hello";
+            let _eq_str_ref_sym: bool = "hello" == a;
+            let _eq_str_slice: bool = <JsString as PartialEq<str>>::eq(&a, "hello");
+            let _eq_str_slice_sym: bool = <str as PartialEq<JsString>>::eq("hello", &a);
+            let _eq_string: bool = a == owned;
+            let _eq_string_sym: bool = owned == a;
+            let _empty: JsString = JsString::default();
+            let _fmt_display: String = format!("{a:>8}");
+            let _fmt_debug: String = format!("{a:?}");
+            let _derived = Labelled::default();
+            let _derived_eq: bool = _derived
+                == Labelled {
+                    title: a,
+                    tag: Some(b),
+                };
+            let _derived_dbg: String = format!("{_derived:?}");
+        }
+        let _keep: fn(JsString, JsString, String) = check_js_string_ergonomics;
+    }
+
+    #[test]
+    #[should_panic(expected = "mires host markers are only meaningful to mires")]
+    fn js_string_default_panics_cleanly_on_host() {
+        let _ = JsString::default();
+    }
 }

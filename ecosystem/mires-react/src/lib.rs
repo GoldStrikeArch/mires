@@ -41,7 +41,8 @@ pub use mires_react_macro::{component, extern_components, rsx};
 pub use dom::{create_portal, create_portal_keyed, create_root, hydrate_root, Root};
 pub use element::{
     create_element, create_element_keyed, create_element_raw, create_element_raw_keyed, Component,
-    Element, IntoKey, IntoPropValue, IntoReactNode, NumOrStr, ReactNode, RestProps,
+    Element, IntoExternJsProp, IntoKey, IntoPropValue, IntoReactNode, NumOrStr, ReactNode,
+    RestProps,
 };
 pub use events::{
     Callback, ChangeEvent, FocusEvent, FormEvent, IntoEventHandler, KeyboardEvent, MouseEvent,
@@ -573,10 +574,22 @@ mod tests {
             crate::__private::props_set_children_slice(&props, &[node]);
             let _ = crate::__private::children_from_slice(&[node]);
             let packed = crate::__private::pack_rust_props(42_i32);
-            let _ = crate::__private::unpack_rust_props::<i32, i32>(packed.as_value(), |v| *v);
+            let _ =
+                crate::__private::unpack_rust_props::<i32, i32>(packed.as_value(), "Demo", |v| *v);
+            let packed_rest =
+                crate::__private::pack_rust_props_with_rest(42_i32, Some(RestProps::new()));
+            let _ = crate::__private::unpack_rust_props_declared::<i32, i32>(
+                packed_rest.as_value(),
+                |v| *v,
+            );
+            crate::__private::warn_dropped_props_dev(packed.as_value(), "Demo");
             let f: JsFn<(JsValue,), Element> = JsFn::new(move |_raw: JsValue| el);
             let _reg: Component<i32> =
                 crate::__private::register_component(f, "Demo", "demo::Demo");
+            let _ = crate::__private::jsx_component_with_ref_unkeyed(_reg, packed_rest);
+            let _ = crate::__private::jsx_component_with_ref_keyed(_reg, packed_rest, container);
+            let _ = crate::__private::jsx_type_with_ref_unkeyed(container, packed_rest);
+            let _ = crate::__private::jsx_type_with_ref_keyed(container, packed_rest, container);
         }
 
         let _keep: fn(SurfaceArgs) = check_full_surface;
@@ -1421,6 +1434,109 @@ mod tests {
         let _keep_untyped: fn(UntypedRestBoxProps) -> Element = __mires_export_UntypedRestBox;
     }
 
+    #[test]
+    fn rest_props_composition_helpers_and_hoisted_edge_cases_compile_and_run() {
+        // Composition helpers execute cleanly on native host and never mutate the receiver.
+        let base = RestProps::new()
+            .with("className", "caller-cls")
+            .with("aria-label", "Open");
+        let with_cls = base.merge_class("btn primary");
+        let with_empty_cls = with_cls.merge_class("");
+        let with_style = with_empty_cls.merge_style(Style::new().display("flex").gap("8px"));
+
+        let cb: Callback<MouseEvent> = Callback::new(|ev: MouseEvent| ev.prevent_default());
+        let opt_cb: Option<Callback<MouseEvent>> = Some(cb);
+        let none_cb: Option<Callback<MouseEvent>> = None;
+        let with_closure = with_style.compose_event("onClick", move |ev: MouseEvent| {
+            ev.stop_propagation();
+        });
+        let with_synth = with_closure.compose_event("onKeyDown", move |ev: KeyboardEvent| {
+            let _ = ev.key();
+        });
+        let cb_ref: &Callback<MouseEvent> = &cb;
+        let with_cb = with_synth.compose_event("onClick", cb);
+        let with_cb_ref = with_cb.compose_event("onClick", cb_ref);
+        let with_opt_cb = with_cb_ref.compose_event("onClick", opt_cb);
+        let with_none_cb = with_opt_cb.compose_event("onClick", none_cb);
+        let _ = (base, with_none_cb);
+
+        // Chaining all three helpers in a RestProps component wrapped by Radix Slot `as_child`,
+        // plus generic rest-only with non-Clone T and exported component with non-Clone prop + rest.
+        pub struct NonClonePayload {
+            _id: u32,
+        }
+
+        #[component]
+        fn ComposedButton(label: String, #[props(html = "button")] rest: RestProps) -> Element {
+            let rest = rest
+                .merge_class("btn")
+                .merge_style(Style::new().cursor("pointer"))
+                .compose_event("onClick", move |ev: MouseEvent| {
+                    let _ = ev.button();
+                });
+            rsx! { <button {...rest}>{label}</button> }
+        }
+
+        #[component]
+        fn GenericRestOnly<T: 'static>(#[props(html)] rest: RestProps) -> Element {
+            let _ = core::marker::PhantomData::<T>;
+            rsx! { <div {...rest} /> }
+        }
+
+        #[component(export)]
+        pub fn NonCloneExportedRest(
+            payload: NonClonePayload,
+            #[props(html)] rest: RestProps,
+        ) -> Element {
+            let _ = payload._id;
+            rsx! { <div {...rest} /> }
+        }
+
+        crate::extern_components! {
+            module = "@radix-ui/react-slot";
+
+            #[props(html = "button")]
+            pub fn TriggerSlot(as_child: Option<bool>);
+        }
+
+        fn check_radix_and_edge_cases(
+            dom_ref: NodeRef<Element>,
+            on_click: Callback<MouseEvent>,
+            js_fn: JsFn<(MouseEvent,), ()>,
+            rest: RestProps,
+        ) -> Element {
+            let _ = rest.compose_event("onClick", js_fn);
+            let built_tuple = ComposedButton::__mires_props_builder()
+                .label(String::from("SpreadTuple"))
+                .disabled(true)
+                .build();
+            rsx! {
+                <div>
+                    <TriggerSlot as_child>
+                        <ComposedButton
+                            label="Open"
+                            class="custom"
+                            r#ref={dom_ref}
+                            on_click={on_click}
+                        />
+                    </TriggerSlot>
+                    <ComposedButton {...built_tuple} />
+                    <GenericRestOnly::<NonClonePayload> id="gen-rest" />
+                </div>
+            }
+        }
+
+        type RadixCheckFn = fn(
+            NodeRef<Element>,
+            Callback<MouseEvent>,
+            JsFn<(MouseEvent,), ()>,
+            RestProps,
+        ) -> Element;
+        let _keep_radix: RadixCheckFn = check_radix_and_edge_cases;
+        let _keep_non_clone: fn(NonCloneExportedRestProps) -> Element =
+            __mires_export_NonCloneExportedRest;
+    }
+
     #[cfg(feature = "ssr")]
     #[test]
     fn ssr_context_refs_and_provider_probe_dispatch_work_at_runtime() {
@@ -1929,5 +2045,202 @@ mod tests {
             let _ssr_runnable: fn(Element, Counter, Counter) -> SsrHtml =
                 __mires_ssr_UserProviderRunnable;
         }
+    }
+
+    #[test]
+    fn extern_js_value_props_string_children_and_validated_rsx_typecheck() {
+        #[derive(Clone, Copy)]
+        enum ButtonColor {
+            Primary,
+        }
+
+        impl From<ButtonColor> for JsValue {
+            fn from(value: ButtonColor) -> Self {
+                match value {
+                    ButtonColor::Primary => Self::erase("primary"),
+                }
+            }
+        }
+
+        impl IntoPropValue for ButtonColor {
+            fn into_prop_value(self) -> JsValue {
+                self.into()
+            }
+        }
+
+        struct CustomExternProp;
+
+        impl IntoExternJsProp for CustomExternProp {
+            fn into_extern_js_prop(self) -> JsValue {
+                JsValue::erase("custom")
+            }
+        }
+
+        #[derive(Clone)]
+        struct CustomNode(ReactNode);
+
+        impl From<ReactNode> for CustomNode {
+            fn from(node: ReactNode) -> Self {
+                Self(node)
+            }
+        }
+
+        #[derive(Clone)]
+        struct IntOnlyChild(i32);
+
+        impl From<i32> for IntOnlyChild {
+            fn from(n: i32) -> Self {
+                Self(n)
+            }
+        }
+
+        crate::extern_components! {
+            module = "@mui/material";
+
+            pub fn MuiButton(
+                variant: Option<JsValue>,
+                color: Option<mires::JsValue>,
+                sx: Option<mires::prelude::JsValue>,
+                payload: JsValue,
+                disabled: Option<bool>,
+                children: Option<ReactNode>,
+            );
+
+            #[js(default, module = "react-markdown")]
+            pub fn Markdown(children: Option<String>);
+
+            #[js(module = "react-markdown")]
+            pub fn StrictMarkdown(children: String);
+        }
+
+        #[component]
+        fn TextChildRustComp(children: Option<String>) -> Element {
+            rsx! { <p>{children.unwrap_or_default()}</p> }
+        }
+
+        #[component]
+        fn ReqTextChildRustComp(children: String) -> Element {
+            rsx! { <p>{children}</p> }
+        }
+
+        #[component]
+        fn NodeChildRustComp(children: ReactNode) -> Element {
+            rsx! { <div>{children}</div> }
+        }
+
+        #[component]
+        fn OptNodeChildRustComp(children: Option<ReactNode>) -> Element {
+            rsx! { <div>{children}</div> }
+        }
+
+        #[component]
+        fn CustomIntoChildComp(#[prop(into)] children: CustomNode) -> Element {
+            rsx! { <section>{children.0}</section> }
+        }
+
+        #[component]
+        fn OptCustomIntoChildComp(#[prop(into)] children: Option<CustomNode>) -> Element {
+            rsx! { <section>{children.map(|c| c.0)}</section> }
+        }
+
+        #[component]
+        fn DefCustomIntoChildComp(
+            #[prop(into, default = CustomNode(ReactNode::empty()))] children: CustomNode,
+        ) -> Element {
+            rsx! { <section>{children.0}</section> }
+        }
+
+        #[component]
+        fn IntOnlyIntoChildComp(#[prop(into)] children: IntOnlyChild) -> Element {
+            rsx! { <span>{children.0}</span> }
+        }
+
+        struct DocsViewArgs {
+            raw: JsValue,
+            obj: JsObject,
+            arr: JsArray<JsValue>,
+            js_str: JsString,
+            el: Element,
+            node: ReactNode,
+            cb: Callback<MouseEvent>,
+            synth_cb: Callback<SyntheticEvent>,
+            js_fn: JsFn<(MouseEvent,), ()>,
+            owned: String,
+        }
+
+        // Exercise both VDOM and `--features ssr` companion generation with string children,
+        // ergonomic `JsValue` props (including bare `None`), custom `From<ReactNode>` children,
+        // SVG snake_case/kebab-case attrs, MathML, and escape hatches.
+        #[component]
+        fn DocsView(args: DocsViewArgs) -> Element {
+            let DocsViewArgs {
+                raw,
+                obj,
+                arr,
+                js_str,
+                el,
+                node,
+                cb,
+                synth_cb,
+                js_fn,
+                owned,
+            } = args;
+            let opt_cb: Option<Callback<MouseEvent>> = Some(cb);
+            let none_cb: Option<Callback<MouseEvent>> = None;
+            let opt_bool: Option<bool> = Some(false);
+            let cls = classes!("a", "b");
+            let sty = Style::new().color("red");
+            rsx! {
+                <article
+                    data-testid="docs"
+                    aria-label="Docs"
+                    attr:hx-get="/api/docs"
+                    on:custom_evt={synth_cb}
+                >
+                    <Markdown>"**From Rust**"</Markdown>
+                    <StrictMarkdown>"# Heading"</StrictMarkdown>
+                    <TextChildRustComp>"Optional Rust String <child>"</TextChildRustComp>
+                    <ReqTextChildRustComp>"Required Rust String & child"</ReqTextChildRustComp>
+                    <NodeChildRustComp>"ReactNode <text> & child"</NodeChildRustComp>
+                    <OptNodeChildRustComp>"Optional ReactNode \"text\" child"</OptNodeChildRustComp>
+                    <CustomIntoChildComp>"Custom From<ReactNode> & text"</CustomIntoChildComp>
+                    <OptCustomIntoChildComp>"Opt custom From<ReactNode>"</OptCustomIntoChildComp>
+                    <DefCustomIntoChildComp>"Defaulted custom From<ReactNode>"</DefCustomIntoChildComp>
+                    <IntOnlyIntoChildComp children={42} />
+                    <Suspense fallback={rsx! { <span>"..."</span> }}>"Loaded <text>"</Suspense>
+                    <ErrorBoundary fallback={rsx! { <span>"Err"</span> }}>"Safe & text"</ErrorBoundary>
+
+                    <MuiButton variant="contained" color={ButtonColor::Primary} sx={obj} payload={false} disabled>
+                        "Click"
+                    </MuiButton>
+                    <MuiButton variant={false} color={0} sx={1.5} payload={"str"} disabled={Some(true)} />
+                    <MuiButton variant={None} color={None} sx={None} payload={raw} />
+                    <MuiButton variant={Some(JsValue::from(true))} color={Some(false.into())} sx={Some("x".into())} payload={CustomExternProp} />
+                    <MuiButton variant={owned.clone()} color={&owned} sx={js_str} payload={arr} />
+                    <MuiButton variant={el} color={node} sx={sty} payload={cls} />
+                    <MuiButton variant={cb} color={&cb} sx={&sty} payload={js_fn} />
+                    <MuiButton variant={opt_bool.map(JsValue::from)} color={opt_cb.map(JsValue::from)} sx={none_cb.map(JsValue::from)} payload={ButtonColor::Primary} />
+                    <MuiButton variant={JsValue::undefined()} color={JsValue::null()} payload="lit" />
+
+                    <svg view_box="0 0 24 24" preserve_aspect_ratio="xMidYMid meet">
+                        <path d="M0 0 L10 10" stroke_width="2" stroke_linecap="round" stroke-linejoin="round" />
+                        <rect transform_box="fill-box" mix_blend_mode="multiply" isolation="isolate" />
+                    </svg>
+                    <math display="block">
+                        <maction actiontype="toggle">
+                            <menclose notation="box">
+                                <mfrac linethickness="2">
+                                    <mi mathvariant="bold">"x"</mi>
+                                    <mn>"2"</mn>
+                                </mfrac>
+                            </menclose>
+                        </maction>
+                    </math>
+                    <my-widget custom_prop="1" on_custom={synth_cb} />
+                </article>
+            }
+        }
+
+        let _keep: fn(DocsViewArgs) -> Element = DocsView;
     }
 }

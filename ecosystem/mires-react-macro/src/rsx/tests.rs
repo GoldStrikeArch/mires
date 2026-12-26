@@ -28,14 +28,13 @@ fn expand_err(src: &str) -> String {
 #[test]
 fn html_self_closing_and_boolean_and_keyword_and_hyphenated_attrs() {
     let out = expand_ok(
-        r#"<input type="text" r#for="email" for="other" class="field" disabled
+        r#"<input type="text" class="field" disabled
             data-testid="email-input" aria-label="Email" aria-checked={checked}
             tab_index={0} read_only auto_focus auto_complete="email"
-            max_length={64} min_length={2} col_span={2} row_span={3}
+            max_length={64} min_length={2}
             default_value="a" default_checked content_editable={false}
-            cross_origin="anonymous" spell_check={true} no_validate
-            auto_play plays_inline node_ref={input_ref} ref={other_ref}
-            r#type="email" http-equiv="refresh" />"#,
+            spell_check={true} node_ref={input_ref} ref={other_ref}
+            r#type="email" />"#,
     );
     // >12 props: first 12 packed in `obj12`, remaining assigned via `prop_set`.
     assert!(out.contains("obj12 ("), "{out}");
@@ -45,8 +44,6 @@ fn html_self_closing_and_boolean_and_keyword_and_hyphenated_attrs() {
     // First 12 entries live inside `obj12(...)`.
     for pair in [
         r#""type" , :: mires_react :: __private :: prop_val ("text")"#,
-        r#""htmlFor" , :: mires_react :: __private :: prop_val ("email")"#,
-        r#""htmlFor" , :: mires_react :: __private :: prop_val ("other")"#,
         r#""className" , :: mires_react :: __private :: prop_val ("field")"#,
         r#""disabled" , :: mires_react :: __private :: prop_val (true)"#,
         r#""data-testid" , :: mires_react :: __private :: prop_val ("email-input")"#,
@@ -56,28 +53,21 @@ fn html_self_closing_and_boolean_and_keyword_and_hyphenated_attrs() {
         r#""readOnly" , :: mires_react :: __private :: prop_val (true)"#,
         r#""autoFocus" , :: mires_react :: __private :: prop_val (true)"#,
         r#""autoComplete" , :: mires_react :: __private :: prop_val ("email")"#,
+        r#""maxLength" , :: mires_react :: __private :: prop_val (64)"#,
+        r#""minLength" , :: mires_react :: __private :: prop_val (2)"#,
     ] {
         assert!(out.contains(pair), "missing `{pair}` in:\n{out}");
     }
 
     // Remaining overflow entries use `prop_set(&__mires_props, k, prop_val(v))`.
     for (js_name, val) in [
-        ("maxLength", "64"),
-        ("minLength", "2"),
-        ("colSpan", "2"),
-        ("rowSpan", "3"),
         ("defaultValue", r#""a""#),
         ("defaultChecked", "true"),
         ("contentEditable", "false"),
-        ("crossOrigin", r#""anonymous""#),
         ("spellCheck", "true"),
-        ("noValidate", "true"),
-        ("autoPlay", "true"),
-        ("playsInline", "true"),
         ("ref", "input_ref"),
         ("ref", "other_ref"),
         ("type", r#""email""#),
-        ("http-equiv", r#""refresh""#),
     ] {
         let needle = format!(
             r#"prop_set (& __mires_props , "{js_name}" , :: mires_react :: __private :: prop_val ({val}))"#
@@ -90,6 +80,53 @@ fn html_self_closing_and_boolean_and_keyword_and_hyphenated_attrs() {
         "{out}"
     );
     assert!(!out.contains("props_set_children"), "{out}");
+
+    // Tag-specific normalized HTML attributes on their respective elements.
+    let label = expand_ok(r#"<label r#for="email" for="other" />"#);
+    assert!(
+        label.contains(r#""htmlFor" , :: mires_react :: __private :: prop_val ("email")"#),
+        "{label}"
+    );
+    assert!(
+        label.contains(r#""htmlFor" , :: mires_react :: __private :: prop_val ("other")"#),
+        "{label}"
+    );
+
+    let cell = expand_ok(r#"<td col_span={2} row_span={3} />"#);
+    assert!(
+        cell.contains(r#""colSpan" , :: mires_react :: __private :: prop_val (2)"#),
+        "{cell}"
+    );
+    assert!(
+        cell.contains(r#""rowSpan" , :: mires_react :: __private :: prop_val (3)"#),
+        "{cell}"
+    );
+
+    let video = expand_ok(r#"<video cross_origin="anonymous" auto_play plays_inline />"#);
+    assert!(
+        video.contains(r#""crossOrigin" , :: mires_react :: __private :: prop_val ("anonymous")"#),
+        "{video}"
+    );
+    assert!(
+        video.contains(r#""autoPlay" , :: mires_react :: __private :: prop_val (true)"#),
+        "{video}"
+    );
+    assert!(
+        video.contains(r#""playsInline" , :: mires_react :: __private :: prop_val (true)"#),
+        "{video}"
+    );
+
+    let form = expand_ok(r#"<form no_validate />"#);
+    assert!(
+        form.contains(r#""noValidate" , :: mires_react :: __private :: prop_val (true)"#),
+        "{form}"
+    );
+
+    let meta = expand_ok(r#"<meta http-equiv="refresh" content="30" charset="utf-8" />"#);
+    assert!(
+        meta.contains(r#""http-equiv" , :: mires_react :: __private :: prop_val ("refresh")"#),
+        "{meta}"
+    );
 }
 
 #[test]
@@ -111,7 +148,7 @@ fn html_event_handlers_map_snake_and_camel_to_typed_events() {
             on_key_press={h_kp}
             on_focus={h_f}
             on_blur={h_b}
-            on_foo_bar={h_custom}
+            on:foo_bar={h_custom}
             onClick={h_camel_click}
             onScroll={h_scroll}
         />"#,
@@ -652,4 +689,348 @@ fn single_ref_non_spread_uses_direct_ref_element_preserving_attr_order() {
         "spread must stay on runtime jsx_tag_with_ref_unkeyed:\n{spread}"
     );
     assert!(!spread.contains("jsx_tag_with_ref_direct"), "{spread}");
+}
+
+#[test]
+fn component_single_text_child_uses_lit_children_setter() {
+    let md = expand_ok(r#"<Markdown>"**From Rust**"</Markdown>"#);
+    assert!(
+        md.contains(r#". __mires_lit_children ("**From Rust**")"#),
+        "{md}"
+    );
+    assert!(!md.contains("into_react_node"), "{md}");
+}
+
+#[test]
+fn validation_tables_are_strictly_sorted_and_consistent() {
+    use super::validate::{
+        GLOBAL_HTML_ATTRS, HTML_TAGS, MATHML_ATTRS, MATHML_TAGS, REACT_EVENTS, SVG_ATTRS, SVG_TAGS,
+        TAG_SPECIFIC_HTML_ATTRS,
+    };
+
+    fn assert_strictly_sorted(name: &str, items: &[&str]) {
+        for pair in items.windows(2) {
+            assert!(
+                pair[0] < pair[1],
+                "{name} is not strictly sorted: `{}` >= `{}`",
+                pair[0],
+                pair[1]
+            );
+        }
+    }
+
+    assert_strictly_sorted("HTML_TAGS", HTML_TAGS);
+    assert_strictly_sorted("SVG_TAGS", SVG_TAGS);
+    assert_strictly_sorted("MATHML_TAGS", MATHML_TAGS);
+    assert_strictly_sorted("GLOBAL_HTML_ATTRS", GLOBAL_HTML_ATTRS);
+    assert_strictly_sorted("SVG_ATTRS", SVG_ATTRS);
+    assert_strictly_sorted("MATHML_ATTRS", MATHML_ATTRS);
+    assert_strictly_sorted("REACT_EVENTS", REACT_EVENTS);
+
+    for pair in TAG_SPECIFIC_HTML_ATTRS.windows(2) {
+        assert!(
+            pair[0].0 < pair[1].0,
+            "TAG_SPECIFIC_HTML_ATTRS keys not strictly sorted: `{}` >= `{}`",
+            pair[0].0,
+            pair[1].0
+        );
+    }
+    for (attr, tags) in TAG_SPECIFIC_HTML_ATTRS {
+        assert!(!tags.is_empty(), "empty tag list for HTML attr `{attr}`");
+        assert_strictly_sorted(attr, tags);
+        for tag in *tags {
+            assert!(
+                HTML_TAGS.binary_search(tag).is_ok(),
+                "TAG_SPECIFIC_HTML_ATTRS entry `{attr}` references unknown HTML tag `{tag}`"
+            );
+        }
+    }
+}
+
+#[test]
+fn rsx_validates_tags_attributes_and_events_with_suggestions_and_escape_hatches() {
+    // Unknown non-hyphenated tag with typo suggestion (insertion and transposition).
+    let divv = expand_err(r#"<divv>"hi"</divv>"#);
+    assert!(
+        divv.contains("unknown HTML/SVG element '<divv>'; did you mean '<div>'?"),
+        "{divv}"
+    );
+    let spna = expand_err(r#"<spna />"#);
+    assert!(
+        spna.contains("unknown HTML/SVG element '<spna>'; did you mean '<span>'?"),
+        "{spna}"
+    );
+
+    // Unknown HTML attribute typos suggest valid names.
+    let classs = expand_err(r#"<div classs="box" />"#);
+    assert!(
+        classs.contains(
+            "unknown HTML attribute 'classs' on '<div>'; did you mean 'class' (or 'className')?"
+        ),
+        "{classs}"
+    );
+    let hreff = expand_err(r#"<a hreff="/home" />"#);
+    assert!(
+        hreff.contains("unknown HTML/SVG attribute 'hreff' on '<a>'; did you mean 'href'?"),
+        "{hreff}"
+    );
+    let onclick_lower = expand_err(r#"<button onclick={h} />"#);
+    assert!(
+        onclick_lower.contains("did you mean 'on_click' (or 'onClick')?"),
+        "{onclick_lower}"
+    );
+
+    // Valid HTML attribute on the wrong tag lists the valid elements and `attr:` bypass.
+    let div_href = expand_err(r#"<div href="/x" />"#);
+    assert!(
+        div_href.contains(
+            "attribute 'href' is not valid on '<div>' (valid on <a>, <area>, <base>, <link>, <style>; use 'attr:href' to bypass)"
+        ),
+        "{div_href}"
+    );
+    let a_disabled = expand_err(r#"<a disabled />"#);
+    assert!(
+        a_disabled.contains("attribute 'disabled' is not valid on '<a>'"),
+        "{a_disabled}"
+    );
+    let p_src = expand_err(r#"<p src="/a.png" />"#);
+    assert!(
+        p_src.contains("attribute 'src' is not valid on '<p>'"),
+        "{p_src}"
+    );
+
+    // Event handler typos suggest the matching snake_case or camelCase React 19 event.
+    let clik = expand_err(r#"<button on_clik={h} />"#);
+    assert!(
+        clik.contains(
+            "unknown event handler 'on_clik' on '<button>'; did you mean 'on_click'? (use 'on:...' for custom events)"
+        ),
+        "{clik}"
+    );
+    let clik_camel = expand_err(r#"<button onClik={h} />"#);
+    assert!(
+        clik_camel.contains(
+            "unknown event handler 'onClik' on '<button>'; did you mean 'onClick'? (use 'on:...' for custom events)"
+        ),
+        "{clik_camel}"
+    );
+    let mousedown = expand_err(r#"<div on_mousedown={h} />"#);
+    assert!(
+        mousedown.contains("did you mean 'on_mouse_down'?"),
+        "{mousedown}"
+    );
+
+    // Unknown prefix before `:` preserves the full namespaced attribute in suggestions.
+    let bad_prefix = expand_err(r#"<div hx:get="/api" />"#);
+    assert!(
+        bad_prefix.contains("unknown attribute prefix `hx:`")
+            && bad_prefix.contains("`attr:hx:get`"),
+        "{bad_prefix}"
+    );
+
+    // Unknown SVG attribute typo suggests valid SVG prop.
+    let bad_svg = expand_err(r#"<path stroke_widht="2" />"#);
+    assert!(
+        bad_svg.contains(
+            "unknown SVG attribute 'stroke_widht' on '<path>'; did you mean 'stroke_width'?"
+        ),
+        "{bad_svg}"
+    );
+
+    // Valid HTML, React 19, SVG (camelCase, kebab-case, snake_case), MathML, custom elements,
+    // `data-*`, `aria-*`, `attr:*`, and `on:*` all expand cleanly.
+    let valid_html = expand_ok(
+        r#"<div
+            data-testid="ok"
+            aria-label="Greeting"
+            popover="auto"
+            inert
+            suppress_hydration_warning
+            attr:hx-get="/api"
+            attr:href="/forced"
+            attr:hx-on:click="go()"
+            on:custom_evt={h}
+            on:my-event={h2}
+            on_click_capture={h3}
+            on_scroll_end={h4}
+            on_before_toggle={h5}
+            on_got_pointer_capture={h6}
+        >
+            <meta http-equiv="refresh" charset="utf-8" content="5" />
+            <dialog open on_cancel={h7} on_close={h8} />
+            <my-widget custom_prop="1" on_custom={h9} />
+        </div>"#,
+    );
+    assert!(valid_html.contains(r#""hx-get""#), "{valid_html}");
+    assert!(valid_html.contains(r#""hx-on:click""#), "{valid_html}");
+    assert!(valid_html.contains(r#""onCustomEvt""#), "{valid_html}");
+    assert!(valid_html.contains(r#""onmy-event""#), "{valid_html}");
+    assert!(valid_html.contains(r#""onClickCapture""#), "{valid_html}");
+    assert!(valid_html.contains(r#""onScrollEnd""#), "{valid_html}");
+    assert!(valid_html.contains(r#""onBeforeToggle""#), "{valid_html}");
+    assert!(valid_html.contains(r#""onCustom""#), "{valid_html}");
+
+    let valid_svg = expand_ok(
+        r##"<svg view_box="0 0 24 24" preserve_aspect_ratio="xMidYMid meet" xmlns="http://www.w3.org/2000/svg">
+            <defs>
+                <linearGradient id="g1" gradient_units="userSpaceOnUse" gradient_transform="rotate(45)">
+                    <stop offset="0%" stop_color="#fff" stop_opacity="0.5" />
+                </linearGradient>
+            </defs>
+            <path d="M0 0 L10 10" stroke_width="2" stroke_linecap="round" stroke_linejoin="bevel"
+                stroke_dasharray="4 2" stroke_dashoffset="1" stroke_opacity="0.8"
+                fill_opacity="0.5" fill_rule="evenodd" clip_rule="nonzero" clip_path="url(#c)"
+                vector_effect="non-scaling-stroke" pointer_events="none" shape_rendering="crispEdges"
+                marker_start="url(#m)" marker_mid="url(#m)" marker_end="url(#m)" />
+            <path d="M0 0" stroke-width="2" stroke-linecap="round" fill-rule="evenodd" />
+            <text text_anchor="middle" dominant_baseline="central">"Hi"</text>
+            <use xlink_href="#icon" />
+            <a href="#top" fill="currentColor"><circle cx="5" cy="5" r="4" /></a>
+        </svg>"##,
+    );
+    assert!(valid_svg.contains(r#""viewBox""#), "{valid_svg}");
+    assert!(
+        valid_svg.contains(r#""preserveAspectRatio""#),
+        "{valid_svg}"
+    );
+    assert!(valid_svg.contains(r#""strokeWidth""#), "{valid_svg}");
+    assert!(valid_svg.contains(r#""strokeLinecap""#), "{valid_svg}");
+    assert!(valid_svg.contains(r#""strokeLinejoin""#), "{valid_svg}");
+    assert!(valid_svg.contains(r#""strokeDasharray""#), "{valid_svg}");
+    assert!(valid_svg.contains(r#""strokeDashoffset""#), "{valid_svg}");
+    assert!(valid_svg.contains(r#""strokeOpacity""#), "{valid_svg}");
+    assert!(valid_svg.contains(r#""fillOpacity""#), "{valid_svg}");
+    assert!(valid_svg.contains(r#""fillRule""#), "{valid_svg}");
+    assert!(valid_svg.contains(r#""clipRule""#), "{valid_svg}");
+    assert!(valid_svg.contains(r#""clipPath""#), "{valid_svg}");
+    assert!(valid_svg.contains(r#""textAnchor""#), "{valid_svg}");
+    assert!(valid_svg.contains(r#""dominantBaseline""#), "{valid_svg}");
+    assert!(valid_svg.contains(r#""stopColor""#), "{valid_svg}");
+    assert!(valid_svg.contains(r#""stopOpacity""#), "{valid_svg}");
+    assert!(valid_svg.contains(r#""gradientUnits""#), "{valid_svg}");
+    assert!(valid_svg.contains(r#""gradientTransform""#), "{valid_svg}");
+    assert!(valid_svg.contains(r#""markerStart""#), "{valid_svg}");
+    assert!(valid_svg.contains(r#""vectorEffect""#), "{valid_svg}");
+    assert!(valid_svg.contains(r#""pointerEvents""#), "{valid_svg}");
+    assert!(valid_svg.contains(r#""shapeRendering""#), "{valid_svg}");
+    assert!(valid_svg.contains(r#""xlinkHref""#), "{valid_svg}");
+    assert!(valid_svg.contains(r#""stroke-width""#), "{valid_svg}");
+
+    let valid_mathml = expand_ok(
+        r#"<math display="block">
+            <maction actiontype="toggle">
+                <menclose notation="box">
+                    <mfrac linethickness="2">
+                        <mi mathvariant="bold">"x"</mi>
+                        <mn>"2"</mn>
+                    </mfrac>
+                </menclose>
+            </maction>
+        </math>"#,
+    );
+    assert!(valid_mathml.contains(r#""maction""#), "{valid_mathml}");
+    assert!(valid_mathml.contains(r#""menclose""#), "{valid_mathml}");
+    assert!(
+        valid_mathml.contains(r#""linethickness""#),
+        "{valid_mathml}"
+    );
+    assert!(valid_mathml.contains(r#""mathvariant""#), "{valid_mathml}");
+}
+
+#[test]
+fn rsx_validation_extended_html_svg_mathml_and_namespaced_prefixes() {
+    let xml_lang_colon = expand_err(r#"<html xml:lang="en" />"#);
+    assert!(
+        xml_lang_colon.contains("unknown attribute prefix `xml:`")
+            && xml_lang_colon.contains("`attr:xml:lang`")
+            && xml_lang_colon.contains("`xml_lang`"),
+        "{xml_lang_colon}"
+    );
+    let xml_space_colon = expand_err(r#"<svg xml:space="preserve" />"#);
+    assert!(
+        xml_space_colon.contains("`attr:xml:space`") && xml_space_colon.contains("`xml_space`"),
+        "{xml_space_colon}"
+    );
+    let xlink_href_colon = expand_err(r##"<use xlink:href="#icon" />"##);
+    assert!(
+        xlink_href_colon.contains("`attr:xlink:href`") && xlink_href_colon.contains("`xlink_href`"),
+        "{xlink_href_colon}"
+    );
+    let xmlns_xlink_colon = expand_err(r#"<svg xmlns:xlink="http://www.w3.org/1999/xlink" />"#);
+    assert!(
+        xmlns_xlink_colon.contains("`attr:xmlns:xlink`")
+            && xmlns_xlink_colon.contains("`xmlns_xlink`"),
+        "{xmlns_xlink_colon}"
+    );
+
+    // Additional HTML5, React 19, SVG2, and snake_case mappings.
+    let extended_html = expand_ok(
+        r#"<html xml_lang="en">
+            <body>
+                <style href="theme" precedence="default">"body{{}}"</style>
+                <div auto_save="s" context_menu="m" radio_group="g" elementtiming="hero" />
+                <table><tr><td height="20" /><th height="24" /></tr></table>
+                <iframe credentialless allow_payment_request allow_transparency />
+                <a attributionsrc="/a" /><area attributionsrc /><img attributionsrc="/i" /><script attributionsrc />
+                <input dir_name="d" />
+                <audio media_group="g" />
+                <object class_id="clsid:1" />
+                <keygen key_params="p" key_type="rsa" />
+            </body>
+        </html>"#,
+    );
+    for needle in [
+        r#""xmlLang""#,
+        r#""href""#,
+        r#""precedence""#,
+        r#""autoSave""#,
+        r#""contextMenu""#,
+        r#""radioGroup""#,
+        r#""elementtiming""#,
+        r#""height""#,
+        r#""credentialless""#,
+        r#""allowPaymentRequest""#,
+        r#""allowTransparency""#,
+        r#""attributionsrc""#,
+        r#""dirName""#,
+        r#""mediaGroup""#,
+        r#""classID""#,
+        r#""keyParams""#,
+        r#""keyType""#,
+    ] {
+        assert!(
+            extended_html.contains(needle),
+            "missing {needle} in:\n{extended_html}"
+        );
+    }
+
+    let extended_svg = expand_ok(
+        r##"<svg xml_base="/" xml_space="preserve" xmlns_xlink="http://www.w3.org/1999/xlink">
+            <rect isolation="isolate" transform_box="fill-box" mix_blend_mode="multiply" />
+            <rect transform-box="view-box" mix-blend-mode="screen" />
+            <use xlink_href="#i" xlink_actuate="onLoad" xlink_arcrole="a" xlink_role="r"
+                xlink_show="embed" xlink_title="t" xlink_type="simple" />
+        </svg>"##,
+    );
+    for needle in [
+        r#""xmlBase""#,
+        r#""xmlSpace""#,
+        r#""xmlnsXlink""#,
+        r#""isolation""#,
+        r#""transformBox""#,
+        r#""mixBlendMode""#,
+        r#""transform-box""#,
+        r#""mix-blend-mode""#,
+        r#""xlinkActuate""#,
+        r#""xlinkArcrole""#,
+        r#""xlinkRole""#,
+        r#""xlinkShow""#,
+        r#""xlinkTitle""#,
+        r#""xlinkType""#,
+    ] {
+        assert!(
+            extended_svg.contains(needle),
+            "missing {needle} in:\n{extended_svg}"
+        );
+    }
 }

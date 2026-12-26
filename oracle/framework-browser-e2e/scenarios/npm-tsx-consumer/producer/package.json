@@ -1,0 +1,14 @@
+{
+  "name": "mires-shadcn-button-dev",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "clsx": "^2.1.1",
+    "react": "^19.0.0",
+    "tailwind-merge": "^3.0.0"
+  },
+  "devDependencies": {
+    "@types/react": "^19.0.0",
+    "esbuild": "^0.28.0"
+  }
+}

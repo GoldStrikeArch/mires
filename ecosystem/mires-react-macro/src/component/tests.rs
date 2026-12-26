@@ -64,6 +64,10 @@ fn zero_arg_internal_component_skips_host_box_and_emits_marker_struct() {
     assert!(out.contains("obj0 ()"), "{out}");
     assert!(out.contains("jsx_component_unkeyed"), "{out}");
     assert!(out.contains("jsx_component_keyed"), "{out}");
+    assert!(
+        out.contains(r#"warn_dropped_props_dev (__mires_raw , "Counter" ,)"#),
+        "zero-param component must invoke dev-mode dropped-props check with display name:\n{out}"
+    );
     assert!(!out.contains("props_new"), "{out}");
     assert!(!out.contains("pack_rust_props"), "{out}");
     assert!(!out.contains("unpack_rust_props"), "{out}");
@@ -289,6 +293,10 @@ fn multi_arg_component_supports_typestate_required_and_optional_props_and_mut() 
         "{out}"
     );
     assert!(out.contains("unpack_rust_props :: < __MiresP"), "{out}");
+    assert!(
+        out.contains(r#"__mires_raw , "TodoRow" ,"#),
+        "non-rest component unpack must pass component display name for dev-mode check:\n{out}"
+    );
     assert!(
         out.contains(":: core :: clone :: Clone :: clone (__mires_p)"),
         "{out}"
@@ -1093,8 +1101,29 @@ fn rest_props_internal_and_exported_components_expand_cleanly() {
         "declared `disabled` prop must not collide with button mixin `disabled`:\n{internal}"
     );
     assert!(
-        internal.contains("unwrap_or_else (:: mires_react :: __private :: RestProps :: new)"),
-        "{internal}"
+        internal.contains("match props . 1")
+            && internal.contains("pack_rust_props (props . 0)")
+            && internal.contains("jsx_component_unkeyed")
+            && internal.contains("jsx_component_keyed")
+            && internal.contains("pack_rust_props_with_rest_some (props . 0 , __mires_rest ,)"),
+        "rest-prop component must branch None -> pack_rust_props + jsx_component_* and Some -> pack_rust_props_with_rest_some + jsx_component_with_ref_*:\n{internal}"
+    );
+    assert!(
+        internal.contains("jsx_component_with_ref_unkeyed")
+            && internal.contains("jsx_component_with_ref_keyed"),
+        "rest-prop component Some branch must use ref-preserving jsx_component_with_ref_* helpers:\n{internal}"
+    );
+    assert!(
+        internal.contains(r#"extract_rest_props (__mires_raw , & ["__p"])"#),
+        "rest-prop component must extract hoisted rest props from __mires_raw:\n{internal}"
+    );
+    assert!(
+        internal.contains("unpack_rust_props_declared :: < __MiresP"),
+        "declared + rest component must unpack declared props via unpack_rust_props_declared:\n{internal}"
+    );
+    assert!(
+        !internal.contains("set_fresh_element_key") && !internal.contains("clone_element_with_key"),
+        "rest-prop components must disable can_flatten:\n{internal}"
     );
     assert!(
         !internal.contains("register_component_with_ssr"),
@@ -1617,6 +1646,353 @@ fn ssr_companions_and_render_wrappers_emit_mark_no_memo_while_client_keeps_memo_
         assert!(
             reg_slice.contains("mark_no_memo ()"),
             "zero-param root SSR closure must call mark_no_memo():\n{reg_slice}"
+        );
+    }
+}
+
+#[test]
+fn rest_props_hoisting_disables_flattening_and_omits_rest_from_packed_carrier() {
+    // 1. RestProps-only internal component: ZST carrier, no unpack_rust_props, no flattening,
+    //    packs with pack_rust_props_with_rest, unpacks with extract_rest_props(__mires_raw, &["__p"]).
+    let rest_only = expand_ok(
+        "",
+        r#"pub fn IconButton(#[props(html = "button")] rest: RestProps) -> Element {
+            rsx! { <button class="icon-btn" {...rest} /> }
+        }"#,
+    );
+    assert!(
+        rest_only.contains("pub struct __MiresProps_IconButton { }"),
+        "rest-only carrier must be zero-sized without a rest field:\n{rest_only}"
+    );
+    assert!(
+        rest_only.contains(
+            "pub fn build (self) -> (__MiresProps_IconButton , :: core :: option :: Option < :: mires_react :: __private :: RestProps >)"
+        ),
+        "rest-only builder must return (carrier, Option<RestProps>):\n{rest_only}"
+    );
+    assert!(
+        rest_only.contains("match props . 1")
+            && rest_only.contains("pack_rust_props (props . 0)")
+            && rest_only.contains("jsx_component_unkeyed")
+            && rest_only.contains("jsx_component_keyed")
+            && rest_only.contains("pack_rust_props_with_rest_some (props . 0 , __mires_rest ,)"),
+        "{rest_only}"
+    );
+    assert!(
+        rest_only.contains("jsx_component_with_ref_unkeyed")
+            && rest_only.contains("jsx_component_with_ref_keyed"),
+        "{rest_only}"
+    );
+    assert!(
+        rest_only.contains(r#"extract_rest_props (__mires_raw , & ["__p"])"#),
+        "{rest_only}"
+    );
+    assert!(
+        !rest_only.contains("unpack_rust_props"),
+        "rest-only component must not call unpack_rust_props:\n{rest_only}"
+    );
+    assert!(
+        !rest_only.contains("warn_dropped_props_dev"),
+        "rest-only component must not emit dropped-props warning:\n{rest_only}"
+    );
+    assert!(
+        !rest_only.contains("set_fresh_element_key")
+            && !rest_only.contains("clone_element_with_key"),
+        "rest-only component must not flatten:\n{rest_only}"
+    );
+    let fn_end = rest_only
+        .find("struct __MiresProps_IconButton")
+        .expect("props carrier follows fn");
+    assert!(
+        rest_only[..fn_end].contains("MemoCache :: new (0_u32)"),
+        "non-flattened rest-only component fn must keep MemoCache::new(0_u32):\n{rest_only}"
+    );
+
+    // 2. Declared + RestProps component (with rest placed FIRST): omits rest from __MiresProps_*,
+    //    preserves argument order in __mires_component, disables flattening.
+    let declared_and_rest = expand_ok(
+        "",
+        r#"pub fn PrefixButton(
+            #[props(html = "button")]
+            rest: RestProps,
+            label: String,
+            active: Option<bool>,
+        ) -> Element {
+            rsx! { <button data-active={active} {...rest}>{label}</button> }
+        }"#,
+    );
+    let carrier_start = declared_and_rest
+        .find("pub struct __MiresProps_PrefixButton")
+        .expect("emits __MiresProps_PrefixButton");
+    let carrier_end = declared_and_rest[carrier_start..]
+        .find('}')
+        .expect("closes __MiresProps_PrefixButton");
+    let carrier_def = &declared_and_rest[carrier_start..carrier_start + carrier_end];
+    assert!(
+        carrier_def.contains("pub label") && carrier_def.contains("pub active"),
+        "{carrier_def}"
+    );
+    assert!(
+        !carrier_def.contains("rest"),
+        "packed __MiresProps_* struct must omit the rest field:\n{carrier_def}"
+    );
+    assert!(
+        declared_and_rest.contains("PrefixButton (__mires_rest , __mires_owned . label , __mires_owned . active)"),
+        "__mires_component must forward __mires_rest in its original parameter slot:\n{declared_and_rest}"
+    );
+    assert!(
+        declared_and_rest.contains("unpack_rust_props_declared :: < __MiresP")
+            && !declared_and_rest.contains("warn_dropped_props_dev"),
+        "declared + rest component must use unpack_rust_props_declared without dropped-props warning:\n{declared_and_rest}"
+    );
+    assert!(
+        !declared_and_rest.contains("set_fresh_element_key")
+            && !declared_and_rest.contains("clone_element_with_key"),
+        "declared + rest component must disable can_flatten:\n{declared_and_rest}"
+    );
+
+    // 3. Exported component with declared + RestProps:
+    //    - Rust rsx! path (`__mires_component` + `__mires_render_*`) hoists rest and extracts via &["__p"]
+    //    - JS `.tsx` path (`__mires_export_*`) extracts via declared JS prop names &["title"]
+    //    - `From<CardProps> for __MiresProps_Card` omits `rest`.
+    let exported = expand_ok(
+        "export",
+        r#"pub fn Card(title: String, #[props(html)] rest: RestProps) -> Element {
+            rsx! { <section {...rest}><h1>{title}</h1></section> }
+        }"#,
+    );
+    let export_start = exported
+        .find("pub struct CardProps")
+        .expect("emits CardProps");
+    let rust_path = &exported[..export_start];
+    let js_export_path = &exported[export_start..];
+    assert!(
+        rust_path.contains(r#"extract_rest_props (__mires_raw , & ["__p"])"#)
+            && rust_path.contains("pack_rust_props (props . 0)")
+            && rust_path.contains("pack_rust_props_with_rest_some (props . 0 , __mires_rest ,)")
+            && rust_path.contains("unpack_rust_props_declared"),
+        "exported rest component Rust rsx! path must hoist & extract rest props:\n{rust_path}"
+    );
+    assert!(
+        js_export_path.contains(r#"extract_rest_props (__mires_raw_props , & ["title"] ,)"#),
+        "exported rest component JS path must keep flat declared-key exclusion:\n{js_export_path}"
+    );
+    let from_start = js_export_path
+        .find("impl :: core :: convert :: From < CardProps > for __MiresProps_Card")
+        .expect("emits From<CardProps>");
+    let from_end = js_export_path[from_start..]
+        .find("fn __mires_export_Card")
+        .expect("host wrapper follows From");
+    let from_slice = &js_export_path[from_start..from_start + from_end];
+    assert!(
+        !from_slice.contains("rest"),
+        "From<CardProps> for __MiresProps_Card must not construct a rest field:\n{from_slice}"
+    );
+
+    // 4. Generic RestProps-only component: ZST carrier with PhantomData, no T: Clone requirement.
+    let generic_rest_only = expand_ok(
+        "",
+        r#"pub fn GenericSlot<T>(#[props(html)] rest: RestProps) -> Element {
+            let _ = core::marker::PhantomData::<T>;
+            rsx! { <div {...rest} /> }
+        }"#,
+    );
+    assert!(
+        generic_rest_only.contains("pub struct __MiresProps_GenericSlot < T >")
+            && !generic_rest_only.contains("T : :: core :: clone :: Clone")
+            && generic_rest_only.contains(r#"extract_rest_props (__mires_raw , & ["__p"])"#)
+            && !generic_rest_only.contains("unpack_rust_props"),
+        "generic rest-only component must not require T: Clone or unpack __p:\n{generic_rest_only}"
+    );
+}
+
+#[test]
+fn non_rest_components_pass_display_name_for_dev_mode_dropped_props_check() {
+    let renamed_zero = expand_ok(
+        r#"export = "RenamedBadge""#,
+        "pub fn Badge() -> Element { rsx! { <span /> } }",
+    );
+    assert!(
+        renamed_zero.contains(r#"warn_dropped_props_dev (__mires_raw , "RenamedBadge" ,)"#),
+        "zero-param component must pass custom display name to warn_dropped_props_dev:\n{renamed_zero}"
+    );
+
+    let renamed_props = expand_ok(
+        r#"export = "RenamedCard""#,
+        "pub fn Card(label: String) -> Element { rsx! { <span>{label}</span> } }",
+    );
+    assert!(
+        renamed_props.contains(r#"unpack_rust_props :: < __MiresP , :: mires_react :: __private :: Element , > (__mires_raw , "RenamedCard" ,"#),
+        "props component must pass custom display name to unpack_rust_props:\n{renamed_props}"
+    );
+
+    let generic_props = expand_ok(
+        "",
+        "pub fn Boxed<T: Clone + 'static>(val: T) -> Element { let _ = val; rsx! { <div /> } }",
+    );
+    assert!(
+        generic_props.contains(r#"unpack_rust_props :: < __MiresProps_Boxed < T > , :: mires_react :: __private :: Element , > (__mires_raw , "Boxed" ,"#),
+        "generic non-rest component must pass display name to unpack_rust_props:\n{generic_props}"
+    );
+}
+
+#[test]
+fn prop_callback_arg_names_plumb_into_export_props_and_validate_arity_and_idents() {
+    let expanded = expand_ok(
+        "export",
+        r#"pub fn RangeSlider(
+            #[prop(arg = "nextCount")]
+            on_change: Callback<i32>,
+            #[prop(args("min", "max"))]
+            on_range: Option<Callback<(i32, i32)>>,
+            #[prop(args())]
+            on_reset: Callback<()>,
+            #[prop(args("key", "val"))]
+            on_pair: JsCallback<(String, i32), ()>,
+        ) -> Element {
+            let _ = (on_change, on_range, on_reset, on_pair);
+            rsx! { <div /> }
+        }"#,
+    );
+
+    assert!(
+        expanded.contains(r#"# [js_export (args ("nextCount"))]"#),
+        "single arg name must be emitted on generated RangeSliderProps:\n{expanded}"
+    );
+    assert!(
+        expanded.contains(r#"# [js_export (args ("min" , "max"))]"#),
+        "tuple Callback<(i32, i32)> arg names must be emitted on RangeSliderProps:\n{expanded}"
+    );
+    assert!(
+        expanded.contains("JsCallback < (i32 , i32 ,) , () >"),
+        "Callback<(i32, i32)> must lower to 2-arg JsCallback<(i32, i32,), ()>:\n{expanded}"
+    );
+    assert!(
+        expanded.contains(r#"# [js_export (args ("key" , "val"))]"#),
+        "JsCallback arg names must be emitted on RangeSliderProps:\n{expanded}"
+    );
+    // 0-arg `args()` validates without emitting an empty `#[js_export(args())]`.
+    assert!(
+        !expanded.contains("args ()"),
+        "empty 0-arg args() must not emit an empty js_export attribute:\n{expanded}"
+    );
+
+    for (src, expected_err) in [
+        (
+            r#"pub fn C(#[prop(arg = "123bad")] on_pick: Callback<i32>) -> Element { rsx! { <div /> } }"#,
+            "not a valid JavaScript parameter identifier",
+        ),
+        (
+            r#"pub fn C(#[prop(arg = "class")] on_pick: Callback<i32>) -> Element { rsx! { <div /> } }"#,
+            "JavaScript reserved word",
+        ),
+        (
+            r#"pub fn C(#[prop(arg = "arguments")] on_pick: Callback<i32>) -> Element { rsx! { <div /> } }"#,
+            "JavaScript reserved word",
+        ),
+        (
+            r#"pub fn C(#[prop(args("a", "a"))] on_pick: Callback<(i32, i32)>) -> Element { rsx! { <div /> } }"#,
+            "duplicate callback parameter name `a`",
+        ),
+        (
+            r#"pub fn C(#[prop(arg = "x")] label: String) -> Element { rsx! { <div /> } }"#,
+            "can only be used on callback parameters",
+        ),
+        (
+            r#"pub fn C(#[prop(arg = "x")] on_close: Callback<()>) -> Element { rsx! { <div /> } }"#,
+            "callback takes 0 arguments, but 1 parameter name",
+        ),
+        (
+            r#"pub fn C(#[prop(arg = "x")] on_close: Callback) -> Element { rsx! { <div /> } }"#,
+            "callback takes 0 arguments, but 1 parameter name",
+        ),
+        (
+            r#"pub fn C(#[prop(args("a", "b"))] on_pick: Callback<i32>) -> Element { rsx! { <div /> } }"#,
+            "callback takes 1 argument, but 2 parameter names",
+        ),
+        (
+            r#"pub fn C(#[prop(arg = "only")] on_range: Callback<(i32, i32)>) -> Element { rsx! { <div /> } }"#,
+            "callback takes 2 arguments, but 1 parameter name",
+        ),
+        (
+            r#"pub fn C(#[prop(rest, arg = "x")] rest: RestProps) -> Element { rsx! { <div /> } }"#,
+            "cannot combine rest props",
+        ),
+    ] {
+        let err = expand_err("export", src);
+        assert!(
+            err.contains(expected_err),
+            "expected `{expected_err}` for `{src}`, got: {err}"
+        );
+    }
+}
+
+#[test]
+fn component_lit_children_handles_into_custom_node_and_ssr_compile_time_escaping() {
+    let custom_into = expand_ok(
+        "",
+        r#"pub fn Wrap(#[prop(into)] children: MyNode) -> Element {
+            rsx! { <div>{children.0}</div> }
+        }"#,
+    );
+    assert!(
+        custom_into.contains("IntoLitReactChild < MyNode >"),
+        "required `#[prop(into)] children: MyNode` must convert literals via IntoLitReactChild:\n{custom_into}"
+    );
+
+    let opt_custom_into = expand_ok(
+        "",
+        r#"pub fn OptWrap(#[prop(into)] children: Option<MyNode>) -> Element {
+            rsx! { <div>{children}</div> }
+        }"#,
+    );
+    assert!(
+        opt_custom_into.contains("IntoLitReactChild < MyNode >"),
+        "optional `#[prop(into)] children: Option<MyNode>` must convert literals via IntoLitReactChild:\n{opt_custom_into}"
+    );
+
+    let str_into = expand_ok(
+        "",
+        r#"pub fn StrWrap(#[prop(into)] children: String) -> Element {
+            rsx! { <p>{children}</p> }
+        }"#,
+    );
+    assert!(
+        !str_into.contains("IntoLitReactChild"),
+        "`#[prop(into)] children: String` must keep direct Into<String> literal conversion:\n{str_into}"
+    );
+
+    #[cfg(feature = "ssr")]
+    {
+        assert!(
+            custom_into.contains("pub fn __mires_lit_children_ssr")
+                && custom_into.contains("IntoSsrLitReactChild < MyNode >"),
+            "SSR custom `#[prop(into)] children` must use compile-time escaped IntoSsrLitReactChild:\n{custom_into}"
+        );
+
+        let react_node_comp = expand_ok(
+            "",
+            r#"pub fn Card(children: ReactNode) -> Element {
+                rsx! { <article>{children}</article> }
+            }"#,
+        );
+        assert!(
+            react_node_comp.contains("pub fn __mires_lit_children_ssr")
+                && react_node_comp.contains("ssr_html_from_str (__mires_escaped_html)"),
+            "ReactNode component builder must consume compile-time escaped HTML directly:\n{react_node_comp}"
+        );
+
+        let caller = expand_ok(
+            "",
+            r#"pub fn Page() -> Element {
+                rsx! { <Card>"a < b & \"c\" 'd'"</Card> }
+            }"#,
+        );
+        assert!(
+            caller.contains(
+                r#". __mires_lit_children_ssr ("a < b & \"c\" 'd'" , "a &lt; b &amp; &quot;c&quot; &#x27;d&#x27;")"#
+            ),
+            "compiled SSR caller must pre-escape literal text child at compile time:\n{caller}"
         );
     }
 }

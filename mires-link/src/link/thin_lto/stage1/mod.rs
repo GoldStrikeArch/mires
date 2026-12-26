@@ -1354,14 +1354,14 @@ pub(crate) fn thin_lto_opts_hash(opts: &Opts) -> Hash128 {
 /// snapshot.
 pub(crate) fn thin_lto_opts_hash_with_env(opts: &Opts, env: &crate::env::LinkEnv) -> Hash128 {
     let mut hasher = Hasher128::new();
-    hasher.write(b"mires.thin_lto.opts.v5\0");
+    hasher.write(b"mires.thin_lto.opts.v6\0");
     hasher.write(&partition::opts_hash_with_env(opts, env).to_bytes());
     let ecma_tag = match opts.ecma_target() {
         EcmaTarget::Es2018 => 0u8,
         EcmaTarget::Es2020 => 1u8,
         EcmaTarget::Latest => 2u8,
     };
-    hasher.write(&[ecma_tag]);
+    hasher.write(&[ecma_tag, u8::from(opts.chunks().is_empty())]);
     let opt_tuple = (opts.flat_abi(), opts.thin_lto());
     let opt_bytes = postcard::to_allocvec(&opt_tuple)
         .expect("postcard serialization of ThinLTO opts is infallible");

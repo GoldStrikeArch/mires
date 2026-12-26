@@ -5,6 +5,7 @@ mod expand;
 mod parse;
 #[cfg(test)]
 mod tests;
+mod validate;
 
 use proc_macro2::TokenStream;
 

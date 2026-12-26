@@ -12,10 +12,12 @@ use super::parse::{
     ComponentAttr, ComponentParam, ComponentParamKind, ExportSpec, RenderMode, RestPropsKind,
 };
 
-/// Recognizes `Callback` / `Callback<()>` / `Callback<T>` (bare or qualified with `mires_react`).
+/// Recognizes `Callback` / `Callback<()>` / `Callback<(A, B)>` / `Callback<T>` (bare or qualified
+/// with `mires_react`).
 enum CallbackArg<'a> {
     Unit,
-    Typed(&'a Type),
+    Single(&'a Type),
+    Tuple(Vec<&'a Type>),
 }
 
 fn callback_arg_type(ty: &Type) -> Option<CallbackArg<'_>> {
@@ -48,13 +50,13 @@ fn callback_arg_type(ty: &Type) -> Option<CallbackArg<'_>> {
     match &last.arguments {
         PathArguments::None => Some(CallbackArg::Unit),
         PathArguments::AngleBracketed(args) if args.args.len() == 1 => match args.args.first() {
-            Some(GenericArgument::Type(inner)) => {
-                if matches!(unwrap_type_group(inner), Type::Tuple(t) if t.elems.is_empty()) {
-                    Some(CallbackArg::Unit)
-                } else {
-                    Some(CallbackArg::Typed(inner))
+            Some(GenericArgument::Type(inner)) => match unwrap_type_group(inner) {
+                Type::Tuple(t) if t.elems.is_empty() => Some(CallbackArg::Unit),
+                Type::Tuple(t) if t.elems.len() <= 4 => {
+                    Some(CallbackArg::Tuple(t.elems.iter().collect()))
                 }
-            }
+                _ => Some(CallbackArg::Single(inner)),
+            },
             _ => None,
         },
         _ => None,
@@ -132,9 +134,19 @@ fn export_callback_field(ty: &Type, wrap_option: bool) -> (TokenStream, Option<T
             quote! { ::mires_react::__private::mires::JsCallback<(), ()> },
             Some(quote! { ::mires_react::__private::js_callback0_to_callback }),
         ),
-        Some(CallbackArg::Typed(arg_ty)) => (
+        Some(CallbackArg::Single(arg_ty)) => (
             quote! { ::mires_react::__private::mires::JsCallback<(#arg_ty,), ()> },
             Some(quote! { ::mires_react::__private::js_callback_to_callback }),
+        ),
+        Some(CallbackArg::Tuple(elems)) => (
+            quote! { ::mires_react::__private::mires::JsCallback<(#(#elems,)*), ()> },
+            Some(quote! {
+                (|__mires_cb: ::mires_react::__private::mires::JsCallback<(#(#elems,)*), ()>| {
+                    ::mires_react::__private::Callback::new(move |__mires_args: (#(#elems,)*)| {
+                        __mires_cb.call(__mires_args)
+                    })
+                })
+            }),
         ),
         None => (quote! { #ty }, None),
     };
@@ -154,7 +166,7 @@ fn build_export_param_plan<'a>(
     let raw_prop_name = strip_raw_ident(id);
     let raw_ident = format_ident!("__mires_raw_{raw_prop_name}", span = Span::mixed_site());
 
-    let shape = match &p.kind {
+    let (shape, arg_names) = match &p.kind {
         ComponentParamKind::Rest { kind } => {
             return ExportParamPlan::Rest {
                 param: p,
@@ -162,11 +174,18 @@ fn build_export_param_plan<'a>(
                 kind,
             };
         }
-        ComponentParamKind::Declared { shape, .. } => shape.as_ref(),
+        ComponentParamKind::Declared {
+            shape, arg_names, ..
+        } => (shape.as_ref(), arg_names.as_slice()),
     };
 
     let js_key = rename_export_prop_key(id, rename_props);
     let p_docs = &p.doc_attrs;
+    let arg_attr = if arg_names.is_empty() {
+        quote! {}
+    } else {
+        quote! { #[js_export(args(#(#arg_names),*))] }
+    };
 
     let decode = |field_ty: &TokenStream| {
         quote! {
@@ -244,6 +263,7 @@ fn build_export_param_plan<'a>(
         raw_ident,
         struct_field: quote! {
             #(#p_docs)*
+            #arg_attr
             pub #id: #field_ty
         },
         fwd_expr,
@@ -310,10 +330,8 @@ pub(super) fn emit_export_props_wrapper(ctx: &ExportWrapperCtx<'_>) -> TokenStre
                     none_args.push(n.clone());
                 }
             }
-            ExportParamPlan::Rest { param, .. } => {
-                let id = &param.ident;
+            ExportParamPlan::Rest { .. } => {
                 let empty_rest = quote! { ::mires_react::__private::RestProps::new() };
-                from_fields.push(quote! { #id: #empty_rest });
                 forwarded_args.push(empty_rest.clone());
                 none_args.push(empty_rest);
             }

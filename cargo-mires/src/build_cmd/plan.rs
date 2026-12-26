@@ -9,8 +9,8 @@ use std::time::Instant;
 use mires_config::{BuildJsonOutput, JsonChunkInfo, ReactArtifactReport, IPC_JSON_SCHEMA};
 
 use crate::cli::{
-    BuildCliOptions, CargoSelection, CheckCliOptions, MessageFormat, OutputFormat, Profile,
-    RuntimeDelivery,
+    BuildCliOptions, CargoSelection, CheckCliOptions, MessageFormat, OutputFormat, PackCliOptions,
+    Profile, RuntimeDelivery,
 };
 use crate::error::{command_failed, io_err, MiresError, Result};
 use crate::metadata::{
@@ -24,6 +24,7 @@ use super::compile::{append_common_cargo_flags, run_cargo_rustc, temp_record_pat
 use super::fingerprint::{build_target_rustflags, effective_cfgs};
 use super::manifest::merge_dep_files;
 use super::publish::{same_existing_file, ArtifactPublisher, EmittedFile, PublishedArtifacts};
+use super::verify;
 
 /// Minimal artifact summary returned to `cargo mires types`.
 pub(crate) struct TypesBuildArtifacts {
@@ -37,6 +38,7 @@ pub(crate) struct TypesBuildArtifacts {
 pub(crate) struct DoctorBuildArtifacts {
     pub package_name: String,
     pub manifest_dir: PathBuf,
+    pub js_dir: Option<PathBuf>,
     pub program: PathBuf,
     pub dts: Option<PathBuf>,
     pub chunk_programs: Vec<PathBuf>,
@@ -51,6 +53,7 @@ pub(crate) struct BuildPlan {
     pub(super) cargo: CargoSelection,
     pub(super) mires_root: Option<PathBuf>,
     pub(super) react_report: bool,
+    pub(super) verify: bool,
     pub(super) verbose: bool,
     pub(super) ctx: PackageContext,
 }
@@ -82,10 +85,17 @@ impl BuildPlan {
     /// Load Cargo metadata and resolve layered CLI + `[package.metadata.mires]` build settings.
     pub(crate) fn resolve(opts: &BuildCliOptions) -> Result<Self> {
         let ctx = metadata::load_package_context(opts)?;
+        if opts.emit.verify && ctx.config.npm.is_none() {
+            return Err(MiresError::Cli(
+                "`--verify` requires `--npm` (or `[package.metadata.mires.npm]` enabled in `Cargo.toml`)"
+                    .to_owned(),
+            ));
+        }
         Ok(Self {
             cargo: opts.cargo.clone(),
             mires_root: opts.compile.mires_root.clone(),
             react_report: opts.emit.react_report,
+            verify: opts.emit.verify,
             verbose: opts.compile.verbose,
             ctx,
         })
@@ -204,6 +214,7 @@ impl PublishedBuild {
                     external_imports,
                     extra_files: published.extra_files,
                     dep_files,
+                    js_dir: ctx.js_dir.map(|dir| dir.to_string_lossy().into_owned()),
                     elapsed_secs,
                 };
                 let json = serde_json::to_string(&output).map_err(|err| {
@@ -378,6 +389,7 @@ pub(crate) fn build_artifacts_for_doctor(opts: &BuildCliOptions) -> Result<Docto
     Ok(DoctorBuildArtifacts {
         package_name: ctx.package.name,
         manifest_dir: ctx.package.manifest_dir,
+        js_dir: ctx.js_dir,
         program: published.artifacts.program,
         dts: published.artifacts.dts,
         chunk_programs,
@@ -385,13 +397,68 @@ pub(crate) fn build_artifacts_for_doctor(opts: &BuildCliOptions) -> Result<Docto
     })
 }
 
-/// Run `cargo mires build`: resolve plan, ensure sysroot & compile, publish artifacts, and report.
+/// Run `cargo mires build`: resolve plan, ensure sysroot & compile, publish artifacts, optionally
+/// run full `--verify`, and report.
 pub fn run_build(opts: &BuildCliOptions) -> Result<()> {
     let started = Instant::now();
     let plan = BuildPlan::resolve(opts)?;
+    let verify_full = plan.verify;
+    let out_dir = plan.context().config.out_dir.clone();
+    let message_format = plan.context().config.message_format;
     let compiled = plan.compile()?;
     let published = ArtifactPublisher::publish(compiled)?;
-    published.report(started.elapsed().as_secs_f64())
+    let verify_report = if verify_full {
+        Some(verify::verify_npm_package_full(&out_dir)?)
+    } else {
+        None
+    };
+    published.report(started.elapsed().as_secs_f64())?;
+    if let (MessageFormat::Human, Some(rep)) = (message_format, verify_report) {
+        println!(
+            "Verified npm package `{}` ({} file(s), {} JS syntax-checked, {} declaration(s)).",
+            rep.package_name, rep.covered_files, rep.node_syntax_checked, rep.dts_files_checked
+        );
+    }
+    Ok(())
+}
+
+/// Run `cargo mires pack [--verify] [build flags...]`: build with `--release --npm` defaults,
+/// verify the npm package, pack a `.tgz` via `npm pack`, and with `--verify` extract and verify
+/// the actual packed tarball contents.
+pub fn run_pack(opts: &PackCliOptions) -> Result<()> {
+    let started = Instant::now();
+    let plan = BuildPlan::resolve(&opts.build)?;
+    let verify_tarball = plan.verify;
+    let out_dir = plan.context().config.out_dir.clone();
+    let message_format = plan.context().config.message_format;
+    let compiled = plan.compile()?;
+    let published = ArtifactPublisher::publish(compiled)?;
+    let tarball = verify::run_npm_pack(&out_dir)?;
+    let verify_report = if verify_tarball {
+        Some(verify::verify_packed_tarball(&tarball)?)
+    } else {
+        None
+    };
+    let elapsed = started.elapsed().as_secs_f64();
+    published.report(elapsed)?;
+    if message_format == MessageFormat::Human {
+        let tarball_bytes = fs::metadata(&tarball).map(|m| m.len()).unwrap_or(0);
+        println!(
+            "Packed npm tarball: {} ({})",
+            tarball.display(),
+            crate::util::format_size(tarball_bytes)
+        );
+        if let Some(rep) = verify_report {
+            println!(
+                "Verified packed tarball `{}` ({} file(s), {} JS syntax-checked, {} declaration(s)).",
+                rep.package_name,
+                rep.covered_files,
+                rep.node_syntax_checked,
+                rep.dts_files_checked
+            );
+        }
+    }
+    Ok(())
 }
 
 /// Run `cargo mires check`: resolve check plan, ensure sysroot, invoke `cargo check` with
@@ -500,5 +567,81 @@ pub(super) fn print_react_report(report: Option<&ReactArtifactReport>, profile: 
         None => {
             println!("React optimization report: none (no React components optimized)");
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::path::{Path, PathBuf};
+
+    use mires_config::{BuildJsonOutput, Modules, Profile, RuntimeMode, IPC_JSON_SCHEMA};
+
+    use crate::npm;
+
+    #[test]
+    fn build_json_output_serializes_optional_js_dir_and_local_versions_prefer_js_dir() {
+        let out_without = BuildJsonOutput::<serde_json::Value> {
+            schema: IPC_JSON_SCHEMA,
+            package: "demo".to_owned(),
+            profile: Profile::Dev,
+            format: Modules::Esm,
+            runtime: RuntimeMode::Inline,
+            out_dir: PathBuf::from("dist"),
+            program: PathBuf::from("dist/demo.mjs"),
+            source_map: None,
+            dts: None,
+            runtime_file: None,
+            package_json: None,
+            manifest_path: None,
+            manifest: None,
+            chunks: Vec::new(),
+            external_imports: Vec::new(),
+            extra_files: Vec::new(),
+            dep_files: Vec::new(),
+            js_dir: None,
+            elapsed_secs: 0.1,
+        };
+        let v_without: serde_json::Value =
+            serde_json::from_str(&serde_json::to_string(&out_without).unwrap()).unwrap();
+        assert!(v_without.get("js_dir").is_none());
+
+        let mut out_with = out_without;
+        out_with.js_dir = Some("../web".to_owned());
+        let v_with: serde_json::Value =
+            serde_json::from_str(&serde_json::to_string(&out_with).unwrap()).unwrap();
+        assert_eq!(v_with["js_dir"], "../web");
+
+        // Verify sibling js_dir takes precedence in `npm::read_local_package_versions`.
+        let root =
+            std::env::temp_dir().join(format!("cargo-mires-publish-js-dir-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let rust_dir = root.join("rust");
+        let web_dir = root.join("web");
+        fs::create_dir_all(&rust_dir).unwrap();
+        fs::create_dir_all(&web_dir).unwrap();
+        fs::write(
+            web_dir.join("package.json"),
+            r#"{"dependencies": {"react": "19.1.0", "lucide-react": "^0.511.0"}}"#,
+        )
+        .unwrap();
+        fs::write(
+            root.join("package.json"),
+            r#"{"dependencies": {"react": "^18.0.0"}}"#,
+        )
+        .unwrap();
+
+        let versions = npm::read_local_package_versions(&[
+            web_dir.as_path(),
+            rust_dir.as_path(),
+            Path::new(&root),
+        ]);
+        assert_eq!(versions.get("react").map(String::as_str), Some("^19.1.0"));
+        assert_eq!(
+            versions.get("lucide-react").map(String::as_str),
+            Some("^0.511.0")
+        );
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

@@ -774,7 +774,7 @@ mod tests {
 
             assert_eq!(
                 CounterProps::__MIRES_TS_TYPE,
-                r#"{ readonly initialCount: number; readonly label?: string; readonly onChange: (arg0: number) => void; readonly "data-id": string; count: number; readonly id: string; "aria-label"?: string; "data-step": number; readonly onReset?: () => void; readonly type: string }"#
+                r#"{ readonly initialCount: number; readonly label?: string; readonly onChange: (value: number) => void; readonly "data-id": string; count: number; readonly id: string; "aria-label"?: string; "data-step": number; readonly onReset?: () => void; readonly type: string }"#
             );
             assert_eq!(MutableConfig::__MIRES_TS_TYPE, "MutableConfig");
 
@@ -955,19 +955,19 @@ mod tests {
                 concat!(
                     "{ ",
                     "readonly items: T[]; ",
-                    "readonly onSelect: (arg0: T) => void; ",
+                    "readonly onSelect: (value: T) => void; ",
                     "selected?: T; ",
                     "readonly label: string; ",
                     "readonly boxed: HostBox<T>; ",
                     "readonly extra: Record<string, unknown>; ",
-                    "onDispose: ((arg0: number) => void) & { dispose(): void }; ",
+                    "onDispose: ((value: number) => void) & { dispose(): void }; ",
                     "readonly pending: Promise<T>",
                     " }"
                 )
             );
             assert_eq!(
                 ExtendedProps::<NonCopyModel>::__MIRES_TS_TYPE,
-                "BaseProps & { readonly items: T[]; readonly active?: T; readonly state?: HostBox<T>; readonly cleanup?: ((arg0: T) => void) & { dispose(): void } }"
+                "BaseProps & { readonly items: T[]; readonly active?: T; readonly state?: HostBox<T>; readonly cleanup?: ((value: T) => void) & { dispose(): void } }"
             );
             assert_eq!(
                 FilterListProps::<i32>::__MIRES_TS_TYPE,

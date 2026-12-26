@@ -1,6 +1,6 @@
 //! Pure-std file-watching loop for `cargo mires watch`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::env;
 use std::ffi::OsString;
 use std::fs;
@@ -10,8 +10,9 @@ use std::time::{Duration, SystemTime};
 
 use sha2::{Digest, Sha256};
 
+use crate::bindgen;
 use crate::build_cmd;
-use crate::cli::BuildCliOptions;
+use crate::cli::{BindgenCliOptions, BuildCliOptions};
 use crate::error::Result;
 use crate::link;
 use crate::metadata;
@@ -66,22 +67,43 @@ pub type Snapshot = BTreeMap<PathBuf, FileStamp>;
 #[derive(Clone, Debug)]
 struct WatchState {
     workspace_root: PathBuf,
+    manifest_path: PathBuf,
     roots: Vec<(PathBuf, PathBuf)>,
     canonical_ignores: Vec<PathBuf>,
+    bindgen_inputs: BTreeSet<PathBuf>,
+    canonical_bindgen_inputs: BTreeSet<PathBuf>,
 }
 
 impl WatchState {
-    fn from_context(ctx: &metadata::PackageContext) -> Self {
+    fn from_context(ctx: &metadata::PackageContext, opts: &BuildCliOptions) -> Self {
         let roots = watched_roots(
             &ctx.workspace_root,
             &ctx.package.manifest_dir,
             &ctx.dep_files,
         );
         let ignore_dirs = vec![ctx.config.out_dir.clone(), ctx.target_directory.clone()];
-        Self::new(ctx.workspace_root.clone(), &roots, &ignore_dirs)
+        let cwd = env::current_dir().ok();
+        let bindgen_inputs = bindgen::resolve_local_bindgen_inputs(
+            &ctx.package.manifest_path,
+            opts.cargo.package.as_deref(),
+            cwd.as_deref(),
+        );
+        Self::new(
+            ctx.workspace_root.clone(),
+            ctx.package.manifest_path.clone(),
+            &roots,
+            &ignore_dirs,
+            bindgen_inputs,
+        )
     }
 
-    fn new(workspace_root: PathBuf, roots: &[PathBuf], ignore_dirs: &[PathBuf]) -> Self {
+    fn new(
+        workspace_root: PathBuf,
+        manifest_path: PathBuf,
+        roots: &[PathBuf],
+        ignore_dirs: &[PathBuf],
+        bindgen_inputs: BTreeSet<PathBuf>,
+    ) -> Self {
         let canonical_roots = roots
             .iter()
             .map(|r| {
@@ -93,10 +115,17 @@ impl WatchState {
             .iter()
             .map(|p| fs::canonicalize(p).unwrap_or_else(|_| p.clone()))
             .collect();
+        let canonical_bindgen_inputs = bindgen_inputs
+            .iter()
+            .map(|p| fs::canonicalize(p).unwrap_or_else(|_| p.clone()))
+            .collect();
         Self {
             workspace_root,
+            manifest_path,
             roots: canonical_roots,
             canonical_ignores,
+            bindgen_inputs,
+            canonical_bindgen_inputs,
         }
     }
 
@@ -105,20 +134,49 @@ impl WatchState {
         for (root, canon_root) in &self.roots {
             scan_dir_iterative(root, canon_root, &self.canonical_ignores, &mut snapshot);
         }
+        for input in &self.bindgen_inputs {
+            if let Ok(meta) = fs::metadata(input) {
+                snapshot.insert(
+                    input.clone(),
+                    FileStamp {
+                        len: meta.len(),
+                        modified: meta.modified().ok(),
+                    },
+                );
+            }
+        }
         snapshot
+    }
+
+    fn has_bindgen_input_change(&self, changed: &[PathBuf]) -> bool {
+        changed.iter().any(|path| {
+            self.bindgen_inputs.contains(path)
+                || self
+                    .canonical_bindgen_inputs
+                    .contains(&fs::canonicalize(path).unwrap_or_else(|_| path.clone()))
+        })
     }
 }
 
 /// Run an initial build and then poll workspace/crate sources every 300ms for changes.
 pub fn run(opts: &BuildCliOptions) -> Result<()> {
     let ctx = metadata::load_package_context(opts)?;
-    let mut watch_state = WatchState::from_context(&ctx);
+    let mut watch_state = WatchState::from_context(&ctx, opts);
 
     let mut daemon = start_watch_daemon(opts, &ctx.target_directory);
 
     let mut last_snapshot = watch_state.snapshot();
     run_once(opts);
-    eprintln!("watching for changes in Rust sources, crate assets, and Cargo manifests (Ctrl-C to stop)...");
+    if watch_state.bindgen_inputs.is_empty() {
+        eprintln!(
+            "watching for changes in Rust sources, crate assets, and Cargo manifests (Ctrl-C to stop)..."
+        );
+    } else {
+        eprintln!(
+            "watching for changes in Rust sources, crate assets, Cargo manifests, and {} local bindgen source(s) (Ctrl-C to stop)...",
+            watch_state.bindgen_inputs.len()
+        );
+    }
 
     loop {
         thread::sleep(POLL_INTERVAL);
@@ -130,11 +188,12 @@ pub fn run(opts: &BuildCliOptions) -> Result<()> {
         let manifest_changed = changed
             .iter()
             .any(|path| path.file_name().and_then(|n| n.to_str()) == Some("Cargo.toml"));
+        let bindgen_changed = watch_state.has_bindgen_input_change(&changed);
 
         if manifest_changed {
             match metadata::load_package_context(opts) {
                 Ok(reloaded) => {
-                    watch_state = WatchState::from_context(&reloaded);
+                    watch_state = WatchState::from_context(&reloaded, opts);
                     last_snapshot = watch_state.snapshot();
                 }
                 Err(err) => {
@@ -155,17 +214,39 @@ pub fn run(opts: &BuildCliOptions) -> Result<()> {
                 .strip_prefix(&watch_state.workspace_root)
                 .unwrap_or(first)
                 .display();
+            let action = if bindgen_changed {
+                "syncing bindgen and rebuilding"
+            } else {
+                "rebuilding"
+            };
             if changed.len() == 1 {
-                eprintln!("\nchange detected in {display}; rebuilding...");
+                eprintln!("\nchange detected in {display}; {action}...");
             } else {
                 eprintln!(
-                    "\nchange detected in {display} (+{} more); rebuilding...",
+                    "\nchange detected in {display} (+{} more); {action}...",
                     changed.len() - 1
                 );
             }
         } else {
             eprintln!("\nchange detected; rebuilding...");
         }
+
+        if bindgen_changed {
+            let sync_opts = BindgenCliOptions {
+                sync: true,
+                manifest_path: Some(watch_state.manifest_path.clone()),
+                package: opts.cargo.package.clone(),
+                ..BindgenCliOptions::default()
+            };
+            if let Err(err) = bindgen::run_bindgen(&sync_opts) {
+                eprintln!("error: {err}");
+                continue;
+            }
+            // Refresh snapshot after `--sync` rewrites generated `.rs` bindings so we don't
+            // trigger a redundant second rebuild on the next poll tick.
+            last_snapshot = watch_state.snapshot();
+        }
+
         if let Some(guard) = daemon.as_mut() {
             guard.restart_if_exited(opts.compile.verbose);
         }
@@ -521,10 +602,13 @@ fn watched_roots(
 /// Iteratively scan `roots` for Rust sources, crate assets, and Cargo manifests, skipping build/VCS dirs.
 #[cfg(test)]
 pub fn snapshot_files(roots: &[PathBuf], ignore_dirs: &[PathBuf]) -> Snapshot {
+    let ws = roots.first().cloned().unwrap_or_default();
     let state = WatchState::new(
-        roots.first().cloned().unwrap_or_default(),
+        ws.clone(),
+        ws.join("Cargo.toml"),
         roots,
         ignore_dirs,
+        BTreeSet::new(),
     );
     state.snapshot()
 }
@@ -824,5 +908,104 @@ mod tests {
             prev_env,
             "DaemonGuard::drop should restore previous MIRES_DAEMON_SOCK"
         );
+    }
+
+    #[test]
+    fn watch_state_tracks_local_bindgen_sources_and_ignores_node_modules() {
+        let root = unique_temp_dir("bindgen-watch");
+        let src_dir = root.join("src");
+        let web_dir = root.join("web");
+        let nm_pkg = web_dir.join("node_modules").join("dep-lib");
+        fs::create_dir_all(&src_dir).expect("mkdir src");
+        fs::create_dir_all(web_dir.join("src")).expect("mkdir web/src");
+        fs::create_dir_all(&nm_pkg).expect("mkdir nm");
+
+        let bridge_tsx = web_dir.join("src").join("bridge.tsx");
+        fs::write(
+            &bridge_tsx,
+            "export function ping(): number { return 1; }\n",
+        )
+        .expect("write bridge.tsx");
+        fs::write(
+            nm_pkg.join("package.json"),
+            r#"{"name": "dep-lib", "types": "index.d.ts"}"#,
+        )
+        .expect("write dep pkg");
+        fs::write(
+            nm_pkg.join("index.d.ts"),
+            "export declare function dep(): void;\n",
+        )
+        .expect("write dep dts");
+        fs::write(src_dir.join("lib.rs"), "pub fn init() {}\n").expect("write lib.rs");
+
+        let manifest = root.join("Cargo.toml");
+        fs::write(
+            &manifest,
+            r#"[package]
+name = "watch-bindgen-demo"
+version = "0.1.0"
+edition = "2021"
+
+[package.metadata.mires]
+js-dir = "web"
+
+[package.metadata.mires.bindgen."src/bridge.rs"]
+package = "src/bridge.tsx"
+
+[package.metadata.mires.bindgen."src/dep.rs"]
+package = "dep-lib"
+"#,
+        )
+        .expect("write Cargo.toml");
+
+        let inputs = bindgen::resolve_local_bindgen_inputs(&manifest, None, Some(&root));
+        assert_eq!(
+            inputs.len(),
+            1,
+            "expected only local bridge.tsx: {inputs:?}"
+        );
+        let tracked_bridge = inputs.iter().next().expect("tracked bridge").clone();
+        assert_eq!(
+            fs::canonicalize(&tracked_bridge).expect("canon tracked"),
+            fs::canonicalize(&bridge_tsx).expect("canon bridge")
+        );
+
+        let state = WatchState::new(
+            root.clone(),
+            manifest,
+            std::slice::from_ref(&root),
+            &[],
+            inputs,
+        );
+        let snap1 = state.snapshot();
+        assert!(
+            snap1.contains_key(&tracked_bridge),
+            "snapshot must include local bindgen input"
+        );
+
+        // Editing the local `.tsx` bridge file is detected and classified as a bindgen input change.
+        fs::write(
+            &bridge_tsx,
+            "export function ping(): number { return 42; }\n",
+        )
+        .expect("update bridge.tsx");
+        let snap2 = state.snapshot();
+        let changed = diff_snapshots(&snap1, &snap2);
+        assert!(
+            state.has_bindgen_input_change(&changed),
+            "expected bindgen input change for {changed:?}"
+        );
+
+        // Editing a Rust file alone must NOT classify as a bindgen input change.
+        let lib_rs = src_dir.join("lib.rs");
+        fs::write(&lib_rs, "pub fn init() -> i32 { 2 }\n").expect("update lib.rs");
+        let snap3 = state.snapshot();
+        let changed_rs = diff_snapshots(&snap2, &snap3);
+        assert!(
+            !state.has_bindgen_input_change(&changed_rs),
+            "Rust-only edit must not trigger bindgen --sync: {changed_rs:?}"
+        );
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

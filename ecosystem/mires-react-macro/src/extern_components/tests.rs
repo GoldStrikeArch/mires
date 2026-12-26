@@ -267,3 +267,49 @@ fn extern_components_support_generics_mixins_class_alias_and_extra_attrs() {
         "{controls}"
     );
 }
+
+#[test]
+fn extern_components_js_value_props_use_into_extern_js_prop_and_omit_undefined() {
+    let out = expand_ok(
+        r#"
+        module = "@mui/material";
+
+        pub fn MuiButton(
+            variant: Option<JsValue>,
+            color: Option<mires::JsValue>,
+            sx: Option<mires::prelude::JsValue>,
+            payload: JsValue,
+            disabled: Option<bool>,
+            children: Option<String>,
+        );
+        "#,
+    );
+
+    assert!(
+        out.contains(":: mires_react :: __private :: IntoOptionalExternJsProp < __MiresM >"),
+        "{out}"
+    );
+    assert!(
+        out.contains(
+            ":: mires_react :: __private :: IntoOptionalExternJsProp :: into_optional_extern_js_prop"
+        ),
+        "{out}"
+    );
+    assert!(
+        out.contains(":: mires_react :: __private :: IntoExternJsProp < __MiresM >"),
+        "{out}"
+    );
+    assert!(
+        out.contains(":: mires_react :: __private :: IntoExternJsProp :: into_extern_js_prop"),
+        "{out}"
+    );
+    assert!(
+        out.contains(":: mires_react :: __private :: IntoExternOptionalProp < bool >"),
+        "{out}"
+    );
+    assert!(out.contains("pub fn __mires_lit_variant"), "{out}");
+    assert!(out.contains("pub fn __mires_lit_payload"), "{out}");
+    assert!(out.contains("pub fn __mires_lit_children"), "{out}");
+    #[cfg(feature = "ssr")]
+    assert!(out.contains("pub fn __mires_lit_children_ssr"), "{out}");
+}

@@ -8,6 +8,9 @@ pub struct DtsFile {
     pub exports: Vec<TsExportDirective>,
     pub references: Vec<String>,
     pub warnings: Vec<String>,
+    /// Warnings paired with their enclosing top-level declaration name (when any), allowing
+    /// `--include` pruning to discard parser warnings from filtered-out declarations.
+    pub decl_warnings: Vec<(Option<String>, String)>,
 }
 
 /// One named binding in an `import { A, B as C }` or `export { A, B as C }` list.

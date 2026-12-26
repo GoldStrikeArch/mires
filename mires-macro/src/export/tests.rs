@@ -226,6 +226,7 @@ fn struct_export_passes_through_and_rejects_raw() {
         Some(ExportSchemaWire::Struct {
             js_name: Some("JsCounter".to_owned()),
             fields: Vec::new(),
+            field_arg_names: Vec::new(),
         })
     );
 
@@ -1060,7 +1061,7 @@ fn default_export_and_host_validation_reject_invalid_forms() {
         (
             "",
             "pub struct Props { #[js_export(raw)] value: i32 }",
-            "only `rename = \"..\"`, `skip`, `default`, and `skip_serializing_if_none` are supported on struct/enum field",
+            "only `rename = \"..\"`, `skip`, `default`, `skip_serializing_if_none`, `arg = \"..\"`, and `args(..)` are supported on struct/enum field",
         ),
         (
             "",
@@ -1254,6 +1255,7 @@ fn enum_tag_emits_export_schema_const_and_rejects_invalid_targets() {
             tag: Some("type".to_owned()),
             variants: Vec::new(),
             fields: Vec::new(),
+            field_arg_names: Vec::new(),
         }
     );
 
@@ -2363,4 +2365,148 @@ fn impl_rename_all_none_and_optional_new_classify_cleanly() {
         opt_new.contains(r#"unsafe (export_name = "__mires_cls$Maybe$__drop$"#),
         "{opt_new}"
     );
+}
+
+#[test]
+fn struct_and_enum_callback_arg_names_emit_schema_and_validate_arity_and_idents() {
+    let expanded = expand_str(
+        "",
+        r#"
+        pub struct SliderProps {
+            #[js(arg = "nextCount")]
+            pub on_change: JsCallback<(i32,), ()>,
+            #[js(args("min", "max"))]
+            pub on_range: Option<JsFn<(i32, i32), bool>>,
+            #[js_export(args("reason"))]
+            pub on_dispose: DisposableCallback<(String,), ()>,
+            #[js(args())]
+            pub on_reset: JsCallback<(), ()>,
+        }
+        "#,
+    )
+    .expect("valid callback arg names expand cleanly");
+    assert!(!expanded.contains("# [js"), "{expanded}");
+    assert!(!expanded.contains("# [js_export"), "{expanded}");
+    let schema = extract_schema_const(&expanded).expect("emits __MIRES_EXPORT_SCHEMA");
+    assert_eq!(
+        schema.field_arg_names(None, "on_change"),
+        Some(&["nextCount".to_owned()][..])
+    );
+    assert_eq!(
+        schema.field_arg_names(None, "on_range"),
+        Some(&["min".to_owned(), "max".to_owned()][..])
+    );
+    assert_eq!(
+        schema.field_arg_names(None, "on_dispose"),
+        Some(&["reason".to_owned()][..])
+    );
+    // 0-arg `args()` validates arity 0 == 0 without emitting an empty wire entry.
+    assert_eq!(schema.field_arg_names(None, "on_reset"), None);
+
+    // Combined with `#[derive(ToJs, FromJs)]`: strips `arg`/`args` from `#[js(..)]` while
+    // retaining codec entries (`rename`) for the derive macro.
+    let derived = expand_str(
+        "",
+        r#"
+        #[derive(ToJs, FromJs)]
+        pub struct FormHooks {
+            #[js(rename = "onSubmit", arg = "payload")]
+            pub submit_cb: JsCallback<(String,), ()>,
+            #[js(args("x", "y"))]
+            pub on_move: JsCallback<(f64, f64), ()>,
+        }
+        "#,
+    )
+    .expect("codec derive preserves rename and strips arg/args");
+    assert!(
+        derived.contains(r#"# [js (rename = "onSubmit")]"#),
+        "rename must remain for ToJs/FromJs:\n{derived}"
+    );
+    assert!(
+        !derived.contains(r#"arg = "payload""#) && !derived.contains(r#"args ("x" , "y")"#),
+        "arg/args must be stripped before codec derives:\n{derived}"
+    );
+    let derived_schema = extract_schema_const(&derived).expect("emits schema");
+    assert_eq!(
+        derived_schema.field_js_name(None, "submit_cb"),
+        Some("onSubmit")
+    );
+    assert_eq!(
+        derived_schema.field_arg_names(None, "submit_cb"),
+        Some(&["payload".to_owned()][..])
+    );
+    assert_eq!(
+        derived_schema.field_arg_names(None, "on_move"),
+        Some(&["x".to_owned(), "y".to_owned()][..])
+    );
+
+    // Enum variant callback fields emit variant-scoped arg names.
+    let enum_expanded = expand_str(
+        r#"tag = "kind""#,
+        r#"
+        pub enum Action {
+            Move {
+                #[js(args("x", "y"))]
+                handler: JsCallback<(i32, i32), ()>,
+            },
+            Reset(#[js(arg = "force")] JsCallback<(bool,), ()>),
+        }
+        "#,
+    )
+    .expect("enum callback arg names expand");
+    let enum_schema = extract_schema_const(&enum_expanded).expect("emits enum schema");
+    assert_eq!(
+        enum_schema.field_arg_names(Some("Move"), "handler"),
+        Some(&["x".to_owned(), "y".to_owned()][..])
+    );
+    assert_eq!(
+        enum_schema.field_arg_names(Some("Reset"), "0"),
+        Some(&["force".to_owned()][..])
+    );
+
+    // Reject invalid identifiers, reserved words, duplicate names, non-callback fields, and wrong arity.
+    for (item, expected_err) in [
+        (
+            r#"pub struct S { #[js(arg = "123bad")] pub cb: JsCallback<(i32,), ()> }"#,
+            "not a valid JavaScript parameter identifier",
+        ),
+        (
+            r#"pub struct S { #[js(arg = "class")] pub cb: JsCallback<(i32,), ()> }"#,
+            "JavaScript reserved word",
+        ),
+        (
+            r#"pub struct S { #[js(arg = "arguments")] pub cb: JsCallback<(i32,), ()> }"#,
+            "JavaScript reserved word",
+        ),
+        (
+            r#"pub struct S { #[js(args("x", "x"))] pub cb: JsCallback<(i32, i32), ()> }"#,
+            "duplicate callback parameter name `x`",
+        ),
+        (
+            r#"pub struct S { #[js(arg = "next")] pub count: i32 }"#,
+            "can only be used on callback fields",
+        ),
+        (
+            r#"pub struct S { #[js(arg = "next")] pub cb: JsCallback<(), ()> }"#,
+            "callback takes 0 arguments, but 1 parameter name",
+        ),
+        (
+            r#"pub struct S { #[js(args("a", "b"))] pub cb: JsCallback<(i32,), ()> }"#,
+            "callback takes 1 argument, but 2 parameter names",
+        ),
+        (
+            r#"pub struct S { #[js(arg = "a")] pub cb: JsCallback<(i32, i32), ()> }"#,
+            "callback takes 2 arguments, but 1 parameter name",
+        ),
+        (
+            r#"pub struct S { #[js(skip, arg = "a")] pub cb: JsCallback<(i32,), ()> }"#,
+            "cannot be combined with `skip`",
+        ),
+    ] {
+        let err = expand_str("", item).unwrap_err();
+        assert!(
+            err.contains(expected_err),
+            "expected `{expected_err}` for `{item}`, got: {err}"
+        );
+    }
 }

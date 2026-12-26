@@ -7,8 +7,8 @@ use std::path::PathBuf;
 
 use mires_object::manifest::{Manifest, MANIFEST_VERSION};
 use mires_object::opts::{
-    is_chunk_name, EcmaTarget, MinifyMode, Modules, OptimizerMode, Opts, Profile, RawOpts,
-    RuntimeMode,
+    is_chunk_name, ChunkExt, EcmaTarget, MinifyMode, Modules, OptimizerMode, Opts, Profile,
+    RawOpts, RuntimeMode,
 };
 
 use crate::item::{read_object, ItemKind};
@@ -30,6 +30,7 @@ pub struct LinkPlan {
     pub sources: BTreeMap<String, String>,
     pub test_main_crate: Option<String>,
     pub assert_zero_witness_failures: Option<bool>,
+    pub rsc_split: bool,
 }
 
 impl LinkPlan {
@@ -48,6 +49,7 @@ impl LinkPlan {
             sources: manifest.sources.into_iter().collect(),
             test_main_crate: None,
             assert_zero_witness_failures: None,
+            rsc_split: false,
         }
     }
 
@@ -106,6 +108,13 @@ impl LinkPlan {
     /// if any witness check rejects a rewrite).
     pub fn assert_zero_witness_failures(mut self, strict: bool) -> Self {
         self.assert_zero_witness_failures = Some(strict);
+        self
+    }
+
+    /// Enables automatic per-export React Server/Client boundary splitting for mixed primary
+    /// ES modules (`--rsc-split`).
+    pub fn rsc_split(mut self, enabled: bool) -> Self {
+        self.rsc_split = enabled;
         self
     }
 
@@ -194,7 +203,14 @@ pub fn link_plan(plan: &LinkPlan) -> LinkResult {
 
     let _strict_guard =
         crate::opt::witness::StrictZeroFailuresGuard::scoped(plan.assert_zero_witness_failures);
-    let errors = crate::link::run_with_test_main(&manifest, test_main_symbol.as_deref());
+    let errors = crate::link::run_with_options(
+        &manifest,
+        crate::link::LinkRunOptions {
+            test_main: test_main_symbol.as_deref(),
+            caches: None,
+            rsc_split: plan.rsc_split,
+        },
+    );
     let manifest_path = if errors == 0 {
         plan.output
             .as_deref()
@@ -344,20 +360,23 @@ pub fn is_crate_main_symbol(ident: &str) -> bool {
 // CLI argument parsers for `--manifest [--test-main]` and `--link`
 // -------------------------------------------------------------------------------------------
 
-/// Parsed arguments for `mires-link --manifest <path> [--test-main <crate>] [--assert-zero-witness-failures]`.
+/// Parsed arguments for `mires-link --manifest <path> [--test-main <crate>] [--rsc-split] [--assert-zero-witness-failures]`.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ManifestCliArgs {
     pub manifest: PathBuf,
     pub test_main: Option<String>,
     pub assert_zero_witness_failures: Option<bool>,
+    pub rsc_split: Option<bool>,
 }
 
-/// Parses arguments for `--manifest <path>` with optional `--test-main <crate>` and
-/// `--assert-zero-witness-failures` / `--no-assert-zero-witness-failures` in any order.
+/// Parses arguments for `--manifest <path>` with optional `--test-main <crate>`,
+/// `--rsc-split` / `--no-rsc-split`, and `--assert-zero-witness-failures` /
+/// `--no-assert-zero-witness-failures` in any order.
 pub fn parse_manifest_args(args: &[String]) -> Result<ManifestCliArgs, String> {
     let mut manifest: Option<PathBuf> = None;
     let mut test_main: Option<String> = None;
     let mut assert_zero_witness_failures: Option<bool> = None;
+    let mut rsc_split: Option<bool> = None;
     let mut i = 0;
 
     while i < args.len() {
@@ -376,6 +395,13 @@ pub fn parse_manifest_args(args: &[String]) -> Result<ManifestCliArgs, String> {
                 }
                 let crate_name = take_value(args, &mut i, flag, inline)?;
                 test_main = Some(crate_name);
+            }
+            "--rsc-split" => {
+                rsc_split = Some(parse_optional_bool_flag(flag, inline)?);
+            }
+            "--no-rsc-split" => {
+                reject_value(flag, inline)?;
+                rsc_split = Some(false);
             }
             "--assert-zero-witness-failures" => {
                 assert_zero_witness_failures = Some(parse_optional_bool_flag(flag, inline)?);
@@ -396,6 +422,7 @@ pub fn parse_manifest_args(args: &[String]) -> Result<ManifestCliArgs, String> {
         manifest,
         test_main,
         assert_zero_witness_failures,
+        rsc_split,
     })
 }
 
@@ -450,6 +477,20 @@ pub fn parse_link_args(args: &[String]) -> Result<LinkPlan, String> {
                     ));
                 }
                 raw.shared_chunk = value;
+            }
+            "--chunk-ext" => {
+                let value = take_value(args, &mut i, flag, inline)?;
+                let parsed = ChunkExt::parse(&value).ok_or_else(|| {
+                    format!("invalid value `{value}` for `--chunk-ext` (expected `js` or `mjs`)")
+                })?;
+                raw.chunk_ext = parsed;
+            }
+            "--rsc-split" => {
+                plan.rsc_split = parse_optional_bool_flag(flag, inline)?;
+            }
+            "--no-rsc-split" => {
+                reject_value(flag, inline)?;
+                plan.rsc_split = false;
             }
             "--profile" => {
                 let value = take_value(args, &mut i, flag, inline)?;
@@ -1089,6 +1130,7 @@ mod tests {
                 manifest: PathBuf::from("m.bin"),
                 test_main: None,
                 assert_zero_witness_failures: None,
+                rsc_split: None,
             }
         );
 
@@ -1102,6 +1144,7 @@ mod tests {
             manifest: PathBuf::from("m.bin"),
             test_main: Some("shared".to_owned()),
             assert_zero_witness_failures: None,
+            rsc_split: None,
         };
         assert_eq!(after, expected);
         assert_eq!(before, expected);
@@ -1146,6 +1189,38 @@ mod tests {
         assert!(parse_manifest_args(&strs(&["--test-main", "shared"])).is_err());
         assert!(parse_manifest_args(&strs(&["--manifest", "a", "--manifest", "b"])).is_err());
         assert!(parse_manifest_args(&strs(&["--manifest", "a", "--unknown"])).is_err());
+
+        let rsc_on = parse_manifest_args(&strs(&["--manifest", "m.bin", "--rsc-split"])).unwrap();
+        assert_eq!(rsc_on.rsc_split, Some(true));
+        let rsc_inline =
+            parse_manifest_args(&strs(&["--manifest", "m.bin", "--rsc-split=off"])).unwrap();
+        assert_eq!(rsc_inline.rsc_split, Some(false));
+        let rsc_no =
+            parse_manifest_args(&strs(&["--manifest", "m.bin", "--no-rsc-split"])).unwrap();
+        assert_eq!(rsc_no.rsc_split, Some(false));
+
+        let link_rsc = parse_link_args(&strs(&[
+            "--out",
+            "out.mjs",
+            "--obj",
+            "a.o",
+            "--chunk-ext",
+            "mjs",
+            "--rsc-split",
+        ]))
+        .unwrap();
+        assert!(link_rsc.rsc_split);
+        assert_eq!(link_rsc.opts.chunk_ext(), ChunkExt::Mjs);
+
+        let link_no_rsc = parse_link_args(&strs(&[
+            "--out",
+            "out.mjs",
+            "--obj",
+            "a.o",
+            "--no-rsc-split",
+        ]))
+        .unwrap();
+        assert!(!link_no_rsc.rsc_split);
     }
 
     #[test]

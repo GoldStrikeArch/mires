@@ -40,6 +40,19 @@ struct CargoArtifactTarget {
     kind: Vec<String>,
 }
 
+pub(super) const ENV_RSC_SPLIT: &str = "MIRES_RSC_SPLIT";
+
+/// Collect link-affecting environment overrides including the build's RSC-split setting
+/// (`MIRES_RSC_SPLIT=1` when `use_client` is active) so toggling `--use-client` invalidates
+/// `mires_link_fp` without invalidating cached dependency `.rlib`s (`mires_build_fp`).
+pub(super) fn effective_link_env_overrides(use_client: bool) -> Vec<(String, String)> {
+    let mut overrides = collect_link_env_overrides();
+    if use_client {
+        overrides.push((ENV_RSC_SPLIT.to_owned(), "1".to_owned()));
+    }
+    overrides
+}
+
 pub(super) fn run_cargo_rustc(
     plan: &BuildPlan,
     toolchain: &ToolchainInfo,
@@ -62,7 +75,7 @@ pub(super) fn run_cargo_rustc(
 
     let profile = ctx.config.profile();
     let codegen_units = resolve_codegen_units(profile);
-    let link_env_overrides = collect_link_env_overrides();
+    let link_env_overrides = effective_link_env_overrides(ctx.config.use_client);
     let build_fp = compute_build_fp(
         toolchain,
         ctx.config.panic,
@@ -134,6 +147,11 @@ pub(super) fn run_cargo_rustc(
         .stderr(Stdio::inherit());
     if plan.react_report && env::var_os("MIRES_REACT_REPORT").is_none() {
         cmd.env("MIRES_REACT_REPORT", "manifest");
+    }
+    if ctx.config.use_client {
+        cmd.env(ENV_RSC_SPLIT, "1");
+    } else {
+        cmd.env_remove(ENV_RSC_SPLIT);
     }
 
     let target_dir = plan

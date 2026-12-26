@@ -63,6 +63,21 @@ impl SuspensePropsBuilder {
         self
     }
 
+    #[doc(hidden)]
+    #[must_use]
+    pub fn __mires_lit_children(self, value: &str) -> Self {
+        self.children(value)
+    }
+
+    #[cfg(feature = "ssr")]
+    #[doc(hidden)]
+    #[must_use]
+    pub fn __mires_lit_children_ssr(self, _raw: &'static str, escaped_html: &'static str) -> Self {
+        self.children(crate::ssr::ssr_html_node(crate::ssr::ssr_html_from_str(
+            escaped_html,
+        )))
+    }
+
     #[must_use]
     pub fn build(self) -> (ReactNode, ReactNode) {
         (
@@ -299,6 +314,21 @@ impl ErrorBoundaryPropsBuilder {
     pub fn children(mut self, value: impl IntoReactNode) -> Self {
         self.children = Some(value.into_react_node());
         self
+    }
+
+    #[doc(hidden)]
+    #[must_use]
+    pub fn __mires_lit_children(self, value: &str) -> Self {
+        self.children(value)
+    }
+
+    #[cfg(feature = "ssr")]
+    #[doc(hidden)]
+    #[must_use]
+    pub fn __mires_lit_children_ssr(self, _raw: &'static str, escaped_html: &'static str) -> Self {
+        self.children(crate::ssr::ssr_html_node(crate::ssr::ssr_html_from_str(
+            escaped_html,
+        )))
     }
 
     #[must_use]

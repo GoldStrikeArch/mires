@@ -349,6 +349,150 @@ impl JsValue {
     }
 }
 
+impl JsValue {
+    /// Whether this value is `null` or `undefined`.
+    #[inline(always)]
+    #[must_use]
+    pub fn is_nullish(self) -> bool {
+        self.is_null() || self.is_undefined()
+    }
+
+    /// Encodes any Rust value `&T` into a native JavaScript [`JsValue`] via compiler-driven
+    /// [`marshal_to_js`](crate::marshal_to_js), without requiring `#[derive(ToJs)]` or `serde`.
+    ///
+    /// # Panics
+    ///
+    /// Panics when called on a non-`mires` native host target.
+    #[inline]
+    #[must_use]
+    pub fn encode<T: ?Sized>(value: &T) -> Self {
+        crate::marshal_to_js(value)
+    }
+
+    /// Decodes this JavaScript value into any Rust type `T` via compiler-driven
+    /// [`marshal_from_js`](crate::marshal_from_js), without requiring `#[derive(FromJs)]` or
+    /// `serde`.
+    ///
+    /// Synchronous JavaScript exceptions raised during marshaling (such as `TypeError` on an
+    /// unexpected host shape) are caught and returned as [`JsDecodeError`](crate::JsDecodeError).
+    /// For explicit `#[derive(FromJs)]` custom field attributes, use
+    /// [`FromJs::from_js`](crate::FromJs::from_js).
+    ///
+    /// ```no_run
+    /// use mires::prelude::*;
+    ///
+    /// #[derive(Default)]
+    /// struct User {
+    ///     id: u32,
+    ///     name: String,
+    /// }
+    ///
+    /// fn round_trip(user: &User) -> Result<User, JsError> {
+    ///     let raw = JsValue::encode(user);
+    ///     let name: String = raw.get_as("name")?;
+    ///     let _ = name;
+    ///     let _fallback: User = raw.get_prop("missing").decode_or_default();
+    ///     raw.decode()
+    /// }
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// Returns [`JsDecodeError`](crate::JsDecodeError) if JavaScript throws while decoding `T`.
+    ///
+    /// # Panics
+    ///
+    /// Panics when called on a non-`mires` native host target.
+    #[inline]
+    pub fn decode<T>(self) -> Result<T, crate::JsDecodeError> {
+        crate::marshal_from_js(self)
+    }
+
+    /// Decodes a JSON-parsed JavaScript value (for example from `JSON.parse` or Fetch
+    /// `response.json()`) into any Rust type `T` via compiler-driven
+    /// [`marshal_from_js_json`](crate::marshal_from_js_json), without requiring
+    /// `#[derive(FromJs)]` or `serde`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`JsDecodeError`](crate::JsDecodeError) if JavaScript throws while decoding `T`.
+    ///
+    /// # Panics
+    ///
+    /// Panics when called on a non-`mires` native host target.
+    #[inline]
+    pub fn decode_json<T>(self) -> Result<T, crate::JsDecodeError> {
+        crate::marshal_from_js_json(self)
+    }
+
+    /// Decodes this JavaScript value directly into `T` via
+    /// [`marshal_from_js_unchecked`](crate::marshal_from_js_unchecked) without a `try`/`catch`
+    /// boundary.
+    ///
+    /// Prefer [`decode`](Self::decode) for untrusted JavaScript inputs.
+    ///
+    /// # Panics
+    ///
+    /// Panics when called on a non-`mires` native host target.
+    #[inline]
+    #[must_use]
+    pub fn decode_unchecked<T>(self) -> T {
+        crate::marshal_from_js_unchecked(self)
+    }
+
+    /// Decodes this JavaScript value into `T` via [`decode`](Self::decode), returning
+    /// `T::default()` if `self` is `null` or `undefined`, or if decoding fails.
+    ///
+    /// # Panics
+    ///
+    /// Panics when called on a non-`mires` native host target.
+    #[inline]
+    #[must_use]
+    pub fn decode_or_default<T: Default>(self) -> T {
+        if self.is_nullish() {
+            T::default()
+        } else {
+            self.decode::<T>().unwrap_or_default()
+        }
+    }
+
+    /// Reads property `key` using JavaScript optional-chaining semantics (`self?.[key]`),
+    /// returning [`JsValue::undefined`] when `self` is `null` or `undefined`.
+    ///
+    /// # Panics
+    ///
+    /// Panics when called on a non-`mires` native host target.
+    #[inline(always)]
+    #[must_use]
+    pub fn get_prop(self, key: &str) -> Self {
+        if self.is_nullish() {
+            Self::undefined()
+        } else {
+            js_prop_get(self, key)
+        }
+    }
+
+    /// Reads property `key` via [`get_prop`](Self::get_prop) and decodes it into `T` via
+    /// [`decode`](Self::decode), without requiring `#[derive(FromJs)]` or `serde`.
+    ///
+    /// Matches [`JsObject::get_as`](crate::JsObject::get_as) by prefixing any decode error with
+    /// `key`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`JsDecodeError`](crate::JsDecodeError) prefixed with `key` if decoding fails.
+    ///
+    /// # Panics
+    ///
+    /// Panics when called on a non-`mires` native host target.
+    #[inline]
+    pub fn get_as<T>(self, key: &str) -> Result<T, crate::JsDecodeError> {
+        self.get_prop(key)
+            .decode::<T>()
+            .map_err(|err| crate::JsDecodeError::with_field(key, err))
+    }
+}
+
 /// A Rust return type accepted by [`callback`]: either `()` (returning JavaScript `undefined`) or
 /// any [`HostValue`] (erased via [`JsValue::erase`]).
 ///
@@ -2261,6 +2405,63 @@ mod js_fn_mut_tests {
         #[should_panic(expected = "only available on the mires JS target")]
         fn js_obj0_panics_cleanly_on_host() {
             let _ = super::super::js_obj0();
+        }
+
+        #[test]
+        fn js_value_zero_derive_decode_encode_and_prop_helpers_compile_under_forbid_unsafe() {
+            use super::super::JsValue;
+            use crate::JsDecodeError;
+
+            #[derive(Default)]
+            struct PlainDto {
+                #[expect(dead_code, reason = "zero-derive compile-time DTO fixture")]
+                id: u32,
+                #[expect(dead_code, reason = "zero-derive compile-time DTO fixture")]
+                tags: Vec<String>,
+            }
+
+            fn check_value_helpers(raw: JsValue, dto: &PlainDto) {
+                let _nullish: bool = raw.is_nullish();
+                let _encoded: JsValue = JsValue::encode(dto);
+                let _encoded_str: JsValue = JsValue::encode("unsized");
+                let _decoded: Result<PlainDto, JsDecodeError> = raw.decode();
+                let _decoded_json: Result<PlainDto, JsDecodeError> = raw.decode_json();
+                let _decoded_unchecked: PlainDto = raw.decode_unchecked();
+                let _decoded_default: PlainDto = raw.decode_or_default();
+                let _prop: JsValue = raw.get_prop("user").get_prop("name");
+                let _typed_prop: Result<PlainDto, JsDecodeError> = raw.get_as("user");
+            }
+            let _keep: fn(JsValue, &PlainDto) = check_value_helpers;
+        }
+
+        #[test]
+        #[should_panic(expected = "mires::marshal_to_js is only available on the mires JS target")]
+        fn js_value_encode_panics_cleanly_on_host() {
+            let _ = super::super::JsValue::encode(&42_i32);
+        }
+
+        #[test]
+        #[should_panic(
+            expected = "mires::marshal_from_js is only available on the mires JS target"
+        )]
+        fn js_value_decode_panics_cleanly_on_host() {
+            let _ = super::super::JsValue::from_raw(0).decode::<i32>();
+        }
+
+        #[test]
+        #[should_panic(
+            expected = "mires::marshal_from_js_json is only available on the mires JS target"
+        )]
+        fn js_value_decode_json_panics_cleanly_on_host() {
+            let _ = super::super::JsValue::from_raw(0).decode_json::<i32>();
+        }
+
+        #[test]
+        #[should_panic(
+            expected = "mires::marshal_from_js_unchecked is only available on the mires JS target"
+        )]
+        fn js_value_decode_unchecked_panics_cleanly_on_host() {
+            let _ = super::super::JsValue::from_raw(0).decode_unchecked::<i32>();
         }
     }
 }

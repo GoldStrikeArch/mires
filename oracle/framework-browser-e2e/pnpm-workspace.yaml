@@ -1,0 +1,18 @@
+packages:
+  - "scenarios/sibling-vite-pnpm/apps/web"
+  - "scenarios/npm-tsx-consumer/producer"
+  - "scenarios/npm-tsx-consumer/consumer-template"
+  - "scenarios/nextjs-rsc"
+  - "scenarios/vite-hmr-loader"
+
+allowBuilds:
+  esbuild: true
+  "@tailwindcss/oxide": true
+  sharp: true
+  unrs-resolver: true
+
+onlyBuiltDependencies:
+  - esbuild
+  - "@tailwindcss/oxide"
+  - sharp
+  - unrs-resolver

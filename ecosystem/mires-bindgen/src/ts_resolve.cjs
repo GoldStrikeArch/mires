@@ -16,9 +16,20 @@ if (!fs.existsSync(entryPath)) {
   process.exit(2);
 }
 
+const rawJsRoot = process.env.MIRES_BINDGEN_JS_ROOT;
+const jsRoot =
+  typeof rawJsRoot === "string" && rawJsRoot.trim().length > 0
+    ? path.resolve(rawJsRoot.trim())
+    : null;
+
 function loadTypeScript(targetPath) {
   // Node already walks ancestor node_modules directories for each anchor.
-  for (const anchor of [targetPath, path.join(process.cwd(), "package.json")]) {
+  const anchors = [];
+  if (jsRoot) {
+    anchors.push(path.join(jsRoot, "package.json"));
+  }
+  anchors.push(targetPath, path.join(process.cwd(), "package.json"));
+  for (const anchor of anchors) {
     const load = Module.createRequire(anchor);
     for (const pkg of ["typescript", "@typescript/typescript6"]) {
       try {
@@ -45,11 +56,19 @@ function loadTypeScript(targetPath) {
 const ts = loadTypeScript(entryPath);
 
 function loadTsConfigOptions(targetPath) {
-  const configPath = ts.findConfigFile(
-    path.dirname(targetPath),
-    ts.sys.fileExists,
-    "tsconfig.json"
-  );
+  const searchDirs = [];
+  if (jsRoot) {
+    searchDirs.push(jsRoot);
+  }
+  const targetDir = path.dirname(targetPath);
+  if (!searchDirs.includes(targetDir)) {
+    searchDirs.push(targetDir);
+  }
+  let configPath = null;
+  for (const dir of searchDirs) {
+    configPath = ts.findConfigFile(dir, ts.sys.fileExists, "tsconfig.json");
+    if (configPath) break;
+  }
   if (!configPath) return null;
 
   const normEntry = path.resolve(targetPath);
@@ -304,6 +323,110 @@ const BUILTIN_GLOBAL_TYPES = new Set([
   "NodeListOf",
   "HTMLCollection",
   "HTMLCollectionOf",
+  "Blob",
+  "File",
+  "FileList",
+  "FormData",
+  "URL",
+  "URLSearchParams",
+  "AbortSignal",
+  "AbortController",
+  "Request",
+  "ReadableStream",
+  "WritableStream",
+  "TransformStream",
+  "CustomEvent",
+  "EventTarget",
+  "MutationObserver",
+  "ResizeObserver",
+  "IntersectionObserver",
+  "Performance",
+  "Crypto",
+  "SubtleCrypto",
+  "Worker",
+  "MessagePort",
+  "WebSocket",
+  "BroadcastChannel",
+  "String",
+  "Number",
+  "Boolean",
+  "BigInt",
+  "DOMException",
+  "SyntaxError",
+  "ReferenceError",
+  "URIError",
+  "EvalError",
+  "AggregateError",
+  "BufferSource",
+  "Transferable",
+  "BodyInit",
+  "HeadersInit",
+  "RequestInit",
+  "ResponseInit",
+  "PromiseRejectionEvent",
+  "ErrorEvent",
+  "SubmitEvent",
+  "ClipboardEvent",
+  "DragEvent",
+  "TouchEvent",
+  "WheelEvent",
+  "UIEvent",
+  "AnimationEvent",
+  "TransitionEvent",
+  "CompositionEvent",
+]);
+
+const PRESERVED_STDLIB_HERITAGE_BASES = new Set([
+  "Event",
+  "HTMLElement",
+  "HTMLButtonElement",
+  "HTMLInputElement",
+  "HTMLTextAreaElement",
+  "HTMLSelectElement",
+  "HTMLFormElement",
+  "HTMLAnchorElement",
+  "HTMLLabelElement",
+  "HTMLImageElement",
+  "HTMLDivElement",
+  "HTMLSpanElement",
+  "HTMLCanvasElement",
+  "SVGElement",
+  "SVGSVGElement",
+  "Element",
+  "Node",
+  "Document",
+  "Window",
+  "Response",
+  "Headers",
+  "MouseEvent",
+  "PointerEvent",
+  "KeyboardEvent",
+  "FocusEvent",
+  "InputEvent",
+]);
+
+const CSSTYPE_BAG_INTERFACE_NAMES = new Set([
+  "Properties",
+  "PropertiesHyphen",
+  "PropertiesFallback",
+  "PropertiesHyphenFallback",
+  "StandardProperties",
+  "StandardPropertiesHyphen",
+  "StandardLonghandProperties",
+  "StandardLonghandPropertiesHyphen",
+  "StandardShorthandProperties",
+  "StandardShorthandPropertiesHyphen",
+  "VendorProperties",
+  "VendorPropertiesHyphen",
+  "VendorLonghandProperties",
+  "VendorLonghandPropertiesHyphen",
+  "VendorShorthandProperties",
+  "VendorShorthandPropertiesHyphen",
+  "ObsoleteProperties",
+  "ObsoletePropertiesHyphen",
+  "SvgProperties",
+  "SvgPropertiesHyphen",
+  "SvgPropertiesFallback",
 ]);
 
 const REACT_DOM_ATTR_INTERFACES = new Set([
@@ -466,9 +589,241 @@ function isReactTypeFile(fileName) {
   );
 }
 
+function isCssTypeFile(fileName) {
+  const norm = fileName.replace(/\\/g, "/");
+  return norm.includes("/csstype/") || norm.endsWith("/csstype/index.d.ts");
+}
+
 function isStdLibFile(fileName) {
   const file = program.getSourceFile(fileName);
-  return file && program.isSourceFileDefaultLibrary(file);
+  return Boolean(file && program.isSourceFileDefaultLibrary(file));
+}
+
+function isStdLibDeclaredType(t) {
+  if (!t) return false;
+  const sym = t.getSymbol && t.getSymbol();
+  if (!sym) return false;
+  const name = sym.getName();
+  if (!name || name === "__type" || name === "__object") return false;
+  const decls = sym.getDeclarations() || [];
+  if (decls.length === 0) return false;
+  return (
+    decls.some((d) => ts.isInterfaceDeclaration(d) || ts.isClassDeclaration(d)) &&
+    decls.every((d) => {
+      const sf = d.getSourceFile();
+      return Boolean(sf && isStdLibFile(sf.fileName));
+    })
+  );
+}
+
+function isStdLibProperty(propSym) {
+  const decls = propSym.getDeclarations();
+  if (!decls || decls.length === 0) return false;
+  return decls.every((d) => {
+    const sf = d.getSourceFile();
+    return Boolean(sf && isStdLibFile(sf.fileName));
+  });
+}
+
+function isCssTypeProperty(propSym) {
+  const decls = propSym.getDeclarations();
+  if (!decls || decls.length === 0) return false;
+  return decls.every((d) => {
+    const sf = d.getSourceFile();
+    return Boolean(sf && isCssTypeFile(sf.fileName));
+  });
+}
+
+function isExplicitPropertyDeclIn(propSym, excludeFilePred) {
+  const decls = propSym.getDeclarations() || [];
+  return decls.some((d) => {
+    const sf = d.getSourceFile();
+    if (!sf || excludeFilePred(sf.fileName)) return false;
+    return (
+      ts.isPropertySignature(d) ||
+      ts.isPropertyDeclaration(d) ||
+      ts.isMethodSignature(d) ||
+      ts.isMethodDeclaration(d) ||
+      ts.isGetAccessorDeclaration(d) ||
+      ts.isSetAccessorDeclaration(d)
+    );
+  });
+}
+
+function isExplicitNonReactPropDecl(propSym) {
+  return isExplicitPropertyDeclIn(
+    propSym,
+    (fileName) => isReactTypeFile(fileName) || isStdLibFile(fileName)
+  );
+}
+
+function isExplicitNonCssPropDecl(propSym) {
+  return isExplicitPropertyDeclIn(
+    propSym,
+    (fileName) => isCssTypeFile(fileName) || isReactTypeFile(fileName) || isStdLibFile(fileName)
+  );
+}
+
+// Collect canonical DOM/HTML/SVG/ARIA property sets from loaded `@types/react` files and
+// canonical CSS property names from loaded `csstype` / `React.CSSProperties` files once per run
+// so `Omit<HTMLAttributes, ...>` mapped props and `csstype` interfaces collapse cleanly.
+const canonicalHtmlDomPropNames = new Set();
+const canonicalHtmlDomPropTypes = new Map();
+const canonicalSvgDomPropNames = new Set();
+const canonicalSvgDomPropTypes = new Map();
+const canonicalCssPropNames = new Set();
+
+(function collectCanonicalReactAndCssPropSets() {
+  const SVG_ATTR_INTERFACES = new Set(["SVGAttributes", "SVGProps"]);
+  const SHARED_DOM_SETS = new Set([
+    "DOMAttributes",
+    "AriaAttributes",
+    "Attributes",
+    "ClassAttributes",
+    "RefAttributes",
+  ]);
+  function visitNode(node, isReactSf, isCssSf) {
+    if (ts.isInterfaceDeclaration(node) && node.name) {
+      const ifaceName = node.name.text;
+      if (isReactSf && REACT_DOM_ATTR_INTERFACES.has(ifaceName)) {
+        const sym = checker.getSymbolAtLocation(node.name);
+        if (sym) {
+          const t = checker.getDeclaredTypeOfSymbol(sym);
+          if (t && !isErrorType(t)) {
+            const isSvgOnly = SVG_ATTR_INTERFACES.has(ifaceName);
+            const isShared = SHARED_DOM_SETS.has(ifaceName);
+            for (const prop of checker.getPropertiesOfType(t)) {
+              const pName = prop.getName();
+              const decl = (prop.getDeclarations() || [])[0];
+              const pType = checker.getTypeOfSymbolAtLocation(prop, decl || node);
+              const pTypeStr = pType && !isErrorType(pType) ? checker.typeToString(pType, decl || node) : null;
+              if (isSvgOnly || isShared) {
+                canonicalSvgDomPropNames.add(pName);
+                if (pTypeStr && !canonicalSvgDomPropTypes.has(pName)) {
+                  canonicalSvgDomPropTypes.set(pName, pTypeStr);
+                }
+              }
+              if (!isSvgOnly || isShared) {
+                canonicalHtmlDomPropNames.add(pName);
+                if (pTypeStr && !canonicalHtmlDomPropTypes.has(pName)) {
+                  canonicalHtmlDomPropTypes.set(pName, pTypeStr);
+                }
+              }
+            }
+          }
+        }
+      }
+      if (
+        (isCssSf && CSSTYPE_BAG_INTERFACE_NAMES.has(ifaceName)) ||
+        (isReactSf && ifaceName === "CSSProperties")
+      ) {
+        const sym = checker.getSymbolAtLocation(node.name);
+        if (sym) {
+          const t = checker.getDeclaredTypeOfSymbol(sym);
+          if (t && !isErrorType(t)) {
+            for (const prop of checker.getPropertiesOfType(t)) {
+              canonicalCssPropNames.add(prop.getName());
+            }
+          }
+        }
+      }
+    }
+    ts.forEachChild(node, (child) => visitNode(child, isReactSf, isCssSf));
+  }
+  for (const sf of program.getSourceFiles()) {
+    const isReactSf = isReactTypeFile(sf.fileName);
+    const isCssSf = isCssTypeFile(sf.fileName);
+    if (isReactSf || isCssSf) {
+      visitNode(sf, isReactSf, isCssSf);
+    }
+  }
+})();
+
+function isDirectCssPropertiesType(t) {
+  if (!t || isErrorType(t)) return false;
+  for (const sym of [t.aliasSymbol, t.getSymbol && t.getSymbol()]) {
+    if (!sym) continue;
+    const decls = sym.getDeclarations() || [];
+    if (decls.length === 0) continue;
+    if (!decls.every((d) => isCssTypeFile(d.getSourceFile().fileName))) continue;
+    const n = sym.getName();
+    if (CSSTYPE_BAG_INTERFACE_NAMES.has(n)) return true;
+    const props = checker.getPropertiesOfType(t);
+    if (props && props.length >= 10) return true;
+  }
+  return false;
+}
+
+function detectCssPropertiesBase(props) {
+  if (!props || props.length < 5) return false;
+  let cssDeclCount = 0;
+  let mappedCssCount = 0;
+  for (const p of props) {
+    if (isCssTypeProperty(p)) {
+      cssDeclCount++;
+      mappedCssCount++;
+    } else if (canonicalCssPropNames.has(p.getName()) && !isExplicitNonCssPropDecl(p)) {
+      mappedCssCount++;
+    }
+  }
+  if (cssDeclCount >= 10) return true;
+  if (canonicalCssPropNames.size >= 5) {
+    const threshold = Math.min(25, Math.max(5, Math.floor(canonicalCssPropNames.size * 0.4)));
+    if (mappedCssCount >= threshold) return true;
+  }
+  return false;
+}
+
+function isRedundantCssProp(propSym, propName) {
+  if (isCssTypeProperty(propSym)) return true;
+  return canonicalCssPropNames.has(propName) && !isExplicitNonCssPropDecl(propSym);
+}
+
+function isBrandedPrimitiveType(t) {
+  if (!t || isErrorType(t)) return null;
+  if (t.flags & ts.TypeFlags.TypeParameter) return null;
+  const sym = t.getSymbol && t.getSymbol();
+  if (sym && isStdLibDeclaredType(t)) {
+    const n = sym.getName();
+    if (n === "String") return "string";
+    if (n === "Number") return "number";
+    if (n === "Boolean") return "boolean";
+    if (n === "BigInt") return "bigint";
+  }
+  if (t.flags & ts.TypeFlags.Intersection) {
+    for (const part of t.types || []) {
+      if (part.flags & ts.TypeFlags.StringLike) return "string";
+      if (part.flags & ts.TypeFlags.NumberLike) return "number";
+      if (part.flags & ts.TypeFlags.BooleanLike) return "boolean";
+      if (part.flags & ts.TypeFlags.BigIntLike) return "bigint";
+      const psym = part.getSymbol && part.getSymbol();
+      if (psym && isStdLibDeclaredType(part)) {
+        const pn = psym.getName();
+        if (pn === "String") return "string";
+        if (pn === "Number") return "number";
+        if (pn === "Boolean") return "boolean";
+        if (pn === "BigInt") return "bigint";
+      }
+    }
+  }
+  if (
+    t.flags &
+    (ts.TypeFlags.Conditional | ts.TypeFlags.IndexedAccess | ts.TypeFlags.Substitution)
+  ) {
+    const bc = checker.getBaseConstraintOfType && checker.getBaseConstraintOfType(t);
+    if (bc && !isErrorType(bc)) {
+      if (bc.flags & ts.TypeFlags.StringLike) return "string";
+      const bsym = bc.getSymbol && bc.getSymbol();
+      if (bsym && bsym.getName() === "String" && isStdLibDeclaredType(bc)) return "string";
+    }
+  }
+  return null;
+}
+
+function isCustomEventType(t) {
+  if (!t || isErrorType(t)) return false;
+  const sym = t.getSymbol && t.getSymbol();
+  return Boolean(sym && sym.getName() === "CustomEvent" && isStdLibDeclaredType(t));
 }
 
 function isErrorType(t) {
@@ -495,24 +850,102 @@ function formatPropName(name) {
   return isValidIdent(name) ? name : JSON.stringify(name);
 }
 
-function formatDocComment(sym, indent) {
-  if (!sym) return "";
-  try {
-    const parts = sym.getDocumentationComment(checker);
-    const text = ts.displayPartsToString(parts).trim();
-    if (!text) return "";
-    const lines = text.split(/\r?\n/);
-    if (lines.length === 1) {
-      return `${indent}/** ${lines[0].replace(/\*\//g, "* /")} */\n`;
+function trimDocCommentText(rawText) {
+  if (!rawText) return "";
+  const MDN_META_PREFIXES = [
+    "**Syntax**:",
+    "**Initial value**:",
+    "**Applies to**:",
+    "**Inherited**:",
+    "**Percentages**:",
+    "**Computed value**:",
+    "**Animation type**:",
+    "**Canonical order**:",
+    "**Media**:",
+  ];
+  const kept = [];
+  let inFence = false;
+  let skipBlock = false;
+  for (const rawLine of rawText.split(/\r?\n/)) {
+    const line = rawLine.trimEnd();
+    const trimmed = line.trimStart();
+    if (trimmed.startsWith("```")) {
+      inFence = !inFence;
+      skipBlock = false;
+      kept.push(line);
+      continue;
     }
-    return (
-      `${indent}/**\n` +
-      lines.map((l) => `${indent} * ${l.replace(/\*\//g, "* /")}`).join("\n") +
-      `\n${indent} */\n`
-    );
-  } catch {
-    return "";
+    if (inFence) {
+      kept.push(line);
+      continue;
+    }
+    if (!trimmed) {
+      skipBlock = false;
+      if (kept.length > 0 && kept[kept.length - 1] !== "") {
+        kept.push("");
+      }
+      continue;
+    }
+    if (
+      MDN_META_PREFIXES.some((p) => trimmed.startsWith(p)) ||
+      (trimmed.startsWith("@see ") && trimmed.includes("developer.mozilla.org")) ||
+      trimmed.startsWith("https://developer.mozilla.org/") ||
+      trimmed.startsWith("[MDN Reference](https://developer.mozilla.org/")
+    ) {
+      skipBlock = true;
+      continue;
+    }
+    if (skipBlock) {
+      if (
+        trimmed.startsWith("https://developer.mozilla.org/") ||
+        trimmed.startsWith("|") ||
+        trimmed.startsWith("-") ||
+        trimmed.startsWith("*") ||
+        trimmed.startsWith("`")
+      ) {
+        continue;
+      }
+      skipBlock = false;
+    }
+    if (trimmed.startsWith("|") && (trimmed.match(/\|/g) || []).length >= 2) {
+      continue;
+    }
+    if (trimmed === "---" || trimmed === "***") {
+      continue;
+    }
+    kept.push(line);
   }
+  while (kept.length > 0 && kept[kept.length - 1] === "") {
+    kept.pop();
+  }
+  return kept.join("\n").trim();
+}
+
+function formatDocComment(sym, indent, extraLines = []) {
+  const parts = [];
+  if (sym) {
+    try {
+      const docParts = sym.getDocumentationComment(checker);
+      const cleaned = trimDocCommentText(ts.displayPartsToString(docParts).trim());
+      if (cleaned) parts.push(cleaned);
+    } catch {
+      // ignore doc extraction errors
+    }
+  }
+  for (const line of extraLines) {
+    if (line) parts.push(line);
+  }
+  const text = parts.join("\n").trim();
+  if (!text) return "";
+  const lines = text.split(/\r?\n/);
+  if (lines.length === 1) {
+    return `${indent}/** ${lines[0].replace(/\*\//g, "* /")} */\n`;
+  }
+  return (
+    `${indent}/**\n` +
+    lines.map((l) => `${indent} * ${l.replace(/\*\//g, "* /")}`).join("\n") +
+    `\n${indent} */\n`
+  );
 }
 
 function isReactDomAttrProperty(propSym) {
@@ -592,24 +1025,154 @@ function detectReactDomBaseFromProps(props) {
   if (sawHtml || sawSharedDom) {
     return "React.HTMLAttributes<HTMLElement>";
   }
+  // Defeat custom `Omit<HTMLAttributes, ...>` / mapped DOM prop wrappers whose mapped property
+  // symbols carry empty declarations (`decls.length === 0`) by matching against canonical sets
+  // collected directly from `@types/react`.
+  if (canonicalHtmlDomPropNames.size >= 3 || canonicalSvgDomPropNames.size >= 3) {
+    let htmlMatches = 0;
+    let svgMatches = 0;
+    let svgOnlyMatches = 0;
+    for (const prop of props) {
+      if (isExplicitNonReactPropDecl(prop)) continue;
+      const pName = prop.getName();
+      const inHtml = canonicalHtmlDomPropNames.has(pName);
+      const inSvg = canonicalSvgDomPropNames.has(pName);
+      if (inHtml) htmlMatches++;
+      if (inSvg) svgMatches++;
+      if (inSvg && !inHtml) svgOnlyMatches++;
+    }
+    const htmlThreshold = Math.min(
+      20,
+      Math.max(3, Math.floor(canonicalHtmlDomPropNames.size * 0.5))
+    );
+    const svgThreshold = Math.min(
+      20,
+      Math.max(3, Math.floor(canonicalSvgDomPropNames.size * 0.5))
+    );
+    if (svgOnlyMatches >= 2 && svgMatches >= svgThreshold) {
+      return "React.SVGProps<SVGSVGElement>";
+    }
+    if (htmlMatches >= htmlThreshold) {
+      return "React.HTMLAttributes<HTMLElement>";
+    }
+  }
   return null;
 }
 
-function isStringLiteralUnion(t) {
-  if (!t || !(t.flags & ts.TypeFlags.Union)) return null;
+function isRedundantDomProp(propSym, propName, domBase) {
+  if (!domBase) return false;
+  if (isReactDomAttrProperty(propSym)) return true;
+  const isSvg = domBase === "React.SVGProps<SVGSVGElement>";
+  const canonicalSet = isSvg ? canonicalSvgDomPropNames : canonicalHtmlDomPropNames;
+  if (!canonicalSet.has(propName)) return false;
+  // Skip synthetic mapped DOM props (e.g. from `Omit<HTMLAttributes, ...>` or `Assign<...>`)
+  // while keeping any prop explicitly declared in non-`@types/react` source files.
+  return !isExplicitNonReactPropDecl(propSym);
+}
+
+function isBrandedStringIntersectionType(t) {
+  if (!t || !(t.flags & ts.TypeFlags.Intersection)) return false;
+  const parts = t.types || [];
+  let hasString = false;
+  for (const part of parts) {
+    if (part.flags & ts.TypeFlags.String) {
+      hasString = true;
+    } else if (part.flags & ts.TypeFlags.Object) {
+      const props = checker.getPropertiesOfType(part);
+      const calls = part.getCallSignatures ? part.getCallSignatures() : [];
+      const ctors = part.getConstructSignatures ? part.getConstructSignatures() : [];
+      const strIdx = checker.getIndexTypeOfType(part, ts.IndexKind.String);
+      const numIdx = checker.getIndexTypeOfType(part, ts.IndexKind.Number);
+      if (props.length > 0 || calls.length > 0 || ctors.length > 0 || strIdx || numIdx) {
+        return false;
+      }
+    } else {
+      return false;
+    }
+  }
+  return hasString;
+}
+
+function classifyStringLiteralUnion(t) {
+  if (!t || isErrorType(t)) return null;
+  if (t.isStringLiteral && t.isStringLiteral()) {
+    return {
+      lits: [t.value],
+      hasNull: false,
+      hasUndefined: false,
+      hasNullish: false,
+      isOpenString: false,
+    };
+  }
+  if (!(t.flags & ts.TypeFlags.Union)) return null;
+  const seen = new Set();
   const lits = [];
-  let hasNullish = false;
+  let hasNull = false;
+  let hasUndefined = false;
+  let isOpenString = false;
   for (const arm of t.types) {
-    if (arm.flags & (ts.TypeFlags.Null | ts.TypeFlags.Undefined)) {
-      hasNullish = true;
+    if (arm.flags & ts.TypeFlags.Never) {
+      continue;
+    } else if (arm.flags & ts.TypeFlags.Null) {
+      hasNull = true;
+    } else if (arm.flags & ts.TypeFlags.Undefined) {
+      hasUndefined = true;
     } else if (arm.isStringLiteral && arm.isStringLiteral()) {
-      lits.push(arm.value);
+      if (!seen.has(arm.value)) {
+        seen.add(arm.value);
+        lits.push(arm.value);
+      }
+    } else if ((arm.flags & ts.TypeFlags.String) || isBrandedStringIntersectionType(arm)) {
+      isOpenString = true;
     } else {
       return null;
     }
   }
-  if (lits.length < 2) return null;
-  return { lits, hasNullish };
+  if (lits.length === 0) return null;
+  return {
+    lits,
+    hasNull,
+    hasUndefined,
+    hasNullish: hasNull || hasUndefined,
+    isOpenString,
+  };
+}
+
+function isStringLiteralUnion(t) {
+  const info = classifyStringLiteralUnion(t);
+  if (!info || info.isOpenString || info.lits.length < 2) return null;
+  return { lits: info.lits, hasNullish: info.hasNullish };
+}
+
+function isReactNodeOrRenderFnUnion(t) {
+  if (!t || !(t.flags & ts.TypeFlags.Union)) return false;
+  let sawReactNodeArm = false;
+  let sawRenderFnArm = false;
+  for (const arm of t.types) {
+    if (
+      arm.flags &
+      (ts.TypeFlags.Null |
+        ts.TypeFlags.Undefined |
+        ts.TypeFlags.Never |
+        ts.TypeFlags.StringLike |
+        ts.TypeFlags.NumberLike |
+        ts.TypeFlags.BigIntLike |
+        ts.TypeFlags.BooleanLike)
+    ) {
+      continue;
+    }
+    if (isReactElementType(arm)) {
+      sawReactNodeArm = true;
+      continue;
+    }
+    const callSigs = arm.getCallSignatures ? arm.getCallSignatures() : [];
+    if (callSigs.length > 0 && callSigs.every((sig) => isReactElementType(sig.getReturnType()))) {
+      sawRenderFnArm = true;
+      continue;
+    }
+    return false;
+  }
+  return sawReactNodeArm && sawRenderFnArm;
 }
 
 function getTypeArguments(t) {
@@ -705,19 +1268,63 @@ function isReactElementType(t, depth = 0) {
 }
 
 const emittedNames = new Set();
+const allocatedTopLevelNames = new Set();
+const topLevelExportedSymbols = new Map();
+const supportNameBySymbol = new Map();
+const emittedSupportSymbols = new Set();
 const exportedNominalTypeMap = new Map();
 const localImportAliasesByTarget = new Map();
 const supportQueue = [];
 const queuedSymbols = new Set();
-const MAX_SUPPORT_TYPES = 200;
+const MAX_SUPPORT_TYPES = 4000;
 let supportCount = 0;
 let sawReactImport = false;
+let sawCustomEventRef = false;
 let sawBrokenExport = false;
+
+function allocateSupportName(target) {
+  const existing = supportNameBySymbol.get(target);
+  if (existing) return existing;
+  const base = target.getName();
+  let chosen = base;
+  if (allocatedTopLevelNames.has(chosen) || emittedNames.has(chosen)) {
+    let n = 2;
+    while (
+      allocatedTopLevelNames.has(`${base}_${n}`) ||
+      emittedNames.has(`${base}_${n}`)
+    ) {
+      n++;
+    }
+    chosen = `${base}_${n}`;
+  }
+  allocatedTopLevelNames.add(chosen);
+  supportNameBySymbol.set(target, chosen);
+  return chosen;
+}
 
 function isIdentUsedInText(text, name) {
   if (!text || !name) return false;
   const escaped = name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
   return new RegExp(`(?<![A-Za-z0-9_$])${escaped}(?![A-Za-z0-9_$])`).test(text);
+}
+
+function getOwnNonStdLibProperties(typeObj) {
+  if (!typeObj || isErrorType(typeObj)) return [];
+  return checker
+    .getPropertiesOfType(typeObj)
+    .filter((p) => !isStdLibProperty(p) && !p.getName().startsWith("__@"));
+}
+
+function formatCallSigTypeParams(sig) {
+  const sDecl = sig && sig.getDeclaration && sig.getDeclaration();
+  return sDecl && sDecl.typeParameters ? formatTypeParams(sDecl.typeParameters) : "";
+}
+
+function formatCallSigReturn(sig, fallbackNode) {
+  const sDecl = sig && sig.getDeclaration && sig.getDeclaration();
+  return typeToCleanString(sig.getReturnType(), sDecl || fallbackNode || sourceFile, {
+    typeNode: sDecl && sDecl.type ? sDecl.type : undefined,
+  });
 }
 
 function isNominalTypeSymbol(sym) {
@@ -737,13 +1344,14 @@ function isNominalTypeSymbol(sym) {
     const aliasDecl = (target.getDeclarations() || []).find((d) => ts.isTypeAliasDeclaration(d));
     const aliasType = checker.getDeclaredTypeOfSymbol(target);
     if (!aliasType || isErrorType(aliasType)) return false;
+    if (isBrandedPrimitiveType(aliasType) || isStdLibDeclaredType(aliasType)) return false;
     if (
       isStringLiteralUnion(aliasType) &&
       (!aliasDecl || !aliasDecl.typeParameters || aliasDecl.typeParameters.length === 0)
     ) {
       return true;
     }
-    const props = checker.getPropertiesOfType(aliasType);
+    const props = getOwnNonStdLibProperties(aliasType);
     const isNonObjectUnion =
       aliasType.isUnion() &&
       aliasType.types.some(
@@ -766,7 +1374,7 @@ function isNominalTypeSymbol(sym) {
           checker.isArrayType(arm) ||
           checker.isTupleType(arm)
       );
-    const isPrimOrTupleOrArrayOrFn =
+    const isPrimOrTupleOrArray =
       isNonObjectUnion ||
       Boolean(
         aliasType.flags &
@@ -784,9 +1392,8 @@ function isNominalTypeSymbol(sym) {
             ts.TypeFlags.TypeParameter)
       ) ||
       checker.isArrayType(aliasType) ||
-      checker.isTupleType(aliasType) ||
-      (aliasType.getCallSignatures && aliasType.getCallSignatures().length > 0);
-    return !isPrimOrTupleOrArrayOrFn && props.length > 0;
+      checker.isTupleType(aliasType);
+    return !isPrimOrTupleOrArray && props.length > 0;
   }
   return false;
 }
@@ -817,13 +1424,18 @@ function useExportedType(target) {
   return name;
 }
 
-function enqueueSupportSymbol(sym, renderedText) {
-  if (!sym || supportCount >= MAX_SUPPORT_TYPES) return;
+function enqueueSupportSymbol(sym, renderedText, renamesOut) {
+  if (!sym) return null;
   const target = derefAlias(sym);
-  if (!target) return;
+  if (!target) return null;
+  if (target.flags & ts.SymbolFlags.TypeParameter) return null;
   const name = target.getName();
+  if (name === "CustomEvent") {
+    sawCustomEventRef = true;
+    return null;
+  }
   if (!isValidIdent(name) || BUILTIN_GLOBAL_TYPES.has(name) || REACT_TYPE_NAMES.has(name)) {
-    return;
+    return null;
   }
   if (renderedText !== undefined) {
     let used =
@@ -839,52 +1451,95 @@ function enqueueSupportSymbol(sym, renderedText) {
         }
       }
     }
-    if (!used) return;
+    if (!used) return null;
   }
-  if (useExportedType(target)) return;
+  const exported = useExportedType(target);
+  if (exported) return exported;
+  const topExportedName = topLevelExportedSymbols.get(target);
+  if (topExportedName) return topExportedName;
   const decls = target.getDeclarations() || [];
-  if (decls.length === 0) return;
-  if (decls.every((d) => isStdLibFile(d.getSourceFile().fileName) || isReactTypeFile(d.getSourceFile().fileName))) {
-    return;
+  if (decls.length === 0) return null;
+  if (
+    decls.every(
+      (d) =>
+        isStdLibFile(d.getSourceFile().fileName) ||
+        isReactTypeFile(d.getSourceFile().fileName) ||
+        isCssTypeFile(d.getSourceFile().fileName)
+    )
+  ) {
+    return null;
   }
-  if (emittedNames.has(name) || queuedSymbols.has(target)) return;
+  if (queuedSymbols.has(target)) {
+    const chosen = supportNameBySymbol.get(target) || name;
+    if (renamesOut && chosen !== name) {
+      let set = renamesOut.get(name);
+      if (!set) {
+        set = new Set();
+        renamesOut.set(name, set);
+      }
+      set.add(chosen);
+    }
+    return chosen;
+  }
+  if (supportCount >= MAX_SUPPORT_TYPES) return null;
+  const chosen = allocateSupportName(target);
   queuedSymbols.add(target);
   supportCount++;
-  supportQueue.push({ name, sym: target });
+  supportQueue.push({ name: chosen, sym: target });
+  if (renamesOut && chosen !== name) {
+    let set = renamesOut.get(name);
+    if (!set) {
+      set = new Set();
+      renamesOut.set(name, set);
+    }
+    set.add(chosen);
+  }
+  return chosen;
 }
 
-function collectReferencedSymbols(t, renderedText, depth, seenTypes) {
+function collectReferencedSymbols(t, renderedText, depth, seenTypes, renamesOut) {
   if (!t || depth > 5 || seenTypes.has(t)) return;
+  if (t.flags & ts.TypeFlags.TypeParameter) return;
   seenTypes.add(t);
   const aliasSym = t.aliasSymbol;
   if (aliasSym) {
-    enqueueSupportSymbol(aliasSym, renderedText);
+    enqueueSupportSymbol(aliasSym, renderedText, renamesOut);
     for (const arg of t.aliasTypeArguments || []) {
-      collectReferencedSymbols(arg, renderedText, depth + 1, seenTypes);
+      collectReferencedSymbols(arg, renderedText, depth + 1, seenTypes, renamesOut);
     }
   }
   if (t.flags & (ts.TypeFlags.Union | ts.TypeFlags.Intersection)) {
     for (const sub of t.types || []) {
-      collectReferencedSymbols(sub, renderedText, depth + 1, seenTypes);
+      collectReferencedSymbols(sub, renderedText, depth + 1, seenTypes, renamesOut);
     }
     return;
   }
   if (aliasSym) return;
   const sym = t.getSymbol();
   if (sym) {
+    const symName = sym.getName();
+    if (symName === "CustomEvent") {
+      sawCustomEventRef = true;
+    }
     const decls = sym.getDeclarations() || [];
-    const isAnon = sym.getName() === "__type" || sym.getName() === "__object";
+    const isAnon = symName === "__type" || symName === "__object";
     if (!isAnon && decls.length > 0) {
       if (decls.some((d) => isReactTypeFile(d.getSourceFile().fileName))) {
         sawReactImport = true;
-      } else if (!isStdLibFile(decls[0].getSourceFile().fileName)) {
-        enqueueSupportSymbol(sym, renderedText);
+      } else if (
+        !decls.every(
+          (d) =>
+            isStdLibFile(d.getSourceFile().fileName) ||
+            isCssTypeFile(d.getSourceFile().fileName)
+        )
+      ) {
+        enqueueSupportSymbol(sym, renderedText, renamesOut);
       }
     }
   }
   if (t.typeArguments) {
     for (const arg of t.typeArguments) {
-      collectReferencedSymbols(arg, renderedText, depth + 1, seenTypes);
+      collectReferencedSymbols(arg, renderedText, depth + 1, seenTypes, renamesOut);
     }
   }
   if (t.getCallSignatures) {
@@ -894,10 +1549,11 @@ function collectReferencedSymbols(t, renderedText, depth, seenTypes) {
           checker.getTypeOfSymbolAtLocation(p, sourceFile),
           renderedText,
           depth + 1,
-          seenTypes
+          seenTypes,
+          renamesOut
         );
       }
-      collectReferencedSymbols(sig.getReturnType(), renderedText, depth + 1, seenTypes);
+      collectReferencedSymbols(sig.getReturnType(), renderedText, depth + 1, seenTypes, renamesOut);
     }
   }
 }
@@ -916,8 +1572,23 @@ function cleanTypeText(raw, typeObj) {
   if (text.includes("React.") || text.includes("JSX.Element")) {
     sawReactImport = true;
   }
+  if (/\bCustomEvent\b/.test(text)) {
+    sawCustomEventRef = true;
+  }
   if (typeObj) {
-    collectReferencedSymbols(typeObj, text, 0, new Set());
+    const renames = new Map();
+    collectReferencedSymbols(typeObj, text, 0, new Set(), renames);
+    for (const [origName, chosenSet] of renames) {
+      if (chosenSet.size !== 1) continue;
+      const chosenName = chosenSet.values().next().value;
+      if (chosenName === origName) continue;
+      const escaped = origName.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+      // Replace type references while leaving object property keys (`foo:` / `foo?:`) intact.
+      text = text.replace(
+        new RegExp(`(?<![A-Za-z0-9_$.])${escaped}(?![A-Za-z0-9_$])(?!\\s*\\??:)`, "g"),
+        chosenName
+      );
+    }
   }
   return text;
 }
@@ -1009,29 +1680,87 @@ function getReactTypeAndArgs(t, skipAlias) {
 function typeToCleanString(t, enclosingNode, opts = {}) {
   if (!t) return "unknown";
   if (isErrorType(t)) return "unknown";
+  const depth = opts._depth || 0;
+
+  // Collapse direct `csstype` CSS property-bag interfaces (`CSS.Properties`, `CSS.StandardProperties`)
+  // to `React.CSSProperties` (or `Record<string, unknown>` in non-React mode).
+  if (isDirectCssPropertiesType(t)) {
+    if (reactFlag) {
+      sawReactImport = true;
+      return "React.CSSProperties";
+    }
+    return "Record<string, unknown>";
+  }
+
+  // Normalize branded / boxed stdlib primitive types (`string & { __brand: ... }`, `String`) cleanly.
+  if (!opts.inTypeAlias) {
+    const brandedPrim = isBrandedPrimitiveType(t);
+    if (brandedPrim) return brandedPrim;
+  }
+
   if (!opts.inTypeAlias && opts.typeNode) {
     const preserved = tryPreserveNominalTypeNode(opts.typeNode, t, enclosingNode);
     if (preserved) return preserved;
   }
-  // Preserve exported nominal aliases & named string-literal unions by name instead of expanding inline.
+
+  // Classify string-literal unions (including generic aliases such as `OverridableStringUnion`
+  // and open unions `'a' | 'b' | (string & {})`) BEFORE checking `aliasTypeArguments` so generic
+  // string-union helpers never degrade to unexpanded alias references.
+  const strUnionInfo = classifyStringLiteralUnion(t);
+  if (strUnionInfo) {
+    if (strUnionInfo.isOpenString) {
+      if (opts.knownLiteralsOut) {
+        opts.knownLiteralsOut.push(...strUnionInfo.lits);
+      }
+      const parts = ["string"];
+      if (strUnionInfo.hasNull) parts.push("null");
+      if (strUnionInfo.hasUndefined && !opts.isOptionalProp) parts.push("undefined");
+      return parts.join(" | ");
+    }
+    // Preserve non-generic named string-literal union aliases (`export type Mode = "a" | "b"`)
+    // even when wrapped in `| undefined` on an optional property so Rust emits typed enums,
+    // while expanding generic aliases (`OverridableStringUnion<...>`) into their literal union.
+    const aliasCheckType =
+      t.aliasSymbol || !checker.getNonNullableType ? t : checker.getNonNullableType(t) || t;
+    const hasGenericAliasArgs = Boolean(
+      aliasCheckType.aliasTypeArguments && aliasCheckType.aliasTypeArguments.length > 0
+    );
+    if (
+      !opts.inTypeAlias &&
+      !hasGenericAliasArgs &&
+      strUnionInfo.lits.length >= 2 &&
+      aliasCheckType.aliasSymbol &&
+      isValidIdent(aliasCheckType.aliasSymbol.getName())
+    ) {
+      const aliasTarget = derefAlias(aliasCheckType.aliasSymbol);
+      const exportedName = aliasTarget && useExportedType(aliasTarget);
+      const named =
+        exportedName ||
+        enqueueSupportSymbol(aliasCheckType.aliasSymbol, aliasCheckType.aliasSymbol.getName());
+      if (named) {
+        const parts = [named];
+        if (strUnionInfo.hasNull) parts.push("null");
+        if (strUnionInfo.hasUndefined && !opts.isOptionalProp) parts.push("undefined");
+        return parts.join(" | ");
+      }
+    }
+    if (strUnionInfo.lits.length >= 2 || hasGenericAliasArgs) {
+      const parts = strUnionInfo.lits.map((s) => JSON.stringify(s));
+      if (strUnionInfo.hasNull) parts.push("null");
+      if (strUnionInfo.hasUndefined && !opts.isOptionalProp) parts.push("undefined");
+      return parts.join(" | ");
+    }
+  }
+  // Preserve exported nominal aliases by name instead of expanding inline.
   if (!opts.inTypeAlias && t.aliasSymbol && isValidIdent(t.aliasSymbol.getName())) {
     const aliasTarget = derefAlias(t.aliasSymbol);
     const exportedName = aliasTarget && useExportedType(aliasTarget);
     if (exportedName && (!t.aliasTypeArguments || t.aliasTypeArguments.length === 0)) {
       return exportedName;
     }
-    const n = t.aliasSymbol.getName();
-    if (!t.aliasTypeArguments || t.aliasTypeArguments.length === 0) {
-      const litUnion = isStringLiteralUnion(t);
-      if (litUnion) {
-        enqueueSupportSymbol(t.aliasSymbol, n);
-        return n;
-      }
-    }
   }
   // Preserve `React.CSSProperties`, `React.ReactNode`, `React.ReactElement`, `React.Ref`,
   // `React.ForwardRefExoticComponent<P>`, `React.MemoExoticComponent<T>`, etc.
-  const depth = opts._depth || 0;
   const reactMatch = getReactTypeAndArgs(t, Boolean(opts.inTypeAlias));
   if (reactMatch) {
     sawReactImport = true;
@@ -1046,6 +1775,27 @@ function typeToCleanString(t, enclosingNode, opts = {}) {
     }
     return `React.${n}`;
   }
+
+  // If this type directly refers to a disambiguated non-exported support symbol, emit its
+  // disambiguated name directly with rendered type arguments.
+  if (!opts.inTypeAlias && depth < 8) {
+    const directSym = t.aliasSymbol || (t.getSymbol && t.getSymbol());
+    const directTarget = directSym && derefAlias(directSym);
+    if (directTarget && isValidIdent(directTarget.getName())) {
+      const chosen = supportNameBySymbol.get(directTarget);
+      if (chosen && chosen !== directTarget.getName()) {
+        const args = getTypeArguments(t);
+        if (args && args.length > 0) {
+          const renderedArgs = args
+            .map((a) => typeToCleanString(a, enclosingNode, { _depth: depth + 1 }))
+            .join(", ");
+          return `${chosen}<${renderedArgs}>`;
+        }
+        return chosen;
+      }
+    }
+  }
+
   const flags = opts.inTypeAlias ? ALIAS_RHS_FORMAT_FLAGS : REF_FORMAT_FLAGS;
   const raw = checker.typeToString(t, enclosingNode || sourceFile, flags);
   return cleanTypeText(raw, t);
@@ -1085,6 +1835,7 @@ function formatSignatureParams(sig, enclosingNode) {
     const pType = checker.getTypeOfSymbolAtLocation(p, pDecl || enclosingNode || sourceFile);
     let tyStr = typeToCleanString(pType, pDecl || enclosingNode, {
       typeNode: pDecl && pDecl.type ? pDecl.type : undefined,
+      isOptionalProp: isOpt,
     });
     const pName = p.getName();
     const safeName = isValidIdent(pName) ? pName : `arg${i}`;
@@ -1093,7 +1844,212 @@ function formatSignatureParams(sig, enclosingNode) {
   return out.join(", ");
 }
 
-function emitPropsTypeInline(propsType, enclosingNode) {
+function extractFiniteLiteralSet(t) {
+  if (!t || isErrorType(t)) return null;
+  const arms = t.flags & ts.TypeFlags.Union ? t.types : [t];
+  const keys = new Set();
+  for (const arm of arms) {
+    if (arm.flags & (ts.TypeFlags.Null | ts.TypeFlags.Undefined | ts.TypeFlags.Never)) {
+      continue;
+    }
+    if (arm.isStringLiteral && arm.isStringLiteral()) {
+      keys.add(`s:${arm.value}`);
+    } else if (arm.isNumberLiteral && arm.isNumberLiteral()) {
+      keys.add(`n:${arm.value}`);
+    } else if (arm.flags & ts.TypeFlags.BooleanLiteral) {
+      keys.add(`b:${arm.intrinsicName || ""}`);
+    } else {
+      return null;
+    }
+  }
+  return keys.size >= 1 && keys.size <= 32 ? keys : null;
+}
+
+function extractDefaultedLiteralUnionTypeParams(sig) {
+  const decl = sig && sig.getDeclaration && sig.getDeclaration();
+  if (!decl || !decl.typeParameters || decl.typeParameters.length === 0) {
+    return { keptTypeParams: decl && decl.typeParameters, defaultedDiscriminants: [] };
+  }
+  const keptTypeParams = [];
+  const defaultedDiscriminants = [];
+  for (const tp of decl.typeParameters) {
+    if (tp.default && tp.constraint) {
+      const ct = checker.getTypeFromTypeNode(tp.constraint);
+      const lits = extractFiniteLiteralSet(ct);
+      if (lits && lits.size >= 2) {
+        defaultedDiscriminants.push(lits);
+        continue;
+      }
+    }
+    keptTypeParams.push(tp);
+  }
+  return { keptTypeParams, defaultedDiscriminants };
+}
+
+function isObjectUnionArms(t) {
+  if (!t || !(t.flags & ts.TypeFlags.Union)) return null;
+  const arms = [];
+  for (const arm of t.types) {
+    if (arm.flags & (ts.TypeFlags.Null | ts.TypeFlags.Undefined | ts.TypeFlags.Never)) {
+      continue;
+    }
+    const props = checker.getPropertiesOfType(arm);
+    if (!props || props.length === 0) return null;
+    arms.push(arm);
+  }
+  return arms.length >= 2 ? arms : null;
+}
+
+function formatReactPropEntry(propName, propType, isOpt, decl, enclosingNode) {
+  if (reactFlag && propName === "children" && isReactNodeOrRenderFnUnion(propType)) {
+    sawReactImport = true;
+    return `${formatPropName(propName)}${isOpt ? "?" : ""}: React.ReactNode`;
+  }
+  const knownLits = [];
+  const tyStr = typeToCleanString(propType, decl || enclosingNode, {
+    typeNode: decl && decl.type ? decl.type : undefined,
+    isOptionalProp: isOpt,
+    knownLiteralsOut: knownLits,
+  });
+  const docPrefix =
+    knownLits.length > 0
+      ? `/** Known values: ${knownLits.map((s) => `\`${JSON.stringify(s)}\``).join(" | ")} (or any string) */ `
+      : "";
+  return `${docPrefix}${formatPropName(propName)}${isOpt ? "?" : ""}: ${tyStr}`;
+}
+
+function emitMergedUnionPropsInline(arms, enclosingNode, defaultedDiscriminants) {
+  const allArmProps = [];
+  for (const arm of arms) {
+    allArmProps.push(...checker.getPropertiesOfType(arm));
+  }
+  const domBase = detectReactDomBaseFromProps(allArmProps);
+
+  // Merge properties across every union arm so arm-specific props survive (as optional)
+  // instead of being dropped by `checker.getPropertiesOfType(union)`.
+  const merged = new Map();
+  const totalArms = arms.length;
+  for (const arm of arms) {
+    const seenInArm = new Set();
+    for (const prop of checker.getPropertiesOfType(arm)) {
+      const propName = prop.getName();
+      if (propName === "key" || propName.startsWith("__@")) continue;
+      if (!seenInArm.add(propName)) continue;
+      const decl = (prop.getDeclarations() || [])[0];
+      const propType = checker.getTypeOfSymbolAtLocation(prop, decl || enclosingNode || sourceFile);
+      if (domBase && isRedundantDomProp(prop, propName, domBase)) {
+        continue;
+      }
+      if (isErrorType(propType)) {
+        const typeText =
+          decl?.type &&
+          decl.type.pos >= 0 &&
+          typeof decl.getSourceFile === "function" &&
+          decl.getSourceFile()
+            ? decl.type.getText()
+            : "unknown type";
+        console.error(`Could not resolve React prop ${propName} (${typeText}).`);
+        sawBrokenExport = true;
+        continue;
+      }
+      const isOpt = Boolean(prop.flags & ts.SymbolFlags.Optional);
+      let entry = merged.get(propName);
+      if (!entry) {
+        entry = { requiredCount: 0, types: [], decl };
+        merged.set(propName, entry);
+      }
+      if (!isOpt) entry.requiredCount++;
+      entry.types.push({ propType, decl });
+    }
+  }
+
+  const ownLines = [];
+  for (const [propName, entry] of merged) {
+    let isOpt = entry.requiredCount < totalArms;
+
+    // If every arm has a literal type for this property and the combined set is a finite literal
+    // union covered by a defaulted generic discriminant (`<V extends U = D>`), mark optional.
+    const combinedLits = new Set();
+    let allLits = entry.types.length > 0;
+    for (const item of entry.types) {
+      const lits = extractFiniteLiteralSet(item.propType);
+      if (!lits) {
+        allLits = false;
+        break;
+      }
+      for (const k of lits) combinedLits.add(k);
+    }
+    if (!isOpt && allLits && combinedLits.size >= 2 && defaultedDiscriminants.length > 0) {
+      for (const disc of defaultedDiscriminants) {
+        let subset = true;
+        for (const k of combinedLits) {
+          if (!disc.has(k)) {
+            subset = false;
+            break;
+          }
+        }
+        if (subset) {
+          isOpt = true;
+          break;
+        }
+      }
+    }
+
+    if (entry.types.length === 1) {
+      ownLines.push(
+        formatReactPropEntry(propName, entry.types[0].propType, isOpt, entry.types[0].decl, enclosingNode)
+      );
+      continue;
+    }
+
+    if (
+      reactFlag &&
+      propName === "children" &&
+      entry.types.some((item) => isReactNodeOrRenderFnUnion(item.propType))
+    ) {
+      sawReactImport = true;
+      ownLines.push(`${formatPropName(propName)}${isOpt ? "?" : ""}: React.ReactNode`);
+      continue;
+    }
+
+    const renderedParts = [];
+    const seenParts = new Set();
+    const knownLits = [];
+    for (const item of entry.types) {
+      const rendered = typeToCleanString(item.propType, item.decl || enclosingNode, {
+        isOptionalProp: isOpt,
+        knownLiteralsOut: knownLits,
+      });
+      for (const piece of rendered.split(" | ")) {
+        const trimmed = piece.trim();
+        if (!trimmed || (isOpt && trimmed === "undefined")) continue;
+        if (!seenParts.has(trimmed)) {
+          seenParts.add(trimmed);
+          renderedParts.push(trimmed);
+        }
+      }
+    }
+    const tyStr = renderedParts.length > 0 ? renderedParts.join(" | ") : "unknown";
+    const docPrefix =
+      knownLits.length > 0
+        ? `/** Known values: ${[...new Set(knownLits)].map((s) => `\`${JSON.stringify(s)}\``).join(" | ")} (or any string) */ `
+        : "";
+    ownLines.push(`${docPrefix}${formatPropName(propName)}${isOpt ? "?" : ""}: ${tyStr}`);
+  }
+
+  const ownObj = ownLines.length > 0 ? `{ ${ownLines.join("; ")} }` : null;
+  if (domBase && ownObj) {
+    sawReactImport = true;
+    return `${domBase} & ${ownObj}`;
+  }
+  if (domBase) {
+    sawReactImport = true;
+    return domBase;
+  }
+  return ownObj || "{}";
+}
+
+function emitPropsTypeInline(propsType, enclosingNode, defaultedDiscriminants = []) {
   if (!propsType || isErrorType(propsType)) return "{}";
   let effectiveType = propsType;
   if (checker.getNonNullableType) {
@@ -1117,6 +2073,20 @@ function emitPropsTypeInline(propsType, enclosingNode) {
   if (effectiveType.flags & PRIMITIVE_FLAGS) {
     return typeToCleanString(propsType, enclosingNode);
   }
+
+  // Expand discriminated / conditional object unions across ALL arms (including generic
+  // conditional props like `TextFieldProps<Variant>` via `checker.getBaseConstraintOfType`).
+  let unionArms = isObjectUnionArms(effectiveType);
+  if (!unionArms && checker.getBaseConstraintOfType) {
+    const bc = checker.getBaseConstraintOfType(effectiveType);
+    if (bc && !isErrorType(bc)) {
+      unionArms = isObjectUnionArms(bc);
+    }
+  }
+  if (unionArms) {
+    return emitMergedUnionPropsInline(unionArms, enclosingNode, defaultedDiscriminants);
+  }
+
   const props = checker.getPropertiesOfType(effectiveType);
   if (!props || props.length === 0) {
     return typeToCleanString(propsType, enclosingNode);
@@ -1125,11 +2095,13 @@ function emitPropsTypeInline(propsType, enclosingNode) {
   const ownLines = [];
   for (const prop of props) {
     const propName = prop.getName();
-    if (propName === "key") continue;
-    if (domBase && isReactDomAttrProperty(prop)) continue;
-    const isOpt = Boolean(prop.flags & ts.SymbolFlags.Optional);
+    if (propName === "key" || propName.startsWith("__@")) continue;
     const decl = (prop.getDeclarations() || [])[0];
     const propType = checker.getTypeOfSymbolAtLocation(prop, decl || enclosingNode || sourceFile);
+    if (domBase && isRedundantDomProp(prop, propName, domBase)) {
+      continue;
+    }
+    const isOpt = Boolean(prop.flags & ts.SymbolFlags.Optional);
     if (isErrorType(propType)) {
       const typeText =
         decl?.type &&
@@ -1142,8 +2114,7 @@ function emitPropsTypeInline(propsType, enclosingNode) {
       sawBrokenExport = true;
       continue;
     }
-    const tyStr = typeToCleanString(propType, decl || enclosingNode);
-    ownLines.push(`${formatPropName(propName)}${isOpt ? "?" : ""}: ${tyStr}`);
+    ownLines.push(formatReactPropEntry(propName, propType, isOpt, decl, enclosingNode));
   }
   const ownObj = ownLines.length > 0 ? `{ ${ownLines.join("; ")} }` : null;
   if (domBase && ownObj) {
@@ -1155,6 +2126,33 @@ function emitPropsTypeInline(propsType, enclosingNode) {
     return domBase;
   }
   return ownObj || "{}";
+}
+
+function formatReactSigParts(sig, enclosingNode) {
+  const decl = sig.getDeclaration();
+  const { keptTypeParams, defaultedDiscriminants } = extractDefaultedLiteralUnionTypeParams(sig);
+  const nonThis = sig.getParameters().filter((p) => p.getName() !== "this");
+  let propsExpr = null;
+  if (nonThis.length === 1) {
+    const pSym = nonThis[0];
+    const pDecl = (pSym.getDeclarations() || [])[0];
+    const pType = checker.getTypeOfSymbolAtLocation(
+      pSym,
+      pDecl || decl || enclosingNode || sourceFile
+    );
+    propsExpr = emitPropsTypeInline(
+      pType,
+      pDecl || decl || enclosingNode,
+      defaultedDiscriminants
+    );
+  }
+  const tps =
+    defaultedDiscriminants.length > 0
+      ? formatTypeParams(keptTypeParams)
+      : decl && decl.typeParameters
+        ? formatTypeParams(decl.typeParameters)
+        : "";
+  return { tps, propsExpr };
 }
 
 function nextMemberFilter(memberFilter, childName) {
@@ -1215,31 +2213,18 @@ function inspectReactComponentType(t, enclosingNode, depth = 0, memberFilter = n
   if (reactSigs) {
     // Merge overloads or emit generic function signature cleanly.
     if (reactSigs.length === 1) {
-      const sig = reactSigs[0];
-      const decl = sig.getDeclaration();
-      const tps = decl && decl.typeParameters ? formatTypeParams(decl.typeParameters) : "";
-      const nonThis = sig.getParameters().filter((p) => p.getName() !== "this");
-      if (nonThis.length === 0) {
+      const { tps, propsExpr } = formatReactSigParts(reactSigs[0], enclosingNode);
+      if (propsExpr === null) {
         primaryExpr = tps ? `(${tps}() => React.JSX.Element)` : "React.FC<{}>";
       } else {
-        const pSym = nonThis[0];
-        const pDecl = (pSym.getDeclarations() || [])[0];
-        const pType = checker.getTypeOfSymbolAtLocation(pSym, pDecl || decl || enclosingNode || sourceFile);
-        const propsExpr = emitPropsTypeInline(pType, pDecl || decl || enclosingNode);
         primaryExpr = tps
           ? `(${tps}(props: ${propsExpr}) => React.JSX.Element)`
           : `React.FC<${propsExpr}>`;
       }
     } else {
       const overloadExprs = reactSigs.map((sig) => {
-        const decl = sig.getDeclaration();
-        const tps = decl && decl.typeParameters ? formatTypeParams(decl.typeParameters) : "";
-        const nonThis = sig.getParameters().filter((p) => p.getName() !== "this");
-        if (nonThis.length === 0) return `(${tps}() => React.JSX.Element)`;
-        const pSym = nonThis[0];
-        const pDecl = (pSym.getDeclarations() || [])[0];
-        const pType = checker.getTypeOfSymbolAtLocation(pSym, pDecl || decl || enclosingNode || sourceFile);
-        const propsExpr = emitPropsTypeInline(pType, pDecl || decl || enclosingNode);
+        const { tps, propsExpr } = formatReactSigParts(sig, enclosingNode);
+        if (propsExpr === null) return `(${tps}() => React.JSX.Element)`;
         return `(${tps}(props: ${propsExpr}) => React.JSX.Element)`;
       });
       primaryExpr = overloadExprs.join(" & ");
@@ -1265,16 +2250,31 @@ function emitReactComponentTypeExpr(t, enclosingNode, depth = 0, memberFilter = 
 function emitInterfaceFromType(out, exportKw, name, typeParamDecls, typeObj, doc, indent, ifaceDecl) {
   const props = checker.getPropertiesOfType(typeObj);
   const domBase = reactFlag ? detectReactDomBaseFromProps(props) : null;
+  const hasCssBase = !domBase && detectCssPropertiesBase(props);
   const tps = formatTypeParams(typeParamDecls);
   const preservedBases = [];
   const preservedBasePropNames = new Set();
+  let extendsCustomEvent = false;
   if (ifaceDecl && ifaceDecl.heritageClauses) {
     for (const hc of ifaceDecl.heritageClauses) {
       if (hc.token !== ts.SyntaxKind.ExtendsKeyword) continue;
       for (const expr of hc.types) {
         const baseType = checker.getTypeAtLocation(expr);
         const baseSym = baseType && baseType.getSymbol ? derefAlias(baseType.getSymbol()) : null;
-        const baseName = baseSym && useExportedType(baseSym);
+        if (!baseSym) continue;
+        if (isCustomEventType(baseType)) {
+          extendsCustomEvent = true;
+          if (!preservedBases.includes("Event")) preservedBases.push("Event");
+          continue;
+        }
+        if (isStdLibDeclaredType(baseType)) {
+          const stdName = baseSym.getName();
+          if (PRESERVED_STDLIB_HERITAGE_BASES.has(stdName) && !preservedBases.includes(stdName)) {
+            preservedBases.push(stdName);
+          }
+          continue;
+        }
+        const baseName = useExportedType(baseSym);
         if (!baseName || baseName === name) continue;
         preservedBases.push(typeToCleanString(baseType, expr));
         for (const bp of checker.getPropertiesOfType(baseType)) {
@@ -1288,13 +2288,31 @@ function emitInterfaceFromType(out, exportKw, name, typeParamDecls, typeObj, doc
     allBases.push(domBase);
     sawReactImport = true;
   }
-  const extClause = allBases.length > 0 ? ` extends ${allBases.join(", ")}` : "";
+  if (hasCssBase && reactFlag) {
+    allBases.push("React.CSSProperties");
+    sawReactImport = true;
+  }
 
-  out.push(`${doc}${indent}${exportKw}interface ${name}${tps}${extClause} {\n`);
+  const memberLines = [];
+  const ownCallSigs = typeObj.getCallSignatures ? typeObj.getCallSignatures() : [];
+  for (const sig of ownCallSigs) {
+    const sDecl = sig.getDeclaration && sig.getDeclaration();
+    const mTps = formatCallSigTypeParams(sig);
+    const paramsStr = formatSignatureParams(sig, sDecl || ifaceDecl || sourceFile);
+    const retStr = formatCallSigReturn(sig, ifaceDecl);
+    memberLines.push(`${indent}    ${mTps}(${paramsStr}): ${retStr};\n`);
+  }
   for (const prop of props) {
     const propName = prop.getName();
-    if (domBase && isReactDomAttrProperty(prop)) continue;
-    const decl = (prop.getDeclarations() || [])[0];
+    if (propName.startsWith("__@")) continue;
+    const propDecls = prop.getDeclarations() || [];
+    const decl = propDecls[0];
+    const propType = checker.getTypeOfSymbolAtLocation(prop, decl || sourceFile);
+    if (domBase && isRedundantDomProp(prop, propName, domBase)) {
+      continue;
+    }
+    if (hasCssBase && isRedundantCssProp(prop, propName)) continue;
+    if (isStdLibProperty(prop) && !(extendsCustomEvent && propName === "detail")) continue;
     if (
       preservedBasePropNames.has(propName) &&
       (!decl || !ifaceDecl || decl.parent !== ifaceDecl)
@@ -1302,29 +2320,87 @@ function emitInterfaceFromType(out, exportKw, name, typeParamDecls, typeObj, doc
       continue;
     }
     const isOpt = Boolean(prop.flags & ts.SymbolFlags.Optional);
+    const isMethodDecl = propDecls.some(
+      (d) => ts.isMethodSignature(d) || ts.isMethodDeclaration(d)
+    );
+    if (!isOpt && isValidIdent(propName) && propType && !isErrorType(propType)) {
+      const propCallSigs = propType.getCallSignatures ? propType.getCallSignatures() : [];
+      const propCtorSigs = propType.getConstructSignatures
+        ? propType.getConstructSignatures()
+        : [];
+      const propOwnProps = propCallSigs.length > 0 ? getOwnNonStdLibProperties(propType) : [];
+      if (
+        propCallSigs.length > 0 &&
+        propCtorSigs.length === 0 &&
+        (isMethodDecl || propOwnProps.length === 0)
+      ) {
+        const propDoc = formatDocComment(prop, `${indent}    `);
+        for (let i = 0; i < propCallSigs.length; i++) {
+          const sig = propCallSigs[i];
+          const sDecl = sig.getDeclaration && sig.getDeclaration();
+          const mTps = formatCallSigTypeParams(sig);
+          const paramsStr = formatSignatureParams(sig, sDecl || decl || sourceFile);
+          const retStr = formatCallSigReturn(sig, decl);
+          memberLines.push(
+            `${i === 0 ? propDoc : ""}${indent}    ${propName}${mTps}(${paramsStr}): ${retStr};\n`
+          );
+        }
+        continue;
+      }
+    }
     const isReadonly = Boolean(
       decl &&
         decl.modifiers &&
         decl.modifiers.some((m) => m.kind === ts.SyntaxKind.ReadonlyKeyword)
     );
-    const propType = checker.getTypeOfSymbolAtLocation(prop, decl || sourceFile);
-    const tyStr = typeToCleanString(propType, decl || sourceFile, {
-      typeNode: decl && decl.type ? decl.type : undefined,
-    });
-    const propDoc = formatDocComment(prop, `${indent}    `);
-    out.push(
+    let tyStr;
+    const extraDocLines = [];
+    if (reactFlag && propName === "children" && isReactNodeOrRenderFnUnion(propType)) {
+      sawReactImport = true;
+      tyStr = "React.ReactNode";
+    } else {
+      const knownLits = [];
+      tyStr = typeToCleanString(propType, decl || sourceFile, {
+        typeNode: decl && decl.type ? decl.type : undefined,
+        isOptionalProp: isOpt,
+        knownLiteralsOut: knownLits,
+      });
+      if (knownLits.length > 0) {
+        extraDocLines.push(
+          `Known values: ${knownLits.map((s) => `\`${JSON.stringify(s)}\``).join(" | ")} (or any string)`
+        );
+      }
+    }
+    const propDoc = formatDocComment(prop, `${indent}    `, extraDocLines);
+    memberLines.push(
       `${propDoc}${indent}    ${isReadonly ? "readonly " : ""}${formatPropName(propName)}${isOpt ? "?" : ""}: ${tyStr};\n`
     );
   }
   // Emit index signatures (string/number)
   const strIdx = checker.getIndexTypeOfType(typeObj, ts.IndexKind.String);
   if (strIdx && !isErrorType(strIdx)) {
-    out.push(`${indent}    [key: string]: ${typeToCleanString(strIdx, sourceFile)};\n`);
+    memberLines.push(`${indent}    [key: string]: ${typeToCleanString(strIdx, sourceFile)};\n`);
   }
   const numIdx = checker.getIndexTypeOfType(typeObj, ts.IndexKind.Number);
   if (numIdx && !isErrorType(numIdx)) {
-    out.push(`${indent}    [index: number]: ${typeToCleanString(numIdx, sourceFile)};\n`);
+    memberLines.push(`${indent}    [index: number]: ${typeToCleanString(numIdx, sourceFile)};\n`);
   }
+
+  // Collapse pure `csstype` property-bag interfaces with zero own properties directly to a
+  // `React.CSSProperties` (or `Record<string, unknown>`) alias.
+  if (hasCssBase && memberLines.length === 0 && preservedBases.length === 0) {
+    if (reactFlag) {
+      sawReactImport = true;
+      out.push(`${doc}${indent}${exportKw}type ${name}${tps} = React.CSSProperties;\n\n`);
+    } else {
+      out.push(`${doc}${indent}${exportKw}type ${name}${tps} = Record<string, unknown>;\n\n`);
+    }
+    return;
+  }
+
+  const extClause = allBases.length > 0 ? ` extends ${allBases.join(", ")}` : "";
+  out.push(`${doc}${indent}${exportKw}interface ${name}${tps}${extClause} {\n`);
+  out.push(...memberLines);
   out.push(`${indent}}\n\n`);
 }
 
@@ -1429,6 +2505,103 @@ function emitClassDecl(out, exportKw, exportName, sym, isExported, indent) {
   return true;
 }
 
+function emitHybridCallableConst(
+  out,
+  exportKw,
+  declName,
+  varType,
+  doc,
+  indent,
+  isDefault,
+  memberFilter,
+  declNode,
+  depth = 0
+) {
+  if (!varType || isErrorType(varType)) return false;
+  const callSigs = varType.getCallSignatures ? varType.getCallSignatures() : [];
+  const ctorSigs = varType.getConstructSignatures ? varType.getConstructSignatures() : [];
+  if (callSigs.length === 0 || ctorSigs.length > 0) return false;
+  const ownProps = getOwnNonStdLibProperties(varType);
+  if (ownProps.length === 0) return false;
+
+  const fnDeclKw = depth === 0 ? `${exportKw}declare ` : exportKw;
+  if (!memberFilter) {
+    for (let i = 0; i < callSigs.length; i++) {
+      const sig = callSigs[i];
+      const sDecl = sig.getDeclaration && sig.getDeclaration();
+      const mTps = formatCallSigTypeParams(sig);
+      const paramsStr = formatSignatureParams(sig, sDecl || declNode || sourceFile);
+      const retStr = formatCallSigReturn(sig, declNode);
+      out.push(
+        `${i === 0 ? doc : ""}${indent}${fnDeclKw}function ${declName}${mTps}(${paramsStr}): ${retStr};\n`
+      );
+    }
+    out.push("\n");
+  }
+
+  const nsBody = [];
+  const childIndent = `${indent}    `;
+  for (const prop of ownProps) {
+    const pName = prop.getName();
+    if (!isValidIdent(pName)) continue;
+    const step = nextMemberFilter(memberFilter, pName);
+    if (!step.matched) continue;
+    const pDecls = prop.getDeclarations() || [];
+    const pDecl = pDecls[0];
+    const pType = checker.getTypeOfSymbolAtLocation(prop, pDecl || declNode || sourceFile);
+    if (!pType || isErrorType(pType)) continue;
+    const pDoc = formatDocComment(prop, childIndent);
+    const pCallSigs = pType.getCallSignatures ? pType.getCallSignatures() : [];
+    const pCtorSigs = pType.getConstructSignatures ? pType.getConstructSignatures() : [];
+    const pOwnProps = pCallSigs.length > 0 ? getOwnNonStdLibProperties(pType) : [];
+    if (pCallSigs.length > 0 && pCtorSigs.length === 0 && pOwnProps.length === 0) {
+      for (let i = 0; i < pCallSigs.length; i++) {
+        const sig = pCallSigs[i];
+        const sDecl = sig.getDeclaration && sig.getDeclaration();
+        const mTps = formatCallSigTypeParams(sig);
+        const paramsStr = formatSignatureParams(sig, sDecl || pDecl || declNode || sourceFile);
+        const retStr = formatCallSigReturn(sig, pDecl || declNode);
+        nsBody.push(
+          `${i === 0 ? pDoc : ""}${childIndent}export function ${pName}${mTps}(${paramsStr}): ${retStr};\n`
+        );
+      }
+    } else if (
+      pCallSigs.length > 0 &&
+      pCtorSigs.length === 0 &&
+      pOwnProps.length > 0 &&
+      depth < 3
+    ) {
+      emitHybridCallableConst(
+        nsBody,
+        "export ",
+        pName,
+        pType,
+        pDoc,
+        childIndent,
+        false,
+        step.childFilter,
+        pDecl || declNode,
+        depth + 1
+      );
+    } else if (!step.childFilter) {
+      const tyStr = typeToCleanString(pType, pDecl || declNode || sourceFile, {
+        typeNode: pDecl && pDecl.type ? pDecl.type : undefined,
+      });
+      nsBody.push(`${pDoc}${childIndent}export const ${pName}: ${tyStr};\n`);
+    }
+  }
+
+  if (nsBody.length > 0) {
+    out.push(`${indent}${fnDeclKw}namespace ${declName} {\n`);
+    out.push(...nsBody);
+    out.push(`${indent}}\n\n`);
+  }
+  if (isDefault && (!memberFilter || nsBody.length > 0)) {
+    out.push(`${indent}export default ${declName};\n\n`);
+  }
+  return true;
+}
+
 function emitSymbol(
   out,
   exportName,
@@ -1520,24 +2693,8 @@ function emitSymbol(
         }
         if (inspected.reactSigs && inspected.reactSigs.length > 0) {
           for (const sig of inspected.reactSigs) {
-            const sDecl = sig.getDeclaration();
-            const tps =
-              sDecl && sDecl.typeParameters ? formatTypeParams(sDecl.typeParameters) : "";
-            const nonThis = sig.getParameters().filter((p) => p.getName() !== "this");
-            let paramsStr = "";
-            if (nonThis.length === 1) {
-              const pSym = nonThis[0];
-              const pDecl = (pSym.getDeclarations() || [])[0];
-              const pType = checker.getTypeOfSymbolAtLocation(
-                pSym,
-                pDecl || sDecl || decls[0] || sourceFile
-              );
-              const propsExpr = emitPropsTypeInline(
-                pType,
-                pDecl || sDecl || decls[0] || sourceFile
-              );
-              paramsStr = `props: ${propsExpr}`;
-            }
+            const { tps, propsExpr } = formatReactSigParts(sig, decls[0] || sourceFile);
+            const paramsStr = propsExpr !== null ? `props: ${propsExpr}` : "";
             out.push(
               `${doc}${indent}${exportKw}declare function ${declName}${tps}(${paramsStr}): React.JSX.Element;\n`
             );
@@ -1593,6 +2750,22 @@ function emitSymbol(
         return;
       }
     }
+    if (
+      emitHybridCallableConst(
+        out,
+        exportKw,
+        declName,
+        varType,
+        doc,
+        indent,
+        isDefault,
+        memberFilter,
+        decls[0] || sourceFile,
+        0
+      )
+    ) {
+      return;
+    }
     if (memberFilter) {
       return;
     }
@@ -1611,14 +2784,18 @@ function emitSymbol(
       return;
     }
     const callSigs = ifaceType.getCallSignatures();
-    const props = checker.getPropertiesOfType(ifaceType);
-    if (callSigs.length > 0 && props.length === 0) {
+    const ownProps = getOwnNonStdLibProperties(ifaceType);
+    const hasIndex =
+      Boolean(checker.getIndexTypeOfType(ifaceType, ts.IndexKind.String)) ||
+      Boolean(checker.getIndexTypeOfType(ifaceType, ts.IndexKind.Number));
+    if (callSigs.length === 1 && ownProps.length === 0 && !hasIndex) {
       const sig = callSigs[0];
       const sDecl = sig.getDeclaration();
       const tps = ifaceDecl && ifaceDecl.typeParameters ? formatTypeParams(ifaceDecl.typeParameters) : "";
-      const ret = typeToCleanString(sig.getReturnType(), sDecl || ifaceDecl || sourceFile);
+      const mTps = formatCallSigTypeParams(sig);
+      const ret = formatCallSigReturn(sig, ifaceDecl);
       out.push(
-        `${doc}${indent}${exportKw}type ${declName}${tps} = (${formatSignatureParams(sig, sDecl || ifaceDecl || sourceFile)}) => ${ret};\n\n`
+        `${doc}${indent}${exportKw}type ${declName}${tps} = ${mTps}(${formatSignatureParams(sig, sDecl || ifaceDecl || sourceFile)}) => ${ret};\n\n`
       );
       return;
     }
@@ -1645,17 +2822,90 @@ function emitSymbol(
     }
     const tps = aliasDecl && aliasDecl.typeParameters ? formatTypeParams(aliasDecl.typeParameters) : "";
 
-    // Keep string-literal unions as `export type Name = "a" | "b";` for typed Rust enums.
-    const strUnion = isStringLiteralUnion(aliasType);
-    if (strUnion && (!aliasDecl || !aliasDecl.typeParameters || aliasDecl.typeParameters.length === 0)) {
-      const parts = strUnion.lits.map((s) => JSON.stringify(s));
-      if (strUnion.hasNullish) parts.push("null");
-      out.push(`${doc}${indent}${exportKw}type ${declName} = ${parts.join(" | ")};\n\n`);
+    // Keep string-literal unions as `export type Name = "a" | "b";` for typed Rust enums,
+    // and normalize open string unions `'a' | 'b' | (string & {})` to `string` with doc comment.
+    const strUnionInfo = classifyStringLiteralUnion(aliasType);
+    if (
+      strUnionInfo &&
+      (!aliasDecl || !aliasDecl.typeParameters || aliasDecl.typeParameters.length === 0)
+    ) {
+      if (strUnionInfo.isOpenString) {
+        const extraDoc = `Known values: ${strUnionInfo.lits.map((s) => `\`${JSON.stringify(s)}\``).join(" | ")} (or any string)`;
+        const fullDoc = formatDocComment(target, indent, [extraDoc]);
+        const parts = ["string"];
+        if (strUnionInfo.hasNull) parts.push("null");
+        out.push(`${fullDoc}${indent}${exportKw}type ${declName} = ${parts.join(" | ")};\n\n`);
+        return;
+      }
+      if (strUnionInfo.lits.length >= 2) {
+        const parts = strUnionInfo.lits.map((s) => JSON.stringify(s));
+        if (strUnionInfo.hasNullish) parts.push("null");
+        out.push(`${doc}${indent}${exportKw}type ${declName} = ${parts.join(" | ")};\n\n`);
+        return;
+      }
+    }
+
+    // Never flatten branded primitives (`string & { __brand: ... }`, `String`), `CustomEvent<D>`,
+    // or stdlib built-in prototype types (`Date`, `Blob`, `File`, `Set`, `Map`, `URL`, `Error`, ...).
+    const brandedPrim = isBrandedPrimitiveType(aliasType);
+    if (brandedPrim) {
+      out.push(`${doc}${indent}${exportKw}type ${declName}${tps} = ${brandedPrim};\n\n`);
+      return;
+    }
+    if (isCustomEventType(aliasType)) {
+      const ceArgs = getTypeArguments(aliasType);
+      const detailTy =
+        ceArgs && ceArgs.length > 0
+          ? typeToCleanString(ceArgs[0], aliasDecl || sourceFile)
+          : "unknown";
+      out.push(
+        `${doc}${indent}${exportKw}interface ${declName}${tps} extends Event {\n${indent}    readonly detail: ${detailTy};\n${indent}}\n\n`
+      );
+      return;
+    }
+    if (isStdLibDeclaredType(aliasType)) {
+      const tyStr = typeToCleanString(aliasType, aliasDecl || sourceFile, { inTypeAlias: true });
+      out.push(`${doc}${indent}${exportKw}type ${declName}${tps} = ${tyStr};\n\n`);
+      return;
+    }
+    if (isDirectCssPropertiesType(aliasType)) {
+      if (reactFlag) {
+        sawReactImport = true;
+        out.push(`${doc}${indent}${exportKw}type ${declName}${tps} = React.CSSProperties;\n\n`);
+      } else {
+        out.push(`${doc}${indent}${exportKw}type ${declName}${tps} = Record<string, unknown>;\n\n`);
+      }
       return;
     }
 
-    // Flatten concrete object/utility/intersection/mapped/discriminated-union aliases into interfaces!
-    const props = checker.getPropertiesOfType(aliasType);
+    // Preserve React exotic/component aliases (`React.ForwardRefExoticComponent<P>`,
+    // `React.NamedExoticComponent<P>`, `React.MemoExoticComponent<T>`, `React.ComponentType<P>`)
+    // instead of flattening their internal `$$typeof` / call signature members into an interface.
+    const rhsReactRef =
+      aliasDecl &&
+      aliasDecl.type &&
+      ts.isTypeReferenceNode(aliasDecl.type) &&
+      (() => {
+        const refSym = derefAlias(checker.getSymbolAtLocation(aliasDecl.type.typeName));
+        if (!refSym) return false;
+        const n = refSym.getName();
+        const rDecls = refSym.getDeclarations() || [];
+        return (
+          (REACT_TYPE_NAMES.has(n) ||
+            REACT_GENERIC_ARG_PRESERVE_NAMES.has(n) ||
+            REACT_DOM_ATTR_INTERFACES.has(n)) &&
+          rDecls.some((d) => isReactTypeFile(d.getSourceFile().fileName))
+        );
+      })();
+    if (getReactTypeAndArgs(aliasType, true) || rhsReactRef) {
+      const tyStr = typeToCleanString(aliasType, aliasDecl || sourceFile, { inTypeAlias: true });
+      out.push(`${doc}${indent}${exportKw}type ${declName}${tps} = ${tyStr};\n\n`);
+      return;
+    }
+
+    // Flatten concrete object/utility/intersection/mapped/discriminated-union/hybrid-callable aliases into interfaces!
+    const props = getOwnNonStdLibProperties(aliasType);
+    const callSigs = aliasType.getCallSignatures ? aliasType.getCallSignatures() : [];
     const isNonObjectUnion =
       aliasType.isUnion() &&
       aliasType.types.some(
@@ -1678,7 +2928,7 @@ function emitSymbol(
           checker.isArrayType(arm) ||
           checker.isTupleType(arm)
       );
-    const isPrimOrTupleOrArrayOrFn =
+    const isPrimOrTupleOrArray =
       isNonObjectUnion ||
       Boolean(
         aliasType.flags &
@@ -1696,10 +2946,9 @@ function emitSymbol(
             ts.TypeFlags.TypeParameter)
       ) ||
       checker.isArrayType(aliasType) ||
-      checker.isTupleType(aliasType) ||
-      (aliasType.getCallSignatures && aliasType.getCallSignatures().length > 0);
+      checker.isTupleType(aliasType);
 
-    if (!isPrimOrTupleOrArrayOrFn && props.length > 0) {
+    if (!isPrimOrTupleOrArray && (props.length > 0 || callSigs.length > 1)) {
       emitInterfaceFromType(
         out,
         exportKw,
@@ -1896,6 +3145,18 @@ for (const exp of exportsToResolve) {
 }
 for (const exp of exportsToResolve) {
   registerExportedNominalSymbol(exp.getName(), exp);
+  const target = derefAlias(exp);
+  const expName = exp.getName();
+  const declName =
+    expName === "default" && target && isValidIdent(target.getName()) && target.getName() !== "default"
+      ? target.getName()
+      : expName;
+  if (isValidIdent(declName)) {
+    allocatedTopLevelNames.add(declName);
+    if (target && !topLevelExportedSymbols.has(target)) {
+      topLevelExportedSymbols.set(target, declName);
+    }
+  }
 }
 
 const bodyChunks = [];
@@ -1910,7 +3171,8 @@ const supportChunks = [];
 const drainSupportQueue = () => {
   while (supportQueue.length > 0) {
     const next = supportQueue.shift();
-    if (!emittedNames.has(next.name)) {
+    if (!emittedSupportSymbols.has(next.sym) && !emittedNames.has(next.name)) {
+      emittedSupportSymbols.add(next.sym);
       emitSymbol(supportChunks, next.name, next.sym, false, "");
     }
   }
@@ -1934,6 +3196,13 @@ if (deferredNamespaces.length > 0) {
       }
     }
   }
+}
+
+if (sawCustomEventRef && !emittedNames.has("CustomEvent")) {
+  emittedNames.add("CustomEvent");
+  supportChunks.push(
+    "interface CustomEvent<T = unknown> extends Event {\n    readonly detail: T;\n}\n\n"
+  );
 }
 
 // Preserve local aliased type imports (`import { RenamedHelper as LocalHelper } from "./helpers"`)

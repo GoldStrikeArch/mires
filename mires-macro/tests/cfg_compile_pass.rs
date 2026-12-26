@@ -13,6 +13,9 @@ mod mock_rt {
         reason = "mock runtime items exist for macro expansion type-checking"
     )]
     pub mod __export {
+        #[derive(Clone, Debug)]
+        pub struct JsDecodeError;
+
         #[derive(Clone, Copy, Debug)]
         pub struct JsValue(pub u32);
 
@@ -27,6 +30,18 @@ mod mock_rt {
 
             pub fn erase<T: HostValue>(_: T) -> Self {
                 Self(0)
+            }
+
+            pub fn encode<T: ?Sized>(_: &T) -> Self {
+                Self(0)
+            }
+
+            pub fn decode<T>(self) -> ::core::result::Result<T, JsDecodeError> {
+                Err(JsDecodeError)
+            }
+
+            pub fn decode_or_default<T: Default>(self) -> T {
+                T::default()
             }
         }
 

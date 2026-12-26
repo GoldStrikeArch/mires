@@ -1,0 +1,860 @@
+//! Built-in npm package verification (`verify_npm_package_static`, `verify_npm_package_full`)
+//! and `cargo mires pack` tarball creation & verification.
+
+use std::collections::BTreeSet;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+
+use mires_config::SafeRelPath;
+
+use crate::archive;
+use crate::error::{command_failed, io_err, MiresError, Result};
+use crate::npm;
+use crate::util::TempDirGuard;
+
+use super::local_assets::{for_each_esm_specifier, join_posix_segments};
+use super::manifest::classify_non_portable_npm_import;
+
+/// Summary returned by successful npm package verification.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct NpmVerifyReport {
+    pub(crate) package_name: String,
+    pub(crate) covered_files: usize,
+    pub(crate) js_files_checked: usize,
+    pub(crate) dts_files_checked: usize,
+    pub(crate) node_syntax_checked: usize,
+}
+
+/// Returns `true` for raw TypeScript or JSX source files (`.ts`, `.tsx`, `.mts`, `.cts`, `.jsx`),
+/// while allowing TypeScript declaration files (`.d.ts`, `.d.mts`, `.d.cts`).
+#[must_use]
+pub(crate) fn is_raw_ts_or_jsx_path(path: &str) -> bool {
+    let lower = path.to_ascii_lowercase();
+    if lower.ends_with(".d.ts") || lower.ends_with(".d.mts") || lower.ends_with(".d.cts") {
+        return false;
+    }
+    lower.ends_with(".ts")
+        || lower.ends_with(".tsx")
+        || lower.ends_with(".mts")
+        || lower.ends_with(".cts")
+        || lower.ends_with(".jsx")
+}
+
+fn is_js_module_path(path: &str) -> bool {
+    let lower = path.to_ascii_lowercase();
+    lower.ends_with(".mjs") || lower.ends_with(".js")
+}
+
+fn is_dts_path(path: &str) -> bool {
+    let lower = path.to_ascii_lowercase();
+    lower.ends_with(".d.mts") || lower.ends_with(".d.ts") || lower.ends_with(".d.cts")
+}
+
+struct ParsedPackageManifest {
+    name: String,
+    files: Vec<String>,
+    export_targets: Vec<(String, String)>,
+    dts_targets: Vec<(String, String)>,
+    declared_deps: BTreeSet<String>,
+}
+
+fn parse_package_manifest(pkg_dir: &Path) -> Result<ParsedPackageManifest> {
+    let pkg_json_path = pkg_dir.join("package.json");
+    let raw = fs::read_to_string(&pkg_json_path).map_err(|err| {
+        io_err(
+            format!(
+                "npm package verification failed: cannot read `{}`",
+                pkg_json_path.display()
+            ),
+            err,
+        )
+    })?;
+    let doc: serde_json::Value = serde_json::from_str(&raw).map_err(|err| {
+        MiresError::Build(format!(
+            "npm package verification failed: invalid JSON in `{}`: {err}",
+            pkg_json_path.display()
+        ))
+    })?;
+
+    let name = doc
+        .get("name")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("")
+        .to_owned();
+
+    let files: Vec<String> = doc
+        .get("files")
+        .and_then(serde_json::Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(serde_json::Value::as_str)
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let mut export_targets = Vec::new();
+    let mut dts_targets = Vec::new();
+
+    if let Some(main) = doc.get("main").and_then(serde_json::Value::as_str) {
+        export_targets.push(("main".to_owned(), main.to_owned()));
+    }
+    if let Some(types) = doc.get("types").and_then(serde_json::Value::as_str) {
+        export_targets.push(("types".to_owned(), types.to_owned()));
+        dts_targets.push(("types".to_owned(), types.to_owned()));
+    }
+    if let Some(exports) = doc.get("exports") {
+        collect_export_targets("exports", exports, &mut export_targets, &mut dts_targets);
+    }
+
+    let mut declared_deps = BTreeSet::new();
+    for section in ["dependencies", "peerDependencies"] {
+        if let Some(map) = doc.get(section).and_then(serde_json::Value::as_object) {
+            for dep in map.keys() {
+                declared_deps.insert(dep.clone());
+            }
+        }
+    }
+
+    Ok(ParsedPackageManifest {
+        name,
+        files,
+        export_targets,
+        dts_targets,
+        declared_deps,
+    })
+}
+
+fn collect_export_targets(
+    label: &str,
+    val: &serde_json::Value,
+    out: &mut Vec<(String, String)>,
+    dts_out: &mut Vec<(String, String)>,
+) {
+    match val {
+        serde_json::Value::String(s) => {
+            out.push((label.to_owned(), s.clone()));
+            if label.ends_with(".types") || is_dts_path(s) {
+                dts_out.push((label.to_owned(), s.clone()));
+            }
+        }
+        serde_json::Value::Object(map) => {
+            for (k, v) in map {
+                let next_label = format!("{label}.{k}");
+                collect_export_targets(&next_label, v, out, dts_out);
+            }
+        }
+        serde_json::Value::Array(arr) => {
+            for (idx, item) in arr.iter().enumerate() {
+                let next_label = format!("{label}[{idx}]");
+                collect_export_targets(&next_label, item, out, dts_out);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn collect_dir_files_recursive(
+    root: &Path,
+    rel_prefix: &str,
+    out: &mut BTreeSet<String>,
+) -> Result<()> {
+    let mut stack = vec![(join_posix_segments(root, rel_prefix), rel_prefix.to_owned())];
+    while let Some((dir, rel)) = stack.pop() {
+        let entries = fs::read_dir(&dir)
+            .map_err(|err| io_err(format!("failed to read `{}`", dir.display()), err))?;
+        let mut children: Vec<(String, PathBuf, bool)> = Vec::new();
+        for entry in entries {
+            let entry = entry
+                .map_err(|err| io_err(format!("failed to iterate `{}`", dir.display()), err))?;
+            let path = entry.path();
+            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            let child_rel = if rel.is_empty() {
+                name.to_owned()
+            } else {
+                format!("{rel}/{name}")
+            };
+            let is_dir = entry
+                .file_type()
+                .map_err(|err| io_err(format!("failed to inspect `{}`", path.display()), err))?
+                .is_dir();
+            children.push((child_rel, path, is_dir));
+        }
+        children.sort_by(|a, b| a.0.cmp(&b.0));
+        for (child_rel, path, is_dir) in children {
+            if is_dir {
+                stack.push((path, child_rel));
+            } else {
+                out.insert(child_rel);
+            }
+        }
+    }
+    Ok(())
+}
+
+fn resolve_relative_within_pkg(from_file_rel: &str, spec: &str) -> Option<String> {
+    if spec.contains('\\') || spec.contains('\0') {
+        return None;
+    }
+    let from_dir = from_file_rel.rsplit_once('/').map_or("", |(dir, _)| dir);
+    let mut parts: Vec<&str> = from_dir.split('/').filter(|s| !s.is_empty()).collect();
+    for seg in spec.split('/') {
+        match seg {
+            "" => return None,
+            "." => {}
+            ".." => {
+                parts.pop()?;
+            }
+            normal => parts.push(normal),
+        }
+    }
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join("/"))
+    }
+}
+
+/// Static npm package graph verification (runs automatically on `--npm` publish, fail closed).
+///
+/// Verifies:
+/// 1. Every file listed in `package.json` `files`, `main`, `types`, and `exports` exists on disk.
+/// 2. Zero raw `.ts`/`.tsx`/`.jsx` files exist in `files` or are referenced by any published JS import.
+/// 3. Every relative import across all published `.mjs`/`.js` files resolves to an existing file
+///    covered by `package.json` `files`.
+/// 4. Every bare non-Node-builtin import across all published `.mjs`/`.js` files is declared in
+///    `package.json` `dependencies` or `peerDependencies` (and never a leaked `@/`/`~/`/`virtual:`
+///    specifier or absolute path).
+pub(crate) fn verify_npm_package_static(pkg_dir: &Path) -> Result<NpmVerifyReport> {
+    let manifest = parse_package_manifest(pkg_dir)?;
+    let mut violations: Vec<String> = Vec::new();
+    let mut covered_files: BTreeSet<String> = BTreeSet::new();
+
+    // 1. Check every `files` entry exists on disk and collect all covered relative file paths.
+    for raw_entry in &manifest.files {
+        let trimmed = raw_entry.trim_start_matches("./").trim_end_matches('/');
+        let Ok(safe) = SafeRelPath::parse(trimmed) else {
+            violations.push(format!(
+                "`package.json` `files` contains unsafe path `{raw_entry}`"
+            ));
+            continue;
+        };
+        let norm = safe.as_str().to_owned();
+        if is_raw_ts_or_jsx_path(&norm) {
+            violations.push(format!(
+                "`package.json` `files` includes raw TypeScript/JSX source `{norm}` (must be compiled to `.mjs`)"
+            ));
+        }
+        let disk_path = join_posix_segments(pkg_dir, &norm);
+        if disk_path.is_file() {
+            covered_files.insert(norm);
+        } else if disk_path.is_dir() {
+            collect_dir_files_recursive(pkg_dir, &norm, &mut covered_files)?;
+        } else {
+            violations.push(format!(
+                "`package.json` `files` entry `{raw_entry}` does not exist on disk (`{}`)",
+                disk_path.display()
+            ));
+        }
+    }
+
+    // Check every covered file inside directory entries for raw `.ts`/`.tsx`/`.jsx`.
+    for rel in &covered_files {
+        if is_raw_ts_or_jsx_path(rel)
+            && !manifest
+                .files
+                .iter()
+                .any(|f| f.trim_start_matches("./") == rel)
+        {
+            violations.push(format!(
+                "published package directory contains raw TypeScript/JSX source `{rel}`"
+            ));
+        }
+    }
+
+    // Check every `main`, `types`, and `exports` target exists on disk and is covered by `files`.
+    for (field, raw_target) in &manifest.export_targets {
+        let trimmed = raw_target.trim_start_matches("./");
+        let Ok(safe) = SafeRelPath::parse(trimmed) else {
+            violations.push(format!(
+                "`package.json` `{field}` points to unsafe path `{raw_target}`"
+            ));
+            continue;
+        };
+        let norm = safe.as_str();
+        if is_raw_ts_or_jsx_path(norm) {
+            violations.push(format!(
+                "`package.json` `{field}` points to raw TypeScript/JSX source `{raw_target}`"
+            ));
+        }
+        let disk_path = join_posix_segments(pkg_dir, norm);
+        if !disk_path.is_file() {
+            violations.push(format!(
+                "`package.json` `{field}` target `{raw_target}` does not exist on disk"
+            ));
+        } else if norm != "package.json" && !covered_files.contains(norm) {
+            violations.push(format!(
+                "`package.json` `{field}` target `{raw_target}` is not covered by `package.json` `files`"
+            ));
+        }
+    }
+
+    // 3 & 4. Inspect every published `.mjs`/`.js` file across the entire package.
+    let js_files: Vec<String> = covered_files
+        .iter()
+        .filter(|rel| is_js_module_path(rel))
+        .cloned()
+        .collect();
+
+    for rel_js in &js_files {
+        let full_path = join_posix_segments(pkg_dir, rel_js);
+        let content = fs::read_to_string(&full_path).map_err(|err| {
+            io_err(
+                format!("failed to read published JS file `{}`", full_path.display()),
+                err,
+            )
+        })?;
+        for_each_esm_specifier(&content, |span| {
+            let spec = span.specifier.as_str();
+            if spec == "." || spec == ".." || spec.starts_with("./") || spec.starts_with("../") {
+                if is_raw_ts_or_jsx_path(spec) {
+                    violations.push(format!(
+                        "`{rel_js}` imports raw TypeScript/JSX source `{spec}`"
+                    ));
+                    return;
+                }
+                let Some(resolved) = resolve_relative_within_pkg(rel_js, spec) else {
+                    violations.push(format!(
+                        "`{rel_js}` has invalid or escaping relative import `{spec}`"
+                    ));
+                    return;
+                };
+                if is_raw_ts_or_jsx_path(&resolved) {
+                    violations.push(format!(
+                        "`{rel_js}` imports raw TypeScript/JSX source `{spec}`"
+                    ));
+                    return;
+                }
+                let target_disk = join_posix_segments(pkg_dir, &resolved);
+                if !target_disk.is_file() {
+                    violations.push(format!(
+                        "`{rel_js}` imports `{spec}` -> `{resolved}`, which does not exist on disk"
+                    ));
+                } else if !covered_files.contains(&resolved) {
+                    violations.push(format!(
+                        "`{rel_js}` imports `{spec}` -> `{resolved}`, which is not covered by `package.json` `files`"
+                    ));
+                }
+                return;
+            }
+
+            if let Some(reason) =
+                classify_non_portable_npm_import(spec, "", "", &covered_files, pkg_dir)
+            {
+                violations.push(format!(
+                    "`{rel_js}` imports non-portable specifier `{spec}` ({})",
+                    reason.explanation()
+                ));
+                return;
+            }
+
+            if let Some(pkg_name) = npm::npm_package_from_specifier(spec) {
+                if pkg_name != manifest.name && !manifest.declared_deps.contains(&pkg_name) {
+                    violations.push(format!(
+                        "`{rel_js}` imports `{spec}` (package `{pkg_name}`), which is not declared in `package.json` `dependencies` or `peerDependencies`"
+                    ));
+                }
+            }
+        });
+    }
+
+    if !violations.is_empty() {
+        let mut msg = format!(
+            "npm package verification failed for `{}` ({} issue(s)):\n",
+            pkg_dir.display(),
+            violations.len()
+        );
+        for v in &violations {
+            msg.push_str(&format!("  - {v}\n"));
+        }
+        return Err(MiresError::Build(msg));
+    }
+
+    let dts_count = covered_files.iter().filter(|rel| is_dts_path(rel)).count();
+    Ok(NpmVerifyReport {
+        package_name: manifest.name,
+        covered_files: covered_files.len(),
+        js_files_checked: js_files.len(),
+        dts_files_checked: dts_count,
+        node_syntax_checked: 0,
+    })
+}
+
+/// Full npm package verification (`--verify` and `cargo mires pack --verify`).
+///
+/// Performs static verification, runs `node --check` on every published `.mjs`/`.js` file, and
+/// verifies every `.d.mts`/`.d.ts` declaration target and internal relative reference exists.
+pub(crate) fn verify_npm_package_full(pkg_dir: &Path) -> Result<NpmVerifyReport> {
+    let mut report = verify_npm_package_static(pkg_dir)?;
+    let manifest = parse_package_manifest(pkg_dir)?;
+
+    let mut covered_files = BTreeSet::new();
+    for raw_entry in &manifest.files {
+        let trimmed = raw_entry.trim_start_matches("./").trim_end_matches('/');
+        if let Ok(safe) = SafeRelPath::parse(trimmed) {
+            let norm = safe.as_str().to_owned();
+            let disk = join_posix_segments(pkg_dir, &norm);
+            if disk.is_file() {
+                covered_files.insert(norm);
+            } else if disk.is_dir() {
+                collect_dir_files_recursive(pkg_dir, &norm, &mut covered_files)?;
+            }
+        }
+    }
+
+    let mut violations = Vec::new();
+
+    // 1. Run `node --check` on every published `.mjs`/`.js` file.
+    let js_files: Vec<String> = covered_files
+        .iter()
+        .filter(|rel| is_js_module_path(rel))
+        .cloned()
+        .collect();
+    for rel_js in &js_files {
+        let full = join_posix_segments(pkg_dir, rel_js);
+        let output = Command::new("node")
+            .arg("--check")
+            .arg(&full)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .output()
+            .map_err(|err| {
+                io_err(
+                    "failed to invoke `node --check` during `--verify` (ensure Node.js is on PATH)",
+                    err,
+                )
+            })?;
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+            violations.push(format!(
+                "`node --check` failed for `{rel_js}`: {}",
+                if stderr.is_empty() {
+                    output.status.to_string()
+                } else {
+                    stderr
+                }
+            ));
+        } else {
+            report.node_syntax_checked += 1;
+        }
+    }
+
+    // 2. Verify all `.d.mts`/`.d.ts` files and their relative import/reference targets exist.
+    let mut dts_files: BTreeSet<String> = covered_files
+        .iter()
+        .filter(|rel| is_dts_path(rel))
+        .cloned()
+        .collect();
+    for (field, raw_target) in &manifest.dts_targets {
+        let trimmed = raw_target.trim_start_matches("./");
+        let full = join_posix_segments(pkg_dir, trimmed);
+        if !full.is_file() {
+            violations.push(format!(
+                "declaration target `{field}` -> `{raw_target}` does not exist on disk"
+            ));
+        } else {
+            dts_files.insert(trimmed.to_owned());
+        }
+    }
+
+    for rel_dts in &dts_files {
+        let full = join_posix_segments(pkg_dir, rel_dts);
+        let content = fs::read_to_string(&full).map_err(|err| {
+            io_err(
+                format!("failed to read declaration file `{}`", full.display()),
+                err,
+            )
+        })?;
+        let mut refs = BTreeSet::new();
+        for_each_esm_specifier(&content, |span| {
+            if span.specifier.starts_with("./") || span.specifier.starts_with("../") {
+                refs.insert(span.specifier);
+            }
+        });
+        for triple_ref in extract_triple_slash_path_refs(&content) {
+            if triple_ref.starts_with("./") || triple_ref.starts_with("../") {
+                refs.insert(triple_ref);
+            }
+        }
+        for spec in refs {
+            if !dts_relative_target_exists(pkg_dir, rel_dts, &spec, &covered_files) {
+                violations.push(format!(
+                    "declaration `{rel_dts}` references missing relative target `{spec}`"
+                ));
+            }
+        }
+    }
+
+    if !violations.is_empty() {
+        let mut msg = format!(
+            "npm package full verification (`--verify`) failed for `{}` ({} issue(s)):\n",
+            pkg_dir.display(),
+            violations.len()
+        );
+        for v in &violations {
+            msg.push_str(&format!("  - {v}\n"));
+        }
+        return Err(MiresError::Build(msg));
+    }
+
+    report.dts_files_checked = dts_files.len();
+    Ok(report)
+}
+
+fn extract_triple_slash_path_refs(dts: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for line in dts.lines() {
+        let trimmed = line.trim_start();
+        let Some(rest) = trimmed.strip_prefix("///") else {
+            continue;
+        };
+        let rest = rest.trim();
+        if !rest.starts_with("<reference") {
+            continue;
+        }
+        for marker in ["path=\"", "path='"] {
+            if let Some(pos) = rest.find(marker) {
+                let quote = marker.as_bytes()[marker.len() - 1] as char;
+                let tail = &rest[pos + marker.len()..];
+                if let Some(end) = tail.find(quote) {
+                    out.push(tail[..end].to_owned());
+                }
+            }
+        }
+    }
+    out
+}
+
+fn dts_relative_target_exists(
+    pkg_dir: &Path,
+    from_dts_rel: &str,
+    spec: &str,
+    covered_files: &BTreeSet<String>,
+) -> bool {
+    let Some(resolved) = resolve_relative_within_pkg(from_dts_rel, spec) else {
+        return false;
+    };
+    let mut candidates = vec![resolved.clone()];
+    if let Some(stem) = resolved.strip_suffix(".mjs") {
+        candidates.push(format!("{stem}.d.mts"));
+    } else if let Some(stem) = resolved.strip_suffix(".js") {
+        candidates.push(format!("{stem}.d.ts"));
+        candidates.push(format!("{stem}.d.mts"));
+    } else if let Some(stem) = resolved.strip_suffix(".cjs") {
+        candidates.push(format!("{stem}.d.cts"));
+    } else if !is_dts_path(&resolved) && !is_js_module_path(&resolved) {
+        for ext in [".d.mts", ".d.ts", ".mjs", ".js"] {
+            candidates.push(format!("{resolved}{ext}"));
+        }
+    }
+    candidates
+        .iter()
+        .any(|c| covered_files.contains(c) && join_posix_segments(pkg_dir, c).is_file())
+}
+
+fn npm_program() -> &'static str {
+    if cfg!(windows) {
+        "npm.cmd"
+    } else {
+        "npm"
+    }
+}
+
+/// Run `npm pack` inside `out_dir` and return the created `.tgz` tarball path.
+pub(crate) fn run_npm_pack(out_dir: &Path) -> Result<PathBuf> {
+    let output = Command::new(npm_program())
+        .arg("pack")
+        .current_dir(out_dir)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .map_err(|err| {
+            io_err(
+                "failed to invoke `npm pack` (ensure npm is installed and on PATH)",
+                err,
+            )
+        })?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+        return Err(command_failed(
+            "npm pack",
+            if stderr.is_empty() {
+                format!("exited with {}", output.status)
+            } else {
+                stderr
+            },
+        ));
+    }
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let filename = stdout
+        .lines()
+        .rev()
+        .map(str::trim)
+        .find(|line| line.ends_with(".tgz"))
+        .ok_or_else(|| {
+            MiresError::Build(format!(
+                "`npm pack` succeeded but did not report a `.tgz` filename on stdout (`{}`)",
+                stdout.trim()
+            ))
+        })?;
+    let safe_name = SafeRelPath::parse(filename).map_err(|err| {
+        MiresError::Build(format!(
+            "`npm pack` reported an unexpected tarball filename `{filename}`: {err}"
+        ))
+    })?;
+    let tarball_path = join_posix_segments(out_dir, safe_name.as_str());
+    if !tarball_path.is_file() {
+        return Err(MiresError::Build(format!(
+            "`npm pack` reported `{filename}`, but `{}` does not exist on disk",
+            tarball_path.display()
+        )));
+    }
+    Ok(tarball_path)
+}
+
+/// Extract a packed `.tgz` tarball into a temporary directory and run full verification
+/// (files, relative imports, declared dependencies, `.d.mts` references, and `node --check`)
+/// against the actual packed tarball contents.
+pub(crate) fn verify_packed_tarball(tarball_path: &Path) -> Result<NpmVerifyReport> {
+    let temp = TempDirGuard::create_unique(&std::env::temp_dir(), "cargo-mires-pack-verify")?;
+    archive::extract_tar_gz(tarball_path, temp.path())?;
+
+    let package_root = temp.path().join("package");
+    if !package_root.is_dir() {
+        return Err(MiresError::Build(format!(
+            "packed tarball `{}` did not contain an expected `package/` root directory",
+            tarball_path.display()
+        )));
+    }
+    verify_npm_package_full(&package_root)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn write_valid_pkg(dir: &Path) {
+        fs::create_dir_all(dir.join("_mires_local")).unwrap();
+        fs::write(
+            dir.join("demo.mjs"),
+            "import { Button } from \"./_mires_local/button.mjs\";\nimport { useState } from \"react\";\nexport { Button, useState };\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.join("_mires_local").join("button.mjs"),
+            "import { clsx } from \"clsx\";\nexport function Button() { return clsx('a'); }\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.join("demo.d.mts"),
+            "export declare function Button(): string;\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.join("package.json"),
+            serde_json::to_string_pretty(&serde_json::json!({
+                "name": "demo",
+                "version": "0.1.0",
+                "type": "module",
+                "main": "./demo.mjs",
+                "types": "./demo.d.mts",
+                "exports": {
+                    ".": {
+                        "types": "./demo.d.mts",
+                        "import": "./demo.mjs",
+                        "default": "./demo.mjs"
+                    },
+                    "./package.json": "./package.json"
+                },
+                "files": [
+                    "_mires_local/button.mjs",
+                    "demo.d.mts",
+                    "demo.mjs"
+                ],
+                "peerDependencies": {
+                    "clsx": "^2.1.1",
+                    "react": "^19.0.0"
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn verifier_passes_valid_package_including_node_check_and_dts() {
+        let dir =
+            TempDirGuard::create_unique(&std::env::temp_dir(), "cargo-mires-verify-ok").unwrap();
+        write_valid_pkg(dir.path());
+
+        let report = verify_npm_package_full(dir.path()).expect("valid package must pass");
+        assert_eq!(report.package_name, "demo");
+        assert_eq!(report.js_files_checked, 2);
+        assert_eq!(report.dts_files_checked, 1);
+        assert_eq!(report.node_syntax_checked, 2);
+    }
+
+    #[test]
+    fn verifier_catches_raw_tsx_missing_cn_undeclared_bare_dep_and_alias_leak() {
+        // 1. Raw `.tsx` in `files` or imported by `.mjs`
+        let dir_tsx =
+            TempDirGuard::create_unique(&std::env::temp_dir(), "cargo-mires-verify-tsx").unwrap();
+        fs::create_dir_all(dir_tsx.path().join("src")).unwrap();
+        fs::write(
+            dir_tsx.path().join("demo.mjs"),
+            "import { Button } from \"./src/button.tsx\";\nexport { Button };\n",
+        )
+        .unwrap();
+        fs::write(
+            dir_tsx.path().join("src").join("button.tsx"),
+            "export const Button = () => <button />;\n",
+        )
+        .unwrap();
+        fs::write(
+            dir_tsx.path().join("package.json"),
+            serde_json::to_string_pretty(&serde_json::json!({
+                "name": "demo",
+                "version": "0.1.0",
+                "main": "./demo.mjs",
+                "files": ["demo.mjs", "src/button.tsx"]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let err_tsx = verify_npm_package_static(dir_tsx.path())
+            .expect_err("raw .tsx must fail verification")
+            .to_string();
+        assert!(err_tsx.contains("src/button.tsx"), "{err_tsx}");
+
+        // 2. Missing `./cn` relative import
+        let dir_cn =
+            TempDirGuard::create_unique(&std::env::temp_dir(), "cargo-mires-verify-cn").unwrap();
+        fs::write(
+            dir_cn.path().join("demo.mjs"),
+            "import { cn } from \"./cn\";\nexport { cn };\n",
+        )
+        .unwrap();
+        fs::write(
+            dir_cn.path().join("package.json"),
+            serde_json::to_string_pretty(&serde_json::json!({
+                "name": "demo",
+                "version": "0.1.0",
+                "main": "./demo.mjs",
+                "files": ["demo.mjs"]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let err_cn = verify_npm_package_static(dir_cn.path())
+            .expect_err("missing ./cn must fail verification")
+            .to_string();
+        assert!(err_cn.contains("./cn"), "{err_cn}");
+
+        // 3. Undeclared bare npm dependency
+        let dir_dep =
+            TempDirGuard::create_unique(&std::env::temp_dir(), "cargo-mires-verify-dep").unwrap();
+        fs::write(
+            dir_dep.path().join("demo.mjs"),
+            "import { clsx } from \"clsx\";\nexport { clsx };\n",
+        )
+        .unwrap();
+        fs::write(
+            dir_dep.path().join("package.json"),
+            serde_json::to_string_pretty(&serde_json::json!({
+                "name": "demo",
+                "version": "0.1.0",
+                "main": "./demo.mjs",
+                "files": ["demo.mjs"]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let err_dep = verify_npm_package_static(dir_dep.path())
+            .expect_err("undeclared bare dep must fail verification")
+            .to_string();
+        assert!(err_dep.contains("clsx"), "{err_dep}");
+
+        // 4. Leaked `@/alias` specifier
+        let dir_alias =
+            TempDirGuard::create_unique(&std::env::temp_dir(), "cargo-mires-verify-alias").unwrap();
+        fs::write(
+            dir_alias.path().join("demo.mjs"),
+            "import { x } from \"@/lib/utils\";\nexport { x };\n",
+        )
+        .unwrap();
+        fs::write(
+            dir_alias.path().join("package.json"),
+            serde_json::to_string_pretty(&serde_json::json!({
+                "name": "demo",
+                "version": "0.1.0",
+                "main": "./demo.mjs",
+                "files": ["demo.mjs"]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let err_alias = verify_npm_package_static(dir_alias.path())
+            .expect_err("leaked @/ alias must fail verification")
+            .to_string();
+        assert!(err_alias.contains("@/lib/utils"), "{err_alias}");
+    }
+
+    #[test]
+    fn verifier_full_catches_js_syntax_error_and_broken_dts_reference() {
+        let dir = TempDirGuard::create_unique(&std::env::temp_dir(), "cargo-mires-verify-syntax")
+            .unwrap();
+        fs::write(dir.path().join("demo.mjs"), "export function broken( {\n").unwrap();
+        fs::write(
+            dir.path().join("demo.d.mts"),
+            "import type { Missing } from \"./missing.mjs\";\nexport declare const x: Missing;\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.path().join("package.json"),
+            serde_json::to_string_pretty(&serde_json::json!({
+                "name": "demo",
+                "version": "0.1.0",
+                "main": "./demo.mjs",
+                "types": "./demo.d.mts",
+                "files": ["demo.mjs", "demo.d.mts"]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let err = verify_npm_package_full(dir.path())
+            .expect_err("syntax error and broken .d.mts ref must fail --verify")
+            .to_string();
+        assert!(err.contains("node --check"), "{err}");
+        assert!(err.contains("./missing.mjs"), "{err}");
+    }
+
+    #[test]
+    fn npm_pack_and_verify_packed_tarball_end_to_end() {
+        let dir =
+            TempDirGuard::create_unique(&std::env::temp_dir(), "cargo-mires-pack-e2e").unwrap();
+        write_valid_pkg(dir.path());
+
+        let tarball = run_npm_pack(dir.path()).expect("npm pack should create tarball");
+        assert!(tarball.is_file());
+        let report =
+            verify_packed_tarball(&tarball).expect("packed tarball should pass full verification");
+        assert_eq!(report.package_name, "demo");
+        assert_eq!(report.js_files_checked, 2);
+        assert_eq!(report.node_syntax_checked, 2);
+    }
+}

@@ -388,7 +388,7 @@ export interface Root { render(children: ReactNode): void; unmount(): void; }
 export declare function createRoot(container: Element | DocumentFragment): Root;
 EOF
 	cat >"$showcase_dir/node_modules/vite/package.json" <<'EOF'
-{"name":"vite","version":"6.0.0","types":"client.d.ts","exports":{"./client":{"types":"./client.d.ts"}}}
+{"name":"vite","version":"8.0.0","types":"client.d.ts","exports":{"./client":{"types":"./client.d.ts"}}}
 EOF
 	: >"$showcase_dir/node_modules/vite/client.d.ts"
 	"$root/node_modules/.bin/tsc" -p "$showcase_dir/tsconfig.json"

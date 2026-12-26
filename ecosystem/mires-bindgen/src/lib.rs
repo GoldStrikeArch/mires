@@ -21,7 +21,8 @@ use crate::parser::ParseError;
 pub use crate::emit::IndexedProgram;
 pub use crate::parser::ParsedDtsFile;
 pub use crate::resolve::{
-    resolve_entry_point, resolve_entry_point_from, ResolvedDtsProgram, ResolvedEntry,
+    resolve_entry_point, resolve_entry_point_from, resolve_entry_point_in, ResolvedDtsProgram,
+    ResolvedEntry,
 };
 
 /// Target JavaScript binding scope: either an ES module specifier or browser/host globals.
@@ -110,6 +111,10 @@ pub struct BindgenOptions {
     /// the installed Node + `typescript` Compiler API, automatically falling back to the pure-Rust
     /// `.d.ts` parser when `node` or `typescript` is unavailable.
     pub ts_resolve: bool,
+    /// Optional JavaScript/TypeScript project root used to locate `typescript` /
+    /// `@typescript/typescript6`, `tsconfig.json`, and `node_modules` in sibling layouts
+    /// (for example from `--js-dir` or `[package.metadata.mires].js-dir`).
+    pub js_root: Option<PathBuf>,
 }
 
 impl Default for BindgenOptions {
@@ -123,11 +128,18 @@ impl Default for BindgenOptions {
             source_name: None,
             follow_imports: true,
             ts_resolve: true,
+            js_root: None,
         }
     }
 }
 
 impl BindgenOptions {
+    /// Sets the explicit JavaScript/TypeScript project root for module and `tsc` resolution.
+    #[must_use]
+    pub fn with_js_root(mut self, js_root: impl Into<PathBuf>) -> Self {
+        self.js_root = Some(js_root.into());
+        self
+    }
     /// Returns the explicit target [`ImportMode`] for these options.
     #[must_use]
     pub fn import_mode(&self) -> ImportMode {
@@ -303,8 +315,13 @@ pub fn generate_from_file(
     let mut ts_fallback = None;
     let resolved = match options.resolution_mode() {
         ResolutionMode::FollowImportsWithTsc => {
-            match ts_resolve::resolve_with_tsc(path, options.use_mires_react, &options.include)
-                .and_then(|dts| ParsedDtsFile::parse_str(&dts).map_err(|err| err.to_string()))
+            match ts_resolve::resolve_with_tsc_in(
+                path,
+                options.use_mires_react,
+                &options.include,
+                options.js_root.as_deref(),
+            )
+            .and_then(|dts| ParsedDtsFile::parse_str(&dts).map_err(|err| err.to_string()))
             {
                 Ok(file) => file.resolve_single(),
                 Err(reason) => {
@@ -347,39 +364,65 @@ pub fn generate_from_file(
 }
 
 /// Resolves a `.d.ts` file, package directory, or bare npm package specifier relative to the
-/// current working directory and generates `mires` Rust bindings.
+/// current working directory (preferring [`BindgenOptions::js_root`] when set) and generates
+/// `mires` Rust bindings.
 pub fn generate_from_entry(
     input: &str,
     options: &BindgenOptions,
 ) -> Result<(ResolvedEntry, BindgenOutput), BindgenError> {
-    let entry = resolve_entry_point(input)?;
+    let entry = if let Some(js_root) = options.js_root.as_deref() {
+        let cwd = std::env::current_dir().map_err(|source| BindgenError::Io {
+            path: PathBuf::from("."),
+            source,
+        })?;
+        resolve_entry_point_in(input, &[js_root, &cwd])?
+    } else {
+        resolve_entry_point(input)?
+    };
     let output = generate_from_file(&entry.dts_path, options)?;
     Ok((entry, output))
 }
 
 /// Resolves a `.d.ts` file, package directory, or bare npm package specifier relative to `cwd`
-/// and generates `mires` Rust bindings.
+/// (preferring [`BindgenOptions::js_root`] when set) and generates `mires` Rust bindings.
 pub fn generate_from_entry_in(
     input: &str,
     cwd: &Path,
     options: &BindgenOptions,
 ) -> Result<(ResolvedEntry, BindgenOutput), BindgenError> {
-    let entry = resolve_entry_point_from(input, cwd)?;
+    let entry = if let Some(js_root) = options.js_root.as_deref() {
+        resolve_entry_point_in(input, &[js_root, cwd])?
+    } else {
+        resolve_entry_point_from(input, cwd)?
+    };
     let output = generate_from_file(&entry.dts_path, options)?;
     Ok((entry, output))
 }
 
-/// Infers an ES module specifier from a `.d.ts` file path.
+/// Infers an ES module specifier from a `.d.ts` or local `.ts`/`.tsx`/`.js`/`.jsx` file path.
 ///
 /// Resolution order:
 /// 1. Innermost `node_modules/@scope/pkg/...` → `"@scope/pkg"` (translating DefinitelyTyped
 ///    `@types/<pkg>` → `"<pkg>"` and `@types/<scope>__<pkg>` → `"@<scope>/<pkg>"`)
 /// 2. Innermost `node_modules/pkg/...` → `"pkg"`
-/// 3. Nearest ancestor `package.json` top-level `"name": "..."` parsed purely in Rust without serde.
+/// 3. Local implementation source files (`.ts`, `.tsx`, `.mts`, `.cts`, `.js`, `.jsx`, `.mjs`,
+///    `.cjs` outside `node_modules/`) → POSIX relative module specifier (e.g. `"./src/bridge.tsx"`)
+/// 4. Nearest ancestor `package.json` top-level `"name": "..."` parsed purely in Rust without serde.
 #[must_use]
 pub fn infer_module_specifier(dts_path: &Path) -> Option<String> {
+    infer_module_specifier_from(dts_path, None)
+}
+
+pub(crate) fn infer_module_specifier_from(
+    dts_path: &Path,
+    base_dir: Option<&Path>,
+) -> Option<String> {
     if let Some(from_nm) = infer_from_node_modules(dts_path) {
         return Some(from_nm);
+    }
+
+    if is_local_source_file(dts_path) {
+        return infer_local_source_specifier(dts_path, base_dir);
     }
 
     let start_dir = if dts_path.is_dir() {
@@ -401,6 +444,152 @@ pub fn infer_module_specifier(dts_path: &Path) -> Option<String> {
         }
     }
     None
+}
+
+fn is_local_source_file(path: &Path) -> bool {
+    if path.is_dir() {
+        return false;
+    }
+    let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    let lower = name.to_ascii_lowercase();
+    if lower.ends_with(".d.ts") || lower.ends_with(".d.mts") || lower.ends_with(".d.cts") {
+        return false;
+    }
+    lower.ends_with(".tsx")
+        || lower.ends_with(".ts")
+        || lower.ends_with(".mts")
+        || lower.ends_with(".cts")
+        || lower.ends_with(".jsx")
+        || lower.ends_with(".js")
+        || lower.ends_with(".mjs")
+        || lower.ends_with(".cjs")
+}
+
+fn infer_local_source_specifier(source_path: &Path, base_dir: Option<&Path>) -> Option<String> {
+    if !source_path.is_absolute() {
+        return format_relative_posix_specifier(source_path);
+    }
+
+    let norm_source = lexically_normalize_path(source_path);
+    if let Some(base) = base_dir {
+        if let Some(rel) = relative_posix_between(&norm_source, base) {
+            return Some(rel);
+        }
+    }
+
+    // Prefer nearest project root (`Cargo.toml` or `package.json`, stopping after a `.git` root)
+    // so local bridge files inside a project resolve cleanly (e.g. `./src/bridge.tsx`) rather
+    // than returning the app's own npm package name.
+    if let Some(parent) = norm_source.parent() {
+        for ancestor in parent.ancestors() {
+            let has_project_root =
+                ancestor.join("Cargo.toml").is_file() || ancestor.join("package.json").is_file();
+            if has_project_root {
+                if let Some(rel) = relative_posix_between(&norm_source, ancestor) {
+                    return Some(rel);
+                }
+            }
+            if ancestor.join(".git").exists() {
+                break;
+            }
+        }
+    }
+
+    if let Ok(cwd) = std::env::current_dir() {
+        if let Some(rel) = relative_posix_between(&norm_source, &cwd) {
+            return Some(rel);
+        }
+    }
+
+    norm_source
+        .file_name()
+        .and_then(|n| n.to_str())
+        .map(|name| format!("./{name}"))
+}
+
+fn relative_posix_between(target: &Path, base: &Path) -> Option<String> {
+    let norm_target = lexically_normalize_path(target);
+    let norm_base = lexically_normalize_path(base);
+    if let Ok(stripped) = norm_target.strip_prefix(&norm_base) {
+        return format_relative_posix_specifier(stripped);
+    }
+    if let (Ok(canon_target), Ok(canon_base)) =
+        (std::fs::canonicalize(target), std::fs::canonicalize(base))
+    {
+        if let Ok(stripped) = canon_target.strip_prefix(&canon_base) {
+            return format_relative_posix_specifier(stripped);
+        }
+        if let Some(diff) = diff_normalized_paths(&canon_target, &canon_base) {
+            return format_relative_posix_specifier(&diff);
+        }
+    }
+    diff_normalized_paths(&norm_target, &norm_base)
+        .and_then(|diff| format_relative_posix_specifier(&diff))
+}
+
+fn lexically_normalize_path(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if matches!(out.components().next_back(), Some(Component::Normal(_))) {
+                    out.pop();
+                } else if !out.is_absolute() {
+                    out.push(comp.as_os_str());
+                }
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
+fn diff_normalized_paths(target: &Path, base: &Path) -> Option<PathBuf> {
+    let target_comps: Vec<Component<'_>> = target.components().collect();
+    let base_comps: Vec<Component<'_>> = base.components().collect();
+    if target_comps.first() != base_comps.first() {
+        return None;
+    }
+    let mut common = 0usize;
+    while common < target_comps.len()
+        && common < base_comps.len()
+        && target_comps[common] == base_comps[common]
+    {
+        common += 1;
+    }
+    let mut out = PathBuf::new();
+    for _ in common..base_comps.len() {
+        out.push("..");
+    }
+    for comp in &target_comps[common..] {
+        out.push(comp.as_os_str());
+    }
+    Some(out)
+}
+
+fn format_relative_posix_specifier(rel: &Path) -> Option<String> {
+    let normalized = lexically_normalize_path(rel);
+    let mut parts: Vec<String> = Vec::new();
+    for comp in normalized.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => parts.push("..".to_owned()),
+            Component::Normal(seg) => parts.push(seg.to_str()?.to_owned()),
+            Component::RootDir | Component::Prefix(_) => return None,
+        }
+    }
+    if parts.is_empty() {
+        return None;
+    }
+    let joined = parts.join("/");
+    if joined.starts_with("../") || joined == ".." {
+        Some(joined)
+    } else {
+        Some(format!("./{joined}"))
+    }
 }
 
 fn infer_from_node_modules(dts_path: &Path) -> Option<String> {

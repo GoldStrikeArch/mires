@@ -82,6 +82,7 @@ CRATE_SPECS=(
 NPM_SPECS=(
 	"packages/unplugin-mires:unplugin-mires"
 	"packages/vite-plugin-mires:vite-plugin-mires"
+	"packages/mires-cli:@mires/cli"
 )
 
 crate_exists() {
@@ -254,12 +255,22 @@ for rel in crate_manifests:
         )
     p.write_text(text, encoding="utf-8")
 
-for rel in ["packages/unplugin-mires/package.json", "packages/vite-plugin-mires/package.json"]:
+for rel in [
+    "packages/unplugin-mires/package.json",
+    "packages/vite-plugin-mires/package.json",
+    "packages/mires-cli/package.json",
+]:
     p = repo / rel
+    if not p.is_file():
+        continue
     data = json.loads(p.read_text(encoding="utf-8"))
     data["version"] = ver
     if "dependencies" in data and "unplugin-mires" in data["dependencies"]:
         data["dependencies"]["unplugin-mires"] = ver
+    if "optionalDependencies" in data:
+        for opt_name in list(data["optionalDependencies"].keys()):
+            if opt_name.startswith("@mires/cli-"):
+                data["optionalDependencies"][opt_name] = ver
     p.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
 PY
 

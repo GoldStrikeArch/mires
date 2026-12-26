@@ -31,9 +31,9 @@ fn flush_stdio() {
 const USAGE: &str = "\
 usage:
   mires-link --daemon --socket <path>
-  mires-link --manifest <path> [--test-main <crate>] [--assert-zero-witness-failures]
+  mires-link --manifest <path> [--test-main <crate>] [--rsc-split] [--assert-zero-witness-failures]
   mires-link --link --out <path> [--obj <path>]... [--rlib <path>]... [--root <name>]... \
-[--chunk <name:entry>]... [--profile dev|release|release-fast|release-speed|release-size] \
+[--chunk <name:entry>]... [--chunk-ext js|mjs] [--rsc-split] [--profile dev|release|release-fast|release-speed|release-size] \
 [--opt on|off] [--minify on|locals|off] [--ecma-target 2018|2020|latest] [--modules esm] \
 [--runtime inline|external|none] [--shim-module <spec>] [--dts] [--source-map] \
 [--test-main <crate>] [--assert-zero-witness-failures]
@@ -193,6 +193,7 @@ fn run_manifest_mode(args: &[String]) -> ExitCode {
     if let Some(crate_name) = parsed.test_main {
         let mut plan = mires_link::LinkPlan::from_manifest(manifest).test_main_crate(crate_name);
         plan.assert_zero_witness_failures = parsed.assert_zero_witness_failures;
+        plan.rsc_split = parsed.rsc_split.unwrap_or(false);
         let result = mires_link::link_plan(&plan);
         flush_stdio();
         return if result.is_ok() {
@@ -205,7 +206,7 @@ fn run_manifest_mode(args: &[String]) -> ExitCode {
 
     let _strict_guard =
         mires_link::StrictZeroFailuresGuard::scoped(parsed.assert_zero_witness_failures);
-    let errors = mires_link::run(&manifest);
+    let errors = mires_link::run_with_rsc_split(&manifest, parsed.rsc_split);
     flush_stdio();
     if errors == 0 {
         std::mem::forget(manifest);

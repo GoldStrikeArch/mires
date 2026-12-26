@@ -40,6 +40,6 @@ pub(crate) mod jir {
     pub(crate) use mires_object::jir::*;
 }
 
-pub use link::run;
+pub use link::{run, run_with_rsc_split};
 pub use opt::witness::{StrictZeroFailuresGuard, WitnessStrictness};
 pub use plan_api::{link_plan, LinkPlan, LinkResult};

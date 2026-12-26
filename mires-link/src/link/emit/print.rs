@@ -16,8 +16,8 @@ use super::super::classes::{synthesize_classes, ExportWireName};
 use super::super::SHIM_NAMESPACE;
 use super::artifacts::{finalize_unit_outputs, FinalizeUnitContext};
 use super::emitted::{
-    byte_balanced_indexed_item_chunks, byte_balanced_item_chunks, EmittedItem, PreparedItems,
-    PrintedUnit, Unit,
+    byte_balanced_indexed_item_chunks, byte_balanced_item_chunks, ClientReexport, EmittedItem,
+    PreparedItems, PrintedUnit, Unit, UnitDest,
 };
 use super::runtime::{
     check_non_inline_wasm_bindgen_members, prepare_inline_runtime,
@@ -48,16 +48,18 @@ struct AssembledUnit {
 }
 
 struct UnitFragments<'a> {
+    leading_directive: Option<&'a str>,
     inline_prelude: Option<&'a str>,
     prologue: &'a str,
     wide_bv_js: &'a str,
     classes_js: &'a str,
     exports_js: &'a str,
+    reexports_js: &'a str,
     test_main_js: Option<&'a str>,
 }
 
-/// Concatenates prelude, prologue, items, and synthesized tails in a single pre-sized allocation,
-/// recording per-item start lines only when source-map emission needs them.
+/// Concatenates directive, prelude, prologue, items, and synthesized tails in a single pre-sized
+/// allocation, recording per-item start lines only when source-map emission needs them.
 fn assemble_unit_program(
     items: &[&EmittedItem],
     fragments: &UnitFragments<'_>,
@@ -65,16 +67,24 @@ fn assemble_unit_program(
 ) -> AssembledUnit {
     let items_bytes: usize = items.iter().map(|item| item.js.len()).sum();
     let sm_reserve = if need_source_map { 256 } else { 0 };
-    let total_cap = fragments.inline_prelude.map_or(0, str::len)
+    let total_cap = fragments.leading_directive.map_or(0, str::len)
+        + fragments.inline_prelude.map_or(0, str::len)
         + fragments.prologue.len()
         + items_bytes
         + fragments.wide_bv_js.len()
         + fragments.classes_js.len()
         + fragments.exports_js.len()
+        + fragments.reexports_js.len()
         + fragments.test_main_js.map_or(0, |s| s.len() + 1)
         + sm_reserve;
     let mut text = String::with_capacity(total_cap);
     let mut line = 0u32;
+    if let Some(directive) = fragments.leading_directive {
+        text.push_str(directive);
+        if need_source_map {
+            line += count_newlines(directive);
+        }
+    }
     if let Some(prelude) = fragments.inline_prelude {
         text.push_str(prelude);
         if need_source_map {
@@ -100,6 +110,7 @@ fn assemble_unit_program(
     text.push_str(fragments.wide_bv_js);
     text.push_str(fragments.classes_js);
     text.push_str(fragments.exports_js);
+    text.push_str(fragments.reexports_js);
     if let Some(snippet) = fragments.test_main_js {
         if !text.ends_with('\n') {
             text.push('\n');
@@ -169,6 +180,11 @@ pub(in super::super) fn print_units(
         }
     };
 
+    let client_boundary_items: &[&EmittedItem] = units
+        .iter()
+        .find(|u| matches!(u.dest, UnitDest::ClientBoundaryFile(_)))
+        .map_or(&[], |u| u.items.as_slice());
+
     let mut printed = Vec::with_capacity(units.len());
     for unit in units {
         let mut prepared = prepare_unit_items(&unit.items, opts, &renames, &noinline_callees);
@@ -224,6 +240,7 @@ pub(in super::super) fn print_units(
         // After the rename, so that the clause is written once, out of the names that survived it,
         // and never scanned as if it were an item's code.
         let exports_js = export_clause(dcx, opts, unit, &renames);
+        let reexports_js = client_reexport_clause(opts, unit.dest.client_reexport());
         let test_main_js = test_main_export(unit);
 
         let mut unit_members = item_members;
@@ -231,6 +248,7 @@ pub(in super::super) fn print_units(
             wide_bv_js.as_str(),
             classes_js.as_str(),
             exports_js.as_str(),
+            reexports_js.as_str(),
             test_main_js.as_deref().unwrap_or(""),
         ];
         for snippet in tails {
@@ -269,25 +287,35 @@ pub(in super::super) fn print_units(
 
         let renamed_refs = prepared.as_refs();
         let need_source_map = opts.source_map() && unit.dest.path().is_some();
+        let leading_directive = unit.dest.leading_directive();
         let fragments = UnitFragments {
+            leading_directive,
             inline_prelude: inline_prelude.as_deref(),
             prologue: &prologue_str,
             wide_bv_js: &wide_bv_js,
             classes_js: &classes_js,
             exports_js: &exports_js,
+            reexports_js: &reexports_js,
             test_main_js: test_main_js.as_deref(),
         };
         let AssembledUnit { mut text, starts } =
             assemble_unit_program(&renamed_refs, &fragments, need_source_map);
 
         let extra_slices = [
+            leading_directive.unwrap_or(""),
             inline_prelude.as_deref().unwrap_or(""),
             prologue_str.as_str(),
             wide_bv_js.as_str(),
             classes_js.as_str(),
             exports_js.as_str(),
+            reexports_js.as_str(),
             test_main_js.as_deref().unwrap_or(""),
         ];
+        let extra_dts_items = if matches!(unit.dest, UnitDest::RscBarrelFile { .. }) {
+            client_boundary_items
+        } else {
+            &[]
+        };
         let (item_bytes, mut artifacts) = finalize_unit_outputs(
             dcx,
             opts,
@@ -299,6 +327,7 @@ pub(in super::super) fn print_units(
                 starts: &starts,
                 renames: &renames,
                 extra_slices: &extra_slices,
+                extra_dts_items,
                 non_inline_members,
                 synthesized_test_main: test_main_js.is_some(),
             },
@@ -688,6 +717,47 @@ fn export_clause(
         true => format!("export{{{}}};\n", specs.join(",")),
         false => format!("export {{ {} }};\n", specs.join(", ")),
     }
+}
+
+/// Explicit named re-export statements emitted on a mixed RSC primary barrel pointing at its
+/// synthesized `"use client"` boundary chunk (never `export *`, which Next.js Webpack Flight
+/// rejects across client boundaries).
+fn client_reexport_clause(opts: &Opts, reexport: Option<&ClientReexport>) -> String {
+    let Some(reexport) = reexport else {
+        return String::new();
+    };
+    let mut spec_lit = String::with_capacity(reexport.specifier.len() + 2);
+    mires_object::ident::write_js_string(&mut spec_lit, &reexport.specifier);
+    let compact = opts.minify().is_enabled();
+    let mut out = String::new();
+    if !reexport.named.is_empty() {
+        let names: Vec<&str> = reexport.named.iter().map(String::as_str).collect();
+        if compact {
+            out.push_str("export{");
+            out.push_str(&names.join(","));
+            out.push_str("}from");
+            out.push_str(&spec_lit);
+            out.push_str(";\n");
+        } else {
+            out.push_str("export { ");
+            out.push_str(&names.join(", "));
+            out.push_str(" } from ");
+            out.push_str(&spec_lit);
+            out.push_str(";\n");
+        }
+    }
+    if reexport.default {
+        if compact {
+            out.push_str("export{default}from");
+            out.push_str(&spec_lit);
+            out.push_str(";\n");
+        } else {
+            out.push_str("export { default } from ");
+            out.push_str(&spec_lit);
+            out.push_str(";\n");
+        }
+    }
+    out
 }
 
 /// Warns about a fixed name a minified local could shadow.

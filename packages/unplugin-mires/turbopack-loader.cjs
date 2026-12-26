@@ -6,12 +6,6 @@ const path = require("node:path");
 const { spawnSync } = require("node:child_process");
 
 const SENTINEL_PREFIX_RE = /^\/\/\s*mires-turbopack-sentinel:(\{.*\})/;
-const REACT_CLIENT_IMPORT_SPECIFIERS = new Set([
-  "react",
-  "react/jsx-runtime",
-  "react/jsx-dev-runtime",
-  "react-dom/client",
-]);
 const PARTS_SPECIFIER_RE = /^\.\/(?:[^/]+\.)?parts\/.+\.(?:m?js)$/;
 const IGNORED_SCAN_DIRS = new Set(["target", "node_modules", ".git", ".next"]);
 const ANSI_ESCAPE_RE = /\x1B\[[0-9;?]*[ -/]*[@-~]/g;
@@ -393,6 +387,16 @@ function isReactServerImport(specifier) {
     specifier === "react-dom/server" ||
     specifier.startsWith("react-dom/server/") ||
     specifier.startsWith("react-dom/server.")
+  );
+}
+
+function isReactClientImport(specifier) {
+  return (
+    !isReactServerImport(specifier) &&
+    (specifier === "react" ||
+      specifier.startsWith("react/") ||
+      specifier === "react-dom" ||
+      specifier === "react-dom/client")
   );
 }
 
@@ -823,7 +827,7 @@ function shouldPrependUseClient(code, useClientMode, modulePath) {
     }
   }
   for (const spec of specifiers) {
-    if (REACT_CLIENT_IMPORT_SPECIFIERS.has(spec)) {
+    if (isReactClientImport(spec)) {
       return true;
     }
   }
@@ -1101,6 +1105,11 @@ function buildLoaderCargoArgs(opts, crateDir, profile) {
     args.push("--boundary-checks");
   } else if (opts.boundaryChecks === false) {
     args.push("--no-boundary-checks");
+  }
+  if (opts.useClient === true || opts.useClient === "auto") {
+    args.push("--use-client");
+  } else if (opts.useClient === false) {
+    args.push("--no-use-client");
   }
   if (Array.isArray(opts.cfgs)) {
     for (const cfg of opts.cfgs) {

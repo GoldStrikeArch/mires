@@ -1,6 +1,6 @@
 //! Raw Cargo artifact & sidecar discovery, dev `.parts/` sync, and artifact manifest extraction.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::ffi::OsString;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -8,12 +8,16 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use mires_config::{Artifact, ArtifactManifest, JsonChunkInfo, Sha256Hex};
 
-use crate::error::{io_err, MiresError, Result};
+use crate::error::{io_err, Result};
 use crate::util::{
     append_ext, collect_cargo_artifact_dirs,
     find_artifact_manifest as find_single_artifact_manifest,
 };
 
+use super::local_assets::{
+    any_esm_specifier, for_each_esm_specifier, join_posix_relative, join_posix_segments,
+    EsmSpecifierKind, EsmSpecifierSpan,
+};
 use super::publish::{external_shim_relative_path_str, same_existing_file};
 
 /// Locate the actual output path `rustc` / `mires-link` wrote (inside `deps/` or
@@ -367,7 +371,7 @@ pub(super) enum NonPortableImportReason {
 }
 
 impl NonPortableImportReason {
-    const fn explanation(&self) -> &'static str {
+    pub(super) const fn explanation(&self) -> &'static str {
         match self {
             Self::Empty => "empty or whitespace-padded import specifier",
             Self::PathAlias => "app-local path alias (not a valid npm package specifier)",
@@ -384,95 +388,7 @@ impl NonPortableImportReason {
     }
 }
 
-/// One non-portable or unresolved import found in a published JS artifact under `--npm`.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub(super) struct NonPortableImport {
-    pub(super) artifact: String,
-    pub(super) specifier: String,
-    pub(super) reason: NonPortableImportReason,
-}
-
-/// Parameters describing the published JS outputs for portable npm import validation.
-pub(super) struct NpmImportValidationContext<'a> {
-    pub(super) primary_raw_name: Option<&'a str>,
-    pub(super) primary_out_name: &'a str,
-    pub(super) rewrite_parts_from: Option<&'a str>,
-    pub(super) out_parts_name: &'a str,
-    pub(super) published_files: &'a BTreeSet<String>,
-    pub(super) out_dir: &'a Path,
-}
-
-/// Validate that every import across all published JS artifacts in `doc` is portable for
-/// downstream npm consumers (valid npm package/builtin specifiers, or relative imports whose
-/// targets exist in `out_dir`).
-pub(super) fn validate_npm_portable_imports(
-    doc: &ArtifactManifest,
-    ctx: &NpmImportValidationContext<'_>,
-) -> Result<()> {
-    let mut violations = Vec::new();
-    let rewrite_prefix = ctx.rewrite_parts_from.map(|from| format!("./{from}/"));
-
-    for (artifact_name, artifact) in &doc.artifacts {
-        if artifact.imports.is_empty() {
-            continue;
-        }
-        let display_name = if ctx.primary_raw_name == Some(artifact_name.as_str()) {
-            ctx.primary_out_name
-        } else if ctx.published_files.contains(artifact_name) {
-            artifact_name.as_str()
-        } else {
-            continue;
-        };
-        let artifact_dir = display_name.rsplit_once('/').map_or("", |(dir, _)| dir);
-
-        for raw_spec in artifact.imports.keys() {
-            let effective_spec = if let Some(prefix) = rewrite_prefix.as_deref() {
-                if let Some(rest) = raw_spec.strip_prefix(prefix) {
-                    format!("./{}/{rest}", ctx.out_parts_name)
-                } else {
-                    raw_spec.clone()
-                }
-            } else {
-                raw_spec.clone()
-            };
-            if let Some(reason) = classify_non_portable_npm_import(
-                &effective_spec,
-                artifact_dir,
-                ctx.out_parts_name,
-                ctx.published_files,
-                ctx.out_dir,
-            ) {
-                violations.push(NonPortableImport {
-                    artifact: display_name.to_owned(),
-                    specifier: effective_spec,
-                    reason,
-                });
-            }
-        }
-    }
-
-    if violations.is_empty() {
-        return Ok(());
-    }
-
-    let mut msg = String::from(
-        "cannot build portable npm package (`--npm`): emitted JavaScript contains non-portable or unresolved import(s) that will break downstream npm consumers:\n",
-    );
-    for item in &violations {
-        msg.push_str(&format!(
-            "  - `{}` imports `{}` ({})\n",
-            item.artifact,
-            item.specifier,
-            item.reason.explanation()
-        ));
-    }
-    msg.push_str(
-        "Replace app-local aliases (`@/...`, `~/...`) and virtual modules with npm packages or crate-local `./` JS files, ensure every relative JS asset exists in the crate, or bundle with Vite library mode before publishing.",
-    );
-    Err(MiresError::Build(msg))
-}
-
-fn classify_non_portable_npm_import(
+pub(super) fn classify_non_portable_npm_import(
     spec: &str,
     artifact_dir: &str,
     out_parts_name: &str,
@@ -605,7 +521,7 @@ fn validate_relative_npm_import(
     }
     if parts.first().copied() == Some(out_parts_name)
         && published_files.contains(out_parts_name)
-        && out_dir.join(&resolved).is_file()
+        && join_posix_relative(out_dir, &resolved).is_file()
     {
         return None;
     }
@@ -625,14 +541,165 @@ fn is_react_server_specifier(spec: &str) -> bool {
 }
 
 fn is_react_client_specifier(spec: &str) -> bool {
-    spec == "react"
-        || spec.starts_with("react/")
-        || spec == "react-dom"
-        || spec == "react-dom/client"
+    !is_react_server_specifier(spec)
+        && (spec == "react"
+            || spec.starts_with("react/")
+            || spec == "react-dom"
+            || spec == "react-dom/client")
 }
 
-pub(super) fn js_imports_react_server(js_text: &str) -> bool {
-    js_text.contains("\"react-dom/server") || js_text.contains("'react-dom/server")
+/// Returns `true` when `js_text` already begins with a leading directive prologue such as
+/// `"use client"` or `"use server"` (after optional BOM, whitespace, and leading comments).
+pub(super) fn has_leading_directive(js_text: &str, directive: &str) -> bool {
+    let bytes = js_text.as_bytes();
+    let len = bytes.len();
+    let mut i = if bytes.starts_with(b"\xef\xbb\xbf") {
+        3
+    } else {
+        0
+    };
+    while i < len {
+        let ch = bytes[i];
+        if ch.is_ascii_whitespace() {
+            i += 1;
+            continue;
+        }
+        if ch == b'/' && i + 1 < len && bytes[i + 1] == b'/' {
+            i += 2;
+            while i < len && bytes[i] != b'\n' && bytes[i] != b'\r' {
+                i += 1;
+            }
+            continue;
+        }
+        if ch == b'/' && i + 1 < len && bytes[i + 1] == b'*' {
+            i += 2;
+            while i + 1 < len && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                i += 1;
+            }
+            i = if i + 1 < len { i + 2 } else { len };
+            continue;
+        }
+        break;
+    }
+    let rest = &js_text[i..];
+    let double = format!("\"{directive}\"");
+    let single = format!("'{directive}'");
+    rest.starts_with(&double) || rest.starts_with(&single)
+}
+
+fn is_safe_single_part_filename(name: &str) -> bool {
+    !name.is_empty()
+        && !name.contains('/')
+        && !name.contains('\\')
+        && !name.contains('\0')
+        && name != "."
+        && name != ".."
+        && name != "runtime.mjs"
+        && name != "runtime.js"
+}
+
+fn for_each_static_esm_specifier(js_text: &str, mut visit: impl FnMut(String)) {
+    for_each_esm_specifier(js_text, |span| {
+        if matches!(
+            span.kind,
+            EsmSpecifierKind::StaticImport | EsmSpecifierKind::StaticReexport
+        ) {
+            visit(span.specifier);
+        }
+    });
+}
+
+/// Returns `true` when any pre-scanned specifier references `./<parts_dir>/`.
+pub(super) fn specifiers_reference_parts_dir(
+    specifiers: &[EsmSpecifierSpan],
+    parts_dir_name: &str,
+) -> bool {
+    let prefix = format!("./{parts_dir_name}/");
+    specifiers
+        .iter()
+        .any(|span| span.specifier.starts_with(&prefix))
+}
+
+/// Returns `true` if a primary JS module should receive `"use client";\n` when `--use-client` is
+/// enabled: inspects the primary module's pre-scanned static ESM imports and (if `--dev-esm`
+/// `.parts/` is active) transitively walks its `.parts/*.mjs` files, while NEVER traversing
+/// sibling chunks such as `./<crate>.client.mjs` re-export barrels and NEVER tagging modules that
+/// import `react-dom/server` or have zero React client imports.
+pub(super) fn primary_should_emit_use_client_from_specifiers(
+    js_text: &str,
+    direct_specifiers: &[EsmSpecifierSpan],
+    rewrite_parts: Option<(&str, &str)>,
+    src_parts_dir: Option<&Path>,
+    out_parts_name: &str,
+) -> bool {
+    if has_leading_directive(js_text, "use client") || has_leading_directive(js_text, "use server")
+    {
+        return false;
+    }
+
+    let rewrite_prefix = rewrite_parts.map(|(from, _)| format!("./{from}/"));
+    let direct: Vec<String> = direct_specifiers
+        .iter()
+        .filter(|span| {
+            matches!(
+                span.kind,
+                EsmSpecifierKind::StaticImport | EsmSpecifierKind::StaticReexport
+            )
+        })
+        .map(|span| {
+            if let (Some(prefix), Some((_, to))) = (rewrite_prefix.as_deref(), rewrite_parts) {
+                if let Some(rest) = span.specifier.strip_prefix(prefix) {
+                    return format!("./{to}/{rest}");
+                }
+            }
+            span.specifier.clone()
+        })
+        .collect();
+    primary_should_emit_use_client_with_direct(&direct, src_parts_dir, out_parts_name)
+}
+
+fn primary_should_emit_use_client_with_direct(
+    direct: &[String],
+    src_parts_dir: Option<&Path>,
+    out_parts_name: &str,
+) -> bool {
+    let mut all_specs: BTreeSet<String> = direct.iter().cloned().collect();
+
+    if let Some(parts_dir) = src_parts_dir {
+        let parts_prefix = format!("./{out_parts_name}/");
+        let mut queue: VecDeque<String> = VecDeque::new();
+        let mut visited: BTreeSet<String> = BTreeSet::new();
+
+        for spec in direct {
+            if let Some(file_name) = spec.strip_prefix(&parts_prefix) {
+                if is_safe_single_part_filename(file_name) && visited.insert(file_name.to_owned()) {
+                    queue.push_back(file_name.to_owned());
+                }
+            }
+        }
+
+        while let Some(file_name) = queue.pop_front() {
+            let part_path = parts_dir.join(&file_name);
+            let Ok(part_text) = fs::read_to_string(&part_path) else {
+                continue;
+            };
+            for_each_static_esm_specifier(&part_text, |spec| {
+                if let Some(next_file) = spec.strip_prefix("./") {
+                    if is_safe_single_part_filename(next_file)
+                        && visited.insert(next_file.to_owned())
+                    {
+                        queue.push_back(next_file.to_owned());
+                    }
+                }
+                all_specs.insert(spec);
+            });
+        }
+    }
+
+    if all_specs.iter().any(|spec| is_react_server_specifier(spec)) {
+        return false;
+    }
+    all_specs.iter().any(|spec| is_react_client_specifier(spec))
 }
 
 /// Returns `true` if a code-split chunk should receive a `"use client";` directive when
@@ -645,24 +712,37 @@ pub(crate) fn chunk_should_emit_use_client(
     if chunk_name.is_some_and(|name| name.eq_ignore_ascii_case("ssr")) {
         return false;
     }
+    if has_leading_directive(js_text, "use client") || has_leading_directive(js_text, "use server")
+    {
+        return false;
+    }
     if artifact_doc
         .imports
         .keys()
         .any(|spec| is_react_server_specifier(spec))
-        || js_imports_react_server(js_text)
     {
         return false;
     }
-    artifact_doc
+    let mut saw_client = artifact_doc
         .imports
         .keys()
-        .any(|spec| is_react_client_specifier(spec))
-        || js_text.contains("\"react\"")
-        || js_text.contains("'react'")
-        || js_text.contains("\"react/")
-        || js_text.contains("'react/")
-        || js_text.contains("\"react-dom/client\"")
-        || js_text.contains("'react-dom/client'")
+        .any(|spec| is_react_client_specifier(spec));
+    let saw_server = any_esm_specifier(js_text, |span| {
+        if !matches!(
+            span.kind,
+            EsmSpecifierKind::StaticImport | EsmSpecifierKind::StaticReexport
+        ) {
+            return false;
+        }
+        if is_react_server_specifier(&span.specifier) {
+            return true;
+        }
+        if is_react_client_specifier(&span.specifier) {
+            saw_client = true;
+        }
+        false
+    });
+    !saw_server && saw_client
 }
 
 pub(super) fn extract_published_chunks(
@@ -679,7 +759,7 @@ pub(super) fn extract_published_chunks(
         if raw_name == Some(prog_rel) {
             continue;
         }
-        let path = out_dir.join(prog_rel);
+        let path = join_posix_segments(out_dir, prog_rel);
         if !path.is_file() {
             continue;
         }
@@ -688,7 +768,7 @@ pub(super) fn extract_published_chunks(
 
         let source_map = if include_source_map {
             art.and_then(|a| a.source_map.as_deref())
-                .map(|rel| out_dir.join(rel))
+                .map(|rel| join_posix_segments(out_dir, rel))
                 .filter(|p| p.is_file())
         } else {
             None
@@ -696,7 +776,7 @@ pub(super) fn extract_published_chunks(
 
         let dts = if include_dts {
             art.and_then(|a| a.declarations.as_deref())
-                .map(|rel| out_dir.join(rel))
+                .map(|rel| join_posix_segments(out_dir, rel))
                 .filter(|p| p.is_file())
         } else {
             None

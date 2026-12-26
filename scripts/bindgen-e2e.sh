@@ -609,20 +609,20 @@ pub struct RealNpmReport {
 #[js_export(rename_all = "camelCase")]
 pub fn run_real_npm_demo() -> RealNpmReport {
     // 1. magic-string (real ESM default export class!)
-    let ms = magic_string::MagicString::new("problems = 99", None);
-    let _ = ms.overwrite(0.0, 8.0, "answer", None);
-    let _ = ms.overwrite(11.0, 13.0, "42", None);
+    let ms = magic_string::MagicString::new("problems = 99");
+    let _ = ms.overwrite(0.0, 8.0, "answer");
+    let _ = ms.overwrite(11.0, 13.0, "42");
     let _ = ms.prepend("const ");
     let _ = ms.append(";");
     let magic_result = ms.to_string().to_rust_string();
     let magic_changed = ms.has_changed();
 
     // 2. fflate (real Uint8Array gzip/gunzip roundtrip!)
-    let raw = fflate::str_to_u8("hello from mires + fflate compression!", None);
-    let gz = fflate::gzip_sync(raw, None);
+    let raw = fflate::str_to_u8("hello from mires + fflate compression!");
+    let gz = fflate::gzip_sync(raw);
     let compressed_len = gz.len();
     let restored = fflate::gunzip_sync(gz);
-    let gzip_roundtrip = fflate::str_from_u8(restored, None).to_rust_string();
+    let gzip_roundtrip = fflate::str_from_u8(restored).to_rust_string();
 
     // 3. minisearch (real ESM default export generic class + #[js_interface] Options!)
     let mut fields = JsArray::<JsString>::new();
@@ -641,12 +641,12 @@ pub fn run_real_npm_demo() -> RealNpmReport {
     engine.add(doc1);
     engine.add(doc2);
 
-    let hits = engine.search(JsValue::erase("bindgen"), None);
+    let hits = engine.search(JsValue::erase("bindgen"));
     let search_hits = hits.len();
     let top_hit_id = hits.get(0).id().try_read::<f64>().unwrap_or(-1.0);
 
     // 4. marked (real markdown -> HTML rendering!)
-    let html_val = marked::marked_4("# Hello **Mires**", None);
+    let html_val = marked::marked("# Hello **Mires**");
     let marked_html = html_val
         .try_read::<JsString>()
         .map(|s| s.to_rust_string().trim().to_owned())

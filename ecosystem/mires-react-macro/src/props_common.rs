@@ -25,6 +25,60 @@ pub(crate) fn unwrap_type_group(mut ty: &Type) -> &Type {
     ty
 }
 
+/// Returns `true` when `ty` names `String` (`String`, `string::String`, `std::string::String`,
+/// or `alloc::string::String`).
+pub(crate) fn is_owned_string_type(ty: &Type) -> bool {
+    let Type::Path(tp) = unwrap_type_group(ty) else {
+        return false;
+    };
+    if tp.qself.is_some() {
+        return false;
+    }
+    let segs: Vec<&syn::PathSegment> = tp.path.segments.iter().collect();
+    match segs.as_slice() {
+        [s] => s.ident == "String" && s.arguments.is_empty(),
+        [a, b] => a.ident == "string" && b.ident == "String" && b.arguments.is_empty(),
+        [a, b, c] => {
+            (a.ident == "std" || a.ident == "alloc")
+                && b.ident == "string"
+                && c.ident == "String"
+                && c.arguments.is_empty()
+        }
+        _ => false,
+    }
+}
+
+/// Returns `true` when `ty` names `ReactNode` (bare or qualified through `mires_react`/`crate`).
+pub(crate) fn is_react_node_type(ty: &Type) -> bool {
+    let Type::Path(tp) = unwrap_type_group(ty) else {
+        return false;
+    };
+    if tp.qself.is_some() {
+        return false;
+    }
+    let segs: Vec<&syn::PathSegment> = tp.path.segments.iter().collect();
+    match segs.as_slice() {
+        [s] => s.ident == "ReactNode" && s.arguments.is_empty(),
+        [a, b] => {
+            matches!(
+                a.ident.to_string().as_str(),
+                "mires_react" | "crate" | "element" | "prelude"
+            ) && b.ident == "ReactNode"
+                && b.arguments.is_empty()
+        }
+        [a, b, c] => {
+            matches!(a.ident.to_string().as_str(), "mires_react" | "crate")
+                && matches!(
+                    b.ident.to_string().as_str(),
+                    "element" | "prelude" | "__private"
+                )
+                && c.ident == "ReactNode"
+                && c.arguments.is_empty()
+        }
+        _ => false,
+    }
+}
+
 /// If `ty` is `Option<T>` (bare or `option::Option` / `core::option::Option` / `std::option::Option`),
 /// returns `Some(&T)`.
 pub(crate) fn option_inner_type(ty: &Type) -> Option<&Type> {

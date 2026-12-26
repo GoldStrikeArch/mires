@@ -8,11 +8,15 @@ import {
   DTS_SHIM_HEADER,
   extractRustErrorHeadline,
   formatCargoBuildError,
+  isReanchorableBareSpecifier,
+  MIRES_RESOLVE_ANCHOR_FILENAME,
   renderVirtualDtsShim,
+  resolveCrateDir,
   resolveMiresLinkBinary,
   runCargoMiresBuild,
   runCargoMiresBuildSync,
   shouldPrependUseClient,
+  shouldReanchorBareImport,
 } from "./core.mjs";
 import miresEsbuildPlugin from "./esbuild.mjs";
 import withMires, {
@@ -50,6 +54,8 @@ export {
   getMiresTurbopackAliases,
   getMiresTurbopackConfig,
   isNextDevFallbackWebpackConfig,
+  isReanchorableBareSpecifier,
+  MIRES_RESOLVE_ANCHOR_FILENAME,
   miresBunPlugin,
   miresEsbuildPlugin,
   miresRollupPlugin,
@@ -57,10 +63,12 @@ export {
   miresWebpackPlugin,
   MiresWebpackPlugin,
   renderVirtualDtsShim,
+  resolveCrateDir,
   resolveMiresLinkBinary,
   runCargoMiresBuild,
   runCargoMiresBuildSync,
   shouldPrependUseClient,
+  shouldReanchorBareImport,
   withMires,
   wrapWithReactRefresh,
 };

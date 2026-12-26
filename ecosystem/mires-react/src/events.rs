@@ -479,6 +479,34 @@ impl From<JsCallback<(), ()>> for Callback<()> {
     }
 }
 
+impl<T: 'static> From<Callback<T>> for JsValue {
+    #[inline(always)]
+    fn from(cb: Callback<T>) -> Self {
+        cb.to_js_fn_value()
+    }
+}
+
+impl<T: 'static> From<&Callback<T>> for JsValue {
+    #[inline(always)]
+    fn from(cb: &Callback<T>) -> Self {
+        (*cb).to_js_fn_value()
+    }
+}
+
+impl<T: 'static> crate::element::IntoPropValue for Callback<T> {
+    #[inline(always)]
+    fn into_prop_value(self) -> JsValue {
+        self.to_js_fn_value()
+    }
+}
+
+impl<T: 'static> crate::element::IntoPropValue for &Callback<T> {
+    #[inline(always)]
+    fn into_prop_value(self) -> JsValue {
+        (*self).to_js_fn_value()
+    }
+}
+
 #[doc(hidden)]
 pub struct OptCbSome;
 

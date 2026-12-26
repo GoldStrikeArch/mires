@@ -131,18 +131,104 @@ pub(super) fn qualify_js_name(prefix: Option<&str>, name: &str) -> String {
     }
 }
 
+/// Trims bulky MDN CSS reference tables (`| Chrome | Firefox | ...`), `**Syntax**:` /
+/// `**Initial value**:` spec metadata blocks, and `@see https://developer.mozilla.org/...` lines
+/// from JSDoc comments so generated Rust bindings stay readable and compact.
+pub(super) fn trim_noisy_doc_lines(doc: &str) -> Vec<&str> {
+    let mut kept: Vec<&str> = Vec::new();
+    let mut in_fence = false;
+    let mut skip_mdn_block = false;
+    let mut skip_see_block = false;
+
+    for raw_line in doc.trim().lines() {
+        let line = raw_line.trim_end();
+        let trimmed = line.trim_start();
+        if trimmed.starts_with("```") {
+            in_fence = !in_fence;
+            skip_mdn_block = false;
+            skip_see_block = false;
+            kept.push(line);
+            continue;
+        }
+        if in_fence {
+            kept.push(line);
+            continue;
+        }
+        if trimmed.is_empty() {
+            skip_mdn_block = false;
+            skip_see_block = false;
+            if !kept.is_empty() && !kept.last().is_some_and(|l| l.is_empty()) {
+                kept.push("");
+            }
+            continue;
+        }
+        if is_mdn_metadata_line(trimmed) {
+            skip_mdn_block = true;
+            continue;
+        }
+        if is_mdn_see_line(trimmed) {
+            skip_see_block = true;
+            continue;
+        }
+        if skip_mdn_block || skip_see_block {
+            if trimmed.starts_with("https://developer.mozilla.org/")
+                || trimmed.starts_with('|')
+                || trimmed.starts_with('-')
+                || trimmed.starts_with('*')
+                || trimmed.starts_with('`')
+            {
+                continue;
+            }
+            skip_mdn_block = false;
+            skip_see_block = false;
+        }
+        if trimmed.starts_with('|') && trimmed.matches('|').count() >= 2 {
+            continue;
+        }
+        if trimmed == "---" || trimmed == "***" {
+            continue;
+        }
+        kept.push(line);
+    }
+
+    while kept.last().is_some_and(|l| l.is_empty()) {
+        kept.pop();
+    }
+    kept
+}
+
+fn is_mdn_metadata_line(trimmed: &str) -> bool {
+    const PREFIXES: &[&str] = &[
+        "**Syntax**:",
+        "**Initial value**:",
+        "**Applies to**:",
+        "**Inherited**:",
+        "**Percentages**:",
+        "**Computed value**:",
+        "**Animation type**:",
+        "**Canonical order**:",
+        "**Media**:",
+    ];
+    PREFIXES.iter().any(|prefix| trimmed.starts_with(prefix))
+}
+
+fn is_mdn_see_line(trimmed: &str) -> bool {
+    (trimmed.starts_with("@see ") && trimmed.contains("developer.mozilla.org"))
+        || trimmed.starts_with("https://developer.mozilla.org/")
+        || trimmed.starts_with("[MDN Reference](https://developer.mozilla.org/")
+}
+
 pub(super) fn emit_doc_comment(out: &mut String, doc: Option<&str>, indent: usize) {
     let Some(doc) = doc else {
         return;
     };
-    let trimmed = doc.trim();
-    if trimmed.is_empty() {
+    let lines = trim_noisy_doc_lines(doc);
+    if lines.is_empty() {
         return;
     }
     let pad = " ".repeat(indent);
     let mut in_fence = false;
-    for line in trimmed.lines() {
-        let cleaned = line.trim_end();
+    for cleaned in lines {
         if cleaned.is_empty() {
             let _ = writeln!(out, "{pad}///");
         } else if cleaned.trim_start().starts_with("```") {

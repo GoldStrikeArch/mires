@@ -12,20 +12,39 @@ use std::process::{Command, Stdio};
 
 const TS_RESOLVE_SCRIPT: &str = include_str!("ts_resolve.cjs");
 
+#[cfg(test)]
 pub(crate) fn resolve_with_tsc(
     entry_path: &Path,
     use_mires_react: bool,
     include: &[String],
 ) -> Result<String, String> {
-    let mut child = Command::new("node")
-        .arg("--no-warnings")
+    resolve_with_tsc_in(entry_path, use_mires_react, include, None)
+}
+
+pub(crate) fn resolve_with_tsc_in(
+    entry_path: &Path,
+    use_mires_react: bool,
+    include: &[String],
+    js_root: Option<&Path>,
+) -> Result<String, String> {
+    let mut cmd = Command::new("node");
+    cmd.arg("--no-warnings")
         .arg("-")
         .arg(entry_path)
         .arg(if use_mires_react { "1" } else { "0" })
         .args(include)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
+        .stderr(Stdio::piped());
+    match js_root {
+        Some(root) => {
+            cmd.env("MIRES_BINDGEN_JS_ROOT", root);
+        }
+        None => {
+            cmd.env_remove("MIRES_BINDGEN_JS_ROOT");
+        }
+    }
+    let mut child = cmd
         .spawn()
         .map_err(|err| format!("could not start Node.js: {err}"))?;
 
@@ -53,4 +72,79 @@ pub(crate) fn resolve_with_tsc(
         });
     }
     String::from_utf8(output.stdout).map_err(|err| err.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    use super::resolve_with_tsc_in;
+
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    fn temp_dir(label: &str) -> PathBuf {
+        let id = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "mires-bindgen-ts-resolve-{label}-{}-{id}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn resolve_with_tsc_in_loads_tsconfig_from_sibling_js_root() {
+        let repo = temp_dir("sibling-tsconfig");
+        let rust_dir = repo.join("rust");
+        let web_dir = repo.join("web");
+        let web_src = web_dir.join("src");
+        fs::create_dir_all(&rust_dir).unwrap();
+        fs::create_dir_all(&web_src).unwrap();
+
+        fs::write(
+            web_dir.join("tsconfig.json"),
+            r#"{
+                "compilerOptions": {
+                    "baseUrl": ".",
+                    "paths": { "@/*": ["./src/*"] }
+                }
+            }"#,
+        )
+        .unwrap();
+        fs::write(
+            web_src.join("theme.ts"),
+            "export interface Theme { readonly mode: 'light' | 'dark'; }\n",
+        )
+        .unwrap();
+        let entry = rust_dir.join("bridge.d.ts");
+        fs::write(
+            &entry,
+            "import type { Theme } from \"@/theme\";\nexport declare function applyTheme(theme: Theme): void;\n",
+        )
+        .unwrap();
+
+        let baseline = resolve_with_tsc_in(&entry, false, &[], None);
+        // Only run the sibling assertion when a TypeScript compiler API is available in this environment.
+        let ts_unavailable = baseline
+            .as_ref()
+            .err()
+            .is_some_and(|e| e.contains("TypeScript compiler API unavailable"));
+        if !ts_unavailable {
+            assert!(
+                baseline.is_err(),
+                "without js_root, sibling @/theme alias should not resolve"
+            );
+            let flattened = resolve_with_tsc_in(&entry, false, &[], Some(Path::new(&web_dir)))
+                .expect(
+                "with js_root, ts_resolve.cjs should find web/tsconfig.json and resolve @/theme",
+            );
+            assert!(flattened.contains("function applyTheme("), "{flattened}");
+            assert!(flattened.contains("mode"), "{flattened}");
+        }
+
+        let _ = fs::remove_dir_all(&repo);
+    }
 }

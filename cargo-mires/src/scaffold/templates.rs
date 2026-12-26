@@ -184,13 +184,18 @@ pub fn render_greeting_html(title: &str) -> String {
         ""
     };
 
+    let mires_prelude = if include_ssr {
+        "use mires::prelude::*;\n"
+    } else {
+        ""
+    };
+
     files.insert(
         rel_path(&["src", "lib.rs"]),
         format!(
             r#"#![forbid(unsafe_code)]
 
-use mires::prelude::*;
-use mires_react::prelude::*;
+{mires_prelude}use mires_react::prelude::*;
 
 pub fn click_summary(count: i32) -> String {{
     if count == 1 {{
@@ -278,10 +283,10 @@ fn insert_vite_react_web_files(
   "devDependencies": {{
     "@types/react": "^19.0.0",
     "@types/react-dom": "^19.0.0",
-    "@vitejs/plugin-react": "^4.3.0",
-    "typescript": "^5.6.0",
+    "@vitejs/plugin-react": "^6.0.0",
+    "typescript": "^5.8.0",
     "unplugin-mires": {unplugin_json},
-    "vite": "^6.0.0"
+    "vite": "^8.0.0"
   }}
 }}
 "#
@@ -469,7 +474,10 @@ unexpected_cfgs = {{ level = "warn", check-cfg = ['cfg(mires)'] }}
 use mires::prelude::*;
 use mires_react::prelude::*;
 
-#[js_export(name = "formatStatus", chunk = "logic")]
+// Plain Rust exports stay callable from Server Components automatically while
+// `#[component(export)]` items are split into a `"use client"` boundary.
+// Pass `chunk = "..."` on `#[js_export]` whenever you want explicit bundle splitting.
+#[js_export(name = "formatStatus")]
 pub fn format_status(count: i32) -> String {
     if count == 1 {
         "1 update from Rust".to_owned()
@@ -538,14 +546,14 @@ mod tests {
   "type": "module",
   "scripts": {{
     "dev": "next dev",
-    "dev:turbo": "next dev --turbopack",
+    "dev:webpack": "next dev --webpack",
     "build": "next build",
-    "build:turbo": "next build --turbopack",
+    "build:webpack": "next build --webpack",
     "start": "next start",
     "typecheck": "cargo mires types && tsc --noEmit"
   }},
   "dependencies": {{
-    "next": "^15.0.0",
+    "next": "^16.0.0",
     "react": "^19.0.0",
     "react-dom": "^19.0.0"
   }},
@@ -553,7 +561,7 @@ mod tests {
     "@types/node": "^22.0.0",
     "@types/react": "^19.0.0",
     "@types/react-dom": "^19.0.0",
-    "typescript": "^5.6.0",
+    "typescript": "^5.8.0",
     "unplugin-mires": {unplugin_json}
   }}
 }}
@@ -563,12 +571,7 @@ mod tests {
 
     files.insert(
         rel_path(&["next.config.mjs"]),
-        deps.nextjs_config_with_chunks(
-            ".",
-            "{ reactStrictMode: true }",
-            false,
-            &[("logic", "formatStatus")],
-        ),
+        deps.nextjs_config(".", "{ reactStrictMode: true }", false),
     );
 
     files.insert(
@@ -601,7 +604,7 @@ mod tests {
         rel_path(&["app", "layout.tsx"]),
         format!(
             r#"import type {{ ReactNode }} from "react";
-import {{ formatStatus }} from "virtual:mires/logic";
+import {{ formatStatus }} from "virtual:mires";
 
 export const metadata = {{
   title: {title},
@@ -630,8 +633,7 @@ export default function RootLayout({{ children }}: {{ children: ReactNode }}) {{
         r#""use client";
 
 import { useState } from "react";
-import { CounterPanel } from "virtual:mires";
-import { formatStatus } from "virtual:mires/logic";
+import { CounterPanel, formatStatus } from "virtual:mires";
 
 export default function HomePage() {
   const [latest, setLatest] = useState(0);
@@ -666,9 +668,9 @@ Next.js App Router + React 19 application powered by Rust components compiled to
 
 ## Client vs Server Modules
 
-- `"virtual:mires"` exports client React components (`CounterPanel`, tagged with `"use client"` so Fast Refresh preserves state on edits).
-- `"virtual:mires/logic"` exports server-safe Rust functions (`formatStatus`, via `#[js_export(..., chunk = "logic")]`) callable from both Server Components (`app/layout.tsx`) and Client Components (`app/page.tsx`).
-- When packing for npm (`cargo mires build --release --npm --use-client`, or via `use-client = true` in `Cargo.toml`), Mires keeps `"use client";` on React entries while leaving pure chunks server-safe.
+- Mires automatically splits React client components (`CounterPanel`) into a `"use client"` boundary while keeping plain Rust exports (`formatStatus`) callable from both Server Components (`app/layout.tsx`) and Client Components (`app/page.tsx`) via `"virtual:mires"`.
+- Pass `chunk = "..."` on `#[js_export]` whenever you want explicit bundle splitting (`"virtual:mires/<chunk>"`).
+- When packing for npm (`cargo mires build --release --npm --use-client`, or via `use-client = true` in `Cargo.toml`), Mires keeps `"use client";` on React client boundaries while leaving pure Rust exports server-safe.
 
 ## Commands
 
@@ -676,15 +678,16 @@ Next.js App Router + React 19 application powered by Rust components compiled to
 # Run native Rust unit tests
 cargo test
 
-# Install JS dependencies and start Next.js dev server (Webpack or Turbopack)
+# Install JS dependencies and start Next.js dev server (Turbopack by default)
 npm install
 npm run dev
-# Or with Turbopack:
-# npm run dev:turbo
+# Or with Webpack:
+# npm run dev:webpack
 
-# Build for production (Webpack or Turbopack)
+# Build for production (Turbopack by default)
 npm run build
-# npm run build:turbo
+# Or with Webpack:
+# npm run build:webpack
 ```
 "#
         ),
@@ -769,7 +772,7 @@ mod tests {
   }},
   "devDependencies": {{
     "esbuild": "^0.25.0",
-    "typescript": "^5.6.0",
+    "typescript": "^5.8.0",
     "unplugin-mires": {unplugin_json}
   }}
 }}

@@ -92,6 +92,15 @@ pub struct BindgenEntryMetadata {
     pub strict: bool,
 }
 
+/// Package metadata required by `cargo mires bindgen` (both single-shot and `--sync`).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct BindgenMetadata {
+    pub manifest_dir: PathBuf,
+    /// Optional JS/TS project root resolved from `[package.metadata.mires].js-dir`.
+    pub js_dir: Option<PathBuf>,
+    pub entries: BTreeMap<String, BindgenEntryMetadata>,
+}
+
 /// Resolved npm packaging metadata merged from `[package.metadata.mires.npm]`.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ResolvedNpmConfig {

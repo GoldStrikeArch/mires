@@ -97,6 +97,9 @@ pub struct BuildJsonOutput<M = ArtifactManifest> {
     /// Transitive local dependency and asset file paths for build-script rerun tracking.
     #[serde(default)]
     pub dep_files: Vec<PathBuf>,
+    /// Resolved JavaScript/TypeScript companion project directory (`[package.metadata.mires].js-dir`), if configured.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub js_dir: Option<String>,
     /// Wall-clock build duration in seconds.
     #[serde(default)]
     pub elapsed_secs: f64,

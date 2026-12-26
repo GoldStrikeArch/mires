@@ -1113,11 +1113,16 @@ fn expand_component_ssr(comp: &ComponentElement) -> TokenStream {
         })
         .collect();
 
-    let children_call = if comp.children.is_empty() {
-        quote! {}
-    } else {
-        let html = expand_ssr_children(&comp.children);
-        quote! { .children(::mires_react::__private::ssr_html_node(#html)) }
+    let children_call = match comp.children.as_slice() {
+        [] => quote! {},
+        [RsxChild::Text(lit)] => {
+            let escaped = escape_html_static(&lit.value());
+            quote_spanned! { lit.span() => .__mires_lit_children_ssr(#lit, #escaped) }
+        }
+        children => {
+            let html = expand_ssr_children(children);
+            quote! { .children(::mires_react::__private::ssr_html_node(#html)) }
+        }
     };
 
     quote! {

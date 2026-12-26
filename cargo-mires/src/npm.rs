@@ -32,6 +32,7 @@ pub struct NpmPackageInput<'a> {
     pub dts_file: Option<&'a str>,
     pub chunks: &'a [NpmChunkExport<'a>],
     pub files: &'a [String],
+    pub css_files: &'a [String],
     pub external_imports: &'a [String],
     pub npm_config: Option<&'a ResolvedNpmConfig>,
     pub local_versions: Option<&'a BTreeMap<String, String>>,
@@ -54,7 +55,7 @@ struct PackageJson<'a> {
     #[serde(rename = "type", skip_serializing_if = "Option::is_none")]
     pkg_type: Option<&'a str>,
     #[serde(rename = "sideEffects", skip_serializing_if = "Option::is_none")]
-    side_effects: Option<bool>,
+    side_effects: Option<SideEffects>,
     #[serde(skip_serializing_if = "Option::is_none")]
     bin: Option<&'a NpmBinMetadata>,
     main: String,
@@ -88,6 +89,13 @@ fn is_none_or_empty_map(map: &Option<&BTreeMap<String, String>>) -> bool {
 
 fn is_none_or_empty_scalar_map(map: &Option<&BTreeMap<String, JsonScalar>>) -> bool {
     map.is_none_or(BTreeMap::is_empty)
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[serde(untagged)]
+enum SideEffects {
+    Bool(bool),
+    Patterns(Vec<String>),
 }
 
 #[derive(Serialize)]
@@ -160,6 +168,27 @@ pub fn render_package_json(input: &NpmPackageInput<'_>) -> Result<String> {
         );
     }
 
+    let mut css_rel_set: BTreeSet<String> = BTreeSet::new();
+    for css in input.css_files {
+        let trimmed = css.trim_start_matches("./");
+        if !trimmed.is_empty() {
+            files_set.insert(trimmed.to_owned());
+            css_rel_set.insert(trimmed.to_owned());
+        }
+    }
+    let css_rel_list: Vec<String> = css_rel_set.into_iter().collect();
+    if css_rel_list.len() == 1 {
+        exports.insert(
+            "./styles.css".to_owned(),
+            ExportEntry::Path(dot_slash(&css_rel_list[0])),
+        );
+    } else if css_rel_list.len() > 1 {
+        for css in &css_rel_list {
+            let rel = dot_slash(css);
+            exports.insert(rel.clone(), ExportEntry::Path(rel));
+        }
+    }
+
     let name = input
         .npm_config
         .and_then(|cfg| cfg.name.as_deref())
@@ -173,7 +202,11 @@ pub fn render_package_json(input: &NpmPackageInput<'_>) -> Result<String> {
         .npm_config
         .filter(|cfg| !cfg.keywords.is_empty())
         .map_or(input.keywords, |cfg| cfg.keywords.as_slice());
-    let side_effects = input.npm_config.and_then(|cfg| cfg.side_effects);
+    let side_effects = match input.npm_config.and_then(|cfg| cfg.side_effects) {
+        Some(flag) => Some(SideEffects::Bool(flag)),
+        None if !css_rel_list.is_empty() => Some(SideEffects::Patterns(vec!["*.css".to_owned()])),
+        None => None,
+    };
     let bin = input.npm_config.and_then(|cfg| cfg.bin.as_ref());
     let engines = input.npm_config.map(|cfg| &cfg.engines);
     let publish_config = input.npm_config.map(|cfg| &cfg.publish_config);
@@ -276,6 +309,72 @@ pub fn read_local_package_versions(dirs: &[&Path]) -> BTreeMap<String, String> {
         }
     }
     versions
+}
+
+/// Returns `true` when any `package.json` in `dirs` declares `tailwindcss` or
+/// `@tailwindcss/vite` in its dependency sections.
+#[must_use]
+pub fn has_tailwind_dependency(dirs: &[&Path]) -> bool {
+    for dir in dirs {
+        let pkg_path = dir.join("package.json");
+        let Ok(raw) = std::fs::read_to_string(&pkg_path) else {
+            continue;
+        };
+        let Ok(doc) = serde_json::from_str::<serde_json::Value>(&raw) else {
+            continue;
+        };
+        for section in [
+            "dependencies",
+            "devDependencies",
+            "peerDependencies",
+            "optionalDependencies",
+        ] {
+            let Some(map) = doc.get(section).and_then(serde_json::Value::as_object) else {
+                continue;
+            };
+            if map.contains_key("tailwindcss") || map.contains_key("@tailwindcss/vite") {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Collect all npm package names declared across `package.json` files in `dirs` (including
+/// `dependencies`, `peerDependencies`, `devDependencies`, and `optionalDependencies`), together
+/// with a boolean indicating whether a local JS/TS dependency context exists (at least one
+/// declared package or an existing `node_modules` directory).
+#[must_use]
+pub fn collect_local_declared_packages(dirs: &[&Path]) -> (BTreeSet<String>, bool) {
+    let mut packages = BTreeSet::new();
+    let mut has_node_modules = false;
+    for dir in dirs {
+        if dir.join("node_modules").is_dir() {
+            has_node_modules = true;
+        }
+        let pkg_path = dir.join("package.json");
+        let Ok(raw) = std::fs::read_to_string(&pkg_path) else {
+            continue;
+        };
+        let Ok(doc) = serde_json::from_str::<serde_json::Value>(&raw) else {
+            continue;
+        };
+        for section in [
+            "dependencies",
+            "peerDependencies",
+            "devDependencies",
+            "optionalDependencies",
+        ] {
+            let Some(map) = doc.get(section).and_then(serde_json::Value::as_object) else {
+                continue;
+            };
+            for pkg in map.keys() {
+                packages.insert(pkg.clone());
+            }
+        }
+    }
+    let has_js_project = has_node_modules || !packages.is_empty();
+    (packages, has_js_project)
 }
 
 fn is_bare_exact_semver(spec: &str) -> bool {
@@ -448,6 +547,7 @@ mod tests {
             dts_file: Some("my_lib.d.ts"),
             chunks: &chunks,
             files: &files,
+            css_files: &[],
             external_imports: &[],
             npm_config: None,
             local_versions: None,
@@ -505,6 +605,7 @@ mod tests {
             dts_file: None,
             chunks: &[],
             files: &files,
+            css_files: &[],
             external_imports: &[],
             npm_config: None,
             local_versions: None,
@@ -567,6 +668,7 @@ mod tests {
             dts_file: Some("my_lib.d.mts"),
             chunks: &[],
             files: &files,
+            css_files: &[],
             external_imports: &[],
             npm_config: Some(&npm_config),
             local_versions: None,
@@ -621,6 +723,7 @@ mod tests {
             dts_file: None,
             chunks: &[],
             files: &files,
+            css_files: &[],
             external_imports: &[],
             npm_config: None,
             local_versions: None,
@@ -640,6 +743,7 @@ mod tests {
             dts_file: None,
             chunks: &[],
             files: &files,
+            css_files: &[],
             external_imports: &[],
             npm_config: Some(&empty),
             local_versions: None,
@@ -671,6 +775,7 @@ mod tests {
             dts_file: None,
             chunks: &[],
             files: &files,
+            css_files: &[],
             external_imports: &[],
             npm_config: Some(&with_side_effects_true),
             local_versions: None,
@@ -722,6 +827,7 @@ mod tests {
             dts_file: Some("widget.d.mts"),
             chunks: &[],
             files: &files,
+            css_files: &[],
             external_imports: &external_imports,
             npm_config: Some(&npm_config),
             local_versions: Some(&local_versions),
@@ -757,6 +863,7 @@ mod tests {
             dts_file: Some("widget.d.mts"),
             chunks: &[],
             files: &files,
+            css_files: &[],
             external_imports: &external_imports,
             npm_config: Some(&opt_out),
             local_versions: Some(&local_versions),
@@ -895,6 +1002,7 @@ mod tests {
             dts_file: None,
             chunks: &[],
             files: &files,
+            css_files: &[],
             external_imports: &external_imports,
             npm_config: None,
             local_versions: Some(&versions),
@@ -909,5 +1017,109 @@ mod tests {
                 "zod": "^3.23.8"
             })
         );
+    }
+
+    #[test]
+    fn renders_css_exports_and_side_effects_default_unless_user_configured() {
+        let files = vec![
+            "widget.mjs".to_owned(),
+            "_mires_local/button.mjs".to_owned(),
+        ];
+        let single_css = vec!["_mires_local/button.css".to_owned()];
+
+        let single_rendered = render_package_json(&NpmPackageInput {
+            name: "widget",
+            version: "0.1.0",
+            description: None,
+            license: None,
+            repository: None,
+            homepage: None,
+            keywords: &[],
+            format: OutputFormat::Esm,
+            entry_file: "widget.mjs",
+            dts_file: None,
+            chunks: &[],
+            files: &files,
+            css_files: &single_css,
+            external_imports: &[],
+            npm_config: None,
+            local_versions: None,
+        })
+        .unwrap();
+        let single_parsed: serde_json::Value = serde_json::from_str(&single_rendered).unwrap();
+        assert_eq!(single_parsed["sideEffects"], serde_json::json!(["*.css"]));
+        assert_eq!(
+            single_parsed["exports"]["./styles.css"],
+            "./_mires_local/button.css"
+        );
+        assert!(single_parsed["files"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v == "_mires_local/button.css"));
+
+        // Explicit user `side_effects = false` overrides the CSS default.
+        let explicit_cfg = ResolvedNpmConfig {
+            side_effects: Some(false),
+            ..Default::default()
+        };
+        let multi_css = vec![
+            "_mires_local/a.css".to_owned(),
+            "_mires_local/b.css".to_owned(),
+        ];
+        let multi_rendered = render_package_json(&NpmPackageInput {
+            name: "widget",
+            version: "0.1.0",
+            description: None,
+            license: None,
+            repository: None,
+            homepage: None,
+            keywords: &[],
+            format: OutputFormat::Esm,
+            entry_file: "widget.mjs",
+            dts_file: None,
+            chunks: &[],
+            files: &files,
+            css_files: &multi_css,
+            external_imports: &[],
+            npm_config: Some(&explicit_cfg),
+            local_versions: None,
+        })
+        .unwrap();
+        let multi_parsed: serde_json::Value = serde_json::from_str(&multi_rendered).unwrap();
+        assert_eq!(multi_parsed["sideEffects"], false);
+        assert!(multi_parsed["exports"].get("./styles.css").is_none());
+        assert_eq!(
+            multi_parsed["exports"]["./_mires_local/a.css"],
+            "./_mires_local/a.css"
+        );
+        assert_eq!(
+            multi_parsed["exports"]["./_mires_local/b.css"],
+            "./_mires_local/b.css"
+        );
+    }
+
+    #[test]
+    fn detects_tailwind_and_local_declared_packages() {
+        let dir = crate::util::TempDirGuard::create_unique(
+            &std::env::temp_dir(),
+            "cargo-mires-tailwind-detect",
+        )
+        .unwrap();
+        assert!(!has_tailwind_dependency(&[dir.path()]));
+        let (empty_pkgs, has_proj) = collect_local_declared_packages(&[dir.path()]);
+        assert!(empty_pkgs.is_empty());
+        assert!(!has_proj);
+
+        std::fs::write(
+            dir.path().join("package.json"),
+            r#"{"dependencies": {"react": "^19.0.0"}, "devDependencies": {"@tailwindcss/vite": "^4.0.0"}}"#,
+        )
+        .unwrap();
+        assert!(has_tailwind_dependency(&[dir.path()]));
+        let (pkgs, has_proj) = collect_local_declared_packages(&[dir.path()]);
+        assert!(has_proj);
+        assert!(pkgs.contains("react"));
+        assert!(pkgs.contains("@tailwindcss/vite"));
     }
 }
