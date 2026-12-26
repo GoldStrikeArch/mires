@@ -25,6 +25,7 @@
 //! own, so a lowering that needs one there is either folded into a comma expression (when every
 //! statement is an assignment) or declined.
 
+pub(super) mod native_rc;
 mod native_string;
 mod native_vec;
 mod slice_ops;
@@ -1530,6 +1531,21 @@ impl JsCx<'_> {
                             return Ok(Some(Lowered::Done(stmts)));
                         }
                     }
+                }
+            }
+        }
+
+        if self.heap().native_rc_enabled() {
+            if operation.is_native_rc_or_weak() {
+                if let Some(lowered) = self.try_lower_native_rc_call(op, *operation, args)? {
+                    return Ok(Some(lowered));
+                }
+            } else if matches!(
+                *operation,
+                StandardOperation::RcPtrEq | StandardOperation::RcSameAlloc
+            ) {
+                if let Some(lowered) = self.try_lower_native_rc_ptr_eq(args)? {
+                    return Ok(Some(lowered));
                 }
             }
         }
@@ -3143,6 +3159,22 @@ impl JsCx<'_> {
                         ));
                         return Ok(Lowered::Done(stmts));
                     }
+                    // Inline non-recursive droppable unboxed `Box<T, Global>` and `NullNiche`
+                    // `Option<Box<T, Global>>` drops directly to `drop_glue_T(b)` /
+                    // `if (b !== null) drop_glue_T(b)`, avoiding a transient `{ $b: [b], $o: 0 }`
+                    // slot allocation at the drop site while keeping recursive `Box<T>` routed
+                    // through `DropGlue(Box<T>)` (preserving O(1)-stack `tail_call` loopification).
+                    if let Some(lowered) = self.try_lower_inline_unboxed_box_drop(root, path)? {
+                        return Ok(lowered);
+                    }
+                    // Inline direct `OpKind::Drop` for `NativeRc`, `NativeWeak`, and `NullNiche`
+                    // `Option<direct NativeRc / NativeWeak>`, avoiding `{ $b, $o }` slot boxing
+                    // and `drop_in_place` wrapper calls.
+                    if self.heap().native_rc_enabled() {
+                        if let Some(lowered) = self.try_lower_inline_native_rc_drop(root, path)? {
+                            return Ok(lowered);
+                        }
+                    }
                 }
                 // Elide direct drops of bare `core::option::Option<T>` values and non-escaping
                 // cells whose value is statically known to be `Option::None` (e.g., after
@@ -3229,6 +3261,116 @@ impl JsCx<'_> {
                 Ok(Lowered::Done(out))
             }
         }
+    }
+
+    fn try_lower_inline_unboxed_box_drop(
+        &mut self,
+        root: &Root,
+        path: &[Proj],
+    ) -> Res<Option<Lowered>> {
+        let Some((pointee_glue, nullable)) = self.inline_unboxed_box_drop(root, path) else {
+            return Ok(None);
+        };
+        let walk = self.walk_place(root, path)?;
+        let val_expr = self.read_place(&walk.place);
+        if nullable {
+            let mut stmts = Vec::new();
+            let b_id = self.bind_ident_or_temp(val_expr, &mut stmts);
+            stmts.push(jsast::if_(
+                jsast::binary(jsast::BinOp::StrictNe, b_id.clone(), jsast::null()),
+                vec![jsast::expr_stmt(jsast::call(
+                    jsast::id(pointee_glue),
+                    vec![b_id],
+                ))],
+            ));
+            Ok(Some(Lowered::Done(stmts)))
+        } else {
+            Ok(Some(Lowered::Done(vec![jsast::expr_stmt(jsast::call(
+                jsast::id(pointee_glue),
+                vec![val_expr],
+            ))])))
+        }
+    }
+
+    fn inline_unboxed_box_drop(&self, root: &Root, path: &[Proj]) -> Option<(String, bool)> {
+        if self.heap().unboxed_box_types().is_empty() {
+            return None;
+        }
+        let mut cur_ty = self.func.root_ty(*root)?;
+        for proj in path {
+            match proj {
+                Proj::Deref => cur_ty = value::pointee_of(self.table, cur_ty)?,
+                Proj::Field { ty, .. } => cur_ty = *ty,
+                Proj::Downcast { .. } | Proj::Subslice { .. } => {}
+                Proj::Index(_) | Proj::ConstantIndex { .. } => {
+                    let Some(
+                        mires_object::jir::types::TypeKind::Array { element, .. }
+                        | mires_object::jir::types::TypeKind::Slice(element),
+                    ) = self.table.get(self.table.peeled(cur_ty)).map(|d| &d.kind)
+                    else {
+                        return None;
+                    };
+                    cur_ty = *element;
+                }
+            }
+        }
+        let (box_ty, nullable) = if self.heap().is_unboxed_box_ty(self.table, cur_ty) {
+            (cur_ty, false)
+        } else {
+            if self.table.peeled(cur_ty) != cur_ty || self.table.is_indirect(cur_ty) {
+                return None;
+            }
+            let desc = self.table.get(cur_ty)?;
+            if desc.boundary_kind() != mires_object::jir::types::BoundaryKind::Option
+                || desc.layout.has_own_drop()
+            {
+                return None;
+            }
+            let mires_object::jir::types::EnumRepr::Specialized(
+                mires_object::jir::types::SpecializedEnumRepr::NullNiche {
+                    none_variant,
+                    some_variant,
+                },
+            ) = self.table.enum_repr(cur_ty)?
+            else {
+                return None;
+            };
+            let mires_object::jir::types::TypeKind::Adt {
+                kind: mires_object::jir::types::AdtKind::Enum { variants, .. },
+                ..
+            } = &desc.kind
+            else {
+                return None;
+            };
+            let none_v = variants.get(none_variant)?;
+            let some_v = variants.get(some_variant)?;
+            if !none_v.fields.is_empty() || some_v.fields.len() != 1 {
+                return None;
+            }
+            let payload_ty = some_v.fields.iter().next()?.ty;
+            if !self.heap().is_unboxed_box_ty(self.table, payload_ty) {
+                return None;
+            }
+            (payload_ty, true)
+        };
+        if crate::analysis::heap::is_drop_free_unboxed_box_ty(self.table, box_ty, self.heap()) {
+            return None;
+        }
+        let mires_object::jir::types::TypeKind::Adt { args, .. } = &self.table.get(box_ty)?.kind
+        else {
+            return None;
+        };
+        let &pointee_ty = args.first()?;
+        if !self.table.is_indirect(pointee_ty)
+            || ty_transitively_reaches(self.table, pointee_ty, box_ty)
+        {
+            return None;
+        }
+        let glue = self.plans.drop_glue.get(&pointee_ty)?;
+        if super::host::is_known_noop_drop_glue(self, glue) {
+            return None;
+        }
+        Some((glue.clone(), nullable))
     }
 
     fn inline_option_rc_counted_drop(
@@ -3445,6 +3587,59 @@ struct InlineOptionRcDrop {
     indirect: bool,
     intrusive: bool,
     elem_drop_glue: Option<crate::item::JsName>,
+}
+
+/// Iterative worklist check returning `true` iff `target` is transitively reachable inside `start`
+/// (used to keep recursive `Box<T>` drops routed through `DropGlue(Box<T>)` so `tail_call`
+/// loopification stays active on deep recursive structures).
+fn ty_transitively_reaches(
+    table: &mires_object::jir::types::TypeTable,
+    start: mires_object::jir::types::TypeId,
+    target: mires_object::jir::types::TypeId,
+) -> bool {
+    use mires_object::jir::types::{AdtKind, TypeKind};
+    let mut visited = BTreeSet::new();
+    let mut stack = vec![start];
+    while let Some(ty) = stack.pop() {
+        if ty == target {
+            return true;
+        }
+        if !visited.insert(ty) {
+            continue;
+        }
+        let Some(desc) = table.get(ty) else {
+            continue;
+        };
+        match &desc.kind {
+            TypeKind::Tuple(elems) => stack.extend(elems.iter().copied()),
+            TypeKind::Array { element, .. }
+            | TypeKind::Slice(element)
+            | TypeKind::Pattern(element) => stack.push(*element),
+            TypeKind::Adt { args, kind, .. } => {
+                stack.extend(args.iter().copied());
+                match kind {
+                    AdtKind::Struct { fields, .. } | AdtKind::Union { fields, .. } => {
+                        stack.extend(fields.iter().map(|f| f.ty));
+                    }
+                    AdtKind::Enum { variants, .. } => {
+                        for v in variants {
+                            stack.extend(v.fields.iter().map(|f| f.ty));
+                        }
+                    }
+                    AdtKind::Opaque => {}
+                }
+            }
+            TypeKind::Closure { upvars, .. } | TypeKind::CoroutineClosure { upvars, .. } => {
+                stack.extend(upvars.iter().copied());
+            }
+            TypeKind::Coroutine(coro) => {
+                stack.extend(coro.upvars.iter().copied());
+                stack.extend(coro.saved_locals.iter().map(|s| s.ty));
+            }
+            _ => {}
+        }
+    }
+    false
 }
 
 /// Returns the zero-field `None` variant index of a bare `core::option::Option<T>`.
@@ -3722,6 +3917,7 @@ mod pic_suppression_tests {
             peeled: id,
             byte_element: false,
             shape: mires_object::jir::types::JsShape::Plain,
+            is_freeze: false,
         };
 
         let t_bool = TypeId(1);
@@ -4201,6 +4397,7 @@ mod pic_suppression_tests {
                 peeled: id,
                 byte_element: false,
                 shape: mires_object::jir::types::JsShape::Plain,
+                is_freeze: false,
             };
             let k_flags = FieldKey::Name(interns.intern_str("flags"));
             let k_width = FieldKey::Name(interns.intern_str("width"));
@@ -4363,6 +4560,7 @@ mod pic_suppression_tests {
                 peeled: id,
                 byte_element: false,
                 shape: mires_object::jir::types::JsShape::Plain,
+                is_freeze: false,
             };
             let mk_int = |id: TypeId, width: IntWidth, size: u64| {
                 let mut js = mk_js(id, false);
@@ -5110,6 +5308,7 @@ mod pic_suppression_tests {
                 peeled: id,
                 byte_element: width == IntWidth::W8,
                 shape: JsShape::Int(IntFacts { signed, width }),
+                is_freeze: false,
             },
         };
         let mk_ref = |id: TypeId, pointee: TypeId| TypeDescriptor {
@@ -5128,6 +5327,7 @@ mod pic_suppression_tests {
                 peeled: id,
                 byte_element: false,
                 shape: JsShape::Pointer(PointerForm::Slot),
+                is_freeze: false,
             },
         };
 
@@ -5165,6 +5365,7 @@ mod pic_suppression_tests {
                 peeled: bool_ty,
                 byte_element: false,
                 shape: JsShape::Plain,
+                is_freeze: false,
             },
         });
         for (rid, pt) in [

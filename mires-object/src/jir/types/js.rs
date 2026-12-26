@@ -44,6 +44,10 @@ pub struct JsFacts {
     /// Mutually exclusive representation shape (`Int`, `Pointer`, `Enum`, `UnsizedTail`,
     /// `PositionalFields`, `Coroutine`, or `Plain`).
     pub shape: JsShape,
+    /// Whether this Rust type satisfies `core::marker::Freeze` (contains no `UnsafeCell` outside
+    /// indirection), as reported by `Ty::is_freeze(tcx, typing_env())`. Defaults to `false`
+    /// (fail-closed: assumes interior mutability unless proven `Freeze`).
+    pub is_freeze: bool,
 }
 
 impl JsFacts {
@@ -58,6 +62,7 @@ impl JsFacts {
             peeled,
             byte_element: false,
             shape: JsShape::Plain,
+            is_freeze: false,
         }
     }
 

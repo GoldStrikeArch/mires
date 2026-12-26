@@ -82,6 +82,7 @@ fn descriptor(id: TypeId, kind: TypeKind, size: u64) -> TypeDescriptor {
             peeled: id,
             byte_element: false,
             shape: mires_object::jir::types::JsShape::Plain,
+            is_freeze: false,
         },
     }
 }
@@ -14227,6 +14228,7 @@ fn bytes_expr_to_i64_pair_peels_seq_array_and_elides_known_u8_masks() {
             peeled: slice_u8,
             byte_element: false,
             shape: mires_object::jir::types::JsShape::Plain,
+            is_freeze: false,
         },
     });
     interns.intern_type(TypeDescriptor {
@@ -14245,6 +14247,7 @@ fn bytes_expr_to_i64_pair_peels_seq_array_and_elides_known_u8_masks() {
             peeled: ref_slice_u8,
             byte_element: false,
             shape: mires_object::jir::types::JsShape::Pointer(PointerForm::FatSlice),
+            is_freeze: false,
         },
     });
 
@@ -14630,6 +14633,7 @@ fn same_width_ptr_to_ptr_scalar_ptr_bool_sign_and_fnptr_transmutes_execute_in_no
             peeled: id,
             byte_element: false,
             shape: mires_object::jir::types::JsShape::Plain,
+            is_freeze: false,
         },
     };
     let mk_arr = |id: TypeId, elem: TypeId, len: u64, elem_sz: u64| {

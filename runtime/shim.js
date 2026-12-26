@@ -10164,6 +10164,16 @@ function _unscale_slow(p, size, mk, cl, tfp) {
         }
       }
     }
+    if (globalThis.__rt._uninit_owner !== null && p.$o === 0) {
+      const own = globalThis.__rt._uninit_owner.get(p.$b);
+      if (own !== undefined && own.size === size) {
+        let untouched = true;
+        for (let i = 0; i < p.$b.length; i++) {
+          if (p.$b[i] !== undefined) { untouched = false; break; }
+        }
+        if (untouched) return { $b: own.buf, $o: own.off };
+      }
+    }
     return { $b: globalThis.__rt._unscale_refuse_view(p.$b, p.$o, size), $o: 0 };
   }
   throw __rt.abort_error(new Error(
@@ -10262,6 +10272,16 @@ function _unscale_scalar_slow(p, size, mk, kind, tfp) {
         return globalThis.__rt._scalar_view(p, size, kind);
       }
       if (block === undefined) {
+        if (globalThis.__rt._uninit_owner !== null && p.$o === 0) {
+          const own = globalThis.__rt._uninit_owner.get(p.$b);
+          if (own !== undefined && own.size === size) {
+            let untouched = true;
+            for (let i = 0; i < p.$b.length; i++) {
+              if (p.$b[i] !== undefined) { untouched = false; break; }
+            }
+            if (untouched) return { $b: own.buf, $o: own.off };
+          }
+        }
         return globalThis.__rt._scalar_view(p, size, kind);
       }
       if (block.typed !== undefined && p.$b !== block.typed && block.hdr === undefined
@@ -10276,6 +10296,16 @@ function _unscale_scalar_slow(p, size, mk, kind, tfp) {
         return p;
       }
       return globalThis.__rt._retype(p, block, size, mk, kind, undefined, globalThis.__rt._scalar_view);
+    }
+    if (globalThis.__rt._uninit_owner !== null && p.$o === 0) {
+      const own = globalThis.__rt._uninit_owner.get(p.$b);
+      if (own !== undefined && own.size === size) {
+        let untouched = true;
+        for (let i = 0; i < p.$b.length; i++) {
+          if (p.$b[i] !== undefined) { untouched = false; break; }
+        }
+        if (untouched) return { $b: own.buf, $o: own.off };
+      }
     }
     return globalThis.__rt._scalar_view(p, size, kind);
   }
@@ -10303,6 +10333,16 @@ globalThis.__rt.unscale_pod_scalar = (p, elemSize, count, kind, dag, tfp) => {
   const mk = () => globalThis.__rt._dag_init(dag, root);
   const cl = (v) => globalThis.__rt._dag_clone(dag, root, v);
   if (p !== null && typeof p === "object" && p.$s === undefined && typeof p.$b !== "number") {
+    if (globalThis.__rt._uninit_owner !== null && p.$o === 0) {
+      const own = globalThis.__rt._uninit_owner.get(p.$b);
+      if (own !== undefined && own.size === size) {
+        let untouched = true;
+        for (let i = 0; i < p.$b.length; i++) {
+          if (p.$b[i] !== undefined) { untouched = false; break; }
+        }
+        if (untouched) return { $b: own.buf, $o: own.off };
+      }
+    }
     if (globalThis.__rt._blocks !== null) {
       const rawBuf = globalThis.__rt._bv !== null ? globalThis.__rt._bv.unwrap_buf(p.$b) : p.$b;
       const block = globalThis.__rt._heap_block(rawBuf);
@@ -15374,6 +15414,14 @@ globalThis.__rt.rc_str_to_raw = (p) => {
   ));
 };
 
+// Module-local WeakMap and frozen dead-cell singleton for GC-native Rc/Arc/Weak
+// raw-pointer recovery and dangling Weak::new() constants without mutating globalThis.
+let _rc_raw_map = null;
+globalThis.__rt.rc_raw_map = () => _rc_raw_map || (_rc_raw_map = new WeakMap());
+let _rc_dead_cell = null;
+globalThis.__rt.rc_dead_cell = () =>
+  _rc_dead_cell || (_rc_dead_cell = Object.freeze({ $rc: 0, $wc: 0, $v: void 0 }));
+
 
 // mires::collections restricts keys through MapKey. Rust owns each Option<V>
 // entry so it can move out the old value on replacement or removal. Snapshot
@@ -17304,6 +17352,419 @@ globalThis.__rt.t1_next_slot = (m, i) => {
   while (i < n && c[i] < 128) i++;
   return i < n ? i : -1;
 };
+
+// Hybrid Managed B-Tree (`size <= 32` single flat leaf -> B=16 B-Tree, MIN=15, MAX=32).
+// Map shape: `{ r: { k, v: [...] | null, c: [...] | null }, size }`.
+// `cmp`: `null` = native `<`/`>`, `1` = `utf8_cmp_utf16`, or custom `fn(a, b)`.
+// Shared result tuple `_bt_r = [node, idx, oldOrRemovedVal, removedKey]`.
+globalThis.__rt._bt_r = [null, 0, undefined, undefined];
+
+globalThis.__rt._bt_cmp = (a, b, cmp) =>
+  cmp === null ? (a < b ? -1 : a > b ? 1 : 0) : cmp === 1 ? globalThis.__rt.utf8_cmp_utf16(a, b) : cmp(a, b);
+
+globalThis.__rt._bt_bs = (ks, k, cmp) => {
+  let lo = 0, hi = ks.length;
+  if (cmp === null) {
+    while (lo < hi) {
+      const mid = (lo + hi) >>> 1, mk = ks[mid];
+      if (mk < k) lo = mid + 1;
+      else if (mk > k) hi = mid;
+      else return mid;
+    }
+    return ~lo;
+  }
+  const fn = cmp === 1 ? globalThis.__rt.utf8_cmp_utf16 : cmp;
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1, d = fn(ks[mid], k);
+    if (d < 0) lo = mid + 1;
+    else if (d > 0) hi = mid;
+    else return mid;
+  }
+  return ~lo;
+};
+
+globalThis.__rt._bt_left = (n, fn, fi) => {
+  while (n.c !== null) { fn.push(n); fi.push(0); n = n.c[0]; }
+  fn.push(n); fi.push(0);
+};
+
+globalThis.__rt._bt_right = (n, bn, bi) => {
+  while (n.c !== null) { bn.push(n); bi.push(n.k.length - 1); n = n.c[n.c.length - 1]; }
+  bn.push(n); bi.push(n.k.length - 1);
+};
+
+globalThis.__rt._bt_fix = (m, pn, pi) => {
+  while (pn.length > 0) {
+    const p = pn.pop(), idx = pi.pop(), ch = p.c[idx];
+    if (ch.k.length >= 15) return;
+    const hv = p.v !== null;
+    if (idx > 0 && p.c[idx - 1].k.length > 15) {
+      const l = p.c[idx - 1];
+      ch.k.unshift(p.k[idx - 1]); p.k[idx - 1] = l.k.pop();
+      if (hv) { ch.v.unshift(p.v[idx - 1]); p.v[idx - 1] = l.v.pop(); }
+      if (ch.c !== null) ch.c.unshift(l.c.pop());
+      return;
+    }
+    if (idx + 1 < p.c.length && p.c[idx + 1].k.length > 15) {
+      const r = p.c[idx + 1];
+      ch.k.push(p.k[idx]); p.k[idx] = r.k.shift();
+      if (hv) { ch.v.push(p.v[idx]); p.v[idx] = r.v.shift(); }
+      if (ch.c !== null) ch.c.push(r.c.shift());
+      return;
+    }
+    const li = idx > 0 ? idx - 1 : idx;
+    const l = p.c[li], r = p.c[li + 1];
+    l.k.push(p.k[li]);
+    for (let j = 0; j < r.k.length; j++) l.k.push(r.k[j]);
+    if (hv) { l.v.push(p.v[li]); for (let j = 0; j < r.v.length; j++) l.v.push(r.v[j]); }
+    if (l.c !== null) { for (let j = 0; j < r.c.length; j++) l.c.push(r.c[j]); }
+    p.k.splice(li, 1);
+    if (hv) p.v.splice(li, 1);
+    p.c.splice(li + 1, 1);
+    if (p === m.r && p.k.length === 0) { m.r = l; return; }
+  }
+};
+
+globalThis.__rt.bt_new = (isSet) => ({ r: { k: [], v: isSet ? null : [], c: null }, size: 0 });
+
+globalThis.__rt.bt_has = (m, k, cmp) => {
+  if (m.size === 0) return false;
+  let n = m.r;
+  while (true) {
+    const i = globalThis.__rt._bt_bs(n.k, k, cmp);
+    if (i >= 0) return true;
+    if (n.c === null) return false;
+    n = n.c[~i];
+  }
+};
+
+globalThis.__rt.bt_find = (m, k, cmp) => {
+  if (m.size === 0) return false;
+  let n = m.r;
+  while (true) {
+    const i = globalThis.__rt._bt_bs(n.k, k, cmp);
+    if (i >= 0) { const out = globalThis.__rt._bt_r; out[0] = n; out[1] = i; return true; }
+    if (n.c === null) return false;
+    n = n.c[~i];
+  }
+};
+
+globalThis.__rt.bt_get = (m, k, cmp) => {
+  if (m.size === 0) return undefined;
+  let n = m.r;
+  while (true) {
+    const i = globalThis.__rt._bt_bs(n.k, k, cmp);
+    if (i >= 0) return n.v !== null ? n.v[i] : undefined;
+    if (n.c === null) return undefined;
+    n = n.c[~i];
+  }
+};
+
+globalThis.__rt.bt_set = (m, k, v, cmp, ok) => {
+  const out = globalThis.__rt._bt_r, hasOk = ok !== undefined;
+  let n = m.r, pn = null, pi = null;
+  while (true) {
+    const len = n.k.length;
+    let ins;
+    if (n.c === null && (len === 0 || (cmp === null && n.k[len - 1] < k))) {
+      ins = len;
+    } else {
+      const pos = globalThis.__rt._bt_bs(n.k, k, cmp);
+      if (pos >= 0) {
+        if (hasOk) { const pair = n.v[pos]; out[2] = pair[0]; pair[0] = v; }
+        else if (n.v !== null) { out[2] = n.v[pos]; n.v[pos] = v; }
+        else out[2] = undefined;
+        out[0] = n; out[1] = pos;
+        return true;
+      }
+      ins = ~pos;
+    }
+    if (n.c === null) {
+      const sv = hasOk ? [v, ok] : v;
+      if (ins === len) { n.k.push(k); if (n.v !== null) n.v.push(sv); }
+      else { n.k.splice(ins, 0, k); if (n.v !== null) n.v.splice(ins, 0, sv); }
+      m.size++;
+      let tn = n, ti = ins;
+      while (n.k.length > 32) {
+        const rk = n.k.splice(17), pk = n.k.pop();
+        let rv = null, pv = undefined;
+        if (n.v !== null) { rv = n.v.splice(17); pv = n.v.pop(); }
+        const right = { k: rk, v: rv, c: n.c !== null ? n.c.splice(17) : null };
+        const tr = tn === n;
+        if (pn === null || pn.length === 0) {
+          const root = { k: [pk], v: n.v !== null ? [pv] : null, c: [n, right] };
+          m.r = root;
+          if (tr) { if (ti === 16) { tn = root; ti = 0; } else if (ti > 16) { tn = right; ti -= 17; } }
+          break;
+        }
+        const p = pn.pop(), idx = pi.pop();
+        p.k.splice(idx, 0, pk);
+        if (p.v !== null) p.v.splice(idx, 0, pv);
+        p.c.splice(idx + 1, 0, right);
+        if (tr) { if (ti === 16) { tn = p; ti = idx; } else if (ti > 16) { tn = right; ti -= 17; } }
+        n = p;
+      }
+      out[0] = tn; out[1] = ti;
+      return false;
+    }
+    if (pn === null) { pn = []; pi = []; }
+    pn.push(n); pi.push(ins);
+    n = n.c[ins];
+  }
+};
+
+globalThis.__rt.bt_del = (m, k, cmp) => {
+  if (m.size === 0) return false;
+  const out = globalThis.__rt._bt_r;
+  let n = m.r, pn = null, pi = null;
+  while (true) {
+    const pos = globalThis.__rt._bt_bs(n.k, k, cmp);
+    if (pos >= 0) {
+      out[3] = n.k[pos];
+      out[2] = n.v !== null ? n.v[pos] : undefined;
+      if (n.c === null) {
+        n.k.splice(pos, 1);
+        if (n.v !== null) n.v.splice(pos, 1);
+      } else {
+        if (pn === null) { pn = []; pi = []; }
+        pn.push(n); pi.push(pos);
+        let cur = n.c[pos];
+        while (cur.c !== null) {
+          const lc = cur.c.length - 1;
+          pn.push(cur); pi.push(lc); cur = cur.c[lc];
+        }
+        n.k[pos] = cur.k.pop();
+        if (n.v !== null) n.v[pos] = cur.v.pop();
+      }
+      m.size--;
+      if (pn !== null) globalThis.__rt._bt_fix(m, pn, pi);
+      return true;
+    }
+    if (n.c === null) return false;
+    const ins = ~pos;
+    if (pn === null) { pn = []; pi = []; }
+    pn.push(n); pi.push(ins);
+    n = n.c[ins];
+  }
+};
+
+globalThis.__rt.bt_first = (m) => {
+  if (m.size === 0) return false;
+  let n = m.r;
+  while (n.c !== null) n = n.c[0];
+  const out = globalThis.__rt._bt_r; out[0] = n; out[1] = 0;
+  return true;
+};
+
+globalThis.__rt.bt_last = (m) => {
+  if (m.size === 0) return false;
+  let n = m.r;
+  while (n.c !== null) n = n.c[n.c.length - 1];
+  const out = globalThis.__rt._bt_r; out[0] = n; out[1] = n.k.length - 1;
+  return true;
+};
+
+globalThis.__rt.bt_pop_first = (m) => {
+  if (m.size === 0) return false;
+  const out = globalThis.__rt._bt_r;
+  let n = m.r, pn = null, pi = null;
+  while (n.c !== null) {
+    if (pn === null) { pn = []; pi = []; }
+    pn.push(n); pi.push(0); n = n.c[0];
+  }
+  out[3] = n.k.shift();
+  out[2] = n.v !== null ? n.v.shift() : undefined;
+  m.size--;
+  if (pn !== null) globalThis.__rt._bt_fix(m, pn, pi);
+  return true;
+};
+
+globalThis.__rt.bt_pop_last = (m) => {
+  if (m.size === 0) return false;
+  const out = globalThis.__rt._bt_r;
+  let n = m.r, pn = null, pi = null;
+  while (n.c !== null) {
+    if (pn === null) { pn = []; pi = []; }
+    const lc = n.c.length - 1;
+    pn.push(n); pi.push(lc); n = n.c[lc];
+  }
+  out[3] = n.k.pop();
+  out[2] = n.v !== null ? n.v.pop() : undefined;
+  m.size--;
+  if (pn !== null) globalThis.__rt._bt_fix(m, pn, pi);
+  return true;
+};
+
+globalThis.__rt.bt_iter_empty = () => ({ fn: [], fi: [], bn: [], bi: [], rem: 0 });
+
+globalThis.__rt.bt_iter = (m) => {
+  if (m.size === 0) return { fn: [], fi: [], bn: [], bi: [], rem: 0 };
+  const r = m.r;
+  if (r.c === null) return { fn: [r], fi: [0], bn: [r], bi: [r.k.length - 1], rem: m.size };
+  const fn = [], fi = [], bn = [], bi = [];
+  globalThis.__rt._bt_left(r, fn, fi);
+  globalThis.__rt._bt_right(r, bn, bi);
+  return { fn: fn, fi: fi, bn: bn, bi: bi, rem: m.size };
+};
+
+globalThis.__rt.bt_range = (m, lo, loKind, hi, hiKind, cmp) => {
+  if (loKind !== 0 && hiKind !== 0) {
+    const d = globalThis.__rt._bt_cmp(lo, hi, cmp);
+    if (d > 0 || (d === 0 && loKind === 2 && hiKind === 2)) {
+      const msg = d > 0 ? "range start is greater than range end in BTreeMap" : "range start and end are equal and excluded in BTreeMap";
+      if (globalThis.__rt._unwind_panic !== null) globalThis.__rt.js_panic_error(msg);
+      globalThis.__rt.js_abort(msg);
+    }
+    if (d === 0 && (loKind === 2 || hiKind === 2)) return { fn: [], fi: [], bn: [], bi: [], rem: 0 };
+  }
+  if (m.size === 0) return { fn: [], fi: [], bn: [], bi: [], rem: 0 };
+  if (loKind === 0 && hiKind === 0) return globalThis.__rt.bt_iter(m);
+  const fn = [], fi = [], bn = [], bi = [];
+  if (loKind === 0) globalThis.__rt._bt_left(m.r, fn, fi);
+  else {
+    let n = m.r;
+    while (true) {
+      const r = globalThis.__rt._bt_bs(n.k, lo, cmp);
+      if (r >= 0) {
+        if (loKind === 1) { fn.push(n); fi.push(r); }
+        else {
+          if (r + 1 < n.k.length) { fn.push(n); fi.push(r + 1); }
+          if (n.c !== null) globalThis.__rt._bt_left(n.c[r + 1], fn, fi);
+        }
+        break;
+      }
+      const ins = ~r;
+      if (ins < n.k.length) { fn.push(n); fi.push(ins); }
+      if (n.c === null) break;
+      n = n.c[ins];
+    }
+  }
+  if (fn.length === 0) return { fn: [], fi: [], bn: [], bi: [], rem: 0 };
+  if (hiKind === 0) globalThis.__rt._bt_right(m.r, bn, bi);
+  else {
+    let n = m.r;
+    while (true) {
+      const r = globalThis.__rt._bt_bs(n.k, hi, cmp);
+      if (r >= 0) {
+        if (hiKind === 1) { bn.push(n); bi.push(r); }
+        else {
+          if (r > 0) { bn.push(n); bi.push(r - 1); }
+          if (n.c !== null) globalThis.__rt._bt_right(n.c[r], bn, bi);
+        }
+        break;
+      }
+      const ins = ~r;
+      if (ins > 0) { bn.push(n); bi.push(ins - 1); }
+      if (n.c === null) break;
+      n = n.c[ins];
+    }
+  }
+  if (bn.length === 0) return { fn: [], fi: [], bn: [], bi: [], rem: 0 };
+  if (globalThis.__rt._bt_cmp(fn[fn.length - 1].k[fi[fi.length - 1]], bn[bn.length - 1].k[bi[bi.length - 1]], cmp) > 0) {
+    return { fn: [], fi: [], bn: [], bi: [], rem: 0 };
+  }
+  return { fn: fn, fi: fi, bn: bn, bi: bi, rem: fn.length === 1 && bn.length === 1 && fn[0] === bn[0] ? bi[0] - fi[0] + 1 : -1 };
+};
+
+globalThis.__rt.bt_next = (it) => {
+  const fn = it.fn, top = fn.length - 1;
+  if (top < 0) return false;
+  const fi = it.fi, n = fn[top], i = fi[top], out = globalThis.__rt._bt_r;
+  out[0] = n; out[1] = i;
+  const bn = it.bn, btop = bn.length - 1;
+  if (bn[btop] === n && it.bi[btop] === i) {
+    fn.length = fi.length = bn.length = it.bi.length = 0;
+    if (it.rem > 0) it.rem = 0;
+    return true;
+  }
+  if (it.rem > 0) it.rem--;
+  if (n.c !== null) {
+    const ch = n.c[i + 1];
+    if (i + 1 < n.k.length) fi[top] = i + 1;
+    else { fn.pop(); fi.pop(); }
+    globalThis.__rt._bt_left(ch, fn, fi);
+  } else if (i + 1 < n.k.length) fi[top] = i + 1;
+  else { fn.pop(); fi.pop(); }
+  return true;
+};
+
+globalThis.__rt.bt_next_back = (it) => {
+  const bn = it.bn, top = bn.length - 1;
+  if (top < 0) return false;
+  const bi = it.bi, n = bn[top], i = bi[top], out = globalThis.__rt._bt_r;
+  out[0] = n; out[1] = i;
+  const fn = it.fn, ftop = fn.length - 1;
+  if (fn[ftop] === n && it.fi[ftop] === i) {
+    fn.length = it.fi.length = bn.length = bi.length = 0;
+    if (it.rem > 0) it.rem = 0;
+    return true;
+  }
+  if (it.rem > 0) it.rem--;
+  if (n.c !== null) {
+    const ch = n.c[i];
+    if (i > 0) bi[top] = i - 1;
+    else { bn.pop(); bi.pop(); }
+    globalThis.__rt._bt_right(ch, bn, bi);
+  } else if (i > 0) bi[top] = i - 1;
+  else { bn.pop(); bi.pop(); }
+  return true;
+};
+
+globalThis.__rt.bt_iter_clone = (it) => ({
+  fn: it.fn.slice(), fi: it.fi.slice(), bn: it.bn.slice(), bi: it.bi.slice(), rem: it.rem,
+});
+
+globalThis.__rt.bt_iter_drop = (it, dk, dv) => {
+  if (!dk && !dv) { it.fn.length = it.fi.length = it.bn.length = it.bi.length = it.rem = 0; return; }
+  const out = globalThis.__rt._bt_r;
+  const drain = () => {
+    while (globalThis.__rt.bt_next(it)) {
+      const n = out[0], i = out[1], k = n.k[i], v = n.v !== null ? n.v[i] : undefined;
+      if (dk && dv) {
+        try { dk(k, v); } catch (e) {
+          try { dv(v, k); } catch (e2) { globalThis.__rt.js_abort("panic in a destructor during cleanup"); }
+          throw e;
+        }
+        dv(v, k);
+      } else if (dk) dk(k, v);
+      else dv(v, k);
+    }
+  };
+  try { drain(); } catch (e) {
+    try { drain(); } catch (e2) { globalThis.__rt.js_abort("panic in a destructor during cleanup"); }
+    throw e;
+  }
+};
+
+globalThis.__rt.bt_clone = (m, ck, cv) => {
+  const go = !ck && !cv
+    ? (n) => {
+        const c = n.c !== null ? new Array(n.c.length) : null;
+        if (c !== null) { for (let i = 0; i < c.length; i++) c[i] = go(n.c[i]); }
+        return { k: n.k.slice(), v: n.v === null ? null : n.v.slice(), c: c };
+      }
+    : (n) => {
+        const len = n.k.length, k = new Array(len), v = n.v === null ? null : new Array(len);
+        const c = n.c !== null ? new Array(len + 1) : null;
+        for (let i = 0; i < len; i++) {
+          if (c !== null) c[i] = go(n.c[i]);
+          k[i] = ck ? ck(n.k[i]) : n.k[i];
+          if (v !== null) v[i] = cv ? cv(n.v[i]) : n.v[i];
+        }
+        if (c !== null) c[len] = go(n.c[len]);
+        return { k: k, v: v, c: c };
+      };
+  return { r: go(m.r), size: m.size };
+};
+
+globalThis.__rt.bt_clear = (m, dk, dv) => {
+  const root = m.r, sz = m.size;
+  m.r = { k: [], v: root.v === null ? null : [], c: null };
+  m.size = 0;
+  if (sz === 0 || (!dk && !dv)) return;
+  globalThis.__rt.bt_iter_drop(globalThis.__rt.bt_iter({ r: root, size: sz }), dk, dv);
+};
+
 
 
 

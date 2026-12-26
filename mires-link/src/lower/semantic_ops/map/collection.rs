@@ -442,13 +442,21 @@ impl CollectionEmitter<'_, '_> {
     }
 
     fn validate_tier2_config(&self, op: MapOp) -> Result<(), SemanticDecline> {
+        if matches!(self.validated.k_kind, KeyKind::IntPair64(_)) {
+            return Err(SemanticDecline::WrongArgumentType(1));
+        }
         if self.cfg.preserve_key {
             if !matches!(
                 self.kind,
                 NativeCollectionKind::BTreeMap | NativeCollectionKind::StdHashMap
             ) || !matches!(
                 self.validated.k_kind,
-                KeyKind::OwnedString | KeyKind::OwnedU16Vec | KeyKind::OwnedU8Vec
+                KeyKind::OwnedString
+                    | KeyKind::OwnedU16Vec
+                    | KeyKind::OwnedU8Vec
+                    | KeyKind::RcStr
+                    | KeyKind::CowStr
+                    | KeyKind::ThinRawPtr { .. }
             ) {
                 return Err(SemanticDecline::WrongArgumentType(0));
             }
@@ -508,6 +516,9 @@ impl CollectionEmitter<'_, '_> {
             return Err(SemanticDecline::WrongReturnType);
         }
         if self.is_set() {
+            if matches!(self.validated.k_kind, KeyKind::RcStr) {
+                return Err(SemanticDecline::WrongArgumentType(0));
+            }
             return Ok(vec![jsast::ret(jsast::new(jsast::id("Set"), vec![recv]))]);
         }
         let Some((_, v_desc)) = self.validated.val else {
@@ -530,23 +541,26 @@ impl CollectionEmitter<'_, '_> {
             return Ok(vec![jsast::ret(jsast::new(jsast::id("Map"), vec![recv]))]);
         }
         let entry_clone = if self.cfg.preserve_key {
-            if self.validated.k_kind != KeyKind::OwnedString || !cx.native_string_enabled {
-                return Err(SemanticDecline::WrongArgumentType(0));
-            }
             let raw_ok = jsast::index(jsast::id("$nv"), jsast::num(1));
-            let ok_s = if let Some(prop) = self.validated.newtype_wrapper_prop() {
-                jsast::member(jsast::member(raw_ok, prop), "s")
-            } else {
-                jsast::member(raw_ok, "s")
-            };
-            let cloned_inner_k = jsast::object_of(vec![
-                ("s", ok_s.clone()),
-                ("cap", jsast::member(ok_s, "length")),
-            ]);
-            let cloned_k = if let Some(prop) = self.validated.newtype_wrapper_prop() {
-                jsast::object_of(vec![(prop, cloned_inner_k)])
-            } else {
-                cloned_inner_k
+            let cloned_k = match self.validated.k_kind {
+                KeyKind::OwnedString if cx.native_string_enabled => {
+                    let ok_s = if let Some(prop) = self.validated.newtype_wrapper_prop() {
+                        jsast::member(jsast::member(raw_ok, prop), "s")
+                    } else {
+                        jsast::member(raw_ok, "s")
+                    };
+                    let cloned_inner_k = jsast::object_of(vec![
+                        ("s", ok_s.clone()),
+                        ("cap", jsast::member(ok_s, "length")),
+                    ]);
+                    if let Some(prop) = self.validated.newtype_wrapper_prop() {
+                        jsast::object_of(vec![(prop, cloned_inner_k)])
+                    } else {
+                        cloned_inner_k
+                    }
+                }
+                KeyKind::ThinRawPtr { .. } => raw_ok,
+                _ => return Err(SemanticDecline::WrongArgumentType(0)),
             };
             let cloned_v = match val_kind {
                 CloneValKind::Zst => jsast::num(0),

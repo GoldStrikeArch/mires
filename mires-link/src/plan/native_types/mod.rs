@@ -15,16 +15,18 @@ use crate::jir::decline::Decline;
 use mires_jir_ssa::repr::{
     Carrier, Func, Op, OpKind, PreAbi, RCallee, RTerm, Root, ValueId, VerifiedFunc,
 };
-use mires_jsast::jsast;
+use mires_jsast::jsast::{self, BinOp, CompoundOp, Expr, Stmt};
 use mires_object::item::AllocatorProvider;
 use mires_object::jir::interns::Interns;
 use mires_object::jir::semantic::{
-    BodySemantic, CallSemantic, ConstTree, DropGlue, StandardOperation,
+    BodySemantic, CallSemantic, Callee, ConstTree, DropGlue, StandardOperation, Terminator,
 };
 use mires_object::jir::types::{
-    AdtKind, AllocatorIdentity, BoundaryKind, NominalAbi, PinnedBoundary, RepresentationCandidate,
-    TypeId, TypeKind, TypeTable,
+    AdtKind, AllocatorIdentity, BoundaryKind, EnumRepr, FieldKey, NominalAbi, PinnedBoundary,
+    PointerForm, RepresentationCandidate, SpecializedEnumRepr, TypeDescriptor, TypeId, TypeKind,
+    TypeTable, WireEnumRepr,
 };
+use mires_runtime::rt_helper::ShimHelper;
 
 use crate::item::{JsName, LinkItem};
 use crate::link::compile::{ReprBlock, ReprDecision};
@@ -97,6 +99,10 @@ pub(crate) struct ReprOutcome {
     /// pass, used to keep post-Phase-O re-planning consistent with any `OpKind::NativeMap` ops
     /// already inlined into callers during Phase O.
     pub(crate) committed_map_configs: BTreeMap<TypeId, (MapStorage, MapLowerConfig)>,
+    /// Committed `BTreeMap` `TypeId`s lowered via the Hybrid Managed B-Tree (`__rt.bt_*`) carrier
+    /// rather than unordered JS `Map` (`OpKind::NativeMap`), preserved across post-Phase-O
+    /// re-planning.
+    pub(crate) committed_hybrid_btrees: BTreeSet<TypeId>,
     /// Committed per-collection [`MapProofs`] (pure custom `BuildHasher` and verified derived
     /// newtype keys) preserved across post-Phase-O re-planning once Phase O prunes dead trait
     /// items.
@@ -173,6 +179,13 @@ impl ReprOutcome {
                 .iter()
                 .all(|(ty, prev)| new_repr.committed_map_configs.get(ty) == Some(prev))
             && self
+                .committed_hybrid_btrees
+                .is_subset(&new_repr.committed_hybrid_btrees)
+            && self.committed_collections.keys().all(|ty| {
+                self.committed_hybrid_btrees.contains(ty)
+                    || !new_repr.committed_hybrid_btrees.contains(ty)
+            })
+            && self
                 .committed_map_proofs
                 .iter()
                 .all(|(ty, prev)| new_repr.committed_map_proofs.get(ty) == Some(prev))
@@ -197,6 +210,7 @@ impl ReprOutcome {
             ssa_bodies: BTreeMap::new(),
             committed_collections: BTreeMap::new(),
             committed_map_configs: BTreeMap::new(),
+            committed_hybrid_btrees: BTreeSet::new(),
             committed_map_proofs: BTreeMap::new(),
             committed_native_types: BTreeSet::new(),
             committed_iter_types: BTreeSet::new(),
@@ -250,8 +264,11 @@ impl ReprChoice {
 enum MapPlanState {
     /// Discovered in `live`, pending allocator/drop-glue legality screening.
     Candidate,
-    /// Eligible and active in the fixpoint, carrying any resolved custom element `DropGlue`.
-    Active { drop_glue: Option<JsName> },
+    /// Eligible and active in the fixpoint, carrying any resolved custom value and key `DropGlue`s.
+    Active {
+        drop_glue: Option<JsName>,
+        key_drop_glue: Option<JsName>,
+    },
     /// Disqualified up front or demoted during the fixpoint with its terminal decline reason.
     Declined(String),
 }
@@ -270,7 +287,15 @@ impl MapPlanEntry {
     #[inline]
     fn active_drop_glue(&self) -> Option<&JsName> {
         match &self.state {
-            MapPlanState::Active { drop_glue } => drop_glue.as_ref(),
+            MapPlanState::Active { drop_glue, .. } => drop_glue.as_ref(),
+            MapPlanState::Candidate | MapPlanState::Declined(_) => None,
+        }
+    }
+
+    #[inline]
+    fn active_key_drop_glue(&self) -> Option<&JsName> {
+        match &self.state {
+            MapPlanState::Active { key_drop_glue, .. } => key_drop_glue.as_ref(),
             MapPlanState::Candidate | MapPlanState::Declined(_) => None,
         }
     }
@@ -289,6 +314,39 @@ pub(crate) fn clone_link_item(mut source: LinkItem, name: &JsName) -> LinkItem {
     source
 }
 
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub(super) enum BTreeExtIterFamily {
+    IterMut,
+    ValuesMut,
+    IntoKeys,
+    IntoValues,
+    Range,
+    RangeMut,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum BTreeExtOp {
+    FirstKeyValue,
+    LastKeyValue,
+    PopFirst,
+    PopLast,
+    FirstEntry,
+    LastEntry,
+    IterMut,
+    ValuesMut,
+    IntoKeys,
+    IntoValues,
+    Range,
+    RangeMut,
+    IterNext(BTreeExtIterFamily),
+    IterNextBack(BTreeExtIterFamily),
+    IterSizeHint(BTreeExtIterFamily),
+    IterLen(BTreeExtIterFamily),
+    IterClone(BTreeExtIterFamily),
+    IterDefault(BTreeExtIterFamily),
+    IterDrop(BTreeExtIterFamily),
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum CollectionItemOp {
     /// Collection method lowered via `map::rewrite_collection_with_config` (`BTreeMap` basic ops,
@@ -296,14 +354,22 @@ enum CollectionItemOp {
     Basic(MapOp),
     /// Ordered `BTreeMap` method, `BTreeMapClone`, iterator method, or `DropGlue(IntoIter)`.
     BTreeOrdered(StandardOperation),
+    /// Extended `BTreeMap` / `BTreeSet` operations lowered via Hybrid Managed B-Tree (`__rt.bt_*`):
+    /// `first_key_value`, `last_key_value`, `pop_first`, `pop_last`, `first_entry`, `last_entry`,
+    /// `iter_mut`, `values_mut`, `into_keys`, `into_values`, `range`, `range_mut`, and their
+    /// auxiliary iterator methods.
+    BTreeExt(BTreeExtOp),
     /// Auxiliary `HashMap` / `HashSet` / `HostHashMap` `OccupiedEntry`, `VacantEntry`, or iterator
     /// operation lowered via `map::rewrite_hash_aux`.
     HashAux(HashAuxOp),
+    /// `StdHashMap::retain(&mut self, f: F)` / `StdHashSet::retain(&mut self, f: F)`.
+    Retain,
 }
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 enum AuxTypeRole {
     BTreeIter,
+    BTreeExtIter(BTreeExtIterFamily),
     OccupiedEntry,
     VacantEntry,
     HashIter(HashIterFamily),
@@ -407,6 +473,30 @@ fn extract_entry_inner_types(
     Some((occ?, vac?))
 }
 
+fn extract_option_some_payload_ty(table: &TypeTable, opt_ty: TypeId) -> Option<TypeId> {
+    let desc = table.get(table.peeled(opt_ty))?;
+    let TypeKind::Adt {
+        kind: AdtKind::Enum { variants, .. },
+        ..
+    } = &desc.kind
+    else {
+        return None;
+    };
+    if variants.len() != 2 {
+        return None;
+    }
+    let mut saw_none = false;
+    let mut some_ty = None;
+    for v in variants {
+        match v.fields.as_slice() {
+            [] if !saw_none => saw_none = true,
+            [field] if some_ty.is_none() => some_ty = Some(field.ty),
+            _ => return None,
+        }
+    }
+    saw_none.then_some(some_ty?)
+}
+
 fn classify_hash_aux_item(
     item: &LinkItem,
     interns: &Interns,
@@ -449,8 +539,57 @@ fn classify_hash_aux_item(
         return None;
     }
 
-    let aux_op = match role {
+    match role {
         AuxTypeRole::BTreeIter => return None,
+        AuxTypeRole::BTreeExtIter(family) => {
+            let ext_op = match (method, args.len()) {
+                ("next", 1) if path.contains("Iterator>::next") => BTreeExtOp::IterNext(family),
+                ("next_back", 1) if path.contains("DoubleEndedIterator>::next_back") => {
+                    BTreeExtOp::IterNextBack(family)
+                }
+                ("size_hint", 1) if path.contains("Iterator>::size_hint") => {
+                    BTreeExtOp::IterSizeHint(family)
+                }
+                ("len", 1)
+                    if path.contains("ExactSizeIterator>::len")
+                        && !matches!(
+                            family,
+                            BTreeExtIterFamily::Range | BTreeExtIterFamily::RangeMut
+                        ) =>
+                {
+                    BTreeExtOp::IterLen(family)
+                }
+                ("clone", 1)
+                    if path.contains("Clone>::clone") && family == BTreeExtIterFamily::Range =>
+                {
+                    BTreeExtOp::IterClone(family)
+                }
+                ("default", 0) if path.contains("Default>::default") => {
+                    BTreeExtOp::IterDefault(family)
+                }
+                ("drop", 1)
+                    if path.contains("Drop>::drop")
+                        && matches!(
+                            family,
+                            BTreeExtIterFamily::IntoKeys | BTreeExtIterFamily::IntoValues
+                        ) =>
+                {
+                    BTreeExtOp::IterDrop(family)
+                }
+                _ => return None,
+            };
+            return Some(SupportedMapItem {
+                kind,
+                map_ty,
+                aux_ty: Some(aux_ty),
+                op: CollectionItemOp::BTreeExt(ext_op),
+            });
+        }
+        AuxTypeRole::OccupiedEntry | AuxTypeRole::VacantEntry | AuxTypeRole::HashIter(_) => {}
+    }
+
+    let aux_op = match role {
+        AuxTypeRole::BTreeIter | AuxTypeRole::BTreeExtIter(_) => return None,
         AuxTypeRole::OccupiedEntry => match (method, args.len()) {
             ("key", 1) => HashAuxOp::OccupiedKey,
             ("get", 1) => HashAuxOp::OccupiedGet,
@@ -531,12 +670,74 @@ fn record_collection_aux_types(
                     btree_into_iter_tys.insert(sig.result);
                 }
             }
-        } else if info.op == CollectionItemOp::Basic(MapOp::Entry) {
-            if let Some((occ_ty, vac_ty)) =
-                extract_entry_inner_types(&interns.types, interns, sig.result)
-            {
-                record(occ_ty, AuxTypeRole::OccupiedEntry);
-                record(vac_ty, AuxTypeRole::VacantEntry);
+        } else {
+            match info.op {
+                CollectionItemOp::Basic(MapOp::Entry) => {
+                    if let Some((occ_ty, vac_ty)) =
+                        extract_entry_inner_types(&interns.types, interns, sig.result)
+                    {
+                        record(occ_ty, AuxTypeRole::OccupiedEntry);
+                        record(vac_ty, AuxTypeRole::VacantEntry);
+                    }
+                }
+                CollectionItemOp::BTreeOrdered(
+                    StandardOperation::BTreeMapIter
+                    | StandardOperation::BTreeMapKeys
+                    | StandardOperation::BTreeMapValues,
+                ) => {
+                    record(sig.result, AuxTypeRole::BTreeIter);
+                }
+                CollectionItemOp::BTreeOrdered(StandardOperation::BTreeMapIntoIter) => {
+                    record(sig.result, AuxTypeRole::BTreeIter);
+                    btree_into_iter_tys.insert(sig.result);
+                }
+                CollectionItemOp::BTreeExt(BTreeExtOp::FirstEntry | BTreeExtOp::LastEntry) => {
+                    if let Some(occ_ty) = extract_option_some_payload_ty(&interns.types, sig.result)
+                    {
+                        record(occ_ty, AuxTypeRole::OccupiedEntry);
+                    }
+                }
+                CollectionItemOp::BTreeExt(BTreeExtOp::IterMut) => {
+                    record(
+                        sig.result,
+                        AuxTypeRole::BTreeExtIter(BTreeExtIterFamily::IterMut),
+                    );
+                }
+                CollectionItemOp::BTreeExt(BTreeExtOp::ValuesMut) => {
+                    record(
+                        sig.result,
+                        AuxTypeRole::BTreeExtIter(BTreeExtIterFamily::ValuesMut),
+                    );
+                }
+                CollectionItemOp::BTreeExt(BTreeExtOp::IntoKeys) => {
+                    record(
+                        sig.result,
+                        AuxTypeRole::BTreeExtIter(BTreeExtIterFamily::IntoKeys),
+                    );
+                }
+                CollectionItemOp::BTreeExt(BTreeExtOp::IntoValues) => {
+                    record(
+                        sig.result,
+                        AuxTypeRole::BTreeExtIter(BTreeExtIterFamily::IntoValues),
+                    );
+                }
+                CollectionItemOp::BTreeExt(BTreeExtOp::Range) => {
+                    record(
+                        sig.result,
+                        AuxTypeRole::BTreeExtIter(BTreeExtIterFamily::Range),
+                    );
+                }
+                CollectionItemOp::BTreeExt(BTreeExtOp::RangeMut) => {
+                    record(
+                        sig.result,
+                        AuxTypeRole::BTreeExtIter(BTreeExtIterFamily::RangeMut),
+                    );
+                }
+                CollectionItemOp::Basic(_)
+                | CollectionItemOp::BTreeOrdered(_)
+                | CollectionItemOp::BTreeExt(_)
+                | CollectionItemOp::HashAux(_)
+                | CollectionItemOp::Retain => {}
             }
         }
         return;
@@ -729,7 +930,27 @@ fn index_collection_items(
                                 },
                             );
                         }
+                        AuxTypeRole::BTreeExtIter(
+                            family
+                            @ (BTreeExtIterFamily::IntoKeys | BTreeExtIterFamily::IntoValues),
+                        ) => {
+                            supported_map_items.insert(
+                                name.clone(),
+                                SupportedMapItem {
+                                    kind: NativeCollectionKind::BTreeMap,
+                                    map_ty,
+                                    aux_ty: Some(dropped),
+                                    op: CollectionItemOp::BTreeExt(BTreeExtOp::IterDrop(family)),
+                                },
+                            );
+                        }
                         AuxTypeRole::BTreeIter
+                        | AuxTypeRole::BTreeExtIter(
+                            BTreeExtIterFamily::IterMut
+                            | BTreeExtIterFamily::ValuesMut
+                            | BTreeExtIterFamily::Range
+                            | BTreeExtIterFamily::RangeMut,
+                        )
                         | AuxTypeRole::OccupiedEntry
                         | AuxTypeRole::HashIter(
                             HashIterFamily::MapIter
@@ -803,21 +1024,50 @@ fn log_disqualify(
     }
 }
 
+#[derive(Clone, Copy)]
+struct LockedMapState<'a> {
+    configs: &'a BTreeMap<TypeId, (MapStorage, MapLowerConfig)>,
+    proofs: &'a BTreeMap<TypeId, MapProofs>,
+    hybrid_btrees: &'a BTreeSet<TypeId>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum BTreeBackend {
+    JsMap,
+    Hybrid { use_utf8_cmp: bool },
+}
+
+fn required_collection_value_drop_ty(
+    table: &TypeTable,
+    interns: &Interns,
+    kind: NativeCollectionKind,
+    map_ty: TypeId,
+    committed_rcfree: &BTreeSet<TypeId>,
+) -> Result<Option<TypeId>, SemanticDecline> {
+    match map::required_value_drop_ty_with_rcfree(table, interns, kind, map_ty, committed_rcfree) {
+        Ok(res) => Ok(res),
+        Err(SemanticDecline::ElementHasOwnDrop) if kind == NativeCollectionKind::BTreeMap => {
+            Ok(map::collection_value_ty(table, kind, map_ty))
+        }
+        Err(err) => Err(err),
+    }
+}
+
 /// Whole-type planner entry point for `Box<T, Global>` drop elision and native JS `Map` / `Set`
-/// lowering (`BTreeMap` with ordered iterators, `StdHashMap`, `StdHashSet`, `HostHashMap`).
+/// lowering (`BTreeMap` with Hybrid B-Tree or JS `Map`, `StdHashMap`, `StdHashSet`, `HostHashMap`).
 pub(crate) fn plan_and_commit<F: std::borrow::Borrow<Func>>(
     table: &BTreeMap<JsName, LinkItem>,
     funcs: &BTreeMap<JsName, Result<F, Decline>>,
     live: &BTreeSet<JsName>,
     cx: &ReprCx<'_>,
 ) -> ReprOutcome {
-    plan_and_commit_with_locked(table, funcs, live, cx, None, None)
+    plan_and_commit_with_locked(table, funcs, live, cx, None)
 }
 
 /// Post-Phase-O re-planning entry point that pins already-committed collection lowering configs
-/// (`unboxed_values`, `tier1`, `preserve_key`, `iter_snapshot`) to `prev` so un-inlined methods
-/// and `NativeBody` rewrites stay 100% representation-identical with `OpKind::NativeMap` ops
-/// already inlined into callers during Phase O.
+/// (`unboxed_values`, `tier1`, `preserve_key`, `iter_snapshot`, `hybrid_btrees`) to `prev` so
+/// un-inlined methods and `NativeBody` rewrites stay 100% representation-identical with
+/// `OpKind::NativeMap` ops already inlined into callers during Phase O.
 pub(crate) fn plan_and_commit_post_o<F: std::borrow::Borrow<Func>>(
     table: &BTreeMap<JsName, LinkItem>,
     funcs: &BTreeMap<JsName, Result<F, Decline>>,
@@ -830,8 +1080,11 @@ pub(crate) fn plan_and_commit_post_o<F: std::borrow::Borrow<Func>>(
         funcs,
         live,
         cx,
-        Some(&prev.committed_map_configs),
-        Some(&prev.committed_map_proofs),
+        Some(LockedMapState {
+            configs: &prev.committed_map_configs,
+            proofs: &prev.committed_map_proofs,
+            hybrid_btrees: &prev.committed_hybrid_btrees,
+        }),
     )
 }
 
@@ -840,19 +1093,11 @@ fn plan_and_commit_with_locked<F: std::borrow::Borrow<Func>>(
     funcs: &BTreeMap<JsName, Result<F, Decline>>,
     live: &BTreeSet<JsName>,
     cx: &ReprCx<'_>,
-    locked_map_configs: Option<&BTreeMap<TypeId, (MapStorage, MapLowerConfig)>>,
-    locked_map_proofs: Option<&BTreeMap<TypeId, MapProofs>>,
+    locked_state: Option<LockedMapState<'_>>,
 ) -> ReprOutcome {
     let empty_excluded = BTreeMap::new();
-    let (outcome1, rc_only_bodies1, has_declined_maps1) = run_plan_and_commit_once(
-        table,
-        funcs,
-        live,
-        cx,
-        locked_map_configs,
-        locked_map_proofs,
-        &empty_excluded,
-    );
+    let (outcome1, rc_only_bodies1, has_declined_maps1) =
+        run_plan_and_commit_once(table, funcs, live, cx, locked_state, &empty_excluded);
 
     // Joint `rc_cell` + `native_types` pass-2 refinement: when `rc_cell` replaced `Rc::drop` /
     // `Weak::drop` / `RefCell` methods in pass 1 and at least one candidate map was declined,
@@ -861,15 +1106,8 @@ fn plan_and_commit_with_locked<F: std::borrow::Borrow<Func>>(
     // commit, pass-1 compatibility holds, and every assumed `rc_cell` body remains replaced in
     // pass 2 with a subset of the assumed identifier calls (fail closed back to pass 1 otherwise).
     if has_declined_maps1 && !rc_only_bodies1.is_empty() {
-        let (outcome2, rc_only_bodies2, _) = run_plan_and_commit_once(
-            table,
-            funcs,
-            live,
-            cx,
-            locked_map_configs,
-            locked_map_proofs,
-            &rc_only_bodies1,
-        );
+        let (outcome2, rc_only_bodies2, _) =
+            run_plan_and_commit_once(table, funcs, live, cx, locked_state, &rc_only_bodies1);
         let rc_assumptions_verified = outcome2.committed_collections.len()
             > outcome1.committed_collections.len()
             && outcome1.is_compatible_post_o_upgrade(&outcome2)
@@ -897,8 +1135,7 @@ fn run_plan_and_commit_once<F: std::borrow::Borrow<Func>>(
     funcs: &BTreeMap<JsName, Result<F, Decline>>,
     live: &BTreeSet<JsName>,
     cx: &ReprCx<'_>,
-    locked_map_configs: Option<&BTreeMap<TypeId, (MapStorage, MapLowerConfig)>>,
-    locked_map_proofs: Option<&BTreeMap<TypeId, MapProofs>>,
+    locked_state: Option<LockedMapState<'_>>,
     excluded_replaced_bodies: &BTreeMap<JsName, NativeBody>,
 ) -> (ReprOutcome, BTreeMap<JsName, NativeBody>, bool) {
     let allocator_provider = table
@@ -907,6 +1144,12 @@ fn run_plan_and_commit_once<F: std::borrow::Borrow<Func>>(
             acc.merge(item.allocator_provider)
         });
     let default_allocator = allocator_provider == AllocatorProvider::Default;
+    let core_crate_id = table.values().find_map(|item| {
+        let id = item.jir.body_item_id()?;
+        let interns = item.jir.interns()?;
+        let (crate_name, _) = semantic_ops::item_origin_info(item, interns);
+        (crate_name == "core").then_some(id.definition.crate_id)
+    });
 
     let mut outcome = ReprOutcome::default();
     outcome.block.emits = cx.opts.is_optimized();
@@ -919,16 +1162,17 @@ fn run_plan_and_commit_once<F: std::borrow::Borrow<Func>>(
     //     preserving already-proven post-Phase-O maps whose dead trait methods were pruned.
     let mut map_proofs =
         prove_map_extensions(table, funcs, live, &index.supported_map_items, &index.maps);
-    if let Some(prev_proofs) = locked_map_proofs {
-        for (&map_ty, prev) in prev_proofs {
-            if locked_map_configs.is_some_and(|cfg| cfg.contains_key(&map_ty)) {
+    if let Some(locked) = locked_state {
+        for (&map_ty, prev) in locked.proofs {
+            if locked.configs.contains_key(&map_ty) {
                 map_proofs.entry(map_ty).or_insert_with(|| prev.clone());
             }
         }
     }
 
-    // 1b. Resolve required element drop glues (for `StdHashMap` and `HostHashMap`) and
-    //     default-allocator / iterator-conflict constraints before the fixpoint.
+    // 1b. Resolve required element drop glues (for `BTreeMap`, `StdHashMap`, and `HostHashMap`)
+    //     and default-allocator / iterator-conflict constraints before the fixpoint.
+    let empty_rcfree = BTreeSet::new();
     for (&map_ty, entry) in &mut index.maps {
         if !default_allocator && entry.kind != NativeCollectionKind::HostHashMap {
             entry.decline("legality.custom-allocator non-default global allocator".to_owned());
@@ -948,9 +1192,27 @@ fn run_plan_and_commit_once<F: std::borrow::Borrow<Func>>(
             continue;
         };
 
-        match map::required_value_drop_ty(&interns.types, interns, entry.kind, map_ty) {
+        let key_drop_glue =
+            match resolve_collection_key_drop_glue(&interns.types, entry.kind, map_ty, cx, live) {
+                Ok(glue) => glue,
+                Err(reason) => {
+                    entry.decline(reason);
+                    continue;
+                }
+            };
+
+        match required_collection_value_drop_ty(
+            &interns.types,
+            interns,
+            entry.kind,
+            map_ty,
+            &empty_rcfree,
+        ) {
             Ok(None) => {
-                entry.state = MapPlanState::Active { drop_glue: None };
+                entry.state = MapPlanState::Active {
+                    drop_glue: None,
+                    key_drop_glue,
+                };
             }
             Ok(Some(raw_v_ty)) => {
                 let peeled_v_ty = interns.types.peeled(raw_v_ty);
@@ -962,6 +1224,7 @@ fn run_plan_and_commit_once<F: std::borrow::Borrow<Func>>(
                 if let Some(glue_name) = glue {
                     entry.state = MapPlanState::Active {
                         drop_glue: Some(glue_name),
+                        key_drop_glue,
                     };
                 } else {
                     entry.decline(decline_label(SemanticDecline::ElementDropRequired));
@@ -1082,11 +1345,13 @@ fn run_plan_and_commit_once<F: std::borrow::Borrow<Func>>(
             let canon = *group.iter().next().expect("non-empty map group");
             let kind = index.maps[&canon].kind;
             let first_glue = index.maps[&canon].active_drop_glue().cloned();
+            let first_key_glue = index.maps[&canon].active_key_drop_glue().cloned();
             let first_newtype = map_proofs.get(&canon).and_then(|p| p.newtype_key.as_ref());
             let glue_compatible = group.iter().all(|m| {
                 let e = &index.maps[m];
                 e.kind == kind
                     && e.active_drop_glue().cloned() == first_glue
+                    && e.active_key_drop_glue().cloned() == first_key_glue
                     && map_proofs.get(m).and_then(|p| p.newtype_key.as_ref()) == first_newtype
             });
             if !glue_compatible {
@@ -1126,7 +1391,8 @@ fn run_plan_and_commit_once<F: std::borrow::Borrow<Func>>(
                 &audit,
                 &map_proofs,
                 cx,
-                locked_map_configs,
+                locked_state,
+                core_crate_id,
             ) {
                 Ok(validated) => {
                     next_rewrites.insert(canon, validated);
@@ -1186,6 +1452,7 @@ fn run_plan_and_commit_once<F: std::borrow::Borrow<Func>>(
         &committed_map_configs,
         &map_proofs,
         cx,
+        core_crate_id,
         &mut outcome,
     );
     outcome.committed_map_configs = committed_map_configs;
@@ -1238,6 +1505,39 @@ fn btree_map_op_of(op: StandardOperation) -> Option<MapOp> {
         | S::ManagedDealloc
         | S::DropInPlace
         | S::NoAllocShimMarker
+        | S::NativeRcNew
+        | S::NativeRcClone
+        | S::NativeRcDeref
+        | S::NativeRcDrop
+        | S::NativeRcStrongCount
+        | S::NativeRcWeakCount
+        | S::NativeRcDowngrade
+        | S::NativeRcGetMutUnchecked
+        | S::NativeRcIsUnique
+        | S::NativeRcDetachWeak
+        | S::NativeRcTryTake
+        | S::NativeRcFromVec
+        | S::NativeRcFromSliceCopy
+        | S::NativeRcFromStr
+        | S::NativeRcFromString
+        | S::NativeRcAsPtr
+        | S::NativeRcIntoRaw
+        | S::NativeRcFromRaw
+        | S::NativeRcIncStrong
+        | S::NativeRcDecStrong
+        | S::NativeRcNewCyclicAlloc
+        | S::NativeRcNewCyclicInit
+        | S::NativeRcDowncastUnchecked
+        | S::NativeWeakNew
+        | S::NativeWeakClone
+        | S::NativeWeakDrop
+        | S::NativeWeakUpgrade
+        | S::NativeWeakStrongCount
+        | S::NativeWeakWeakCount
+        | S::NativeWeakPtrEq
+        | S::NativeWeakAsPtr
+        | S::NativeWeakIntoRaw
+        | S::NativeWeakFromRaw
         | S::RcStrongCount
         | S::RcGetMut
         | S::RcMakeMut
@@ -1530,6 +1830,75 @@ fn drop_glue_collection_kind_of(
     None
 }
 
+fn classify_btree_map_item(
+    table: &TypeTable,
+    map_ty: TypeId,
+    owner_path: &str,
+    path: &str,
+    method: &str,
+    args: &[TypeId],
+) -> Option<SupportedMapItem> {
+    if !owner_path.contains("BTreeMap")
+        || !table
+            .get(map_ty)
+            .is_some_and(|d| d.allocator() == AllocatorIdentity::Global)
+    {
+        return None;
+    }
+    let arg0_ref_mut =
+        args.first()
+            .and_then(|&a| match table.get(table.peeled(a)).map(|d| &d.kind) {
+                Some(TypeKind::Reference { mutable, .. }) => Some(*mutable),
+                _ => None,
+            });
+    let op = match (method, args.len()) {
+        ("new", 0) => CollectionItemOp::Basic(MapOp::New),
+        ("default", 0) if path.contains("Default>::default") => CollectionItemOp::Basic(MapOp::New),
+        ("len", 1) => CollectionItemOp::Basic(MapOp::Len),
+        ("is_empty", 1) => CollectionItemOp::Basic(MapOp::IsEmpty),
+        ("clear", 1) => CollectionItemOp::Basic(MapOp::Clear),
+        ("contains_key", 2) => CollectionItemOp::Basic(MapOp::ContainsKey),
+        ("get", 2) => CollectionItemOp::Basic(MapOp::Get),
+        ("get_mut", 2) => CollectionItemOp::Basic(MapOp::GetMut),
+        ("insert", 3) => CollectionItemOp::Basic(MapOp::Insert),
+        ("remove", 2) => CollectionItemOp::Basic(MapOp::Remove),
+        ("drop", 1) if path.contains("Drop>::drop") => CollectionItemOp::Basic(MapOp::Drop),
+        ("clone", 1) if path.contains("Clone>::clone") => {
+            CollectionItemOp::BTreeOrdered(StandardOperation::BTreeMapClone)
+        }
+        ("iter", 1) => CollectionItemOp::BTreeOrdered(StandardOperation::BTreeMapIter),
+        ("keys", 1) => CollectionItemOp::BTreeOrdered(StandardOperation::BTreeMapKeys),
+        ("values", 1) => CollectionItemOp::BTreeOrdered(StandardOperation::BTreeMapValues),
+        ("entry", 2) => CollectionItemOp::Basic(MapOp::Entry),
+        ("get_key_value", 2) => CollectionItemOp::Basic(MapOp::GetKeyValue),
+        ("remove_entry", 2) => CollectionItemOp::Basic(MapOp::RemoveEntry),
+        ("first_key_value", 1) => CollectionItemOp::BTreeExt(BTreeExtOp::FirstKeyValue),
+        ("last_key_value", 1) => CollectionItemOp::BTreeExt(BTreeExtOp::LastKeyValue),
+        ("pop_first", 1) => CollectionItemOp::BTreeExt(BTreeExtOp::PopFirst),
+        ("pop_last", 1) => CollectionItemOp::BTreeExt(BTreeExtOp::PopLast),
+        ("first_entry", 1) => CollectionItemOp::BTreeExt(BTreeExtOp::FirstEntry),
+        ("last_entry", 1) => CollectionItemOp::BTreeExt(BTreeExtOp::LastEntry),
+        ("iter_mut", 1) => CollectionItemOp::BTreeExt(BTreeExtOp::IterMut),
+        ("values_mut", 1) => CollectionItemOp::BTreeExt(BTreeExtOp::ValuesMut),
+        ("into_keys", 1) => CollectionItemOp::BTreeExt(BTreeExtOp::IntoKeys),
+        ("into_values", 1) => CollectionItemOp::BTreeExt(BTreeExtOp::IntoValues),
+        ("range", 2) => CollectionItemOp::BTreeExt(BTreeExtOp::Range),
+        ("range_mut", 2) => CollectionItemOp::BTreeExt(BTreeExtOp::RangeMut),
+        ("into_iter", 1) if path.contains("IntoIterator>::into_iter") => match arg0_ref_mut {
+            Some(false) => CollectionItemOp::BTreeOrdered(StandardOperation::BTreeMapIter),
+            Some(true) => CollectionItemOp::BTreeExt(BTreeExtOp::IterMut),
+            None => CollectionItemOp::BTreeOrdered(StandardOperation::BTreeMapIntoIter),
+        },
+        _ => return None,
+    };
+    Some(SupportedMapItem {
+        kind: NativeCollectionKind::BTreeMap,
+        map_ty,
+        aux_ty: None,
+        op,
+    })
+}
+
 fn classify_collection_item(
     item: &LinkItem,
     interns: &Interns,
@@ -1592,6 +1961,7 @@ fn classify_collection_item(
         || owner_path.contains("::IntoValues")
         || owner_path.contains("::Keys")
         || owner_path.contains("::Values")
+        || owner_path.contains("::Range")
         || owner_path.contains("::Drain")
         || owner_path.contains("::ExtractIf")
         || owner_path.contains("::RawEntry")
@@ -1623,25 +1993,7 @@ fn classify_collection_item(
 
     match kind {
         NativeCollectionKind::BTreeMap => {
-            if !owner_path.contains("BTreeMap")
-                || !table
-                    .get(map_ty)
-                    .is_some_and(|d| d.allocator() == AllocatorIdentity::Global)
-            {
-                return None;
-            }
-            let op = match (method, args.len()) {
-                ("entry", 2) => MapOp::Entry,
-                ("get_key_value", 2) => MapOp::GetKeyValue,
-                ("remove_entry", 2) => MapOp::RemoveEntry,
-                _ => return None,
-            };
-            Some(SupportedMapItem {
-                kind,
-                map_ty,
-                aux_ty: None,
-                op: CollectionItemOp::Basic(op),
-            })
+            classify_btree_map_item(table, map_ty, owner_path, path, method, args)
         }
         NativeCollectionKind::StdHashMap
         | NativeCollectionKind::StdHashSet
@@ -1652,6 +2004,19 @@ fn classify_collection_item(
                         Some(TypeKind::Reference { mutable, .. }) => Some(*mutable),
                         _ => None,
                     });
+            if method == "retain" && args.len() == 2 && arg0_ref_mut == Some(true) {
+                let retain_ok = match kind {
+                    NativeCollectionKind::StdHashMap => owner_path.contains("HashMap"),
+                    NativeCollectionKind::StdHashSet => owner_path.contains("HashSet"),
+                    NativeCollectionKind::HostHashMap | NativeCollectionKind::BTreeMap => false,
+                };
+                return retain_ok.then_some(SupportedMapItem {
+                    kind,
+                    map_ty,
+                    aux_ty: None,
+                    op: CollectionItemOp::Retain,
+                });
+            }
             let op = match method {
                 "new" if args.is_empty() => MapOp::New,
                 "default" if args.is_empty() && path.contains("Default>::default") => MapOp::New,
@@ -2148,6 +2513,25 @@ fn plan_box_drops(
                 cx.heap,
             )
         });
+        // Droppable indirect `Box<T, Global>` candidates eligible for `unboxed_box_types` must
+        // not freeze a boxed `$nativeBox.$b[$nativeBox.$o]` `NativeBody` before post-O `HeapPlan`
+        // refresh settles `unboxed_box_types`. Defer them to Phase C (`lower/js/function.rs`),
+        // which lowers `DropGlue(Box<T>)` against the final `HeapPlan` and lets `tail_call`
+        // loopify recursive drops. Coinductive no-op drops (`return;`) are representation-neutral.
+        if pointee_drop.is_some()
+            && !coinductive_noop
+            && cx.opts.is_optimized()
+            && crate::analysis::heap::eligible_unboxed_box_ty(&interns.types, dropped, None)
+                .is_some()
+        {
+            outcome.block.decisions.push(
+                ReprChoice::Baseline(
+                    "legality.unboxed-box-candidate deferred to final Phase C heap plan".to_owned(),
+                )
+                .into_decision(subject, "box", alternatives, items),
+            );
+            continue;
+        }
         let element_glue: Option<JsName> = match pointee_drop {
             Some(ty) if coinductive_noop => Some(
                 cx.drop_glue
@@ -2259,7 +2643,156 @@ fn op_yields_value_ref(op: StandardOperation) -> bool {
     )
 }
 
-fn ty_is_owned_heap_key_leaf(types: &TypeTable, ty: TypeId, allow_byte_or_u16_vec: bool) -> bool {
+fn ty_is_rc_str_key(types: &TypeTable, ty: TypeId) -> bool {
+    types.get(ty).is_some_and(|k| {
+        if !matches!(
+            k.candidate(),
+            RepresentationCandidate::Rc | RepresentationCandidate::Arc
+        ) || k.allocator() != AllocatorIdentity::Global
+            || k.abi() != NominalAbi::Rust
+            || k.boundary() != PinnedBoundary::None
+        {
+            return false;
+        }
+        if let TypeKind::Adt { args, .. } = &k.kind {
+            args.first()
+                .and_then(|&t| types.get(types.peeled(t)))
+                .is_some_and(|p| p.kind == TypeKind::Str)
+        } else {
+            false
+        }
+    })
+}
+
+fn ty_is_cow_str_key(types: &TypeTable, interns: &Interns, ty: TypeId) -> bool {
+    let Some(k) = types.get(ty) else {
+        return false;
+    };
+    if !k.layout.is_sized()
+        || k.layout.is_zst()
+        || k.layout.has_own_drop()
+        || !k.js.is_indirect
+        || k.abi() != NominalAbi::Rust
+        || k.boundary() != PinnedBoundary::None
+        || k.tag_key().is_some()
+    {
+        return false;
+    }
+    if !matches!(
+        types.enum_repr(ty),
+        Some(
+            EnumRepr::Wire(WireEnumRepr::Tag { fieldless: false })
+                | EnumRepr::Specialized(SpecializedEnumRepr::IntTag { fieldless: false })
+        )
+    ) {
+        return false;
+    }
+    let TypeKind::Adt {
+        kind: AdtKind::Enum { variants, .. },
+        ..
+    } = &k.kind
+    else {
+        return false;
+    };
+    if variants.len() != 2 {
+        return false;
+    }
+    let mut saw_borrowed = false;
+    let mut saw_owned = false;
+    for v in variants {
+        let [f] = v.fields.as_slice() else {
+            return false;
+        };
+        let Some(fdesc) = types.get(types.peeled(f.ty)) else {
+            return false;
+        };
+        match interns.str(v.name) {
+            Some("Borrowed") => {
+                saw_borrowed = matches!(
+                    fdesc.kind,
+                    TypeKind::Reference {
+                        pointee,
+                        mutable: false,
+                    } if types.get(types.peeled(pointee)).is_some_and(|d| d.kind == TypeKind::Str)
+                );
+            }
+            Some("Owned") => {
+                saw_owned = fdesc.candidate() == RepresentationCandidate::String
+                    && fdesc.allocator() == AllocatorIdentity::Global
+                    && !fdesc.layout.has_own_drop();
+            }
+            Some(_) | None => return false,
+        }
+    }
+    saw_borrowed && saw_owned
+}
+
+fn ty_is_thin_raw_ptr_key(types: &TypeTable, ty: TypeId) -> bool {
+    types.get(ty).is_some_and(|k| {
+        if let TypeKind::RawPointer { pointee, .. } = k.kind {
+            matches!(
+                types.pointer_form(ty),
+                Some(PointerForm::Thin | PointerForm::Slot)
+            ) && types
+                .get(types.peeled(pointee))
+                .is_some_and(|p| p.layout.is_sized() && p.layout.size().is_some())
+        } else {
+            false
+        }
+    })
+}
+
+fn resolve_collection_key_drop_glue(
+    types: &TypeTable,
+    kind: NativeCollectionKind,
+    map_ty: TypeId,
+    cx: &ReprCx<'_>,
+    live: &BTreeSet<JsName>,
+) -> Result<Option<JsName>, String> {
+    let Some(desc) = types.get(map_ty) else {
+        return Ok(None);
+    };
+    let TypeKind::Adt { args, .. } = &desc.kind else {
+        return Ok(None);
+    };
+    let Some(&k_ty) = args.first() else {
+        return Ok(None);
+    };
+    if !ty_is_rc_str_key(types, k_ty) {
+        return Ok(None);
+    }
+    if kind != NativeCollectionKind::StdHashMap || !cx.heap.native_rc_enabled() || cx.heap.fat_str()
+    {
+        return Err(
+            "legality.unsupported-rc-str-key Rc<str> key requires StdHashMap + native_rc + non-fat &str"
+                .to_owned(),
+        );
+    }
+    let peeled_k = types.peeled(k_ty);
+    let glue = cx
+        .drop_glue
+        .get(&k_ty)
+        .or_else(|| cx.drop_glue.get(&peeled_k))
+        .and_then(|g| live.get(g.as_str()).cloned());
+    match glue {
+        Some(g) => Ok(Some(g)),
+        None => Err(decline_label(SemanticDecline::ElementDropRequired)),
+    }
+}
+
+fn ty_is_owned_heap_key_leaf(
+    types: &TypeTable,
+    interns: &Interns,
+    ty: TypeId,
+    allow_extended: bool,
+) -> bool {
+    if allow_extended
+        && (ty_is_rc_str_key(types, ty)
+            || ty_is_cow_str_key(types, interns, ty)
+            || ty_is_thin_raw_ptr_key(types, ty))
+    {
+        return true;
+    }
     types.get(ty).is_some_and(|k| {
         if k.allocator() != AllocatorIdentity::Global || k.layout.has_own_drop() {
             return false;
@@ -2267,7 +2800,7 @@ fn ty_is_owned_heap_key_leaf(types: &TypeTable, ty: TypeId, allow_byte_or_u16_ve
         if k.candidate() == RepresentationCandidate::String {
             return true;
         }
-        if allow_byte_or_u16_vec && k.candidate() == RepresentationCandidate::Vec {
+        if allow_extended && k.candidate() == RepresentationCandidate::Vec {
             if let TypeKind::Adt { args: vec_args, .. } = &k.kind {
                 return vec_args.first().is_some_and(|&elem| {
                     matches!(
@@ -2289,7 +2822,7 @@ fn map_has_owned_heap_key(
     table: &BTreeMap<JsName, LinkItem>,
     map_ty: TypeId,
     items_for_map: &[JsName],
-    allow_byte_or_u16_vec: bool,
+    allow_extended: bool,
     proofs: &MapProofs,
 ) -> bool {
     for name in items_for_map {
@@ -2304,14 +2837,14 @@ fn map_has_owned_heap_key(
                         .as_ref()
                         .filter(|nt| nt.outer_ty == raw_k_ty)
                         .map_or(raw_k_ty, |nt| nt.inner_ty);
-                    if ty_is_owned_heap_key_leaf(&interns.types, k_ty, allow_byte_or_u16_vec) {
+                    if ty_is_owned_heap_key_leaf(&interns.types, interns, k_ty, allow_extended) {
                         return true;
                     }
                     if let Some(TypeKind::Tuple(elems)) = interns.types.get(k_ty).map(|d| &d.kind) {
                         if elems.len() == 2
-                            && elems
-                                .iter()
-                                .any(|&e| ty_is_owned_heap_key_leaf(&interns.types, e, false))
+                            && elems.iter().any(|&e| {
+                                ty_is_owned_heap_key_leaf(&interns.types, interns, e, false)
+                            })
                         {
                             return true;
                         }
@@ -2327,28 +2860,75 @@ fn map_has_owned_heap_key(
 fn hash_op_needs_preserved_key(op: CollectionItemOp) -> bool {
     matches!(
         op,
-        CollectionItemOp::Basic(
-            MapOp::Iter
-                | MapOp::IterMut
-                | MapOp::Keys
-                | MapOp::IntoIter
-                | MapOp::IntoKeys
-                | MapOp::GetKeyValue
-                | MapOp::RemoveEntry
-        ) | CollectionItemOp::HashAux(
-            HashAuxOp::OccupiedKey
-                | HashAuxOp::OccupiedRemoveEntry
-                | HashAuxOp::VacantKey
-                | HashAuxOp::VacantIntoKey
-                | HashAuxOp::IterNext(
-                    HashIterFamily::MapIter
-                        | HashIterFamily::MapIterMut
-                        | HashIterFamily::MapKeys
-                        | HashIterFamily::MapIntoIter
-                        | HashIterFamily::MapIntoKeys
-                )
-        )
+        CollectionItemOp::Retain
+            | CollectionItemOp::Basic(
+                MapOp::Iter
+                    | MapOp::IterMut
+                    | MapOp::Keys
+                    | MapOp::IntoIter
+                    | MapOp::IntoKeys
+                    | MapOp::GetKeyValue
+                    | MapOp::RemoveEntry
+            )
+            | CollectionItemOp::HashAux(
+                HashAuxOp::OccupiedKey
+                    | HashAuxOp::OccupiedRemoveEntry
+                    | HashAuxOp::VacantKey
+                    | HashAuxOp::VacantIntoKey
+                    | HashAuxOp::IterNext(
+                        HashIterFamily::MapIter
+                            | HashIterFamily::MapIterMut
+                            | HashIterFamily::MapKeys
+                            | HashIterFamily::MapIntoIter
+                            | HashIterFamily::MapIntoKeys
+                    )
+            )
     )
+}
+
+fn btree_ext_op_needs_preserved_key(op: BTreeExtOp) -> bool {
+    match op {
+        BTreeExtOp::FirstKeyValue
+        | BTreeExtOp::LastKeyValue
+        | BTreeExtOp::PopFirst
+        | BTreeExtOp::PopLast
+        | BTreeExtOp::FirstEntry
+        | BTreeExtOp::LastEntry
+        | BTreeExtOp::IterMut
+        | BTreeExtOp::IntoKeys
+        | BTreeExtOp::Range
+        | BTreeExtOp::RangeMut
+        | BTreeExtOp::IterNext(
+            BTreeExtIterFamily::IterMut
+            | BTreeExtIterFamily::IntoKeys
+            | BTreeExtIterFamily::Range
+            | BTreeExtIterFamily::RangeMut,
+        )
+        | BTreeExtOp::IterNextBack(
+            BTreeExtIterFamily::IterMut
+            | BTreeExtIterFamily::IntoKeys
+            | BTreeExtIterFamily::Range
+            | BTreeExtIterFamily::RangeMut,
+        )
+        | BTreeExtOp::IterDrop(BTreeExtIterFamily::IntoKeys) => true,
+        BTreeExtOp::ValuesMut
+        | BTreeExtOp::IntoValues
+        | BTreeExtOp::IterNext(BTreeExtIterFamily::ValuesMut | BTreeExtIterFamily::IntoValues)
+        | BTreeExtOp::IterNextBack(
+            BTreeExtIterFamily::ValuesMut | BTreeExtIterFamily::IntoValues,
+        )
+        | BTreeExtOp::IterSizeHint(_)
+        | BTreeExtOp::IterLen(_)
+        | BTreeExtOp::IterClone(_)
+        | BTreeExtOp::IterDefault(_)
+        | BTreeExtOp::IterDrop(
+            BTreeExtIterFamily::IterMut
+            | BTreeExtIterFamily::ValuesMut
+            | BTreeExtIterFamily::IntoValues
+            | BTreeExtIterFamily::Range
+            | BTreeExtIterFamily::RangeMut,
+        ) => false,
+    }
 }
 
 struct ValidatedMapRewrites {
@@ -2358,13 +2938,50 @@ struct ValidatedMapRewrites {
     inline_ops: Vec<(JsName, MapInlineOp)>,
     storage: MapStorage,
     cfg: MapLowerConfig,
+    hybrid_btree: bool,
     discarding_hasher_callees: Vec<(JsName, usize)>,
 }
 
 fn op_yields_collection_value_ref(kind: NativeCollectionKind, op: CollectionItemOp) -> bool {
     match op {
         CollectionItemOp::BTreeOrdered(std_op) => op_yields_value_ref(std_op),
-        CollectionItemOp::Basic(
+        CollectionItemOp::BTreeExt(
+            BTreeExtOp::FirstKeyValue
+            | BTreeExtOp::LastKeyValue
+            | BTreeExtOp::FirstEntry
+            | BTreeExtOp::LastEntry
+            | BTreeExtOp::IterMut
+            | BTreeExtOp::ValuesMut
+            | BTreeExtOp::Range
+            | BTreeExtOp::RangeMut
+            | BTreeExtOp::IterNext(
+                BTreeExtIterFamily::IterMut
+                | BTreeExtIterFamily::ValuesMut
+                | BTreeExtIterFamily::Range
+                | BTreeExtIterFamily::RangeMut,
+            )
+            | BTreeExtOp::IterNextBack(
+                BTreeExtIterFamily::IterMut
+                | BTreeExtIterFamily::ValuesMut
+                | BTreeExtIterFamily::Range
+                | BTreeExtIterFamily::RangeMut,
+            ),
+        ) => true,
+        CollectionItemOp::BTreeExt(
+            BTreeExtOp::PopFirst
+            | BTreeExtOp::PopLast
+            | BTreeExtOp::IntoKeys
+            | BTreeExtOp::IntoValues
+            | BTreeExtOp::IterNext(BTreeExtIterFamily::IntoKeys | BTreeExtIterFamily::IntoValues)
+            | BTreeExtOp::IterNextBack(BTreeExtIterFamily::IntoKeys | BTreeExtIterFamily::IntoValues)
+            | BTreeExtOp::IterSizeHint(_)
+            | BTreeExtOp::IterLen(_)
+            | BTreeExtOp::IterClone(_)
+            | BTreeExtOp::IterDefault(_)
+            | BTreeExtOp::IterDrop(_),
+        ) => false,
+        CollectionItemOp::Retain
+        | CollectionItemOp::Basic(
             MapOp::Iter
             | MapOp::IterMut
             | MapOp::Values
@@ -2437,6 +3054,63 @@ fn op_yields_collection_value_ref(kind: NativeCollectionKind, op: CollectionItem
     }
 }
 
+fn collection_op_has_mut_handle(kind: NativeCollectionKind, op: CollectionItemOp) -> bool {
+    matches!(
+        op,
+        CollectionItemOp::Basic(MapOp::Entry | MapOp::IterMut | MapOp::ValuesMut)
+            | CollectionItemOp::BTreeExt(
+                BTreeExtOp::FirstEntry
+                    | BTreeExtOp::LastEntry
+                    | BTreeExtOp::IterMut
+                    | BTreeExtOp::ValuesMut
+                    | BTreeExtOp::RangeMut
+                    | BTreeExtOp::IterNext(
+                        BTreeExtIterFamily::IterMut
+                            | BTreeExtIterFamily::ValuesMut
+                            | BTreeExtIterFamily::RangeMut,
+                    )
+                    | BTreeExtOp::IterNextBack(
+                        BTreeExtIterFamily::IterMut
+                            | BTreeExtIterFamily::ValuesMut
+                            | BTreeExtIterFamily::RangeMut,
+                    ),
+            )
+            | CollectionItemOp::HashAux(
+                HashAuxOp::OccupiedGetMut
+                    | HashAuxOp::OccupiedIntoMut
+                    | HashAuxOp::OccupiedInsert
+                    | HashAuxOp::VacantInsert
+                    | HashAuxOp::VacantInsertEntry
+                    | HashAuxOp::IterNext(
+                        HashIterFamily::MapIterMut
+                            | HashIterFamily::MapValuesMut
+                            | HashIterFamily::HostIterMut,
+                    ),
+            )
+    ) || (op == CollectionItemOp::Retain && kind != NativeCollectionKind::StdHashSet)
+}
+
+fn collection_op_is_host_iter(op: CollectionItemOp) -> bool {
+    matches!(
+        op,
+        CollectionItemOp::Basic(
+            MapOp::Iter
+                | MapOp::IterMut
+                | MapOp::Keys
+                | MapOp::Values
+                | MapOp::ValuesMut
+                | MapOp::IntoIter
+        ) | CollectionItemOp::HashAux(HashAuxOp::IterNext(
+            HashIterFamily::HostIter
+                | HashIterFamily::HostIterMut
+                | HashIterFamily::HostKeys
+                | HashIterFamily::MapValues
+                | HashIterFamily::MapValuesMut
+                | HashIterFamily::MapIntoIter
+        ))
+    )
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "storage planner combines collection group, audit facts, proofs, and repr context"
@@ -2460,6 +3134,7 @@ fn compute_group_storage(
             into_iter_drop_glues.contains(name)
                 || supported_map_items.get(name).is_some_and(|info| {
                     matches!(info.op, CollectionItemOp::BTreeOrdered(op) if op_needs_preserved_key(op))
+                        || matches!(info.op, CollectionItemOp::BTreeExt(op) if btree_ext_op_needs_preserved_key(op))
                         || hash_op_needs_preserved_key(info.op)
                 })
         }),
@@ -2470,16 +3145,24 @@ fn compute_group_storage(
         }),
         NativeCollectionKind::StdHashSet | NativeCollectionKind::HostHashMap => false,
     };
-    let preserve_key = needs_key
-        && group.iter().any(|&m| {
-            map_has_owned_heap_key(
-                table,
-                m,
-                items_for_group,
-                kind == NativeCollectionKind::StdHashMap,
-                proofs_for(m),
-            )
-        });
+    let has_key_drop_glue = group.iter().any(|m| {
+        index
+            .maps
+            .get(m)
+            .and_then(MapPlanEntry::active_key_drop_glue)
+            .is_some()
+    });
+    let preserve_key = has_key_drop_glue
+        || (needs_key
+            && group.iter().any(|&m| {
+                map_has_owned_heap_key(
+                    table,
+                    m,
+                    items_for_group,
+                    kind == NativeCollectionKind::StdHashMap,
+                    proofs_for(m),
+                )
+            }));
     let str_repr = StrWireRepr::from_fat(cx.heap.fat_str());
     let map_cfg = MapLowerConfig {
         str_repr,
@@ -2498,24 +3181,9 @@ fn compute_group_storage(
     });
     let has_mut_handle = group.iter().any(|m| audit.maps_with_mut_handle.contains(m))
         || items_for_group.iter().any(|name| {
-            supported_map_items.get(name).is_some_and(|info| {
-                matches!(
-                    info.op,
-                    CollectionItemOp::Basic(MapOp::Entry | MapOp::IterMut | MapOp::ValuesMut)
-                        | CollectionItemOp::HashAux(
-                            HashAuxOp::OccupiedGetMut
-                                | HashAuxOp::OccupiedIntoMut
-                                | HashAuxOp::OccupiedInsert
-                                | HashAuxOp::VacantInsert
-                                | HashAuxOp::VacantInsertEntry
-                                | HashAuxOp::IterNext(
-                                    HashIterFamily::MapIterMut
-                                        | HashIterFamily::MapValuesMut
-                                        | HashIterFamily::HostIterMut
-                                )
-                        )
-                )
-            })
+            supported_map_items
+                .get(name)
+                .is_some_and(|info| collection_op_has_mut_handle(kind, info.op))
         });
     let iter_snapshot = group.iter().any(|m| audit.maps_with_iter_copy.contains(m))
         || items_for_group.iter().any(|name| {
@@ -2530,26 +3198,9 @@ fn compute_group_storage(
     };
     let has_host_iter = kind == NativeCollectionKind::HostHashMap
         && items_for_group.iter().any(|name| {
-            supported_map_items.get(name).is_some_and(|info| {
-                matches!(
-                    info.op,
-                    CollectionItemOp::Basic(
-                        MapOp::Iter
-                            | MapOp::IterMut
-                            | MapOp::Keys
-                            | MapOp::Values
-                            | MapOp::ValuesMut
-                            | MapOp::IntoIter
-                    ) | CollectionItemOp::HashAux(HashAuxOp::IterNext(
-                        HashIterFamily::HostIter
-                            | HashIterFamily::HostIterMut
-                            | HashIterFamily::HostKeys
-                            | HashIterFamily::MapValues
-                            | HashIterFamily::MapValuesMut
-                            | HashIterFamily::MapIntoIter
-                    ))
-                )
-            })
+            supported_map_items
+                .get(name)
+                .is_some_and(|info| collection_op_is_host_iter(info.op))
         });
     let get_identity = group
         .iter()
@@ -2677,14 +3328,4209 @@ fn compute_group_storage(
 }
 
 struct GroupRewriteParams<'a> {
+    table: &'a BTreeMap<JsName, LinkItem>,
     kind: NativeCollectionKind,
     canon_map_ty: TypeId,
     group: &'a BTreeSet<TypeId>,
     element_glue: Option<&'a JsName>,
+    key_drop_glue: Option<&'a JsName>,
     storage: MapStorage,
     map_cfg: MapLowerConfig,
+    btree_backend: BTreeBackend,
+    core_crate_id: Option<u64>,
     map_proofs: &'a BTreeMap<TypeId, MapProofs>,
     cx: &'a ReprCx<'a>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum RetainCallAbi {
+    Positional,
+    Tuple,
+}
+
+pub(super) struct RetainPlan {
+    pub(super) call_mut: JsName,
+    call_abi: RetainCallAbi,
+    f_ty: TypeId,
+    pub(super) f_drop_glue: Option<JsName>,
+}
+
+fn is_ref_to_ty(table: &TypeTable, ty: TypeId, pointee_peeled: TypeId, mutable: bool) -> bool {
+    table.get(table.peeled(ty)).is_some_and(|d| {
+        matches!(
+            d.kind,
+            TypeKind::Reference { pointee, mutable: m }
+                if m == mutable && table.peeled(pointee) == pointee_peeled
+        )
+    })
+}
+
+fn match_retain_predicate_sig(
+    callee_table: &TypeTable,
+    callee_sig: &mires_object::jir::semantic::Signature,
+    f_peeled: TypeId,
+    k_peeled: TypeId,
+    v_peeled: Option<TypeId>,
+) -> Option<RetainCallAbi> {
+    if callee_sig.abi.caller_location {
+        return None;
+    }
+    if callee_table
+        .get(callee_table.peeled(callee_sig.result))
+        .map(|d| &d.kind)
+        != Some(&TypeKind::Bool)
+    {
+        return None;
+    }
+    let arg0 = *callee_sig.arguments.first()?;
+    let recv_ok = is_ref_to_ty(callee_table, arg0, f_peeled, true)
+        || is_ref_to_ty(callee_table, arg0, f_peeled, false);
+    if !recv_ok {
+        return None;
+    }
+    let expected_arity: u16 = if v_peeled.is_some() { 2 } else { 1 };
+    let args_match_slice = |elems: &[TypeId]| -> bool {
+        match v_peeled {
+            Some(vp) => {
+                elems.len() == 2
+                    && is_ref_to_ty(callee_table, elems[0], k_peeled, false)
+                    && is_ref_to_ty(callee_table, elems[1], vp, true)
+            }
+            None => elems.len() == 1 && is_ref_to_ty(callee_table, elems[0], k_peeled, false),
+        }
+    };
+    if let Some(spread) = callee_sig.abi.spread {
+        if spread.arity != expected_arity
+            || callee_sig.arguments.len() != 2
+            || callee_sig.abi.parameters != 1 + expected_arity
+        {
+            return None;
+        }
+        let tuple_desc = callee_table.get(callee_table.peeled(callee_sig.arguments[1]))?;
+        let TypeKind::Tuple(elems) = &tuple_desc.kind else {
+            return None;
+        };
+        return args_match_slice(elems).then_some(RetainCallAbi::Positional);
+    }
+    if callee_sig.arguments.len() == (1 + expected_arity) as usize
+        && callee_sig.abi.parameters == 1 + expected_arity
+        && args_match_slice(&callee_sig.arguments[1..])
+    {
+        return Some(RetainCallAbi::Positional);
+    }
+    if callee_sig.arguments.len() == 2 && callee_sig.abi.parameters == 2 {
+        let tuple_desc = callee_table.get(callee_table.peeled(callee_sig.arguments[1]))?;
+        let TypeKind::Tuple(elems) = &tuple_desc.kind else {
+            return None;
+        };
+        if args_match_slice(elems) {
+            return Some(RetainCallAbi::Tuple);
+        }
+    }
+    None
+}
+
+pub(super) fn resolve_retain_plan(
+    item: &LinkItem,
+    table: &BTreeMap<JsName, LinkItem>,
+    kind: NativeCollectionKind,
+    map_ty: TypeId,
+    cx: &ReprCx<'_>,
+    committed_rcfree: &BTreeSet<TypeId>,
+) -> Option<RetainPlan> {
+    if !matches!(
+        kind,
+        NativeCollectionKind::StdHashMap | NativeCollectionKind::StdHashSet
+    ) {
+        return None;
+    }
+    let interns = item.jir.interns()?;
+    let types = &interns.types;
+    let body = item.jir.body()?.as_fn()?;
+    let sig = &body.signature;
+    if sig.abi.spread.is_some()
+        || sig.abi.caller_location
+        || sig.arguments.len() != 2
+        || sig.abi.parameters != 2
+        || !types.is_zst(sig.result)
+    {
+        return None;
+    }
+    let map_desc = types.get(map_ty)?;
+    let TypeKind::Adt { args, .. } = &map_desc.kind else {
+        return None;
+    };
+    let k_peeled = types.peeled(*args.first()?);
+    let v_peeled = if kind == NativeCollectionKind::StdHashMap {
+        Some(types.peeled(*args.get(1)?))
+    } else {
+        None
+    };
+    let f_ty = sig.arguments[1];
+    let f_peeled = types.peeled(f_ty);
+
+    let mut matched: Option<(JsName, RetainCallAbi)> = None;
+    for block in &body.blocks {
+        let Terminator::Call(call) = &block.terminator else {
+            continue;
+        };
+        let Callee::Direct(callee_ref) = &call.callee else {
+            continue;
+        };
+        let Some(link_str) = interns.str(callee_ref.link_name) else {
+            continue;
+        };
+        let Some((callee_name, callee_item)) = table.get_key_value(link_str) else {
+            continue;
+        };
+        let (Some(callee_sig), Some(callee_interns)) =
+            (callee_item.jir.fn_signature(), callee_item.jir.interns())
+        else {
+            continue;
+        };
+        if let Some(call_abi) = match_retain_predicate_sig(
+            &callee_interns.types,
+            callee_sig,
+            f_peeled,
+            k_peeled,
+            v_peeled,
+        ) {
+            match &matched {
+                None => matched = Some((callee_name.clone(), call_abi)),
+                Some((prev, prev_abi)) if prev == callee_name && *prev_abi == call_abi => {}
+                Some(_) => return None,
+            }
+        }
+    }
+    let (call_mut, call_abi) = matched?;
+    let f_drop_glue =
+        if crate::lower::semantic_ops::drop::element_drop_is_trivially_nonthrowing_with_rcfree(
+            types,
+            interns,
+            f_ty,
+            committed_rcfree,
+        ) {
+            None
+        } else {
+            let glue = cx
+                .drop_glue
+                .get(&f_ty)
+                .or_else(|| cx.drop_glue.get(&f_peeled))?;
+            Some(JsName::from(glue.clone()))
+        };
+    Some(RetainPlan {
+        call_mut,
+        call_abi,
+        f_ty,
+        f_drop_glue,
+    })
+}
+
+fn retain_zst_ref(desc: &TypeDescriptor) -> Expr {
+    let align = desc.layout.align().unwrap_or(1).max(1);
+    crate::ptr::slot(jsast::null(), jsast::num(align as f64))
+}
+
+fn retain_drop_arg(val_expr: Expr, desc: &TypeDescriptor) -> Expr {
+    if desc.js.is_indirect {
+        val_expr
+    } else {
+        crate::ptr::slot(jsast::array(vec![val_expr]), jsast::num(0))
+    }
+}
+
+fn js_abort_stmt() -> Stmt {
+    jsast::expr_stmt(jsast::call(
+        jsast::member(jsast::id("__rt"), "js_abort"),
+        vec![jsast::string("panic in a destructor during cleanup")],
+    ))
+}
+
+fn wrap_cleanup_on_unwind(loop_stmts: Vec<Stmt>, cleanup_stmts: Vec<Stmt>) -> Vec<Stmt> {
+    if cleanup_stmts.is_empty() {
+        return loop_stmts;
+    }
+    let mut out = vec![Stmt::TryCatch {
+        body: loop_stmts,
+        binding: "$nme".to_owned(),
+        handler: vec![
+            Stmt::TryCatch {
+                body: cleanup_stmts.clone(),
+                binding: "$nme2".to_owned(),
+                handler: vec![js_abort_stmt()],
+            },
+            jsast::throw(jsast::id("$nme")),
+        ],
+    }];
+    out.extend(cleanup_stmts);
+    out
+}
+
+fn decode_scalar_bits(expr: Expr, bits: u8, signed: bool, is_bool: bool) -> Expr {
+    if is_bool {
+        jsast::binary(BinOp::StrictNe, expr, jsast::num(0))
+    } else if !signed {
+        expr
+    } else if bits == 32 {
+        jsast::binary(BinOp::BitOr, expr, jsast::num(0))
+    } else {
+        let shift = 32 - u32::from(bits);
+        jsast::binary(
+            BinOp::Shr,
+            jsast::binary(BinOp::Shl, expr, jsast::num(f64::from(shift))),
+            jsast::num(f64::from(shift)),
+        )
+    }
+}
+
+fn classify_tuple_elem_bits(types: &TypeTable, ty: TypeId) -> Option<(u8, bool, bool)> {
+    let desc = types.get(ty)?;
+    if !desc.layout.is_sized() || desc.layout.is_zst() || desc.layout.has_own_drop() {
+        return None;
+    }
+    match desc.kind {
+        TypeKind::Bool => Some((1, false, true)),
+        TypeKind::Char => Some((21, false, false)),
+        TypeKind::Integer { signed, width } => {
+            let bits = match width {
+                mires_object::jir::types::IntWidth::W8 => 8,
+                mires_object::jir::types::IntWidth::W16 => 16,
+                mires_object::jir::types::IntWidth::W32 => 32,
+                mires_object::jir::types::IntWidth::W64
+                | mires_object::jir::types::IntWidth::W128 => return None,
+            };
+            Some((bits, signed, false))
+        }
+        TypeKind::Float(_)
+        | TypeKind::Never
+        | TypeKind::Str
+        | TypeKind::Slice(_)
+        | TypeKind::Array { .. }
+        | TypeKind::Tuple(_)
+        | TypeKind::Reference { .. }
+        | TypeKind::RawPointer { .. }
+        | TypeKind::FnDef { .. }
+        | TypeKind::FnPtr { .. }
+        | TypeKind::Closure { .. }
+        | TypeKind::CoroutineClosure { .. }
+        | TypeKind::Coroutine(_)
+        | TypeKind::Dynamic { .. }
+        | TypeKind::Adt { .. }
+        | TypeKind::Foreign(_)
+        | TypeKind::Pattern(_)
+        | TypeKind::Opaque => None,
+    }
+}
+
+fn decode_retain_scalar_key(
+    types: &TypeTable,
+    k_desc: &TypeDescriptor,
+    k_outer_desc: &TypeDescriptor,
+    newtype_prop: Option<&str>,
+    raw_k: Expr,
+    key_is_bool: bool,
+    str_repr: StrWireRepr,
+) -> Option<Expr> {
+    let inner = match &k_desc.kind {
+        TypeKind::Bool => {
+            if key_is_bool {
+                jsast::binary(BinOp::StrictNe, raw_k, jsast::num(0))
+            } else {
+                raw_k
+            }
+        }
+        TypeKind::Char => raw_k,
+        TypeKind::Integer { width, .. } if width.bits() <= 64 => raw_k,
+        TypeKind::Reference {
+            pointee,
+            mutable: false,
+        } if !str_repr.is_fat() && types.get(*pointee).is_some_and(|p| p.kind == TypeKind::Str) => {
+            raw_k
+        }
+        TypeKind::Adt { .. }
+            if k_desc.boundary_kind() == BoundaryKind::JsString
+                && !k_desc.js.is_indirect
+                && !k_desc.layout.has_own_drop() =>
+        {
+            raw_k
+        }
+        TypeKind::Tuple(elems) if elems.len() == 2 => {
+            let (ab, asig, abool) = classify_tuple_elem_bits(types, elems[0])?;
+            let (bb, bsig, bbool) = classify_tuple_elem_bits(types, elems[1])?;
+            let total = ab + bb;
+            if total > 52 {
+                return None;
+            }
+            if total <= 32 {
+                let a_raw = jsast::binary(BinOp::UShr, raw_k.clone(), jsast::num(f64::from(bb)));
+                let b_mask = (1u32 << bb) - 1;
+                let b_raw = jsast::binary(BinOp::BitAnd, raw_k, jsast::num(f64::from(b_mask)));
+                jsast::array(vec![
+                    decode_scalar_bits(a_raw, ab, asig, abool),
+                    decode_scalar_bits(b_raw, bb, bsig, bbool),
+                ])
+            } else {
+                let mult = (1u64 << bb) as f64;
+                let a_raw = jsast::method_call(
+                    jsast::id("Math"),
+                    "floor",
+                    vec![jsast::binary(BinOp::Div, raw_k.clone(), jsast::num(mult))],
+                );
+                let b_raw = jsast::binary(BinOp::Rem, raw_k, jsast::num(mult));
+                jsast::array(vec![
+                    decode_scalar_bits(a_raw, ab, asig, abool),
+                    decode_scalar_bits(b_raw, bb, bsig, bbool),
+                ])
+            }
+        }
+        TypeKind::Integer { .. }
+        | TypeKind::Float(_)
+        | TypeKind::Never
+        | TypeKind::Str
+        | TypeKind::Slice(_)
+        | TypeKind::Array { .. }
+        | TypeKind::Tuple(_)
+        | TypeKind::Reference { .. }
+        | TypeKind::RawPointer { .. }
+        | TypeKind::FnDef { .. }
+        | TypeKind::FnPtr { .. }
+        | TypeKind::Closure { .. }
+        | TypeKind::CoroutineClosure { .. }
+        | TypeKind::Coroutine(_)
+        | TypeKind::Dynamic { .. }
+        | TypeKind::Adt { .. }
+        | TypeKind::Foreign(_)
+        | TypeKind::Pattern(_)
+        | TypeKind::Opaque => return None,
+    };
+    let owned = if let Some(prop) = newtype_prop {
+        jsast::object_of(vec![(prop, inner)])
+    } else {
+        inner
+    };
+    if k_outer_desc.js.is_indirect {
+        Some(owned)
+    } else {
+        Some(crate::ptr::slot(jsast::array(vec![owned]), jsast::num(0)))
+    }
+}
+
+fn emit_retain_predicate_call(
+    plan: &RetainPlan,
+    f_ref: Expr,
+    k_ref: Expr,
+    v_ref: Option<Expr>,
+) -> Expr {
+    let callee = jsast::id(plan.call_mut.as_str());
+    match (plan.call_abi, v_ref) {
+        (RetainCallAbi::Positional, Some(vr)) => jsast::call(callee, vec![f_ref, k_ref, vr]),
+        (RetainCallAbi::Positional, None) => jsast::call(callee, vec![f_ref, k_ref]),
+        (RetainCallAbi::Tuple, Some(vr)) => {
+            jsast::call(callee, vec![f_ref, jsast::array(vec![k_ref, vr])])
+        }
+        (RetainCallAbi::Tuple, None) => jsast::call(callee, vec![f_ref, jsast::array(vec![k_ref])]),
+    }
+}
+
+fn emit_drop_pair_stmts(
+    v_drop: Option<(&JsName, Expr)>,
+    k_drop: Option<(&JsName, Expr)>,
+) -> Vec<Stmt> {
+    match (v_drop, k_drop) {
+        (None, None) => Vec::new(),
+        (Some((vg, va)), None) => {
+            vec![jsast::expr_stmt(jsast::call(
+                jsast::id(vg.as_str()),
+                vec![va],
+            ))]
+        }
+        (None, Some((kg, ka))) => {
+            vec![jsast::expr_stmt(jsast::call(
+                jsast::id(kg.as_str()),
+                vec![ka],
+            ))]
+        }
+        (Some((vg, va)), Some((kg, ka))) => wrap_cleanup_on_unwind(
+            vec![jsast::expr_stmt(jsast::call(
+                jsast::id(vg.as_str()),
+                vec![va],
+            ))],
+            vec![jsast::expr_stmt(jsast::call(
+                jsast::id(kg.as_str()),
+                vec![ka],
+            ))],
+        ),
+    }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "retain native body emitter threads collection metadata, drop glues, storage, and retain plan"
+)]
+fn emit_retain_native_body(
+    item: &LinkItem,
+    table: &BTreeMap<JsName, LinkItem>,
+    interns: &Interns,
+    kind: NativeCollectionKind,
+    map_ty: TypeId,
+    element_glue: Option<&JsName>,
+    key_drop_glue: Option<&JsName>,
+    storage: MapStorage,
+    map_cfg: MapLowerConfig,
+    proofs: &MapProofs,
+    cx: &ReprCx<'_>,
+    committed_rcfree: &BTreeSet<TypeId>,
+) -> Result<NativeBody, String> {
+    let plan = resolve_retain_plan(item, table, kind, map_ty, cx, committed_rcfree)
+        .ok_or_else(|| "legality.unsupported-retain cannot resolve retain predicate".to_owned())?;
+    let types = &interns.types;
+    let map_desc = types
+        .get(map_ty)
+        .ok_or_else(|| "legality.missing-type missing map descriptor".to_owned())?;
+    let TypeKind::Adt { args, .. } = &map_desc.kind else {
+        return Err("legality.unsupported-retain non-ADT map".to_owned());
+    };
+    let raw_k_ty = *args
+        .first()
+        .ok_or_else(|| "legality.missing-type missing key type".to_owned())?;
+    let k_outer_desc = types
+        .get(raw_k_ty)
+        .ok_or_else(|| "legality.missing-type missing outer key descriptor".to_owned())?;
+    let (k_desc, newtype_prop) = match proofs
+        .newtype_key
+        .as_ref()
+        .filter(|nt| nt.outer_ty == raw_k_ty)
+    {
+        Some(nt) => (
+            types
+                .get(nt.inner_ty)
+                .ok_or_else(|| "legality.missing-type missing inner key descriptor".to_owned())?,
+            nt.wrapper_prop.as_deref(),
+        ),
+        None => (k_outer_desc, None),
+    };
+    let v_desc = if kind == NativeCollectionKind::StdHashMap {
+        let raw_v_ty = *args
+            .get(1)
+            .ok_or_else(|| "legality.missing-type missing val type".to_owned())?;
+        Some(
+            types
+                .get(types.peeled(raw_v_ty))
+                .ok_or_else(|| "legality.missing-type missing val descriptor".to_owned())?,
+        )
+    } else {
+        None
+    };
+    let f_desc = types
+        .get(types.peeled(plan.f_ty))
+        .ok_or_else(|| "legality.missing-type missing closure descriptor".to_owned())?;
+    let recv_expr = if map_desc.js.is_indirect {
+        jsast::id("$native0")
+    } else {
+        crate::ptr::slot_element(jsast::id("$native0"))
+    };
+
+    let mut prelude = vec![jsast::const_("$nm", recv_expr)];
+    let f_ref = if f_desc.layout.is_zst() {
+        retain_zst_ref(f_desc)
+    } else if f_desc.js.is_indirect {
+        jsast::id("$native1")
+    } else {
+        prelude.push(jsast::const_(
+            "$nfb",
+            jsast::array(vec![jsast::id("$native1")]),
+        ));
+        prelude.push(jsast::const_(
+            "$nf",
+            crate::ptr::slot(jsast::id("$nfb"), jsast::num(0)),
+        ));
+        jsast::id("$nf")
+    };
+    let f_cleanup = match &plan.f_drop_glue {
+        Some(f_glue) => vec![jsast::expr_stmt(jsast::call(
+            jsast::id(f_glue.as_str()),
+            vec![f_ref.clone()],
+        ))],
+        None => Vec::new(),
+    };
+    let loop_stmts = match storage {
+        MapStorage::JsMap { values, .. } => emit_retain_js_map(
+            types,
+            kind,
+            values,
+            map_cfg,
+            k_desc,
+            k_outer_desc,
+            newtype_prop,
+            v_desc,
+            element_glue,
+            key_drop_glue,
+            &plan,
+            f_ref,
+        )?,
+        MapStorage::Tier1(layout) => emit_retain_tier1(
+            types,
+            layout,
+            map_cfg.str_repr,
+            k_desc,
+            k_outer_desc,
+            newtype_prop,
+            v_desc,
+            element_glue,
+            &plan,
+            f_ref,
+        )?,
+        MapStorage::Tier1I64 { val, signed } => emit_retain_tier1_i64(
+            types,
+            val,
+            signed,
+            k_desc,
+            k_outer_desc,
+            newtype_prop,
+            v_desc,
+            element_glue,
+            &plan,
+            f_ref,
+        )?,
+        MapStorage::NestedStrMap { values, .. } => emit_retain_nested_str(
+            types,
+            kind,
+            values,
+            map_cfg,
+            k_desc,
+            v_desc,
+            element_glue,
+            &plan,
+            f_ref,
+        )?,
+    };
+    prelude.extend(wrap_cleanup_on_unwind(loop_stmts, f_cleanup));
+    prelude.push(jsast::ret_void());
+    Ok(NativeBody {
+        parameters: vec!["$native0".to_owned(), "$native1".to_owned()],
+        statements: prelude,
+    })
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Tier-2 JsMap/JsSet retain loop needs key/val descriptors, drop glues, and retain plan"
+)]
+fn emit_retain_js_map(
+    types: &TypeTable,
+    kind: NativeCollectionKind,
+    values: JsMapValueMode,
+    map_cfg: MapLowerConfig,
+    k_desc: &TypeDescriptor,
+    k_outer_desc: &TypeDescriptor,
+    newtype_prop: Option<&str>,
+    v_desc: Option<&TypeDescriptor>,
+    element_glue: Option<&JsName>,
+    key_drop_glue: Option<&JsName>,
+    plan: &RetainPlan,
+    f_ref: Expr,
+) -> Result<Vec<Stmt>, String> {
+    let nm = jsast::id("$nm");
+    if kind == NativeCollectionKind::StdHashSet {
+        let mut body = vec![
+            jsast::const_("$ns", jsast::method_call(jsast::id("$nit"), "next", vec![])),
+            jsast::if_(
+                jsast::member(jsast::id("$ns"), "done"),
+                vec![Stmt::Break(None)],
+            ),
+            jsast::const_("$rk", jsast::member(jsast::id("$ns"), "value")),
+        ];
+        let k_ref = decode_retain_scalar_key(
+            types,
+            k_desc,
+            k_outer_desc,
+            newtype_prop,
+            jsast::id("$rk"),
+            false,
+            map_cfg.str_repr,
+        )
+        .ok_or_else(|| "legality.unsupported-retain non-reconstructible set key".to_owned())?;
+        let call_expr = emit_retain_predicate_call(plan, f_ref, k_ref, None);
+        body.push(jsast::if_(
+            jsast::unary(jsast::UnOp::Not, call_expr),
+            vec![jsast::expr_stmt(jsast::method_call(
+                nm.clone(),
+                "delete",
+                vec![jsast::id("$rk")],
+            ))],
+        ));
+        return Ok(vec![
+            jsast::const_("$nit", jsast::method_call(nm, "values", vec![])),
+            jsast::while_(jsast::boolean(true), body),
+        ]);
+    }
+    let v_desc = v_desc.ok_or_else(|| "legality.missing-type missing map value desc".to_owned())?;
+    if values.is_unboxed() && !v_desc.layout.is_zst() && !v_desc.js.is_indirect {
+        return Err("legality.unsupported-retain unboxed direct value in retain".to_owned());
+    }
+    let preserve = map_cfg.preserve_key;
+    let mut body = vec![
+        jsast::const_("$ns", jsast::method_call(jsast::id("$nit"), "next", vec![])),
+        jsast::if_(
+            jsast::member(jsast::id("$ns"), "done"),
+            vec![Stmt::Break(None)],
+        ),
+        jsast::const_("$np", jsast::member(jsast::id("$ns"), "value")),
+        jsast::const_("$rk", jsast::index(jsast::id("$np"), jsast::num(0))),
+        jsast::const_("$rv", jsast::index(jsast::id("$np"), jsast::num(1))),
+    ];
+    let k_ref = if preserve {
+        let orig_k = jsast::index(jsast::id("$rv"), jsast::num(1));
+        if k_outer_desc.js.is_indirect {
+            orig_k
+        } else {
+            crate::ptr::slot(jsast::array(vec![orig_k]), jsast::num(0))
+        }
+    } else {
+        decode_retain_scalar_key(
+            types,
+            k_desc,
+            k_outer_desc,
+            newtype_prop,
+            jsast::id("$rk"),
+            false,
+            map_cfg.str_repr,
+        )
+        .ok_or_else(|| "legality.unsupported-retain non-reconstructible map key".to_owned())?
+    };
+    let v_ref = if v_desc.layout.is_zst() {
+        retain_zst_ref(v_desc)
+    } else if v_desc.js.is_indirect {
+        if preserve {
+            jsast::index(jsast::id("$rv"), jsast::num(0))
+        } else {
+            jsast::id("$rv")
+        }
+    } else {
+        crate::ptr::slot(jsast::id("$rv"), jsast::num(0))
+    };
+    let call_expr = emit_retain_predicate_call(plan, f_ref, k_ref, Some(v_ref));
+    let mut remove_stmts = vec![jsast::expr_stmt(jsast::method_call(
+        nm.clone(),
+        "delete",
+        vec![jsast::id("$rk")],
+    ))];
+    let v_drop = element_glue.map(|g| {
+        let arg = if v_desc.js.is_indirect {
+            if preserve {
+                jsast::index(jsast::id("$rv"), jsast::num(0))
+            } else {
+                jsast::id("$rv")
+            }
+        } else {
+            crate::ptr::slot(jsast::id("$rv"), jsast::num(0))
+        };
+        (g, arg)
+    });
+    let k_drop = if preserve {
+        key_drop_glue.map(|g| {
+            (
+                g,
+                retain_drop_arg(jsast::index(jsast::id("$rv"), jsast::num(1)), k_outer_desc),
+            )
+        })
+    } else {
+        None
+    };
+    remove_stmts.extend(emit_drop_pair_stmts(v_drop, k_drop));
+    body.push(jsast::if_(
+        jsast::unary(jsast::UnOp::Not, call_expr),
+        remove_stmts,
+    ));
+    Ok(vec![
+        jsast::const_("$nit", jsast::method_call(nm, "entries", vec![])),
+        jsast::while_(jsast::boolean(true), body),
+    ])
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Tier-1 flat TypedArray retain loop needs layout, key/val descriptors, drop glue, and retain plan"
+)]
+fn emit_retain_tier1(
+    types: &TypeTable,
+    layout: Tier1Layout,
+    str_repr: StrWireRepr,
+    k_desc: &TypeDescriptor,
+    k_outer_desc: &TypeDescriptor,
+    newtype_prop: Option<&str>,
+    v_desc: Option<&TypeDescriptor>,
+    element_glue: Option<&JsName>,
+    plan: &RetainPlan,
+    f_ref: Expr,
+) -> Result<Vec<Stmt>, String> {
+    let nm = jsast::id("$nm");
+    let nc = jsast::id("$nc");
+    let ni = jsast::id("$ni");
+    let k_ref = decode_retain_scalar_key(
+        types,
+        k_desc,
+        k_outer_desc,
+        newtype_prop,
+        jsast::index(jsast::member(nm.clone(), "k"), ni.clone()),
+        layout.key_is_bool,
+        str_repr,
+    )
+    .ok_or_else(|| "legality.unsupported-retain non-reconstructible tier1 key".to_owned())?;
+    let v_ref = v_desc.map(|vd| {
+        if vd.layout.is_zst() {
+            retain_zst_ref(vd)
+        } else if vd.js.is_indirect {
+            jsast::index(jsast::member(nm.clone(), "v"), ni.clone())
+        } else {
+            crate::ptr::slot(jsast::member(nm.clone(), "v"), ni.clone())
+        }
+    });
+    let call_expr = emit_retain_predicate_call(plan, f_ref, k_ref, v_ref);
+    let mut del_stmts = Vec::new();
+    let v_drop_arg = if let (Some(g), Some(vd)) = (element_glue, v_desc) {
+        del_stmts.push(jsast::const_(
+            "$dv",
+            jsast::index(jsast::member(nm.clone(), "v"), ni.clone()),
+        ));
+        Some((g, retain_drop_arg(jsast::id("$dv"), vd)))
+    } else {
+        None
+    };
+    del_stmts.push(jsast::assign_stmt(
+        jsast::AssignTarget::index(nc.clone(), ni.clone()),
+        jsast::num(1),
+    ));
+    del_stmts.push(jsast::expr_stmt(jsast::compound_assign(
+        CompoundOp::Sub,
+        jsast::AssignTarget::member(nm.clone(), "size"),
+        jsast::num(1),
+    )));
+    del_stmts.push(jsast::expr_stmt(jsast::compound_assign(
+        CompoundOp::Add,
+        jsast::AssignTarget::member(nm.clone(), "tomb"),
+        jsast::num(1),
+    )));
+    if layout.val.is_js_array() {
+        del_stmts.push(jsast::assign_stmt(
+            jsast::AssignTarget::index(jsast::member(nm.clone(), "v"), ni.clone()),
+            jsast::undefined(),
+        ));
+    }
+    del_stmts.extend(emit_drop_pair_stmts(v_drop_arg, None));
+    Ok(vec![
+        jsast::const_("$nc", jsast::member(nm, "c")),
+        jsast::let_("$ni", jsast::num(0)),
+        jsast::while_(
+            jsast::binary(BinOp::Lt, ni.clone(), jsast::member(nc.clone(), "length")),
+            vec![
+                jsast::if_(
+                    jsast::binary(BinOp::Ge, jsast::index(nc, ni), jsast::num(128)),
+                    vec![jsast::if_(
+                        jsast::unary(jsast::UnOp::Not, call_expr),
+                        del_stmts,
+                    )],
+                ),
+                jsast::expr_stmt(jsast::compound_assign(
+                    CompoundOp::Add,
+                    jsast::AssignTarget::ident("$ni"),
+                    jsast::num(1),
+                )),
+            ],
+        ),
+    ])
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Tier1I64 retain loop handles both 64-bit integers and 2-column IntPair64 keys"
+)]
+fn emit_retain_tier1_i64(
+    types: &TypeTable,
+    val: map::Tier1ValKind,
+    signed: bool,
+    k_desc: &TypeDescriptor,
+    k_outer_desc: &TypeDescriptor,
+    newtype_prop: Option<&str>,
+    v_desc: Option<&TypeDescriptor>,
+    element_glue: Option<&JsName>,
+    plan: &RetainPlan,
+    f_ref: Expr,
+) -> Result<Vec<Stmt>, String> {
+    let nm = jsast::id("$nm");
+    let nc = jsast::id("$nc");
+    let ni = jsast::id("$ni");
+    let lo_expr = jsast::index(jsast::member(nm.clone(), "kl"), ni.clone());
+    let hi_expr = jsast::index(jsast::member(nm.clone(), "kh"), ni.clone());
+    let inner_k = match &k_desc.kind {
+        TypeKind::Tuple(elems) if elems.len() == 2 => {
+            let (ab, asig, abool) = classify_tuple_elem_bits(types, elems[0])
+                .ok_or_else(|| "legality.unsupported-retain invalid IntPair64 elem 0".to_owned())?;
+            let (bb, bsig, bbool) = classify_tuple_elem_bits(types, elems[1])
+                .ok_or_else(|| "legality.unsupported-retain invalid IntPair64 elem 1".to_owned())?;
+            jsast::array(vec![
+                decode_scalar_bits(lo_expr, ab, asig, abool),
+                decode_scalar_bits(hi_expr, bb, bsig, bbool),
+            ])
+        }
+        TypeKind::Integer {
+            width: mires_object::jir::types::IntWidth::W64,
+            ..
+        } => {
+            let combined = jsast::binary(
+                BinOp::BitOr,
+                jsast::binary(
+                    BinOp::Shl,
+                    jsast::call(jsast::id("BigInt"), vec![hi_expr]),
+                    Expr::BigInt("32".to_owned()),
+                ),
+                jsast::call(jsast::id("BigInt"), vec![lo_expr]),
+            );
+            if signed {
+                jsast::method_call(
+                    jsast::id("BigInt"),
+                    "asIntN",
+                    vec![jsast::num(64), combined],
+                )
+            } else {
+                combined
+            }
+        }
+        TypeKind::Bool
+        | TypeKind::Char
+        | TypeKind::Integer { .. }
+        | TypeKind::Float(_)
+        | TypeKind::Never
+        | TypeKind::Str
+        | TypeKind::Slice(_)
+        | TypeKind::Array { .. }
+        | TypeKind::Tuple(_)
+        | TypeKind::Reference { .. }
+        | TypeKind::RawPointer { .. }
+        | TypeKind::FnDef { .. }
+        | TypeKind::FnPtr { .. }
+        | TypeKind::Closure { .. }
+        | TypeKind::CoroutineClosure { .. }
+        | TypeKind::Coroutine(_)
+        | TypeKind::Dynamic { .. }
+        | TypeKind::Adt { .. }
+        | TypeKind::Foreign(_)
+        | TypeKind::Pattern(_)
+        | TypeKind::Opaque => {
+            return Err("legality.unsupported-retain invalid Tier1I64 key".to_owned());
+        }
+    };
+    let owned_k = if let Some(prop) = newtype_prop {
+        jsast::object_of(vec![(prop, inner_k)])
+    } else {
+        inner_k
+    };
+    let k_ref = if k_outer_desc.js.is_indirect {
+        owned_k
+    } else {
+        crate::ptr::slot(jsast::array(vec![owned_k]), jsast::num(0))
+    };
+    let v_ref = v_desc.map(|vd| {
+        if vd.layout.is_zst() {
+            retain_zst_ref(vd)
+        } else if vd.js.is_indirect {
+            jsast::index(jsast::member(nm.clone(), "v"), ni.clone())
+        } else {
+            crate::ptr::slot(jsast::member(nm.clone(), "v"), ni.clone())
+        }
+    });
+    let call_expr = emit_retain_predicate_call(plan, f_ref, k_ref, v_ref);
+    let mut del_stmts = Vec::new();
+    let v_drop_arg = if let (Some(g), Some(vd)) = (element_glue, v_desc) {
+        del_stmts.push(jsast::const_(
+            "$dv",
+            jsast::index(jsast::member(nm.clone(), "v"), ni.clone()),
+        ));
+        Some((g, retain_drop_arg(jsast::id("$dv"), vd)))
+    } else {
+        None
+    };
+    del_stmts.push(jsast::assign_stmt(
+        jsast::AssignTarget::index(nc.clone(), ni.clone()),
+        jsast::num(1),
+    ));
+    del_stmts.push(jsast::expr_stmt(jsast::compound_assign(
+        CompoundOp::Sub,
+        jsast::AssignTarget::member(nm.clone(), "size"),
+        jsast::num(1),
+    )));
+    del_stmts.push(jsast::expr_stmt(jsast::compound_assign(
+        CompoundOp::Add,
+        jsast::AssignTarget::member(nm.clone(), "tomb"),
+        jsast::num(1),
+    )));
+    if val.is_js_array() {
+        del_stmts.push(jsast::assign_stmt(
+            jsast::AssignTarget::index(jsast::member(nm.clone(), "v"), ni.clone()),
+            jsast::undefined(),
+        ));
+    }
+    del_stmts.extend(emit_drop_pair_stmts(v_drop_arg, None));
+    Ok(vec![
+        jsast::const_("$nc", jsast::member(nm, "c")),
+        jsast::let_("$ni", jsast::num(0)),
+        jsast::while_(
+            jsast::binary(BinOp::Lt, ni.clone(), jsast::member(nc.clone(), "length")),
+            vec![
+                jsast::if_(
+                    jsast::binary(BinOp::Ge, jsast::index(nc, ni), jsast::num(128)),
+                    vec![jsast::if_(
+                        jsast::unary(jsast::UnOp::Not, call_expr),
+                        del_stmts,
+                    )],
+                ),
+                jsast::expr_stmt(jsast::compound_assign(
+                    CompoundOp::Add,
+                    jsast::AssignTarget::ident("$ni"),
+                    jsast::num(1),
+                )),
+            ],
+        ),
+    ])
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "NestedStrMap retain loop handles (&str, &str) 2-level maps and sets"
+)]
+fn emit_retain_nested_str(
+    types: &TypeTable,
+    kind: NativeCollectionKind,
+    values: JsMapValueMode,
+    map_cfg: MapLowerConfig,
+    k_desc: &TypeDescriptor,
+    v_desc: Option<&TypeDescriptor>,
+    element_glue: Option<&JsName>,
+    plan: &RetainPlan,
+    f_ref: Expr,
+) -> Result<Vec<Stmt>, String> {
+    if map_cfg.preserve_key || map_cfg.str_repr.is_fat() {
+        return Err("legality.unsupported-retain nested string pair with owned/fat key".to_owned());
+    }
+    let TypeKind::Tuple(elems) = &k_desc.kind else {
+        return Err("legality.unsupported-retain non-tuple nested str key".to_owned());
+    };
+    let both_str_ref = elems.len() == 2
+        && elems.iter().all(|&e| {
+            types.get(e).is_some_and(|d| {
+                matches!(
+                    d.kind,
+                    TypeKind::Reference {
+                        pointee,
+                        mutable: false,
+                    } if types.get(pointee).is_some_and(|p| p.kind == TypeKind::Str)
+                )
+            })
+        });
+    if !both_str_ref {
+        return Err("legality.unsupported-retain nested String key cannot reconstruct".to_owned());
+    }
+    let nm = jsast::id("$nm");
+    let k_ref = jsast::array(vec![jsast::id("$k0"), jsast::id("$k1")]);
+    let (inner_iter_method, inner_step_stmts, v_ref, v_drop) =
+        if kind == NativeCollectionKind::StdHashSet {
+            (
+                "values",
+                vec![jsast::const_(
+                    "$k1",
+                    jsast::member(jsast::id("$ns1"), "value"),
+                )],
+                None,
+                None,
+            )
+        } else {
+            let vd = v_desc.ok_or_else(|| "legality.missing-type missing val desc".to_owned())?;
+            if values.is_unboxed() && !vd.layout.is_zst() && !vd.js.is_indirect {
+                return Err("legality.unsupported-retain unboxed nested str val".to_owned());
+            }
+            let vr = if vd.layout.is_zst() {
+                retain_zst_ref(vd)
+            } else if vd.js.is_indirect {
+                jsast::id("$rv")
+            } else {
+                crate::ptr::slot(jsast::id("$rv"), jsast::num(0))
+            };
+            let vdrop = element_glue.map(|g| {
+                let arg = if vd.js.is_indirect {
+                    jsast::id("$rv")
+                } else {
+                    crate::ptr::slot(jsast::id("$rv"), jsast::num(0))
+                };
+                (g, arg)
+            });
+            (
+                "entries",
+                vec![
+                    jsast::const_("$np1", jsast::member(jsast::id("$ns1"), "value")),
+                    jsast::const_("$k1", jsast::index(jsast::id("$np1"), jsast::num(0))),
+                    jsast::const_("$rv", jsast::index(jsast::id("$np1"), jsast::num(1))),
+                ],
+                Some(vr),
+                vdrop,
+            )
+        };
+    let call_expr = emit_retain_predicate_call(plan, f_ref, k_ref, v_ref);
+    let mut del_stmts = vec![
+        jsast::expr_stmt(jsast::method_call(
+            jsast::id("$im"),
+            "delete",
+            vec![jsast::id("$k1")],
+        )),
+        jsast::expr_stmt(jsast::compound_assign(
+            CompoundOp::Sub,
+            jsast::AssignTarget::member(nm.clone(), "size"),
+            jsast::num(1),
+        )),
+    ];
+    del_stmts.extend(emit_drop_pair_stmts(v_drop, None));
+    let mut inner_body = vec![
+        jsast::const_(
+            "$ns1",
+            jsast::method_call(jsast::id("$nit1"), "next", vec![]),
+        ),
+        jsast::if_(
+            jsast::member(jsast::id("$ns1"), "done"),
+            vec![Stmt::Break(None)],
+        ),
+    ];
+    inner_body.extend(inner_step_stmts);
+    inner_body.push(jsast::if_(
+        jsast::unary(jsast::UnOp::Not, call_expr),
+        del_stmts,
+    ));
+    Ok(vec![
+        jsast::const_(
+            "$nit0",
+            jsast::method_call(jsast::member(nm.clone(), "m"), "entries", vec![]),
+        ),
+        jsast::while_(
+            jsast::boolean(true),
+            vec![
+                jsast::const_(
+                    "$ns0",
+                    jsast::method_call(jsast::id("$nit0"), "next", vec![]),
+                ),
+                jsast::if_(
+                    jsast::member(jsast::id("$ns0"), "done"),
+                    vec![Stmt::Break(None)],
+                ),
+                jsast::const_("$np0", jsast::member(jsast::id("$ns0"), "value")),
+                jsast::const_("$k0", jsast::index(jsast::id("$np0"), jsast::num(0))),
+                jsast::const_("$im", jsast::index(jsast::id("$np0"), jsast::num(1))),
+                jsast::const_(
+                    "$nit1",
+                    jsast::method_call(jsast::id("$im"), inner_iter_method, vec![]),
+                ),
+                jsast::while_(jsast::boolean(true), inner_body),
+                jsast::if_(
+                    jsast::binary(
+                        BinOp::StrictEq,
+                        jsast::member(jsast::id("$im"), "size"),
+                        jsast::num(0),
+                    ),
+                    vec![jsast::expr_stmt(jsast::method_call(
+                        jsast::member(nm, "m"),
+                        "delete",
+                        vec![jsast::id("$k0")],
+                    ))],
+                ),
+            ],
+        ),
+    ])
+}
+
+fn rc_str_extract_expr(
+    types: &TypeTable,
+    interns: &Interns,
+    k_desc: &TypeDescriptor,
+    arg: Expr,
+    is_ref_lookup: bool,
+) -> Option<(Option<Stmt>, Expr)> {
+    let base = if is_ref_lookup && !k_desc.js.is_indirect {
+        crate::ptr::slot_element(arg)
+    } else if k_desc.js.is_indirect {
+        let fields = types.struct_fields(k_desc.id)?;
+        let fname = if fields.is_empty() {
+            "ptr".to_owned()
+        } else {
+            let mut real = fields.iter().filter(|f| !types.is_zst(f.ty));
+            let first = real.next()?;
+            if real.next().is_some() {
+                return None;
+            }
+            match first.key {
+                FieldKey::Name(id) => interns.str(id)?.to_owned(),
+                FieldKey::Index(i) => format!("_{i}"),
+                FieldKey::Transparent => return None,
+            }
+        };
+        jsast::member(arg, fname)
+    } else {
+        arg
+    };
+    let setup = jsast::const_("$nmr", base);
+    let r = jsast::id("$nmr");
+    let expr = jsast::cond(
+        jsast::binary(
+            BinOp::StrictEq,
+            jsast::unary(jsast::UnOp::TypeOf, r.clone()),
+            jsast::string("string"),
+        ),
+        r.clone(),
+        jsast::member(jsast::member(r, "$p"), "$v"),
+    );
+    Some((Some(setup), expr))
+}
+
+fn extract_option_none_some_layout(
+    types: &TypeTable,
+    interns: &Interns,
+    opt_ty: TypeId,
+) -> Result<(u32, u32, String), String> {
+    let opt_desc = types
+        .get(types.peeled(opt_ty))
+        .ok_or_else(|| "legality.missing-type missing Option desc".to_owned())?;
+    let TypeKind::Adt {
+        kind: AdtKind::Enum { variants, .. },
+        ..
+    } = &opt_desc.kind
+    else {
+        return Err("legality.unsupported-key-drop return not Option".to_owned());
+    };
+    let (mut none_idx, mut some_info) = (None, None);
+    for (idx, v) in variants.iter().enumerate() {
+        match v.fields.as_slice() {
+            [] => none_idx = Some(idx as u32),
+            [f] => {
+                let fname = match f.key {
+                    FieldKey::Name(id) => interns
+                        .str(id)
+                        .ok_or_else(|| "legality.missing-type field name".to_owned())?
+                        .to_owned(),
+                    FieldKey::Index(i) => format!("_{i}"),
+                    FieldKey::Transparent => {
+                        return Err("legality.unsupported-key-drop transparent".to_owned())
+                    }
+                };
+                some_info = Some((idx as u32, fname));
+            }
+            _ => return Err("legality.unsupported-key-drop option shape".to_owned()),
+        }
+    }
+    let (Some(none_idx), Some((some_idx, some_field))) = (none_idx, some_info) else {
+        return Err("legality.unsupported-key-drop option variants".to_owned());
+    };
+    Ok((none_idx, some_idx, some_field))
+}
+
+fn emit_key_drop_insert(
+    lcx: &LowerCx<'_>,
+    recv_expr: Expr,
+    k_desc: &TypeDescriptor,
+    v_desc: &TypeDescriptor,
+    key_drop_glue: &JsName,
+) -> Result<NativeBody, String> {
+    if lcx.sig.arguments.len() != 3 || lcx.sig.abi.parameters != 3 {
+        return Err("legality.unsupported-key-drop insert arity mismatch".to_owned());
+    }
+    let types = lcx.table;
+    let (setup, key_expr) =
+        rc_str_extract_expr(types, lcx.interns, k_desc, jsast::id("$native1"), false)
+            .ok_or_else(|| "legality.unsupported-key-drop Rc<str> extract".to_owned())?;
+    let (none_idx, some_idx, some_field) =
+        extract_option_none_some_layout(types, lcx.interns, lcx.sig.result)?;
+    let none_e =
+        crate::lower::js::value::enum_value(types, lcx.interns, lcx.sig.result, none_idx, vec![])
+            .ok_or_else(|| "legality.unsupported-key-drop none_value".to_owned())?;
+    let insert_val = if v_desc.layout.is_zst() {
+        jsast::num(0)
+    } else {
+        jsast::id("$native2")
+    };
+    let mut stmts = vec![jsast::const_("$nm", recv_expr)];
+    if let Some(s) = setup {
+        stmts.push(s);
+    }
+    stmts.push(jsast::const_("$nmk", key_expr));
+    stmts.push(jsast::const_(
+        "$nmp",
+        jsast::method_call(jsast::id("$nm"), "get", vec![jsast::id("$nmk")]),
+    ));
+    stmts.push(jsast::if_(
+        jsast::binary(BinOp::StrictEq, jsast::id("$nmp"), jsast::undefined()),
+        vec![
+            jsast::expr_stmt(jsast::method_call(
+                jsast::id("$nm"),
+                "set",
+                vec![
+                    jsast::id("$nmk"),
+                    jsast::array(vec![insert_val.clone(), jsast::id("$native1")]),
+                ],
+            )),
+            jsast::ret(none_e),
+        ],
+    ));
+    let old_payload = if v_desc.layout.is_zst() {
+        jsast::undefined()
+    } else {
+        stmts.push(jsast::const_(
+            "$nmo",
+            jsast::index(jsast::id("$nmp"), jsast::num(0)),
+        ));
+        stmts.push(jsast::assign_stmt(
+            jsast::AssignTarget::index(jsast::id("$nmp"), jsast::num(0)),
+            insert_val,
+        ));
+        jsast::id("$nmo")
+    };
+    // Rust `HashMap::insert` preserves the existing stored key and drops the new key.
+    stmts.push(jsast::expr_stmt(jsast::call(
+        jsast::id(key_drop_glue.as_str()),
+        vec![retain_drop_arg(jsast::id("$native1"), k_desc)],
+    )));
+    let some_e = crate::lower::js::value::enum_value(
+        types,
+        lcx.interns,
+        lcx.sig.result,
+        some_idx,
+        vec![(some_field, old_payload)],
+    )
+    .ok_or_else(|| "legality.unsupported-key-drop some_value".to_owned())?;
+    stmts.push(jsast::ret(some_e));
+    Ok(NativeBody {
+        parameters: vec![
+            "$native0".to_owned(),
+            "$native1".to_owned(),
+            "$native2".to_owned(),
+        ],
+        statements: stmts,
+    })
+}
+
+fn emit_key_drop_remove(
+    lcx: &LowerCx<'_>,
+    recv_expr: Expr,
+    k_desc: &TypeDescriptor,
+    v_desc: &TypeDescriptor,
+    key_drop_glue: &JsName,
+) -> Result<NativeBody, String> {
+    if lcx.sig.arguments.len() != 2 || lcx.sig.abi.parameters != 2 {
+        return Err("legality.unsupported-key-drop remove arity mismatch".to_owned());
+    }
+    let types = lcx.table;
+    let arg1_desc = types
+        .get(types.peeled(lcx.sig.arguments[1]))
+        .ok_or_else(|| "legality.missing-type missing remove arg1".to_owned())?;
+    let TypeKind::Reference {
+        pointee,
+        mutable: false,
+    } = arg1_desc.kind
+    else {
+        return Err("legality.unsupported-key-drop remove arg1 not &Q".to_owned());
+    };
+    let q_ty = types.peeled(pointee);
+    let q_desc = types
+        .get(q_ty)
+        .ok_or_else(|| "legality.missing-type missing Q desc".to_owned())?;
+    let (setup, key_expr) = if q_desc.kind == TypeKind::Str {
+        (None, jsast::id("$native1"))
+    } else if q_ty == k_desc.id {
+        rc_str_extract_expr(types, lcx.interns, k_desc, jsast::id("$native1"), true)
+            .ok_or_else(|| "legality.unsupported-key-drop Rc<str> lookup".to_owned())?
+    } else {
+        return Err("legality.unsupported-key-drop unsupported remove Q".to_owned());
+    };
+    let (none_idx, some_idx, some_field) =
+        extract_option_none_some_layout(types, lcx.interns, lcx.sig.result)?;
+    let none_e =
+        crate::lower::js::value::enum_value(types, lcx.interns, lcx.sig.result, none_idx, vec![])
+            .ok_or_else(|| "legality.unsupported-key-drop none_value".to_owned())?;
+    let payload = if v_desc.layout.is_zst() {
+        jsast::undefined()
+    } else {
+        jsast::index(jsast::id("$nmp"), jsast::num(0))
+    };
+    let some_e = crate::lower::js::value::enum_value(
+        types,
+        lcx.interns,
+        lcx.sig.result,
+        some_idx,
+        vec![(some_field, payload)],
+    )
+    .ok_or_else(|| "legality.unsupported-key-drop some_value".to_owned())?;
+    let mut stmts = vec![jsast::const_("$nm", recv_expr)];
+    if let Some(s) = setup {
+        stmts.push(s);
+    }
+    stmts.push(jsast::const_("$nmk", key_expr));
+    stmts.push(jsast::const_(
+        "$nmp",
+        jsast::method_call(jsast::id("$nm"), "get", vec![jsast::id("$nmk")]),
+    ));
+    stmts.push(jsast::if_(
+        jsast::binary(BinOp::StrictEq, jsast::id("$nmp"), jsast::undefined()),
+        vec![jsast::ret(none_e)],
+    ));
+    stmts.push(jsast::expr_stmt(jsast::method_call(
+        jsast::id("$nm"),
+        "delete",
+        vec![jsast::id("$nmk")],
+    )));
+    stmts.push(jsast::expr_stmt(jsast::call(
+        jsast::id(key_drop_glue.as_str()),
+        vec![retain_drop_arg(
+            jsast::index(jsast::id("$nmp"), jsast::num(1)),
+            k_desc,
+        )],
+    )));
+    stmts.push(jsast::ret(some_e));
+    Ok(NativeBody {
+        parameters: vec!["$native0".to_owned(), "$native1".to_owned()],
+        statements: stmts,
+    })
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "emits key-dropping Tier-2 JsMap override bodies for non-rcfree Rc<str>/Arc<str> keys"
+)]
+#[expect(
+    clippy::too_many_lines,
+    reason = "dispatches all collection key-drop override operations across JsMap/Tier1 storage modes"
+)]
+fn try_emit_key_drop_override_body(
+    lcx: &LowerCx<'_>,
+    kind: NativeCollectionKind,
+    op: CollectionItemOp,
+    map_ty: TypeId,
+    storage: MapStorage,
+    map_cfg: MapLowerConfig,
+    element_glue: Option<&JsName>,
+    key_drop_glue: &JsName,
+) -> Result<Option<NativeBody>, String> {
+    if kind != NativeCollectionKind::StdHashMap || map_cfg.str_repr.is_fat() {
+        return Err(
+            "legality.unsupported-key-drop key_drop_glue requires StdHashMap + non-fat &str"
+                .to_owned(),
+        );
+    }
+    let MapStorage::JsMap { values, iter } = storage else {
+        return Err("legality.unsupported-key-drop key_drop_glue requires JsMap".to_owned());
+    };
+    if !map_cfg.preserve_key || values.is_unboxed() {
+        return Err(
+            "legality.unsupported-key-drop key_drop_glue requires boxed preserve_key".to_owned(),
+        );
+    }
+    let types = lcx.table;
+    let map_desc = types
+        .get(map_ty)
+        .ok_or_else(|| "legality.missing-type missing map desc".to_owned())?;
+    let TypeKind::Adt { args, .. } = &map_desc.kind else {
+        return Err("legality.missing-type non-ADT map".to_owned());
+    };
+    let k_ty = *args
+        .first()
+        .ok_or_else(|| "legality.missing-type missing key ty".to_owned())?;
+    let v_ty = *args
+        .get(1)
+        .ok_or_else(|| "legality.missing-type missing val ty".to_owned())?;
+    let k_desc = types
+        .get(k_ty)
+        .ok_or_else(|| "legality.missing-type missing key desc".to_owned())?;
+    let v_desc = types
+        .get(types.peeled(v_ty))
+        .ok_or_else(|| "legality.missing-type missing val desc".to_owned())?;
+    let recv_expr = if map_desc.js.is_indirect {
+        jsast::id("$native0")
+    } else {
+        crate::ptr::slot_element(jsast::id("$native0"))
+    };
+
+    let make_entry_drop_loop = |arr_id: &str, idx_id: &str| -> Stmt {
+        let entry = jsast::id("$nmv");
+        let v_drop = element_glue.map(|g| {
+            let va = if v_desc.js.is_indirect {
+                jsast::index(entry.clone(), jsast::num(0))
+            } else {
+                crate::ptr::slot(entry.clone(), jsast::num(0))
+            };
+            (g, va)
+        });
+        let k_drop = Some((
+            key_drop_glue,
+            retain_drop_arg(jsast::index(entry.clone(), jsast::num(1)), k_desc),
+        ));
+        let mut step = vec![
+            jsast::const_("$nmv", jsast::index(jsast::id(arr_id), jsast::id(idx_id))),
+            jsast::assign_stmt(
+                jsast::AssignTarget::ident(idx_id),
+                jsast::binary(BinOp::Add, jsast::id(idx_id), jsast::num(1)),
+            ),
+        ];
+        step.extend(emit_drop_pair_stmts(v_drop, k_drop));
+        jsast::while_(
+            jsast::binary(
+                BinOp::Lt,
+                jsast::id(idx_id),
+                jsast::member(jsast::id(arr_id), "length"),
+            ),
+            step,
+        )
+    };
+
+    match op {
+        CollectionItemOp::Basic(MapOp::Drop | MapOp::Clear) => {
+            let clear_map = op == CollectionItemOp::Basic(MapOp::Clear);
+            let mut stmts = vec![
+                jsast::const_("$nm", recv_expr),
+                jsast::if_(
+                    jsast::binary(
+                        BinOp::StrictEq,
+                        jsast::member(jsast::id("$nm"), "size"),
+                        jsast::num(0),
+                    ),
+                    vec![jsast::ret_void()],
+                ),
+                jsast::const_(
+                    "$nma",
+                    jsast::method_call(
+                        jsast::id("Array"),
+                        "from",
+                        vec![jsast::method_call(jsast::id("$nm"), "values", vec![])],
+                    ),
+                ),
+            ];
+            if clear_map {
+                stmts.push(jsast::expr_stmt(jsast::method_call(
+                    jsast::id("$nm"),
+                    "clear",
+                    vec![],
+                )));
+            }
+            stmts.push(jsast::let_("$nmi", jsast::num(0)));
+            stmts.push(Stmt::TryCatch {
+                body: vec![make_entry_drop_loop("$nma", "$nmi")],
+                binding: "$nme".to_owned(),
+                handler: vec![
+                    Stmt::TryCatch {
+                        body: vec![make_entry_drop_loop("$nma", "$nmi")],
+                        binding: "$nme2".to_owned(),
+                        handler: vec![js_abort_stmt()],
+                    },
+                    jsast::throw(jsast::id("$nme")),
+                ],
+            });
+            stmts.push(jsast::ret_void());
+            Ok(Some(NativeBody {
+                parameters: vec!["$native0".to_owned()],
+                statements: stmts,
+            }))
+        }
+        CollectionItemOp::Basic(MapOp::Insert) => Ok(Some(emit_key_drop_insert(
+            lcx,
+            recv_expr,
+            k_desc,
+            v_desc,
+            key_drop_glue,
+        )?)),
+        CollectionItemOp::Basic(MapOp::Remove) => Ok(Some(emit_key_drop_remove(
+            lcx,
+            recv_expr,
+            k_desc,
+            v_desc,
+            key_drop_glue,
+        )?)),
+        CollectionItemOp::HashAux(HashAuxOp::OccupiedRemove) => {
+            let e = jsast::id("$native0");
+            let ret_val = if v_desc.layout.is_zst() {
+                jsast::undefined()
+            } else {
+                jsast::index(jsast::id("$nmp"), jsast::num(0))
+            };
+            Ok(Some(NativeBody {
+                parameters: vec!["$native0".to_owned()],
+                statements: vec![
+                    jsast::const_("$nmp", jsast::member(e.clone(), "v")),
+                    jsast::expr_stmt(jsast::method_call(
+                        jsast::member(e.clone(), "m"),
+                        "delete",
+                        vec![jsast::member(e, "k")],
+                    )),
+                    jsast::expr_stmt(jsast::call(
+                        jsast::id(key_drop_glue.as_str()),
+                        vec![retain_drop_arg(
+                            jsast::index(jsast::id("$nmp"), jsast::num(1)),
+                            k_desc,
+                        )],
+                    )),
+                    jsast::ret(ret_val),
+                ],
+            }))
+        }
+        CollectionItemOp::HashAux(HashAuxOp::IterDrop(
+            HashIterFamily::MapIntoIter | HashIterFamily::MapIntoValues | HashIterFamily::MapIntoKeys,
+        )) => {
+            let e = jsast::id("$native0");
+            let mut stmts = if iter.is_snapshot() {
+                vec![
+                    jsast::const_("$nma", jsast::member(e.clone(), "a")),
+                    jsast::let_("$nmi", jsast::member(e, "i")),
+                ]
+            } else {
+                vec![
+                    jsast::const_(
+                        "$nma",
+                        jsast::method_call(
+                            jsast::id("Array"),
+                            "from",
+                            vec![jsast::member(e, "it")],
+                        ),
+                    ),
+                    jsast::let_("$nmi", jsast::num(0)),
+                ]
+            };
+            stmts.push(Stmt::TryCatch {
+                body: vec![make_entry_drop_loop("$nma", "$nmi")],
+                binding: "$nme".to_owned(),
+                handler: vec![
+                    Stmt::TryCatch {
+                        body: vec![make_entry_drop_loop("$nma", "$nmi")],
+                        binding: "$nme2".to_owned(),
+                        handler: vec![js_abort_stmt()],
+                    },
+                    jsast::throw(jsast::id("$nme")),
+                ],
+            });
+            stmts.push(jsast::ret_void());
+            Ok(Some(NativeBody {
+                parameters: vec!["$native0".to_owned()],
+                statements: stmts,
+            }))
+        }
+        CollectionItemOp::Basic(MapOp::Entry)
+        | CollectionItemOp::HashAux(
+            HashAuxOp::VacantDrop | HashAuxOp::IterNext(HashIterFamily::MapIntoValues),
+        ) => Err(
+            "legality.unsupported-key-drop entry/into_values require key drop with non-rcfree Rc<str>"
+                .to_owned(),
+        ),
+        CollectionItemOp::Basic(
+            MapOp::New
+            | MapOp::WithCapacity
+            | MapOp::WithHasher
+            | MapOp::WithCapacityAndHasher
+            | MapOp::Clone
+            | MapOp::Len
+            | MapOp::IsEmpty
+            | MapOp::ContainsKey
+            | MapOp::Get
+            | MapOp::GetKeyValue
+            | MapOp::GetMut
+            | MapOp::RemoveEntry
+            | MapOp::Iter
+            | MapOp::IterMut
+            | MapOp::Keys
+            | MapOp::Values
+            | MapOp::ValuesMut
+            | MapOp::IntoIter
+            | MapOp::IntoKeys
+            | MapOp::IntoValues
+            | MapOp::Reserve
+            | MapOp::ShrinkToFit
+            | MapOp::ShrinkTo,
+        )
+        | CollectionItemOp::HashAux(
+            HashAuxOp::OccupiedKey
+            | HashAuxOp::OccupiedGet
+            | HashAuxOp::OccupiedGetMut
+            | HashAuxOp::OccupiedIntoMut
+            | HashAuxOp::OccupiedInsert
+            | HashAuxOp::OccupiedRemoveEntry
+            | HashAuxOp::VacantKey
+            | HashAuxOp::VacantIntoKey
+            | HashAuxOp::VacantInsert
+            | HashAuxOp::VacantInsertEntry
+            | HashAuxOp::IterNext(
+                HashIterFamily::MapIter
+                | HashIterFamily::MapIterMut
+                | HashIterFamily::MapKeys
+                | HashIterFamily::MapValues
+                | HashIterFamily::MapValuesMut
+                | HashIterFamily::MapIntoIter
+                | HashIterFamily::MapIntoKeys
+                | HashIterFamily::SetIter
+                | HashIterFamily::SetIntoIter
+                | HashIterFamily::HostIter
+                | HashIterFamily::HostIterMut
+                | HashIterFamily::HostKeys,
+            )
+            | HashAuxOp::IterSizeHint(_)
+            | HashAuxOp::IterLen(_)
+            | HashAuxOp::IterClone(_)
+            | HashAuxOp::IterDefault(_)
+            | HashAuxOp::IterDrop(
+                HashIterFamily::MapIter
+                | HashIterFamily::MapIterMut
+                | HashIterFamily::MapKeys
+                | HashIterFamily::MapValues
+                | HashIterFamily::MapValuesMut
+                | HashIterFamily::SetIter
+                | HashIterFamily::SetIntoIter
+                | HashIterFamily::HostIter
+                | HashIterFamily::HostIterMut
+                | HashIterFamily::HostKeys,
+            ),
+        )
+        | CollectionItemOp::BTreeOrdered(_)
+        | CollectionItemOp::BTreeExt(_)
+        | CollectionItemOp::Retain => Ok(None),
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum HybridKeyKind {
+    Primitive,
+    StrRef,
+    OwnedString,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum HybridValRepr {
+    Zst { align: u64 },
+    Direct,
+    Indirect,
+}
+
+struct HybridBTreeMeta<'a> {
+    map_desc: &'a TypeDescriptor,
+    k_desc: &'a TypeDescriptor,
+    k_kind: HybridKeyKind,
+    v_desc: &'a TypeDescriptor,
+    v_repr: HybridValRepr,
+    preserve_key: bool,
+    use_utf8_cmp: bool,
+    str_repr: StrWireRepr,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum HybridOptionPayload {
+    Value(TypeId),
+    Ref { pointee: TypeId, mutable: bool },
+    RefPair { first: TypeId, second: TypeId },
+    RefMutPair { first: TypeId, second: TypeId },
+    ValuePair { first: TypeId, second: TypeId },
+    KvStruct { k_id: TypeId, v_id: TypeId },
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum HybridIterFamily {
+    Iter,
+    IterMut,
+    Keys,
+    Values,
+    ValuesMut,
+    IntoIter,
+    IntoKeys,
+    IntoValues,
+    Range,
+    RangeMut,
+}
+
+impl HybridIterFamily {
+    fn from_ext(family: BTreeExtIterFamily) -> Self {
+        match family {
+            BTreeExtIterFamily::IterMut => Self::IterMut,
+            BTreeExtIterFamily::ValuesMut => Self::ValuesMut,
+            BTreeExtIterFamily::IntoKeys => Self::IntoKeys,
+            BTreeExtIterFamily::IntoValues => Self::IntoValues,
+            BTreeExtIterFamily::Range => Self::Range,
+            BTreeExtIterFamily::RangeMut => Self::RangeMut,
+        }
+    }
+
+    const fn yields_key(self) -> bool {
+        matches!(
+            self,
+            Self::Iter
+                | Self::IterMut
+                | Self::Keys
+                | Self::IntoIter
+                | Self::IntoKeys
+                | Self::Range
+                | Self::RangeMut
+        )
+    }
+
+    const fn is_range(self) -> bool {
+        matches!(self, Self::Range | Self::RangeMut)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum HybridCloneValKind {
+    Zst,
+    DirectCopy,
+    NativeString,
+}
+
+struct HybridBTreeCx<'a> {
+    lcx: &'a LowerCx<'a>,
+    meta: HybridBTreeMeta<'a>,
+    core_crate_id: Option<u64>,
+}
+
+fn bt_rt_call(helper: ShimHelper, args: Vec<Expr>) -> Expr {
+    jsast::call(jsast::member(jsast::id("__rt"), helper.name()), args)
+}
+
+fn bt_rt_res(idx: u32) -> Expr {
+    jsast::index(
+        jsast::member(jsast::id("__rt"), ShimHelper::BtRes.name()),
+        jsast::num(f64::from(idx)),
+    )
+}
+
+fn hybrid_params(count: usize) -> Vec<String> {
+    (0..count).map(|i| format!("$native{i}")).collect()
+}
+
+fn hybrid_check_sig(
+    sig: &mires_object::jir::semantic::Signature,
+    expected: usize,
+) -> Result<(), String> {
+    if sig.abi.spread.is_some()
+        || sig.abi.caller_location
+        || sig.arguments.len() != expected
+        || usize::from(sig.abi.parameters) != expected
+    {
+        return Err("legality.unsupported-btree-abi signature arity mismatch".to_owned());
+    }
+    Ok(())
+}
+
+fn hybrid_is_str_ref(types: &TypeTable, desc: &TypeDescriptor) -> bool {
+    matches!(
+        desc.kind,
+        TypeKind::Reference {
+            pointee,
+            mutable: false,
+        } if types.get(types.peeled(pointee)).is_some_and(|p| p.kind == TypeKind::Str)
+    )
+}
+
+fn hybrid_btree_meta<'a>(
+    lcx: &'a LowerCx<'a>,
+    map_ty: TypeId,
+    preserve_key: bool,
+    use_utf8_cmp: bool,
+) -> Result<HybridBTreeMeta<'a>, String> {
+    let types = lcx.table;
+    let map_desc = types
+        .get(types.peeled(map_ty))
+        .ok_or_else(|| "legality.missing-type missing BTreeMap desc".to_owned())?;
+    if map_desc.candidate() != RepresentationCandidate::BTreeMap
+        || map_desc.abi() != NominalAbi::Rust
+        || map_desc.allocator() != AllocatorIdentity::Global
+        || map_desc.boundary() != PinnedBoundary::None
+        || !map_desc.layout.is_sized()
+        || map_desc.layout.is_zst()
+    {
+        return Err("legality.unsupported-btree invalid BTreeMap descriptor".to_owned());
+    }
+    let TypeKind::Adt { args, .. } = &map_desc.kind else {
+        return Err("legality.unsupported-btree non-ADT BTreeMap".to_owned());
+    };
+    let (Some(&k_ty), Some(&raw_v_ty)) = (args.first(), args.get(1)) else {
+        return Err("legality.missing-type missing BTreeMap K/V args".to_owned());
+    };
+    // Inspect UNPEELED `k_ty` so newtype wrappers with custom `Ord` (e.g. `Reverse(u32)`) never
+    // silently peel to their inner primitive and reverse ordering.
+    let k_desc = types
+        .get(k_ty)
+        .ok_or_else(|| "legality.missing-type missing BTreeMap key desc".to_owned())?;
+    if !k_desc.layout.is_sized() || k_desc.layout.is_zst() || k_desc.layout.has_own_drop() {
+        return Err("legality.unsupported-btree-key unsupported key layout".to_owned());
+    }
+    let k_kind = match k_desc.kind {
+        TypeKind::Bool | TypeKind::Char => HybridKeyKind::Primitive,
+        TypeKind::Integer { width, .. } if width.bits() <= 64 => HybridKeyKind::Primitive,
+        TypeKind::Reference {
+            pointee,
+            mutable: false,
+        } if types
+            .get(types.peeled(pointee))
+            .is_some_and(|p| p.kind == TypeKind::Str) =>
+        {
+            HybridKeyKind::StrRef
+        }
+        TypeKind::Adt { .. }
+            if k_desc.candidate() == RepresentationCandidate::String
+                && k_desc.allocator() == AllocatorIdentity::Global =>
+        {
+            HybridKeyKind::OwnedString
+        }
+        TypeKind::Integer { .. }
+        | TypeKind::Float(_)
+        | TypeKind::Never
+        | TypeKind::Str
+        | TypeKind::Slice(_)
+        | TypeKind::Array { .. }
+        | TypeKind::Tuple(_)
+        | TypeKind::Reference { .. }
+        | TypeKind::RawPointer { .. }
+        | TypeKind::FnDef { .. }
+        | TypeKind::FnPtr { .. }
+        | TypeKind::Closure { .. }
+        | TypeKind::CoroutineClosure { .. }
+        | TypeKind::Coroutine(_)
+        | TypeKind::Dynamic { .. }
+        | TypeKind::Adt { .. }
+        | TypeKind::Foreign(_)
+        | TypeKind::Pattern(_)
+        | TypeKind::Opaque => {
+            return Err("legality.unsupported-btree-key non-primitive/non-string key".to_owned());
+        }
+    };
+    match k_kind {
+        HybridKeyKind::Primitive => {}
+        HybridKeyKind::StrRef => {
+            if lcx.str_repr.is_fat() {
+                return Err("legality.unsupported-btree-key fat &str key".to_owned());
+            }
+        }
+        HybridKeyKind::OwnedString => {
+            if !lcx.str_repr.is_bytes() {
+                return Err(
+                    "legality.unsupported-btree-key OwnedString requires Bytes str repr".to_owned(),
+                );
+            }
+        }
+    }
+    if preserve_key && k_kind != HybridKeyKind::OwnedString {
+        return Err("legality.unsupported-btree-key preserve_key mismatch".to_owned());
+    }
+    let v_desc = types
+        .get(types.peeled(raw_v_ty))
+        .ok_or_else(|| "legality.missing-type missing BTreeMap val desc".to_owned())?;
+    if !v_desc.layout.is_sized()
+        || v_desc.layout.size().is_none()
+        || v_desc.layout.align().is_none()
+    {
+        return Err("legality.unknown-layout invalid BTreeMap val layout".to_owned());
+    }
+    let v_repr = if v_desc.layout.is_zst() {
+        HybridValRepr::Zst {
+            align: v_desc.layout.align().unwrap_or(1).max(1),
+        }
+    } else if v_desc.js.is_indirect {
+        HybridValRepr::Indirect
+    } else {
+        HybridValRepr::Direct
+    };
+    Ok(HybridBTreeMeta {
+        map_desc,
+        k_desc,
+        k_kind,
+        v_desc,
+        v_repr,
+        preserve_key,
+        use_utf8_cmp,
+        str_repr: lcx.str_repr,
+    })
+}
+
+fn hybrid_recv(meta: &HybridBTreeMeta<'_>) -> Expr {
+    if meta.map_desc.js.is_indirect {
+        jsast::id("$native0")
+    } else {
+        crate::ptr::slot_element(jsast::id("$native0"))
+    }
+}
+
+fn hybrid_cmp(meta: &HybridBTreeMeta<'_>) -> Expr {
+    if meta.k_kind == HybridKeyKind::StrRef && (meta.use_utf8_cmp || !meta.str_repr.is_bytes()) {
+        jsast::num(1)
+    } else {
+        jsast::null()
+    }
+}
+
+fn hybrid_val_ref(node: Expr, idx: Expr, meta: &HybridBTreeMeta<'_>) -> Expr {
+    match meta.v_repr {
+        HybridValRepr::Zst { align } => crate::ptr::slot(jsast::null(), jsast::num(align as f64)),
+        HybridValRepr::Direct => {
+            if meta.preserve_key {
+                crate::ptr::slot(jsast::index(jsast::member(node, "v"), idx), jsast::num(0))
+            } else {
+                crate::ptr::slot(jsast::member(node, "v"), idx)
+            }
+        }
+        HybridValRepr::Indirect => {
+            if meta.preserve_key {
+                jsast::index(jsast::index(jsast::member(node, "v"), idx), jsast::num(0))
+            } else {
+                jsast::index(jsast::member(node, "v"), idx)
+            }
+        }
+    }
+}
+
+fn hybrid_key_ref(node: Expr, idx: Expr, meta: &HybridBTreeMeta<'_>) -> Result<Expr, String> {
+    if meta.k_kind == HybridKeyKind::OwnedString && !meta.preserve_key {
+        return Err(
+            "legality.unsupported-btree-key OwnedString ref requires preserve_key".to_owned(),
+        );
+    }
+    if meta.preserve_key {
+        Ok(jsast::index(
+            jsast::index(jsast::member(node, "v"), idx),
+            jsast::num(1),
+        ))
+    } else {
+        Ok(crate::ptr::slot(jsast::member(node, "k"), idx))
+    }
+}
+
+fn hybrid_owned_key_from_node(
+    node: Expr,
+    idx: Expr,
+    meta: &HybridBTreeMeta<'_>,
+) -> Result<Expr, String> {
+    if meta.k_kind == HybridKeyKind::OwnedString && !meta.preserve_key {
+        return Err(
+            "legality.unsupported-btree-key OwnedString value requires preserve_key".to_owned(),
+        );
+    }
+    if meta.preserve_key {
+        Ok(jsast::index(
+            jsast::index(jsast::member(node, "v"), idx),
+            jsast::num(1),
+        ))
+    } else {
+        Ok(jsast::index(jsast::member(node, "k"), idx))
+    }
+}
+
+fn hybrid_owned_val_from_node(node: Expr, idx: Expr, meta: &HybridBTreeMeta<'_>) -> Expr {
+    match meta.v_repr {
+        HybridValRepr::Zst { .. } => jsast::undefined(),
+        HybridValRepr::Direct | HybridValRepr::Indirect => {
+            if meta.preserve_key {
+                jsast::index(jsast::index(jsast::member(node, "v"), idx), jsast::num(0))
+            } else {
+                jsast::index(jsast::member(node, "v"), idx)
+            }
+        }
+    }
+}
+
+fn hybrid_removed_val(meta: &HybridBTreeMeta<'_>) -> Expr {
+    match meta.v_repr {
+        HybridValRepr::Zst { .. } => jsast::undefined(),
+        HybridValRepr::Direct | HybridValRepr::Indirect => {
+            if meta.preserve_key {
+                jsast::index(bt_rt_res(2), jsast::num(0))
+            } else {
+                bt_rt_res(2)
+            }
+        }
+    }
+}
+
+fn hybrid_removed_key(meta: &HybridBTreeMeta<'_>) -> Result<Expr, String> {
+    if meta.k_kind == HybridKeyKind::OwnedString && !meta.preserve_key {
+        return Err(
+            "legality.unsupported-btree-key OwnedString remove_entry requires preserve_key"
+                .to_owned(),
+        );
+    }
+    if meta.preserve_key {
+        Ok(jsast::index(bt_rt_res(2), jsast::num(1)))
+    } else {
+        Ok(bt_rt_res(3))
+    }
+}
+
+fn hybrid_drop_cb(glue: &JsName, meta: &HybridBTreeMeta<'_>) -> Expr {
+    let arg = match meta.v_repr {
+        HybridValRepr::Zst { align } => crate::ptr::slot(jsast::null(), jsast::num(align as f64)),
+        HybridValRepr::Direct => {
+            if meta.preserve_key {
+                crate::ptr::slot(jsast::id("$dv"), jsast::num(0))
+            } else {
+                crate::ptr::slot(jsast::array(vec![jsast::id("$dv")]), jsast::num(0))
+            }
+        }
+        HybridValRepr::Indirect => {
+            if meta.preserve_key {
+                jsast::index(jsast::id("$dv"), jsast::num(0))
+            } else {
+                jsast::id("$dv")
+            }
+        }
+    };
+    jsast::arrow(
+        vec!["$dv".to_owned()],
+        jsast::call(jsast::id(glue.as_str()), vec![arg]),
+    )
+}
+
+fn hybrid_string_extract(lcx: &LowerCx<'_>, k_id: TypeId, expr: Expr) -> Result<Expr, String> {
+    if lcx.native_string_enabled {
+        Ok(jsast::member(expr, "s"))
+    } else if lcx.native_vec_enabled {
+        let vec_field = map::native_vec_string_field(lcx.table, lcx.interns, k_id)
+            .ok_or_else(|| "legality.unknown-layout missing NativeVec String field".to_owned())?;
+        let vec_expr = jsast::member(expr, vec_field);
+        Ok(bt_rt_call(
+            ShimHelper::BstrOf,
+            vec![
+                jsast::member(vec_expr.clone(), "buf"),
+                jsast::num(0),
+                jsast::member(vec_expr, "len"),
+            ],
+        ))
+    } else {
+        let layout = map::BaselineStringLayout::of(lcx.table, lcx.interns, k_id)
+            .ok_or_else(|| "legality.unknown-layout missing baseline String layout".to_owned())?;
+        let ptr_expr = layout.member(expr.clone(), &layout.ptr);
+        let len_expr = layout.member(expr, &layout.len);
+        Ok(bt_rt_call(
+            ShimHelper::BstrOf,
+            vec![
+                crate::ptr::slot_buf(ptr_expr.clone()),
+                crate::ptr::slot_off(ptr_expr),
+                len_expr,
+            ],
+        ))
+    }
+}
+
+fn hybrid_key_from_owned(
+    cx: &HybridBTreeCx<'_>,
+    arg_ty: TypeId,
+    expr: Expr,
+) -> Result<Expr, String> {
+    if cx.lcx.table.peeled(arg_ty) != cx.meta.k_desc.id {
+        return Err("legality.unsupported-btree-key owned key arg mismatch".to_owned());
+    }
+    match cx.meta.k_kind {
+        HybridKeyKind::Primitive | HybridKeyKind::StrRef => Ok(expr),
+        HybridKeyKind::OwnedString => hybrid_string_extract(cx.lcx, cx.meta.k_desc.id, expr),
+    }
+}
+
+fn hybrid_key_from_lookup(
+    cx: &HybridBTreeCx<'_>,
+    arg_ty: TypeId,
+    expr: Expr,
+) -> Result<Expr, String> {
+    let types = cx.lcx.table;
+    let arg_desc = types
+        .get(types.peeled(arg_ty))
+        .ok_or_else(|| "legality.missing-type missing lookup key arg".to_owned())?;
+    let TypeKind::Reference {
+        pointee,
+        mutable: false,
+    } = arg_desc.kind
+    else {
+        return Err("legality.unsupported-btree-key lookup arg not &Q".to_owned());
+    };
+    let q_ty = types.peeled(pointee);
+    let q_desc = types
+        .get(q_ty)
+        .ok_or_else(|| "legality.missing-type missing lookup pointee".to_owned())?;
+    match cx.meta.k_kind {
+        HybridKeyKind::Primitive => {
+            if q_ty != cx.meta.k_desc.id {
+                return Err("legality.unsupported-btree-key primitive lookup mismatch".to_owned());
+            }
+            Ok(crate::ptr::slot_element(expr))
+        }
+        HybridKeyKind::StrRef => {
+            if q_desc.kind == TypeKind::Str {
+                Ok(expr)
+            } else if hybrid_is_str_ref(types, q_desc) {
+                Ok(crate::ptr::slot_element(expr))
+            } else {
+                Err("legality.unsupported-btree-key &str lookup mismatch".to_owned())
+            }
+        }
+        HybridKeyKind::OwnedString => {
+            if q_desc.kind == TypeKind::Str {
+                Ok(expr)
+            } else if q_ty == cx.meta.k_desc.id {
+                hybrid_string_extract(cx.lcx, cx.meta.k_desc.id, expr)
+            } else {
+                Err("legality.unsupported-btree-key String lookup mismatch".to_owned())
+            }
+        }
+    }
+}
+
+fn hybrid_bound_key_expr(
+    cx: &HybridBTreeCx<'_>,
+    bound_ty: TypeId,
+    expr: Expr,
+) -> Result<Expr, String> {
+    let types = cx.lcx.table;
+    let b_ty = types.peeled(bound_ty);
+    let b_desc = types
+        .get(b_ty)
+        .ok_or_else(|| "legality.missing-type missing range bound type".to_owned())?;
+    match cx.meta.k_kind {
+        HybridKeyKind::Primitive => {
+            if b_ty == cx.meta.k_desc.id {
+                Ok(expr)
+            } else if let TypeKind::Reference {
+                pointee,
+                mutable: false,
+            } = b_desc.kind
+            {
+                if types.peeled(pointee) == cx.meta.k_desc.id {
+                    Ok(crate::ptr::slot_element(expr))
+                } else {
+                    Err("legality.unsupported-range primitive ref bound mismatch".to_owned())
+                }
+            } else {
+                Err("legality.unsupported-range primitive bound mismatch".to_owned())
+            }
+        }
+        HybridKeyKind::StrRef => {
+            if hybrid_is_str_ref(types, b_desc) {
+                Ok(expr)
+            } else if let TypeKind::Reference {
+                pointee,
+                mutable: false,
+            } = b_desc.kind
+            {
+                if types
+                    .get(types.peeled(pointee))
+                    .is_some_and(|d| hybrid_is_str_ref(types, d))
+                {
+                    Ok(crate::ptr::slot_element(expr))
+                } else {
+                    Err("legality.unsupported-range &str ref bound mismatch".to_owned())
+                }
+            } else {
+                Err("legality.unsupported-range &str bound mismatch".to_owned())
+            }
+        }
+        HybridKeyKind::OwnedString => {
+            if hybrid_is_str_ref(types, b_desc) {
+                Ok(expr)
+            } else if b_ty == cx.meta.k_desc.id {
+                hybrid_string_extract(cx.lcx, cx.meta.k_desc.id, expr)
+            } else if let TypeKind::Reference {
+                pointee,
+                mutable: false,
+            } = b_desc.kind
+            {
+                if types.peeled(pointee) == cx.meta.k_desc.id {
+                    hybrid_string_extract(cx.lcx, cx.meta.k_desc.id, expr)
+                } else {
+                    Err("legality.unsupported-range String ref bound mismatch".to_owned())
+                }
+            } else {
+                Err("legality.unsupported-range String bound mismatch".to_owned())
+            }
+        }
+    }
+}
+
+fn hybrid_check_usize_ty(types: &TypeTable, ty: TypeId) -> Result<(), String> {
+    let desc = types
+        .get(types.peeled(ty))
+        .ok_or_else(|| "legality.missing-type missing usize return".to_owned())?;
+    match desc.kind {
+        TypeKind::Integer {
+            signed: false,
+            width,
+        } if width.bits() <= 32 => Ok(()),
+        TypeKind::Bool
+        | TypeKind::Char
+        | TypeKind::Integer { .. }
+        | TypeKind::Float(_)
+        | TypeKind::Never
+        | TypeKind::Str
+        | TypeKind::Slice(_)
+        | TypeKind::Array { .. }
+        | TypeKind::Tuple(_)
+        | TypeKind::Reference { .. }
+        | TypeKind::RawPointer { .. }
+        | TypeKind::FnDef { .. }
+        | TypeKind::FnPtr { .. }
+        | TypeKind::Closure { .. }
+        | TypeKind::CoroutineClosure { .. }
+        | TypeKind::Coroutine(_)
+        | TypeKind::Dynamic { .. }
+        | TypeKind::Adt { .. }
+        | TypeKind::Foreign(_)
+        | TypeKind::Pattern(_)
+        | TypeKind::Opaque => Err("legality.unsupported-btree return not usize".to_owned()),
+    }
+}
+
+fn hybrid_check_kv_struct(
+    types: &TypeTable,
+    ty: TypeId,
+    k_id: TypeId,
+    v_id: TypeId,
+) -> Result<(), String> {
+    let desc = types
+        .get(types.peeled(ty))
+        .ok_or_else(|| "legality.missing-type missing iter/entry struct".to_owned())?;
+    if !desc.layout.is_sized() || desc.layout.is_zst() {
+        return Err("legality.unsupported-btree invalid iter/entry layout".to_owned());
+    }
+    let TypeKind::Adt {
+        args,
+        kind: AdtKind::Struct { .. },
+        ..
+    } = &desc.kind
+    else {
+        return Err("legality.unsupported-btree iter/entry not struct".to_owned());
+    };
+    if args.len() < 2 || types.peeled(args[0]) != k_id || types.peeled(args[1]) != v_id {
+        return Err("legality.unsupported-btree iter/entry K/V mismatch".to_owned());
+    }
+    Ok(())
+}
+
+fn hybrid_field_key_name(interns: &Interns, key: FieldKey) -> Result<String, String> {
+    match key {
+        FieldKey::Name(id) => interns
+            .str(id)
+            .map(str::to_owned)
+            .ok_or_else(|| "legality.missing-type missing field name".to_owned()),
+        FieldKey::Index(i) => Ok(format!("_{i}")),
+        FieldKey::Transparent => {
+            Err("legality.unsupported-btree transparent enum field".to_owned())
+        }
+    }
+}
+
+fn hybrid_option_layout(
+    lcx: &LowerCx<'_>,
+    opt_ty: TypeId,
+    expected: HybridOptionPayload,
+) -> Result<(u32, u32, String), String> {
+    let types = lcx.table;
+    let desc = types
+        .get(types.peeled(opt_ty))
+        .ok_or_else(|| "legality.missing-type missing Option desc".to_owned())?;
+    let TypeKind::Adt {
+        kind: AdtKind::Enum { variants, .. },
+        ..
+    } = &desc.kind
+    else {
+        return Err("legality.unsupported-btree return not Option".to_owned());
+    };
+    if variants.len() != 2 || types.enum_repr(desc.id).is_none() {
+        return Err("legality.unsupported-btree invalid Option variants".to_owned());
+    }
+    let mut none_idx = None;
+    let mut some_info = None;
+    for (idx, v) in variants.iter().enumerate() {
+        match v.fields.as_slice() {
+            [] if none_idx.is_none() => none_idx = Some(idx as u32),
+            [field] if some_info.is_none() => {
+                let field_ty = types.peeled(field.ty);
+                let ok = match expected {
+                    HybridOptionPayload::Value(v_id) => field_ty == v_id,
+                    HybridOptionPayload::Ref { pointee, mutable } => {
+                        is_ref_to_ty(types, field.ty, pointee, mutable)
+                    }
+                    HybridOptionPayload::RefPair { first, second } => {
+                        types.get(field_ty).is_some_and(|d| {
+                            if let TypeKind::Tuple(elems) = &d.kind {
+                                elems.len() == 2
+                                    && is_ref_to_ty(types, elems[0], first, false)
+                                    && is_ref_to_ty(types, elems[1], second, false)
+                            } else {
+                                false
+                            }
+                        })
+                    }
+                    HybridOptionPayload::RefMutPair { first, second } => {
+                        types.get(field_ty).is_some_and(|d| {
+                            if let TypeKind::Tuple(elems) = &d.kind {
+                                elems.len() == 2
+                                    && is_ref_to_ty(types, elems[0], first, false)
+                                    && is_ref_to_ty(types, elems[1], second, true)
+                            } else {
+                                false
+                            }
+                        })
+                    }
+                    HybridOptionPayload::ValuePair { first, second } => {
+                        types.get(field_ty).is_some_and(|d| {
+                            if let TypeKind::Tuple(elems) = &d.kind {
+                                elems.len() == 2
+                                    && types.peeled(elems[0]) == first
+                                    && types.peeled(elems[1]) == second
+                            } else {
+                                false
+                            }
+                        })
+                    }
+                    HybridOptionPayload::KvStruct { k_id, v_id } => {
+                        hybrid_check_kv_struct(types, field.ty, k_id, v_id).is_ok()
+                    }
+                };
+                if !ok {
+                    return Err("legality.unsupported-btree Option payload mismatch".to_owned());
+                }
+                let fname = hybrid_field_key_name(lcx.interns, field.key)?;
+                some_info = Some((idx as u32, fname));
+            }
+            _ => return Err("legality.unsupported-btree invalid Option shape".to_owned()),
+        }
+    }
+    let (Some(none_idx), Some((some_idx, some_field))) = (none_idx, some_info) else {
+        return Err("legality.unsupported-btree incomplete Option variants".to_owned());
+    };
+    Ok((none_idx, some_idx, some_field))
+}
+
+fn hybrid_none_expr(lcx: &LowerCx<'_>, opt_ty: TypeId, none_idx: u32) -> Result<Expr, String> {
+    crate::lower::js::value::enum_value(lcx.table, lcx.interns, opt_ty, none_idx, vec![])
+        .ok_or_else(|| "legality.unsupported-btree Option::None enum_value failed".to_owned())
+}
+
+fn hybrid_some_expr(
+    lcx: &LowerCx<'_>,
+    opt_ty: TypeId,
+    some_idx: u32,
+    some_field: String,
+    payload: Expr,
+) -> Result<Expr, String> {
+    crate::lower::js::value::enum_value(
+        lcx.table,
+        lcx.interns,
+        opt_ty,
+        some_idx,
+        vec![(some_field, payload)],
+    )
+    .ok_or_else(|| "legality.unsupported-btree Option::Some enum_value failed".to_owned())
+}
+
+fn hybrid_entry_enum_layout(
+    lcx: &LowerCx<'_>,
+    entry_ty: TypeId,
+) -> Result<(u32, String, u32, String), String> {
+    let types = lcx.table;
+    let desc = types
+        .get(types.peeled(entry_ty))
+        .ok_or_else(|| "legality.missing-type missing Entry desc".to_owned())?;
+    let TypeKind::Adt {
+        kind: AdtKind::Enum { variants, .. },
+        ..
+    } = &desc.kind
+    else {
+        return Err("legality.unsupported-btree return not Entry enum".to_owned());
+    };
+    if variants.len() != 2 || types.enum_repr(desc.id).is_none() {
+        return Err("legality.unsupported-btree invalid Entry enum".to_owned());
+    }
+    let (mut occ, mut vac) = (None, None);
+    for (idx, v) in variants.iter().enumerate() {
+        let [field] = v.fields.as_slice() else {
+            return Err("legality.unsupported-btree Entry variant arity".to_owned());
+        };
+        let fname = hybrid_field_key_name(lcx.interns, field.key)?;
+        match lcx.interns.str(v.name) {
+            Some("Occupied") => occ = Some((idx as u32, fname)),
+            Some("Vacant") => vac = Some((idx as u32, fname)),
+            Some(_) | None => {
+                return Err("legality.unsupported-btree Entry variant name".to_owned())
+            }
+        }
+    }
+    let (Some((oi, of)), Some((vi, vf))) = (occ, vac) else {
+        return Err("legality.unsupported-btree incomplete Entry enum".to_owned());
+    };
+    Ok((oi, of, vi, vf))
+}
+
+fn hybrid_size_hint_layout(lcx: &LowerCx<'_>) -> Result<(TypeId, u32, u32, String), String> {
+    let types = lcx.table;
+    let ret = types
+        .get(types.peeled(lcx.sig.result))
+        .ok_or_else(|| "legality.missing-type missing size_hint return".to_owned())?;
+    let TypeKind::Tuple(elems) = &ret.kind else {
+        return Err("legality.unsupported-btree size_hint not tuple".to_owned());
+    };
+    if elems.len() != 2 {
+        return Err("legality.unsupported-btree size_hint tuple len".to_owned());
+    }
+    let lo_ty = types.peeled(elems[0]);
+    hybrid_check_usize_ty(types, lo_ty)?;
+    let hi_ty = types.peeled(elems[1]);
+    let (none_idx, some_idx, some_field) =
+        hybrid_option_layout(lcx, hi_ty, HybridOptionPayload::Value(lo_ty))?;
+    Ok((hi_ty, none_idx, some_idx, some_field))
+}
+
+fn hybrid_decode_bound_enum(
+    cx: &HybridBTreeCx<'_>,
+    bound_ty: TypeId,
+    var_id: &str,
+    kind_var: &str,
+    val_var: &str,
+) -> Result<Vec<Stmt>, String> {
+    let types = cx.lcx.table;
+    let interns = cx.lcx.interns;
+    let desc = types
+        .get(types.peeled(bound_ty))
+        .ok_or_else(|| "legality.missing-type missing Bound desc".to_owned())?;
+    if !desc.layout.is_sized()
+        || desc.layout.is_zst()
+        || !desc.js.is_indirect
+        || desc.tag_key().is_some()
+    {
+        return Err("legality.unsupported-range invalid Bound layout".to_owned());
+    }
+    let is_int_tag = match types.enum_repr(desc.id) {
+        Some(EnumRepr::Wire(WireEnumRepr::Tag { fieldless: false })) => false,
+        Some(EnumRepr::Specialized(SpecializedEnumRepr::IntTag { fieldless: false })) => true,
+        Some(
+            EnumRepr::Wire(
+                WireEnumRepr::Number { .. }
+                | WireEnumRepr::Tag { fieldless: true }
+                | WireEnumRepr::State,
+            )
+            | EnumRepr::Specialized(
+                SpecializedEnumRepr::NullNiche { .. }
+                | SpecializedEnumRepr::ZeroNicheU32 { .. }
+                | SpecializedEnumRepr::IntTag { fieldless: true }
+                | SpecializedEnumRepr::SentinelNiche { .. }
+                | SpecializedEnumRepr::ErrBox { .. }
+                | SpecializedEnumRepr::TypeofUnion(_)
+                | SpecializedEnumRepr::TaggedInt(_),
+            ),
+        )
+        | None => return Err("legality.unsupported-range unsupported Bound repr".to_owned()),
+    };
+    let TypeKind::Adt {
+        def,
+        kind: AdtKind::Enum { variants, .. },
+        ..
+    } = &desc.kind
+    else {
+        return Err("legality.unsupported-range Bound not enum".to_owned());
+    };
+    let bound_name_ok = desc
+        .name
+        .and_then(|n| interns.str(n))
+        .is_some_and(|n| n == "Bound" || n.ends_with("::Bound"));
+    if cx.core_crate_id.is_some_and(|cid| def.crate_id != cid)
+        || !bound_name_ok
+        || variants.len() != 3
+    {
+        return Err("legality.unsupported-range unauthenticated Bound enum".to_owned());
+    }
+    let (mut inc, mut exc, mut saw_unb) = (None, None, false);
+    for (idx, v) in variants.iter().enumerate() {
+        let Some(vname) = interns.str(v.name) else {
+            return Err("legality.unsupported-range missing Bound variant name".to_owned());
+        };
+        match (vname, v.fields.as_slice()) {
+            ("Included", [f]) => {
+                inc = Some((idx as u32, f.ty, hybrid_field_key_name(interns, f.key)?));
+            }
+            ("Excluded", [f]) => {
+                exc = Some((idx as u32, f.ty, hybrid_field_key_name(interns, f.key)?));
+            }
+            ("Unbounded", []) => saw_unb = true,
+            _ => return Err("legality.unsupported-range unexpected Bound variant".to_owned()),
+        }
+    }
+    let (Some((inc_idx, inc_ty, inc_f)), Some((exc_idx, exc_ty, exc_f))) = (inc, exc) else {
+        return Err("legality.unsupported-range incomplete Bound variants".to_owned());
+    };
+    if !saw_unb || types.peeled(inc_ty) != types.peeled(exc_ty) {
+        return Err("legality.unsupported-range Bound payload mismatch".to_owned());
+    }
+    let tag_expr = jsast::member(jsast::id(var_id), "TAG");
+    let inc_tag = if is_int_tag {
+        jsast::num(f64::from(inc_idx))
+    } else {
+        jsast::string("Included")
+    };
+    let exc_tag = if is_int_tag {
+        jsast::num(f64::from(exc_idx))
+    } else {
+        jsast::string("Excluded")
+    };
+    let kind_expr = jsast::cond(
+        jsast::binary(BinOp::StrictEq, tag_expr.clone(), inc_tag),
+        jsast::num(1),
+        jsast::cond(
+            jsast::binary(BinOp::StrictEq, tag_expr, exc_tag),
+            jsast::num(2),
+            jsast::num(0),
+        ),
+    );
+    let raw_payload = if inc_f == exc_f {
+        jsast::member(jsast::id(var_id), inc_f)
+    } else {
+        jsast::cond(
+            jsast::binary(BinOp::StrictEq, jsast::id(kind_var), jsast::num(1)),
+            jsast::member(jsast::id(var_id), inc_f),
+            jsast::member(jsast::id(var_id), exc_f),
+        )
+    };
+    let conv_payload = hybrid_bound_key_expr(cx, inc_ty, raw_payload)?;
+    let val_expr = jsast::cond(
+        jsast::binary(BinOp::StrictEq, jsast::id(kind_var), jsast::num(0)),
+        jsast::undefined(),
+        conv_payload,
+    );
+    Ok(vec![
+        jsast::const_(kind_var, kind_expr),
+        jsast::const_(val_var, val_expr),
+    ])
+}
+
+fn hybrid_range_bounds(
+    cx: &HybridBTreeCx<'_>,
+    range_ty: TypeId,
+    range_expr: Expr,
+) -> Result<(Vec<Stmt>, Expr, Expr, Expr, Expr), String> {
+    let types = cx.lcx.table;
+    let interns = cx.lcx.interns;
+    let empty_rcfree = BTreeSet::new();
+    if !crate::lower::semantic_ops::drop::element_drop_is_trivially_nonthrowing_with_rcfree(
+        types,
+        interns,
+        range_ty,
+        &empty_rcfree,
+    ) {
+        return Err("legality.unsupported-range range argument has throwing drop".to_owned());
+    }
+    // Inspect UNPEELED `range_ty` so single-field transparent structs (`RangeFrom`, `RangeTo`,
+    // `RangeToInclusive`) keep their distinct identity instead of peeling to `T`.
+    let r_desc = types
+        .get(range_ty)
+        .ok_or_else(|| "legality.missing-type missing range arg desc".to_owned())?;
+    match &r_desc.kind {
+        TypeKind::Tuple(elems) if elems.len() == 2 => {
+            let mut stmts = vec![
+                jsast::const_("$nb0", jsast::index(range_expr.clone(), jsast::num(0))),
+                jsast::const_("$nb1", jsast::index(range_expr, jsast::num(1))),
+            ];
+            stmts.extend(hybrid_decode_bound_enum(
+                cx, elems[0], "$nb0", "$nlk", "$nlv",
+            )?);
+            stmts.extend(hybrid_decode_bound_enum(
+                cx, elems[1], "$nb1", "$nhk", "$nhv",
+            )?);
+            Ok((
+                stmts,
+                jsast::id("$nlv"),
+                jsast::id("$nlk"),
+                jsast::id("$nhv"),
+                jsast::id("$nhk"),
+            ))
+        }
+        TypeKind::Adt {
+            def,
+            kind: AdtKind::Struct { name, fields, .. },
+            ..
+        } => {
+            if cx.core_crate_id.is_some_and(|cid| def.crate_id != cid) {
+                return Err("legality.unsupported-range custom non-core RangeBounds".to_owned());
+            }
+            let real_fields: Vec<(String, TypeId)> = fields
+                .iter()
+                .filter(|f| !types.is_zst(f.ty))
+                .map(|f| Ok((hybrid_field_key_name(interns, f.key)?, f.ty)))
+                .collect::<Result<Vec<_>, String>>()?;
+            let single_field_expr = |fname: &str| {
+                if r_desc.js.transparent.is_some() || !r_desc.js.is_indirect {
+                    range_expr.clone()
+                } else {
+                    jsast::member(range_expr.clone(), fname)
+                }
+            };
+            match interns.str(*name) {
+                Some("RangeFull") if real_fields.is_empty() => Ok((
+                    Vec::new(),
+                    jsast::undefined(),
+                    jsast::num(0),
+                    jsast::undefined(),
+                    jsast::num(0),
+                )),
+                Some("Range") if real_fields.len() == 2 => {
+                    let s_ty = real_fields
+                        .iter()
+                        .find(|(n, _)| n == "start")
+                        .map(|(_, t)| *t)
+                        .ok_or_else(|| {
+                            "legality.unsupported-range Range missing start".to_owned()
+                        })?;
+                    let e_ty = real_fields
+                        .iter()
+                        .find(|(n, _)| n == "end")
+                        .map(|(_, t)| *t)
+                        .ok_or_else(|| "legality.unsupported-range Range missing end".to_owned())?;
+                    let lo = hybrid_bound_key_expr(
+                        cx,
+                        s_ty,
+                        jsast::member(range_expr.clone(), "start"),
+                    )?;
+                    let hi = hybrid_bound_key_expr(cx, e_ty, jsast::member(range_expr, "end"))?;
+                    Ok((Vec::new(), lo, jsast::num(1), hi, jsast::num(2)))
+                }
+                Some("RangeFrom") if real_fields.len() == 1 && real_fields[0].0 == "start" => {
+                    let lo =
+                        hybrid_bound_key_expr(cx, real_fields[0].1, single_field_expr("start"))?;
+                    Ok((
+                        Vec::new(),
+                        lo,
+                        jsast::num(1),
+                        jsast::undefined(),
+                        jsast::num(0),
+                    ))
+                }
+                Some("RangeTo") if real_fields.len() == 1 && real_fields[0].0 == "end" => {
+                    let hi = hybrid_bound_key_expr(cx, real_fields[0].1, single_field_expr("end"))?;
+                    Ok((
+                        Vec::new(),
+                        jsast::undefined(),
+                        jsast::num(0),
+                        hi,
+                        jsast::num(2),
+                    ))
+                }
+                Some("RangeToInclusive") if real_fields.len() == 1 && real_fields[0].0 == "end" => {
+                    let hi = hybrid_bound_key_expr(cx, real_fields[0].1, single_field_expr("end"))?;
+                    Ok((
+                        Vec::new(),
+                        jsast::undefined(),
+                        jsast::num(0),
+                        hi,
+                        jsast::num(1),
+                    ))
+                }
+                Some("RangeInclusive") if real_fields.len() == 3 => {
+                    let s_ty = real_fields
+                        .iter()
+                        .find(|(n, _)| n == "start")
+                        .map(|(_, t)| *t)
+                        .ok_or_else(|| {
+                            "legality.unsupported-range RangeInclusive start".to_owned()
+                        })?;
+                    let e_ty = real_fields
+                        .iter()
+                        .find(|(n, _)| n == "end")
+                        .map(|(_, t)| *t)
+                        .ok_or_else(|| {
+                            "legality.unsupported-range RangeInclusive end".to_owned()
+                        })?;
+                    let ex_ty = real_fields
+                        .iter()
+                        .find(|(n, _)| n == "exhausted")
+                        .map(|(_, t)| *t)
+                        .ok_or_else(|| {
+                            "legality.unsupported-range RangeInclusive exhausted".to_owned()
+                        })?;
+                    if types.get(types.peeled(ex_ty)).map(|d| &d.kind) != Some(&TypeKind::Bool) {
+                        return Err(
+                            "legality.unsupported-range RangeInclusive exhausted not bool"
+                                .to_owned(),
+                        );
+                    }
+                    let lo_expr = hybrid_bound_key_expr(
+                        cx,
+                        s_ty,
+                        jsast::member(range_expr.clone(), "start"),
+                    )?;
+                    let hi_expr =
+                        hybrid_bound_key_expr(cx, e_ty, jsast::member(range_expr.clone(), "end"))?;
+                    let ex_expr = jsast::member(range_expr, "exhausted");
+                    let stmts = vec![
+                        jsast::const_("$nlo", lo_expr),
+                        jsast::const_("$nex", ex_expr),
+                    ];
+                    let hi = jsast::cond(jsast::id("$nex"), jsast::id("$nlo"), hi_expr);
+                    let hi_kind = jsast::cond(jsast::id("$nex"), jsast::num(2), jsast::num(1));
+                    Ok((stmts, jsast::id("$nlo"), jsast::num(1), hi, hi_kind))
+                }
+                Some(_) | None => {
+                    Err("legality.unsupported-range unsupported core range struct".to_owned())
+                }
+            }
+        }
+        TypeKind::Bool
+        | TypeKind::Char
+        | TypeKind::Integer { .. }
+        | TypeKind::Float(_)
+        | TypeKind::Never
+        | TypeKind::Str
+        | TypeKind::Slice(_)
+        | TypeKind::Array { .. }
+        | TypeKind::Tuple(_)
+        | TypeKind::Reference { .. }
+        | TypeKind::RawPointer { .. }
+        | TypeKind::FnDef { .. }
+        | TypeKind::FnPtr { .. }
+        | TypeKind::Closure { .. }
+        | TypeKind::CoroutineClosure { .. }
+        | TypeKind::Coroutine(_)
+        | TypeKind::Dynamic { .. }
+        | TypeKind::Adt { .. }
+        | TypeKind::Foreign(_)
+        | TypeKind::Pattern(_)
+        | TypeKind::Opaque => Err("legality.unsupported-range unsupported range type".to_owned()),
+    }
+}
+
+fn hybrid_classify_clone_val(cx: &HybridBTreeCx<'_>) -> Option<HybridCloneValKind> {
+    let v = cx.meta.v_desc;
+    if v.layout.is_zst() {
+        return Some(HybridCloneValKind::Zst);
+    }
+    if !v.js.is_indirect {
+        let is_prim = matches!(
+            v.kind,
+            TypeKind::Bool | TypeKind::Char | TypeKind::Integer { .. } | TypeKind::Float(_)
+        );
+        let is_str = !cx.lcx.str_repr.is_fat() && hybrid_is_str_ref(cx.lcx.table, v);
+        if is_prim || is_str {
+            return Some(HybridCloneValKind::DirectCopy);
+        }
+    }
+    if v.js.is_indirect
+        && v.candidate() == RepresentationCandidate::String
+        && v.allocator() == AllocatorIdentity::Global
+        && cx.lcx.native_string_enabled
+        && cx.meta.str_repr.is_bytes()
+        && !cx.lcx.str_repr.is_fat()
+    {
+        return Some(HybridCloneValKind::NativeString);
+    }
+    None
+}
+
+fn emit_hybrid_iter_next(
+    cx: &HybridBTreeCx<'_>,
+    family: HybridIterFamily,
+    reverse: bool,
+) -> Result<NativeBody, String> {
+    let lcx = cx.lcx;
+    let meta = &cx.meta;
+    hybrid_check_sig(lcx.sig, 1)?;
+    if family.yields_key() && meta.k_kind == HybridKeyKind::OwnedString && !meta.preserve_key {
+        return Err("legality.unsupported-btree iter yields unpreserved String key".to_owned());
+    }
+    let expected = match family {
+        HybridIterFamily::Iter | HybridIterFamily::Range => HybridOptionPayload::RefPair {
+            first: meta.k_desc.id,
+            second: meta.v_desc.id,
+        },
+        HybridIterFamily::IterMut | HybridIterFamily::RangeMut => HybridOptionPayload::RefMutPair {
+            first: meta.k_desc.id,
+            second: meta.v_desc.id,
+        },
+        HybridIterFamily::Keys => HybridOptionPayload::Ref {
+            pointee: meta.k_desc.id,
+            mutable: false,
+        },
+        HybridIterFamily::Values => HybridOptionPayload::Ref {
+            pointee: meta.v_desc.id,
+            mutable: false,
+        },
+        HybridIterFamily::ValuesMut => HybridOptionPayload::Ref {
+            pointee: meta.v_desc.id,
+            mutable: true,
+        },
+        HybridIterFamily::IntoIter => HybridOptionPayload::ValuePair {
+            first: meta.k_desc.id,
+            second: meta.v_desc.id,
+        },
+        HybridIterFamily::IntoKeys => HybridOptionPayload::Value(meta.k_desc.id),
+        HybridIterFamily::IntoValues => HybridOptionPayload::Value(meta.v_desc.id),
+    };
+    let (none_idx, some_idx, some_field) = hybrid_option_layout(lcx, lcx.sig.result, expected)?;
+    let step_helper = if reverse {
+        ShimHelper::BtNextBack
+    } else {
+        ShimHelper::BtNext
+    };
+    let mut stmts = vec![
+        jsast::if_(
+            jsast::unary(
+                jsast::UnOp::Not,
+                bt_rt_call(step_helper, vec![jsast::id("$native0")]),
+            ),
+            vec![jsast::ret(hybrid_none_expr(lcx, lcx.sig.result, none_idx)?)],
+        ),
+        jsast::const_("$nn", bt_rt_res(0)),
+        jsast::const_("$ni", bt_rt_res(1)),
+    ];
+    let nn = jsast::id("$nn");
+    let ni = jsast::id("$ni");
+    let payload = match family {
+        HybridIterFamily::Iter
+        | HybridIterFamily::IterMut
+        | HybridIterFamily::Range
+        | HybridIterFamily::RangeMut => jsast::array(vec![
+            hybrid_key_ref(nn.clone(), ni.clone(), meta)?,
+            hybrid_val_ref(nn, ni, meta),
+        ]),
+        HybridIterFamily::Keys => hybrid_key_ref(nn, ni, meta)?,
+        HybridIterFamily::Values | HybridIterFamily::ValuesMut => hybrid_val_ref(nn, ni, meta),
+        HybridIterFamily::IntoIter => jsast::array(vec![
+            hybrid_owned_key_from_node(nn.clone(), ni.clone(), meta)?,
+            hybrid_owned_val_from_node(nn, ni, meta),
+        ]),
+        HybridIterFamily::IntoKeys => {
+            let owned_k = hybrid_owned_key_from_node(nn.clone(), ni.clone(), meta)?;
+            if let Some(glue) = lcx.element_glue {
+                stmts.push(jsast::const_("$nk", owned_k));
+                let v_drop_arg = hybrid_val_ref(nn, ni, meta);
+                stmts.push(jsast::expr_stmt(jsast::call(
+                    jsast::id(glue.as_str()),
+                    vec![v_drop_arg],
+                )));
+                jsast::id("$nk")
+            } else {
+                owned_k
+            }
+        }
+        HybridIterFamily::IntoValues => hybrid_owned_val_from_node(nn, ni, meta),
+    };
+    stmts.push(jsast::ret(hybrid_some_expr(
+        lcx,
+        lcx.sig.result,
+        some_idx,
+        some_field,
+        payload,
+    )?));
+    Ok(NativeBody {
+        parameters: hybrid_params(1),
+        statements: stmts,
+    })
+}
+
+fn emit_hybrid_iter_size_hint(
+    cx: &HybridBTreeCx<'_>,
+    family: HybridIterFamily,
+) -> Result<NativeBody, String> {
+    let lcx = cx.lcx;
+    hybrid_check_sig(lcx.sig, 1)?;
+    let (hi_ty, none_idx, some_idx, some_field) = hybrid_size_hint_layout(lcx)?;
+    let hi_some = hybrid_some_expr(lcx, hi_ty, some_idx, some_field, jsast::id("$nl"))?;
+    let ret_expr = if family.is_range() {
+        let hi_none = hybrid_none_expr(lcx, hi_ty, none_idx)?;
+        jsast::cond(
+            jsast::binary(BinOp::Ge, jsast::id("$nl"), jsast::num(0)),
+            jsast::array(vec![jsast::id("$nl"), hi_some]),
+            jsast::array(vec![jsast::num(0), hi_none]),
+        )
+    } else {
+        jsast::array(vec![jsast::id("$nl"), hi_some])
+    };
+    Ok(NativeBody {
+        parameters: hybrid_params(1),
+        statements: vec![
+            jsast::const_("$nl", jsast::member(jsast::id("$native0"), "rem")),
+            jsast::ret(ret_expr),
+        ],
+    })
+}
+
+fn emit_hybrid_iter_drop(cx: &HybridBTreeCx<'_>) -> Result<NativeBody, String> {
+    let lcx = cx.lcx;
+    hybrid_check_sig(lcx.sig, 1)?;
+    if !lcx.table.is_zst(lcx.sig.result) {
+        return Err("legality.unsupported-btree iter drop return not unit".to_owned());
+    }
+    let stmts = if let Some(glue) = lcx.element_glue {
+        vec![
+            jsast::expr_stmt(bt_rt_call(
+                ShimHelper::BtIterDrop,
+                vec![
+                    jsast::id("$native0"),
+                    jsast::null(),
+                    hybrid_drop_cb(glue, &cx.meta),
+                ],
+            )),
+            jsast::ret_void(),
+        ]
+    } else {
+        vec![jsast::ret_void()]
+    };
+    Ok(NativeBody {
+        parameters: hybrid_params(1),
+        statements: stmts,
+    })
+}
+
+fn emit_hybrid_btree_basic(cx: &HybridBTreeCx<'_>, map_op: MapOp) -> Result<NativeBody, String> {
+    let lcx = cx.lcx;
+    let meta = &cx.meta;
+    let v_zst = matches!(meta.v_repr, HybridValRepr::Zst { .. });
+    let cmp = hybrid_cmp(meta);
+    match map_op {
+        MapOp::New => {
+            hybrid_check_sig(lcx.sig, 0)?;
+            if lcx.table.peeled(lcx.sig.result) != meta.map_desc.id {
+                return Err("legality.unsupported-btree new return mismatch".to_owned());
+            }
+            Ok(NativeBody {
+                parameters: Vec::new(),
+                statements: vec![jsast::ret(bt_rt_call(
+                    ShimHelper::BtNew,
+                    vec![jsast::boolean(v_zst && !meta.preserve_key)],
+                ))],
+            })
+        }
+        MapOp::Len => {
+            hybrid_check_sig(lcx.sig, 1)?;
+            hybrid_check_usize_ty(lcx.table, lcx.sig.result)?;
+            Ok(NativeBody {
+                parameters: hybrid_params(1),
+                statements: vec![jsast::ret(jsast::member(hybrid_recv(meta), "size"))],
+            })
+        }
+        MapOp::IsEmpty => {
+            hybrid_check_sig(lcx.sig, 1)?;
+            if lcx
+                .table
+                .get(lcx.table.peeled(lcx.sig.result))
+                .map(|d| &d.kind)
+                != Some(&TypeKind::Bool)
+            {
+                return Err("legality.unsupported-btree is_empty not bool".to_owned());
+            }
+            Ok(NativeBody {
+                parameters: hybrid_params(1),
+                statements: vec![jsast::ret(jsast::binary(
+                    BinOp::StrictEq,
+                    jsast::member(hybrid_recv(meta), "size"),
+                    jsast::num(0),
+                ))],
+            })
+        }
+        MapOp::Drop => {
+            hybrid_check_sig(lcx.sig, 1)?;
+            if !lcx.table.is_zst(lcx.sig.result) {
+                return Err("legality.unsupported-btree drop return not unit".to_owned());
+            }
+            let stmts = if let Some(glue) = lcx.element_glue {
+                vec![
+                    jsast::expr_stmt(bt_rt_call(
+                        ShimHelper::BtClear,
+                        vec![hybrid_recv(meta), jsast::null(), hybrid_drop_cb(glue, meta)],
+                    )),
+                    jsast::ret_void(),
+                ]
+            } else {
+                vec![jsast::ret_void()]
+            };
+            Ok(NativeBody {
+                parameters: hybrid_params(1),
+                statements: stmts,
+            })
+        }
+        MapOp::Clear => {
+            hybrid_check_sig(lcx.sig, 1)?;
+            if !lcx.table.is_zst(lcx.sig.result) {
+                return Err("legality.unsupported-btree clear return not unit".to_owned());
+            }
+            let dv = lcx
+                .element_glue
+                .map_or_else(jsast::null, |g| hybrid_drop_cb(g, meta));
+            Ok(NativeBody {
+                parameters: hybrid_params(1),
+                statements: vec![
+                    jsast::expr_stmt(bt_rt_call(
+                        ShimHelper::BtClear,
+                        vec![hybrid_recv(meta), jsast::null(), dv],
+                    )),
+                    jsast::ret_void(),
+                ],
+            })
+        }
+        MapOp::ContainsKey => {
+            hybrid_check_sig(lcx.sig, 2)?;
+            if lcx
+                .table
+                .get(lcx.table.peeled(lcx.sig.result))
+                .map(|d| &d.kind)
+                != Some(&TypeKind::Bool)
+            {
+                return Err("legality.unsupported-btree contains_key not bool".to_owned());
+            }
+            let key = hybrid_key_from_lookup(cx, lcx.sig.arguments[1], jsast::id("$native1"))?;
+            Ok(NativeBody {
+                parameters: hybrid_params(2),
+                statements: vec![jsast::ret(bt_rt_call(
+                    ShimHelper::BtHas,
+                    vec![hybrid_recv(meta), key, cmp],
+                ))],
+            })
+        }
+        MapOp::Get | MapOp::GetMut => {
+            hybrid_check_sig(lcx.sig, 2)?;
+            let (none_idx, some_idx, some_field) = hybrid_option_layout(
+                lcx,
+                lcx.sig.result,
+                HybridOptionPayload::Ref {
+                    pointee: meta.v_desc.id,
+                    mutable: map_op == MapOp::GetMut,
+                },
+            )?;
+            let key = hybrid_key_from_lookup(cx, lcx.sig.arguments[1], jsast::id("$native1"))?;
+            let val_ref = hybrid_val_ref(bt_rt_res(0), bt_rt_res(1), meta);
+            Ok(NativeBody {
+                parameters: hybrid_params(2),
+                statements: vec![
+                    jsast::if_(
+                        jsast::unary(
+                            jsast::UnOp::Not,
+                            bt_rt_call(ShimHelper::BtFind, vec![hybrid_recv(meta), key, cmp]),
+                        ),
+                        vec![jsast::ret(hybrid_none_expr(lcx, lcx.sig.result, none_idx)?)],
+                    ),
+                    jsast::ret(hybrid_some_expr(
+                        lcx,
+                        lcx.sig.result,
+                        some_idx,
+                        some_field,
+                        val_ref,
+                    )?),
+                ],
+            })
+        }
+        MapOp::GetKeyValue => {
+            hybrid_check_sig(lcx.sig, 2)?;
+            let (none_idx, some_idx, some_field) = hybrid_option_layout(
+                lcx,
+                lcx.sig.result,
+                HybridOptionPayload::RefPair {
+                    first: meta.k_desc.id,
+                    second: meta.v_desc.id,
+                },
+            )?;
+            let key = hybrid_key_from_lookup(cx, lcx.sig.arguments[1], jsast::id("$native1"))?;
+            let nn = jsast::id("$nn");
+            let ni = jsast::id("$ni");
+            let pair = jsast::array(vec![
+                hybrid_key_ref(nn.clone(), ni.clone(), meta)?,
+                hybrid_val_ref(nn, ni, meta),
+            ]);
+            Ok(NativeBody {
+                parameters: hybrid_params(2),
+                statements: vec![
+                    jsast::if_(
+                        jsast::unary(
+                            jsast::UnOp::Not,
+                            bt_rt_call(ShimHelper::BtFind, vec![hybrid_recv(meta), key, cmp]),
+                        ),
+                        vec![jsast::ret(hybrid_none_expr(lcx, lcx.sig.result, none_idx)?)],
+                    ),
+                    jsast::const_("$nn", bt_rt_res(0)),
+                    jsast::const_("$ni", bt_rt_res(1)),
+                    jsast::ret(hybrid_some_expr(
+                        lcx,
+                        lcx.sig.result,
+                        some_idx,
+                        some_field,
+                        pair,
+                    )?),
+                ],
+            })
+        }
+        MapOp::Insert | MapOp::Remove | MapOp::RemoveEntry | MapOp::Entry => {
+            emit_hybrid_btree_mutation(cx, map_op)
+        }
+        MapOp::WithCapacity
+        | MapOp::WithHasher
+        | MapOp::WithCapacityAndHasher
+        | MapOp::Clone
+        | MapOp::Iter
+        | MapOp::IterMut
+        | MapOp::Keys
+        | MapOp::Values
+        | MapOp::ValuesMut
+        | MapOp::IntoIter
+        | MapOp::IntoKeys
+        | MapOp::IntoValues
+        | MapOp::Reserve
+        | MapOp::ShrinkToFit
+        | MapOp::ShrinkTo => Err("legality.unsupported-btree unexpected basic MapOp".to_owned()),
+    }
+}
+
+fn emit_hybrid_btree_mutation(cx: &HybridBTreeCx<'_>, map_op: MapOp) -> Result<NativeBody, String> {
+    let lcx = cx.lcx;
+    let meta = &cx.meta;
+    let v_zst = matches!(meta.v_repr, HybridValRepr::Zst { .. });
+    let cmp = hybrid_cmp(meta);
+    match map_op {
+        MapOp::Insert => {
+            hybrid_check_sig(lcx.sig, 3)?;
+            if lcx.table.peeled(lcx.sig.arguments[2]) != meta.v_desc.id {
+                return Err("legality.unsupported-btree insert val arg mismatch".to_owned());
+            }
+            let (none_idx, some_idx, some_field) = hybrid_option_layout(
+                lcx,
+                lcx.sig.result,
+                HybridOptionPayload::Value(meta.v_desc.id),
+            )?;
+            let key = hybrid_key_from_owned(cx, lcx.sig.arguments[1], jsast::id("$native1"))?;
+            let val_arg = if v_zst {
+                jsast::num(0)
+            } else {
+                jsast::id("$native2")
+            };
+            let mut set_args = vec![hybrid_recv(meta), key, val_arg, cmp];
+            if meta.preserve_key {
+                set_args.push(jsast::id("$native1"));
+            }
+            let mut stmts = vec![jsast::const_(
+                "$nh",
+                bt_rt_call(ShimHelper::BtSet, set_args),
+            )];
+            if lcx.element_glue.is_none() {
+                stmts.push(jsast::if_(
+                    jsast::binary(
+                        BinOp::Gt,
+                        jsast::member(jsast::id("arguments"), "length"),
+                        jsast::num(3),
+                    ),
+                    vec![jsast::ret_void()],
+                ));
+            }
+            let old_val = if v_zst {
+                jsast::undefined()
+            } else {
+                bt_rt_res(2)
+            };
+            stmts.push(jsast::ret(jsast::cond(
+                jsast::id("$nh"),
+                hybrid_some_expr(lcx, lcx.sig.result, some_idx, some_field, old_val)?,
+                hybrid_none_expr(lcx, lcx.sig.result, none_idx)?,
+            )));
+            Ok(NativeBody {
+                parameters: hybrid_params(3),
+                statements: stmts,
+            })
+        }
+        MapOp::Remove => {
+            hybrid_check_sig(lcx.sig, 2)?;
+            let (none_idx, some_idx, some_field) = hybrid_option_layout(
+                lcx,
+                lcx.sig.result,
+                HybridOptionPayload::Value(meta.v_desc.id),
+            )?;
+            let key = hybrid_key_from_lookup(cx, lcx.sig.arguments[1], jsast::id("$native1"))?;
+            let mut stmts = vec![jsast::if_(
+                jsast::unary(
+                    jsast::UnOp::Not,
+                    bt_rt_call(ShimHelper::BtDel, vec![hybrid_recv(meta), key, cmp]),
+                ),
+                vec![jsast::ret(hybrid_none_expr(lcx, lcx.sig.result, none_idx)?)],
+            )];
+            if lcx.element_glue.is_none() {
+                stmts.push(jsast::if_(
+                    jsast::binary(
+                        BinOp::Gt,
+                        jsast::member(jsast::id("arguments"), "length"),
+                        jsast::num(2),
+                    ),
+                    vec![jsast::ret_void()],
+                ));
+            }
+            stmts.push(jsast::ret(hybrid_some_expr(
+                lcx,
+                lcx.sig.result,
+                some_idx,
+                some_field,
+                hybrid_removed_val(meta),
+            )?));
+            Ok(NativeBody {
+                parameters: hybrid_params(2),
+                statements: stmts,
+            })
+        }
+        MapOp::RemoveEntry => {
+            hybrid_check_sig(lcx.sig, 2)?;
+            let (none_idx, some_idx, some_field) = hybrid_option_layout(
+                lcx,
+                lcx.sig.result,
+                HybridOptionPayload::ValuePair {
+                    first: meta.k_desc.id,
+                    second: meta.v_desc.id,
+                },
+            )?;
+            let key = hybrid_key_from_lookup(cx, lcx.sig.arguments[1], jsast::id("$native1"))?;
+            let pair = jsast::array(vec![hybrid_removed_key(meta)?, hybrid_removed_val(meta)]);
+            Ok(NativeBody {
+                parameters: hybrid_params(2),
+                statements: vec![
+                    jsast::if_(
+                        jsast::unary(
+                            jsast::UnOp::Not,
+                            bt_rt_call(ShimHelper::BtDel, vec![hybrid_recv(meta), key, cmp]),
+                        ),
+                        vec![jsast::ret(hybrid_none_expr(lcx, lcx.sig.result, none_idx)?)],
+                    ),
+                    jsast::ret(hybrid_some_expr(
+                        lcx,
+                        lcx.sig.result,
+                        some_idx,
+                        some_field,
+                        pair,
+                    )?),
+                ],
+            })
+        }
+        MapOp::Entry => {
+            hybrid_check_sig(lcx.sig, 2)?;
+            let (occ_idx, occ_field, vac_idx, vac_field) =
+                hybrid_entry_enum_layout(lcx, lcx.sig.result)?;
+            let key = hybrid_key_from_owned(cx, lcx.sig.arguments[1], jsast::id("$native1"))?;
+            let occ_obj = jsast::object_of(vec![
+                ("m", jsast::id("$nm")),
+                ("n", bt_rt_res(0)),
+                ("i", bt_rt_res(1)),
+                ("k", jsast::id("$nmk")),
+            ]);
+            let vac_obj = jsast::object_of(vec![
+                ("m", jsast::id("$nm")),
+                ("k", jsast::id("$nmk")),
+                ("rk", jsast::id("$native1")),
+            ]);
+            let occ_enum = crate::lower::js::value::enum_value(
+                lcx.table,
+                lcx.interns,
+                lcx.sig.result,
+                occ_idx,
+                vec![(occ_field, occ_obj)],
+            )
+            .ok_or_else(|| {
+                "legality.unsupported-btree Entry::Occupied enum_value failed".to_owned()
+            })?;
+            let vac_enum = crate::lower::js::value::enum_value(
+                lcx.table,
+                lcx.interns,
+                lcx.sig.result,
+                vac_idx,
+                vec![(vac_field, vac_obj)],
+            )
+            .ok_or_else(|| {
+                "legality.unsupported-btree Entry::Vacant enum_value failed".to_owned()
+            })?;
+            Ok(NativeBody {
+                parameters: hybrid_params(2),
+                statements: vec![
+                    jsast::const_("$nm", hybrid_recv(meta)),
+                    jsast::const_("$nmk", key),
+                    jsast::if_(
+                        bt_rt_call(
+                            ShimHelper::BtFind,
+                            vec![jsast::id("$nm"), jsast::id("$nmk"), cmp],
+                        ),
+                        vec![jsast::ret(occ_enum)],
+                    ),
+                    jsast::ret(vac_enum),
+                ],
+            })
+        }
+        MapOp::New
+        | MapOp::Len
+        | MapOp::IsEmpty
+        | MapOp::Drop
+        | MapOp::Clear
+        | MapOp::ContainsKey
+        | MapOp::Get
+        | MapOp::GetMut
+        | MapOp::GetKeyValue
+        | MapOp::WithCapacity
+        | MapOp::WithHasher
+        | MapOp::WithCapacityAndHasher
+        | MapOp::Clone
+        | MapOp::Iter
+        | MapOp::IterMut
+        | MapOp::Keys
+        | MapOp::Values
+        | MapOp::ValuesMut
+        | MapOp::IntoIter
+        | MapOp::IntoKeys
+        | MapOp::IntoValues
+        | MapOp::Reserve
+        | MapOp::ShrinkToFit
+        | MapOp::ShrinkTo => Err("legality.unsupported-btree unexpected mutation MapOp".to_owned()),
+    }
+}
+
+fn emit_hybrid_btree_clone(cx: &HybridBTreeCx<'_>) -> Result<NativeBody, String> {
+    let lcx = cx.lcx;
+    let meta = &cx.meta;
+    hybrid_check_sig(lcx.sig, 1)?;
+    if lcx.table.peeled(lcx.sig.result) != meta.map_desc.id {
+        return Err("legality.unsupported-btree clone return mismatch".to_owned());
+    }
+    if meta.preserve_key && !(lcx.native_string_enabled && meta.str_repr.is_bytes()) {
+        return Err("legality.unsupported-btree clone requires native String".to_owned());
+    }
+    let val_kind = hybrid_classify_clone_val(cx)
+        .ok_or_else(|| "legality.unsupported-btree non-trivially-cloneable value".to_owned())?;
+    let clone_nstr = |e: Expr| {
+        let s = jsast::member(e, "s");
+        jsast::object_of(vec![("s", s.clone()), ("cap", jsast::member(s, "length"))])
+    };
+    let cv = if meta.preserve_key {
+        let cloned_k = clone_nstr(jsast::index(jsast::id("$nv"), jsast::num(1)));
+        let cloned_v = match val_kind {
+            HybridCloneValKind::Zst => jsast::num(0),
+            HybridCloneValKind::DirectCopy => jsast::index(jsast::id("$nv"), jsast::num(0)),
+            HybridCloneValKind::NativeString => {
+                clone_nstr(jsast::index(jsast::id("$nv"), jsast::num(0)))
+            }
+        };
+        jsast::arrow(
+            vec!["$nv".to_owned()],
+            jsast::array(vec![cloned_v, cloned_k]),
+        )
+    } else {
+        match val_kind {
+            HybridCloneValKind::Zst | HybridCloneValKind::DirectCopy => jsast::null(),
+            HybridCloneValKind::NativeString => {
+                jsast::arrow(vec!["$nv".to_owned()], clone_nstr(jsast::id("$nv")))
+            }
+        }
+    };
+    Ok(NativeBody {
+        parameters: hybrid_params(1),
+        statements: vec![jsast::ret(bt_rt_call(
+            ShimHelper::BtClone,
+            vec![hybrid_recv(meta), jsast::null(), cv],
+        ))],
+    })
+}
+
+#[derive(Clone, Copy)]
+enum HybridOrderedOp {
+    Clone,
+    Produce(HybridIterFamily),
+    Next(HybridIterFamily),
+    NextBack(HybridIterFamily),
+    SizeHint(HybridIterFamily),
+    Len,
+    IterClone,
+    IterDefault,
+    IntoIterDrop,
+}
+
+const HYBRID_ORDERED_OPS: &[(StandardOperation, HybridOrderedOp)] = &[
+    (StandardOperation::BTreeMapClone, HybridOrderedOp::Clone),
+    (
+        StandardOperation::BTreeMapIter,
+        HybridOrderedOp::Produce(HybridIterFamily::Iter),
+    ),
+    (
+        StandardOperation::BTreeMapIterNext,
+        HybridOrderedOp::Next(HybridIterFamily::Iter),
+    ),
+    (
+        StandardOperation::BTreeMapIterNextBack,
+        HybridOrderedOp::NextBack(HybridIterFamily::Iter),
+    ),
+    (
+        StandardOperation::BTreeMapIterSizeHint,
+        HybridOrderedOp::SizeHint(HybridIterFamily::Iter),
+    ),
+    (StandardOperation::BTreeMapIterLen, HybridOrderedOp::Len),
+    (
+        StandardOperation::BTreeMapIterClone,
+        HybridOrderedOp::IterClone,
+    ),
+    (
+        StandardOperation::BTreeMapIterDefault,
+        HybridOrderedOp::IterDefault,
+    ),
+    (
+        StandardOperation::BTreeMapKeys,
+        HybridOrderedOp::Produce(HybridIterFamily::Keys),
+    ),
+    (
+        StandardOperation::BTreeMapKeysNext,
+        HybridOrderedOp::Next(HybridIterFamily::Keys),
+    ),
+    (
+        StandardOperation::BTreeMapKeysNextBack,
+        HybridOrderedOp::NextBack(HybridIterFamily::Keys),
+    ),
+    (
+        StandardOperation::BTreeMapKeysSizeHint,
+        HybridOrderedOp::SizeHint(HybridIterFamily::Keys),
+    ),
+    (StandardOperation::BTreeMapKeysLen, HybridOrderedOp::Len),
+    (
+        StandardOperation::BTreeMapKeysClone,
+        HybridOrderedOp::IterClone,
+    ),
+    (
+        StandardOperation::BTreeMapKeysDefault,
+        HybridOrderedOp::IterDefault,
+    ),
+    (
+        StandardOperation::BTreeMapValues,
+        HybridOrderedOp::Produce(HybridIterFamily::Values),
+    ),
+    (
+        StandardOperation::BTreeMapValuesNext,
+        HybridOrderedOp::Next(HybridIterFamily::Values),
+    ),
+    (
+        StandardOperation::BTreeMapValuesNextBack,
+        HybridOrderedOp::NextBack(HybridIterFamily::Values),
+    ),
+    (
+        StandardOperation::BTreeMapValuesSizeHint,
+        HybridOrderedOp::SizeHint(HybridIterFamily::Values),
+    ),
+    (StandardOperation::BTreeMapValuesLen, HybridOrderedOp::Len),
+    (
+        StandardOperation::BTreeMapValuesClone,
+        HybridOrderedOp::IterClone,
+    ),
+    (
+        StandardOperation::BTreeMapValuesDefault,
+        HybridOrderedOp::IterDefault,
+    ),
+    (
+        StandardOperation::BTreeMapIntoIter,
+        HybridOrderedOp::Produce(HybridIterFamily::IntoIter),
+    ),
+    (
+        StandardOperation::BTreeMapIntoIterNext,
+        HybridOrderedOp::Next(HybridIterFamily::IntoIter),
+    ),
+    (
+        StandardOperation::BTreeMapIntoIterNextBack,
+        HybridOrderedOp::NextBack(HybridIterFamily::IntoIter),
+    ),
+    (
+        StandardOperation::BTreeMapIntoIterSizeHint,
+        HybridOrderedOp::SizeHint(HybridIterFamily::IntoIter),
+    ),
+    (StandardOperation::BTreeMapIntoIterLen, HybridOrderedOp::Len),
+    (
+        StandardOperation::BTreeMapIntoIterDefault,
+        HybridOrderedOp::IterDefault,
+    ),
+    (
+        StandardOperation::BTreeMapIntoIterDrop,
+        HybridOrderedOp::IntoIterDrop,
+    ),
+];
+
+fn emit_hybrid_btree_ordered(
+    cx: &HybridBTreeCx<'_>,
+    std_op: StandardOperation,
+) -> Result<NativeBody, String> {
+    let lcx = cx.lcx;
+    let meta = &cx.meta;
+    let ordered = HYBRID_ORDERED_OPS
+        .iter()
+        .find(|&&(k, _)| k == std_op)
+        .map(|&(_, v)| v)
+        .ok_or_else(|| "legality.unsupported-btree non-ordered StandardOperation".to_owned())?;
+    match ordered {
+        HybridOrderedOp::Clone => emit_hybrid_btree_clone(cx),
+        HybridOrderedOp::Produce(family) => {
+            hybrid_check_sig(lcx.sig, 1)?;
+            if family.yields_key()
+                && meta.k_kind == HybridKeyKind::OwnedString
+                && !meta.preserve_key
+            {
+                return Err("legality.unsupported-btree iter requires preserve_key".to_owned());
+            }
+            hybrid_check_kv_struct(lcx.table, lcx.sig.result, meta.k_desc.id, meta.v_desc.id)?;
+            Ok(NativeBody {
+                parameters: hybrid_params(1),
+                statements: vec![jsast::ret(bt_rt_call(
+                    ShimHelper::BtIter,
+                    vec![hybrid_recv(meta)],
+                ))],
+            })
+        }
+        HybridOrderedOp::Next(family) => emit_hybrid_iter_next(cx, family, false),
+        HybridOrderedOp::NextBack(family) => emit_hybrid_iter_next(cx, family, true),
+        HybridOrderedOp::SizeHint(family) => emit_hybrid_iter_size_hint(cx, family),
+        HybridOrderedOp::Len => {
+            hybrid_check_sig(lcx.sig, 1)?;
+            hybrid_check_usize_ty(lcx.table, lcx.sig.result)?;
+            Ok(NativeBody {
+                parameters: hybrid_params(1),
+                statements: vec![jsast::ret(jsast::member(jsast::id("$native0"), "rem"))],
+            })
+        }
+        HybridOrderedOp::IterClone => {
+            hybrid_check_sig(lcx.sig, 1)?;
+            hybrid_check_kv_struct(lcx.table, lcx.sig.result, meta.k_desc.id, meta.v_desc.id)?;
+            Ok(NativeBody {
+                parameters: hybrid_params(1),
+                statements: vec![jsast::ret(bt_rt_call(
+                    ShimHelper::BtIterClone,
+                    vec![jsast::id("$native0")],
+                ))],
+            })
+        }
+        HybridOrderedOp::IterDefault => {
+            hybrid_check_sig(lcx.sig, 0)?;
+            hybrid_check_kv_struct(lcx.table, lcx.sig.result, meta.k_desc.id, meta.v_desc.id)?;
+            Ok(NativeBody {
+                parameters: Vec::new(),
+                statements: vec![jsast::ret(bt_rt_call(ShimHelper::BtIterEmpty, vec![]))],
+            })
+        }
+        HybridOrderedOp::IntoIterDrop => emit_hybrid_iter_drop(cx),
+    }
+}
+
+fn emit_hybrid_btree_endpoints(
+    cx: &HybridBTreeCx<'_>,
+    ext_op: BTreeExtOp,
+) -> Result<NativeBody, String> {
+    let lcx = cx.lcx;
+    let meta = &cx.meta;
+    match ext_op {
+        BTreeExtOp::FirstKeyValue | BTreeExtOp::LastKeyValue => {
+            hybrid_check_sig(lcx.sig, 1)?;
+            let (none_idx, some_idx, some_field) = hybrid_option_layout(
+                lcx,
+                lcx.sig.result,
+                HybridOptionPayload::RefPair {
+                    first: meta.k_desc.id,
+                    second: meta.v_desc.id,
+                },
+            )?;
+            let helper = if ext_op == BTreeExtOp::FirstKeyValue {
+                ShimHelper::BtFirst
+            } else {
+                ShimHelper::BtLast
+            };
+            let nn = jsast::id("$nn");
+            let ni = jsast::id("$ni");
+            let pair = jsast::array(vec![
+                hybrid_key_ref(nn.clone(), ni.clone(), meta)?,
+                hybrid_val_ref(nn, ni, meta),
+            ]);
+            Ok(NativeBody {
+                parameters: hybrid_params(1),
+                statements: vec![
+                    jsast::if_(
+                        jsast::unary(
+                            jsast::UnOp::Not,
+                            bt_rt_call(helper, vec![hybrid_recv(meta)]),
+                        ),
+                        vec![jsast::ret(hybrid_none_expr(lcx, lcx.sig.result, none_idx)?)],
+                    ),
+                    jsast::const_("$nn", bt_rt_res(0)),
+                    jsast::const_("$ni", bt_rt_res(1)),
+                    jsast::ret(hybrid_some_expr(
+                        lcx,
+                        lcx.sig.result,
+                        some_idx,
+                        some_field,
+                        pair,
+                    )?),
+                ],
+            })
+        }
+        BTreeExtOp::PopFirst | BTreeExtOp::PopLast => {
+            hybrid_check_sig(lcx.sig, 1)?;
+            let (none_idx, some_idx, some_field) = hybrid_option_layout(
+                lcx,
+                lcx.sig.result,
+                HybridOptionPayload::ValuePair {
+                    first: meta.k_desc.id,
+                    second: meta.v_desc.id,
+                },
+            )?;
+            let helper = if ext_op == BTreeExtOp::PopFirst {
+                ShimHelper::BtPopFirst
+            } else {
+                ShimHelper::BtPopLast
+            };
+            let pair = jsast::array(vec![hybrid_removed_key(meta)?, hybrid_removed_val(meta)]);
+            Ok(NativeBody {
+                parameters: hybrid_params(1),
+                statements: vec![
+                    jsast::if_(
+                        jsast::unary(
+                            jsast::UnOp::Not,
+                            bt_rt_call(helper, vec![hybrid_recv(meta)]),
+                        ),
+                        vec![jsast::ret(hybrid_none_expr(lcx, lcx.sig.result, none_idx)?)],
+                    ),
+                    jsast::ret(hybrid_some_expr(
+                        lcx,
+                        lcx.sig.result,
+                        some_idx,
+                        some_field,
+                        pair,
+                    )?),
+                ],
+            })
+        }
+        BTreeExtOp::FirstEntry | BTreeExtOp::LastEntry => {
+            hybrid_check_sig(lcx.sig, 1)?;
+            let (none_idx, some_idx, some_field) = hybrid_option_layout(
+                lcx,
+                lcx.sig.result,
+                HybridOptionPayload::KvStruct {
+                    k_id: meta.k_desc.id,
+                    v_id: meta.v_desc.id,
+                },
+            )?;
+            let helper = if ext_op == BTreeExtOp::FirstEntry {
+                ShimHelper::BtFirst
+            } else {
+                ShimHelper::BtLast
+            };
+            let occ_obj = jsast::object_of(vec![
+                ("m", jsast::id("$nm")),
+                ("n", jsast::id("$nn")),
+                ("i", jsast::id("$ni")),
+                (
+                    "k",
+                    jsast::index(jsast::member(jsast::id("$nn"), "k"), jsast::id("$ni")),
+                ),
+            ]);
+            Ok(NativeBody {
+                parameters: hybrid_params(1),
+                statements: vec![
+                    jsast::const_("$nm", hybrid_recv(meta)),
+                    jsast::if_(
+                        jsast::unary(jsast::UnOp::Not, bt_rt_call(helper, vec![jsast::id("$nm")])),
+                        vec![jsast::ret(hybrid_none_expr(lcx, lcx.sig.result, none_idx)?)],
+                    ),
+                    jsast::const_("$nn", bt_rt_res(0)),
+                    jsast::const_("$ni", bt_rt_res(1)),
+                    jsast::ret(hybrid_some_expr(
+                        lcx,
+                        lcx.sig.result,
+                        some_idx,
+                        some_field,
+                        occ_obj,
+                    )?),
+                ],
+            })
+        }
+        BTreeExtOp::IterMut
+        | BTreeExtOp::ValuesMut
+        | BTreeExtOp::IntoKeys
+        | BTreeExtOp::IntoValues
+        | BTreeExtOp::Range
+        | BTreeExtOp::RangeMut
+        | BTreeExtOp::IterNext(_)
+        | BTreeExtOp::IterNextBack(_)
+        | BTreeExtOp::IterSizeHint(_)
+        | BTreeExtOp::IterLen(_)
+        | BTreeExtOp::IterClone(_)
+        | BTreeExtOp::IterDefault(_)
+        | BTreeExtOp::IterDrop(_) => {
+            Err("legality.unsupported-btree unexpected endpoint op".to_owned())
+        }
+    }
+}
+
+fn emit_hybrid_btree_ext(cx: &HybridBTreeCx<'_>, ext_op: BTreeExtOp) -> Result<NativeBody, String> {
+    let lcx = cx.lcx;
+    let meta = &cx.meta;
+    match ext_op {
+        BTreeExtOp::FirstKeyValue
+        | BTreeExtOp::LastKeyValue
+        | BTreeExtOp::PopFirst
+        | BTreeExtOp::PopLast
+        | BTreeExtOp::FirstEntry
+        | BTreeExtOp::LastEntry => emit_hybrid_btree_endpoints(cx, ext_op),
+        BTreeExtOp::IterMut
+        | BTreeExtOp::ValuesMut
+        | BTreeExtOp::IntoKeys
+        | BTreeExtOp::IntoValues => {
+            hybrid_check_sig(lcx.sig, 1)?;
+            if matches!(ext_op, BTreeExtOp::IterMut | BTreeExtOp::IntoKeys)
+                && meta.k_kind == HybridKeyKind::OwnedString
+                && !meta.preserve_key
+            {
+                return Err("legality.unsupported-btree ext iter requires preserve_key".to_owned());
+            }
+            hybrid_check_kv_struct(lcx.table, lcx.sig.result, meta.k_desc.id, meta.v_desc.id)?;
+            Ok(NativeBody {
+                parameters: hybrid_params(1),
+                statements: vec![jsast::ret(bt_rt_call(
+                    ShimHelper::BtIter,
+                    vec![hybrid_recv(meta)],
+                ))],
+            })
+        }
+        BTreeExtOp::Range | BTreeExtOp::RangeMut => {
+            hybrid_check_sig(lcx.sig, 2)?;
+            if meta.k_kind == HybridKeyKind::OwnedString && !meta.preserve_key {
+                return Err("legality.unsupported-btree range requires preserve_key".to_owned());
+            }
+            hybrid_check_kv_struct(lcx.table, lcx.sig.result, meta.k_desc.id, meta.v_desc.id)?;
+            let (mut stmts, lo, lo_kind, hi, hi_kind) =
+                hybrid_range_bounds(cx, lcx.sig.arguments[1], jsast::id("$native1"))?;
+            stmts.push(jsast::ret(bt_rt_call(
+                ShimHelper::BtRange,
+                vec![
+                    hybrid_recv(meta),
+                    lo,
+                    lo_kind,
+                    hi,
+                    hi_kind,
+                    hybrid_cmp(meta),
+                ],
+            )));
+            Ok(NativeBody {
+                parameters: hybrid_params(2),
+                statements: stmts,
+            })
+        }
+        BTreeExtOp::IterNext(fam) => {
+            emit_hybrid_iter_next(cx, HybridIterFamily::from_ext(fam), false)
+        }
+        BTreeExtOp::IterNextBack(fam) => {
+            emit_hybrid_iter_next(cx, HybridIterFamily::from_ext(fam), true)
+        }
+        BTreeExtOp::IterSizeHint(fam) => {
+            emit_hybrid_iter_size_hint(cx, HybridIterFamily::from_ext(fam))
+        }
+        BTreeExtOp::IterLen(fam) => {
+            if matches!(
+                fam,
+                BTreeExtIterFamily::Range | BTreeExtIterFamily::RangeMut
+            ) {
+                return Err("legality.unsupported-btree range has no ExactSizeIterator".to_owned());
+            }
+            hybrid_check_sig(lcx.sig, 1)?;
+            hybrid_check_usize_ty(lcx.table, lcx.sig.result)?;
+            Ok(NativeBody {
+                parameters: hybrid_params(1),
+                statements: vec![jsast::ret(jsast::member(jsast::id("$native0"), "rem"))],
+            })
+        }
+        BTreeExtOp::IterClone(fam) => {
+            if fam != BTreeExtIterFamily::Range {
+                return Err("legality.unsupported-btree non-cloneable ext iter".to_owned());
+            }
+            hybrid_check_sig(lcx.sig, 1)?;
+            hybrid_check_kv_struct(lcx.table, lcx.sig.result, meta.k_desc.id, meta.v_desc.id)?;
+            Ok(NativeBody {
+                parameters: hybrid_params(1),
+                statements: vec![jsast::ret(bt_rt_call(
+                    ShimHelper::BtIterClone,
+                    vec![jsast::id("$native0")],
+                ))],
+            })
+        }
+        BTreeExtOp::IterDefault(_) => {
+            hybrid_check_sig(lcx.sig, 0)?;
+            hybrid_check_kv_struct(lcx.table, lcx.sig.result, meta.k_desc.id, meta.v_desc.id)?;
+            Ok(NativeBody {
+                parameters: Vec::new(),
+                statements: vec![jsast::ret(bt_rt_call(ShimHelper::BtIterEmpty, vec![]))],
+            })
+        }
+        BTreeExtOp::IterDrop(fam) => {
+            if !matches!(
+                fam,
+                BTreeExtIterFamily::IntoKeys | BTreeExtIterFamily::IntoValues
+            ) {
+                return Err("legality.unsupported-btree non-owning ext iter drop".to_owned());
+            }
+            emit_hybrid_iter_drop(cx)
+        }
+    }
+}
+
+fn emit_hybrid_btree_entry_aux(
+    cx: &HybridBTreeCx<'_>,
+    aux_op: HashAuxOp,
+) -> Result<NativeBody, String> {
+    let lcx = cx.lcx;
+    let meta = &cx.meta;
+    let v_zst = matches!(meta.v_repr, HybridValRepr::Zst { .. });
+    let cmp = hybrid_cmp(meta);
+    let e = jsast::id("$native0");
+    match aux_op {
+        HashAuxOp::OccupiedKey => {
+            hybrid_check_sig(lcx.sig, 1)?;
+            let k_ref = hybrid_key_ref(jsast::member(e.clone(), "n"), jsast::member(e, "i"), meta)?;
+            Ok(NativeBody {
+                parameters: hybrid_params(1),
+                statements: vec![jsast::ret(k_ref)],
+            })
+        }
+        HashAuxOp::OccupiedGet | HashAuxOp::OccupiedGetMut | HashAuxOp::OccupiedIntoMut => {
+            hybrid_check_sig(lcx.sig, 1)?;
+            let v_ref = hybrid_val_ref(jsast::member(e.clone(), "n"), jsast::member(e, "i"), meta);
+            Ok(NativeBody {
+                parameters: hybrid_params(1),
+                statements: vec![jsast::ret(v_ref)],
+            })
+        }
+        HashAuxOp::OccupiedInsert => {
+            hybrid_check_sig(lcx.sig, 2)?;
+            if v_zst {
+                return Ok(NativeBody {
+                    parameters: hybrid_params(2),
+                    statements: vec![jsast::ret(jsast::undefined())],
+                });
+            }
+            let stmts = if meta.preserve_key {
+                vec![
+                    jsast::const_(
+                        "$np",
+                        jsast::index(
+                            jsast::member(jsast::member(e.clone(), "n"), "v"),
+                            jsast::member(e, "i"),
+                        ),
+                    ),
+                    jsast::const_("$no", jsast::index(jsast::id("$np"), jsast::num(0))),
+                    jsast::assign_stmt(
+                        jsast::AssignTarget::index(jsast::id("$np"), jsast::num(0)),
+                        jsast::id("$native1"),
+                    ),
+                    jsast::ret(jsast::id("$no")),
+                ]
+            } else {
+                vec![
+                    jsast::const_("$nv", jsast::member(jsast::member(e.clone(), "n"), "v")),
+                    jsast::const_("$ni", jsast::member(e, "i")),
+                    jsast::const_("$no", jsast::index(jsast::id("$nv"), jsast::id("$ni"))),
+                    jsast::assign_stmt(
+                        jsast::AssignTarget::index(jsast::id("$nv"), jsast::id("$ni")),
+                        jsast::id("$native1"),
+                    ),
+                    jsast::ret(jsast::id("$no")),
+                ]
+            };
+            Ok(NativeBody {
+                parameters: hybrid_params(2),
+                statements: stmts,
+            })
+        }
+        HashAuxOp::OccupiedRemove => {
+            hybrid_check_sig(lcx.sig, 1)?;
+            Ok(NativeBody {
+                parameters: hybrid_params(1),
+                statements: vec![
+                    jsast::expr_stmt(bt_rt_call(
+                        ShimHelper::BtDel,
+                        vec![jsast::member(e.clone(), "m"), jsast::member(e, "k"), cmp],
+                    )),
+                    jsast::ret(hybrid_removed_val(meta)),
+                ],
+            })
+        }
+        HashAuxOp::OccupiedRemoveEntry => {
+            hybrid_check_sig(lcx.sig, 1)?;
+            let pair = jsast::array(vec![hybrid_removed_key(meta)?, hybrid_removed_val(meta)]);
+            Ok(NativeBody {
+                parameters: hybrid_params(1),
+                statements: vec![
+                    jsast::expr_stmt(bt_rt_call(
+                        ShimHelper::BtDel,
+                        vec![jsast::member(e.clone(), "m"), jsast::member(e, "k"), cmp],
+                    )),
+                    jsast::ret(pair),
+                ],
+            })
+        }
+        HashAuxOp::VacantKey => {
+            hybrid_check_sig(lcx.sig, 1)?;
+            if meta.k_kind == HybridKeyKind::OwnedString && !meta.preserve_key {
+                return Err(
+                    "legality.unsupported-btree VacantEntry::key requires preserve_key".to_owned(),
+                );
+            }
+            let k_ref = if meta.k_desc.js.is_indirect {
+                jsast::member(e, "rk")
+            } else {
+                crate::ptr::slot(jsast::array(vec![jsast::member(e, "rk")]), jsast::num(0))
+            };
+            Ok(NativeBody {
+                parameters: hybrid_params(1),
+                statements: vec![jsast::ret(k_ref)],
+            })
+        }
+        HashAuxOp::VacantIntoKey => {
+            hybrid_check_sig(lcx.sig, 1)?;
+            if meta.k_kind == HybridKeyKind::OwnedString && !meta.preserve_key {
+                return Err(
+                    "legality.unsupported-btree VacantEntry::into_key requires preserve_key"
+                        .to_owned(),
+                );
+            }
+            Ok(NativeBody {
+                parameters: hybrid_params(1),
+                statements: vec![jsast::ret(jsast::member(e, "rk"))],
+            })
+        }
+        HashAuxOp::VacantInsert | HashAuxOp::VacantInsertEntry => {
+            hybrid_check_sig(lcx.sig, 2)?;
+            let val_arg = if v_zst {
+                jsast::num(0)
+            } else {
+                jsast::id("$native1")
+            };
+            let mut set_args = vec![
+                jsast::member(e.clone(), "m"),
+                jsast::member(e.clone(), "k"),
+                val_arg,
+                cmp,
+            ];
+            if meta.preserve_key {
+                set_args.push(jsast::member(e.clone(), "rk"));
+            }
+            let ret_expr = if aux_op == HashAuxOp::VacantInsertEntry {
+                jsast::object_of(vec![
+                    ("m", jsast::member(e.clone(), "m")),
+                    ("n", bt_rt_res(0)),
+                    ("i", bt_rt_res(1)),
+                    ("k", jsast::member(e, "k")),
+                ])
+            } else {
+                hybrid_val_ref(bt_rt_res(0), bt_rt_res(1), meta)
+            };
+            Ok(NativeBody {
+                parameters: hybrid_params(2),
+                statements: vec![
+                    jsast::expr_stmt(bt_rt_call(ShimHelper::BtSet, set_args)),
+                    jsast::ret(ret_expr),
+                ],
+            })
+        }
+        HashAuxOp::VacantDrop => {
+            hybrid_check_sig(lcx.sig, 1)?;
+            Ok(NativeBody {
+                parameters: hybrid_params(1),
+                statements: vec![jsast::ret_void()],
+            })
+        }
+        HashAuxOp::IterNext(_)
+        | HashAuxOp::IterSizeHint(_)
+        | HashAuxOp::IterLen(_)
+        | HashAuxOp::IterClone(_)
+        | HashAuxOp::IterDefault(_)
+        | HashAuxOp::IterDrop(_) => {
+            Err("legality.unsupported-btree unexpected HashAux iter op".to_owned())
+        }
+    }
+}
+
+fn emit_hybrid_btree_item(
+    lcx: &LowerCx<'_>,
+    map_ty: TypeId,
+    op: CollectionItemOp,
+    preserve_key: bool,
+    use_utf8_cmp: bool,
+    core_crate_id: Option<u64>,
+) -> Result<NativeBody, String> {
+    let meta = hybrid_btree_meta(lcx, map_ty, preserve_key, use_utf8_cmp)?;
+    let cx = HybridBTreeCx {
+        lcx,
+        meta,
+        core_crate_id,
+    };
+    match op {
+        CollectionItemOp::Basic(map_op) => emit_hybrid_btree_basic(&cx, map_op),
+        CollectionItemOp::BTreeOrdered(std_op) => emit_hybrid_btree_ordered(&cx, std_op),
+        CollectionItemOp::BTreeExt(ext_op) => emit_hybrid_btree_ext(&cx, ext_op),
+        CollectionItemOp::HashAux(aux_op) => emit_hybrid_btree_entry_aux(&cx, aux_op),
+        CollectionItemOp::Retain => {
+            Err("legality.unsupported-btree retain not supported on BTreeMap".to_owned())
+        }
+    }
+}
+
+fn select_btree_backend(
+    kind: NativeCollectionKind,
+    group: &BTreeSet<TypeId>,
+    items_for_group: &[JsName],
+    index: &CollectionIndex,
+    element_glue: Option<&JsName>,
+    locked_hybrid_btrees: Option<&BTreeSet<TypeId>>,
+    str_repr: StrWireRepr,
+) -> Result<BTreeBackend, String> {
+    if kind != NativeCollectionKind::BTreeMap {
+        return Ok(BTreeBackend::JsMap);
+    }
+    let locked_hybrid =
+        locked_hybrid_btrees.is_some_and(|set| group.iter().any(|m| set.contains(m)));
+    if locked_hybrid
+        && locked_hybrid_btrees.is_some_and(|set| group.iter().any(|m| !set.contains(m)))
+    {
+        return Err(
+            "legality.post-o-btree-backend-conflict group mixes Hybrid and JsMap BTreeMaps"
+                .to_owned(),
+        );
+    }
+    let has_ordered_or_ext = items_for_group.iter().any(|name| {
+        index.into_iter_drop_glues.contains(name)
+            || index.supported_map_items.get(name).is_some_and(|info| {
+                matches!(
+                    info.op,
+                    CollectionItemOp::BTreeOrdered(_) | CollectionItemOp::BTreeExt(_)
+                )
+            })
+    });
+    if !locked_hybrid && !has_ordered_or_ext && element_glue.is_none() {
+        return Ok(BTreeBackend::JsMap);
+    }
+    let has_non_exempt_op = has_ordered_or_ext
+        || items_for_group.iter().any(|name| {
+            index.supported_map_items.get(name).is_some_and(|info| {
+                matches!(
+                    info.op,
+                    CollectionItemOp::Basic(MapOp::Entry | MapOp::GetKeyValue | MapOp::RemoveEntry)
+                        | CollectionItemOp::HashAux(_)
+                )
+            })
+        });
+    let use_utf8_cmp = !str_repr.is_bytes() || !has_non_exempt_op;
+    Ok(BTreeBackend::Hybrid { use_utf8_cmp })
+}
+
+fn normalize_btree_item_semantic(
+    kind: NativeCollectionKind,
+    op: CollectionItemOp,
+    is_into_iter_drop: bool,
+    fn_semantic: BodySemantic,
+) -> BodySemantic {
+    if is_into_iter_drop {
+        return BodySemantic::Standard(StandardOperation::BTreeMapIntoIterDrop);
+    }
+    if kind != NativeCollectionKind::BTreeMap || fn_semantic != BodySemantic::Ordinary {
+        return fn_semantic;
+    }
+    match op {
+        CollectionItemOp::Basic(MapOp::New) => {
+            BodySemantic::Standard(StandardOperation::BTreeMapNew)
+        }
+        CollectionItemOp::Basic(MapOp::Len) => {
+            BodySemantic::Standard(StandardOperation::BTreeMapLen)
+        }
+        CollectionItemOp::Basic(MapOp::IsEmpty) => {
+            BodySemantic::Standard(StandardOperation::BTreeMapIsEmpty)
+        }
+        CollectionItemOp::Basic(MapOp::Clear) => {
+            BodySemantic::Standard(StandardOperation::BTreeMapClear)
+        }
+        CollectionItemOp::Basic(MapOp::ContainsKey) => {
+            BodySemantic::Standard(StandardOperation::BTreeMapContainsKey)
+        }
+        CollectionItemOp::Basic(MapOp::Get) => {
+            BodySemantic::Standard(StandardOperation::BTreeMapGet)
+        }
+        CollectionItemOp::Basic(MapOp::GetMut) => {
+            BodySemantic::Standard(StandardOperation::BTreeMapGetMut)
+        }
+        CollectionItemOp::Basic(MapOp::Insert) => {
+            BodySemantic::Standard(StandardOperation::BTreeMapInsert)
+        }
+        CollectionItemOp::Basic(MapOp::Remove) => {
+            BodySemantic::Standard(StandardOperation::BTreeMapRemove)
+        }
+        CollectionItemOp::Basic(MapOp::Drop) => {
+            BodySemantic::Standard(StandardOperation::BTreeMapDrop)
+        }
+        CollectionItemOp::BTreeOrdered(std_op) => BodySemantic::Standard(std_op),
+        CollectionItemOp::Basic(
+            MapOp::WithCapacity
+            | MapOp::WithHasher
+            | MapOp::WithCapacityAndHasher
+            | MapOp::Clone
+            | MapOp::GetKeyValue
+            | MapOp::RemoveEntry
+            | MapOp::Entry
+            | MapOp::Iter
+            | MapOp::IterMut
+            | MapOp::Keys
+            | MapOp::Values
+            | MapOp::ValuesMut
+            | MapOp::IntoIter
+            | MapOp::IntoKeys
+            | MapOp::IntoValues
+            | MapOp::Reserve
+            | MapOp::ShrinkToFit
+            | MapOp::ShrinkTo,
+        )
+        | CollectionItemOp::BTreeExt(_)
+        | CollectionItemOp::HashAux(_)
+        | CollectionItemOp::Retain => fn_semantic,
+    }
+}
+
+fn rewrite_hybrid_btree_group_item(
+    name: &JsName,
+    lcx: &LowerCx<'_>,
+    item_map_ty: TypeId,
+    op: CollectionItemOp,
+    use_utf8_cmp: bool,
+    params: &GroupRewriteParams<'_>,
+    out: &mut ValidatedMapRewrites,
+) -> Result<(), String> {
+    let body = emit_hybrid_btree_item(
+        lcx,
+        item_map_ty,
+        op,
+        params.map_cfg.preserve_key,
+        use_utf8_cmp,
+        params.core_crate_id,
+    )?;
+    let is_noop_drop = params.element_glue.is_none()
+        && params.key_drop_glue.is_none()
+        && matches!(
+            op,
+            CollectionItemOp::Basic(MapOp::Drop)
+                | CollectionItemOp::BTreeOrdered(StandardOperation::BTreeMapIntoIterDrop)
+                | CollectionItemOp::BTreeExt(BTreeExtOp::IterDrop(
+                    BTreeExtIterFamily::IntoKeys | BTreeExtIterFamily::IntoValues
+                ))
+                | CollectionItemOp::HashAux(HashAuxOp::VacantDrop)
+        );
+    if is_noop_drop {
+        out.noop_drops.push(name.clone());
+    }
+    out.bodies.push((name.clone(), body));
+    Ok(())
+}
+
+fn is_entry_inline_aux_op(aux_op: HashAuxOp) -> bool {
+    matches!(
+        aux_op,
+        HashAuxOp::OccupiedKey
+            | HashAuxOp::OccupiedGet
+            | HashAuxOp::OccupiedGetMut
+            | HashAuxOp::OccupiedIntoMut
+            | HashAuxOp::OccupiedInsert
+            | HashAuxOp::OccupiedRemove
+            | HashAuxOp::OccupiedRemoveEntry
+            | HashAuxOp::VacantKey
+            | HashAuxOp::VacantIntoKey
+            | HashAuxOp::VacantInsert
+            | HashAuxOp::VacantInsertEntry
+            | HashAuxOp::VacantDrop
+    )
 }
 
 fn rewrite_collection_group_item(
@@ -2730,11 +7576,8 @@ fn rewrite_collection_group_item(
             )));
         }
     }
-    let semantic = if is_into_iter_drop {
-        BodySemantic::Standard(StandardOperation::BTreeMapIntoIterDrop)
-    } else {
-        fn_semantic
-    };
+    let semantic =
+        normalize_btree_item_semantic(params.kind, info.op, is_into_iter_drop, fn_semantic);
     let lcx = LowerCx {
         semantic,
         sig: fn_signature,
@@ -2746,17 +7589,70 @@ fn rewrite_collection_group_item(
         str_repr: StrWireRepr::from_fat(params.cx.heap.fat_str()),
         utf16_str_enabled: params.cx.heap.utf16_str_enabled(),
     };
+    if let BTreeBackend::Hybrid { use_utf8_cmp } = params.btree_backend {
+        let effective_op = if is_into_iter_drop {
+            CollectionItemOp::BTreeOrdered(StandardOperation::BTreeMapIntoIterDrop)
+        } else {
+            info.op
+        };
+        return rewrite_hybrid_btree_group_item(
+            name,
+            &lcx,
+            item_map_ty,
+            effective_op,
+            use_utf8_cmp,
+            params,
+            out,
+        );
+    }
     let record_basic_meta = |map_op: MapOp, out: &mut ValidatedMapRewrites| {
         if map_op == MapOp::WithHasher {
             out.discarding_hasher_callees.push((name.clone(), 0));
         } else if map_op == MapOp::WithCapacityAndHasher {
             out.discarding_hasher_callees.push((name.clone(), 1));
         }
-        if map_op == MapOp::Drop && params.element_glue.is_none() {
+        if map_op == MapOp::Drop && params.element_glue.is_none() && params.key_drop_glue.is_none()
+        {
             out.noop_drops.push(name.clone());
         }
     };
+    if let Some(k_glue) = params.key_drop_glue {
+        if let Some(override_body) = try_emit_key_drop_override_body(
+            &lcx,
+            params.kind,
+            info.op,
+            item_map_ty,
+            params.storage,
+            params.map_cfg,
+            params.element_glue,
+            k_glue,
+        )? {
+            out.bodies.push((name.clone(), override_body));
+            return Ok(());
+        }
+    }
     let native_body = match info.op {
+        CollectionItemOp::Retain => {
+            let default_proofs = MapProofs::default();
+            let proofs = params
+                .map_proofs
+                .get(&item_map_ty)
+                .unwrap_or(&default_proofs);
+            emit_retain_native_body(
+                item,
+                params.table,
+                interns,
+                params.kind,
+                item_map_ty,
+                params.element_glue,
+                params.key_drop_glue,
+                params.storage,
+                params.map_cfg,
+                proofs,
+                params.cx,
+                &BTreeSet::new(),
+            )?
+        }
         CollectionItemOp::Basic(map_op)
             if params.kind == NativeCollectionKind::BTreeMap
                 && !matches!(
@@ -2784,18 +7680,6 @@ fn rewrite_collection_group_item(
                 out.ssa_bodies.push((name.clone(), ssa_func));
                 return Ok(());
             }
-            NativeBody {
-                parameters: rewrite.parameters,
-                statements: rewrite.statements,
-            }
-        }
-        CollectionItemOp::BTreeOrdered(_) if params.kind == NativeCollectionKind::BTreeMap => {
-            let rewrite = semantic_ops::rewrite_map_with_value_mode(
-                &lcx,
-                params.map_cfg,
-                params.storage.js_map_value_mode(),
-            )
-            .map_err(decline_label)?;
             NativeBody {
                 parameters: rewrite.parameters,
                 statements: rewrite.statements,
@@ -2870,21 +7754,7 @@ fn rewrite_collection_group_item(
                 proofs,
             )
             .map_err(decline_label)?;
-            if matches!(
-                aux_op,
-                HashAuxOp::OccupiedKey
-                    | HashAuxOp::OccupiedGet
-                    | HashAuxOp::OccupiedGetMut
-                    | HashAuxOp::OccupiedIntoMut
-                    | HashAuxOp::OccupiedInsert
-                    | HashAuxOp::OccupiedRemove
-                    | HashAuxOp::OccupiedRemoveEntry
-                    | HashAuxOp::VacantKey
-                    | HashAuxOp::VacantIntoKey
-                    | HashAuxOp::VacantInsert
-                    | HashAuxOp::VacantInsertEntry
-                    | HashAuxOp::VacantDrop
-            ) {
+            if is_entry_inline_aux_op(aux_op) {
                 out.inline_ops.push((
                     name.clone(),
                     MapInlineOp::EntryAux {
@@ -2898,13 +7768,119 @@ fn rewrite_collection_group_item(
                 statements: rewrite.statements,
             }
         }
-        CollectionItemOp::BTreeOrdered(_) => {
+        CollectionItemOp::BTreeOrdered(_) | CollectionItemOp::BTreeExt(_) => {
             return Err(decline_label(SemanticDecline::WrongNativeType(
                 semantic_ops::SignatureSlot::Argument(0),
             )));
         }
     };
     out.bodies.push((name.clone(), native_body));
+    Ok(())
+}
+
+fn apply_locked_map_constraints(
+    group: &BTreeSet<TypeId>,
+    locked: LockedMapState<'_>,
+    is_hybrid_btree: bool,
+    iter_mode: JsMapIterMode,
+    storage: &mut MapStorage,
+    map_cfg: &mut MapLowerConfig,
+) -> Result<(), String> {
+    let mut group_locked: Option<(MapStorage, MapLowerConfig)> = None;
+    for &m in group {
+        if let Some(&prev) = locked.configs.get(&m) {
+            if !locked.hybrid_btrees.contains(&m) && is_hybrid_btree {
+                return Err(
+                    "legality.post-o-btree-backend-drift JsMap BTreeMap drifted to Hybrid"
+                        .to_owned(),
+                );
+            }
+            match group_locked {
+                None => group_locked = Some(prev),
+                Some(existing) if existing == prev => {}
+                Some(_) => {
+                    return Err(
+                        "legality.post-o-map-config-conflict group has conflicting prior configs"
+                            .to_owned(),
+                    );
+                }
+            }
+        }
+    }
+    let Some((prev_storage, prev_cfg)) = group_locked else {
+        return Ok(());
+    };
+    let storage_drifted = match (prev_storage, *storage) {
+        (MapStorage::Tier1(prev_t1), MapStorage::Tier1(cur_t1)) => prev_t1 != cur_t1,
+        (
+            MapStorage::Tier1(_),
+            MapStorage::JsMap { .. }
+            | MapStorage::Tier1I64 { .. }
+            | MapStorage::NestedStrMap { .. },
+        ) => true,
+        (
+            MapStorage::Tier1I64 {
+                val: pv,
+                signed: ps,
+            },
+            MapStorage::Tier1I64 {
+                val: cv,
+                signed: cs,
+            },
+        ) => pv != cv || ps != cs,
+        (
+            MapStorage::Tier1I64 { .. },
+            MapStorage::JsMap { .. } | MapStorage::Tier1(_) | MapStorage::NestedStrMap { .. },
+        ) => true,
+        (
+            MapStorage::JsMap {
+                values: prev_vals,
+                iter: prev_iter,
+            },
+            MapStorage::JsMap {
+                values: cur_vals,
+                iter: cur_iter,
+            },
+        ) => {
+            (prev_vals.is_unboxed() && !cur_vals.is_unboxed())
+                || (!prev_iter.is_snapshot() && cur_iter.is_snapshot())
+        }
+        (
+            MapStorage::JsMap {
+                values: prev_vals,
+                iter: prev_iter,
+            },
+            MapStorage::Tier1(_) | MapStorage::Tier1I64 { .. },
+        ) => prev_vals.is_unboxed() || (!prev_iter.is_snapshot() && iter_mode.is_snapshot()),
+        (MapStorage::JsMap { .. }, MapStorage::NestedStrMap { .. }) => true,
+        (
+            MapStorage::NestedStrMap {
+                values: prev_vals,
+                iter: prev_iter,
+            },
+            MapStorage::NestedStrMap {
+                values: cur_vals,
+                iter: cur_iter,
+            },
+        ) => {
+            (prev_vals.is_unboxed() && !cur_vals.is_unboxed())
+                || (!prev_iter.is_snapshot() && cur_iter.is_snapshot())
+        }
+        (
+            MapStorage::NestedStrMap { .. },
+            MapStorage::JsMap { .. } | MapStorage::Tier1(_) | MapStorage::Tier1I64 { .. },
+        ) => true,
+    };
+    if storage_drifted
+        || (!prev_cfg.preserve_key && map_cfg.preserve_key)
+        || prev_cfg.str_repr != map_cfg.str_repr
+    {
+        return Err(
+            "legality.post-o-map-config-drift post-O audit stricter than prior config".to_owned(),
+        );
+    }
+    *storage = prev_storage;
+    *map_cfg = prev_cfg;
     Ok(())
 }
 
@@ -2920,12 +7896,14 @@ fn validate_collection_group_items(
     audit: &TypeAudit,
     map_proofs: &BTreeMap<TypeId, MapProofs>,
     cx: &ReprCx<'_>,
-    locked_map_configs: Option<&BTreeMap<TypeId, (MapStorage, MapLowerConfig)>>,
+    locked_state: Option<LockedMapState<'_>>,
+    core_crate_id: Option<u64>,
 ) -> Result<ValidatedMapRewrites, String> {
     let canon_map_ty = *group.iter().next().expect("non-empty map group");
     let canon_entry = &index.maps[&canon_map_ty];
     let kind = canon_entry.kind;
     let element_glue = canon_entry.active_drop_glue();
+    let key_drop_glue = canon_entry.active_key_drop_glue();
     let (mut storage, mut map_cfg, iter_mode) = compute_group_storage(
         table,
         kind,
@@ -2936,109 +7914,46 @@ fn validate_collection_group_items(
         map_proofs,
         cx,
     );
+    let btree_backend = select_btree_backend(
+        kind,
+        group,
+        items_for_group,
+        index,
+        element_glue,
+        locked_state.map(|s| s.hybrid_btrees),
+        map_cfg.str_repr,
+    )?;
+    let is_hybrid_btree = matches!(btree_backend, BTreeBackend::Hybrid { .. });
+    if is_hybrid_btree {
+        storage = MapStorage::JsMap {
+            values: JsMapValueMode::BoxedSlot,
+            iter: JsMapIterMode::Live,
+        };
+    }
 
     // Pin to any previously committed post-Phase-O config so un-inlined methods and `NativeBody`
     // rewrites cannot diverge from `OpKind::NativeMap` ops already inlined into callers.
-    if let Some(locked) = locked_map_configs {
-        let mut group_locked: Option<(MapStorage, MapLowerConfig)> = None;
-        for &m in group {
-            if let Some(&prev) = locked.get(&m) {
-                match group_locked {
-                    None => group_locked = Some(prev),
-                    Some(existing) if existing == prev => {}
-                    Some(_) => {
-                        return Err(
-                            "legality.post-o-map-config-conflict group has conflicting prior configs"
-                                .to_owned(),
-                        );
-                    }
-                }
-            }
-        }
-        if let Some((prev_storage, prev_cfg)) = group_locked {
-            let storage_drifted = match (prev_storage, storage) {
-                (MapStorage::Tier1(prev_t1), MapStorage::Tier1(cur_t1)) => prev_t1 != cur_t1,
-                (
-                    MapStorage::Tier1(_),
-                    MapStorage::JsMap { .. }
-                    | MapStorage::Tier1I64 { .. }
-                    | MapStorage::NestedStrMap { .. },
-                ) => true,
-                (
-                    MapStorage::Tier1I64 {
-                        val: pv,
-                        signed: ps,
-                    },
-                    MapStorage::Tier1I64 {
-                        val: cv,
-                        signed: cs,
-                    },
-                ) => pv != cv || ps != cs,
-                (
-                    MapStorage::Tier1I64 { .. },
-                    MapStorage::JsMap { .. }
-                    | MapStorage::Tier1(_)
-                    | MapStorage::NestedStrMap { .. },
-                ) => true,
-                (
-                    MapStorage::JsMap {
-                        values: prev_vals,
-                        iter: prev_iter,
-                    },
-                    MapStorage::JsMap {
-                        values: cur_vals,
-                        iter: cur_iter,
-                    },
-                ) => {
-                    (prev_vals.is_unboxed() && !cur_vals.is_unboxed())
-                        || (!prev_iter.is_snapshot() && cur_iter.is_snapshot())
-                }
-                (
-                    MapStorage::JsMap {
-                        values: prev_vals,
-                        iter: prev_iter,
-                    },
-                    MapStorage::Tier1(_) | MapStorage::Tier1I64 { .. },
-                ) => {
-                    prev_vals.is_unboxed() || (!prev_iter.is_snapshot() && iter_mode.is_snapshot())
-                }
-                (MapStorage::JsMap { .. }, MapStorage::NestedStrMap { .. }) => true,
-                (
-                    MapStorage::NestedStrMap {
-                        values: prev_vals,
-                        iter: prev_iter,
-                    },
-                    MapStorage::NestedStrMap {
-                        values: cur_vals,
-                        iter: cur_iter,
-                    },
-                ) => {
-                    (prev_vals.is_unboxed() && !cur_vals.is_unboxed())
-                        || (!prev_iter.is_snapshot() && cur_iter.is_snapshot())
-                }
-                (
-                    MapStorage::NestedStrMap { .. },
-                    MapStorage::JsMap { .. } | MapStorage::Tier1(_) | MapStorage::Tier1I64 { .. },
-                ) => true,
-            };
-            if storage_drifted
-                || (!prev_cfg.preserve_key && map_cfg.preserve_key)
-                || prev_cfg.str_repr != map_cfg.str_repr
-            {
-                return Err(
-                    "legality.post-o-map-config-drift post-O audit stricter than prior config"
-                        .to_owned(),
-                );
-            }
-            storage = prev_storage;
-            map_cfg = prev_cfg;
-        }
+    if let Some(locked) = locked_state {
+        apply_locked_map_constraints(
+            group,
+            locked,
+            is_hybrid_btree,
+            iter_mode,
+            &mut storage,
+            &mut map_cfg,
+        )?;
     }
 
-    // Defense in depth: even without `locked_map_configs`, honor any `OpKind::NativeMap` metadata
+    // Defense in depth: even without `locked_state`, honor any `OpKind::NativeMap` metadata
     // already baked into live caller functions and fail closed on conflicting metas.
     for &m in group {
         if let Some(baked_slot) = audit.baked_native_map_meta.get(&m) {
+            if is_hybrid_btree {
+                return Err(
+                    "legality.post-o-btree-baked-conflict Hybrid BTreeMap conflicts with baked NativeMap"
+                        .to_owned(),
+                );
+            }
             let Some(baked) = baked_slot else {
                 return Err(
                     "legality.post-o-baked-meta-conflict conflicting NativeMapMeta in callers"
@@ -3092,12 +8007,16 @@ fn validate_collection_group_items(
     }
 
     let params = GroupRewriteParams {
+        table,
         kind,
         canon_map_ty,
         group,
         element_glue,
+        key_drop_glue,
         storage,
         map_cfg,
+        btree_backend,
+        core_crate_id,
         map_proofs,
         cx,
     };
@@ -3108,6 +8027,7 @@ fn validate_collection_group_items(
         inline_ops: Vec::new(),
         storage,
         cfg: map_cfg,
+        hybrid_btree: is_hybrid_btree,
         discarding_hasher_callees: Vec::new(),
     };
     for name in items_for_group {
@@ -3167,13 +8087,22 @@ fn commit_collections(
             canon_of.insert(m, canon);
         }
     }
-    let mut group_meta: BTreeMap<TypeId, (MapStorage, MapLowerConfig, bool)> = BTreeMap::new();
+    let mut group_meta: BTreeMap<TypeId, (MapStorage, MapLowerConfig, bool, bool)> =
+        BTreeMap::new();
     for (&canon, validated) in &validated_rewrites {
         let is_tier1 = matches!(
             validated.storage,
             MapStorage::Tier1(_) | MapStorage::Tier1I64 { .. }
         );
-        group_meta.insert(canon, (validated.storage, validated.cfg, is_tier1));
+        group_meta.insert(
+            canon,
+            (
+                validated.storage,
+                validated.cfg,
+                is_tier1,
+                validated.hybrid_btree,
+            ),
+        );
     }
 
     for (&map_ty, entry) in maps {
@@ -3199,11 +8128,15 @@ fn commit_collections(
 
         if entry.is_active() {
             if let Some(&canon) = canon_of.get(&map_ty) {
-                if let Some(&(opts, cfg, is_tier1)) = group_meta.get(&canon) {
-                    let native_label = match (kind, is_tier1) {
-                        (NativeCollectionKind::StdHashSet, true) => "native-set-tier1",
-                        (_, true) => "native-map-tier1",
-                        _ => base_native_label,
+                if let Some(&(opts, cfg, is_tier1, is_hybrid)) = group_meta.get(&canon) {
+                    let native_label = if is_hybrid {
+                        "native-btree"
+                    } else {
+                        match (kind, is_tier1) {
+                            (NativeCollectionKind::StdHashSet, true) => "native-set-tier1",
+                            (_, true) => "native-map-tier1",
+                            _ => base_native_label,
+                        }
                     };
                     let alternatives = ReprChoice::alternatives(native_label);
                     outcome.block.legal += 1;
@@ -3211,6 +8144,9 @@ fn commit_collections(
                     outcome.block.cost_positive += 1;
                     outcome.block.committed += 1;
                     outcome.committed_collections.insert(map_ty, kind);
+                    if is_hybrid {
+                        outcome.committed_hybrid_btrees.insert(map_ty);
+                    }
                     outcome.committed_native_types.insert(map_ty);
                     for (&iter_ty, owners) in iter_to_maps {
                         if owners.contains(&map_ty) {
@@ -3298,6 +8234,14 @@ fn commit_collections(
 
 /// Refines committed collection `Drop` / `Clear` / `IterDrop` items whose element drop glue is
 /// now provably a no-op because its `Rc`/`Arc` payload committed to `rcfree`.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "refines collection drop/clear/iter-drop bodies after rcfree using full repr context"
+)]
+#[expect(
+    clippy::too_many_lines,
+    reason = "refines both value and key drop glue across all committed native collection operations after rcfree"
+)]
 fn refine_drops_after_rcfree(
     table: &BTreeMap<JsName, LinkItem>,
     index: &CollectionIndex,
@@ -3305,6 +8249,7 @@ fn refine_drops_after_rcfree(
     committed_map_configs: &BTreeMap<TypeId, (MapStorage, MapLowerConfig)>,
     map_proofs: &BTreeMap<TypeId, MapProofs>,
     cx: &ReprCx<'_>,
+    core_crate_id: Option<u64>,
     outcome: &mut ReprOutcome,
 ) {
     let default_proofs = MapProofs::default();
@@ -3320,7 +8265,9 @@ fn refine_drops_after_rcfree(
         let Some(entry) = maps.get(&map_ty) else {
             continue;
         };
-        if entry.active_drop_glue().is_none() {
+        let orig_v_glue = entry.active_drop_glue();
+        let orig_k_glue = entry.active_key_drop_glue();
+        if orig_v_glue.is_none() && orig_k_glue.is_none() {
             continue;
         }
         let Some(items_for_map) = final_map_items.get(&map_ty) else {
@@ -3333,18 +8280,46 @@ fn refine_drops_after_rcfree(
         else {
             continue;
         };
-        if !matches!(
-            map::required_value_drop_ty_with_rcfree(
-                &sample_interns.types,
-                sample_interns,
-                entry.kind,
-                map_ty,
-                &committed_rcfree,
-            ),
-            Ok(None)
-        ) {
+        let v_now_noop = orig_v_glue.is_some()
+            && matches!(
+                required_collection_value_drop_ty(
+                    &sample_interns.types,
+                    sample_interns,
+                    entry.kind,
+                    map_ty,
+                    &committed_rcfree,
+                ),
+                Ok(None)
+            );
+        let k_now_noop = orig_k_glue.is_some()
+            && sample_interns.types.get(map_ty).is_some_and(|d| {
+                matches!(&d.kind, TypeKind::Adt { args, .. } if args.first().is_some_and(|&kt| {
+                    committed_rcfree.contains(&kt)
+                        || committed_rcfree.contains(&sample_interns.types.peeled(kt))
+                }))
+            });
+        if !v_now_noop && !k_now_noop {
             continue;
         }
+        let next_v_glue = if v_now_noop { None } else { orig_v_glue };
+        let next_k_glue = if k_now_noop { None } else { orig_k_glue };
+        let is_hybrid_btree = outcome.committed_hybrid_btrees.contains(&map_ty);
+        let hybrid_use_utf8_cmp = is_hybrid_btree
+            && (!map_cfg.str_repr.is_bytes()
+                || !items_for_map.iter().any(|name| {
+                    index.into_iter_drop_glues.contains(name)
+                        || supported_map_items.get(name).is_some_and(|info| {
+                            matches!(
+                                info.op,
+                                CollectionItemOp::BTreeOrdered(_)
+                                    | CollectionItemOp::BTreeExt(_)
+                                    | CollectionItemOp::Basic(
+                                        MapOp::Entry | MapOp::GetKeyValue | MapOp::RemoveEntry
+                                    )
+                                    | CollectionItemOp::HashAux(_)
+                            )
+                        })
+                }));
 
         for name in items_for_map {
             let Some(info) = supported_map_items.get(name) else {
@@ -3371,15 +8346,108 @@ fn refine_drops_after_rcfree(
                 sig: fn_signature,
                 table: &interns.types,
                 interns,
-                element_glue: None,
+                element_glue: next_v_glue,
                 native_string_enabled: cx.heap.native_string_enabled(),
                 native_vec_enabled: cx.heap.native_vec_enabled(),
                 str_repr: StrWireRepr::from_fat(cx.heap.fat_str()),
                 utf16_str_enabled: cx.heap.utf16_str_enabled(),
             };
+            if is_hybrid_btree {
+                let effective_op = if index.into_iter_drop_glues.contains(name) {
+                    CollectionItemOp::BTreeOrdered(StandardOperation::BTreeMapIntoIterDrop)
+                } else {
+                    info.op
+                };
+                let needs_refine = matches!(
+                    effective_op,
+                    CollectionItemOp::Basic(
+                        MapOp::Drop | MapOp::Clear | MapOp::Insert | MapOp::Remove
+                    ) | CollectionItemOp::BTreeOrdered(StandardOperation::BTreeMapIntoIterDrop)
+                        | CollectionItemOp::BTreeExt(
+                            BTreeExtOp::IterDrop(
+                                BTreeExtIterFamily::IntoKeys | BTreeExtIterFamily::IntoValues
+                            ) | BTreeExtOp::IterNext(BTreeExtIterFamily::IntoKeys)
+                                | BTreeExtOp::IterNextBack(BTreeExtIterFamily::IntoKeys)
+                        )
+                );
+                if needs_refine {
+                    let target_map_ty = info
+                        .aux_ty
+                        .and_then(|aux| iter_to_maps.get(&aux))
+                        .and_then(|owners| {
+                            owners
+                                .iter()
+                                .copied()
+                                .find(|&m| interns.types.get(m).is_some())
+                        })
+                        .unwrap_or(map_ty);
+                    if let Ok(body) = emit_hybrid_btree_item(
+                        &lcx,
+                        target_map_ty,
+                        effective_op,
+                        map_cfg.preserve_key,
+                        hybrid_use_utf8_cmp,
+                        core_crate_id,
+                    ) {
+                        outcome.bodies.insert(name.clone(), body);
+                        let now_noop_drop = next_v_glue.is_none()
+                            && next_k_glue.is_none()
+                            && matches!(
+                                effective_op,
+                                CollectionItemOp::Basic(MapOp::Drop)
+                                    | CollectionItemOp::BTreeOrdered(
+                                        StandardOperation::BTreeMapIntoIterDrop
+                                    )
+                                    | CollectionItemOp::BTreeExt(BTreeExtOp::IterDrop(
+                                        BTreeExtIterFamily::IntoKeys
+                                            | BTreeExtIterFamily::IntoValues
+                                    ))
+                            );
+                        if now_noop_drop {
+                            outcome.noop_drop_glues.insert(name.clone());
+                        }
+                    }
+                }
+                continue;
+            }
             let proofs = map_proofs.get(&map_ty).unwrap_or(&default_proofs);
+            if let Some(k_glue) = next_k_glue {
+                if let Ok(Some(override_body)) = try_emit_key_drop_override_body(
+                    &lcx,
+                    entry.kind,
+                    info.op,
+                    map_ty,
+                    storage,
+                    map_cfg,
+                    next_v_glue,
+                    k_glue,
+                ) {
+                    outcome.bodies.insert(name.clone(), override_body);
+                    continue;
+                }
+            }
             match info.op {
-                CollectionItemOp::Basic(map_op @ (MapOp::Drop | MapOp::Clear)) => {
+                CollectionItemOp::Retain => {
+                    if let Ok(body) = emit_retain_native_body(
+                        item,
+                        table,
+                        interns,
+                        entry.kind,
+                        map_ty,
+                        next_v_glue,
+                        next_k_glue,
+                        storage,
+                        map_cfg,
+                        proofs,
+                        cx,
+                        &committed_rcfree,
+                    ) {
+                        outcome.bodies.insert(name.clone(), body);
+                    }
+                }
+                CollectionItemOp::Basic(
+                    map_op @ (MapOp::Drop | MapOp::Clear | MapOp::Insert | MapOp::Remove),
+                ) if matches!(map_op, MapOp::Drop | MapOp::Clear) || k_now_noop => {
                     if let Some(ssa_func) = item.jir.body_item_id().and_then(|item_id| {
                         map::try_build_ssa_op_with_proofs(
                             item_id,
@@ -3394,7 +8462,7 @@ fn refine_drops_after_rcfree(
                     }) {
                         outcome.bodies.remove(name);
                         outcome.ssa_bodies.insert(name.clone(), ssa_func);
-                        if map_op == MapOp::Drop {
+                        if map_op == MapOp::Drop && next_v_glue.is_none() && next_k_glue.is_none() {
                             outcome.noop_drop_glues.insert(name.clone());
                         }
                     } else if entry.kind != NativeCollectionKind::BTreeMap {
@@ -3414,13 +8482,18 @@ fn refine_drops_after_rcfree(
                                     statements: rewrite.statements,
                                 },
                             );
-                            if map_op == MapOp::Drop {
+                            if map_op == MapOp::Drop
+                                && next_v_glue.is_none()
+                                && next_k_glue.is_none()
+                            {
                                 outcome.noop_drop_glues.insert(name.clone());
                             }
                         }
                     }
                 }
-                CollectionItemOp::HashAux(aux_op @ HashAuxOp::IterDrop(_)) => {
+                CollectionItemOp::HashAux(
+                    aux_op @ (HashAuxOp::IterDrop(_) | HashAuxOp::OccupiedRemove),
+                ) if matches!(aux_op, HashAuxOp::IterDrop(_)) || k_now_noop => {
                     let aux_map_ty = info
                         .aux_ty
                         .and_then(|aux| iter_to_maps.get(&aux))
@@ -3449,7 +8522,12 @@ fn refine_drops_after_rcfree(
                                 statements: rewrite.statements,
                             },
                         );
-                        outcome.noop_drop_glues.insert(name.clone());
+                        if matches!(aux_op, HashAuxOp::IterDrop(_))
+                            && next_v_glue.is_none()
+                            && next_k_glue.is_none()
+                        {
+                            outcome.noop_drop_glues.insert(name.clone());
+                        }
                     }
                 }
                 CollectionItemOp::Basic(
@@ -3457,6 +8535,8 @@ fn refine_drops_after_rcfree(
                     | MapOp::WithCapacity
                     | MapOp::WithHasher
                     | MapOp::WithCapacityAndHasher
+                    | MapOp::Clear
+                    | MapOp::Drop
                     | MapOp::Clone
                     | MapOp::Len
                     | MapOp::IsEmpty
@@ -3493,13 +8573,15 @@ fn refine_drops_after_rcfree(
                     | HashAuxOp::VacantInsert
                     | HashAuxOp::VacantInsertEntry
                     | HashAuxOp::VacantDrop
+                    | HashAuxOp::IterDrop(_)
                     | HashAuxOp::IterNext(_)
                     | HashAuxOp::IterSizeHint(_)
                     | HashAuxOp::IterLen(_)
                     | HashAuxOp::IterClone(_)
                     | HashAuxOp::IterDefault(_),
                 )
-                | CollectionItemOp::BTreeOrdered(_) => {}
+                | CollectionItemOp::BTreeOrdered(_)
+                | CollectionItemOp::BTreeExt(_) => {}
             }
         }
     }

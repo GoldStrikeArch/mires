@@ -609,7 +609,7 @@ impl<'a> JsCx<'a> {
             // `&mut MaybeUninit<()>`, `Box<MaybeUninit<()>>`) has no storage; its address is
             // the pointer value itself, reading it is `undefined`, and writing it is a no-op.
             _ if table.is_zst(pointee) => JsPlace::Unit(value),
-            _ if is_slot(table, state.ty) && !self.heap().is_unboxed_box_ty(table, state.ty) => {
+            _ if is_slot(table, state.ty) && !self.is_unboxed_box_deref(root, step, state.ty) => {
                 let indirect = table.is_indirect(pointee)
                     || (table.crosses_transparent_union(pointee)
                         && table.is_indirect(table.peeled(pointee)));
@@ -649,6 +649,61 @@ impl<'a> JsCx<'a> {
         state.ty = pointee;
         state.variant = None;
         Ok(())
+    }
+
+    /// Returns `true` iff the pointer being dereferenced at `step` is an unboxed `Box<T, Global>`
+    /// (carrying bare indirect `T` directly) — either via `state.ty` itself or via a transparent
+    /// `Field(0)` raw-pointer extraction from an unboxed `Box<T, Global>` inside
+    /// `DropGlue(Box<T, Global>)` (including `tail_call`-loopified recursive box drop glues).
+    fn is_unboxed_box_deref(&self, root: &Root, step: usize, state_ty: TypeId) -> bool {
+        let heap = self.heap();
+        if heap.unboxed_box_types().is_empty() {
+            return false;
+        }
+        if heap.is_unboxed_box_ty(self.table, state_ty) {
+            return true;
+        }
+        if step != 0 {
+            return false;
+        }
+        let Root::Value(mut cur) = *root else {
+            return false;
+        };
+        let state_pt = value::pointee_of(self.table, state_ty).map(|p| self.table.peeled(p));
+        for _ in 0..8 {
+            if self.ty_of(cur).is_ok_and(|ty| {
+                heap.is_unboxed_box_ty(self.table, ty)
+                    && value::pointee_of(self.table, ty).map(|p| self.table.peeled(p)) == state_pt
+            }) {
+                return true;
+            }
+            let Some(def) = self.def_of(cur) else {
+                return false;
+            };
+            match &def.kind {
+                OpKind::Copy(src)
+                | OpKind::Move(src)
+                | OpKind::Cast {
+                    kind: mires_object::jir::semantic::CastKind::Subtype,
+                    v: src,
+                    ..
+                } => cur = *src,
+                OpKind::Field {
+                    base: src,
+                    variant: None,
+                    field: 0,
+                } if self.ty_of(*src).is_ok_and(|src_ty| {
+                    self.table
+                        .field(src_ty, None, FieldIdx(0))
+                        .is_some_and(|fd| matches!(fd.key, FieldKey::Transparent))
+                }) =>
+                {
+                    cur = *src;
+                }
+                _ => return false,
+            }
+        }
+        false
     }
 
     fn step_field(&mut self, step: FieldStep, state: &mut WalkState<'_>) -> Res<()> {

@@ -52,7 +52,9 @@ use self::audit::{
     audit_const_tree, func_calls_zeroed_alloc, ActivePlanView, AuditDisqualifications, CallEffects,
     CellVtableIndex, RcCellAuditCx, RcCellAuditor, RcCellTypeMemo, ReachabilityCx,
 };
-use self::discover::{discover_candidates, payload_is_drop_free, Discovery};
+use self::discover::{
+    discover_candidates, payload_is_drop_free, rc_ty_from_committed_std_op, Discovery,
+};
 
 /// Exact JS encoding of `Result::Ok(val)` (variant 0) for a `Mutex`/`RwLock` method whose return
 /// type is `LockResult<T>` or `TryLockResult<T>`, matching `plan::enum_repr`.
@@ -1882,6 +1884,36 @@ fn commit_cell_candidates(
     }
 }
 
+/// Returns `true` when unpeeled `ty` (`Rc<T, Global>` or `Arc<T, Global>`) is committed to
+/// `plan::rc_cell` (`rcfree` or `rc_counted`) in `rc_cell_ops`, taking precedence over universal
+/// `NativeRc` lowering.
+pub(crate) fn is_rc_cell_committed_ty(
+    rc_cell_ops: Option<&BTreeMap<JsName, RcCellInlineOp>>,
+    items: &crate::lower::js::host::ItemIndex,
+    table: &mires_object::jir::types::TypeTable,
+    ty: TypeId,
+) -> bool {
+    let Some(rc_cell_ops) = rc_cell_ops else {
+        return false;
+    };
+    if rc_cell_ops.is_empty() || !crate::analysis::heap::is_global_rc_or_arc_ty(table, ty) {
+        return false;
+    }
+    for entry in items.values() {
+        let Some(inline) = rc_cell_ops.get(entry.name.as_str()) else {
+            continue;
+        };
+        if inline.rc_payload.is_none() {
+            continue;
+        }
+        if rc_ty_from_committed_std_op(inline.op, &entry.arguments, entry.result, table) == Some(ty)
+        {
+            return true;
+        }
+    }
+    false
+}
+
 /// Runs the joint `cell_form` + `rcfree` whole-type planner and commits surviving `Rc`/`Arc` and
 /// `RefCell`/`Mutex`/`RwLock` replacements directly into `outcome`.
 pub(crate) fn plan_and_commit<F: Borrow<Func>>(
@@ -2037,5 +2069,23 @@ pub(crate) fn plan_and_commit<F: Borrow<Func>>(
         &final_rc_counted_drop_noop,
         outcome,
     );
+    if crate::env::knob_enabled(crate::env::EnvKnob::ExplainRepr) {
+        let mut free_n = 0usize;
+        let mut counted_n = 0usize;
+        let mut declined_n = 0usize;
+        for (&ty, c) in &discovery.rc_candidates {
+            match c.state {
+                RcPlanState::Active(RcTier::Free) => free_n += 1,
+                RcPlanState::Active(RcTier::Counted) => counted_n += 1,
+                RcPlanState::Declined(reason) => {
+                    declined_n += 1;
+                    eprintln!("[rc_cell.rc] declined rc#{:016x}: {reason}", ty.0 as u64);
+                }
+            }
+        }
+        eprintln!(
+            "[rc_cell] summary: rcfree={free_n} rc_counted={counted_n} rc_declined={declined_n}"
+        );
+    }
     commit_cell_candidates(&discovery, &final_reachable, &final_cell_drop_noop, outcome);
 }

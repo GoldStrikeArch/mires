@@ -622,6 +622,56 @@ fn wire_round_trip_and_fail_closed_corruption() {
         )]),
         unboxed_box_disqualified: BTreeMap::new(),
         bare_arr_disqualified: BTreeMap::from([(0, vec![TypeId(10)])]),
+        drop_glues: vec![(TypeId(7), s_vt_a)],
+        rc_tables: vec![vec![RcFamilyEntry {
+            handle_ty: TypeId(20),
+            pointee_ty: TypeId(7),
+            peeled_pointee_ty: TypeId(7),
+            inner_ty: Some(TypeId(21)),
+            elig_non_fat: true,
+            elig_fat: true,
+        }]],
+        item_rc_table: BTreeMap::from([(0, 0)]),
+        item_rc_hooks: BTreeMap::from([
+            (
+                0,
+                PartRcHookItem {
+                    target: PartRcHookTarget::Handle(TypeId(20)),
+                    drop_tys: vec![TypeId(7)],
+                },
+            ),
+            (
+                1,
+                PartRcHookItem {
+                    target: PartRcHookTarget::Pointee {
+                        pointee_ty: TypeId(7),
+                        peeled_pointee_ty: TypeId(7),
+                        elig_non_fat: true,
+                        elig_fat: false,
+                    },
+                    drop_tys: vec![TypeId(7)],
+                },
+            ),
+        ]),
+        item_rc_call_edges: BTreeMap::from([(
+            0,
+            vec![PartRcCallEdge {
+                callee: s_vt_a,
+                target: PartRcHookTarget::Handle(TypeId(20)),
+                drop_tys: vec![TypeId(7)],
+            }],
+        )]),
+        native_rc_audit: BTreeMap::from([(
+            0,
+            PartNativeRcAudit {
+                all: false,
+                handles: vec![TypeId(20)],
+                inners: vec![TypeId(21)],
+                equiv_edges: vec![(TypeId(20), TypeId(22))],
+                from_vec_deps: vec![(Some(TypeId(10)), TypeId(23)), (None, TypeId(24))],
+                from_string_deps: vec![TypeId(25)],
+            },
+        )]),
     };
 
     let bytes1 = facts.to_wire_bytes();
@@ -790,6 +840,149 @@ fn wire_round_trip_and_fail_closed_corruption() {
         PartitionHeapFacts::from_wire_bytes(&bad_raw_alloc_bytes),
         None
     );
+
+    // Out-of-bounds `item_rc_table` table index and corrupt `PartRcHookTarget` tag fail closed.
+    let bad_rc_v9 = postcard::to_allocvec(&(
+        Vec::<(u32, Vec<u8>)>::new(),
+        Vec::<(u32, Vec<u32>, bool)>::new(),
+        Vec::<(u32, Vec<u32>)>::new(),
+        Vec::<(u32, Vec<u32>)>::new(),
+        Vec::<(u32, u32)>::new(),
+        Vec::<(u32, u32, Option<u32>)>::new(),
+        Vec::<(u32, Vec<(u8, bool, Vec<(u32, u8)>)>)>::new(),
+        Vec::<u64>::new(),
+        Vec::<u32>::new(),
+        Vec::<(u32, Vec<u32>)>::new(),
+        Vec::<(u32, Vec<u32>)>::new(),
+        Vec::<(u32, Vec<u32>)>::new(),
+        Vec::<u32>::new(),
+        Vec::<(u32, Vec<(u32, u32, Vec<u32>)>)>::new(),
+        Vec::<(u32, Vec<u32>)>::new(),
+        (
+            Vec::<(u32, Vec<u32>)>::new(),
+            (
+                Vec::<(u32, u32)>::new(),
+                Vec::<Vec<(u32, u32, u32, Option<u32>, bool, bool)>>::new(),
+                vec![(0u32, 9u32)],
+                Vec::<(u32, (u8, u32, u32, bool, bool), Vec<u32>)>::new(),
+                Vec::<(u32, Vec<(u32, (u8, u32, u32, bool, bool), Vec<u32>)>)>::new(),
+                Vec::<(
+                    u32,
+                    bool,
+                    Vec<u32>,
+                    Vec<u32>,
+                    Vec<(u32, u32)>,
+                    Vec<(Option<u32>, u32)>,
+                    Vec<u32>,
+                )>::new(),
+            ),
+        ),
+    ))
+    .unwrap();
+    let bad_rc_tbl_wire: WirePartitionHeapFacts = (
+        PARTITION_HEAP_FACTS_SCHEMA,
+        AllocatorProvider::Default,
+        false,
+        (vec![JsName::from("x")], Vec::new(), Vec::new()),
+        vec![(
+            (
+                0,
+                ItemKind::Fn,
+                0,
+                None,
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+            ),
+            (
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                None,
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                None,
+            ),
+        )],
+        Vec::new(),
+        (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new()),
+        bad_rc_v9,
+    );
+    let bad_rc_tbl_bytes = postcard::to_allocvec(&bad_rc_tbl_wire).unwrap();
+    assert_eq!(PartitionHeapFacts::from_wire_bytes(&bad_rc_tbl_bytes), None);
+
+    let bad_rc_tag_v9 = postcard::to_allocvec(&(
+        Vec::<(u32, Vec<u8>)>::new(),
+        Vec::<(u32, Vec<u32>, bool)>::new(),
+        Vec::<(u32, Vec<u32>)>::new(),
+        Vec::<(u32, Vec<u32>)>::new(),
+        Vec::<(u32, u32)>::new(),
+        Vec::<(u32, u32, Option<u32>)>::new(),
+        Vec::<(u32, Vec<(u8, bool, Vec<(u32, u8)>)>)>::new(),
+        Vec::<u64>::new(),
+        Vec::<u32>::new(),
+        Vec::<(u32, Vec<u32>)>::new(),
+        Vec::<(u32, Vec<u32>)>::new(),
+        Vec::<(u32, Vec<u32>)>::new(),
+        Vec::<u32>::new(),
+        Vec::<(u32, Vec<(u32, u32, Vec<u32>)>)>::new(),
+        Vec::<(u32, Vec<u32>)>::new(),
+        (
+            Vec::<(u32, Vec<u32>)>::new(),
+            (
+                Vec::<(u32, u32)>::new(),
+                Vec::<Vec<(u32, u32, u32, Option<u32>, bool, bool)>>::new(),
+                Vec::<(u32, u32)>::new(),
+                vec![(0u32, (9u8, 0u32, 0u32, false, false), Vec::<u32>::new())],
+                Vec::<(u32, Vec<(u32, (u8, u32, u32, bool, bool), Vec<u32>)>)>::new(),
+                Vec::<(
+                    u32,
+                    bool,
+                    Vec<u32>,
+                    Vec<u32>,
+                    Vec<(u32, u32)>,
+                    Vec<(Option<u32>, u32)>,
+                    Vec<u32>,
+                )>::new(),
+            ),
+        ),
+    ))
+    .unwrap();
+    let bad_rc_tag_wire: WirePartitionHeapFacts = (
+        PARTITION_HEAP_FACTS_SCHEMA,
+        AllocatorProvider::Default,
+        false,
+        (vec![JsName::from("x")], Vec::new(), vec![TypeId(1)]),
+        vec![(
+            (
+                0,
+                ItemKind::Fn,
+                0,
+                None,
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+            ),
+            (
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                None,
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                None,
+            ),
+        )],
+        Vec::new(),
+        (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new()),
+        bad_rc_tag_v9,
+    );
+    let bad_rc_tag_bytes = postcard::to_allocvec(&bad_rc_tag_wire).unwrap();
+    assert_eq!(PartitionHeapFacts::from_wire_bytes(&bad_rc_tag_bytes), None);
 }
 
 #[test]
@@ -2715,6 +2908,12 @@ fn addr_free_ref_params_slice_hash_tracks_relevant_and_ignores_unrelated() {
         unboxed_box_candidates: BTreeMap::new(),
         unboxed_box_disqualified: BTreeMap::new(),
         bare_arr_disqualified: BTreeMap::new(),
+        drop_glues: Vec::new(),
+        rc_tables: Vec::new(),
+        item_rc_table: BTreeMap::new(),
+        item_rc_hooks: BTreeMap::new(),
+        item_rc_call_edges: BTreeMap::new(),
+        native_rc_audit: BTreeMap::new(),
     };
 
     let hash_of = |heap: &HeapPlan| {
@@ -3726,5 +3925,997 @@ fn partition_facts_parity_for_packed_arr_vec_intercepted_methods() {
             .plan
             .is_packed_arr_vec(&interns.types, vec_ty),
         "partition_facts must skip intercepted VecRemove fallback and retain packed_arr_vec_types"
+    );
+}
+
+#[test]
+fn partition_facts_parity_for_native_rc_and_narrow_slice_hash() {
+    use mires_object::jir::semantic::{ConstTree, DropGlueLoop, StaticBody};
+    use mires_object::jir::types::{DropKind, StructBoundaryKind};
+
+    let mut interns = Interns::new();
+    let alloc_crate = 2u64;
+    let s_global = interns.intern_str("Global");
+    let s_cell = interns.intern_str("Cell");
+    let s_rc = interns.intern_str("Rc");
+    let s_weak = interns.intern_str("Weak");
+    let s_rc_inner = interns.intern_str("RcInner");
+    let s_vec = interns.intern_str("Vec");
+    let s_strong = interns.intern_str("strong");
+    let s_weak_f = interns.intern_str("weak");
+    let s_value = interns.intern_str("value");
+    let s_ptr = interns.intern_str("ptr");
+    let s_alloc = interns.intern_str("alloc");
+    let s_buf = interns.intern_str("buf");
+
+    let s_drop_u32 = interns.intern_str("mires_rc_drop_u32");
+    let s_ptr_eq_u32 = interns.intern_str("mires_rc_ptr_eq_u32");
+    let s_drop_i32 = interns.intern_str("mires_rc_drop_i32");
+    let s_escape_i32 = interns.intern_str("app$escape_i32");
+    let s_from_vec_u32 = interns.intern_str("mires_rc_from_vec_u32");
+    let s_disq_vec_u32 = interns.intern_str("app$disq_vec_u32");
+    let s_raw_alloc = interns.intern_str("__rust_alloc");
+
+    let unit_ty = TypeId(1);
+    let u32_ty = TypeId(2);
+    let i32_ty = TypeId(3);
+    let slice_u32 = TypeId(4);
+    let dyn_ty = TypeId(5);
+    let global_ty = TypeId(6);
+    let cell_usize_ty = TypeId(7);
+    let ptr_unit_ty = TypeId(8);
+    let ptr_mut_u32 = TypeId(9);
+    let vec_u32_ty = TypeId(10);
+    let ref_vec_u32 = TypeId(11);
+
+    interns
+        .types
+        .insert(mk_desc(1, TypeKind::Tuple(Vec::new()), 0, false));
+    interns.types.insert(mk_desc(
+        2,
+        TypeKind::Integer {
+            signed: false,
+            width: IntWidth::W32,
+        },
+        4,
+        false,
+    ));
+    interns.types.insert(mk_desc(
+        3,
+        TypeKind::Integer {
+            signed: true,
+            width: IntWidth::W32,
+        },
+        4,
+        false,
+    ));
+    let mut slice_desc = mk_desc(4, TypeKind::Slice(u32_ty), 0, true);
+    slice_desc.layout = LayoutFacts::unsized_layout(0, NonZeroU64::new(4).unwrap());
+    interns.types.insert(slice_desc);
+    let mut dyn_desc = mk_desc(
+        5,
+        TypeKind::Dynamic {
+            principal: Some(DefinitionId {
+                crate_id: 10,
+                local_hash: 77,
+            }),
+            auto: Vec::new(),
+        },
+        0,
+        true,
+    );
+    dyn_desc.layout = LayoutFacts::unsized_layout(0, NonZeroU64::new(1).unwrap());
+    interns.types.insert(dyn_desc);
+    interns.types.insert(mk_struct_desc(
+        6,
+        DefinitionId {
+            crate_id: alloc_crate,
+            local_hash: 1,
+        },
+        s_global,
+        Vec::new(),
+        0,
+        StructMeta::default(),
+    ));
+    interns.types.insert(mk_desc(
+        7,
+        TypeKind::Adt {
+            def: DefinitionId {
+                crate_id: alloc_crate,
+                local_hash: 2,
+            },
+            args: vec![u32_ty],
+            abi: NominalAbi::Transparent,
+            boundary: PinnedBoundary::None,
+            kind: AdtKind::Struct {
+                name: s_cell,
+                fields: IndexVec::from(vec![FieldDescriptor {
+                    key: FieldKey::Index(0),
+                    ty: u32_ty,
+                    offset: 0,
+                }]),
+                meta: StructMeta::default(),
+            },
+        },
+        4,
+        false,
+    ));
+    interns
+        .types
+        .insert(mk_ptr_desc(8, unit_ty, true, false, PointerForm::Thin));
+    interns
+        .types
+        .insert(mk_ptr_desc(9, u32_ty, true, true, PointerForm::Thin));
+    let mut vec_desc = mk_desc(
+        10,
+        TypeKind::Adt {
+            def: DefinitionId {
+                crate_id: alloc_crate,
+                local_hash: 3,
+            },
+            args: vec![u32_ty],
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
+            kind: AdtKind::Struct {
+                name: s_vec,
+                fields: IndexVec::from(vec![FieldDescriptor {
+                    key: FieldKey::Name(s_buf),
+                    ty: ptr_mut_u32,
+                    offset: 0,
+                }]),
+                meta: StructMeta {
+                    candidate: StructCandidate::Vec(HeapAllocator::Global),
+                    boundary_kind: StructBoundaryKind::Vec(HeapAllocator::Global),
+                    ..StructMeta::default()
+                },
+            },
+        },
+        12,
+        true,
+    );
+    vec_desc.layout.drop = DropKind::Own;
+    interns.types.insert(vec_desc);
+    interns
+        .types
+        .insert(mk_ptr_desc(11, vec_u32_ty, false, false, PointerForm::Thin));
+
+    let mut next_id = 100u128;
+    let mut alloc_rc_family = |interns: &mut Interns, pointee: TypeId| {
+        let inner_id = TypeId(next_id);
+        let ptr_inner_id = TypeId(next_id + 1);
+        let rc_id = TypeId(next_id + 2);
+        let weak_id = TypeId(next_id + 3);
+        next_id += 4;
+        let sized = interns
+            .types
+            .get(pointee)
+            .is_some_and(|d| d.layout.is_sized());
+        let inner_layout = if sized {
+            LayoutFacts::sized(12, NonZeroU64::new(4).unwrap())
+        } else {
+            LayoutFacts::unsized_layout(8, NonZeroU64::new(4).unwrap())
+        };
+        let mut inner_desc = TypeDescriptor {
+            id: inner_id,
+            name: None,
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: alloc_crate,
+                    local_hash: 200,
+                },
+                args: vec![pointee],
+                abi: NominalAbi::C,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: s_rc_inner,
+                    fields: IndexVec::from(vec![
+                        FieldDescriptor {
+                            key: FieldKey::Name(s_strong),
+                            ty: cell_usize_ty,
+                            offset: 0,
+                        },
+                        FieldDescriptor {
+                            key: FieldKey::Name(s_weak_f),
+                            ty: cell_usize_ty,
+                            offset: 4,
+                        },
+                        FieldDescriptor {
+                            key: FieldKey::Name(s_value),
+                            ty: pointee,
+                            offset: 8,
+                        },
+                    ]),
+                    meta: StructMeta::default(),
+                },
+            },
+            layout: inner_layout,
+            js: JsFacts::plain(inner_id),
+        };
+        inner_desc.js.is_indirect = true;
+        interns.types.insert(inner_desc);
+
+        let mut ptr_desc = mk_ptr_desc(
+            ptr_inner_id.0,
+            inner_id,
+            true,
+            false,
+            if sized {
+                PointerForm::Thin
+            } else {
+                PointerForm::FatTail
+            },
+        );
+        if !sized {
+            ptr_desc.layout = LayoutFacts::sized(8, NonZeroU64::new(4).unwrap());
+        }
+        interns.types.insert(ptr_desc);
+
+        let rc_size = if sized { 4 } else { 8 };
+        let mut rc_desc = mk_desc(
+            rc_id.0,
+            TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: alloc_crate,
+                    local_hash: 210,
+                },
+                args: vec![pointee, global_ty],
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: s_rc,
+                    fields: IndexVec::from(vec![
+                        FieldDescriptor {
+                            key: FieldKey::Name(s_ptr),
+                            ty: ptr_inner_id,
+                            offset: 0,
+                        },
+                        FieldDescriptor {
+                            key: FieldKey::Name(s_alloc),
+                            ty: global_ty,
+                            offset: rc_size,
+                        },
+                    ]),
+                    meta: StructMeta {
+                        candidate: StructCandidate::Rc(HeapAllocator::Global),
+                        ..StructMeta::default()
+                    },
+                },
+            },
+            rc_size,
+            true,
+        );
+        rc_desc.layout.drop = DropKind::Own;
+        interns.types.insert(rc_desc);
+
+        let mut weak_desc = mk_desc(
+            weak_id.0,
+            TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: alloc_crate,
+                    local_hash: 220,
+                },
+                args: vec![pointee, global_ty],
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: s_weak,
+                    fields: IndexVec::from(vec![
+                        FieldDescriptor {
+                            key: FieldKey::Name(s_ptr),
+                            ty: ptr_inner_id,
+                            offset: 0,
+                        },
+                        FieldDescriptor {
+                            key: FieldKey::Name(s_alloc),
+                            ty: global_ty,
+                            offset: rc_size,
+                        },
+                    ]),
+                    meta: StructMeta::default(),
+                },
+            },
+            rc_size,
+            true,
+        );
+        weak_desc.layout.drop = DropKind::Own;
+        interns.types.insert(weak_desc);
+        (rc_id, weak_id, inner_id, ptr_inner_id)
+    };
+
+    let (rc_u32, weak_u32, _inner_u32, ptr_inner_u32) = alloc_rc_family(&mut interns, u32_ty);
+    let (rc_i32, weak_i32, inner_i32, _) = alloc_rc_family(&mut interns, i32_ty);
+    let (rc_dyn, weak_dyn, _, _) = alloc_rc_family(&mut interns, dyn_ty);
+    let (rc_slice_u32, _, _, _) = alloc_rc_family(&mut interns, slice_u32);
+
+    let ref_rc_u32 = TypeId(300);
+    let ref_mut_rc_u32 = TypeId(301);
+    let ref_mut_rc_i32 = TypeId(302);
+    let ref_inner_i32 = TypeId(303);
+    interns
+        .types
+        .insert(mk_ptr_desc(300, rc_u32, false, false, PointerForm::Thin));
+    interns
+        .types
+        .insert(mk_ptr_desc(301, rc_u32, false, true, PointerForm::Thin));
+    interns
+        .types
+        .insert(mk_ptr_desc(302, rc_i32, false, true, PointerForm::Thin));
+    interns
+        .types
+        .insert(mk_ptr_desc(303, inner_i32, false, false, PointerForm::Thin));
+    let interns = Arc::new(interns);
+
+    let vd = |ty: TypeId| ValueDef {
+        ty,
+        origin: NO_ORIGIN,
+        carrier: Carrier::Baseline,
+    };
+    let mk_sig_fn_item = |name: &str,
+                          crate_name: &str,
+                          root: bool,
+                          sig: Signature,
+                          semantic: BodySemantic,
+                          refs: &[&str],
+                          crate_id: u64,
+                          local_hash: u64| {
+        let mut item = mk_fn_item(FnItemSpec {
+            name,
+            crate_name,
+            debug_path: name,
+            root,
+            provider: AllocatorProvider::Default,
+            interns: interns.clone(),
+            semantic,
+            refs,
+            crate_id,
+            local_hash,
+        });
+        let item_id = ItemId {
+            definition: DefinitionId {
+                crate_id,
+                local_hash,
+            },
+            instantiation: 0,
+        };
+        let body = Body::Function(FnBody {
+            item: item_id,
+            locals: IndexVec::new(),
+            blocks: IndexVec::new(),
+            semantic,
+            signature: sig,
+        });
+        let summary = ItemSummary::synthetic_available(JsName::from(name), Some(item_id))
+            .with_kind(ItemKind::Fn)
+            .with_linkage(item.linkage.clone());
+        item.jir =
+            LinkJir::from_decoded(summary, body, OriginTable::empty(StrId(0)), interns.clone());
+        item
+    };
+
+    let entry_sig = Signature {
+        arguments: vec![
+            ref_mut_rc_u32,
+            ref_rc_u32,
+            ref_mut_rc_i32,
+            ref_inner_i32,
+            rc_i32,
+            vec_u32_ty,
+            ref_vec_u32,
+        ],
+        result: unit_ty,
+        abi: AbiSignature::default(),
+    };
+    let entry_func = mk_func(
+        1,
+        vec![
+            ValueId(0),
+            ValueId(1),
+            ValueId(2),
+            ValueId(3),
+            ValueId(4),
+            ValueId(5),
+            ValueId(6),
+        ],
+        entry_sig.arguments.clone(),
+        unit_ty,
+        vec![
+            Op {
+                result: None,
+                origin: NO_ORIGIN,
+                kind: OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: ItemId {
+                            definition: DefinitionId {
+                                crate_id: alloc_crate,
+                                local_hash: 10,
+                            },
+                            instantiation: 0,
+                        },
+                        link_name: s_drop_u32,
+                    },
+                    args: vec![ValueId(0)],
+                    semantic: CallSemantic::Standard(StandardOperation::NativeRcDrop),
+                    track_caller: CallerLocation::None,
+                },
+            },
+            Op {
+                result: None,
+                origin: NO_ORIGIN,
+                kind: OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: ItemId {
+                            definition: DefinitionId {
+                                crate_id: alloc_crate,
+                                local_hash: 11,
+                            },
+                            instantiation: 0,
+                        },
+                        link_name: s_ptr_eq_u32,
+                    },
+                    args: vec![ValueId(1), ValueId(1)],
+                    semantic: CallSemantic::Standard(StandardOperation::RcPtrEq),
+                    track_caller: CallerLocation::None,
+                },
+            },
+            Op {
+                result: None,
+                origin: NO_ORIGIN,
+                kind: OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: ItemId {
+                            definition: DefinitionId {
+                                crate_id: alloc_crate,
+                                local_hash: 12,
+                            },
+                            instantiation: 0,
+                        },
+                        link_name: s_drop_i32,
+                    },
+                    args: vec![ValueId(2)],
+                    semantic: CallSemantic::Standard(StandardOperation::NativeRcDrop),
+                    track_caller: CallerLocation::None,
+                },
+            },
+            Op {
+                result: Some(ValueId(7)),
+                origin: NO_ORIGIN,
+                kind: OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: ItemId {
+                            definition: DefinitionId {
+                                crate_id: 10,
+                                local_hash: 13,
+                            },
+                            instantiation: 0,
+                        },
+                        link_name: s_escape_i32,
+                    },
+                    args: vec![ValueId(3), ValueId(4)],
+                    semantic: CallSemantic::Ordinary,
+                    track_caller: CallerLocation::None,
+                },
+            },
+            Op {
+                result: Some(ValueId(8)),
+                origin: NO_ORIGIN,
+                kind: OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: ItemId {
+                            definition: DefinitionId {
+                                crate_id: alloc_crate,
+                                local_hash: 14,
+                            },
+                            instantiation: 0,
+                        },
+                        link_name: s_from_vec_u32,
+                    },
+                    args: vec![ValueId(5)],
+                    semantic: CallSemantic::Standard(StandardOperation::NativeRcFromVec),
+                    track_caller: CallerLocation::None,
+                },
+            },
+            Op {
+                result: None,
+                origin: NO_ORIGIN,
+                kind: OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: ItemId {
+                            definition: DefinitionId {
+                                crate_id: 10,
+                                local_hash: 15,
+                            },
+                            instantiation: 0,
+                        },
+                        link_name: s_disq_vec_u32,
+                    },
+                    args: vec![ValueId(6)],
+                    semantic: CallSemantic::Ordinary,
+                    track_caller: CallerLocation::None,
+                },
+            },
+        ],
+        vec![
+            vd(ref_mut_rc_u32),
+            vd(ref_rc_u32),
+            vd(ref_mut_rc_i32),
+            vd(ref_inner_i32),
+            vd(rc_i32),
+            vd(vec_u32_ty),
+            vd(ref_vec_u32),
+            vd(rc_dyn),
+            vd(rc_slice_u32),
+        ],
+        RTerm::Return(None),
+    );
+
+    let drop_u32_sig = Signature {
+        arguments: vec![ref_mut_rc_u32],
+        result: unit_ty,
+        abi: AbiSignature::default(),
+    };
+    let mut drop_u32_func = mk_func(
+        10,
+        vec![ValueId(0)],
+        vec![ref_mut_rc_u32],
+        unit_ty,
+        vec![Op {
+            result: None,
+            origin: NO_ORIGIN,
+            kind: OpKind::Call {
+                callee: RCallee::Foreign {
+                    definition: DefinitionId {
+                        crate_id: alloc_crate,
+                        local_hash: 999,
+                    },
+                    symbol: s_raw_alloc,
+                },
+                args: Vec::new(),
+                semantic: CallSemantic::Ordinary,
+                track_caller: CallerLocation::None,
+            },
+        }],
+        vec![vd(ref_mut_rc_u32)],
+        RTerm::Return(None),
+    );
+    drop_u32_func.item.definition.crate_id = alloc_crate;
+
+    // `mires_rc_ptr_eq_u32` accesses `this.ptr` AND casts `*const RcInner<u32> -> *const ()`.
+    let ptr_eq_sig = Signature {
+        arguments: vec![ref_rc_u32, ref_rc_u32],
+        result: unit_ty,
+        abi: AbiSignature::default(),
+    };
+    let mut ptr_eq_func = mk_func(
+        11,
+        vec![ValueId(0), ValueId(1)],
+        vec![ref_rc_u32, ref_rc_u32],
+        unit_ty,
+        vec![
+            Op {
+                result: Some(ValueId(2)),
+                origin: NO_ORIGIN,
+                kind: OpKind::Deref(ValueId(0)),
+            },
+            Op {
+                result: Some(ValueId(3)),
+                origin: NO_ORIGIN,
+                kind: OpKind::Field {
+                    base: ValueId(2),
+                    variant: None,
+                    field: 0,
+                },
+            },
+            Op {
+                result: Some(ValueId(4)),
+                origin: NO_ORIGIN,
+                kind: OpKind::Cast {
+                    kind: CastKind::PtrToPtr,
+                    v: ValueId(3),
+                    from: ptr_inner_u32,
+                    to: ptr_unit_ty,
+                },
+            },
+        ],
+        vec![
+            vd(ref_rc_u32),
+            vd(ref_rc_u32),
+            vd(rc_u32),
+            vd(ptr_inner_u32),
+            vd(ptr_unit_ty),
+        ],
+        RTerm::Return(None),
+    );
+    ptr_eq_func.item.definition.crate_id = alloc_crate;
+
+    let drop_i32_sig = Signature {
+        arguments: vec![ref_mut_rc_i32],
+        result: unit_ty,
+        abi: AbiSignature::default(),
+    };
+    let mut drop_i32_func = mk_func(
+        12,
+        vec![ValueId(0)],
+        vec![ref_mut_rc_i32],
+        unit_ty,
+        Vec::new(),
+        vec![vd(ref_mut_rc_i32)],
+        RTerm::Return(None),
+    );
+    drop_i32_func.item.definition.crate_id = alloc_crate;
+
+    let escape_sig = Signature {
+        arguments: vec![ref_inner_i32, rc_i32],
+        result: rc_dyn,
+        abi: AbiSignature::default(),
+    };
+    let escape_func = mk_func(
+        13,
+        vec![ValueId(0), ValueId(1)],
+        vec![ref_inner_i32, rc_i32],
+        rc_dyn,
+        vec![
+            Op {
+                result: Some(ValueId(2)),
+                origin: NO_ORIGIN,
+                kind: OpKind::Deref(ValueId(0)),
+            },
+            Op {
+                result: Some(ValueId(3)),
+                origin: NO_ORIGIN,
+                kind: OpKind::Field {
+                    base: ValueId(2),
+                    variant: None,
+                    field: 0,
+                },
+            },
+            Op {
+                result: Some(ValueId(4)),
+                origin: NO_ORIGIN,
+                kind: OpKind::Cast {
+                    kind: CastKind::PointerCoercion,
+                    v: ValueId(1),
+                    from: rc_i32,
+                    to: rc_dyn,
+                },
+            },
+        ],
+        vec![
+            vd(ref_inner_i32),
+            vd(rc_i32),
+            vd(inner_i32),
+            vd(cell_usize_ty),
+            vd(rc_dyn),
+        ],
+        RTerm::Return(Some(ValueId(4))),
+    );
+
+    let from_vec_sig = Signature {
+        arguments: vec![vec_u32_ty],
+        result: rc_slice_u32,
+        abi: AbiSignature::default(),
+    };
+    let mut from_vec_func = mk_func(
+        14,
+        vec![ValueId(0)],
+        vec![vec_u32_ty],
+        rc_slice_u32,
+        Vec::new(),
+        vec![vd(vec_u32_ty)],
+        RTerm::Return(None),
+    );
+    from_vec_func.item.definition.crate_id = alloc_crate;
+
+    let disq_vec_sig = Signature {
+        arguments: vec![ref_vec_u32],
+        result: unit_ty,
+        abi: AbiSignature::default(),
+    };
+    let disq_vec_func = mk_func(
+        15,
+        vec![ValueId(0)],
+        vec![ref_vec_u32],
+        unit_ty,
+        vec![
+            Op {
+                result: Some(ValueId(1)),
+                origin: NO_ORIGIN,
+                kind: OpKind::Deref(ValueId(0)),
+            },
+            Op {
+                result: Some(ValueId(2)),
+                origin: NO_ORIGIN,
+                kind: OpKind::Field {
+                    base: ValueId(1),
+                    variant: None,
+                    field: 0,
+                },
+            },
+        ],
+        vec![vd(ref_vec_u32), vd(vec_u32_ty), vd(ptr_mut_u32)],
+        RTerm::Return(None),
+    );
+
+    let glue_u32_sig = Signature {
+        arguments: vec![ptr_mut_u32],
+        result: unit_ty,
+        abi: AbiSignature::default(),
+    };
+    let mut glue_u32_func = mk_func(
+        16,
+        vec![ValueId(0)],
+        vec![ptr_mut_u32],
+        unit_ty,
+        Vec::new(),
+        vec![vd(ptr_mut_u32)],
+        RTerm::Return(None),
+    );
+    glue_u32_func.item.definition.crate_id = 1;
+
+    // Dangling `Weak::<u32>::new()` static in Partition 2 must NOT disqualify `Weak<u32>`.
+    let weak_static_id = ItemId {
+        definition: DefinitionId {
+            crate_id: 10,
+            local_hash: 17,
+        },
+        instantiation: 0,
+    };
+    let weak_static_body = Body::Static(StaticBody {
+        item: weak_static_id,
+        ty: weak_u32,
+        init: ConstTree::Aggregate(vec![
+            ConstTree::Address(u64::from(u32::MAX)),
+            ConstTree::Unit,
+        ]),
+        mutable: false,
+    });
+    let weak_static_item = LinkItem {
+        name: JsName::from("app$WEAK_EMPTY"),
+        kind: ItemKind::Static,
+        crate_name: "app".to_owned(),
+        debug_path: "app::WEAK_EMPTY".to_owned(),
+        js: String::new(),
+        refs: BTreeSet::new(),
+        zombies: Vec::new(),
+        linkage: Linkage::internal(),
+        synthesized: None,
+        map: Default::default(),
+        dts: None,
+        optimization: Default::default(),
+        allocator_provider: AllocatorProvider::Default,
+        jir: LinkJir::from_decoded(
+            ItemSummary::synthetic_available(JsName::from("app$WEAK_EMPTY"), Some(weak_static_id))
+                .with_kind(ItemKind::Static)
+                .with_linkage(Linkage::internal()),
+            weak_static_body,
+            OriginTable::empty(StrId(0)),
+            interns.clone(),
+        ),
+    };
+
+    let mut table = BTreeMap::new();
+    table.insert(
+        JsName::from("app$entry"),
+        mk_sig_fn_item(
+            "app$entry",
+            "app",
+            true,
+            entry_sig,
+            BodySemantic::Ordinary,
+            &[
+                "mires_rc_drop_u32",
+                "mires_rc_ptr_eq_u32",
+                "mires_rc_drop_i32",
+                "app$escape_i32",
+                "mires_rc_from_vec_u32",
+                "app$disq_vec_u32",
+                "app$WEAK_EMPTY",
+            ],
+            10,
+            1,
+        ),
+    );
+    table.insert(
+        JsName::from("mires_rc_drop_u32"),
+        mk_sig_fn_item(
+            "mires_rc_drop_u32",
+            "alloc",
+            false,
+            drop_u32_sig,
+            BodySemantic::Standard(StandardOperation::NativeRcDrop),
+            &["__rust_alloc"],
+            alloc_crate,
+            10,
+        ),
+    );
+    table.insert(
+        JsName::from("mires_rc_ptr_eq_u32"),
+        mk_sig_fn_item(
+            "mires_rc_ptr_eq_u32",
+            "alloc",
+            false,
+            ptr_eq_sig,
+            BodySemantic::Standard(StandardOperation::RcPtrEq),
+            &[],
+            alloc_crate,
+            11,
+        ),
+    );
+    table.insert(
+        JsName::from("mires_rc_drop_i32"),
+        mk_sig_fn_item(
+            "mires_rc_drop_i32",
+            "alloc",
+            false,
+            drop_i32_sig,
+            BodySemantic::Standard(StandardOperation::NativeRcDrop),
+            &[],
+            alloc_crate,
+            12,
+        ),
+    );
+    table.insert(
+        JsName::from("app$escape_i32"),
+        mk_sig_fn_item(
+            "app$escape_i32",
+            "app",
+            false,
+            escape_sig,
+            BodySemantic::Ordinary,
+            &[],
+            10,
+            13,
+        ),
+    );
+    table.insert(
+        JsName::from("mires_rc_from_vec_u32"),
+        mk_sig_fn_item(
+            "mires_rc_from_vec_u32",
+            "alloc",
+            false,
+            from_vec_sig,
+            BodySemantic::Standard(StandardOperation::NativeRcFromVec),
+            &[],
+            alloc_crate,
+            14,
+        ),
+    );
+    table.insert(
+        JsName::from("app$disq_vec_u32"),
+        mk_sig_fn_item(
+            "app$disq_vec_u32",
+            "app",
+            false,
+            disq_vec_sig,
+            BodySemantic::Ordinary,
+            &[],
+            10,
+            15,
+        ),
+    );
+    table.insert(
+        JsName::from("drop_glue_u32"),
+        mk_sig_fn_item(
+            "drop_glue_u32",
+            "core",
+            false,
+            glue_u32_sig,
+            BodySemantic::DropGlue {
+                ty: u32_ty,
+                loop_bound: DropGlueLoop::General,
+            },
+            &[],
+            1,
+            16,
+        ),
+    );
+    table.insert(JsName::from("app$WEAK_EMPTY"), weak_static_item);
+    table.insert(
+        JsName::from("__rust_alloc"),
+        mk_alloc_item("__rust_alloc", AllocatorProvider::Default),
+    );
+
+    let mut funcs: BTreeMap<JsName, Result<Func, Decline>> = BTreeMap::new();
+    funcs.insert(JsName::from("app$entry"), Ok(entry_func));
+    funcs.insert(JsName::from("mires_rc_drop_u32"), Ok(drop_u32_func));
+    funcs.insert(JsName::from("mires_rc_ptr_eq_u32"), Ok(ptr_eq_func));
+    funcs.insert(JsName::from("mires_rc_drop_i32"), Ok(drop_i32_func));
+    funcs.insert(JsName::from("app$escape_i32"), Ok(escape_func));
+    funcs.insert(JsName::from("mires_rc_from_vec_u32"), Ok(from_vec_func));
+    funcs.insert(JsName::from("app$disq_vec_u32"), Ok(disq_vec_func));
+    funcs.insert(JsName::from("drop_glue_u32"), Ok(glue_u32_func));
+
+    let partitions = vec![
+        vec![JsName::from("app$entry")],
+        vec![
+            JsName::from("mires_rc_drop_u32"),
+            JsName::from("mires_rc_ptr_eq_u32"),
+            JsName::from("app$escape_i32"),
+            JsName::from("app$disq_vec_u32"),
+        ],
+        vec![
+            JsName::from("mires_rc_drop_i32"),
+            JsName::from("mires_rc_from_vec_u32"),
+            JsName::from("drop_glue_u32"),
+            JsName::from("app$WEAK_EMPTY"),
+            JsName::from("__rust_alloc"),
+        ],
+    ];
+    let opts = speed_opts();
+
+    let solved = assert_full_parity(&table, &funcs, &partitions, &opts, ParityConfig::default());
+    let plan = &solved.analysis.plan;
+    assert!(
+        plan.native_rc_enabled(),
+        "NativeRc must stay enabled in ThinLTO"
+    );
+    assert!(
+        !plan.raw_alloc_reachable(),
+        "skipped mires_rc_drop_u32 fallback body must NOT pull __rust_alloc into reachability"
+    );
+    assert!(
+        !plan.rc_retype_reachable(),
+        "per-type NativeRc disqualifications must NOT flip rc_retype_reachable"
+    );
+    assert!(
+        plan.is_native_rc_ty(&interns.types, rc_u32),
+        "clean Rc<u32> with RcPtrEq must stay active"
+    );
+    assert!(
+        plan.is_native_weak_ty(&interns.types, weak_u32),
+        "dangling Weak::<u32>::new() static must keep Weak<u32> active"
+    );
+    assert!(
+        !plan.is_native_rc_ty(&interns.types, rc_i32)
+            && !plan.is_native_weak_ty(&interns.types, weak_i32)
+            && !plan.is_native_rc_ty(&interns.types, rc_dyn)
+            && !plan.is_native_weak_ty(&interns.types, weak_dyn),
+        "cross-partition RcInner<i32> escape + dyn coercion must disqualify family"
+    );
+    assert!(
+        !plan.is_native_rc_ty(&interns.types, rc_slice_u32),
+        "disqualified Vec<u32> must disqualify NativeRcFromVec target Rc<[u32]>"
+    );
+
+    // Narrow Stage 2 slice hash checks on Partition 0 (`app$entry`).
+    let std_crate_ids = collect_std_crate_ids(&table);
+    let raw_parts = scan_partitions_isolated(&table, &funcs, &partitions, &std_crate_ids, None);
+    let hash_of = |heap: &HeapPlan| {
+        let mut h = Hasher128::new();
+        hash_partition_heap_slice(
+            &mut h,
+            &raw_parts[0],
+            heap,
+            ByteViewPlan::proxy_free_elide_scalar(),
+            false,
+            false,
+        );
+        h.finish()
+    };
+    let h_base = hash_of(plan);
+    let disabled_rc = plan.clone().with_native_rc(false);
+    assert_ne!(
+        hash_of(&disabled_rc),
+        h_base,
+        "toggling HeapPlanFlags::NATIVE_RC must invalidate partition cache key"
+    );
+
+    let mut unrelated_disq = plan.clone();
+    Arc::make_mut(unrelated_disq.ext.as_mut().unwrap())
+        .rc_retyped
+        .insert(TypeId(999_999));
+    assert_eq!(
+        hash_of(&unrelated_disq),
+        h_base,
+        "disqualifying an unrelated Rc handle must NOT invalidate partition cache key"
+    );
+
+    let mut relevant_disq = plan.clone();
+    Arc::make_mut(relevant_disq.ext.as_mut().unwrap())
+        .rc_retyped
+        .insert(rc_u32);
+    assert_ne!(
+        hash_of(&relevant_disq),
+        h_base,
+        "disqualifying a partition-referenced Rc handle must invalidate partition cache key"
     );
 }

@@ -24,10 +24,10 @@ use super::classify::{
     ValidatedCollection,
 };
 use super::key_layout::{
-    bind_receiver, check_usize_return, check_usize_ty, classify_clone_val,
+    bind_receiver, check_usize_return, check_usize_ty, classify_clone_val, decode_part,
     emit_decode_owned_key_for_validated, emit_key, entry_enum_layout,
     lookup_key_lowering_for_validated, none_expr, option_layout, owned_key_lowering_for_validated,
-    size_hint_layout, some_expr, some_expr_for, zst_ref_expr, ExpectedOptionPayload,
+    size_hint_layout, some_expr, some_expr_for, unsigned_part, zst_ref_expr, ExpectedOptionPayload,
 };
 use super::{
     emit_rt_call, receiver, receiver_access, HashAuxOp, HashIterFamily, MapLowerConfig, MapOp,
@@ -1175,10 +1175,36 @@ fn emit_i64_table_object(val: Tier1ValKind, cap: Expr) -> Expr {
     ])
 }
 
-/// Emits ES2018-safe `const $lo = Number(BigInt.asUintN(32, key)) >>> 0; const $hi = Number(BigInt.asUintN(32, key >> 32n)) >>> 0;`.
-fn emit_i64_split_key(key_expr: Expr, stmts: &mut Vec<Stmt>) {
+/// Splits a 64-bit key into two unsigned 32-bit halves (`$lo`, `$hi`):
+/// - for `KeyKind::IntPair64(spec)` (`(u32, u32)`, `(i32, i32)`, `(usize, usize)`, etc.): pure
+///   32-bit element extraction with ZERO `BigInt` and ZERO f64 precision loss;
+/// - for `u64`/`i64`: ES2018-safe `BigInt.asUintN(32, key)` / `BigInt.asUintN(32, key >> 32n)`.
+fn emit_i64_split_key_for(
+    key_expr: Expr,
+    validated: &ValidatedCollection<'_>,
+    stmts: &mut Vec<Stmt>,
+) {
     stmts.push(jsast::const_("$nmk", key_expr));
     let k = jsast::id("$nmk");
+    if let KeyKind::IntPair64(spec) = validated.k_kind {
+        stmts.push(jsast::const_(
+            "$lo",
+            unsigned_part(
+                jsast::index(k.clone(), jsast::num(0)),
+                spec.a.bits,
+                spec.a.is_bool(),
+            ),
+        ));
+        stmts.push(jsast::const_(
+            "$hi",
+            unsigned_part(
+                jsast::index(k, jsast::num(1)),
+                spec.b.bits,
+                spec.b.is_bool(),
+            ),
+        ));
+        return;
+    }
     let lo_bi = jsast::method_call(
         jsast::id("BigInt"),
         "asUintN",
@@ -1303,6 +1329,26 @@ fn emit_i64_reconstruct_key(
     signed: bool,
     validated: &ValidatedCollection<'_>,
 ) -> Expr {
+    if let KeyKind::IntPair64(spec) = validated.k_kind {
+        let a = decode_part(
+            jsast::index(jsast::member(map_expr.clone(), "kl"), slot_expr.clone()),
+            spec.a.bits,
+            spec.a.is_signed(),
+            spec.a.is_bool(),
+        );
+        let b = decode_part(
+            jsast::index(jsast::member(map_expr, "kh"), slot_expr),
+            spec.b.bits,
+            spec.b.is_signed(),
+            spec.b.is_bool(),
+        );
+        let tuple = jsast::array(vec![a, b]);
+        return if let Some(prop) = validated.newtype_wrapper_prop() {
+            jsast::object_of(vec![(prop, tuple)])
+        } else {
+            tuple
+        };
+    }
     let hi_bi = jsast::call(
         jsast::id("BigInt"),
         vec![jsast::index(
@@ -2154,7 +2200,7 @@ pub(super) fn emit_tier1_i64_op(
             if let Some(s) = setup {
                 stmts.push(s);
             }
-            emit_i64_split_key(raw_k, &mut stmts);
+            emit_i64_split_key_for(raw_k, validated, &mut stmts);
             emit_i64_find(map_expr, &mut stmts);
             stmts.push(jsast::ret(jsast::binary(
                 BinOp::Ge,
@@ -2183,7 +2229,7 @@ pub(super) fn emit_tier1_i64_op(
             if let Some(s) = setup {
                 stmts.push(s);
             }
-            emit_i64_split_key(raw_k, &mut stmts);
+            emit_i64_split_key_for(raw_k, validated, &mut stmts);
             emit_i64_find(map_expr.clone(), &mut stmts);
             let payload = tier1_val_ref(map_expr, jsast::id("$nms"), v_desc);
             stmts.push(jsast::ret(jsast::cond(
@@ -2212,7 +2258,7 @@ pub(super) fn emit_tier1_i64_op(
             if let Some(s) = setup {
                 stmts.push(s);
             }
-            emit_i64_split_key(raw_k, &mut stmts);
+            emit_i64_split_key_for(raw_k, validated, &mut stmts);
             emit_i64_find(map_expr.clone(), &mut stmts);
             stmts.push(jsast::if_(
                 jsast::binary(BinOp::Lt, jsast::id("$nms"), jsast::num(0)),
@@ -2240,7 +2286,7 @@ pub(super) fn emit_tier1_i64_op(
             if let Some(s) = setup {
                 stmts.push(s);
             }
-            emit_i64_split_key(raw_k, &mut stmts);
+            emit_i64_split_key_for(raw_k, validated, &mut stmts);
             emit_i64_put(map_expr, val, &mut stmts);
             stmts.push(jsast::ret(jsast::binary(
                 BinOp::Lt,
@@ -2269,7 +2315,7 @@ pub(super) fn emit_tier1_i64_op(
             if let Some(s) = setup {
                 stmts.push(s);
             }
-            emit_i64_split_key(raw_k, &mut stmts);
+            emit_i64_split_key_for(raw_k, validated, &mut stmts);
             emit_i64_put(map_expr.clone(), val, &mut stmts);
             if v_desc.layout.is_zst() {
                 stmts.push(jsast::ret(jsast::cond(
@@ -2345,7 +2391,7 @@ pub(super) fn emit_tier1_i64_op(
             if let Some(s) = setup {
                 stmts.push(s);
             }
-            emit_i64_split_key(raw_k, &mut stmts);
+            emit_i64_split_key_for(raw_k, validated, &mut stmts);
             emit_i64_find(map_expr.clone(), &mut stmts);
             stmts.push(jsast::if_(
                 jsast::binary(BinOp::Lt, jsast::id("$nms"), jsast::num(0)),
@@ -2392,7 +2438,7 @@ pub(super) fn emit_tier1_i64_op(
             if let Some(s) = setup {
                 stmts.push(s);
             }
-            emit_i64_split_key(raw_k, &mut stmts);
+            emit_i64_split_key_for(raw_k, validated, &mut stmts);
             emit_i64_find(map_expr.clone(), &mut stmts);
             stmts.push(jsast::if_(
                 jsast::binary(BinOp::Lt, jsast::id("$nms"), jsast::num(0)),
@@ -2458,7 +2504,7 @@ pub(super) fn emit_tier1_i64_op(
             if let Some(s) = setup {
                 stmts.push(s);
             }
-            emit_i64_split_key(raw_k, &mut stmts);
+            emit_i64_split_key_for(raw_k, validated, &mut stmts);
             emit_i64_find(map_expr.clone(), &mut stmts);
             let vac_obj =
                 jsast::object_of(vec![("m", map_expr.clone()), ("k", jsast::id("$native1"))]);
@@ -2637,7 +2683,7 @@ pub(super) fn emit_tier1_i64_aux_op(
             } else {
                 jsast::member(e, "k")
             };
-            emit_i64_split_key(raw_k, &mut stmts);
+            emit_i64_split_key_for(raw_k, &validated, &mut stmts);
             emit_i64_put(m.clone(), val, &mut stmts);
             stmts.push(jsast::const_(
                 "$ni",

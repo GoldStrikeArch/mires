@@ -1489,14 +1489,47 @@ const fn is_non_forging_cha_standard_op(op: StandardOperation) -> bool {
         | S::PartialOrdLt
         | S::ZipNew
         | S::ManagedDealloc
-        | S::NoAllocShimMarker => true,
+        | S::NoAllocShimMarker
+        | S::NativeRcNew
+        | S::NativeRcClone
+        | S::NativeRcDeref
+        | S::NativeRcStrongCount
+        | S::NativeRcWeakCount
+        | S::NativeRcDowngrade
+        | S::NativeRcGetMutUnchecked
+        | S::NativeRcIsUnique
+        | S::NativeRcDetachWeak
+        | S::NativeRcTryTake
+        | S::NativeRcFromVec
+        | S::NativeRcFromSliceCopy
+        | S::NativeRcFromStr
+        | S::NativeRcFromString
+        | S::NativeRcAsPtr
+        | S::NativeRcIntoRaw
+        | S::NativeRcIncStrong
+        | S::NativeRcNewCyclicAlloc
+        | S::NativeRcNewCyclicInit
+        | S::NativeRcDowncastUnchecked
+        | S::NativeWeakNew
+        | S::NativeWeakClone
+        | S::NativeWeakUpgrade
+        | S::NativeWeakStrongCount
+        | S::NativeWeakWeakCount
+        | S::NativeWeakPtrEq
+        | S::NativeWeakAsPtr
+        | S::NativeWeakIntoRaw => true,
         // Fail closed: raw byte reinterpretation, raw-parts vector synthesis, arbitrary drop glue,
-        // or global panic hook (`Box<dyn Fn(...)>`).
+        // raw-pointer reconstruction, or global panic hook (`Box<dyn Fn(...)>`).
         S::SliceAlignTo
         | S::NativeVecFromRawParts
         | S::DropInPlace
         | S::PanicHasCustomHook
-        | S::PanicHookInstall => false,
+        | S::PanicHookInstall
+        | S::NativeRcDrop
+        | S::NativeRcFromRaw
+        | S::NativeRcDecStrong
+        | S::NativeWeakDrop
+        | S::NativeWeakFromRaw => false,
     }
 }
 

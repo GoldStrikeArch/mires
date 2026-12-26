@@ -33,6 +33,7 @@ fn scalar_desc(id: u128, kind: TypeKind, size: u64, int: Option<(bool, u32)>) ->
                 Some(i) => mires_object::jir::types::JsShape::Int(i),
                 None => mires_object::jir::types::JsShape::Plain,
             },
+            is_freeze: false,
         },
     }
 }
@@ -73,6 +74,7 @@ fn maybe_uninit_desc(id: u128, inner: TypeId, size: u64, interns: &mut Interns) 
             crosses_transparent_union: true,
             byte_element: size == 1,
             shape: mires_object::jir::types::JsShape::Plain,
+            is_freeze: false,
         },
     }
 }
@@ -1606,6 +1608,7 @@ fn pod_flat_aggregate_respects_offsets_and_field_order() {
             crosses_transparent_union: false,
             byte_element: false,
             shape: mires_object::jir::types::JsShape::Plain,
+            is_freeze: false,
         },
     });
     let pair_fields = vec![
@@ -1646,6 +1649,7 @@ fn pod_flat_aggregate_respects_offsets_and_field_order() {
             crosses_transparent_union: false,
             byte_element: false,
             shape: mires_object::jir::types::JsShape::Plain,
+            is_freeze: false,
         },
     });
     let outer_fields = vec![
@@ -1686,6 +1690,7 @@ fn pod_flat_aggregate_respects_offsets_and_field_order() {
             crosses_transparent_union: false,
             byte_element: false,
             shape: mires_object::jir::types::JsShape::Plain,
+            is_freeze: false,
         },
     });
 
@@ -1843,6 +1848,7 @@ fn int32_only_allows_store_through_into_local_u32_typed_array_and_rejects_short_
         peeled: id,
         byte_element: false,
         shape: mires_object::jir::types::JsShape::Plain,
+        is_freeze: false,
     };
 
     let mut table = TypeTable::new();
@@ -2046,6 +2052,7 @@ fn u32_repr_word32_rules_and_local_int32_array_promotion() {
         peeled: id,
         byte_element: false,
         shape: mires_object::jir::types::JsShape::Plain,
+        is_freeze: false,
     };
     let align1 = std::num::NonZeroU64::new(1).unwrap();
     let align4 = std::num::NonZeroU64::new(4).unwrap();
@@ -2537,6 +2544,7 @@ fn modular_ta_write_bits_provenance_and_store_mask_stripping_positive_and_negati
             crosses_transparent_union: false,
             byte_element: false,
             shape: mires_object::jir::types::JsShape::Plain,
+            is_freeze: false,
         },
     });
     for (sl, ref_sl, mut_e, elem) in [
@@ -2559,6 +2567,7 @@ fn modular_ta_write_bits_provenance_and_store_mask_stripping_positive_and_negati
                 crosses_transparent_union: false,
                 byte_element: false,
                 shape: mires_object::jir::types::JsShape::Plain,
+                is_freeze: false,
             },
         });
         table.insert(TypeDescriptor {
@@ -2577,6 +2586,7 @@ fn modular_ta_write_bits_provenance_and_store_mask_stripping_positive_and_negati
                 crosses_transparent_union: false,
                 byte_element: false,
                 shape: mires_object::jir::types::JsShape::Pointer(PointerForm::FatSlice),
+                is_freeze: false,
             },
         });
         table.insert(TypeDescriptor {
@@ -2595,6 +2605,7 @@ fn modular_ta_write_bits_provenance_and_store_mask_stripping_positive_and_negati
                 crosses_transparent_union: false,
                 byte_element: false,
                 shape: mires_object::jir::types::JsShape::Pointer(PointerForm::Slot),
+                is_freeze: false,
             },
         });
     }
@@ -2614,6 +2625,7 @@ fn modular_ta_write_bits_provenance_and_store_mask_stripping_positive_and_negati
             crosses_transparent_union: false,
             byte_element: false,
             shape: mires_object::jir::types::JsShape::Plain,
+            is_freeze: false,
         },
     });
     table.insert(TypeDescriptor {
@@ -2647,6 +2659,7 @@ fn modular_ta_write_bits_provenance_and_store_mask_stripping_positive_and_negati
             crosses_transparent_union: false,
             byte_element: false,
             shape: mires_object::jir::types::JsShape::Plain,
+            is_freeze: false,
         },
     });
     table.insert(TypeDescriptor {
@@ -2665,6 +2678,7 @@ fn modular_ta_write_bits_provenance_and_store_mask_stripping_positive_and_negati
             crosses_transparent_union: false,
             byte_element: false,
             shape: mires_object::jir::types::JsShape::Pointer(PointerForm::Thin),
+            is_freeze: false,
         },
     });
 

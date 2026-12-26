@@ -59,6 +59,7 @@ fn mk_desc(id: u128, kind: TypeKind, size: u64, is_indirect: bool) -> TypeDescri
                 Some(i) => mires_object::jir::types::JsShape::Int(i),
                 None => mires_object::jir::types::JsShape::Plain,
             },
+            is_freeze: false,
         },
     }
 }

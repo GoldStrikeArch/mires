@@ -116,6 +116,117 @@ impl JsString {
     }
 }
 
+impl Default for JsString {
+    #[inline(always)]
+    fn default() -> Self {
+        Self::new("")
+    }
+}
+
+impl PartialEq for JsString {
+    #[inline(always)]
+    fn eq(&self, other: &Self) -> bool {
+        #[cfg(mires)]
+        {
+            self.as_value().strictly_equals(other.as_value())
+        }
+        #[cfg(not(mires))]
+        {
+            self.handle.0 == other.handle.0
+        }
+    }
+}
+
+impl Eq for JsString {}
+
+impl core::hash::Hash for JsString {
+    #[inline]
+    fn hash<H: core::hash::Hasher>(&self, state: &mut H) {
+        #[cfg(mires)]
+        {
+            let len = self.len();
+            state.write_usize(len);
+            let mut i = 0;
+            while i < len {
+                state.write_u16(string_char_code_at(*self, i));
+                i += 1;
+            }
+        }
+        #[cfg(not(mires))]
+        {
+            state.write_u32(self.handle.0);
+        }
+    }
+}
+
+impl core::fmt::Debug for JsString {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        #[cfg(mires)]
+        {
+            core::fmt::Debug::fmt(&self.to_rust_string(), f)
+        }
+        #[cfg(not(mires))]
+        {
+            f.debug_tuple("JsString").field(&self.handle.0).finish()
+        }
+    }
+}
+
+impl core::fmt::Display for JsString {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        #[cfg(mires)]
+        {
+            f.write_str(&self.to_rust_string())
+        }
+        #[cfg(not(mires))]
+        {
+            write!(f, "JsString({})", self.handle.0)
+        }
+    }
+}
+
+impl PartialEq<str> for JsString {
+    #[inline(always)]
+    fn eq(&self, other: &str) -> bool {
+        self.as_value().strictly_equals(JsValue::erase(other))
+    }
+}
+
+impl PartialEq<&str> for JsString {
+    #[inline(always)]
+    fn eq(&self, other: &&str) -> bool {
+        *self == **other
+    }
+}
+
+impl PartialEq<alloc::string::String> for JsString {
+    #[inline(always)]
+    fn eq(&self, other: &alloc::string::String) -> bool {
+        *self == *other.as_str()
+    }
+}
+
+impl PartialEq<JsString> for str {
+    #[inline(always)]
+    fn eq(&self, other: &JsString) -> bool {
+        *other == *self
+    }
+}
+
+impl PartialEq<JsString> for &str {
+    #[inline(always)]
+    fn eq(&self, other: &JsString) -> bool {
+        *other == **self
+    }
+}
+
+impl PartialEq<JsString> for alloc::string::String {
+    #[inline(always)]
+    fn eq(&self, other: &JsString) -> bool {
+        *other == *self.as_str()
+    }
+}
+
 impl From<JsString> for alloc::string::String {
     #[inline(always)]
     fn from(value: JsString) -> Self {
@@ -425,4 +536,83 @@ js_bindings! {
 
     #[js(method = "pop")]
     fn array_pop(value: JsArray<JsValue>) -> JsValue;
+}
+
+#[cfg(all(test, not(mires)))]
+mod tests {
+    use alloc::format;
+    use alloc::string::String;
+    use core::fmt::{Debug, Display};
+    use core::hash::{Hash, Hasher};
+
+    use super::JsString;
+    use crate::HostHandle;
+
+    struct Fnv1aHasher(u64);
+
+    impl Fnv1aHasher {
+        const fn new() -> Self {
+            Self(0xcbf2_9ce4_8422_2325)
+        }
+    }
+
+    impl Hasher for Fnv1aHasher {
+        fn finish(&self) -> u64 {
+            self.0
+        }
+
+        fn write(&mut self, bytes: &[u8]) {
+            for &byte in bytes {
+                self.0 ^= u64::from(byte);
+                self.0 = self.0.wrapping_mul(0x0100_0000_01b3);
+            }
+        }
+    }
+
+    fn hash_of<T: Hash>(value: &T) -> u64 {
+        let mut h = Fnv1aHasher::new();
+        value.hash(&mut h);
+        h.finish()
+    }
+
+    fn assert_js_string_traits<T>()
+    where
+        T: Default
+            + Clone
+            + Copy
+            + PartialEq
+            + Eq
+            + Hash
+            + Debug
+            + Display
+            + PartialEq<str>
+            + PartialEq<&'static str>
+            + PartialEq<String>,
+        str: PartialEq<T>,
+        for<'a> &'a str: PartialEq<T>,
+        String: PartialEq<T>,
+    {
+    }
+
+    #[test]
+    fn js_string_implements_standard_traits() {
+        assert_js_string_traits::<JsString>();
+
+        let a = JsString {
+            handle: HostHandle::from_raw(7),
+        };
+        let b = JsString {
+            handle: HostHandle::from_raw(7),
+        };
+        let c = JsString {
+            handle: HostHandle::from_raw(42),
+        };
+
+        assert_eq!(a, b);
+        assert_ne!(a, c);
+        assert_eq!(hash_of(&a), hash_of(&b));
+        assert_ne!(hash_of(&a), hash_of(&c));
+        assert_eq!(format!("{a:?}"), "JsString(7)");
+        assert_eq!(format!("{a}"), "JsString(7)");
+    }
 }

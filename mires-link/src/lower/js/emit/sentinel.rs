@@ -3936,6 +3936,7 @@ mod virtual_tagged_tests {
                 peeled: t_u32,
                 byte_element: false,
                 shape: JsShape::Plain,
+                is_freeze: false,
             },
         };
         u32_d.js.shape = JsShape::Int(IntFacts {
@@ -3980,6 +3981,7 @@ mod virtual_tagged_tests {
                 peeled: t_rc,
                 byte_element: false,
                 shape: JsShape::Plain,
+                is_freeze: false,
             },
         };
         interns.types.insert(rc_d);
@@ -4033,6 +4035,7 @@ mod virtual_tagged_tests {
                 peeled: t_upd,
                 byte_element: false,
                 shape: JsShape::Enum(WireEnumRepr::Tag { fieldless: false }),
+                is_freeze: false,
             },
         };
         interns.types.insert(upd_d);

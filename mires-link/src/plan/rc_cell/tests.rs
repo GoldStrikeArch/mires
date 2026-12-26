@@ -9784,11 +9784,15 @@ fn rc_counted_intrusive_struct_enum_and_fail_closed_matrix() {
         Some(true),
         "uniform IntTag enum Rc<VNode> must commit to intrusive Counted"
     );
+    assert_eq!(
+        is_intrusive_op("big_new"),
+        Some(true),
+        "read-only struct with > 12 fields must commit to ReadOnly intrusive Counted"
+    );
     for (op_name, label) in [
         ("try_new", "Rc::try_unwrap"),
         ("fb_from_box", "Rc::from(Box)"),
         ("dr_new", "field literally named $rc"),
-        ("big_new", "struct with > 12 fields"),
         ("tup_new", "Tuple payload"),
         ("pod_new", "PodFlat byte struct"),
         ("tr_new", "box-tracked struct"),

@@ -18,9 +18,9 @@ use crate::lower::semantic_ops::{
 use crate::ptr;
 
 use super::classify::{
-    classify_key, is_u16_ty, is_u8_ty, native_vec_string_field, validate_kv, BaselineStringLayout,
-    CloneValKind, IterFamily, IterReceiver, KeyKind, KeyLowering, PackedTupleSpec, StrPairElem,
-    ValidatedCollection,
+    classify_key, cow_str_layout, is_u16_ty, is_u8_ty, native_vec_string_field, rc_str_ptr_field,
+    validate_kv, BaselineStringLayout, CloneValKind, IterFamily, IterReceiver, KeyKind,
+    KeyLowering, PackedTupleSpec, StrPairElem, ValidatedCollection,
 };
 use super::{emit_rt_call, MapLowerConfig};
 
@@ -172,7 +172,12 @@ pub(super) fn check_ordered_config(
             }
         }
         KeyKind::PackedIntTuple(_)
+        | KeyKind::IntPair64(_)
         | KeyKind::StrPair { .. }
+        | KeyKind::JsString
+        | KeyKind::RcStr
+        | KeyKind::CowStr
+        | KeyKind::ThinRawPtr { .. }
         | KeyKind::U16SliceRef
         | KeyKind::OwnedU16Vec
         | KeyKind::U8SliceRef
@@ -246,8 +251,9 @@ fn inner_key_lowering_from_value(
     k_kind: KeyKind,
 ) -> Result<KeyLowering, SemanticDecline> {
     match k_kind {
-        KeyKind::Primitive => Ok(KeyLowering::Direct),
+        KeyKind::Primitive | KeyKind::JsString => Ok(KeyLowering::Direct),
         KeyKind::PackedIntTuple(spec) => Ok(KeyLowering::PackedTuple(spec)),
+        KeyKind::IntPair64(_) => Ok(KeyLowering::IntPair64),
         KeyKind::StrPair { .. } => Err(SemanticDecline::WrongArgumentType(1)),
         KeyKind::StrRef => {
             if cx.str_repr.is_fat() {
@@ -269,6 +275,26 @@ fn inner_key_lowering_from_value(
                 Ok(KeyLowering::BaselineString(layout))
             }
         }
+        KeyKind::RcStr => {
+            if cx.str_repr.is_fat() {
+                return Err(SemanticDecline::WrongArgumentType(1));
+            }
+            let ptr_field = rc_str_ptr_field(cx.table, cx.interns, k_desc)
+                .ok_or(SemanticDecline::UnknownLayout)?;
+            Ok(KeyLowering::RcStr {
+                ptr_field,
+                is_slot_ref: false,
+            })
+        }
+        KeyKind::CowStr => {
+            if !cx.native_string_enabled || cx.str_repr.is_fat() {
+                return Err(SemanticDecline::WrongArgumentType(1));
+            }
+            let layout = cow_str_layout(cx.table, cx.interns, k_desc)
+                .ok_or(SemanticDecline::UnknownLayout)?;
+            Ok(KeyLowering::CowStr(layout))
+        }
+        KeyKind::ThinRawPtr { pointee_size } => Ok(KeyLowering::ThinRawPtr { pointee_size }),
         KeyKind::U16SliceRef => {
             if cx.utf16_str_enabled {
                 Ok(KeyLowering::Direct)
@@ -384,6 +410,55 @@ pub(super) fn lookup_key_lowering_for(
                 return Err(SemanticDecline::WrongArgumentType(1));
             }
             Ok(KeyLowering::PackedTuple(spec))
+        }
+        KeyKind::IntPair64(_) => {
+            if q_ty != k_desc.id {
+                return Err(SemanticDecline::WrongArgumentType(1));
+            }
+            Ok(KeyLowering::IntPair64)
+        }
+        KeyKind::JsString => {
+            if q_ty != k_desc.id {
+                return Err(SemanticDecline::WrongArgumentType(1));
+            }
+            Ok(KeyLowering::SlotDeref)
+        }
+        KeyKind::RcStr => {
+            if cx.str_repr.is_fat() {
+                return Err(SemanticDecline::WrongArgumentType(1));
+            }
+            if q_desc.kind == TypeKind::Str {
+                Ok(KeyLowering::Direct)
+            } else if q_ty == k_desc.id {
+                let ptr_field = rc_str_ptr_field(cx.table, cx.interns, k_desc)
+                    .ok_or(SemanticDecline::UnknownLayout)?;
+                Ok(KeyLowering::RcStr {
+                    ptr_field,
+                    is_slot_ref: !k_desc.js.is_indirect,
+                })
+            } else {
+                Err(SemanticDecline::WrongArgumentType(1))
+            }
+        }
+        KeyKind::CowStr => {
+            if !cx.native_string_enabled || cx.str_repr.is_fat() {
+                return Err(SemanticDecline::WrongArgumentType(1));
+            }
+            if q_desc.kind == TypeKind::Str {
+                Ok(KeyLowering::Direct)
+            } else if q_ty == k_desc.id {
+                let layout = cow_str_layout(cx.table, cx.interns, k_desc)
+                    .ok_or(SemanticDecline::UnknownLayout)?;
+                Ok(KeyLowering::CowStr(layout))
+            } else {
+                Err(SemanticDecline::WrongArgumentType(1))
+            }
+        }
+        KeyKind::ThinRawPtr { pointee_size } => {
+            if q_ty != k_desc.id {
+                return Err(SemanticDecline::WrongArgumentType(1));
+            }
+            Ok(KeyLowering::ThinRawPtrSlotDeref { pointee_size })
         }
         KeyKind::StrRef => {
             if q_desc.kind == TypeKind::Str {
@@ -529,6 +604,70 @@ pub(super) fn emit_key_for_expr(
         KeyLowering::Direct => (None, arg),
         KeyLowering::SlotDeref => (None, ptr::slot_element(arg)),
         KeyLowering::PackedTuple(spec) => (None, emit_pack_tuple(arg, *spec)),
+        KeyLowering::IntPair64 => (None, arg),
+        KeyLowering::RcStr {
+            ptr_field,
+            is_slot_ref,
+        } => {
+            let base = if *is_slot_ref {
+                ptr::slot_element(arg)
+            } else if let Some(field) = ptr_field {
+                jsast::member(arg, field.clone())
+            } else {
+                arg
+            };
+            let setup = jsast::const_("$nmr", base);
+            let r = jsast::id("$nmr");
+            let expr = jsast::cond(
+                jsast::binary(
+                    BinOp::StrictEq,
+                    jsast::unary(jsast::UnOp::TypeOf, r.clone()),
+                    jsast::string("string"),
+                ),
+                r.clone(),
+                jsast::member(jsast::member(r, "$p"), "$v"),
+            );
+            (Some(setup), expr)
+        }
+        KeyLowering::CowStr(layout) => {
+            let setup = jsast::const_("$nmc", arg);
+            let c = jsast::id("$nmc");
+            let tag_val = if layout.borrowed_is_int {
+                jsast::num(f64::from(layout.borrowed_idx))
+            } else {
+                jsast::string("Borrowed")
+            };
+            let expr = jsast::cond(
+                jsast::binary(
+                    BinOp::StrictEq,
+                    jsast::member(c.clone(), layout.tag_key.clone()),
+                    tag_val,
+                ),
+                jsast::member(c.clone(), layout.borrowed_field.clone()),
+                jsast::member(jsast::member(c, layout.owned_field.clone()), "s"),
+            );
+            (Some(setup), expr)
+        }
+        KeyLowering::ThinRawPtr { pointee_size } => (
+            None,
+            emit_rt_call(
+                helpers,
+                ShimHelper::Addr,
+                vec![arg, jsast::num(*pointee_size as f64), jsast::num(0)],
+            ),
+        ),
+        KeyLowering::ThinRawPtrSlotDeref { pointee_size } => (
+            None,
+            emit_rt_call(
+                helpers,
+                ShimHelper::Addr,
+                vec![
+                    ptr::slot_element(arg),
+                    jsast::num(*pointee_size as f64),
+                    jsast::num(0),
+                ],
+            ),
+        ),
         KeyLowering::FatStrRef => (
             None,
             emit_rt_call(
@@ -712,7 +851,7 @@ pub(super) fn zst_ref_expr(v_desc: &TypeDescriptor) -> Expr {
     ptr::slot(jsast::null(), jsast::num(align as f64))
 }
 
-fn unsigned_part(expr: Expr, bits: u8, is_bool: bool) -> Expr {
+pub(super) fn unsigned_part(expr: Expr, bits: u8, is_bool: bool) -> Expr {
     if is_bool {
         jsast::cond(expr, jsast::num(1), jsast::num(0))
     } else if bits == 32 {
@@ -723,7 +862,7 @@ fn unsigned_part(expr: Expr, bits: u8, is_bool: bool) -> Expr {
     }
 }
 
-fn decode_part(expr: Expr, bits: u8, signed: bool, is_bool: bool) -> Expr {
+pub(super) fn decode_part(expr: Expr, bits: u8, signed: bool, is_bool: bool) -> Expr {
     if is_bool {
         jsast::binary(BinOp::StrictNe, expr, jsast::num(0))
     } else if !signed {
@@ -898,6 +1037,7 @@ pub(super) fn emit_decode_owned_key(
             }
         }
         KeyKind::PackedIntTuple(spec) => Some(emit_unpack_tuple(key_expr, spec)),
+        KeyKind::JsString => Some(key_expr),
         KeyKind::StrRef if !cx.str_repr.is_fat() => Some(key_expr),
         _ => None,
     }

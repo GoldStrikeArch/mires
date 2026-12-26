@@ -367,6 +367,7 @@ pub(in crate::opt) enum StdReadOp {
     StrIsAscii,
     BTreeMapLen,
     BTreeMapIsEmpty,
+    RcDeref,
 }
 
 impl StdReadOp {
@@ -392,6 +393,7 @@ impl StdReadOp {
             StandardOperation::StrIsAscii => Self::StrIsAscii,
             StandardOperation::BTreeMapLen => Self::BTreeMapLen,
             StandardOperation::BTreeMapIsEmpty => Self::BTreeMapIsEmpty,
+            StandardOperation::RcDeref | StandardOperation::NativeRcDeref => Self::RcDeref,
             _ => return None,
         })
     }
@@ -408,6 +410,15 @@ impl StdReadOp {
                 | Self::VecAsPtr
                 | Self::VecAsMutPtr
         )
+    }
+
+    /// Returns `true` iff this read-only standard container query takes a shared `&Container`
+    /// receiver (never `&mut Container`) and reads strictly metadata/pointers owned by the
+    /// container header itself (which cannot mutate while `&Container` is live when
+    /// `Container: Freeze`).
+    #[inline]
+    pub(in crate::opt) const fn is_shared_ref_read(self) -> bool {
+        !matches!(self, Self::VecAsMutSlice | Self::VecAsMutPtr)
     }
 }
 

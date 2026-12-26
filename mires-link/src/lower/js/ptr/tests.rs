@@ -49,6 +49,7 @@ fn make_struct_desc(
             peeled: TypeId(id),
             byte_element: false,
             shape: mires_object::jir::types::JsShape::Plain,
+            is_freeze: false,
         },
     }
 }
@@ -70,6 +71,7 @@ fn make_usize_desc(id: u128) -> TypeDescriptor {
             peeled: TypeId(id),
             byte_element: false,
             shape: mires_object::jir::types::JsShape::Plain,
+            is_freeze: false,
         },
     }
 }
@@ -448,6 +450,7 @@ fn mk_scalar_type_desc(id: u128, kind: TypeKind, size: u64) -> TypeDescriptor {
                 Some(i) => mires_object::jir::types::JsShape::Int(i),
                 None => mires_object::jir::types::JsShape::Plain,
             },
+            is_freeze: false,
         },
     }
 }
@@ -1155,6 +1158,7 @@ fn v7_track_7a_zero_ptr_wrapping_add_alloc_impl_name_and_slot_struct_put() {
             peeled: t_unit,
             byte_element: false,
             shape: mires_object::jir::types::JsShape::Plain,
+            is_freeze: false,
         },
     });
     interns.types.insert(make_struct_desc(
@@ -1190,6 +1194,7 @@ fn v7_track_7a_zero_ptr_wrapping_add_alloc_impl_name_and_slot_struct_put() {
             peeled: t_ptr_u8,
             byte_element: false,
             shape: mires_object::jir::types::JsShape::Plain,
+            is_freeze: false,
         },
     });
 
@@ -1419,6 +1424,7 @@ fn inline_overwrite_uniform_int_tag_skips_zst_and_allows_12_keys() {
             shape: mires_object::jir::types::JsShape::Enum(
                 mires_object::jir::types::WireEnumRepr::Tag { fieldless: false },
             ),
+            is_freeze: false,
         },
     });
     table.set_specialized_enum_repr(
@@ -2486,6 +2492,7 @@ fn ptr_to_int_pass4_sinks_branch_guarded_tagged_pointer_and_rejects_unsafe_cases
             peeled: ptr_u32,
             byte_element: false,
             shape: mires_object::jir::types::JsShape::Pointer(PointerForm::Slot),
+            is_freeze: false,
         },
     });
     interns.intern_type(TypeDescriptor {
@@ -2501,6 +2508,7 @@ fn ptr_to_int_pass4_sinks_branch_guarded_tagged_pointer_and_rejects_unsafe_cases
             peeled: bool_ty,
             byte_element: false,
             shape: mires_object::jir::types::JsShape::Plain,
+            is_freeze: false,
         },
     });
 
@@ -2676,6 +2684,7 @@ fn ptr_to_int_pass4_sinks_branch_guarded_tagged_pointer_and_rejects_unsafe_cases
             peeled: unit_ty,
             byte_element: false,
             shape: mires_object::jir::types::JsShape::Plain,
+            is_freeze: false,
         },
     });
     f_mut.blocks[RBlockId(0)].plain_ops.insert(
@@ -2737,6 +2746,7 @@ fn outer1_array_wrap_cast_avoids_pod_unelem_view_and_read_byte_unwraps_offset_co
             peeled: u8_ty,
             byte_element: true,
             shape: mires_object::jir::types::JsShape::Plain,
+            is_freeze: false,
         },
     });
     interns.intern_type(TypeDescriptor {
@@ -2755,6 +2765,7 @@ fn outer1_array_wrap_cast_avoids_pod_unelem_view_and_read_byte_unwraps_offset_co
             peeled: arr4,
             byte_element: false,
             shape: mires_object::jir::types::JsShape::Plain,
+            is_freeze: false,
         },
     });
     interns.intern_type(TypeDescriptor {
@@ -2773,6 +2784,7 @@ fn outer1_array_wrap_cast_avoids_pod_unelem_view_and_read_byte_unwraps_offset_co
             peeled: arr1_arr4,
             byte_element: false,
             shape: mires_object::jir::types::JsShape::Plain,
+            is_freeze: false,
         },
     });
     for (id, pt) in [(ptr_arr4, arr4), (ptr_arr1_arr4, arr1_arr4)] {
@@ -2792,6 +2804,7 @@ fn outer1_array_wrap_cast_avoids_pod_unelem_view_and_read_byte_unwraps_offset_co
                 peeled: id,
                 byte_element: false,
                 shape: mires_object::jir::types::JsShape::Pointer(PointerForm::Slot),
+                is_freeze: false,
             },
         });
     }
@@ -2808,6 +2821,7 @@ fn outer1_array_wrap_cast_avoids_pod_unelem_view_and_read_byte_unwraps_offset_co
             peeled: unit_ty,
             byte_element: false,
             shape: mires_object::jir::types::JsShape::Plain,
+            is_freeze: false,
         },
     });
 
@@ -2960,6 +2974,7 @@ fn compute_erased_cast_targets_elides_unreachable_note_prefix() {
             peeled: unit_ty,
             byte_element: false,
             shape: mires_object::jir::types::JsShape::Plain,
+            is_freeze: false,
         },
     });
     for (id, pt) in [
@@ -2983,6 +2998,7 @@ fn compute_erased_cast_targets_elides_unreachable_note_prefix() {
                 peeled: id,
                 byte_element: false,
                 shape: mires_object::jir::types::JsShape::Pointer(PointerForm::Slot),
+                is_freeze: false,
             },
         });
     }
@@ -3132,6 +3148,7 @@ fn pod_flat_pointer_casts_and_flat_sub_places_avoid_proxies() {
                 signed: false,
                 width: IntWidth::W8,
             }),
+            is_freeze: false,
         },
     });
     for (id, len) in [(t_arr3, 3u64), (t_arr12, 12u64), (t_arr16, 16u64)] {
@@ -3151,6 +3168,7 @@ fn pod_flat_pointer_casts_and_flat_sub_places_avoid_proxies() {
                 peeled: id,
                 byte_element: false,
                 shape: mires_object::jir::types::JsShape::Plain,
+                is_freeze: false,
             },
         });
     }
@@ -3210,6 +3228,7 @@ fn pod_flat_pointer_casts_and_flat_sub_places_avoid_proxies() {
                 peeled: id,
                 byte_element: false,
                 shape: mires_object::jir::types::JsShape::Plain,
+                is_freeze: false,
             },
         });
     }
@@ -3229,6 +3248,7 @@ fn pod_flat_pointer_casts_and_flat_sub_places_avoid_proxies() {
             peeled: t_ref_outer16,
             byte_element: false,
             shape: mires_object::jir::types::JsShape::Pointer(PointerForm::Thin),
+            is_freeze: false,
         },
     });
 
@@ -3489,6 +3509,7 @@ fn non_arithmetic_offset0_struct_cast_elides_pod_elem_view_while_arithmetic_keep
             peeled: t_unit,
             byte_element: false,
             shape: mires_object::jir::types::JsShape::Plain,
+            is_freeze: false,
         },
     });
     interns.intern_type(make_struct_desc(
@@ -3563,6 +3584,7 @@ fn non_arithmetic_offset0_struct_cast_elides_pod_elem_view_while_arithmetic_keep
             peeled: t_slice_usize,
             byte_element: false,
             shape: mires_object::jir::types::JsShape::Plain,
+            is_freeze: false,
         },
     });
     for (id, pt, form) in [
@@ -3592,6 +3614,7 @@ fn non_arithmetic_offset0_struct_cast_elides_pod_elem_view_while_arithmetic_keep
                 peeled: id,
                 byte_element: false,
                 shape: mires_object::jir::types::JsShape::Pointer(form),
+                is_freeze: false,
             },
         });
     }
@@ -3946,6 +3969,7 @@ fn dealloc_only_maybe_uninit_mixed_struct_cast_elides_pod_byte_view() {
                 signed: false,
                 width: IntWidth::W8,
             }),
+            is_freeze: false,
         },
     });
     interns.intern_type(make_usize_desc(t_usize.0));
@@ -3962,6 +3986,7 @@ fn dealloc_only_maybe_uninit_mixed_struct_cast_elides_pod_byte_view() {
             peeled: t_unit,
             byte_element: false,
             shape: mires_object::jir::types::JsShape::Plain,
+            is_freeze: false,
         },
     });
     let mk_ptr = |id: TypeId, pointee: TypeId| TypeDescriptor {
@@ -3980,6 +4005,7 @@ fn dealloc_only_maybe_uninit_mixed_struct_cast_elides_pod_byte_view() {
             peeled: id,
             byte_element: false,
             shape: mires_object::jir::types::JsShape::Pointer(PointerForm::Slot),
+            is_freeze: false,
         },
     };
     interns.intern_type(mk_ptr(t_ptr_u8, t_u8));
@@ -4036,6 +4062,7 @@ fn dealloc_only_maybe_uninit_mixed_struct_cast_elides_pod_byte_view() {
             peeled: t_shared,
             byte_element: false,
             shape: mires_object::jir::types::JsShape::Plain,
+            is_freeze: false,
         },
     });
 
@@ -4174,6 +4201,7 @@ fn pod_flat_subbytes_field_aliases_in_write_free_window_and_copies_across_writes
                 signed: false,
                 width: IntWidth::W8,
             }),
+            is_freeze: false,
         },
     });
     interns.intern_type(TypeDescriptor {
@@ -4195,6 +4223,7 @@ fn pod_flat_subbytes_field_aliases_in_write_free_window_and_copies_across_writes
                 signed: false,
                 width: IntWidth::W32,
             }),
+            is_freeze: false,
         },
     });
     interns.intern_type(TypeDescriptor {
@@ -4213,6 +4242,7 @@ fn pod_flat_subbytes_field_aliases_in_write_free_window_and_copies_across_writes
             peeled: t_arr256,
             byte_element: false,
             shape: mires_object::jir::types::JsShape::Plain,
+            is_freeze: false,
         },
     });
     let mut bc_desc = make_struct_desc(
@@ -4244,6 +4274,7 @@ fn pod_flat_subbytes_field_aliases_in_write_free_window_and_copies_across_writes
             peeled: t_ref_u8,
             byte_element: false,
             shape: mires_object::jir::types::JsShape::Pointer(PointerForm::Thin),
+            is_freeze: false,
         },
     });
 
@@ -4565,6 +4596,7 @@ fn unwindow_cx_folds_ssa_pod_flat_and_safe_ref() {
                 } else {
                     mires_object::jir::types::JsShape::Plain
                 },
+                is_freeze: false,
             },
         }
     };
@@ -4930,6 +4962,7 @@ fn non_byte_sfp_inlines_offset_subslice_of_safe_pod_flat_ref() {
                 } else {
                     mires_object::jir::types::JsShape::Plain
                 },
+                is_freeze: false,
             },
         }
     };
@@ -5333,6 +5366,7 @@ fn pod_flat_read_via_copy_and_deref_write_inline_ta_fast_path() {
                 } else {
                     mires_object::jir::types::JsShape::Plain
                 },
+                is_freeze: false,
             },
         }
     };
@@ -5632,6 +5666,7 @@ fn element_expr_rereads_non_duplicable_slice_base_once() {
             peeled: t_ref_slice_u32,
             byte_element: false,
             shape: mires_object::jir::types::JsShape::Pointer(PointerForm::FatSlice),
+            is_freeze: false,
         },
     });
     table.insert(mk_scalar_type_desc(
@@ -5658,6 +5693,7 @@ fn element_expr_rereads_non_duplicable_slice_base_once() {
             peeled: t_ptr_arr4,
             byte_element: false,
             shape: mires_object::jir::types::JsShape::Pointer(PointerForm::Slot),
+            is_freeze: false,
         },
     });
     table.insert(mk_scalar_type_desc(
@@ -5902,6 +5938,7 @@ fn raw_view_local_deref_only_skips_pod_elem_view() {
             peeled: t_ref_pair,
             byte_element: false,
             shape: mires_object::jir::types::JsShape::Pointer(PointerForm::Thin),
+            is_freeze: false,
         },
     });
     interns.intern_type(TypeDescriptor {
@@ -5920,6 +5957,7 @@ fn raw_view_local_deref_only_skips_pod_elem_view() {
             peeled: t_ptr_u32,
             byte_element: false,
             shape: mires_object::jir::types::JsShape::Pointer(PointerForm::Slot),
+            is_freeze: false,
         },
     });
 
@@ -6067,6 +6105,7 @@ fn raw_view_with_offset_keeps_pod_elem_view() {
             peeled: t_ref_pair,
             byte_element: false,
             shape: mires_object::jir::types::JsShape::Pointer(PointerForm::Thin),
+            is_freeze: false,
         },
     });
     interns.intern_type(TypeDescriptor {
@@ -6085,6 +6124,7 @@ fn raw_view_with_offset_keeps_pod_elem_view() {
             peeled: t_ptr_u32,
             byte_element: false,
             shape: mires_object::jir::types::JsShape::Pointer(PointerForm::Slot),
+            is_freeze: false,
         },
     });
     interns.intern_type(mk_scalar_type_desc(
@@ -6108,6 +6148,7 @@ fn raw_view_with_offset_keeps_pod_elem_view() {
             peeled: t_ptr_slice_u32,
             byte_element: false,
             shape: mires_object::jir::types::JsShape::Pointer(PointerForm::FatSlice),
+            is_freeze: false,
         },
     });
     interns.intern_type(mk_scalar_type_desc(t_bool.0, TypeKind::Bool, 1));
@@ -6409,6 +6450,7 @@ fn raw_view_non_zero_field_local_deref_elides_field_ptr() {
                 peeled: id,
                 byte_element: false,
                 shape: mires_object::jir::types::JsShape::Pointer(PointerForm::Slot),
+                is_freeze: false,
             },
         });
     }
@@ -6861,6 +6903,7 @@ fn compute_erased_cast_facts_non_arith_zst_elides_pod_elem_view() {
                 peeled: id,
                 byte_element: false,
                 shape: mires_object::jir::types::JsShape::Pointer(form),
+                is_freeze: false,
             },
         });
     }
@@ -6881,6 +6924,7 @@ fn compute_erased_cast_facts_non_arith_zst_elides_pod_elem_view() {
                 peeled: id,
                 byte_element: false,
                 shape: mires_object::jir::types::JsShape::Pointer(PointerForm::Slot),
+                is_freeze: false,
             },
         });
     }
@@ -7183,6 +7227,7 @@ fn compute_erased_cast_facts_disqualifies_arith_zst_and_ref_to_arith_raw() {
             peeled: t_zst2,
             byte_element: false,
             shape: mires_object::jir::types::JsShape::Plain,
+            is_freeze: false,
         },
     });
     for (id, pt, form) in [
@@ -7205,6 +7250,7 @@ fn compute_erased_cast_facts_disqualifies_arith_zst_and_ref_to_arith_raw() {
                 peeled: id,
                 byte_element: false,
                 shape: mires_object::jir::types::JsShape::Pointer(form),
+                is_freeze: false,
             },
         });
     }
@@ -7229,6 +7275,7 @@ fn compute_erased_cast_facts_disqualifies_arith_zst_and_ref_to_arith_raw() {
                 peeled: id,
                 byte_element: false,
                 shape: mires_object::jir::types::JsShape::Pointer(PointerForm::Slot),
+                is_freeze: false,
             },
         });
     }
@@ -7712,6 +7759,7 @@ fn compute_erased_cast_facts_safe_erased_adt_field_elides_pod_elem_view_despite_
                 peeled: id,
                 byte_element: false,
                 shape: mires_object::jir::types::JsShape::Pointer(form),
+                is_freeze: false,
             },
         });
     }
@@ -7736,6 +7784,7 @@ fn compute_erased_cast_facts_safe_erased_adt_field_elides_pod_elem_view_despite_
                 peeled: id,
                 byte_element: false,
                 shape: mires_object::jir::types::JsShape::Pointer(PointerForm::Slot),
+                is_freeze: false,
             },
         });
     }
@@ -7773,6 +7822,7 @@ fn compute_erased_cast_facts_safe_erased_adt_field_elides_pod_elem_view_despite_
             peeled: t_ptr_unit,
             byte_element: false,
             shape: mires_object::jir::types::JsShape::Plain,
+            is_freeze: false,
         },
     });
 
@@ -7820,6 +7870,7 @@ fn compute_erased_cast_facts_safe_erased_adt_field_elides_pod_elem_view_despite_
             peeled: t_fndef_safe,
             byte_element: false,
             shape: mires_object::jir::types::JsShape::Plain,
+            is_freeze: false,
         },
     });
     interns.intern_type(TypeDescriptor {
@@ -7842,6 +7893,7 @@ fn compute_erased_cast_facts_safe_erased_adt_field_elides_pod_elem_view_despite_
             peeled: t_fndef_arith,
             byte_element: false,
             shape: mires_object::jir::types::JsShape::Plain,
+            is_freeze: false,
         },
     });
     let bound_fields = vec![
@@ -7895,6 +7947,7 @@ fn compute_erased_cast_facts_safe_erased_adt_field_elides_pod_elem_view_despite_
             peeled: t_carrier,
             byte_element: false,
             shape: mires_object::jir::types::JsShape::Enum(WireEnumRepr::Tag { fieldless: false }),
+            is_freeze: false,
         },
     });
 
@@ -8970,6 +9023,7 @@ fn ptr_to_int_odd_tag_only_eliminates_addr_for_even_aligned_and_fails_closed() {
             peeled: bool_ty,
             byte_element: true,
             shape: mires_object::jir::types::JsShape::Plain,
+            is_freeze: false,
         },
     });
     interns.intern_type(TypeDescriptor {
@@ -8998,6 +9052,7 @@ fn ptr_to_int_odd_tag_only_eliminates_addr_for_even_aligned_and_fails_closed() {
             peeled: arg_ty,
             byte_element: false,
             shape: mires_object::jir::types::JsShape::Plain,
+            is_freeze: false,
         },
     });
     interns.intern_type(TypeDescriptor {
@@ -9016,6 +9071,7 @@ fn ptr_to_int_odd_tag_only_eliminates_addr_for_even_aligned_and_fails_closed() {
             peeled: ptr_arg_ty,
             byte_element: false,
             shape: mires_object::jir::types::JsShape::Pointer(PointerForm::Slot),
+            is_freeze: false,
         },
     });
     interns.intern_type(TypeDescriptor {
@@ -9048,6 +9104,7 @@ fn ptr_to_int_odd_tag_only_eliminates_addr_for_even_aligned_and_fails_closed() {
             peeled: args_holder_ty,
             byte_element: false,
             shape: mires_object::jir::types::JsShape::Plain,
+            is_freeze: false,
         },
     });
     interns.intern_type(TypeDescriptor {
@@ -9066,6 +9123,7 @@ fn ptr_to_int_odd_tag_only_eliminates_addr_for_even_aligned_and_fails_closed() {
             peeled: ref_holder_ty,
             byte_element: false,
             shape: mires_object::jir::types::JsShape::Pointer(PointerForm::Thin),
+            is_freeze: false,
         },
     });
     interns.intern_type(TypeDescriptor {
@@ -9087,6 +9145,7 @@ fn ptr_to_int_odd_tag_only_eliminates_addr_for_even_aligned_and_fails_closed() {
                 signed: false,
                 width: IntWidth::W8,
             }),
+            is_freeze: false,
         },
     });
     interns.intern_type(TypeDescriptor {
@@ -9105,6 +9164,7 @@ fn ptr_to_int_odd_tag_only_eliminates_addr_for_even_aligned_and_fails_closed() {
             peeled: ptr_u8_ty,
             byte_element: false,
             shape: mires_object::jir::types::JsShape::Pointer(PointerForm::Slot),
+            is_freeze: false,
         },
     });
     interns.intern_type(TypeDescriptor {
@@ -9133,6 +9193,7 @@ fn ptr_to_int_odd_tag_only_eliminates_addr_for_even_aligned_and_fails_closed() {
             peeled: packed2_ty,
             byte_element: false,
             shape: mires_object::jir::types::JsShape::Plain,
+            is_freeze: false,
         },
     });
     interns.intern_type(TypeDescriptor {
@@ -9151,6 +9212,7 @@ fn ptr_to_int_odd_tag_only_eliminates_addr_for_even_aligned_and_fails_closed() {
             peeled: ptr_packed2_ty,
             byte_element: false,
             shape: mires_object::jir::types::JsShape::Pointer(PointerForm::Slot),
+            is_freeze: false,
         },
     });
 
@@ -9551,6 +9613,7 @@ fn container_to_nonzero_offset_field_cast_guards_dangling_and_preserves_align_to
             peeled: id,
             byte_element: size == 1,
             shape: mires_object::jir::types::JsShape::Int(IntFacts { signed, width }),
+            is_freeze: false,
         },
     };
     interns.intern_type(mk_int(t_u8, false, IntWidth::W8, 1));
@@ -9569,6 +9632,7 @@ fn container_to_nonzero_offset_field_cast_guards_dangling_and_preserves_align_to
             peeled: t_str,
             byte_element: false,
             shape: mires_object::jir::types::JsShape::Plain,
+            is_freeze: false,
         },
     });
     interns.intern_type(TypeDescriptor {
@@ -9587,6 +9651,7 @@ fn container_to_nonzero_offset_field_cast_guards_dangling_and_preserves_align_to
             peeled: t_ref_str,
             byte_element: false,
             shape: mires_object::jir::types::JsShape::Plain,
+            is_freeze: false,
         },
     });
     // `Box<&str>` peels to a thin raw pointer (`*const &str`), 4 bytes, non-indirect.
@@ -9606,6 +9671,7 @@ fn container_to_nonzero_offset_field_cast_guards_dangling_and_preserves_align_to
             peeled: t_box_ref_str,
             byte_element: false,
             shape: mires_object::jir::types::JsShape::Pointer(PointerForm::Slot),
+            is_freeze: false,
         },
     });
 
@@ -9918,6 +9984,7 @@ fn ptr_form_unique_ssa_ident_cache_and_indirect_dest_invariants() {
                 } else {
                     mires_object::jir::types::JsShape::Plain
                 },
+                is_freeze: false,
             },
         }
     };

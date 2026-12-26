@@ -1821,7 +1821,9 @@ fn classify_audit_std_op(std_op: StandardOperation) -> SoaStdOpAudit {
         | S::RcAllocSlice
         | S::ArcAllocSlice
         | S::RcFromVec
-        | S::RcFromSliceCopy => SoaStdOpAudit::AlwaysDisqualifyAnyMention,
+        | S::RcFromSliceCopy
+        | S::NativeRcFromVec
+        | S::NativeRcFromSliceCopy => SoaStdOpAudit::AlwaysDisqualifyAnyMention,
         S::VecNew
         | S::VecWithCapacity
         | S::VecLen
@@ -1840,6 +1842,37 @@ fn classify_audit_std_op(std_op: StandardOperation) -> SoaStdOpAudit {
         | S::ManagedDealloc
         | S::DropInPlace
         | S::NoAllocShimMarker
+        | S::NativeRcNew
+        | S::NativeRcClone
+        | S::NativeRcDeref
+        | S::NativeRcDrop
+        | S::NativeRcStrongCount
+        | S::NativeRcWeakCount
+        | S::NativeRcDowngrade
+        | S::NativeRcGetMutUnchecked
+        | S::NativeRcIsUnique
+        | S::NativeRcDetachWeak
+        | S::NativeRcTryTake
+        | S::NativeRcFromStr
+        | S::NativeRcFromString
+        | S::NativeRcAsPtr
+        | S::NativeRcIntoRaw
+        | S::NativeRcFromRaw
+        | S::NativeRcIncStrong
+        | S::NativeRcDecStrong
+        | S::NativeRcNewCyclicAlloc
+        | S::NativeRcNewCyclicInit
+        | S::NativeRcDowncastUnchecked
+        | S::NativeWeakNew
+        | S::NativeWeakClone
+        | S::NativeWeakDrop
+        | S::NativeWeakUpgrade
+        | S::NativeWeakStrongCount
+        | S::NativeWeakWeakCount
+        | S::NativeWeakPtrEq
+        | S::NativeWeakAsPtr
+        | S::NativeWeakIntoRaw
+        | S::NativeWeakFromRaw
         | S::RcStrongCount
         | S::RcGetMut
         | S::RcMakeMut

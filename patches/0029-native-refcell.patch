@@ -1,0 +1,470 @@
+mires: native managed RefCell/Ref/RefMut without NonNull raw pointers or BorrowFlag field slots.
+
+Upstream `core::cell::RefCell` stores `borrow: Cell<BorrowCounter>` (`#[repr(transparent)]` over
+`isize`, direct in Mires) and `Ref<'b, T>` / `RefMut<'b, T>` store `value: NonNull<T>` raw
+pointers. In Mires, taking `&self.borrow` allocates a `{ $b, $o }` field slot on every borrow,
+wrapping `BorrowRef` / `BorrowRefMut` as non-transparent structs adds an extra nested object
+allocation, and `NonNull<T>` raw pointers in `Ref::deref` / `Ref::map` / `Ref::filter_map` /
+`RefMut::*` poison `_boxes` WeakMap tracking and hide safe references from GVN/LICM/PEA.
+
+Replace `Cell<BorrowCounter>` with a non-transparent single-field `BorrowFlagCell` (indirect in
+Mires, so `&self.borrow` is a thin direct JS object reference and flag reads/writes use
+same-block in-place `UnsafeCell::raw_get(&raw const self.flag)`), mark `BorrowRef` and
+`BorrowRefMut` `#[repr(transparent)]` with `#[inline(always)]` helpers, and store safe `&'b T`
+/ `&'b mut T` directly in `Ref<'b, T>` and `RefMut<'b, T>` while using
+`UnsafeCell::raw_get(&raw const self.value)` in `try_borrow` / `try_borrow_mut` /
+`try_borrow_unguarded` / `as_ptr`.
+
+--- a/library/core/src/cell.rs
++++ b/library/core/src/cell.rs
+@@ -258,7 +258,7 @@
+ use crate::ops::{self, CoerceUnsized, Deref, DerefMut, DerefPure, DispatchFromDyn};
+ use crate::panic::const_panic;
+ use crate::pin::PinSafePointer;
+-use crate::ptr::{self, NonNull};
++use crate::ptr;
+ use crate::range;
+ 
+ mod covariant_unsafe_cell;
+@@ -852,7 +852,7 @@
+ #[rustc_diagnostic_item = "RefCell"]
+ #[stable(feature = "rust1", since = "1.0.0")]
+ pub struct RefCell<#[rustc_assert_variance(invariant)] T: ?Sized> {
+-    borrow: Cell<BorrowCounter>,
++    borrow: BorrowFlagCell,
+     // Stores the location of the earliest currently active borrow.
+     // This gets updated whenever we go from having zero borrows
+     // to having a single borrow. When a borrow occurs, this gets included
+@@ -958,8 +958,41 @@
+ #[inline(always)]
+ const fn is_reading(x: BorrowCounter) -> bool {
+     x > UNUSED
++}
++
++// Non-transparent single-field wrapper so `&self.borrow` stays a thin indirect JS object
++// reference (`PointerForm::Thin`) instead of allocating a `{ $b, $o }` field slot on every
++// `RefCell` borrow.
++struct BorrowFlagCell {
++    flag: UnsafeCell<BorrowCounter>,
+ }
++
++impl BorrowFlagCell {
++    #[inline(always)]
++    const fn new(flag: BorrowCounter) -> Self {
++        Self { flag: UnsafeCell::new(flag) }
++    }
+ 
++    #[inline(always)]
++    const fn get(&self) -> BorrowCounter {
++        // SAFETY: `BorrowFlagCell` is `!Sync`, so no data race is possible.
++        unsafe { *UnsafeCell::raw_get(&raw const self.flag) }
++    }
++
++    #[inline(always)]
++    const fn set(&self, val: BorrowCounter) {
++        // SAFETY: `BorrowFlagCell` is `!Sync`, so no data race is possible.
++        unsafe {
++            *UnsafeCell::raw_get(&raw const self.flag) = val;
++        }
++    }
++
++    #[inline(always)]
++    const fn get_mut(&mut self) -> &mut BorrowCounter {
++        self.flag.get_mut()
++    }
++}
++
+ impl<T> RefCell<T> {
+     /// Creates a new `RefCell` containing `value`.
+     ///
+@@ -976,7 +1009,7 @@
+     pub const fn new(value: T) -> RefCell<T> {
+         RefCell {
+             value: UnsafeCell::new(value),
+-            borrow: Cell::new(UNUSED),
++            borrow: BorrowFlagCell::new(UNUSED),
+             #[cfg(feature = "debug_refcell")]
+             borrowed_at: Cell::new(None),
+         }
+@@ -1173,7 +1206,7 @@
+ 
+                 // SAFETY: `BorrowRef` ensures that there is only immutable access
+                 // to the value while borrowed.
+-                let value = unsafe { NonNull::new_unchecked(self.value.get()) };
++                let value = unsafe { &*UnsafeCell::raw_get(&raw const self.value) };
+                 Ok(Ref { value, borrow: b })
+             }
+             None => Err(BorrowError {
+@@ -1266,8 +1299,8 @@
+                 }
+ 
+                 // SAFETY: `BorrowRefMut` guarantees unique access.
+-                let value = unsafe { NonNull::new_unchecked(self.value.get()) };
+-                Ok(RefMut { value, borrow: b, marker: PhantomData })
++                let value = unsafe { &mut *UnsafeCell::raw_get(&raw const self.value) };
++                Ok(RefMut { value, borrow: b })
+             }
+             None => Err(BorrowMutError {
+                 // If a borrow occurred, then we must already have an outstanding borrow,
+@@ -1295,7 +1328,7 @@
+     #[lint::as_ptr]
+     #[lint::never_returns_null_ptr]
+     pub const fn as_ptr(&self) -> *mut T {
+-        self.value.get()
++        UnsafeCell::raw_get(&raw const self.value)
+     }
+ 
+     /// Returns a mutable reference to the underlying data.
+@@ -1399,9 +1432,9 @@
+             // SAFETY: We check that nobody is actively writing now, but it is
+             // the caller's responsibility to ensure that nobody writes until
+             // the returned reference is no longer in use.
+-            // Also, `self.value.get()` refers to the value owned by `self`
++            // Also, `self.value` refers to the value owned by `self`
+             // and is thus guaranteed to be valid for the lifetime of `self`.
+-            Ok(unsafe { &*self.value.get() })
++            Ok(unsafe { &*UnsafeCell::raw_get(&raw const self.value) })
+         } else {
+             Err(BorrowError {
+                 // If a borrow occurred, then we must already have an outstanding borrow,
+@@ -1554,13 +1587,14 @@
+ #[unstable(feature = "coerce_unsized", issue = "18598")]
+ impl<T: CoerceUnsized<U>, U> CoerceUnsized<RefCell<U>> for RefCell<T> {}
+ 
++#[repr(transparent)]
+ struct BorrowRef<'b> {
+-    borrow: &'b Cell<BorrowCounter>,
++    borrow: &'b BorrowFlagCell,
+ }
+ 
+ impl<'b> BorrowRef<'b> {
+-    #[inline]
+-    const fn new(borrow: &'b Cell<BorrowCounter>) -> Option<BorrowRef<'b>> {
++    #[inline(always)]
++    const fn new(borrow: &'b BorrowFlagCell) -> Option<BorrowRef<'b>> {
+         let b = borrow.get().wrapping_add(1);
+         if !is_reading(b) {
+             // Incrementing borrow can result in a non-reading value (<= 0) in these cases:
+@@ -1577,7 +1611,7 @@
+             // 1. It was = 0, i.e. it wasn't borrowed, and we are taking the first read borrow
+             // 2. It was > 0 and < isize::MAX, i.e. there were read borrows, and isize
+             //    is large enough to represent having one more read borrow
+-            borrow.replace(b);
++            borrow.set(b);
+             Some(BorrowRef { borrow })
+         }
+     }
+@@ -1585,17 +1619,17 @@
+ 
+ #[rustc_const_unstable(feature = "const_ref_cell", issue = "137844")]
+ const impl Drop for BorrowRef<'_> {
+-    #[inline]
++    #[inline(always)]
+     fn drop(&mut self) {
+         let borrow = self.borrow.get();
+         debug_assert!(is_reading(borrow));
+-        self.borrow.replace(borrow - 1);
++        self.borrow.set(borrow - 1);
+     }
+ }
+ 
+ #[rustc_const_unstable(feature = "const_ref_cell", issue = "137844")]
+ const impl Clone for BorrowRef<'_> {
+-    #[inline]
++    #[inline(always)]
+     fn clone(&self) -> Self {
+         // Since this Ref exists, we know the borrow flag
+         // is a reading borrow.
+@@ -1604,7 +1638,7 @@
+         // Prevent the borrow counter from overflowing into
+         // a writing borrow.
+         assert!(borrow != BorrowCounter::MAX);
+-        self.borrow.replace(borrow + 1);
++        self.borrow.set(borrow + 1);
+         BorrowRef { borrow: self.borrow }
+     }
+ }
+@@ -1617,10 +1651,10 @@
+ #[must_not_suspend = "holding a Ref across suspend points can cause BorrowErrors"]
+ #[rustc_diagnostic_item = "RefCellRef"]
+ pub struct Ref<'b, T: ?Sized + 'b> {
+-    // NB: we use a pointer instead of `&'b T` to avoid `noalias` violations, because a
+-    // `Ref` argument doesn't hold immutability for its whole scope, only until it drops.
+-    // `NonNull` is also covariant over `T`, just like we would have with `&T`.
+-    value: NonNull<T>,
++    // mires: store `&'b T` instead of `NonNull<T>` so `Ref::deref`, `Ref::map`,
++    // `Ref::filter_map`, `Ref::try_map`, and `Ref::map_split` stay free of raw pointers
++    // and never poison `_boxes` tracking. Mires does not emit LLVM `noalias` attributes.
++    value: &'b T,
+     borrow: BorrowRef<'b>,
+ }
+ 
+@@ -1629,10 +1663,9 @@
+ const impl<T: ?Sized> Deref for Ref<'_, T> {
+     type Target = T;
+ 
+-    #[inline]
++    #[inline(always)]
+     fn deref(&self) -> &T {
+-        // SAFETY: the value is accessible as long as we hold our borrow.
+-        unsafe { self.value.as_ref() }
++        self.value
+     }
+ }
+ 
+@@ -1680,7 +1713,7 @@
+     where
+         F: FnOnce(&T) -> &U,
+     {
+-        Ref { value: NonNull::from(f(&*orig)), borrow: orig.borrow }
++        Ref { value: f(orig.value), borrow: orig.borrow }
+     }
+ 
+     /// Makes a new `Ref` for an optional component of the borrowed data. The
+@@ -1709,8 +1742,8 @@
+     where
+         F: FnOnce(&T) -> Option<&U>,
+     {
+-        match f(&*orig) {
+-            Some(value) => Ok(Ref { value: NonNull::from(value), borrow: orig.borrow }),
++        match f(orig.value) {
++            Some(value) => Ok(Ref { value, borrow: orig.borrow }),
+             None => Err(orig),
+         }
+     }
+@@ -1750,8 +1783,8 @@
+         orig: Ref<'b, T>,
+         f: impl FnOnce(&T) -> Result<&U, E>,
+     ) -> Result<Ref<'b, U>, (Self, E)> {
+-        match f(&*orig) {
+-            Ok(value) => Ok(Ref { value: NonNull::from(value), borrow: orig.borrow }),
++        match f(orig.value) {
++            Ok(value) => Ok(Ref { value, borrow: orig.borrow }),
+             Err(e) => Err((orig, e)),
+         }
+     }
+@@ -1782,12 +1815,9 @@
+     where
+         F: FnOnce(&T) -> (&U, &V),
+     {
+-        let (a, b) = f(&*orig);
++        let (a, b) = f(orig.value);
+         let borrow = orig.borrow.clone();
+-        (
+-            Ref { value: NonNull::from(a), borrow },
+-            Ref { value: NonNull::from(b), borrow: orig.borrow },
+-        )
++        (Ref { value: a, borrow }, Ref { value: b, borrow: orig.borrow })
+     }
+ 
+     /// Converts into a reference to the underlying data.
+@@ -1816,14 +1846,14 @@
+     /// ```
+     #[unstable(feature = "cell_leak", issue = "69099")]
+     #[rustc_const_unstable(feature = "const_ref_cell", issue = "137844")]
++    #[inline]
+     pub const fn leak(orig: Ref<'b, T>) -> &'b T {
+         // By forgetting this Ref we ensure that the borrow counter in the RefCell can't go back to
+         // UNUSED within the lifetime `'b`. Resetting the reference tracking state would require a
+         // unique reference to the borrowed RefCell. No further mutable references can be created
+         // from the original cell.
+         mem::forget(orig.borrow);
+-        // SAFETY: after forgetting, we can form a reference for the rest of lifetime `'b`.
+-        unsafe { orig.value.as_ref() }
++        orig.value
+     }
+ }
+ 
+@@ -1863,12 +1893,11 @@
+     /// ```
+     #[stable(feature = "cell_map", since = "1.8.0")]
+     #[inline]
+-    pub fn map<U: ?Sized, F>(mut orig: RefMut<'b, T>, f: F) -> RefMut<'b, U>
++    pub fn map<U: ?Sized, F>(orig: RefMut<'b, T>, f: F) -> RefMut<'b, U>
+     where
+         F: FnOnce(&mut T) -> &mut U,
+     {
+-        let value = NonNull::from(f(&mut *orig));
+-        RefMut { value, borrow: orig.borrow, marker: PhantomData }
++        RefMut { value: f(orig.value), borrow: orig.borrow }
+     }
+ 
+     /// Makes a new `RefMut` for an optional component of the borrowed data. The
+@@ -1901,18 +1930,16 @@
+     /// ```
+     #[stable(feature = "cell_filter_map", since = "1.63.0")]
+     #[inline]
+-    pub fn filter_map<U: ?Sized, F>(mut orig: RefMut<'b, T>, f: F) -> Result<RefMut<'b, U>, Self>
++    pub fn filter_map<U: ?Sized, F>(orig: RefMut<'b, T>, f: F) -> Result<RefMut<'b, U>, Self>
+     where
+         F: FnOnce(&mut T) -> Option<&mut U>,
+     {
+-        // SAFETY: function holds onto an exclusive reference for the duration
+-        // of its call through `orig`, and the pointer is only de-referenced
+-        // inside of the function call never allowing the exclusive reference to
+-        // escape.
+-        match f(&mut *orig) {
+-            Some(value) => {
+-                Ok(RefMut { value: NonNull::from(value), borrow: orig.borrow, marker: PhantomData })
+-            }
++        let ptr: *mut T = &raw mut *orig.value;
++        // SAFETY: `orig` holds an exclusive borrow for `'b`. In the `Some` arm,
++        // `orig.value` is never used again; in the `None` arm, `f` returned no
++        // reference derived from `ptr`, so `orig` retains exclusive access.
++        match f(unsafe { &mut *ptr }) {
++            Some(value) => Ok(RefMut { value, borrow: orig.borrow }),
+             None => Err(orig),
+         }
+     }
+@@ -1954,17 +1981,15 @@
+     #[unstable(feature = "refcell_try_map", issue = "143801")]
+     #[inline]
+     pub fn try_map<U: ?Sized, E>(
+-        mut orig: RefMut<'b, T>,
++        orig: RefMut<'b, T>,
+         f: impl FnOnce(&mut T) -> Result<&mut U, E>,
+     ) -> Result<RefMut<'b, U>, (Self, E)> {
+-        // SAFETY: function holds onto an exclusive reference for the duration
+-        // of its call through `orig`, and the pointer is only de-referenced
+-        // inside of the function call never allowing the exclusive reference to
+-        // escape.
+-        match f(&mut *orig) {
+-            Ok(value) => {
+-                Ok(RefMut { value: NonNull::from(value), borrow: orig.borrow, marker: PhantomData })
+-            }
++        let ptr: *mut T = &raw mut *orig.value;
++        // SAFETY: `orig` holds an exclusive borrow for `'b`. In the `Ok` arm,
++        // `orig.value` is never used again; in the `Err` arm, `f` returned no
++        // reference derived from `ptr`, so `orig` retains exclusive access.
++        match f(unsafe { &mut *ptr }) {
++            Ok(value) => Ok(RefMut { value, borrow: orig.borrow }),
+             Err(e) => Err((orig, e)),
+         }
+     }
+@@ -1997,18 +2022,15 @@
+     #[stable(feature = "refcell_map_split", since = "1.35.0")]
+     #[inline]
+     pub fn map_split<U: ?Sized, V: ?Sized, F>(
+-        mut orig: RefMut<'b, T>,
++        orig: RefMut<'b, T>,
+         f: F,
+     ) -> (RefMut<'b, U>, RefMut<'b, V>)
+     where
+         F: FnOnce(&mut T) -> (&mut U, &mut V),
+     {
+         let borrow = orig.borrow.clone();
+-        let (a, b) = f(&mut *orig);
+-        (
+-            RefMut { value: NonNull::from(a), borrow, marker: PhantomData },
+-            RefMut { value: NonNull::from(b), borrow: orig.borrow, marker: PhantomData },
+-        )
++        let (a, b) = f(orig.value);
++        (RefMut { value: a, borrow }, RefMut { value: b, borrow: orig.borrow })
+     }
+ 
+     /// Converts into a mutable reference to the underlying data.
+@@ -2035,42 +2057,43 @@
+     /// ```
+     #[unstable(feature = "cell_leak", issue = "69099")]
+     #[rustc_const_unstable(feature = "const_ref_cell", issue = "137844")]
+-    pub const fn leak(mut orig: RefMut<'b, T>) -> &'b mut T {
++    #[inline]
++    pub const fn leak(orig: RefMut<'b, T>) -> &'b mut T {
+         // By forgetting this BorrowRefMut we ensure that the borrow counter in the RefCell can't
+         // go back to UNUSED within the lifetime `'b`. Resetting the reference tracking state would
+         // require a unique reference to the borrowed RefCell. No further references can be created
+         // from the original cell within that lifetime, making the current borrow the only
+         // reference for the remaining lifetime.
+         mem::forget(orig.borrow);
+-        // SAFETY: after forgetting, we can form a reference for the rest of lifetime `'b`.
+-        unsafe { orig.value.as_mut() }
++        orig.value
+     }
+ }
+ 
++#[repr(transparent)]
+ struct BorrowRefMut<'b> {
+-    borrow: &'b Cell<BorrowCounter>,
++    borrow: &'b BorrowFlagCell,
+ }
+ 
+ #[rustc_const_unstable(feature = "const_ref_cell", issue = "137844")]
+ const impl Drop for BorrowRefMut<'_> {
+-    #[inline]
++    #[inline(always)]
+     fn drop(&mut self) {
+         let borrow = self.borrow.get();
+         debug_assert!(is_writing(borrow));
+-        self.borrow.replace(borrow + 1);
++        self.borrow.set(borrow + 1);
+     }
+ }
+ 
+ impl<'b> BorrowRefMut<'b> {
+-    #[inline]
+-    const fn new(borrow: &'b Cell<BorrowCounter>) -> Option<BorrowRefMut<'b>> {
++    #[inline(always)]
++    const fn new(borrow: &'b BorrowFlagCell) -> Option<BorrowRefMut<'b>> {
+         // NOTE: Unlike BorrowRefMut::clone, new is called to create the initial
+         // mutable reference, and so there must currently be no existing
+         // references. Thus, while clone increments the mutable refcount, here
+         // we explicitly only allow going from UNUSED to UNUSED - 1.
+         match borrow.get() {
+             UNUSED => {
+-                borrow.replace(UNUSED - 1);
++                borrow.set(UNUSED - 1);
+                 Some(BorrowRefMut { borrow })
+             }
+             _ => None,
+@@ -2082,7 +2105,7 @@
+     // This is only valid if each `BorrowRefMut` is used to track a mutable
+     // reference to a distinct, nonoverlapping range of the original object.
+     // This isn't in a Clone impl so that code doesn't call this implicitly.
+-    #[inline]
++    #[inline(always)]
+     fn clone(&self) -> BorrowRefMut<'b> {
+         let borrow = self.borrow.get();
+         debug_assert!(is_writing(borrow));
+@@ -2100,12 +2123,12 @@
+ #[must_not_suspend = "holding a RefMut across suspend points can cause BorrowErrors"]
+ #[rustc_diagnostic_item = "RefCellRefMut"]
+ pub struct RefMut<'b, T: ?Sized + 'b> {
+-    // NB: we use a pointer instead of `&'b mut T` to avoid `noalias` violations, because a
+-    // `RefMut` argument doesn't hold exclusivity for its whole scope, only until it drops.
+-    value: NonNull<T>,
++    // mires: store `&'b mut T` instead of `NonNull<T>` + `PhantomData<&'b mut T>` so
++    // `RefMut::deref`, `RefMut::deref_mut`, `RefMut::map`, `RefMut::map_split`, and
++    // `RefMut::leak` stay free of raw pointers. `&'b mut T` is already covariant over `'b`
++    // and invariant over `T`. Mires does not emit LLVM `noalias` attributes.
++    value: &'b mut T,
+     borrow: BorrowRefMut<'b>,
+-    // `NonNull` is covariant over `T`, so we need to reintroduce invariance.
+-    marker: PhantomData<&'b mut T>,
+ }
+ 
+ #[stable(feature = "rust1", since = "1.0.0")]
+@@ -2113,20 +2136,18 @@
+ const impl<T: ?Sized> Deref for RefMut<'_, T> {
+     type Target = T;
+ 
+-    #[inline]
++    #[inline(always)]
+     fn deref(&self) -> &T {
+-        // SAFETY: the value is accessible as long as we hold our borrow.
+-        unsafe { self.value.as_ref() }
++        self.value
+     }
+ }
+ 
+ #[stable(feature = "rust1", since = "1.0.0")]
+ #[rustc_const_unstable(feature = "const_convert", issue = "143773")]
+ const impl<T: ?Sized> DerefMut for RefMut<'_, T> {
+-    #[inline]
++    #[inline(always)]
+     fn deref_mut(&mut self) -> &mut T {
+-        // SAFETY: the value is accessible as long as we hold our borrow.
+-        unsafe { self.value.as_mut() }
++        self.value
+     }
+ }
+ 

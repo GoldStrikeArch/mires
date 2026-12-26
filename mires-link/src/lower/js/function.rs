@@ -190,6 +190,14 @@ fn lower_structured_inner<'a>(
             ast_verified: false,
         });
     }
+    if physical.is_none() {
+        if let Some(lowered) = try_lower_native_rc_drop_glue(input, func) {
+            return Ok(LoweredOutput {
+                item: lowered,
+                ast_verified: false,
+            });
+        }
+    }
     let semantic = input.body.semantic();
     match semantic {
         Some(BodySemantic::JsExportOut) => return lower_js_export_out(input, func, phase),
@@ -265,6 +273,332 @@ fn is_soa_global_boxed_slice_ty(
     )
 }
 
+/// Iterative 3-color DFS cycle check over `func.blocks` (used to avoid overwriting
+/// `tail_call`-loopified recursive `DropGlue(Box<T, Global>)` bodies).
+fn func_cfg_has_cycle(func: &Func) -> bool {
+    let n = func.blocks.len();
+    if n == 0 {
+        return false;
+    }
+    // 0 = unvisited, 1 = on active stack, 2 = finished
+    let mut state = vec![0u8; n];
+    let mut stack: Vec<(usize, Vec<usize>, usize)> = Vec::new();
+    for start in 0..n {
+        if state[start] != 0 {
+            continue;
+        }
+        state[start] = 1;
+        let mut succs = Vec::new();
+        func.blocks[mires_jir_ssa::repr::RBlockId(start as u32)]
+            .term
+            .for_each_succ(|s| succs.push(s.0 as usize));
+        stack.push((start, succs, 0));
+        while let Some((node, succs, next_idx)) = stack.last_mut() {
+            if *next_idx < succs.len() {
+                let s = succs[*next_idx];
+                *next_idx += 1;
+                if s >= n {
+                    continue;
+                }
+                if state[s] == 1 {
+                    return true;
+                }
+                if state[s] == 0 {
+                    state[s] = 1;
+                    let mut child_succs = Vec::new();
+                    func.blocks[mires_jir_ssa::repr::RBlockId(s as u32)]
+                        .term
+                        .for_each_succ(|cs| child_succs.push(cs.0 as usize));
+                    stack.push((s, child_succs, 0));
+                }
+            } else {
+                state[*node] = 2;
+                stack.pop();
+            }
+        }
+    }
+    false
+}
+
+/// Lowers a non-cyclic canonical `BodySemantic::DropGlue { ty: Box<T, Global> }` for a committed
+/// droppable unboxed `Box<T, Global>` directly to `drop_glue_T($p0.$b[$p0.$o])` (or
+/// `drop_glue_T($p0)` for by-value receivers), eliding `<Box<T, Global> as Drop>::drop` dealloc
+/// and its `ptr.cast::<u8>()` completely.
+fn try_lower_droppable_unboxed_box_drop_glue(
+    input: &LowerInput<'_>,
+    func: &Func,
+    box_ty: mires_object::jir::types::TypeId,
+) -> Option<LoweredItem> {
+    use mires_jir_ssa::repr::{OpKind, Proj, Root};
+    use mires_object::jir::semantic::{CallSemantic, DropGlue, StandardOperation};
+    use mires_object::jir::types::{TypeKind, TypeTable};
+
+    let table = input.table;
+    if !input.plans.heap.is_unboxed_box_ty(table, box_ty)
+        || !table.is_zst(func.sig.result)
+        || func.sig.abi.caller_location
+        || func.sig.abi.spread.is_some()
+        || func.params().len() != 1
+        || func_cfg_has_cycle(func)
+    {
+        return None;
+    }
+    let TypeKind::Adt { args, .. } = &table.get(box_ty)?.kind else {
+        return None;
+    };
+    let &pointee_ty = args.first()?;
+    if !table.is_indirect(pointee_ty) {
+        return None;
+    }
+    let [arg0] = func.sig.arguments.as_slice() else {
+        return None;
+    };
+    let box_expr = if value::pointee_of(table, *arg0) == Some(box_ty) {
+        ptr::slot_element(jsast::id("$p0"))
+    } else if *arg0 == box_ty {
+        jsast::id("$p0")
+    } else {
+        return None;
+    };
+
+    let drop_target_ty = |table: &TypeTable, root: Root, path: &[Proj]| -> Option<_> {
+        let mut cur = func.root_ty(root)?;
+        for proj in path {
+            match proj {
+                Proj::Deref => cur = value::pointee_of(table, cur)?,
+                Proj::Field { ty, .. } => cur = *ty,
+                Proj::Downcast { .. } | Proj::Subslice { .. } => {}
+                Proj::Index(_) | Proj::ConstantIndex { .. } => {
+                    let (TypeKind::Array { element, .. } | TypeKind::Slice(element)) =
+                        &table.get(table.peeled(cur))?.kind
+                    else {
+                        return None;
+                    };
+                    cur = *element;
+                }
+            }
+        }
+        Some(cur)
+    };
+
+    let mut pointee_drop_target = None;
+    for block in &func.blocks {
+        for op in block.all_ops() {
+            match &op.kind {
+                OpKind::Drop {
+                    glue: DropGlue::None,
+                    ..
+                } => {}
+                OpKind::Drop {
+                    glue: DropGlue::Dynamic,
+                    ..
+                } => return None,
+                OpKind::Drop {
+                    root,
+                    path,
+                    glue: DropGlue::Direct(target),
+                } => {
+                    if pointee_drop_target.is_some()
+                        || drop_target_ty(table, *root, path) != Some(pointee_ty)
+                    {
+                        return None;
+                    }
+                    pointee_drop_target = Some(*target);
+                }
+                OpKind::Call {
+                    args: call_args,
+                    semantic,
+                    ..
+                } => {
+                    let is_box_dealloc_call = matches!(
+                        semantic,
+                        CallSemantic::Standard(
+                            StandardOperation::BoxDrop
+                                | StandardOperation::TypedDealloc
+                                | StandardOperation::TypedDeallocRaw
+                                | StandardOperation::ManagedDealloc
+                        )
+                    ) || matches!(
+                        call_args.as_slice(),
+                        [a0] if func
+                            .ty(*a0)
+                            .and_then(|t| value::pointee_of(table, t))
+                            == Some(box_ty)
+                    );
+                    if !is_box_dealloc_call {
+                        return None;
+                    }
+                }
+                OpKind::Intrinsic { name, .. } => {
+                    let is_pure_box_layout = matches!(
+                        input.interns.str(*name),
+                        Some(
+                            "size_of_val"
+                                | "align_of_val"
+                                | "min_align_of_val"
+                                | "ub_checks"
+                                | "likely"
+                                | "unlikely"
+                                | "assume"
+                        )
+                    );
+                    if !is_pure_box_layout {
+                        return None;
+                    }
+                }
+                OpKind::Host { .. }
+                | OpKind::StoreThrough { .. }
+                | OpKind::SetField { .. }
+                | OpKind::SetDiscriminant { .. }
+                | OpKind::Assert { .. } => return None,
+                _ => {}
+            }
+        }
+    }
+
+    let target = pointee_drop_target?;
+    let callee_name = input
+        .call_retargets
+        .get(&target.item)
+        .map(|n| n.as_str().to_owned())
+        .or_else(|| input.interns.str(target.link_name).map(str::to_owned))?;
+    let decl = jsast::function(
+        input.name.as_str(),
+        vec!["$p0".to_owned()],
+        vec![jsast::expr_stmt(jsast::call(
+            jsast::id(callee_name.as_str()),
+            vec![box_expr],
+        ))],
+    );
+    Some(LoweredItem {
+        decl,
+        refs: BTreeSet::from([JsName::new(callee_name)]),
+        zombies: Vec::new(),
+        loc: None,
+        names: Vec::new(),
+        dts: None,
+        js_alloc_origins: Vec::new(),
+        bigints: BTreeSet::new(),
+        hoisted_consts: std::collections::BTreeMap::new(),
+    })
+}
+
+/// Lowers canonical `BodySemantic::DropGlue { ty }` for `NativeRc` (`Rc<T>` / `Arc<T>`, not
+/// committed in `rc_cell`) and `NativeWeak` (`rc::Weak<T>` / `sync::Weak<T>`) directly to compact
+/// JS without entering liballoc's `RcInner`/`ArcInner` drop fallback body.
+fn try_lower_native_rc_drop_glue(input: &LowerInput<'_>, func: &Func) -> Option<LoweredItem> {
+    use super::call::native_rc::{
+        build_native_rc_drop_stmts, classify_native_rc_pointee, emit_native_weak_drop_stmts,
+        is_rc_cell_committed, rc_ptr_field_name,
+    };
+
+    let Some(BodySemantic::DropGlue { ty, .. }) = input.body.semantic() else {
+        return None;
+    };
+    let table = input.table;
+    let heap = input.plans.heap;
+    if !heap.native_rc_enabled()
+        || !table.is_zst(func.sig.result)
+        || func.sig.abi.caller_location
+        || func.sig.abi.spread.is_some()
+        || func.params().len() != 1
+        || func_cfg_has_cycle(func)
+    {
+        return None;
+    }
+    let [arg0] = func.sig.arguments.as_slice() else {
+        return None;
+    };
+    let is_direct = !table.is_indirect(ty);
+    let carrier_expr = if value::pointee_of(table, *arg0) == Some(ty) {
+        if is_direct {
+            ptr::slot_element(jsast::id("$p0"))
+        } else {
+            let field = rc_ptr_field_name(table, input.interns, ty);
+            jsast::member(jsast::id("$p0"), field)
+        }
+    } else if *arg0 == ty {
+        if is_direct {
+            jsast::id("$p0")
+        } else {
+            let field = rc_ptr_field_name(table, input.interns, ty);
+            jsast::member(jsast::id("$p0"), field)
+        }
+    } else {
+        return None;
+    };
+
+    let stmts = if heap.is_native_weak_ty(table, ty) {
+        let pointee_ty = heap.native_rc_or_weak_pointee(table, ty)?;
+        let pointee = classify_native_rc_pointee(
+            table,
+            input.interns,
+            input.plans.utf16_str_enabled(),
+            pointee_ty,
+        )?;
+        let cell_expr = if pointee.is_fat() {
+            jsast::member(carrier_expr, ptr::PTR)
+        } else {
+            carrier_expr
+        };
+        let c_id = jsast::id("$c");
+        let mut stmts = vec![jsast::const_("$c", cell_expr)];
+        stmts.extend(emit_native_weak_drop_stmts(c_id));
+        stmts
+    } else if heap.is_native_rc_ty(table, ty) && !is_rc_cell_committed(table, input.plans, ty) {
+        let pointee_ty = heap.native_rc_or_weak_pointee(table, ty)?;
+        let pointee = classify_native_rc_pointee(
+            table,
+            input.interns,
+            input.plans.utf16_str_enabled(),
+            pointee_ty,
+        )?;
+        let mut next_tmp = 0u32;
+        let mut alloc_temp = || {
+            let name = format!("$t{next_tmp}");
+            next_tmp += 1;
+            name
+        };
+        let mut stmts = Vec::new();
+        let (r_id, c_id) = if pointee.is_fat() {
+            let r_id = jsast::id("$r");
+            let c_id = jsast::id("$c");
+            stmts.push(jsast::const_("$r", carrier_expr));
+            stmts.push(jsast::const_("$c", jsast::member(r_id.clone(), ptr::PTR)));
+            (r_id, c_id)
+        } else {
+            let c_id = jsast::id("$c");
+            stmts.push(jsast::const_("$c", carrier_expr));
+            (c_id.clone(), c_id)
+        };
+        let drop_stmts =
+            build_native_rc_drop_stmts(table, input.plans, pointee, &r_id, &c_id, &mut alloc_temp)?;
+        stmts.extend(drop_stmts);
+        stmts
+    } else {
+        return None;
+    };
+
+    let decl = jsast::function(input.name.as_str(), vec!["$p0".to_owned()], stmts);
+    let mut refs = BTreeSet::new();
+    jsast::visit_free_idents(&decl, &mut |ident| {
+        if ident != input.name.as_str() {
+            refs.insert(JsName::new(ident.to_owned()));
+        }
+    });
+    Some(LoweredItem {
+        decl,
+        refs,
+        zombies: Vec::new(),
+        loc: None,
+        names: Vec::new(),
+        dts: None,
+        js_alloc_origins: Vec::new(),
+        bigints: BTreeSet::new(),
+        hoisted_consts: std::collections::BTreeMap::new(),
+    })
+}
+
 fn try_lower_noop_drop_glue(input: &LowerInput<'_>, func: &Func) -> Option<LoweredItem> {
     let heap = input.plans.heap;
     let soa = input.plans.soa;
@@ -282,6 +616,17 @@ fn try_lower_noop_drop_glue(input: &LowerInput<'_>, func: &Func) -> Option<Lower
             }
             _ => false,
         };
+    let is_noop_unboxed_box_drop_impl = match input.body.semantic() {
+        Some(
+            BodySemantic::StdContainerDrop
+            | BodySemantic::Standard(mires_object::jir::semantic::StandardOperation::BoxDrop),
+        ) if input.table.is_zst(func.sig.result) => matches!(
+            func.sig.arguments.as_slice(),
+            [arg0] if value::pointee_of(input.table, *arg0)
+                .is_some_and(|pt| heap.is_unboxed_box_ty(input.table, pt))
+        ),
+        _ => false,
+    };
     let is_noop_str_or_vec = if let Some(BodySemantic::DropGlue { ty, .. }) = input.body.semantic()
     {
         let is_noop_str = heap.native_string_enabled()
@@ -298,11 +643,18 @@ fn try_lower_noop_drop_glue(input: &LowerInput<'_>, func: &Func) -> Option<Lower
                 heap,
                 &BTreeSet::new(),
             );
-        is_noop_str || is_noop_vec
+        let is_noop_unboxed_box =
+            crate::analysis::heap::is_drop_free_unboxed_box_ty(input.table, ty, heap);
+        if !is_noop_str && !is_noop_vec && !is_noop_unboxed_box {
+            if let Some(lowered) = try_lower_droppable_unboxed_box_drop_glue(input, func, ty) {
+                return Some(lowered);
+            }
+        }
+        is_noop_str || is_noop_vec || is_noop_unboxed_box
     } else {
         false
     };
-    if !is_noop_soa_boxed_slice && !is_noop_str_or_vec {
+    if !is_noop_soa_boxed_slice && !is_noop_unboxed_box_drop_impl && !is_noop_str_or_vec {
         return None;
     }
     let params: Vec<String> = (0..func.params().len()).map(|i| format!("$p{i}")).collect();
@@ -1205,7 +1557,13 @@ pub(crate) fn lower_vtable(
             VtableMethod::TraitVPtr(name) => jsast::id(name_of(*name)?),
         });
     }
-    let decl = jsast::const_(input.name.as_str(), jsast::array(slots));
+    let init = super::unsize::build_vtable_init_expr(
+        input.table,
+        vtable.concrete,
+        input.plans.heap.native_rc_enabled(),
+        slots,
+    );
+    let decl = jsast::const_(input.name.as_str(), init);
     finish(
         input,
         phase.without_bigints(),
@@ -1613,6 +1971,7 @@ mod tests {
             peeled: id,
             byte_element: false,
             shape: mires_object::jir::types::JsShape::Plain,
+            is_freeze: false,
         };
         let ind_js = |id| {
             let mut f = base_js(id);

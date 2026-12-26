@@ -115,18 +115,65 @@ pub(super) struct ReachabilityCx<'a, F> {
 }
 
 impl<F: Borrow<Func>> ReachabilityCx<'_, F> {
+    fn enqueue_skipped_native_rc_drop_glues(
+        &self,
+        item: &LinkItem,
+        seen: &mut BTreeSet<JsName>,
+        queue: &mut VecDeque<JsName>,
+    ) {
+        let Some((pointee, slice_elem)) =
+            crate::analysis::heap::native_rc::native_rc_drop_item_elem_tys(item)
+        else {
+            return;
+        };
+        let Some(interns) = item.jir.interns() else {
+            return;
+        };
+        let types = &interns.types;
+        for ty in std::iter::once(pointee).chain(slice_elem) {
+            if let Some(glue) = self
+                .cx
+                .drop_glue
+                .get(&ty)
+                .or_else(|| self.cx.drop_glue.get(&types.peeled(ty)))
+                .and_then(|g| self.live.get(g.as_str()))
+            {
+                if seen.insert(glue.clone()) {
+                    queue.push_back(glue.clone());
+                }
+            }
+        }
+    }
+
     fn enqueue_live_non_dead_hook(
         &self,
         target_str: &str,
         seen: &mut BTreeSet<JsName>,
         queue: &mut VecDeque<JsName>,
     ) {
-        if let Some(target) = self.live.get(target_str) {
-            if self.table.get(target).is_some_and(|callee| {
-                crate::analysis::heap::is_dead_native_hook_item(self.cx.heap, callee)
-            }) {
+        // An active `rc_cell` item (including a `NativeRc*` hook pruned from `live` by
+        // `filter_live_for_repr`) must still enter `reachable` so `commit_rc_candidates` emits
+        // its Tier-0/Tier-1 inline op and native body without expanding its fallback body.
+        if let Some((rc_name, info)) = self
+            .view
+            .discovery
+            .supported_rc_items
+            .get_key_value(target_str)
+        {
+            if self.view.active_rc.contains(&info.rc_ty) {
+                if seen.insert(rc_name.clone()) {
+                    queue.push_back(rc_name.clone());
+                }
                 return;
             }
+        }
+        if let Some(callee) = self.table.get(target_str) {
+            if crate::analysis::heap::is_dead_native_hook_item(self.cx.heap, callee) {
+                self.enqueue_skipped_native_rc_drop_glues(callee, seen, queue);
+                return;
+            }
+        }
+        if let Some(target) = self.live.get(target_str) {
             if seen.insert(target.clone()) {
                 queue.push_back(target.clone());
             }
@@ -480,6 +527,7 @@ impl<F: Borrow<Func>> ReachabilityCx<'_, F> {
                 continue;
             };
             if crate::analysis::heap::is_dead_native_hook_item(heap, item) {
+                self.enqueue_skipped_native_rc_drop_glues(item, &mut seen, &mut queue);
                 continue;
             }
             if let Some(elem_ty) = crate::analysis::heap::native_vec_drop_glue_elem(heap, item) {
@@ -2754,10 +2802,13 @@ enum InterceptedStdCallEffect<'a> {
     PureNonReentrant,
     /// Natively lowered with zero user-Rust callbacks, but may panic (bounds/capacity/UTF-16).
     NonReentrantMayThrow,
-    /// Natively lowered `VecClear`/`VecTruncate`/`VecInsert` whose only potential re-entrant
-    /// Rust execution is `drop_glue` on dropped elements (plus bounds/capacity panic when
-    /// `may_throw` is set).
+    /// Natively lowered `VecClear`/`VecTruncate`/`VecInsert` or `NativeRcDrop`/`NativeRcDecStrong`
+    /// whose only potential re-entrant Rust execution is `drop_glue` on dropped elements (plus
+    /// bounds/capacity panic when `may_throw` is set).
     ElemDrop { drop_glue: &'a str, may_throw: bool },
+    /// Natively lowered op that may invoke dynamic or unresolved user destructors (`Rc<dyn Trait>`
+    /// drop or missing drop glue): fail closed as opaque.
+    Opaque,
 }
 
 #[expect(
@@ -2877,6 +2928,82 @@ fn classify_intercepted_std_call_effect<'a>(
             .is_some_and(|pt| heap.is_unboxed_box_ty(types, pt))
     {
         return Some(InterceptedStdCallEffect::PureNonReentrant);
+    }
+    if std_op.is_native_rc_or_weak() && heap.native_rc_enabled() {
+        let active_native_rc = crate::analysis::heap::native_rc::classify_native_rc_call_target(
+            func, types, op_result, std_op, args,
+        )
+        .is_some_and(|target| {
+            heap.ext().is_some_and(|ext| {
+                crate::analysis::heap::native_rc::hook_target_is_native_rc(
+                    types,
+                    target,
+                    heap.fat_str(),
+                    heap.utf16_str_enabled(),
+                    heap.std_crate_ids(),
+                    ext.rc_retyped.exact(),
+                )
+            })
+        });
+        if active_native_rc {
+            if matches!(std_op, SO::NativeRcDrop | SO::NativeRcDecStrong) {
+                let Some((pointee, slice_elem)) =
+                    crate::analysis::heap::native_rc::native_rc_drop_elem_tys(
+                        types,
+                        std_op,
+                        args.first().and_then(|&a| func.ty(a)),
+                    )
+                else {
+                    return Some(InterceptedStdCallEffect::Opaque);
+                };
+                if matches!(
+                    types.get(types.peeled(pointee)).map(|d| &d.kind),
+                    Some(TypeKind::Dynamic { .. })
+                ) {
+                    return Some(InterceptedStdCallEffect::Opaque);
+                }
+                let check_ty = slice_elem.unwrap_or(pointee);
+                if !ty_effectively_needs_drop_for_heap(types, check_ty, heap, &BTreeSet::new()) {
+                    return Some(InterceptedStdCallEffect::PureNonReentrant);
+                }
+                if let Some(glue) = drop_glue_map
+                    .get(&pointee)
+                    .or_else(|| slice_elem.and_then(|e| drop_glue_map.get(&e)))
+                    .or_else(|| drop_glue_map.get(&types.peeled(check_ty)))
+                {
+                    return Some(InterceptedStdCallEffect::ElemDrop {
+                        drop_glue: glue.as_str(),
+                        may_throw: false,
+                    });
+                }
+                return Some(InterceptedStdCallEffect::Opaque);
+            }
+            if matches!(
+                std_op,
+                SO::NativeRcDeref
+                    | SO::NativeRcStrongCount
+                    | SO::NativeRcWeakCount
+                    | SO::NativeRcGetMutUnchecked
+                    | SO::NativeRcIsUnique
+                    | SO::NativeRcTryTake
+                    | SO::NativeRcAsPtr
+                    | SO::NativeRcIntoRaw
+                    | SO::NativeRcFromRaw
+                    | SO::NativeRcNewCyclicInit
+                    | SO::NativeRcDowncastUnchecked
+                    | SO::NativeWeakNew
+                    | SO::NativeWeakDrop
+                    | SO::NativeWeakStrongCount
+                    | SO::NativeWeakWeakCount
+                    | SO::NativeWeakPtrEq
+                    | SO::NativeWeakAsPtr
+                    | SO::NativeWeakIntoRaw
+                    | SO::NativeWeakFromRaw
+            ) {
+                return Some(InterceptedStdCallEffect::PureNonReentrant);
+            }
+            return Some(InterceptedStdCallEffect::NonReentrantMayThrow);
+        }
     }
     if std_op == SO::PanicHasCustomHook && !has_custom_panic_hook {
         return Some(InterceptedStdCallEffect::PureNonReentrant);
@@ -3030,6 +3157,7 @@ impl<'a, F: Borrow<Func>> CallEffectGraphBuilder<'a, F> {
                         return match eff {
                             InterceptedStdCallEffect::PureNonReentrant
                             | InterceptedStdCallEffect::NonReentrantMayThrow => true,
+                            InterceptedStdCallEffect::Opaque => false,
                             InterceptedStdCallEffect::ElemDrop { drop_glue, .. } => {
                                 if self
                                     .reach
@@ -3345,6 +3473,9 @@ impl<'a, F: Borrow<Func>> CallEffectGraphBuilder<'a, F> {
                                     InterceptedStdCallEffect::PureNonReentrant => {}
                                     InterceptedStdCallEffect::NonReentrantMayThrow => {
                                         may_throw = true;
+                                    }
+                                    InterceptedStdCallEffect::Opaque => {
+                                        is_opaque = true;
                                     }
                                     InterceptedStdCallEffect::ElemDrop {
                                         drop_glue,
@@ -4405,11 +4536,110 @@ impl<'a, 'b> RcCellAuditor<'a, 'b> {
         }
     }
 
+    fn audit_native_rc_call(
+        &mut self,
+        op: &Op,
+        callee: &RCallee,
+        args: &[ValueId],
+        semantic: &CallSemantic,
+    ) {
+        let view = self.cx.view;
+        if view.active_rc.is_empty() {
+            return;
+        }
+        let direct_name = if let RCallee::Direct { link_name, .. } = callee {
+            self.interns.str(*link_name)
+        } else {
+            None
+        };
+        let native_rc_op = match semantic {
+            CallSemantic::Standard(std_op) if std_op.is_native_rc_or_weak() => Some(*std_op),
+            CallSemantic::Ordinary
+            | CallSemantic::GlobalAllocator
+            | CallSemantic::RawParts
+            | CallSemantic::Standard(_)
+            | CallSemantic::Host(_) => direct_name
+                .and_then(|s| self.cx.table.get(s))
+                .and_then(crate::analysis::reach::item_standard_op)
+                .filter(|std_op| std_op.is_native_rc_or_weak()),
+        };
+        let Some(std_op) = native_rc_op else {
+            return;
+        };
+        let is_active_supported_rc = direct_name.is_some_and(|s| {
+            view.discovery
+                .supported_rc_items
+                .get(s)
+                .is_some_and(|info| view.active_rc.contains(&info.rc_ty))
+        });
+        if is_active_supported_rc {
+            return;
+        }
+        let types = self.types();
+        match crate::analysis::heap::native_rc::classify_native_rc_call_target(
+            self.func, types, op.result, std_op, args,
+        ) {
+            Some(crate::analysis::heap::native_rc::NativeRcHookTarget::Handle(h)) => {
+                if view.active_rc.contains(&h) {
+                    self.disq.rc.insert(h);
+                }
+                if crate::analysis::heap::is_global_weak_ty(types, h) {
+                    if let Some((pt, _)) =
+                        crate::analysis::heap::native_rc::global_rc_or_weak_pointee_and_inner(
+                            types,
+                            h,
+                            self.cx.heap.std_crate_ids(),
+                        )
+                    {
+                        let peeled_pt = types.peeled(pt);
+                        for &rc_ty in view.active_rc {
+                            if let Some(cand) = view.discovery.rc_candidates.get(&rc_ty) {
+                                if cand.payload_ty == pt
+                                    || types.peeled(cand.payload_ty) == peeled_pt
+                                {
+                                    self.disq.rc.insert(rc_ty);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            Some(crate::analysis::heap::native_rc::NativeRcHookTarget::Pointee(pt)) => {
+                let peeled_pt = types.peeled(pt);
+                for &rc_ty in view.active_rc {
+                    if let Some(cand) = view.discovery.rc_candidates.get(&rc_ty) {
+                        if cand.payload_ty == pt || types.peeled(cand.payload_ty) == peeled_pt {
+                            self.disq.rc.insert(rc_ty);
+                        }
+                    }
+                }
+            }
+            None => {
+                for &arg in args {
+                    if let Some(aty) = self.func.ty(arg) {
+                        self.type_memo
+                            .collect_mentioned_targets(types, aty, view, self.disq);
+                    }
+                }
+                if let Some(rty) = op.result.and_then(|r| self.func.ty(r)) {
+                    self.type_memo
+                        .collect_mentioned_targets(types, rty, view, self.disq);
+                }
+            }
+        }
+    }
+
     fn audit_call(&mut self, op: &Op, callee: &RCallee, args: &[ValueId], semantic: &CallSemantic) {
         if let CallSemantic::Host(payload) = semantic {
             self.audit_host(op, payload, args);
             return;
         }
+        // When `NativeRc` is enabled, `filter_live_for_repr` and `reachable_excluding_active` skip
+        // `NativeRc*`/`NativeWeak*` fallback bodies. Any call to a `NativeRc*`/`NativeWeak*` op
+        // that is NOT an active `supported_rc_item` (e.g. `downgrade`, `into_raw`, `Weak::*`, or
+        // `new_cyclic_*`) must therefore disqualify the matching `active_rc` candidate so `rc_cell`
+        // declines it cleanly to Tier-2 `NativeRc` instead of mixing representations.
+        self.audit_native_rc_call(op, callee, args, semantic);
         let view = self.cx.view;
         let cell_info = if let RCallee::Direct { link_name, .. } = callee {
             self.interns
@@ -5026,6 +5256,9 @@ impl<'a, 'b> GuardOverlapChecker<'a, 'b> {
                             InterceptedStdCallEffect::PureNonReentrant => {}
                             InterceptedStdCallEffect::NonReentrantMayThrow => {
                                 self.check_poison_on_possible_panic(state);
+                            }
+                            InterceptedStdCallEffect::Opaque => {
+                                self.check_call_conflict(state, None, None, true, false);
                             }
                             InterceptedStdCallEffect::ElemDrop {
                                 drop_glue,

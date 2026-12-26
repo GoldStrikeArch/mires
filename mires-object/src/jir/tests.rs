@@ -1538,7 +1538,23 @@ fn standard_operation_iter_all_decodes_beyond_single_byte_varint() {
     assert!(all_ops.contains(&StandardOperation::SliceCopyFromSlice));
     assert!(all_ops.contains(&StandardOperation::ManagedDealloc));
     assert!(all_ops.contains(&StandardOperation::DropInPlace));
-    assert_eq!(all_ops.last(), Some(&StandardOperation::NoAllocShimMarker));
+    assert!(all_ops.contains(&StandardOperation::NoAllocShimMarker));
+    assert!(all_ops.contains(&StandardOperation::NativeRcNew));
+    assert!(all_ops.contains(&StandardOperation::NativeRcNewCyclicInit));
+    assert!(all_ops.contains(&StandardOperation::NativeRcDowncastUnchecked));
+    assert!(all_ops.contains(&StandardOperation::NativeWeakNew));
+    assert_eq!(all_ops.last(), Some(&StandardOperation::NativeWeakFromRaw));
+    assert_eq!(
+        all_ops.iter().filter(|op| op.is_native_rc()).count(),
+        23,
+        "expected 23 NativeRc* variants"
+    );
+    assert_eq!(
+        all_ops.iter().filter(|op| op.is_native_weak()).count(),
+        10,
+        "expected 10 NativeWeak* variants"
+    );
+    assert!(!JsFacts::plain(TypeId(1)).is_freeze);
 }
 
 impl Interns {

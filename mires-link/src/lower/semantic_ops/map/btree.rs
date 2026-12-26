@@ -7,41 +7,205 @@ use mires_runtime::rt_helper::ShimHelper;
 use crate::item::JsName;
 use crate::jir::repr::Carrier;
 use crate::jir::semantic::{BodySemantic, StandardOperation};
-use crate::jir::types::TypeKind;
+use crate::jir::types::{
+    AdtKind, AllocatorIdentity, NominalAbi, PinnedBoundary, RepresentationCandidate, TypeId,
+    TypeKind,
+};
 use crate::jsast::{self, BinOp, CompoundOp, Expr, Stmt};
 use crate::lower::semantic_ops::{slot_type, type_get, LowerCx, SemanticDecline, SignatureSlot};
 use crate::ptr;
 
 use super::classify::{
-    collection_ty_from_sig, validate_collection_desc, value_is_provably_non_undefined,
-    CloneValKind, IterFamily, IterReceiver,
+    classify_key, collection_ty_from_sig, validate_collection_desc,
+    value_is_provably_non_undefined, CloneValKind, IterFamily, IterReceiver, KeyKind,
 };
 use super::collection::{emit_collection_op, CollectionOpCall};
 use super::key_layout::{
-    check_iter_struct_return, check_ordered_config, check_preserve_key_match, check_usize_return,
-    classify_clone_val, expected_iter_item_payload, iter_family_of, iter_kv, lookup_key_lowering,
-    map_kv, map_kv_full, none_expr, option_layout, owned_key_lowering, size_hint_layout, some_expr,
-    some_expr_for, zst_ref_expr, ExpectedOptionPayload,
+    bind_receiver, check_iter_struct_return, check_ordered_config, check_preserve_key_match,
+    check_usize_return, classify_clone_val, emit_key, expected_iter_item_payload, iter_family_of,
+    iter_kv, lookup_key_lowering, map_kv, map_kv_full, none_expr, option_layout,
+    owned_key_lowering, size_hint_layout, some_expr, some_expr_for, zst_ref_expr, BTreeMapKv,
+    ExpectedOptionPayload,
 };
 use super::{
-    receiver, JsMapIterMode, JsMapValueMode, MapLowerConfig, MapOp, MapStorage,
-    NativeCollectionKind,
+    emit_rt_call, receiver, receiver_access, JsMapIterMode, JsMapValueMode, MapLowerConfig, MapOp,
+    MapStorage, NativeCollectionKind,
 };
+
+fn validate_kv_allow_drop<'a>(
+    cx: &LowerCx<'a>,
+    args: &[TypeId],
+) -> Result<
+    (
+        &'a crate::jir::types::TypeDescriptor,
+        KeyKind,
+        TypeId,
+        &'a crate::jir::types::TypeDescriptor,
+        bool,
+    ),
+    SemanticDecline,
+> {
+    let (Some(&k_ty), Some(&raw_v_ty)) = (args.first(), args.get(1)) else {
+        return Err(SemanticDecline::UnknownElementLayout);
+    };
+    let k_desc = type_get(cx.table, k_ty)?;
+    let Some(k_kind) = classify_key(cx.table, k_desc) else {
+        return Err(SemanticDecline::WrongArgumentType(1));
+    };
+    let v_desc = type_get(cx.table, cx.table.peeled(raw_v_ty))?;
+    if !v_desc.layout.is_sized() {
+        return Err(SemanticDecline::ZeroSizedElement);
+    }
+    if v_desc.layout.size().is_none() || v_desc.layout.align().is_none() {
+        return Err(SemanticDecline::UnknownElementLayout);
+    }
+    let v_needs_drop = !crate::lower::semantic_ops::drop::element_drop_is_trivially_nonthrowing(
+        cx.table, cx.interns, raw_v_ty,
+    );
+    Ok((k_desc, k_kind, raw_v_ty, v_desc, v_needs_drop))
+}
+
+fn map_kv_allow_drop<'a>(cx: &LowerCx<'a>) -> Result<(BTreeMapKv<'a>, bool), SemanticDecline> {
+    match map_kv_full(cx) {
+        Ok(kv) => return Ok((kv, false)),
+        Err(SemanticDecline::ElementHasOwnDrop) => {}
+        Err(err) => return Err(err),
+    }
+    let mut map_ty = match cx.semantic {
+        BodySemantic::DropGlue { ty: dropped, .. } => dropped,
+        BodySemantic::Standard(StandardOperation::BTreeMapNew) => cx.sig.result,
+        BodySemantic::Standard(op) if op.is_btree_map_direct_op() => cx
+            .sig
+            .arguments
+            .first()
+            .copied()
+            .ok_or(SemanticDecline::WrongArgumentType(0))?,
+        BodySemantic::Standard(op) => return Err(SemanticDecline::UnsupportedOperation(op)),
+        BodySemantic::Ordinary
+        | BodySemantic::StdContainerDrop
+        | BodySemantic::PanicImpl
+        | BodySemantic::JsExport
+        | BodySemantic::JsExportUnchecked
+        | BodySemantic::JsExportOut
+        | BodySemantic::JsMarshalToJs
+        | BodySemantic::JsMarshalFromJs
+        | BodySemantic::JsCodecToJs
+        | BodySemantic::JsCodecFromJs => {
+            return Err(SemanticDecline::NotAStandardOperation);
+        }
+    };
+    if let TypeKind::Reference { pointee, .. } = type_get(cx.table, map_ty)?.kind {
+        map_ty = pointee;
+    }
+    let map_desc = type_get(cx.table, cx.table.peeled(map_ty))?;
+    if map_desc.candidate() != RepresentationCandidate::BTreeMap
+        || map_desc.abi() != NominalAbi::Rust
+        || map_desc.allocator() != AllocatorIdentity::Global
+        || map_desc.boundary() != PinnedBoundary::None
+        || !map_desc.layout.is_sized()
+        || map_desc.layout.is_zst()
+    {
+        return Err(SemanticDecline::WrongNativeType(SignatureSlot::Argument(0)));
+    }
+    let TypeKind::Adt { args, .. } = &map_desc.kind else {
+        return Err(SemanticDecline::WrongNativeType(SignatureSlot::Argument(0)));
+    };
+    let (k_desc, k_kind, raw_v_ty, v_desc, v_needs_drop) = validate_kv_allow_drop(cx, args)?;
+    Ok((
+        BTreeMapKv {
+            owner_desc: map_desc,
+            k_desc,
+            k_kind,
+            raw_v_ty,
+            v_desc,
+        },
+        v_needs_drop,
+    ))
+}
+
+fn iter_kv_allow_drop<'a>(
+    cx: &LowerCx<'a>,
+    recv: IterReceiver,
+) -> Result<(BTreeMapKv<'a>, bool), SemanticDecline> {
+    match iter_kv(cx, recv) {
+        Ok(kv) => return Ok((kv, false)),
+        Err(SemanticDecline::ElementHasOwnDrop) => {}
+        Err(err) => return Err(err),
+    }
+    let raw_ty = match recv {
+        IterReceiver::None => cx.sig.result,
+        IterReceiver::Shared | IterReceiver::Mutable | IterReceiver::MutableOrValue => {
+            let arg0 = *cx
+                .sig
+                .arguments
+                .first()
+                .ok_or(SemanticDecline::WrongArgumentType(0))?;
+            match (recv, &type_get(cx.table, cx.table.peeled(arg0))?.kind) {
+                (
+                    IterReceiver::Shared,
+                    TypeKind::Reference {
+                        pointee,
+                        mutable: false,
+                    },
+                ) => *pointee,
+                (
+                    IterReceiver::Mutable | IterReceiver::MutableOrValue,
+                    TypeKind::Reference {
+                        pointee,
+                        mutable: true,
+                    },
+                ) => *pointee,
+                (IterReceiver::MutableOrValue, TypeKind::Adt { .. }) => arg0,
+                _ => {
+                    return Err(SemanticDecline::WrongReferenceKind(
+                        SignatureSlot::Argument(0),
+                    ))
+                }
+            }
+        }
+    };
+    let iter_desc = type_get(cx.table, cx.table.peeled(raw_ty))?;
+    if !iter_desc.layout.is_sized() || iter_desc.layout.is_zst() {
+        return Err(SemanticDecline::WrongNativeType(SignatureSlot::Argument(0)));
+    }
+    let TypeKind::Adt {
+        args,
+        kind: AdtKind::Struct { .. },
+        ..
+    } = &iter_desc.kind
+    else {
+        return Err(SemanticDecline::WrongNativeType(SignatureSlot::Argument(0)));
+    };
+    let (k_desc, k_kind, raw_v_ty, v_desc, v_needs_drop) = validate_kv_allow_drop(cx, args)?;
+    Ok((
+        BTreeMapKv {
+            owner_desc: iter_desc,
+            k_desc,
+            k_kind,
+            raw_v_ty,
+            v_desc,
+        },
+        v_needs_drop,
+    ))
+}
 
 // -- Legality checks (BTreeMap semantic_ops registry entry points) ---------------------------
 
 pub(in super::super) fn legality_new(cx: &LowerCx<'_>) -> Result<(), SemanticDecline> {
-    map_kv(cx)?;
-    Ok(())
+    match map_kv(cx) {
+        Ok(_) => Ok(()),
+        Err(SemanticDecline::ElementHasOwnDrop) => map_kv_allow_drop(cx).map(|_| ()),
+        Err(err) => Err(err),
+    }
 }
 
 pub(in super::super) fn legality_len(cx: &LowerCx<'_>) -> Result<(), SemanticDecline> {
-    map_kv(cx)?;
+    map_kv_allow_drop(cx)?;
     check_usize_return(cx)
 }
 
 pub(in super::super) fn legality_is_empty(cx: &LowerCx<'_>) -> Result<(), SemanticDecline> {
-    map_kv(cx)?;
+    map_kv_allow_drop(cx)?;
     if type_get(cx.table, cx.sig.result)?.kind != TypeKind::Bool {
         return Err(SemanticDecline::WrongReturnType);
     }
@@ -49,13 +213,13 @@ pub(in super::super) fn legality_is_empty(cx: &LowerCx<'_>) -> Result<(), Semant
 }
 
 pub(in super::super) fn legality_unit(cx: &LowerCx<'_>) -> Result<(), SemanticDecline> {
-    map_kv(cx)?;
+    map_kv_allow_drop(cx)?;
     crate::lower::semantic_ops::legality_unit_return(cx)
 }
 
 pub(in super::super) fn legality_contains_key(cx: &LowerCx<'_>) -> Result<(), SemanticDecline> {
-    let (k_desc, _) = map_kv(cx)?;
-    lookup_key_lowering(cx, k_desc)?;
+    let (kv, _) = map_kv_allow_drop(cx)?;
+    lookup_key_lowering(cx, kv.k_desc)?;
     if type_get(cx.table, cx.sig.result)?.kind != TypeKind::Bool {
         return Err(SemanticDecline::WrongReturnType);
     }
@@ -63,12 +227,12 @@ pub(in super::super) fn legality_contains_key(cx: &LowerCx<'_>) -> Result<(), Se
 }
 
 pub(in super::super) fn legality_get(cx: &LowerCx<'_>) -> Result<(), SemanticDecline> {
-    let (k_desc, v_desc) = map_kv(cx)?;
-    lookup_key_lowering(cx, k_desc)?;
+    let (kv, _) = map_kv_allow_drop(cx)?;
+    lookup_key_lowering(cx, kv.k_desc)?;
     option_layout(
         cx,
         ExpectedOptionPayload::Ref {
-            pointee: v_desc.id,
+            pointee: kv.v_desc.id,
             mutable: false,
         },
     )?;
@@ -76,12 +240,12 @@ pub(in super::super) fn legality_get(cx: &LowerCx<'_>) -> Result<(), SemanticDec
 }
 
 pub(in super::super) fn legality_get_mut(cx: &LowerCx<'_>) -> Result<(), SemanticDecline> {
-    let (k_desc, v_desc) = map_kv(cx)?;
-    lookup_key_lowering(cx, k_desc)?;
+    let (kv, _) = map_kv_allow_drop(cx)?;
+    lookup_key_lowering(cx, kv.k_desc)?;
     option_layout(
         cx,
         ExpectedOptionPayload::Ref {
-            pointee: v_desc.id,
+            pointee: kv.v_desc.id,
             mutable: true,
         },
     )?;
@@ -89,27 +253,27 @@ pub(in super::super) fn legality_get_mut(cx: &LowerCx<'_>) -> Result<(), Semanti
 }
 
 pub(in super::super) fn legality_insert(cx: &LowerCx<'_>) -> Result<(), SemanticDecline> {
-    let (k_desc, v_desc) = map_kv(cx)?;
-    owned_key_lowering(cx, k_desc)?;
+    let (kv, _) = map_kv_allow_drop(cx)?;
+    owned_key_lowering(cx, kv.k_desc)?;
     let val_ty = cx
         .table
         .peeled(slot_type(cx.sig, SignatureSlot::Argument(2))?);
-    if val_ty != v_desc.id {
+    if val_ty != kv.v_desc.id {
         return Err(SemanticDecline::WrongArgumentType(2));
     }
-    option_layout(cx, ExpectedOptionPayload::Value(v_desc.id))?;
+    option_layout(cx, ExpectedOptionPayload::Value(kv.v_desc.id))?;
     Ok(())
 }
 
 pub(in super::super) fn legality_remove(cx: &LowerCx<'_>) -> Result<(), SemanticDecline> {
-    let (k_desc, v_desc) = map_kv(cx)?;
-    lookup_key_lowering(cx, k_desc)?;
-    option_layout(cx, ExpectedOptionPayload::Value(v_desc.id))?;
+    let (kv, _) = map_kv_allow_drop(cx)?;
+    lookup_key_lowering(cx, kv.k_desc)?;
+    option_layout(cx, ExpectedOptionPayload::Value(kv.v_desc.id))?;
     Ok(())
 }
 
 fn legality_clone(cx: &LowerCx<'_>, cfg: MapLowerConfig) -> Result<(), SemanticDecline> {
-    let kv = map_kv_full(cx)?;
+    let (kv, _) = map_kv_allow_drop(cx)?;
     check_preserve_key_match(kv.k_kind, cfg)?;
     if cx.table.peeled(cx.sig.result) != kv.owner_desc.id {
         return Err(SemanticDecline::WrongReturnType);
@@ -136,7 +300,7 @@ fn legality_iter_op(
         | StandardOperation::BTreeMapKeys
         | StandardOperation::BTreeMapValues
         | StandardOperation::BTreeMapIntoIter => {
-            let kv = map_kv_full(cx)?;
+            let (kv, _) = map_kv_allow_drop(cx)?;
             check_ordered_config(cx, kv.k_kind, family, cfg)?;
             check_iter_struct_return(cx, kv.k_desc.id, kv.v_desc.id)
         }
@@ -148,7 +312,7 @@ fn legality_iter_op(
         | StandardOperation::BTreeMapValuesNextBack
         | StandardOperation::BTreeMapIntoIterNext
         | StandardOperation::BTreeMapIntoIterNextBack => {
-            let kv = iter_kv(cx, IterReceiver::Mutable)?;
+            let (kv, _) = iter_kv_allow_drop(cx, IterReceiver::Mutable)?;
             check_ordered_config(cx, kv.k_kind, family, cfg)?;
             option_layout(
                 cx,
@@ -160,7 +324,7 @@ fn legality_iter_op(
         | StandardOperation::BTreeMapKeysSizeHint
         | StandardOperation::BTreeMapValuesSizeHint
         | StandardOperation::BTreeMapIntoIterSizeHint => {
-            let kv = iter_kv(cx, IterReceiver::Shared)?;
+            let (kv, _) = iter_kv_allow_drop(cx, IterReceiver::Shared)?;
             check_ordered_config(cx, kv.k_kind, family, cfg)?;
             size_hint_layout(cx)?;
             Ok(())
@@ -169,14 +333,14 @@ fn legality_iter_op(
         | StandardOperation::BTreeMapKeysLen
         | StandardOperation::BTreeMapValuesLen
         | StandardOperation::BTreeMapIntoIterLen => {
-            let kv = iter_kv(cx, IterReceiver::Shared)?;
+            let (kv, _) = iter_kv_allow_drop(cx, IterReceiver::Shared)?;
             check_ordered_config(cx, kv.k_kind, family, cfg)?;
             check_usize_return(cx)
         }
         StandardOperation::BTreeMapIterClone
         | StandardOperation::BTreeMapKeysClone
         | StandardOperation::BTreeMapValuesClone => {
-            let kv = iter_kv(cx, IterReceiver::Shared)?;
+            let (kv, _) = iter_kv_allow_drop(cx, IterReceiver::Shared)?;
             check_ordered_config(cx, kv.k_kind, family, cfg)?;
             if cx.table.peeled(cx.sig.result) != kv.owner_desc.id {
                 return Err(SemanticDecline::WrongReturnType);
@@ -187,11 +351,11 @@ fn legality_iter_op(
         | StandardOperation::BTreeMapKeysDefault
         | StandardOperation::BTreeMapValuesDefault
         | StandardOperation::BTreeMapIntoIterDefault => {
-            let kv = iter_kv(cx, IterReceiver::None)?;
+            let (kv, _) = iter_kv_allow_drop(cx, IterReceiver::None)?;
             check_ordered_config(cx, kv.k_kind, family, cfg)
         }
         StandardOperation::BTreeMapIntoIterDrop => {
-            let kv = iter_kv(cx, IterReceiver::MutableOrValue)?;
+            let (kv, _) = iter_kv_allow_drop(cx, IterReceiver::MutableOrValue)?;
             check_ordered_config(cx, kv.k_kind, family, cfg)?;
             crate::lower::semantic_ops::legality_unit_return(cx)
         }
@@ -206,46 +370,46 @@ pub(in super::super) fn legality_with_config(
 ) -> Result<(), SemanticDecline> {
     match op {
         StandardOperation::BTreeMapNew => {
-            let kv = map_kv_full(cx)?;
+            let (kv, _) = map_kv_allow_drop(cx)?;
             check_preserve_key_match(kv.k_kind, cfg)
         }
         StandardOperation::BTreeMapLen => {
-            let kv = map_kv_full(cx)?;
+            let (kv, _) = map_kv_allow_drop(cx)?;
             check_preserve_key_match(kv.k_kind, cfg)?;
             check_usize_return(cx)
         }
         StandardOperation::BTreeMapIsEmpty => {
-            let kv = map_kv_full(cx)?;
+            let (kv, _) = map_kv_allow_drop(cx)?;
             check_preserve_key_match(kv.k_kind, cfg)?;
             legality_is_empty(cx)
         }
         StandardOperation::BTreeMapClear | StandardOperation::BTreeMapDrop => {
-            let kv = map_kv_full(cx)?;
+            let (kv, _) = map_kv_allow_drop(cx)?;
             check_preserve_key_match(kv.k_kind, cfg)?;
             crate::lower::semantic_ops::legality_unit_return(cx)
         }
         StandardOperation::BTreeMapContainsKey => {
-            let kv = map_kv_full(cx)?;
+            let (kv, _) = map_kv_allow_drop(cx)?;
             check_preserve_key_match(kv.k_kind, cfg)?;
             legality_contains_key(cx)
         }
         StandardOperation::BTreeMapGet => {
-            let kv = map_kv_full(cx)?;
+            let (kv, _) = map_kv_allow_drop(cx)?;
             check_preserve_key_match(kv.k_kind, cfg)?;
             legality_get(cx)
         }
         StandardOperation::BTreeMapGetMut => {
-            let kv = map_kv_full(cx)?;
+            let (kv, _) = map_kv_allow_drop(cx)?;
             check_preserve_key_match(kv.k_kind, cfg)?;
             legality_get_mut(cx)
         }
         StandardOperation::BTreeMapInsert => {
-            let kv = map_kv_full(cx)?;
+            let (kv, _) = map_kv_allow_drop(cx)?;
             check_preserve_key_match(kv.k_kind, cfg)?;
             legality_insert(cx)
         }
         StandardOperation::BTreeMapRemove => {
-            let kv = map_kv_full(cx)?;
+            let (kv, _) = map_kv_allow_drop(cx)?;
             check_preserve_key_match(kv.k_kind, cfg)?;
             legality_remove(cx)
         }
@@ -268,6 +432,392 @@ pub(in super::super) fn legality_default(cx: &LowerCx<'_>) -> Result<(), Semanti
     )
 }
 
+fn bt_res(helpers: &mut BTreeSet<ShimHelper>, idx: u32) -> Expr {
+    helpers.insert(ShimHelper::BtRes);
+    jsast::index(
+        jsast::member(jsast::id("__rt"), ShimHelper::BtRes.name()),
+        jsast::num(f64::from(idx)),
+    )
+}
+
+fn bt_cmp_expr(k_kind: KeyKind, cfg: MapLowerConfig) -> Expr {
+    if k_kind == KeyKind::StrRef && !cfg.str_repr.is_bytes() {
+        jsast::num(1)
+    } else {
+        jsast::null()
+    }
+}
+
+fn bt_val_ref(
+    node: Expr,
+    idx: Expr,
+    v_desc: &crate::jir::types::TypeDescriptor,
+    preserve_key: bool,
+) -> Expr {
+    if v_desc.layout.is_zst() {
+        zst_ref_expr(v_desc)
+    } else if preserve_key {
+        let pair = jsast::index(jsast::member(node, "v"), idx);
+        if v_desc.js.is_indirect {
+            jsast::index(pair, jsast::num(0))
+        } else {
+            ptr::slot(pair, jsast::num(0))
+        }
+    } else if v_desc.js.is_indirect {
+        jsast::index(jsast::member(node, "v"), idx)
+    } else {
+        ptr::slot(jsast::member(node, "v"), idx)
+    }
+}
+
+fn bt_key_ref(node: Expr, idx: Expr, preserve_key: bool) -> Expr {
+    if preserve_key {
+        jsast::index(jsast::index(jsast::member(node, "v"), idx), jsast::num(1))
+    } else {
+        ptr::slot(jsast::member(node, "k"), idx)
+    }
+}
+
+fn bt_drop_cb(
+    glue: &JsName,
+    v_desc: &crate::jir::types::TypeDescriptor,
+    preserve_key: bool,
+) -> Expr {
+    let arg = if v_desc.layout.is_zst() {
+        zst_ref_expr(v_desc)
+    } else if preserve_key {
+        if v_desc.js.is_indirect {
+            jsast::index(jsast::id("$dv"), jsast::num(0))
+        } else {
+            ptr::slot(jsast::id("$dv"), jsast::num(0))
+        }
+    } else if v_desc.js.is_indirect {
+        jsast::id("$dv")
+    } else {
+        ptr::slot(jsast::array(vec![jsast::id("$dv")]), jsast::num(0))
+    };
+    jsast::arrow(
+        vec!["$dv".to_owned()],
+        jsast::call(jsast::id(glue.as_str()), vec![arg]),
+    )
+}
+
+fn emit_hybrid_btree_basic_op(
+    cx: &LowerCx<'_>,
+    op: MapOp,
+    cfg: MapLowerConfig,
+    kv: &BTreeMapKv<'_>,
+    helpers: &mut BTreeSet<ShimHelper>,
+    refs: &mut BTreeSet<JsName>,
+) -> Result<Vec<Stmt>, SemanticDecline> {
+    let v_zst = kv.v_desc.layout.is_zst();
+    let cmp = bt_cmp_expr(kv.k_kind, cfg);
+    match op {
+        MapOp::New => Ok(vec![jsast::ret(emit_rt_call(
+            helpers,
+            ShimHelper::BtNew,
+            vec![jsast::boolean(v_zst && !cfg.preserve_key)],
+        ))]),
+        MapOp::Len => {
+            let (recv, _) = receiver_access(cx)?;
+            Ok(vec![jsast::ret(jsast::member(recv, "size"))])
+        }
+        MapOp::IsEmpty => {
+            let (recv, _) = receiver_access(cx)?;
+            Ok(vec![jsast::ret(jsast::binary(
+                BinOp::StrictEq,
+                jsast::member(recv, "size"),
+                jsast::num(0),
+            ))])
+        }
+        MapOp::Clear | MapOp::Drop => {
+            let glue = cx
+                .element_glue
+                .ok_or(SemanticDecline::ElementDropRequired)?;
+            refs.insert(glue.clone());
+            let (recv, _) = receiver_access(cx)?;
+            let cb = bt_drop_cb(glue, kv.v_desc, cfg.preserve_key);
+            Ok(vec![
+                jsast::expr_stmt(emit_rt_call(
+                    helpers,
+                    ShimHelper::BtClear,
+                    vec![recv, jsast::null(), cb],
+                )),
+                jsast::ret_void(),
+            ])
+        }
+        MapOp::ContainsKey => {
+            let (setup, key) = emit_key(&lookup_key_lowering(cx, kv.k_desc)?, helpers);
+            let (recv, _) = receiver_access(cx)?;
+            let mut stmts = Vec::new();
+            if let Some(s) = setup {
+                stmts.push(s);
+            }
+            stmts.push(jsast::ret(emit_rt_call(
+                helpers,
+                ShimHelper::BtHas,
+                vec![recv, key, cmp],
+            )));
+            Ok(stmts)
+        }
+        MapOp::Get | MapOp::GetMut => {
+            let (none_idx, some_idx, some_field) = option_layout(
+                cx,
+                ExpectedOptionPayload::Ref {
+                    pointee: kv.v_desc.id,
+                    mutable: op == MapOp::GetMut,
+                },
+            )?;
+            let (setup, key) = emit_key(&lookup_key_lowering(cx, kv.k_desc)?, helpers);
+            let (recv, _) = receiver_access(cx)?;
+            let mut stmts = Vec::new();
+            if let Some(s) = setup {
+                stmts.push(s);
+            }
+            stmts.push(jsast::if_(
+                jsast::unary(
+                    jsast::UnOp::Not,
+                    emit_rt_call(helpers, ShimHelper::BtFind, vec![recv, key, cmp]),
+                ),
+                vec![jsast::ret(none_expr(cx, none_idx)?)],
+            ));
+            let val_ref = bt_val_ref(
+                bt_res(helpers, 0),
+                bt_res(helpers, 1),
+                kv.v_desc,
+                cfg.preserve_key,
+            );
+            stmts.push(jsast::ret(some_expr(cx, some_idx, some_field, val_ref)?));
+            Ok(stmts)
+        }
+        MapOp::Insert => {
+            let (none_idx, some_idx, some_field) =
+                option_layout(cx, ExpectedOptionPayload::Value(kv.v_desc.id))?;
+            let (setup, key) = emit_key(&owned_key_lowering(cx, kv.k_desc)?, helpers);
+            let (recv, recv_is_ident) = receiver_access(cx)?;
+            let mut stmts = Vec::new();
+            let map_expr = bind_receiver(recv, recv_is_ident, &mut stmts);
+            if let Some(s) = setup {
+                stmts.push(s);
+            }
+            let val_arg = if v_zst {
+                jsast::num(0)
+            } else {
+                jsast::id("$native2")
+            };
+            let mut set_args = vec![map_expr, key, val_arg, cmp];
+            if cfg.preserve_key {
+                set_args.push(jsast::id("$native1"));
+            }
+            stmts.push(jsast::const_(
+                "$nh",
+                emit_rt_call(helpers, ShimHelper::BtSet, set_args),
+            ));
+            let old_val = if v_zst {
+                jsast::undefined()
+            } else {
+                bt_res(helpers, 2)
+            };
+            stmts.push(jsast::ret(jsast::cond(
+                jsast::id("$nh"),
+                some_expr(cx, some_idx, some_field, old_val)?,
+                none_expr(cx, none_idx)?,
+            )));
+            Ok(stmts)
+        }
+        MapOp::Remove => {
+            let (none_idx, some_idx, some_field) =
+                option_layout(cx, ExpectedOptionPayload::Value(kv.v_desc.id))?;
+            let (setup, key) = emit_key(&lookup_key_lowering(cx, kv.k_desc)?, helpers);
+            let (recv, recv_is_ident) = receiver_access(cx)?;
+            let mut stmts = Vec::new();
+            let map_expr = bind_receiver(recv, recv_is_ident, &mut stmts);
+            if let Some(s) = setup {
+                stmts.push(s);
+            }
+            stmts.push(jsast::if_(
+                jsast::unary(
+                    jsast::UnOp::Not,
+                    emit_rt_call(helpers, ShimHelper::BtDel, vec![map_expr, key, cmp]),
+                ),
+                vec![jsast::ret(none_expr(cx, none_idx)?)],
+            ));
+            let old_val = if v_zst {
+                jsast::undefined()
+            } else if cfg.preserve_key {
+                jsast::index(bt_res(helpers, 2), jsast::num(0))
+            } else {
+                bt_res(helpers, 2)
+            };
+            stmts.push(jsast::ret(some_expr(cx, some_idx, some_field, old_val)?));
+            Ok(stmts)
+        }
+        _ => Err(SemanticDecline::WrongArgumentType(0)),
+    }
+}
+
+fn emit_hybrid_btree_iter_op(
+    cx: &LowerCx<'_>,
+    op: StandardOperation,
+    cfg: MapLowerConfig,
+    helpers: &mut BTreeSet<ShimHelper>,
+    refs: &mut BTreeSet<JsName>,
+) -> Result<Vec<Stmt>, SemanticDecline> {
+    let family = iter_family_of(op).ok_or(SemanticDecline::UnsupportedOperation(op))?;
+    match op {
+        StandardOperation::BTreeMapIter
+        | StandardOperation::BTreeMapKeys
+        | StandardOperation::BTreeMapValues
+        | StandardOperation::BTreeMapIntoIter => {
+            let (kv, _) = map_kv_allow_drop(cx)?;
+            check_ordered_config(cx, kv.k_kind, family, cfg)?;
+            check_iter_struct_return(cx, kv.k_desc.id, kv.v_desc.id)?;
+            let (recv, _) = receiver_access(cx)?;
+            Ok(vec![jsast::ret(emit_rt_call(
+                helpers,
+                ShimHelper::BtIter,
+                vec![recv],
+            ))])
+        }
+        StandardOperation::BTreeMapIterNext
+        | StandardOperation::BTreeMapIterNextBack
+        | StandardOperation::BTreeMapKeysNext
+        | StandardOperation::BTreeMapKeysNextBack
+        | StandardOperation::BTreeMapValuesNext
+        | StandardOperation::BTreeMapValuesNextBack
+        | StandardOperation::BTreeMapIntoIterNext
+        | StandardOperation::BTreeMapIntoIterNextBack => {
+            let (kv, _) = iter_kv_allow_drop(cx, IterReceiver::Mutable)?;
+            check_ordered_config(cx, kv.k_kind, family, cfg)?;
+            let (none_idx, some_idx, some_field) = option_layout(
+                cx,
+                expected_iter_item_payload(family, kv.k_desc.id, kv.v_desc.id),
+            )?;
+            let reverse = matches!(
+                op,
+                StandardOperation::BTreeMapIterNextBack
+                    | StandardOperation::BTreeMapKeysNextBack
+                    | StandardOperation::BTreeMapValuesNextBack
+                    | StandardOperation::BTreeMapIntoIterNextBack
+            );
+            let step_helper = if reverse {
+                ShimHelper::BtNextBack
+            } else {
+                ShimHelper::BtNext
+            };
+            let v_zst = kv.v_desc.layout.is_zst();
+            let mut stmts = vec![
+                jsast::if_(
+                    jsast::unary(
+                        jsast::UnOp::Not,
+                        emit_rt_call(helpers, step_helper, vec![receiver()]),
+                    ),
+                    vec![jsast::ret(none_expr(cx, none_idx)?)],
+                ),
+                jsast::const_("$nn", bt_res(helpers, 0)),
+                jsast::const_("$ni", bt_res(helpers, 1)),
+            ];
+            let nn = jsast::id("$nn");
+            let ni = jsast::id("$ni");
+            let payload = match family {
+                IterFamily::Iter => jsast::array(vec![
+                    bt_key_ref(nn.clone(), ni.clone(), cfg.preserve_key),
+                    bt_val_ref(nn, ni, kv.v_desc, cfg.preserve_key),
+                ]),
+                IterFamily::Keys => bt_key_ref(nn, ni, cfg.preserve_key),
+                IterFamily::Values => bt_val_ref(nn, ni, kv.v_desc, cfg.preserve_key),
+                IterFamily::IntoIter => {
+                    let owned_k = if cfg.preserve_key {
+                        jsast::index(
+                            jsast::index(jsast::member(nn.clone(), "v"), ni.clone()),
+                            jsast::num(1),
+                        )
+                    } else {
+                        jsast::index(jsast::member(nn.clone(), "k"), ni.clone())
+                    };
+                    let owned_v = if v_zst {
+                        jsast::undefined()
+                    } else if cfg.preserve_key {
+                        jsast::index(jsast::index(jsast::member(nn, "v"), ni), jsast::num(0))
+                    } else {
+                        jsast::index(jsast::member(nn, "v"), ni)
+                    };
+                    jsast::array(vec![owned_k, owned_v])
+                }
+            };
+            stmts.push(jsast::ret(some_expr(cx, some_idx, some_field, payload)?));
+            Ok(stmts)
+        }
+        StandardOperation::BTreeMapIterSizeHint
+        | StandardOperation::BTreeMapKeysSizeHint
+        | StandardOperation::BTreeMapValuesSizeHint
+        | StandardOperation::BTreeMapIntoIterSizeHint => {
+            let (kv, _) = iter_kv_allow_drop(cx, IterReceiver::Shared)?;
+            check_ordered_config(cx, kv.k_kind, family, cfg)?;
+            let (hi_ty, some_idx, some_field) = size_hint_layout(cx)?;
+            let hi_some = some_expr_for(cx, hi_ty, some_idx, some_field, jsast::id("$nl"))?;
+            Ok(vec![
+                jsast::const_("$nl", jsast::member(receiver(), "rem")),
+                jsast::ret(jsast::array(vec![jsast::id("$nl"), hi_some])),
+            ])
+        }
+        StandardOperation::BTreeMapIterLen
+        | StandardOperation::BTreeMapKeysLen
+        | StandardOperation::BTreeMapValuesLen
+        | StandardOperation::BTreeMapIntoIterLen => {
+            let (kv, _) = iter_kv_allow_drop(cx, IterReceiver::Shared)?;
+            check_ordered_config(cx, kv.k_kind, family, cfg)?;
+            check_usize_return(cx)?;
+            Ok(vec![jsast::ret(jsast::member(receiver(), "rem"))])
+        }
+        StandardOperation::BTreeMapIterClone
+        | StandardOperation::BTreeMapKeysClone
+        | StandardOperation::BTreeMapValuesClone => {
+            let (kv, _) = iter_kv_allow_drop(cx, IterReceiver::Shared)?;
+            check_ordered_config(cx, kv.k_kind, family, cfg)?;
+            if cx.table.peeled(cx.sig.result) != kv.owner_desc.id {
+                return Err(SemanticDecline::WrongReturnType);
+            }
+            Ok(vec![jsast::ret(emit_rt_call(
+                helpers,
+                ShimHelper::BtIterClone,
+                vec![receiver()],
+            ))])
+        }
+        StandardOperation::BTreeMapIterDefault
+        | StandardOperation::BTreeMapKeysDefault
+        | StandardOperation::BTreeMapValuesDefault
+        | StandardOperation::BTreeMapIntoIterDefault => {
+            let (kv, _) = iter_kv_allow_drop(cx, IterReceiver::None)?;
+            check_ordered_config(cx, kv.k_kind, family, cfg)?;
+            Ok(vec![jsast::ret(emit_rt_call(
+                helpers,
+                ShimHelper::BtIterEmpty,
+                vec![],
+            ))])
+        }
+        StandardOperation::BTreeMapIntoIterDrop => {
+            let (kv, _) = iter_kv_allow_drop(cx, IterReceiver::MutableOrValue)?;
+            check_ordered_config(cx, kv.k_kind, IterFamily::IntoIter, cfg)?;
+            crate::lower::semantic_ops::legality_unit_return(cx)?;
+            let glue = cx
+                .element_glue
+                .ok_or(SemanticDecline::ElementDropRequired)?;
+            refs.insert(glue.clone());
+            let cb = bt_drop_cb(glue, kv.v_desc, cfg.preserve_key);
+            Ok(vec![
+                jsast::expr_stmt(emit_rt_call(
+                    helpers,
+                    ShimHelper::BtIterDrop,
+                    vec![receiver(), jsast::null(), cb],
+                )),
+                jsast::ret_void(),
+            ])
+        }
+        _ => Err(SemanticDecline::UnsupportedOperation(op)),
+    }
+}
+
 // -- Emitters (BTreeMap semantic_ops registry entry points) ----------------------------------
 
 fn emit_btree_registry_op(
@@ -278,6 +828,10 @@ fn emit_btree_registry_op(
     helpers: &mut BTreeSet<ShimHelper>,
     refs: &mut BTreeSet<JsName>,
 ) -> Result<Vec<Stmt>, SemanticDecline> {
+    let (kv, v_needs_drop) = map_kv_allow_drop(cx)?;
+    if v_needs_drop {
+        return emit_hybrid_btree_basic_op(cx, op, cfg, &kv, helpers, refs);
+    }
     let (map_ty, _) = collection_ty_from_sig(cx, op)?;
     let validated = validate_collection_desc(cx, NativeCollectionKind::BTreeMap, map_ty)?;
     emit_collection_op(CollectionOpCall {
@@ -450,7 +1004,7 @@ fn emit_btree_map_clone(
     values: JsMapValueMode,
 ) -> Result<Vec<Stmt>, SemanticDecline> {
     legality_clone(cx, cfg)?;
-    let kv = map_kv_full(cx)?;
+    let (kv, _) = map_kv_allow_drop(cx)?;
     let unboxed_values = values.is_unboxed();
     if unboxed_values
         && (cfg.preserve_key
@@ -502,7 +1056,7 @@ fn emit_sorted_snapshot(
     cfg: MapLowerConfig,
     values: JsMapValueMode,
 ) -> Result<Vec<Stmt>, SemanticDecline> {
-    let kv = map_kv_full(cx)?;
+    let (kv, _) = map_kv_allow_drop(cx)?;
     check_ordered_config(cx, kv.k_kind, family, cfg)?;
     check_iter_struct_return(cx, kv.k_desc.id, kv.v_desc.id)?;
     if values.is_unboxed()
@@ -571,7 +1125,7 @@ fn emit_iter_step(
     cfg: MapLowerConfig,
     values: JsMapValueMode,
 ) -> Result<Vec<Stmt>, SemanticDecline> {
-    let kv = iter_kv(cx, IterReceiver::Mutable)?;
+    let (kv, _) = iter_kv_allow_drop(cx, IterReceiver::Mutable)?;
     check_ordered_config(cx, kv.k_kind, family, cfg)?;
     let unboxed_values = values.is_unboxed();
     if unboxed_values
@@ -746,7 +1300,7 @@ fn emit_iter_size_hint(
     family: IterFamily,
     cfg: MapLowerConfig,
 ) -> Result<Vec<Stmt>, SemanticDecline> {
-    let kv = iter_kv(cx, IterReceiver::Shared)?;
+    let (kv, _) = iter_kv_allow_drop(cx, IterReceiver::Shared)?;
     check_ordered_config(cx, kv.k_kind, family, cfg)?;
     let (hi_ty, some_idx, some_field) = size_hint_layout(cx)?;
     let hi_some = some_expr_for(cx, hi_ty, some_idx, some_field, jsast::id("$nl"))?;
@@ -768,7 +1322,7 @@ fn emit_iter_len(
     family: IterFamily,
     cfg: MapLowerConfig,
 ) -> Result<Vec<Stmt>, SemanticDecline> {
-    let kv = iter_kv(cx, IterReceiver::Shared)?;
+    let (kv, _) = iter_kv_allow_drop(cx, IterReceiver::Shared)?;
     check_ordered_config(cx, kv.k_kind, family, cfg)?;
     check_usize_return(cx)?;
     Ok(vec![jsast::ret(jsast::binary(
@@ -783,7 +1337,7 @@ fn emit_iter_clone(
     family: IterFamily,
     cfg: MapLowerConfig,
 ) -> Result<Vec<Stmt>, SemanticDecline> {
-    let kv = iter_kv(cx, IterReceiver::Shared)?;
+    let (kv, _) = iter_kv_allow_drop(cx, IterReceiver::Shared)?;
     check_ordered_config(cx, kv.k_kind, family, cfg)?;
     if cx.table.peeled(cx.sig.result) != kv.owner_desc.id {
         return Err(SemanticDecline::WrongReturnType);
@@ -800,7 +1354,7 @@ fn emit_iter_default(
     family: IterFamily,
     cfg: MapLowerConfig,
 ) -> Result<Vec<Stmt>, SemanticDecline> {
-    let kv = iter_kv(cx, IterReceiver::None)?;
+    let (kv, _) = iter_kv_allow_drop(cx, IterReceiver::None)?;
     check_ordered_config(cx, kv.k_kind, family, cfg)?;
     Ok(vec![jsast::ret(jsast::object_of(vec![
         ("a", jsast::array(vec![])),
@@ -813,7 +1367,7 @@ fn emit_into_iter_drop(
     cx: &LowerCx<'_>,
     cfg: MapLowerConfig,
 ) -> Result<Vec<Stmt>, SemanticDecline> {
-    let kv = iter_kv(cx, IterReceiver::MutableOrValue)?;
+    let (kv, _) = iter_kv_allow_drop(cx, IterReceiver::MutableOrValue)?;
     check_ordered_config(cx, kv.k_kind, IterFamily::IntoIter, cfg)?;
     crate::lower::semantic_ops::legality_unit_return(cx)?;
     Ok(vec![jsast::ret_void()])
@@ -864,50 +1418,84 @@ pub(in super::super) fn lower_with_value_mode(
         | StandardOperation::BTreeMapValues
         | StandardOperation::BTreeMapIntoIter => {
             let family = iter_family_of(op).ok_or(SemanticDecline::UnsupportedOperation(op))?;
-            emit_sorted_snapshot(cx, family, cfg, values)
+            if map_kv_allow_drop(cx)?.1 {
+                emit_hybrid_btree_iter_op(cx, op, cfg, helpers, refs)
+            } else {
+                emit_sorted_snapshot(cx, family, cfg, values)
+            }
         }
         StandardOperation::BTreeMapIterNext
         | StandardOperation::BTreeMapKeysNext
         | StandardOperation::BTreeMapValuesNext
         | StandardOperation::BTreeMapIntoIterNext => {
             let family = iter_family_of(op).ok_or(SemanticDecline::UnsupportedOperation(op))?;
-            emit_iter_step(cx, family, false, cfg, values)
+            if iter_kv_allow_drop(cx, IterReceiver::Mutable)?.1 {
+                emit_hybrid_btree_iter_op(cx, op, cfg, helpers, refs)
+            } else {
+                emit_iter_step(cx, family, false, cfg, values)
+            }
         }
         StandardOperation::BTreeMapIterNextBack
         | StandardOperation::BTreeMapKeysNextBack
         | StandardOperation::BTreeMapValuesNextBack
         | StandardOperation::BTreeMapIntoIterNextBack => {
             let family = iter_family_of(op).ok_or(SemanticDecline::UnsupportedOperation(op))?;
-            emit_iter_step(cx, family, true, cfg, values)
+            if iter_kv_allow_drop(cx, IterReceiver::Mutable)?.1 {
+                emit_hybrid_btree_iter_op(cx, op, cfg, helpers, refs)
+            } else {
+                emit_iter_step(cx, family, true, cfg, values)
+            }
         }
         StandardOperation::BTreeMapIterSizeHint
         | StandardOperation::BTreeMapKeysSizeHint
         | StandardOperation::BTreeMapValuesSizeHint
         | StandardOperation::BTreeMapIntoIterSizeHint => {
             let family = iter_family_of(op).ok_or(SemanticDecline::UnsupportedOperation(op))?;
-            emit_iter_size_hint(cx, family, cfg)
+            if iter_kv_allow_drop(cx, IterReceiver::Shared)?.1 {
+                emit_hybrid_btree_iter_op(cx, op, cfg, helpers, refs)
+            } else {
+                emit_iter_size_hint(cx, family, cfg)
+            }
         }
         StandardOperation::BTreeMapIterLen
         | StandardOperation::BTreeMapKeysLen
         | StandardOperation::BTreeMapValuesLen
         | StandardOperation::BTreeMapIntoIterLen => {
             let family = iter_family_of(op).ok_or(SemanticDecline::UnsupportedOperation(op))?;
-            emit_iter_len(cx, family, cfg)
+            if iter_kv_allow_drop(cx, IterReceiver::Shared)?.1 {
+                emit_hybrid_btree_iter_op(cx, op, cfg, helpers, refs)
+            } else {
+                emit_iter_len(cx, family, cfg)
+            }
         }
         StandardOperation::BTreeMapIterClone
         | StandardOperation::BTreeMapKeysClone
         | StandardOperation::BTreeMapValuesClone => {
             let family = iter_family_of(op).ok_or(SemanticDecline::UnsupportedOperation(op))?;
-            emit_iter_clone(cx, family, cfg)
+            if iter_kv_allow_drop(cx, IterReceiver::Shared)?.1 {
+                emit_hybrid_btree_iter_op(cx, op, cfg, helpers, refs)
+            } else {
+                emit_iter_clone(cx, family, cfg)
+            }
         }
         StandardOperation::BTreeMapIterDefault
         | StandardOperation::BTreeMapKeysDefault
         | StandardOperation::BTreeMapValuesDefault
         | StandardOperation::BTreeMapIntoIterDefault => {
             let family = iter_family_of(op).ok_or(SemanticDecline::UnsupportedOperation(op))?;
-            emit_iter_default(cx, family, cfg)
+            if iter_kv_allow_drop(cx, IterReceiver::None)?.1 {
+                emit_hybrid_btree_iter_op(cx, op, cfg, helpers, refs)
+            } else {
+                emit_iter_default(cx, family, cfg)
+            }
         }
-        StandardOperation::BTreeMapIntoIterDrop => emit_into_iter_drop(cx, cfg),
+        StandardOperation::BTreeMapIntoIterDrop => {
+            if iter_kv_allow_drop(cx, IterReceiver::MutableOrValue)?.1 {
+                emit_hybrid_btree_iter_op(cx, op, cfg, helpers, refs)
+            } else {
+                emit_into_iter_drop(cx, cfg)
+            }
+        }
         _ => Err(SemanticDecline::UnsupportedOperation(op)),
     }
 }

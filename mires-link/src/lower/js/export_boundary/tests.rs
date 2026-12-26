@@ -153,6 +153,7 @@ impl TestTypes {
                 peeled: id,
                 byte_element: false,
                 shape: mires_object::jir::types::JsShape::Plain,
+                is_freeze: false,
             },
         })
     }
@@ -172,6 +173,7 @@ impl TestTypes {
                 peeled: id,
                 byte_element: false,
                 shape: mires_object::jir::types::JsShape::Plain,
+                is_freeze: false,
             },
         })
     }
@@ -193,6 +195,7 @@ impl TestTypes {
                 peeled: id,
                 byte_element: width == mires_object::jir::types::IntWidth::W8,
                 shape: mires_object::jir::types::JsShape::Int(IntFacts { signed, width }),
+                is_freeze: false,
             },
         })
     }
@@ -254,6 +257,7 @@ impl TestTypes {
                 peeled: u32_ty,
                 byte_element: false,
                 shape: mires_object::jir::types::JsShape::Plain,
+                is_freeze: false,
             },
         })
     }
@@ -273,6 +277,7 @@ impl TestTypes {
                 peeled: str_id,
                 byte_element: false,
                 shape: mires_object::jir::types::JsShape::Plain,
+                is_freeze: false,
             },
         });
         let ref_id = self.id();
@@ -292,6 +297,7 @@ impl TestTypes {
                 peeled: ref_id,
                 byte_element: false,
                 shape: mires_object::jir::types::JsShape::Pointer(PointerForm::Str),
+                is_freeze: false,
             },
         })
     }
@@ -311,6 +317,7 @@ impl TestTypes {
                 peeled: slice_id,
                 byte_element: false,
                 shape: mires_object::jir::types::JsShape::Plain,
+                is_freeze: false,
             },
         });
         let ref_id = self.id();
@@ -330,6 +337,7 @@ impl TestTypes {
                 peeled: ref_id,
                 byte_element: false,
                 shape: mires_object::jir::types::JsShape::Pointer(PointerForm::FatSlice),
+                is_freeze: false,
             },
         })
     }
@@ -386,6 +394,7 @@ impl TestTypes {
                 peeled: id,
                 byte_element: false,
                 shape: mires_object::jir::types::JsShape::Enum(wire_repr),
+                is_freeze: false,
             },
         });
         if let Some(spec) = spec_repr {
@@ -453,6 +462,7 @@ impl TestTypes {
                 shape: mires_object::jir::types::JsShape::Enum(
                     mires_object::jir::types::WireEnumRepr::Tag { fieldless: false },
                 ),
+                is_freeze: false,
             },
         })
     }
@@ -475,6 +485,7 @@ impl TestTypes {
                 peeled: ptr_ty,
                 byte_element: false,
                 shape: mires_object::jir::types::JsShape::Pointer(PointerForm::Slot),
+                is_freeze: false,
             },
         });
         let inner_ty = self.plain_struct(
@@ -531,6 +542,7 @@ impl TestTypes {
                 peeled: id,
                 byte_element: false,
                 shape: mires_object::jir::types::JsShape::Plain,
+                is_freeze: false,
             },
         })
     }
@@ -574,6 +586,7 @@ impl TestTypes {
                 peeled: id,
                 byte_element: false,
                 shape: mires_object::jir::types::JsShape::Plain,
+                is_freeze: false,
             },
         })
     }
@@ -617,6 +630,7 @@ impl TestTypes {
                 peeled: id,
                 byte_element: false,
                 shape: mires_object::jir::types::JsShape::Plain,
+                is_freeze: false,
             },
         })
     }
@@ -650,6 +664,7 @@ impl TestTypes {
                 shape: mires_object::jir::types::JsShape::PositionalFields(
                     mires_object::index_vec::IndexVec::from(fields),
                 ),
+                is_freeze: false,
             },
         })
     }
@@ -673,6 +688,7 @@ impl TestTypes {
                 peeled: id,
                 byte_element: false,
                 shape: mires_object::jir::types::JsShape::Pointer(form),
+                is_freeze: false,
             },
         })
     }
@@ -695,6 +711,7 @@ impl TestTypes {
                 peeled: id,
                 byte_element: false,
                 shape: mires_object::jir::types::JsShape::Pointer(PointerForm::Slot),
+                is_freeze: false,
             },
         })
     }
@@ -739,6 +756,7 @@ impl TestTypes {
                 peeled: u32_ty,
                 byte_element: false,
                 shape: mires_object::jir::types::JsShape::Plain,
+                is_freeze: false,
             },
         })
     }
@@ -792,6 +810,7 @@ impl TestTypes {
                 peeled: vec_ty,
                 byte_element: false,
                 shape: mires_object::jir::types::JsShape::Plain,
+                is_freeze: false,
             },
         })
     }
@@ -884,6 +903,7 @@ impl TestTypes {
                 peeled: id,
                 byte_element: false,
                 shape: mires_object::jir::types::JsShape::Plain,
+                is_freeze: false,
             },
         })
     }
@@ -928,6 +948,7 @@ impl TestTypes {
                 peeled: u32_ty,
                 byte_element: false,
                 shape: mires_object::jir::types::JsShape::Plain,
+                is_freeze: false,
             },
         })
     }
@@ -974,6 +995,7 @@ impl TestTypes {
                 peeled: ptr_ty,
                 byte_element: false,
                 shape: mires_object::jir::types::JsShape::Pointer(PointerForm::Slot),
+                is_freeze: false,
             },
         })
     }
@@ -1025,6 +1047,7 @@ impl TestTypes {
                 peeled: vec_ty,
                 byte_element: false,
                 shape: mires_object::jir::types::JsShape::Plain,
+                is_freeze: false,
             },
         })
     }
@@ -1074,6 +1097,7 @@ impl TestTypes {
                 peeled: id,
                 byte_element: false,
                 shape: mires_object::jir::types::JsShape::Plain,
+                is_freeze: false,
             },
         })
     }
@@ -1118,6 +1142,7 @@ impl TestTypes {
                 peeled: u32_ty,
                 byte_element: false,
                 shape: mires_object::jir::types::JsShape::Plain,
+                is_freeze: false,
             },
         })
     }
@@ -1157,6 +1182,7 @@ impl TestTypes {
                 peeled: opt_ty,
                 byte_element: false,
                 shape: mires_object::jir::types::JsShape::Plain,
+                is_freeze: false,
             },
         });
 
@@ -1192,6 +1218,7 @@ impl TestTypes {
                 peeled: entry_id,
                 byte_element: false,
                 shape: mires_object::jir::types::JsShape::Plain,
+                is_freeze: false,
             },
         })
     }
@@ -1713,6 +1740,7 @@ fn structured_result_error_and_payload_enum_roundtrip_in_node() {
             shape: mires_object::jir::types::JsShape::Enum(
                 mires_object::jir::types::WireEnumRepr::Tag { fieldless: false },
             ),
+            is_freeze: false,
         },
     });
 
@@ -2457,6 +2485,7 @@ fn box_and_recursive_expr_tree_depth_25_roundtrip_in_node() {
             shape: mires_object::jir::types::JsShape::Enum(
                 mires_object::jir::types::WireEnumRepr::Tag { fieldless: false },
             ),
+            is_freeze: false,
         },
     });
 
@@ -3560,6 +3589,7 @@ fn marshal_from_js_roundtrips_structs_vec_string_option_result_and_cyclic_box_in
             peeled: node_id,
             byte_element: false,
             shape: mires_object::jir::types::JsShape::Plain,
+            is_freeze: false,
         },
     });
     let ref_node = tt.shared_ref(node_id, PointerForm::Thin);
@@ -3847,6 +3877,7 @@ impl TestTypes {
                 peeled: id,
                 byte_element: false,
                 shape: mires_object::jir::types::JsShape::Plain,
+                is_freeze: false,
             },
         })
     }
@@ -3866,6 +3897,7 @@ impl TestTypes {
                 peeled: id,
                 byte_element: false,
                 shape: mires_object::jir::types::JsShape::Plain,
+                is_freeze: false,
             },
         })
     }
@@ -3891,6 +3923,7 @@ impl TestTypes {
                         offset: 0,
                     }]),
                 ),
+                is_freeze: false,
             },
         })
     }
@@ -3922,6 +3955,7 @@ impl TestTypes {
                 peeled: id,
                 byte_element: false,
                 shape: mires_object::jir::types::JsShape::Plain,
+                is_freeze: false,
             },
         })
     }
@@ -3981,6 +4015,7 @@ impl TestTypes {
                 peeled: id,
                 byte_element: false,
                 shape: mires_object::jir::types::JsShape::Enum(wire_repr),
+                is_freeze: false,
             },
         });
         if let Some(spec) = spec_repr {
@@ -4032,6 +4067,7 @@ impl TestTypes {
                 peeled: u32_ty,
                 byte_element: false,
                 shape: mires_object::jir::types::JsShape::Plain,
+                is_freeze: false,
             },
         })
     }
@@ -4655,6 +4691,7 @@ fn build_recursive_node_codec_ty(tt: &mut TestTypes, str_ty: TypeId) -> TypeId {
             peeled: node_id,
             byte_element: false,
             shape: mires_object::jir::types::JsShape::Plain,
+            is_freeze: false,
         },
     })
 }
@@ -5743,6 +5780,7 @@ fn marshal_recorder_typestate_and_transparent_disposable_callback() {
             peeled: js_fn_ty,
             byte_element: false,
             shape: mires_object::jir::types::JsShape::Plain,
+            is_freeze: false,
         },
     });
 
@@ -6175,6 +6213,7 @@ fn mutable_export_arguments_are_rejected_after_alias_resolution() {
             peeled: bt_ty,
             byte_element: false,
             shape: mires_object::jir::types::JsShape::Plain,
+            is_freeze: false,
         },
     });
     let nested_in_hm = tt.map_entries("JsMapEntries", i32_ty, hm_ty, u32_ty, unit);
@@ -6304,6 +6343,7 @@ fn unsupported_export_boundary_types_fail_closed() {
             peeled: rc_ty,
             byte_element: false,
             shape: mires_object::jir::types::JsShape::Plain,
+            is_freeze: false,
         },
     });
     let cx2 = BoundaryCx {
@@ -6352,6 +6392,7 @@ fn unsupported_export_boundary_types_fail_closed() {
             peeled: dyn_trait,
             byte_element: false,
             shape: mires_object::jir::types::JsShape::Plain,
+            is_freeze: false,
         },
     });
     let box_dyn_trait = tt.box_ty(dyn_trait);
@@ -6375,6 +6416,7 @@ fn unsupported_export_boundary_types_fail_closed() {
             peeled: dyn_fn,
             byte_element: false,
             shape: mires_object::jir::types::JsShape::Plain,
+            is_freeze: false,
         },
     });
     let box_dyn_fn = tt.box_ty(dyn_fn);
@@ -6404,6 +6446,7 @@ fn unsupported_export_boundary_types_fail_closed() {
             peeled: fn_ptr,
             byte_element: false,
             shape: mires_object::jir::types::JsShape::Plain,
+            is_freeze: false,
         },
     });
 
@@ -6422,6 +6465,7 @@ fn unsupported_export_boundary_types_fail_closed() {
             peeled: str_unsized,
             byte_element: false,
             shape: mires_object::jir::types::JsShape::Plain,
+            is_freeze: false,
         },
     });
     let box_str = tt.box_ty(str_unsized);
@@ -6440,6 +6484,7 @@ fn unsupported_export_boundary_types_fail_closed() {
             peeled: slice_u8_unsized,
             byte_element: true,
             shape: mires_object::jir::types::JsShape::Plain,
+            is_freeze: false,
         },
     });
     let box_slice_u8 = tt.box_ty(slice_u8_unsized);
@@ -7803,6 +7848,7 @@ fn zst_fixed_arrays_in_json_codec_emit_arrays_and_validate_in_node() {
                 peeled: id,
                 byte_element: false,
                 shape: mires_object::jir::types::JsShape::Plain,
+                is_freeze: false,
             },
         });
         id

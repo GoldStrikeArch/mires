@@ -121,7 +121,21 @@ fn emit_ssa_lookup_key(
     let q_ty = table.peeled(pointee);
     let q_desc = table.get(q_ty)?;
     match k_kind {
-        KeyKind::StrPair { .. } => None,
+        KeyKind::StrPair { .. }
+        | KeyKind::IntPair64(_)
+        | KeyKind::RcStr
+        | KeyKind::CowStr
+        | KeyKind::ThinRawPtr { .. } => None,
+        KeyKind::JsString => {
+            if q_ty != k_desc.id {
+                return None;
+            }
+            let k = b.op(bb, OpKind::Deref(arg_val), pointee, NO_ORIGIN);
+            Some(NativeMapKey::Direct {
+                val: k,
+                is_bool: false,
+            })
+        }
         KeyKind::Primitive => {
             if q_ty != k_desc.id {
                 return None;
@@ -274,7 +288,15 @@ fn emit_ssa_owned_key(
     }
     let preserve_orig = arg.preserve.then_some(arg.val);
     match k_kind {
-        KeyKind::StrPair { .. } => None,
+        KeyKind::StrPair { .. }
+        | KeyKind::IntPair64(_)
+        | KeyKind::RcStr
+        | KeyKind::CowStr
+        | KeyKind::ThinRawPtr { .. } => None,
+        KeyKind::JsString => Some(NativeMapKey::Direct {
+            val: arg.val,
+            is_bool: false,
+        }),
         KeyKind::Primitive => Some(NativeMapKey::Direct {
             val: arg.val,
             is_bool: k_desc.kind == TypeKind::Bool,

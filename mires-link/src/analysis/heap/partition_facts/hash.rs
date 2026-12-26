@@ -11,7 +11,7 @@ use crate::analysis::byte_views::ByteViewPlan;
 use crate::item::JsName;
 
 use super::wire::{encode_float_width, encode_int_width};
-use super::PartitionHeapFacts;
+use super::{PartRcHookTarget, PartitionHeapFacts};
 use crate::analysis::heap::{
     AddrFreeRefParams, HeapPlan, HeapPlanExt, NonAdtBoxKey, NonAdtElemKey, TrackedSet,
     TypedHeapMode, ZstKey,
@@ -91,6 +91,11 @@ fn hash_symbol_param_slices(
                 }
                 for &r in &item.item_refs {
                     seen[r as usize] = true;
+                }
+            }
+            for edges in facts.item_rc_call_edges.values() {
+                for edge in edges {
+                    seen[edge.callee as usize] = true;
                 }
             }
             seen
@@ -263,6 +268,28 @@ fn hash_ext_slice(hasher: &mut Hasher128, facts: &PartitionHeapFacts, ext: Optio
         for tys in facts.rc_retype_types.values() {
             rel_rc_tys.extend(tys.iter().copied());
         }
+        for entries in &facts.rc_tables {
+            for e in entries {
+                rel_rc_tys.insert(e.handle_ty);
+            }
+        }
+        for hook in facts.item_rc_hooks.values() {
+            if let PartRcHookTarget::Handle(h) = hook.target {
+                rel_rc_tys.insert(h);
+            }
+        }
+        for edges in facts.item_rc_call_edges.values() {
+            for edge in edges {
+                if let PartRcHookTarget::Handle(h) = edge.target {
+                    rel_rc_tys.insert(h);
+                }
+            }
+        }
+        for audit in facts.native_rc_audit.values() {
+            rel_rc_tys.extend(audit.handles.iter().copied());
+            rel_rc_tys.extend(audit.from_vec_deps.iter().map(|&(_, r)| r));
+            rel_rc_tys.extend(audit.from_string_deps.iter().copied());
+        }
         for &ty in &rel_rc_tys {
             if exact.contains(&ty) {
                 hasher.write(&[1]);
@@ -377,6 +404,7 @@ pub(crate) fn hash_partition_heap_slice(
         u8::from(flags.has(HeapPlanFlags::NATIVE_STRING)),
         u8::from(flags.has(HeapPlanFlags::STRING_CAPACITY_OBSERVED)),
         u8::from(flags.has(HeapPlanFlags::NATIVE_VEC)),
+        u8::from(flags.has(HeapPlanFlags::NATIVE_RC)),
         u8::from(flags.has(HeapPlanFlags::UTF16_STR)),
         u8::from(flags.has(HeapPlanFlags::RC_RETYPE_REACHABLE)),
         u8::from(raw_alloc_reach.any()),

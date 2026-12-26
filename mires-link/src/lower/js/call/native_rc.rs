@@ -1,0 +1,2867 @@
+//! Universal native `Rc<T, Global>`, `Arc<T, Global>`, `rc::Weak<T, Global>`, and
+//! `sync::Weak<T, Global>` JS lowering (`StandardOperation::is_native_rc_or_weak`,
+//! `StandardOperation::RcPtrEq`, and direct `OpKind::Drop` inlining).
+//!
+//! Runtime layout (for `NativeRc` / `NativeWeak` types not committed in Tier-0/1 `rc_cell`):
+//! - Sized `Rc<T>` / `Arc<T>` / `Weak<T>`: `cell = { $rc, $wc, $v }`
+//!   (`$v: undefined` for ZST `T` or dead/uninit cells).
+//! - Unsized slice `Rc<[U]>`: `{ $p: { $rc, $wc, $v: buf }, $m: len }`.
+//! - Unsized string `Rc<str>`: `{ $p: { $rc, $wc, $v: strOrBytes }, $m: byteLen }`.
+//! - Trait object `Rc<dyn Trait>`: `{ $p: { $rc, $wc, $v: payload }, $m: vtable }`, where
+//!   `vtable.$r === 1` marks direct concrete payloads (whose `&T` receiver is
+//!   `{ $b: cell, $o: "$v" }`) and falsy marks indirect concrete payloads (`cell.$v`).
+//! - When `Rc<T>` / `Weak<T>` itself is indirect (`table.is_indirect(ty)`), the JS carrier is
+//!   wrapped in `{ ptr: carrier }`; when newtype-erased (`!table.is_indirect(ty)`), the JS value
+//!   is `carrier` directly and `&Rc<T>` / `&mut Rc<T>` arrives as a `{ $b, $o }` slot.
+
+use std::collections::BTreeSet;
+
+use mires_jir_ssa::repr::{Op, Proj, Root, ValueId};
+use mires_jsast::jsast::{self, BinOp, CompoundOp, Expr, Stmt, UnOp};
+use mires_jsast::ptr;
+use mires_object::item::JsName;
+use mires_object::jir::interns::Interns;
+use mires_object::jir::semantic::StandardOperation;
+use mires_object::jir::types::{
+    AdtKind, BoundaryKind, EnumRepr, FieldKey, RepresentationCandidate, SpecializedEnumRepr,
+    TypeId, TypeKind, TypeTable,
+};
+use mires_runtime::rt_helper::ShimHelper;
+
+use crate::jir::decline::OpClass;
+use crate::lower::WholeProgramPlans;
+
+use super::super::ast_util::{call_rt, TypedArrayKind, TypedArrayKindExt};
+use super::super::{decline, shim_call, value, JsCx, Res};
+use super::Lowered;
+
+const RC_STRONG: &str = "$rc";
+const RC_WEAK: &str = "$wc";
+const RC_VAL: &str = "$v";
+const RC_RAW_SENTINEL: &str = "$rp";
+pub(in super::super) const VTABLE_DIRECT_FLAG: &str = "$r";
+
+const DANGLING_PTR_NUM: f64 = 4_294_967_295.0;
+
+/// Pointee layout classification for a `NativeRc` / `NativeWeak` handle.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(in super::super) enum NativeRcPointee {
+    Sized {
+        ty: TypeId,
+        indirect: bool,
+        zst: bool,
+    },
+    Slice {
+        elem_ty: TypeId,
+        elem_zst: bool,
+        elem_indirect: bool,
+        elem_ta: Option<TypedArrayKind>,
+        elem_utf16_str: bool,
+    },
+    Str,
+    Dyn,
+}
+
+impl NativeRcPointee {
+    #[inline]
+    pub(in super::super) const fn is_fat(self) -> bool {
+        !matches!(self, Self::Sized { .. })
+    }
+}
+
+/// Resolved drop-glue action for a `NativeRc` pointee or slice element.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(in super::super) enum NativeRcDropGlue {
+    /// Zero observable drop effect under the active heap and committed `rcfree` plans.
+    Noop,
+    /// Live drop glue function name from `WholeProgramPlans::drop_glue`.
+    Call(String),
+    /// Pointee needs dropping, but its drop glue is absent from `WholeProgramPlans::drop_glue`.
+    Unavailable,
+}
+
+/// Classifies the pointee `T` of a `NativeRc` / `NativeWeak` type into one of the four supported
+/// runtime layouts (`Sized`, `Slice`, `Str`, `Dyn`), returning `None` (fail-closed) for custom DSTs.
+pub(in super::super) fn classify_native_rc_pointee(
+    table: &TypeTable,
+    interns: &Interns,
+    utf16_str_enabled: bool,
+    pointee_ty: TypeId,
+) -> Option<NativeRcPointee> {
+    let desc = table.get(pointee_ty)?;
+    if desc.layout.is_sized() {
+        return Some(NativeRcPointee::Sized {
+            ty: pointee_ty,
+            indirect: table.is_indirect(pointee_ty),
+            zst: desc.layout.is_zst(),
+        });
+    }
+    match value::kind(table, table.peeled(pointee_ty))? {
+        TypeKind::Slice(elem_ty) => {
+            let elem_desc = table.get(*elem_ty)?;
+            let elem_zst = elem_desc.layout.is_zst();
+            let elem_indirect = table.is_indirect(*elem_ty);
+            let elem_utf16_str =
+                utf16_str_enabled && crate::analysis::utf16_str::is_u16_ty(table, *elem_ty);
+            let elem_ta = if elem_zst || elem_utf16_str {
+                None
+            } else {
+                TypedArrayKind::from_native_vec_elem(table, interns, *elem_ty)
+            };
+            Some(NativeRcPointee::Slice {
+                elem_ty: *elem_ty,
+                elem_zst,
+                elem_indirect,
+                elem_ta,
+                elem_utf16_str,
+            })
+        }
+        TypeKind::Str => Some(NativeRcPointee::Str),
+        TypeKind::Dynamic { .. } => Some(NativeRcPointee::Dyn),
+        _ => None,
+    }
+}
+
+/// Returns `true` iff `rc_ty` (`Rc<T>` / `Arc<T>`) is committed in Tier-0 (`rcfree`) or Tier-1
+/// (`rc_counted` / intrusive) `rc_cell_ops`, so `NativeRc` must never collide with its layout.
+pub(in super::super) fn is_rc_cell_committed(
+    table: &TypeTable,
+    plans: &WholeProgramPlans<'_>,
+    rc_ty: TypeId,
+) -> bool {
+    let Some(rc_cell_ops) = plans.repr.rc_cell_ops else {
+        return false;
+    };
+    if rc_cell_ops.is_empty() {
+        return false;
+    }
+    if let Some(drop_name) = plans.drop_glue.get(&rc_ty) {
+        if rc_cell_ops.contains_key(drop_name.as_str()) {
+            return true;
+        }
+    }
+    for entry in plans.items.values() {
+        let Some(inline) = rc_cell_ops.get(entry.name.as_str()) else {
+            continue;
+        };
+        if rc_cell_inline_target_ty(table, inline.op, entry) == Some(rc_ty) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Returns `true` iff any committed `rc_cell_ops` `Rc<T>` / `Arc<T>` targets `pointee_ty`.
+fn is_rc_cell_committed_for_pointee(
+    table: &TypeTable,
+    plans: &WholeProgramPlans<'_>,
+    pointee_ty: TypeId,
+) -> bool {
+    let Some(rc_cell_ops) = plans.repr.rc_cell_ops else {
+        return false;
+    };
+    if rc_cell_ops.is_empty() {
+        return false;
+    }
+    for entry in plans.items.values() {
+        let Some(inline) = rc_cell_ops.get(entry.name.as_str()) else {
+            continue;
+        };
+        let Some(rc_ty) = rc_cell_inline_target_ty(table, inline.op, entry) else {
+            continue;
+        };
+        if let Some(TypeKind::Adt { args, .. }) = table.get(rc_ty).map(|d| &d.kind) {
+            if args.first().copied() == Some(pointee_ty) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn rc_cell_inline_target_ty(
+    table: &TypeTable,
+    op: StandardOperation,
+    entry: &super::super::host::ItemEntry,
+) -> Option<TypeId> {
+    match op {
+        StandardOperation::RcNew
+        | StandardOperation::RcClone
+        | StandardOperation::RcFromVec
+        | StandardOperation::RcFromSliceCopy
+        | StandardOperation::RcFromBox
+        | StandardOperation::RcFromStr
+        | StandardOperation::RcFromString => entry.result,
+        StandardOperation::RcTryUnwrap => entry.arguments.first().copied(),
+        StandardOperation::RcDeref
+        | StandardOperation::RcDrop
+        | StandardOperation::RcSameAlloc
+        | StandardOperation::RcPtrEq
+        | StandardOperation::RcStrongCount
+        | StandardOperation::RcGetMut
+        | StandardOperation::RcMakeMut => entry
+            .arguments
+            .first()
+            .and_then(|&arg| value::pointee_of(table, arg)),
+        _ => None,
+    }
+}
+
+/// Field name holding the inner pointer on an indirect `Rc<T>` / `Arc<T>` / `Weak<T>` struct
+/// (always `"ptr"` in liballoc, inspected from the type descriptor when available).
+pub(in super::super) fn rc_ptr_field_name(
+    table: &TypeTable,
+    interns: &Interns,
+    ty: TypeId,
+) -> String {
+    if let Some(fields) = table.struct_fields(ty) {
+        for field in fields {
+            if !table.is_zst(field.ty) {
+                if let Some(name) = value::key_name(interns, field.key) {
+                    return name;
+                }
+            }
+        }
+    }
+    "ptr".to_owned()
+}
+
+pub(in super::super) fn native_rc_cell_inc_strong(cell: Expr) -> Expr {
+    jsast::compound_assign(
+        CompoundOp::Add,
+        jsast::AssignTarget::member(cell, RC_STRONG),
+        jsast::num(1),
+    )
+}
+
+pub(in super::super) fn native_rc_cell_dec_strong(cell: Expr) -> Expr {
+    jsast::compound_assign(
+        CompoundOp::Sub,
+        jsast::AssignTarget::member(cell, RC_STRONG),
+        jsast::num(1),
+    )
+}
+
+pub(in super::super) fn native_rc_cell_inc_weak(cell: Expr) -> Expr {
+    jsast::compound_assign(
+        CompoundOp::Add,
+        jsast::AssignTarget::member(cell, RC_WEAK),
+        jsast::num(1),
+    )
+}
+
+pub(in super::super) fn native_rc_cell_dec_weak(cell: Expr) -> Expr {
+    jsast::compound_assign(
+        CompoundOp::Sub,
+        jsast::AssignTarget::member(cell, RC_WEAK),
+        jsast::num(1),
+    )
+}
+
+/// `if (c.$wc > 0 && (c.$wc -= 1) === 0) { c.$v = undefined; }`
+pub(in super::super) fn emit_native_weak_drop_stmts(cell: Expr) -> Vec<Stmt> {
+    vec![jsast::if_(
+        jsast::binary(
+            BinOp::And,
+            jsast::binary(
+                BinOp::Gt,
+                jsast::member(cell.clone(), RC_WEAK),
+                jsast::num(0),
+            ),
+            jsast::binary(
+                BinOp::StrictEq,
+                native_rc_cell_dec_weak(cell.clone()),
+                jsast::num(0),
+            ),
+        ),
+        vec![jsast::assign_stmt(
+            jsast::AssignTarget::member(cell, RC_VAL),
+            jsast::undefined(),
+        )],
+    )]
+}
+
+fn committed_rcfree_types_from_plans(
+    table: &TypeTable,
+    plans: &WholeProgramPlans<'_>,
+) -> BTreeSet<TypeId> {
+    let mut out = BTreeSet::new();
+    let Some(rc_cell_ops) = plans.repr.rc_cell_ops else {
+        return out;
+    };
+    for entry in plans.items.values() {
+        let Some(inline) = rc_cell_ops.get(entry.name.as_str()) else {
+            continue;
+        };
+        if !inline
+            .rc_payload
+            .as_ref()
+            .is_some_and(crate::plan::rc_cell::RcPayloadKind::is_rcfree)
+        {
+            continue;
+        }
+        if let Some(ty) = rc_cell_inline_target_ty(table, inline.op, entry) {
+            out.insert(ty);
+        }
+    }
+    out
+}
+
+fn is_known_noop_drop_glue_from_plans(plans: &WholeProgramPlans<'_>, glue: &str) -> bool {
+    if plans
+        .soa
+        .is_some_and(|soa| !soa.is_empty() && soa.is_noop_drop_fn(&JsName::new(glue.to_owned())))
+    {
+        return true;
+    }
+    plans.repr.rc_cell_ops.is_some_and(|ops| {
+        ops.get(glue).is_some_and(|inline| {
+            inline
+                .rc_payload
+                .as_ref()
+                .is_some_and(crate::plan::rc_cell::RcPayloadKind::is_rcfree)
+                && inline.op == StandardOperation::RcDrop
+        })
+    })
+}
+
+fn is_drop_preserving_transparent(table: &TypeTable, ty: TypeId, peeled: TypeId) -> bool {
+    let mut cur = ty;
+    for _ in 0..16 {
+        if cur == peeled {
+            return true;
+        }
+        let Some(desc) = table.get(cur) else {
+            return false;
+        };
+        if desc.layout.has_own_drop() {
+            return false;
+        }
+        let Some(trans) = desc.js.transparent else {
+            return false;
+        };
+        if trans.ty == cur {
+            return false;
+        }
+        match &desc.kind {
+            TypeKind::Adt {
+                kind: AdtKind::Struct { fields, .. },
+                ..
+            } => {
+                for (idx, f) in fields.iter().enumerate() {
+                    if idx as u32 != trans.field.0
+                        && table.get(f.ty).is_none_or(|d| d.layout.needs_drop())
+                    {
+                        return false;
+                    }
+                }
+            }
+            TypeKind::Tuple(elems) => {
+                for (idx, &f_ty) in elems.iter().enumerate() {
+                    if idx as u32 != trans.field.0
+                        && table.get(f_ty).is_none_or(|d| d.layout.needs_drop())
+                    {
+                        return false;
+                    }
+                }
+            }
+            _ => return false,
+        }
+        cur = trans.ty;
+    }
+    false
+}
+
+/// Resolves whether dropping `ty` is a no-op, requires calling a live drop glue function, or is
+/// unavailable in `plans.drop_glue`.
+pub(in super::super) fn resolve_native_rc_drop_glue(
+    table: &TypeTable,
+    plans: &WholeProgramPlans<'_>,
+    ty: TypeId,
+) -> NativeRcDropGlue {
+    if !table.get(ty).is_some_and(|desc| desc.layout.needs_drop()) {
+        return NativeRcDropGlue::Noop;
+    }
+    let heap = plans.heap;
+    let no_vec_heap;
+    let effective_heap = if heap.non_rc_raw_alloc_reachable() && heap.native_vec_enabled() {
+        no_vec_heap = heap.without_native_vec();
+        &no_vec_heap
+    } else {
+        heap
+    };
+    let empty = BTreeSet::new();
+    if !crate::analysis::heap::ty_effectively_needs_drop_for_heap(table, ty, effective_heap, &empty)
+    {
+        return NativeRcDropGlue::Noop;
+    }
+    if plans.repr.rc_cell_ops.is_some() {
+        let rcfree = committed_rcfree_types_from_plans(table, plans);
+        if !rcfree.is_empty()
+            && !crate::analysis::heap::ty_effectively_needs_drop_for_heap(
+                table,
+                ty,
+                effective_heap,
+                &rcfree,
+            )
+        {
+            return NativeRcDropGlue::Noop;
+        }
+    }
+    let peeled = table.peeled(ty);
+    let glue = plans.drop_glue.get(&ty).or_else(|| {
+        (peeled != ty && is_drop_preserving_transparent(table, ty, peeled))
+            .then(|| plans.drop_glue.get(&peeled))
+            .flatten()
+    });
+    match glue {
+        Some(name) if is_known_noop_drop_glue_from_plans(plans, name) => NativeRcDropGlue::Noop,
+        Some(name) => NativeRcDropGlue::Call(name.clone()),
+        None => NativeRcDropGlue::Unavailable,
+    }
+}
+
+fn cell_release_stmts(cell: &Expr) -> Vec<Stmt> {
+    vec![
+        jsast::assign_stmt(
+            jsast::AssignTarget::member(cell.clone(), RC_VAL),
+            jsast::undefined(),
+        ),
+        jsast::expr_stmt(native_rc_cell_dec_weak(cell.clone())),
+    ]
+}
+
+fn wrap_drop_with_cell_release(
+    cell: &Expr,
+    drop_stmts: Vec<Stmt>,
+    track_panic_unwind: bool,
+    alloc_temp: &mut impl FnMut() -> String,
+) -> Vec<Stmt> {
+    if drop_stmts.is_empty() {
+        return cell_release_stmts(cell);
+    }
+    let mut body = Vec::new();
+    if track_panic_unwind {
+        let err_name = alloc_temp();
+        let err_id = jsast::id(err_name.clone());
+        let mut handler = cell_release_stmts(cell);
+        handler.push(jsast::throw(err_id));
+        body.push(Stmt::TryCatch {
+            body: drop_stmts,
+            binding: err_name,
+            handler,
+        });
+        body.extend(cell_release_stmts(cell));
+    } else {
+        body.extend(drop_stmts);
+        body.extend(cell_release_stmts(cell));
+    }
+    body
+}
+
+/// Emits the complete `NativeRc` strong-count decrement and conditional payload drop statements
+/// for an already-bound `carrier` (`r`) and `cell` (`c`), returning `None` only when the pointee
+/// needs dropping and its drop glue is unavailable in `plans.drop_glue`.
+pub(in super::super) fn build_native_rc_drop_stmts(
+    table: &TypeTable,
+    plans: &WholeProgramPlans<'_>,
+    pointee: NativeRcPointee,
+    carrier: &Expr,
+    cell: &Expr,
+    alloc_temp: &mut impl FnMut() -> String,
+) -> Option<Vec<Stmt>> {
+    let track_unwind = plans.track_panic_unwind;
+    let zero_branch = match pointee {
+        NativeRcPointee::Str => cell_release_stmts(cell),
+        NativeRcPointee::Sized { ty, indirect, .. } => {
+            match resolve_native_rc_drop_glue(table, plans, ty) {
+                NativeRcDropGlue::Noop => cell_release_stmts(cell),
+                NativeRcDropGlue::Unavailable => return None,
+                NativeRcDropGlue::Call(glue) => {
+                    let arg = if indirect {
+                        jsast::member(cell.clone(), RC_VAL)
+                    } else {
+                        ptr::slot(cell.clone(), jsast::string(RC_VAL))
+                    };
+                    let drop_stmt = jsast::expr_stmt(jsast::call(jsast::id(glue), vec![arg]));
+                    wrap_drop_with_cell_release(cell, vec![drop_stmt], track_unwind, alloc_temp)
+                }
+            }
+        }
+        NativeRcPointee::Slice {
+            elem_ty,
+            elem_zst,
+            elem_indirect,
+            ..
+        } => match resolve_native_rc_drop_glue(table, plans, elem_ty) {
+            NativeRcDropGlue::Noop => cell_release_stmts(cell),
+            NativeRcDropGlue::Unavailable => return None,
+            NativeRcDropGlue::Call(elem_glue) => build_native_rc_slice_drop_zero_branch(
+                carrier,
+                cell,
+                SliceDropSpec {
+                    elem_glue: &elem_glue,
+                    elem_zst,
+                    elem_indirect,
+                    track_unwind,
+                },
+                alloc_temp,
+            ),
+        },
+        NativeRcPointee::Dyn => {
+            let m_name = alloc_temp();
+            let m_id = jsast::id(m_name.clone());
+            let d_name = alloc_temp();
+            let d_id = jsast::id(d_name.clone());
+            let receiver = jsast::cond(
+                jsast::member(m_id.clone(), VTABLE_DIRECT_FLAG),
+                ptr::slot(cell.clone(), jsast::string(RC_VAL)),
+                jsast::member(cell.clone(), RC_VAL),
+            );
+            let call_drop = vec![
+                jsast::const_(m_name, jsast::member(carrier.clone(), ptr::META)),
+                jsast::const_(
+                    d_name,
+                    jsast::index(m_id, jsast::num(super::VTABLE_DROP_SLOT)),
+                ),
+                jsast::if_(
+                    jsast::binary(BinOp::StrictNe, d_id.clone(), jsast::null()),
+                    vec![jsast::expr_stmt(jsast::call(d_id, vec![receiver]))],
+                ),
+            ];
+            wrap_drop_with_cell_release(cell, call_drop, track_unwind, alloc_temp)
+        }
+    };
+    Some(vec![jsast::if_(
+        jsast::binary(
+            BinOp::StrictEq,
+            native_rc_cell_dec_strong(cell.clone()),
+            jsast::num(0),
+        ),
+        zero_branch,
+    )])
+}
+
+struct SliceDropSpec<'a> {
+    elem_glue: &'a str,
+    elem_zst: bool,
+    elem_indirect: bool,
+    track_unwind: bool,
+}
+
+fn build_native_rc_slice_drop_zero_branch(
+    carrier: &Expr,
+    cell: &Expr,
+    spec: SliceDropSpec<'_>,
+    alloc_temp: &mut impl FnMut() -> String,
+) -> Vec<Stmt> {
+    let SliceDropSpec {
+        elem_glue,
+        elem_zst,
+        elem_indirect,
+        track_unwind,
+    } = spec;
+    let mut body = Vec::new();
+    let len_name = alloc_temp();
+    let len_id = jsast::id(len_name.clone());
+    body.push(jsast::const_(
+        len_name,
+        jsast::member(carrier.clone(), ptr::META),
+    ));
+    let buf_id = if elem_zst {
+        None
+    } else {
+        let buf_name = alloc_temp();
+        let id = jsast::id(buf_name.clone());
+        body.push(jsast::const_(buf_name, jsast::member(cell.clone(), RC_VAL)));
+        Some(id)
+    };
+    let i_name = alloc_temp();
+    let i_id = jsast::id(i_name.clone());
+    body.push(jsast::let_(i_name.clone(), jsast::num(0)));
+    let make_drop_call = |idx: Expr| -> Stmt {
+        let arg = match &buf_id {
+            None => jsast::undefined(),
+            Some(b) if elem_indirect => jsast::index(b.clone(), idx),
+            Some(b) => ptr::slot(b.clone(), idx),
+        };
+        jsast::expr_stmt(jsast::call(jsast::id(elem_glue), vec![arg]))
+    };
+    if !track_unwind {
+        body.push(jsast::while_(
+            jsast::binary(BinOp::Lt, i_id.clone(), len_id),
+            vec![
+                make_drop_call(i_id),
+                jsast::expr_stmt(jsast::compound_assign(
+                    CompoundOp::Add,
+                    jsast::AssignTarget::ident(i_name),
+                    jsast::num(1),
+                )),
+            ],
+        ));
+        body.extend(cell_release_stmts(cell));
+    } else {
+        let err_name = alloc_temp();
+        let err_id = jsast::id(err_name.clone());
+        let pan_name = alloc_temp();
+        let pan_id = jsast::id(pan_name.clone());
+        body.push(jsast::let_(err_name.clone(), jsast::undefined()));
+        body.push(jsast::let_(pan_name.clone(), Expr::Bool(false)));
+        let k_name = alloc_temp();
+        let k_id = jsast::id(k_name.clone());
+        let catch_name = alloc_temp();
+        let catch_id = jsast::id(catch_name.clone());
+        body.push(jsast::while_(
+            jsast::binary(BinOp::Lt, i_id.clone(), len_id),
+            vec![
+                jsast::const_(k_name, i_id),
+                jsast::expr_stmt(jsast::compound_assign(
+                    CompoundOp::Add,
+                    jsast::AssignTarget::ident(i_name),
+                    jsast::num(1),
+                )),
+                Stmt::TryCatch {
+                    body: vec![make_drop_call(k_id)],
+                    binding: catch_name,
+                    handler: vec![
+                        jsast::if_(
+                            call_rt(ShimHelper::IsAbort, vec![catch_id.clone()]),
+                            vec![jsast::throw(catch_id.clone())],
+                        ),
+                        jsast::if_(
+                            pan_id.clone(),
+                            vec![jsast::expr_stmt(call_rt(
+                                ShimHelper::JsAbort,
+                                vec![jsast::string("panic in a destructor during cleanup")],
+                            ))],
+                        ),
+                        jsast::expr_stmt(call_rt(ShimHelper::UnwindEnter, vec![catch_id.clone()])),
+                        jsast::assign_stmt(jsast::AssignTarget::ident(err_name), catch_id),
+                        jsast::assign_stmt(jsast::AssignTarget::ident(pan_name), Expr::Bool(true)),
+                    ],
+                },
+            ],
+        ));
+        body.extend(cell_release_stmts(cell));
+        body.push(jsast::if_(
+            pan_id,
+            vec![
+                jsast::expr_stmt(call_rt(ShimHelper::UnwindExit, vec![err_id.clone()])),
+                jsast::throw(err_id),
+            ],
+        ));
+    }
+    body
+}
+
+fn rc_cell_literal(strong: f64, weak: f64, val: Expr) -> Expr {
+    jsast::object_of(vec![
+        (RC_STRONG, jsast::num(strong)),
+        (RC_WEAK, jsast::num(weak)),
+        (RC_VAL, val),
+    ])
+}
+
+fn rc_raw_map_expr() -> Expr {
+    shim_call(ShimHelper::RcRawMap, Vec::new())
+}
+
+fn rc_dead_cell_expr() -> Expr {
+    shim_call(ShimHelper::RcDeadCell, Vec::new())
+}
+
+fn ensure_str_cell_u8_buf_stmts(cell: &Expr, is_host_utf16: bool) -> Stmt {
+    let cur = jsast::member(cell.clone(), RC_VAL);
+    let bstr_arg = if is_host_utf16 {
+        shim_call(ShimHelper::BstrIn, vec![cur.clone()])
+    } else {
+        cur.clone()
+    };
+    let u8_buf = ptr::slot_buf(shim_call(ShimHelper::BstrBytesMut, vec![bstr_arg]));
+    jsast::if_(
+        jsast::binary(
+            BinOp::StrictEq,
+            jsast::unary(UnOp::TypeOf, cur),
+            jsast::string("string"),
+        ),
+        vec![jsast::assign_stmt(
+            jsast::AssignTarget::member(cell.clone(), RC_VAL),
+            u8_buf,
+        )],
+    )
+}
+
+fn empty_slice_buf_expr(elem_ta: Option<TypedArrayKind>) -> Expr {
+    match elem_ta {
+        Some(ta) => jsast::new(jsast::id(ta.ctor_name()), vec![jsast::num(0)]),
+        None => jsast::array(Vec::new()),
+    }
+}
+
+impl JsCx<'_> {
+    fn wrap_native_rc_val(&self, ty: TypeId, carrier: Expr) -> Expr {
+        if !self.table.is_indirect(ty) {
+            carrier
+        } else {
+            let field = rc_ptr_field_name(self.table, self.interns, ty);
+            jsast::object(vec![(field, carrier)])
+        }
+    }
+
+    fn unwrap_native_rc_ref(&mut self, ty: TypeId, arg: Expr, prelude: &mut Vec<Stmt>) -> Expr {
+        if !self.table.is_indirect(ty) {
+            let r_ref = self.bind_ident_or_temp(arg, prelude);
+            ptr::slot_element(r_ref)
+        } else {
+            let field = rc_ptr_field_name(self.table, self.interns, ty);
+            jsast::member(arg, field)
+        }
+    }
+
+    fn unwrap_native_rc_ref_bound(&self, ty: TypeId, bound_ref: &Expr) -> Expr {
+        if !self.table.is_indirect(ty) {
+            ptr::slot_element(bound_ref.clone())
+        } else {
+            let field = rc_ptr_field_name(self.table, self.interns, ty);
+            jsast::member(bound_ref.clone(), field)
+        }
+    }
+
+    fn write_native_rc_ref_bound(&self, ty: TypeId, bound_ref: &Expr, new_carrier: Expr) -> Stmt {
+        if !self.table.is_indirect(ty) {
+            jsast::assign_stmt(ptr::slot_element_target(bound_ref.clone()), new_carrier)
+        } else {
+            let field = rc_ptr_field_name(self.table, self.interns, ty);
+            jsast::assign_prop_stmt(bound_ref.clone(), field, new_carrier)
+        }
+    }
+
+    fn unwrap_native_rc_val(
+        &mut self,
+        ty: TypeId,
+        arg: Expr,
+        prelude: &mut Vec<Stmt>,
+    ) -> (Expr, Expr) {
+        if !self.table.is_indirect(ty) {
+            let c = self.bind_ident_or_temp(arg, prelude);
+            (c.clone(), c)
+        } else {
+            let whole = self.bind_ident_or_temp(arg, prelude);
+            let field = rc_ptr_field_name(self.table, self.interns, ty);
+            let (stmt, carrier) = self.temp(jsast::member(whole.clone(), field));
+            prelude.push(stmt);
+            (carrier, whole)
+        }
+    }
+
+    fn classify_rc_ty(&self, rc_ty: TypeId) -> Option<NativeRcPointee> {
+        if !self.heap().is_native_rc_ty(self.table, rc_ty)
+            || is_rc_cell_committed(self.table, self.plans, rc_ty)
+        {
+            return None;
+        }
+        let pointee_ty = self.heap().native_rc_or_weak_pointee(self.table, rc_ty)?;
+        classify_native_rc_pointee(
+            self.table,
+            self.interns,
+            self.utf16_str_enabled(),
+            pointee_ty,
+        )
+    }
+
+    fn classify_weak_ty(&self, weak_ty: TypeId) -> Option<NativeRcPointee> {
+        if !self.heap().is_native_weak_ty(self.table, weak_ty) {
+            return None;
+        }
+        let pointee_ty = self.heap().native_rc_or_weak_pointee(self.table, weak_ty)?;
+        classify_native_rc_pointee(
+            self.table,
+            self.interns,
+            self.utf16_str_enabled(),
+            pointee_ty,
+        )
+    }
+
+    fn build_native_rc_enum_variant(
+        &self,
+        enum_ty: TypeId,
+        variant_name_target: &str,
+        payload: Option<Expr>,
+    ) -> Option<Expr> {
+        let table = self.table;
+        let interns = self.interns;
+        let peeled = table.peeled(enum_ty);
+        let variants = table.variants(peeled);
+        let idx = variants
+            .iter()
+            .position(|v| value::variant_name(interns, v) == variant_name_target)?;
+        let mut entries = Vec::new();
+        if let Some(val) = payload {
+            if let Some(field) = variants[idx].fields.first() {
+                if !matches!(field.key, FieldKey::Transparent) {
+                    let key = value::field_key_name(interns, field.key)?;
+                    entries.push((key, val));
+                }
+            }
+        }
+        let expr = value::enum_value(table, interns, enum_ty, idx as u32, entries)?;
+        Some(if self.opts.is_optimized() {
+            value::pad_uniform_int_tag_expr(table, interns, peeled, expr)
+        } else {
+            expr
+        })
+    }
+
+    fn bind_rc_raw_map(&mut self, prelude: &mut Vec<Stmt>) -> Expr {
+        let (stmt, map_id) = self.temp(rc_raw_map_expr());
+        prelude.push(stmt);
+        map_id
+    }
+
+    fn materialize_slice_arg(&mut self, arg: ValueId) -> Res<Expr> {
+        if let Some((bv, mat)) = self
+            .bstr_enabled()
+            .then(|| self.byte_view(arg).zip(self.lazy_byte_view_mat(arg)))
+            .flatten()
+        {
+            self.byte_view_materialize_expr(arg, bv, mat)
+        } else {
+            self.expr_of(arg)
+        }
+    }
+
+    fn build_slice_copy_to_fresh_buf(
+        &mut self,
+        src_ref: Expr,
+        elem_ta: Option<TypedArrayKind>,
+        clone_elem_ty: Option<TypeId>,
+    ) -> (Vec<Stmt>, Expr, Expr) {
+        let (b_l, l_id) = self.temp(ptr::slot_len(src_ref.clone()));
+        let dst_name = self.alloc_temp();
+        let dst_id = jsast::id(dst_name.clone());
+        let sb_name = self.alloc_temp();
+        let sb_id = jsast::id(sb_name.clone());
+        let so_name = self.alloc_temp();
+        let so_id = jsast::id(so_name.clone());
+        let (b_i, i_name) = self.temp_var(jsast::num(0));
+        let i_id = jsast::id(i_name.clone());
+
+        if let Some(elem_ty) = clone_elem_ty {
+            let (b_e, e_id) = self.temp(jsast::index(
+                sb_id,
+                jsast::binary(BinOp::Add, so_id, i_id.clone()),
+            ));
+            let cloned = self.clone_value(elem_ty, e_id);
+            let stmts = vec![
+                b_l,
+                jsast::const_(dst_name, jsast::array(Vec::new())),
+                jsast::if_(
+                    jsast::binary(BinOp::Gt, l_id.clone(), jsast::num(0)),
+                    vec![
+                        jsast::const_(sb_name, ptr::slot_buf(src_ref.clone())),
+                        jsast::const_(so_name, ptr::slot_off(src_ref)),
+                        b_i,
+                        jsast::while_(
+                            jsast::binary(BinOp::Lt, i_id, l_id.clone()),
+                            vec![
+                                b_e,
+                                jsast::expr_stmt(jsast::method_call(
+                                    dst_id.clone(),
+                                    "push",
+                                    vec![cloned],
+                                )),
+                                jsast::expr_stmt(jsast::compound_assign(
+                                    CompoundOp::Add,
+                                    jsast::AssignTarget::ident(i_name),
+                                    jsast::num(1),
+                                )),
+                            ],
+                        ),
+                    ],
+                ),
+            ];
+            return (stmts, dst_id, l_id);
+        }
+
+        let (empty_expr, fast_cond, fast_copy, fallback_stmts) = match elem_ta {
+            Some(ta) => {
+                let ctor = jsast::id(ta.ctor_name());
+                let fallback = vec![
+                    jsast::assign_stmt(
+                        jsast::AssignTarget::ident(dst_name.clone()),
+                        jsast::new(ctor.clone(), vec![l_id.clone()]),
+                    ),
+                    jsast::const_(sb_name, ptr::slot_buf(src_ref.clone())),
+                    jsast::const_(so_name, ptr::slot_off(src_ref.clone())),
+                    b_i,
+                    jsast::while_(
+                        jsast::binary(BinOp::Lt, i_id.clone(), l_id.clone()),
+                        vec![
+                            jsast::assign_stmt(
+                                jsast::AssignTarget::index(dst_id.clone(), i_id.clone()),
+                                jsast::index(sb_id, jsast::binary(BinOp::Add, so_id, i_id)),
+                            ),
+                            jsast::expr_stmt(jsast::compound_assign(
+                                CompoundOp::Add,
+                                jsast::AssignTarget::ident(i_name),
+                                jsast::num(1),
+                            )),
+                        ],
+                    ),
+                ];
+                (
+                    jsast::new(ctor.clone(), vec![jsast::num(0)]),
+                    jsast::binary(BinOp::Instanceof, ptr::slot_buf(src_ref.clone()), ctor),
+                    jsast::method_call(
+                        ptr::slot_buf(src_ref.clone()),
+                        "slice",
+                        vec![
+                            ptr::slot_off(src_ref.clone()),
+                            jsast::binary(BinOp::Add, ptr::slot_off(src_ref), l_id.clone()),
+                        ],
+                    ),
+                    fallback,
+                )
+            }
+            None => {
+                let fallback = vec![
+                    jsast::assign_stmt(
+                        jsast::AssignTarget::ident(dst_name.clone()),
+                        jsast::array(Vec::new()),
+                    ),
+                    jsast::const_(sb_name, ptr::slot_buf(src_ref.clone())),
+                    jsast::const_(so_name, ptr::slot_off(src_ref.clone())),
+                    b_i,
+                    jsast::while_(
+                        jsast::binary(BinOp::Lt, i_id.clone(), l_id.clone()),
+                        vec![
+                            jsast::expr_stmt(jsast::method_call(
+                                dst_id.clone(),
+                                "push",
+                                vec![jsast::index(sb_id, jsast::binary(BinOp::Add, so_id, i_id))],
+                            )),
+                            jsast::expr_stmt(jsast::compound_assign(
+                                CompoundOp::Add,
+                                jsast::AssignTarget::ident(i_name),
+                                jsast::num(1),
+                            )),
+                        ],
+                    ),
+                ];
+                (
+                    jsast::array(Vec::new()),
+                    jsast::method_call(
+                        jsast::id("Array"),
+                        "isArray",
+                        vec![ptr::slot_buf(src_ref.clone())],
+                    ),
+                    jsast::method_call(
+                        ptr::slot_buf(src_ref.clone()),
+                        "slice",
+                        vec![
+                            ptr::slot_off(src_ref.clone()),
+                            jsast::binary(BinOp::Add, ptr::slot_off(src_ref), l_id.clone()),
+                        ],
+                    ),
+                    fallback,
+                )
+            }
+        };
+
+        let stmts = vec![
+            b_l,
+            jsast::let_uninit(dst_name.clone()),
+            jsast::if_else(
+                jsast::binary(BinOp::StrictEq, l_id.clone(), jsast::num(0)),
+                vec![jsast::assign_stmt(
+                    jsast::AssignTarget::ident(dst_name.clone()),
+                    empty_expr,
+                )],
+                vec![jsast::if_else(
+                    fast_cond,
+                    vec![jsast::assign_stmt(
+                        jsast::AssignTarget::ident(dst_name),
+                        fast_copy,
+                    )],
+                    fallback_stmts,
+                )],
+            ),
+        ];
+        (stmts, dst_id, l_id)
+    }
+
+    /// Entry point for all 32 `StandardOperation::NativeRc*` & `NativeWeak*` hooks.
+    pub(super) fn try_lower_native_rc_call(
+        &mut self,
+        op: &Op,
+        operation: StandardOperation,
+        args: &[ValueId],
+    ) -> Res<Option<Lowered>> {
+        if !self.heap().native_rc_enabled() {
+            return Ok(None);
+        }
+        match operation {
+            StandardOperation::NativeRcNew => self.lower_native_rc_new(op, args),
+            StandardOperation::NativeRcClone => self.lower_native_rc_clone(args),
+            StandardOperation::NativeRcDeref => self.lower_native_rc_deref_or_get_mut(args, false),
+            StandardOperation::NativeRcGetMutUnchecked => {
+                self.lower_native_rc_deref_or_get_mut(args, true)
+            }
+            StandardOperation::NativeRcDrop => self.lower_native_rc_drop(args),
+            StandardOperation::NativeRcStrongCount
+            | StandardOperation::NativeRcWeakCount
+            | StandardOperation::NativeRcIsUnique => {
+                self.lower_native_rc_counts_and_unique(operation, args)
+            }
+            StandardOperation::NativeRcDowngrade => self.lower_native_rc_downgrade(op, args),
+            StandardOperation::NativeRcDetachWeak => self.lower_native_rc_detach_weak(args),
+            StandardOperation::NativeRcTryTake => self.lower_native_rc_try_take(op, args),
+            StandardOperation::NativeRcFromVec => self.lower_native_rc_from_vec(op, args),
+            StandardOperation::NativeRcFromSliceCopy => {
+                self.lower_native_rc_from_slice_copy(op, args)
+            }
+            StandardOperation::NativeRcFromStr => self.lower_native_rc_from_str(op, args),
+            StandardOperation::NativeRcFromString => self.lower_native_rc_from_string(op, args),
+            StandardOperation::NativeRcAsPtr => {
+                self.lower_native_rc_as_ptr_or_into_raw(args, false)
+            }
+            StandardOperation::NativeRcIntoRaw => {
+                self.lower_native_rc_as_ptr_or_into_raw(args, true)
+            }
+            StandardOperation::NativeRcFromRaw => self.lower_native_rc_from_raw(op, args),
+            StandardOperation::NativeRcIncStrong => {
+                self.lower_native_rc_raw_count(args, /* inc */ true)
+            }
+            StandardOperation::NativeRcDecStrong => {
+                self.lower_native_rc_raw_count(args, /* inc */ false)
+            }
+            StandardOperation::NativeRcNewCyclicAlloc => {
+                self.lower_native_rc_new_cyclic_alloc(op, args)
+            }
+            StandardOperation::NativeRcNewCyclicInit => {
+                self.lower_native_rc_new_cyclic_init(op, args)
+            }
+            StandardOperation::NativeRcDowncastUnchecked => {
+                self.lower_native_rc_downcast_unchecked(op, args)
+            }
+            StandardOperation::NativeWeakNew => self.lower_native_weak_new(op, args),
+            StandardOperation::NativeWeakClone => self.lower_native_weak_clone(args),
+            StandardOperation::NativeWeakDrop => self.lower_native_weak_drop(args),
+            StandardOperation::NativeWeakUpgrade => self.lower_native_weak_upgrade(op, args),
+            StandardOperation::NativeWeakStrongCount | StandardOperation::NativeWeakWeakCount => {
+                self.lower_native_weak_counts(operation, args)
+            }
+            StandardOperation::NativeWeakPtrEq => self.lower_native_weak_ptr_eq(args),
+            StandardOperation::NativeWeakAsPtr => {
+                self.lower_native_weak_as_ptr_or_into_raw(args, false)
+            }
+            StandardOperation::NativeWeakIntoRaw => {
+                self.lower_native_weak_as_ptr_or_into_raw(args, true)
+            }
+            StandardOperation::NativeWeakFromRaw => self.lower_native_weak_from_raw(op, args),
+            _ => Ok(None),
+        }
+    }
+
+    fn lower_native_rc_new(&mut self, op: &Op, args: &[ValueId]) -> Res<Option<Lowered>> {
+        let [val_v] = args else {
+            return Ok(None);
+        };
+        let Some(res_v) = op.result else {
+            return Ok(None);
+        };
+        let rc_ty = self.ty_of(res_v)?;
+        let Some(NativeRcPointee::Sized { zst, .. }) = self.classify_rc_ty(rc_ty) else {
+            return Ok(None);
+        };
+        let mut prelude = Vec::new();
+        let val_expr = self.expr_of(*val_v)?;
+        let stored = if zst {
+            if !jsast::is_droppable(&val_expr) {
+                prelude.push(jsast::expr_stmt(val_expr));
+            }
+            jsast::undefined()
+        } else {
+            val_expr
+        };
+        let cell = rc_cell_literal(1.0, 1.0, stored);
+        Ok(Some(Lowered::Value(
+            prelude,
+            self.wrap_native_rc_val(rc_ty, cell),
+        )))
+    }
+
+    fn lower_native_rc_clone(&mut self, args: &[ValueId]) -> Res<Option<Lowered>> {
+        let [recv] = args else {
+            return Ok(None);
+        };
+        let Some(rc_ty) = value::pointee_of(self.table, self.ty_of(*recv)?) else {
+            return Ok(None);
+        };
+        let Some(pointee) = self.classify_rc_ty(rc_ty) else {
+            return Ok(None);
+        };
+        let r_expr = self.expr_of(*recv)?;
+        let mut prelude = Vec::new();
+        let carrier = self.unwrap_native_rc_ref(rc_ty, r_expr, &mut prelude);
+        let (b_r, r_id) = self.temp(carrier);
+        prelude.push(b_r);
+        let cell = if pointee.is_fat() {
+            jsast::member(r_id.clone(), ptr::PTR)
+        } else {
+            r_id.clone()
+        };
+        prelude.push(jsast::expr_stmt(native_rc_cell_inc_strong(cell)));
+        Ok(Some(Lowered::Value(
+            prelude,
+            self.wrap_native_rc_val(rc_ty, r_id),
+        )))
+    }
+
+    fn lower_native_rc_deref_or_get_mut(
+        &mut self,
+        args: &[ValueId],
+        is_mut: bool,
+    ) -> Res<Option<Lowered>> {
+        let [recv] = args else {
+            return Ok(None);
+        };
+        let Some(rc_ty) = value::pointee_of(self.table, self.ty_of(*recv)?) else {
+            return Ok(None);
+        };
+        let Some(pointee) = self.classify_rc_ty(rc_ty) else {
+            return Ok(None);
+        };
+        let r_expr = self.expr_of(*recv)?;
+        let mut prelude = Vec::new();
+        let carrier = self.unwrap_native_rc_ref(rc_ty, r_expr, &mut prelude);
+        let out = match pointee {
+            NativeRcPointee::Sized { indirect: true, .. } => jsast::member(carrier, RC_VAL),
+            NativeRcPointee::Sized {
+                indirect: false, ..
+            } => ptr::slot(carrier, jsast::string(RC_VAL)),
+            NativeRcPointee::Slice {
+                elem_utf16_str: true,
+                ..
+            } => {
+                if is_mut {
+                    return Err(decline(
+                        OpClass::Call,
+                        "NativeRcGetMutUnchecked on Utf16Str Rc<[u16]> is unsupported",
+                    ));
+                }
+                jsast::member(jsast::member(carrier, ptr::PTR), RC_VAL)
+            }
+            NativeRcPointee::Slice {
+                elem_utf16_str: false,
+                ..
+            } => {
+                let r_id = self.bind_ident_or_temp(carrier, &mut prelude);
+                ptr::fat_slice(
+                    jsast::member(jsast::member(r_id.clone(), ptr::PTR), RC_VAL),
+                    jsast::num(0),
+                    jsast::member(r_id, ptr::META),
+                )
+            }
+            NativeRcPointee::Str => {
+                let r_id = self.bind_ident_or_temp(carrier, &mut prelude);
+                if self.is_fat_str() {
+                    ptr::fat_slice(
+                        jsast::member(jsast::member(r_id.clone(), ptr::PTR), RC_VAL),
+                        jsast::num(0),
+                        jsast::member(r_id, ptr::META),
+                    )
+                } else if is_mut {
+                    let (b_c, c_id) = self.temp(jsast::member(r_id.clone(), ptr::PTR));
+                    prelude.push(b_c);
+                    prelude.push(ensure_str_cell_u8_buf_stmts(&c_id, self.is_host_utf16()));
+                    ptr::fat_slice(
+                        jsast::member(c_id, RC_VAL),
+                        jsast::num(0),
+                        jsast::member(r_id, ptr::META),
+                    )
+                } else {
+                    let (b_v, v_id) =
+                        self.temp(jsast::member(jsast::member(r_id.clone(), ptr::PTR), RC_VAL));
+                    prelude.push(b_v);
+                    let from_buf = if self.is_host_utf16() {
+                        shim_call(
+                            ShimHelper::FstrOut,
+                            vec![ptr::fat_slice(
+                                v_id.clone(),
+                                jsast::num(0),
+                                jsast::member(r_id, ptr::META),
+                            )],
+                        )
+                    } else {
+                        shim_call(
+                            ShimHelper::BstrOf,
+                            vec![v_id.clone(), jsast::num(0), jsast::member(r_id, ptr::META)],
+                        )
+                    };
+                    jsast::cond(
+                        jsast::binary(
+                            BinOp::StrictEq,
+                            jsast::unary(UnOp::TypeOf, v_id.clone()),
+                            jsast::string("string"),
+                        ),
+                        v_id,
+                        from_buf,
+                    )
+                }
+            }
+            NativeRcPointee::Dyn => {
+                let r_id = self.bind_ident_or_temp(carrier, &mut prelude);
+                let (b_c, c_id) = self.temp(jsast::member(r_id.clone(), ptr::PTR));
+                let (b_m, m_id) = self.temp(jsast::member(r_id, ptr::META));
+                prelude.push(b_c);
+                prelude.push(b_m);
+                let data = jsast::cond(
+                    jsast::member(m_id.clone(), VTABLE_DIRECT_FLAG),
+                    ptr::slot(c_id.clone(), jsast::string(RC_VAL)),
+                    jsast::member(c_id, RC_VAL),
+                );
+                ptr::fat_dyn(data, m_id)
+            }
+        };
+        Ok(Some(Lowered::Value(prelude, out)))
+    }
+
+    fn lower_native_rc_drop(&mut self, args: &[ValueId]) -> Res<Option<Lowered>> {
+        let [recv] = args else {
+            return Ok(None);
+        };
+        let Some(rc_ty) = value::pointee_of(self.table, self.ty_of(*recv)?) else {
+            return Ok(None);
+        };
+        let Some(pointee) = self.classify_rc_ty(rc_ty) else {
+            return Ok(None);
+        };
+        let r_expr = self.expr_of(*recv)?;
+        let mut stmts = Vec::new();
+        let carrier = self.unwrap_native_rc_ref(rc_ty, r_expr, &mut stmts);
+        let r_id = self.bind_ident_or_temp(carrier, &mut stmts);
+        let c_id = if pointee.is_fat() {
+            let (b_c, c_id) = self.temp(jsast::member(r_id.clone(), ptr::PTR));
+            stmts.push(b_c);
+            c_id
+        } else {
+            r_id.clone()
+        };
+        let table = self.table;
+        let plans = self.plans;
+        let Some(drop_stmts) =
+            build_native_rc_drop_stmts(table, plans, pointee, &r_id, &c_id, &mut || {
+                self.alloc_temp()
+            })
+        else {
+            return Err(decline(
+                OpClass::Call,
+                "NativeRcDrop requires pointee drop glue in WholeProgramPlans::drop_glue",
+            ));
+        };
+        stmts.extend(drop_stmts);
+        Ok(Some(Lowered::Done(stmts)))
+    }
+
+    fn lower_native_rc_counts_and_unique(
+        &mut self,
+        operation: StandardOperation,
+        args: &[ValueId],
+    ) -> Res<Option<Lowered>> {
+        let [recv] = args else {
+            return Ok(None);
+        };
+        let Some(rc_ty) = value::pointee_of(self.table, self.ty_of(*recv)?) else {
+            return Ok(None);
+        };
+        let Some(pointee) = self.classify_rc_ty(rc_ty) else {
+            return Ok(None);
+        };
+        let r_expr = self.expr_of(*recv)?;
+        let mut prelude = Vec::new();
+        let carrier = self.unwrap_native_rc_ref(rc_ty, r_expr, &mut prelude);
+        let cell_expr = if pointee.is_fat() {
+            jsast::member(carrier, ptr::PTR)
+        } else {
+            carrier
+        };
+        let out = match operation {
+            StandardOperation::NativeRcStrongCount => {
+                jsast::u32_wrap(jsast::member(cell_expr, RC_STRONG))
+            }
+            StandardOperation::NativeRcWeakCount => {
+                let c_id = self.bind_ident_or_temp(cell_expr, &mut prelude);
+                let implicit = jsast::cond(
+                    jsast::binary(
+                        BinOp::Gt,
+                        jsast::member(c_id.clone(), RC_STRONG),
+                        jsast::num(0),
+                    ),
+                    jsast::num(1),
+                    jsast::num(0),
+                );
+                jsast::u32_wrap(jsast::binary(
+                    BinOp::Sub,
+                    jsast::member(c_id, RC_WEAK),
+                    implicit,
+                ))
+            }
+            StandardOperation::NativeRcIsUnique => {
+                let c_id = self.bind_ident_or_temp(cell_expr, &mut prelude);
+                jsast::binary(
+                    BinOp::And,
+                    jsast::binary(
+                        BinOp::StrictEq,
+                        jsast::member(c_id.clone(), RC_STRONG),
+                        jsast::num(1),
+                    ),
+                    jsast::binary(BinOp::StrictEq, jsast::member(c_id, RC_WEAK), jsast::num(1)),
+                )
+            }
+            _ => unreachable!("guarded by caller"),
+        };
+        Ok(Some(Lowered::Value(prelude, out)))
+    }
+
+    fn lower_native_rc_downgrade(&mut self, op: &Op, args: &[ValueId]) -> Res<Option<Lowered>> {
+        let [recv] = args else {
+            return Ok(None);
+        };
+        let Some(res_v) = op.result else {
+            return Ok(None);
+        };
+        let Some(rc_ty) = value::pointee_of(self.table, self.ty_of(*recv)?) else {
+            return Ok(None);
+        };
+        let weak_ty = self.ty_of(res_v)?;
+        let Some(pointee) = self.classify_rc_ty(rc_ty) else {
+            return Ok(None);
+        };
+        if !self.heap().is_native_weak_ty(self.table, weak_ty) {
+            return Ok(None);
+        }
+        let r_expr = self.expr_of(*recv)?;
+        let mut prelude = Vec::new();
+        let carrier = self.unwrap_native_rc_ref(rc_ty, r_expr, &mut prelude);
+        let (b_r, r_id) = self.temp(carrier);
+        prelude.push(b_r);
+        let cell = if pointee.is_fat() {
+            jsast::member(r_id.clone(), ptr::PTR)
+        } else {
+            r_id.clone()
+        };
+        prelude.push(jsast::expr_stmt(native_rc_cell_inc_weak(cell)));
+        Ok(Some(Lowered::Value(
+            prelude,
+            self.wrap_native_rc_val(weak_ty, r_id),
+        )))
+    }
+
+    fn lower_native_rc_detach_weak(&mut self, args: &[ValueId]) -> Res<Option<Lowered>> {
+        let [recv] = args else {
+            return Ok(None);
+        };
+        let Some(rc_ty) = value::pointee_of(self.table, self.ty_of(*recv)?) else {
+            return Ok(None);
+        };
+        let Some(pointee) = self.classify_rc_ty(rc_ty) else {
+            return Ok(None);
+        };
+        let r_expr = self.expr_of(*recv)?;
+        let mut stmts = Vec::new();
+        let r_ref = self.bind_ident_or_temp(r_expr, &mut stmts);
+        let (b_old, old_id) = self.temp(self.unwrap_native_rc_ref_bound(rc_ty, &r_ref));
+        stmts.push(b_old);
+        let old_cell = if pointee.is_fat() {
+            let (b_c, c_id) = self.temp(jsast::member(old_id.clone(), ptr::PTR));
+            stmts.push(b_c);
+            c_id
+        } else {
+            old_id.clone()
+        };
+        let (b_fresh, fresh_id) = self.temp(rc_cell_literal(
+            1.0,
+            1.0,
+            jsast::member(old_cell.clone(), RC_VAL),
+        ));
+        stmts.push(b_fresh);
+        stmts.push(jsast::assign_stmt(
+            jsast::AssignTarget::member(old_cell.clone(), RC_STRONG),
+            jsast::num(0),
+        ));
+        stmts.push(jsast::assign_stmt(
+            jsast::AssignTarget::member(old_cell.clone(), RC_VAL),
+            jsast::undefined(),
+        ));
+        stmts.push(jsast::expr_stmt(native_rc_cell_dec_weak(old_cell)));
+        let new_carrier = if pointee.is_fat() {
+            ptr::fat_dyn(fresh_id, jsast::member(old_id, ptr::META))
+        } else {
+            fresh_id
+        };
+        stmts.push(self.write_native_rc_ref_bound(rc_ty, &r_ref, new_carrier));
+        Ok(Some(Lowered::Done(stmts)))
+    }
+
+    fn lower_native_rc_try_take(&mut self, op: &Op, args: &[ValueId]) -> Res<Option<Lowered>> {
+        let [rc_arg] = args else {
+            return Ok(None);
+        };
+        let Some(res_v) = op.result else {
+            return Ok(None);
+        };
+        let rc_ty = self.ty_of(*rc_arg)?;
+        let res_ty = self.ty_of(res_v)?;
+        let Some(NativeRcPointee::Sized { zst, .. }) = self.classify_rc_ty(rc_ty) else {
+            return Ok(None);
+        };
+        let raw_rc = self.expr_of(*rc_arg)?;
+        let mut prelude = Vec::new();
+        let (c_id, whole_rc) = self.unwrap_native_rc_val(rc_ty, raw_rc, &mut prelude);
+        let out_name = self.alloc_temp();
+        let out_id = jsast::id(out_name.clone());
+        prelude.push(jsast::let_uninit(out_name.clone()));
+
+        let mut ok_stmts = Vec::new();
+        let val_expr = if zst {
+            jsast::undefined()
+        } else {
+            let (b_v, v_id) = self.temp(jsast::member(c_id.clone(), RC_VAL));
+            ok_stmts.push(b_v);
+            v_id
+        };
+        let Some(ok_wrapped) = self.build_native_rc_enum_variant(res_ty, "Ok", Some(val_expr))
+        else {
+            return Err(decline(
+                OpClass::Call,
+                "NativeRcTryTake could not encode Result::Ok variant",
+            ));
+        };
+        let Some(err_wrapped) = self.build_native_rc_enum_variant(res_ty, "Err", Some(whole_rc))
+        else {
+            return Err(decline(
+                OpClass::Call,
+                "NativeRcTryTake could not encode Result::Err variant",
+            ));
+        };
+        ok_stmts.push(jsast::assign_stmt(
+            jsast::AssignTarget::member(c_id.clone(), RC_STRONG),
+            jsast::num(0),
+        ));
+        ok_stmts.push(jsast::assign_stmt(
+            jsast::AssignTarget::member(c_id.clone(), RC_VAL),
+            jsast::undefined(),
+        ));
+        ok_stmts.push(jsast::expr_stmt(native_rc_cell_dec_weak(c_id.clone())));
+        ok_stmts.push(jsast::assign_stmt(
+            jsast::AssignTarget::ident(out_name.clone()),
+            ok_wrapped,
+        ));
+        prelude.push(jsast::if_else(
+            jsast::binary(
+                BinOp::StrictEq,
+                jsast::member(c_id, RC_STRONG),
+                jsast::num(1),
+            ),
+            ok_stmts,
+            vec![jsast::assign_stmt(
+                jsast::AssignTarget::ident(out_name),
+                err_wrapped,
+            )],
+        ));
+        Ok(Some(Lowered::Value(prelude, out_id)))
+    }
+
+    fn lower_native_rc_from_vec(&mut self, op: &Op, args: &[ValueId]) -> Res<Option<Lowered>> {
+        let [v_arg] = args else {
+            return Ok(None);
+        };
+        let Some(res_v) = op.result else {
+            return Ok(None);
+        };
+        let vec_ty = self.ty_of(*v_arg)?;
+        let rc_ty = self.ty_of(res_v)?;
+        let Some(NativeRcPointee::Slice {
+            elem_zst,
+            elem_ta,
+            elem_utf16_str,
+            ..
+        }) = self.classify_rc_ty(rc_ty)
+        else {
+            return Ok(None);
+        };
+        if !self.heap().is_native_vec_ty(self.table, vec_ty)
+            || self.soa_vec_layout(vec_ty).is_some()
+        {
+            return Err(decline(
+                OpClass::Call,
+                "NativeRcFromVec requires a non-SoA NativeVec source",
+            ));
+        }
+        let is_bare = self.is_bare_arr_vec(vec_ty);
+        let v_expr = self.expr_of(*v_arg)?;
+        let mut prelude = Vec::new();
+        let v_ref = self.bind_ident_or_temp(v_expr, &mut prelude);
+        let len_prop = if is_bare { "length" } else { "len" };
+        let (b_l, l_id) = self.temp(jsast::member(v_ref.clone(), len_prop));
+        prelude.push(b_l);
+        let buf = if elem_utf16_str {
+            jsast::member(v_ref, "buf")
+        } else if elem_zst {
+            jsast::array(Vec::new())
+        } else {
+            let raw_buf = if is_bare {
+                v_ref
+            } else {
+                jsast::member(v_ref, "buf")
+            };
+            jsast::cond(
+                jsast::binary(BinOp::StrictEq, l_id.clone(), jsast::num(0)),
+                empty_slice_buf_expr(elem_ta),
+                raw_buf,
+            )
+        };
+        let fat = ptr::fat_dyn(rc_cell_literal(1.0, 1.0, buf), l_id);
+        Ok(Some(Lowered::Value(
+            prelude,
+            self.wrap_native_rc_val(rc_ty, fat),
+        )))
+    }
+
+    fn lower_native_rc_from_slice_copy(
+        &mut self,
+        op: &Op,
+        args: &[ValueId],
+    ) -> Res<Option<Lowered>> {
+        let [s_arg] = args else {
+            return Ok(None);
+        };
+        let Some(res_v) = op.result else {
+            return Ok(None);
+        };
+        let rc_ty = self.ty_of(res_v)?;
+        let Some(NativeRcPointee::Slice {
+            elem_ty,
+            elem_zst,
+            elem_indirect,
+            elem_ta,
+            elem_utf16_str,
+        }) = self.classify_rc_ty(rc_ty)
+        else {
+            return Ok(None);
+        };
+        let mut prelude = Vec::new();
+        if elem_utf16_str {
+            let s_expr = self.expr_of(*s_arg)?;
+            let s_ref = self.bind_ident_or_temp(s_expr, &mut prelude);
+            let fat = ptr::fat_dyn(
+                rc_cell_literal(1.0, 1.0, s_ref.clone()),
+                jsast::member(s_ref, "length"),
+            );
+            return Ok(Some(Lowered::Value(
+                prelude,
+                self.wrap_native_rc_val(rc_ty, fat),
+            )));
+        }
+        let s_expr = self.materialize_slice_arg(*s_arg)?;
+        if elem_zst {
+            let fat = ptr::fat_dyn(
+                rc_cell_literal(1.0, 1.0, jsast::array(Vec::new())),
+                ptr::slot_len(s_expr),
+            );
+            return Ok(Some(Lowered::Value(
+                prelude,
+                self.wrap_native_rc_val(rc_ty, fat),
+            )));
+        }
+        let s_ref = self.bind_ident_or_temp(s_expr, &mut prelude);
+        let elem_needs_clone = elem_indirect
+            || self.table.needs_clone(elem_ty)
+            || self.table.needs_clone(self.table.peeled(elem_ty));
+        let clone_ty = elem_needs_clone.then_some(elem_ty);
+        let (copy_stmts, dst_id, l_id) =
+            self.build_slice_copy_to_fresh_buf(s_ref, elem_ta, clone_ty);
+        prelude.extend(copy_stmts);
+        let fat = ptr::fat_dyn(rc_cell_literal(1.0, 1.0, dst_id), l_id);
+        Ok(Some(Lowered::Value(
+            prelude,
+            self.wrap_native_rc_val(rc_ty, fat),
+        )))
+    }
+
+    fn lower_native_rc_from_str(&mut self, op: &Op, args: &[ValueId]) -> Res<Option<Lowered>> {
+        let [s_arg] = args else {
+            return Ok(None);
+        };
+        let Some(res_v) = op.result else {
+            return Ok(None);
+        };
+        let rc_ty = self.ty_of(res_v)?;
+        let Some(NativeRcPointee::Str) = self.classify_rc_ty(rc_ty) else {
+            return Ok(None);
+        };
+        let mut prelude = Vec::new();
+        let fat = if self.is_fat_str() {
+            let s_expr = self.materialize_slice_arg(*s_arg)?;
+            let s_ref = self.bind_ident_or_temp(s_expr, &mut prelude);
+            let (copy_stmts, dst_id, l_id) =
+                self.build_slice_copy_to_fresh_buf(s_ref, Some(TypedArrayKind::U8), None);
+            prelude.extend(copy_stmts);
+            ptr::fat_dyn(rc_cell_literal(1.0, 1.0, dst_id), l_id)
+        } else {
+            let s_expr = self.expr_of(*s_arg)?;
+            let s_id = self.bind_ident_or_temp(s_expr, &mut prelude);
+            let len_expr = self.str_len(s_id.clone());
+            ptr::fat_dyn(rc_cell_literal(1.0, 1.0, s_id), len_expr)
+        };
+        Ok(Some(Lowered::Value(
+            prelude,
+            self.wrap_native_rc_val(rc_ty, fat),
+        )))
+    }
+
+    fn lower_native_rc_from_string(&mut self, op: &Op, args: &[ValueId]) -> Res<Option<Lowered>> {
+        let [s_arg] = args else {
+            return Ok(None);
+        };
+        let Some(res_v) = op.result else {
+            return Ok(None);
+        };
+        let rc_ty = self.ty_of(res_v)?;
+        let Some(NativeRcPointee::Str) = self.classify_rc_ty(rc_ty) else {
+            return Ok(None);
+        };
+        if !self.heap().native_string_enabled() {
+            return Err(decline(
+                OpClass::Call,
+                "NativeRcFromString requires NativeString",
+            ));
+        }
+        let raw = self.expr_of(*s_arg)?;
+        let mut prelude = Vec::new();
+        let s_field = jsast::member(raw, "s");
+        let fat = if self.is_fat_str() {
+            let (b_sl, sl_id) = self.temp(self.str_to_bytes_mut(s_field));
+            prelude.push(b_sl);
+            ptr::fat_dyn(
+                rc_cell_literal(1.0, 1.0, ptr::slot_buf(sl_id.clone())),
+                ptr::slot_len(sl_id),
+            )
+        } else {
+            let s_id = self.bind_ident_or_temp(s_field, &mut prelude);
+            let len_expr = self.str_len(s_id.clone());
+            ptr::fat_dyn(rc_cell_literal(1.0, 1.0, s_id), len_expr)
+        };
+        Ok(Some(Lowered::Value(
+            prelude,
+            self.wrap_native_rc_val(rc_ty, fat),
+        )))
+    }
+
+    fn lower_native_rc_as_ptr_or_into_raw(
+        &mut self,
+        args: &[ValueId],
+        by_value: bool,
+    ) -> Res<Option<Lowered>> {
+        let [arg0] = args else {
+            return Ok(None);
+        };
+        let rc_ty = if by_value {
+            self.ty_of(*arg0)?
+        } else {
+            let Some(pt) = value::pointee_of(self.table, self.ty_of(*arg0)?) else {
+                return Ok(None);
+            };
+            pt
+        };
+        let Some(pointee) = self.classify_rc_ty(rc_ty) else {
+            return Ok(None);
+        };
+        let raw_expr = self.expr_of(*arg0)?;
+        let mut prelude = Vec::new();
+        let carrier = if by_value {
+            self.unwrap_native_rc_val(rc_ty, raw_expr, &mut prelude).0
+        } else {
+            self.unwrap_native_rc_ref(rc_ty, raw_expr, &mut prelude)
+        };
+        let out = self.emit_live_cell_to_raw_ptr(pointee, carrier, &mut prelude)?;
+        Ok(Some(Lowered::Value(prelude, out)))
+    }
+
+    fn emit_live_cell_to_raw_ptr(
+        &mut self,
+        pointee: NativeRcPointee,
+        carrier: Expr,
+        prelude: &mut Vec<Stmt>,
+    ) -> Res<Expr> {
+        match pointee {
+            NativeRcPointee::Sized {
+                indirect: false, ..
+            } => Ok(ptr::slot(carrier, jsast::string(RC_VAL))),
+            NativeRcPointee::Sized { indirect: true, .. } => {
+                let c_id = self.bind_ident_or_temp(carrier, prelude);
+                let (b_v, v_id) = self.temp(jsast::member(c_id.clone(), RC_VAL));
+                prelude.push(b_v);
+                let map_id = self.bind_rc_raw_map(prelude);
+                prelude.push(jsast::expr_stmt(jsast::method_call(
+                    map_id,
+                    "set",
+                    vec![v_id.clone(), c_id],
+                )));
+                Ok(v_id)
+            }
+            NativeRcPointee::Slice {
+                elem_utf16_str: true,
+                ..
+            } => Err(decline(
+                OpClass::Call,
+                "raw pointer conversion on Utf16Str Rc<[u16]> is unsupported",
+            )),
+            NativeRcPointee::Slice {
+                elem_utf16_str: false,
+                ..
+            } => {
+                let r_id = self.bind_ident_or_temp(carrier, prelude);
+                let (b_c, c_id) = self.temp(jsast::member(r_id.clone(), ptr::PTR));
+                let (b_b, b_id) = self.temp(jsast::member(c_id.clone(), RC_VAL));
+                prelude.push(b_c);
+                prelude.push(b_b);
+                let map_id = self.bind_rc_raw_map(prelude);
+                prelude.push(jsast::expr_stmt(jsast::method_call(
+                    map_id,
+                    "set",
+                    vec![b_id.clone(), c_id],
+                )));
+                Ok(ptr::fat_slice(
+                    b_id,
+                    jsast::num(0),
+                    jsast::member(r_id, ptr::META),
+                ))
+            }
+            NativeRcPointee::Str => {
+                let r_id = self.bind_ident_or_temp(carrier, prelude);
+                let (b_c, c_id) = self.temp(jsast::member(r_id.clone(), ptr::PTR));
+                prelude.push(b_c);
+                if !self.is_fat_str() {
+                    prelude.push(ensure_str_cell_u8_buf_stmts(&c_id, self.is_host_utf16()));
+                }
+                let (b_b, b_id) = self.temp(jsast::member(c_id.clone(), RC_VAL));
+                prelude.push(b_b);
+                let map_id = self.bind_rc_raw_map(prelude);
+                prelude.push(jsast::expr_stmt(jsast::method_call(
+                    map_id,
+                    "set",
+                    vec![b_id.clone(), c_id],
+                )));
+                Ok(ptr::fat_slice(
+                    b_id,
+                    jsast::num(0),
+                    jsast::member(r_id, ptr::META),
+                ))
+            }
+            NativeRcPointee::Dyn => {
+                let r_id = self.bind_ident_or_temp(carrier, prelude);
+                let (b_c, c_id) = self.temp(jsast::member(r_id.clone(), ptr::PTR));
+                let (b_m, m_id) = self.temp(jsast::member(r_id, ptr::META));
+                prelude.push(b_c);
+                prelude.push(b_m);
+                let data_name = self.alloc_temp();
+                let data_id = jsast::id(data_name.clone());
+                prelude.push(jsast::let_uninit(data_name.clone()));
+                let (b_v, v_id) = self.temp(jsast::member(c_id.clone(), RC_VAL));
+                let mut ind_stmts = vec![b_v];
+                let map_id = self.bind_rc_raw_map(&mut ind_stmts);
+                ind_stmts.push(jsast::expr_stmt(jsast::method_call(
+                    map_id,
+                    "set",
+                    vec![v_id.clone(), c_id.clone()],
+                )));
+                ind_stmts.push(jsast::assign_stmt(
+                    jsast::AssignTarget::ident(data_name.clone()),
+                    v_id,
+                ));
+                prelude.push(jsast::if_else(
+                    jsast::member(m_id.clone(), VTABLE_DIRECT_FLAG),
+                    vec![jsast::assign_stmt(
+                        jsast::AssignTarget::ident(data_name),
+                        ptr::slot(c_id, jsast::string(RC_VAL)),
+                    )],
+                    ind_stmts,
+                ));
+                Ok(ptr::fat_dyn(data_id, m_id))
+            }
+        }
+    }
+
+    fn recover_live_rc_from_raw(
+        &mut self,
+        pointee: NativeRcPointee,
+        ptr_expr: Expr,
+        abort_msg: &str,
+        prelude: &mut Vec<Stmt>,
+    ) -> Res<(Expr, Expr)> {
+        let p_id = self.bind_ident_or_temp(ptr_expr, prelude);
+        let (c_id, carrier) = match pointee {
+            NativeRcPointee::Sized {
+                indirect: false, ..
+            } => {
+                let (b_c, c_id) = self.temp(ptr::slot_buf(p_id));
+                prelude.push(b_c);
+                (c_id.clone(), c_id)
+            }
+            NativeRcPointee::Sized { indirect: true, .. } => {
+                let map_id = self.bind_rc_raw_map(prelude);
+                let (b_c, c_id) = self.temp(jsast::method_call(map_id, "get", vec![p_id]));
+                prelude.push(b_c);
+                (c_id.clone(), c_id)
+            }
+            NativeRcPointee::Slice {
+                elem_utf16_str: true,
+                ..
+            } => {
+                return Err(decline(
+                    OpClass::Call,
+                    "raw pointer recovery on Utf16Str Rc<[u16]> is unsupported",
+                ));
+            }
+            NativeRcPointee::Slice {
+                elem_utf16_str: false,
+                ..
+            }
+            | NativeRcPointee::Str => {
+                let map_id = self.bind_rc_raw_map(prelude);
+                let (b_c, c_id) = self.temp(jsast::method_call(
+                    map_id,
+                    "get",
+                    vec![ptr::slot_buf(p_id.clone())],
+                ));
+                prelude.push(b_c);
+                let carrier = ptr::fat_dyn(c_id.clone(), ptr::slot_len(p_id));
+                (c_id, carrier)
+            }
+            NativeRcPointee::Dyn => {
+                let (b_m, m_id) = self.temp(jsast::member(p_id.clone(), ptr::META));
+                prelude.push(b_m);
+                let c_name = self.alloc_temp();
+                let c_id = jsast::id(c_name.clone());
+                prelude.push(jsast::let_uninit(c_name.clone()));
+                let mut ind_stmts = Vec::new();
+                let map_id = self.bind_rc_raw_map(&mut ind_stmts);
+                ind_stmts.push(jsast::assign_stmt(
+                    jsast::AssignTarget::ident(c_name.clone()),
+                    jsast::method_call(map_id, "get", vec![jsast::member(p_id.clone(), ptr::PTR)]),
+                ));
+                prelude.push(jsast::if_else(
+                    jsast::member(m_id.clone(), VTABLE_DIRECT_FLAG),
+                    vec![jsast::assign_stmt(
+                        jsast::AssignTarget::ident(c_name),
+                        ptr::slot_buf(jsast::member(p_id, ptr::PTR)),
+                    )],
+                    ind_stmts,
+                ));
+                let carrier = ptr::fat_dyn(c_id.clone(), m_id);
+                (c_id, carrier)
+            }
+        };
+        prelude.push(jsast::if_(
+            jsast::not(c_id.clone()),
+            vec![jsast::expr_stmt(call_rt(
+                ShimHelper::JsAbort,
+                vec![jsast::string(abort_msg)],
+            ))],
+        ));
+        Ok((c_id, carrier))
+    }
+
+    fn lower_native_rc_downcast_unchecked(
+        &mut self,
+        op: &Op,
+        args: &[ValueId],
+    ) -> Res<Option<Lowered>> {
+        let [rc_v] = args else {
+            return Ok(None);
+        };
+        let Some(res_v) = op.result else {
+            return Ok(None);
+        };
+        let src_ty = self.ty_of(*rc_v)?;
+        let res_ty = self.ty_of(res_v)?;
+        let Some(NativeRcPointee::Dyn) = self.classify_rc_ty(src_ty) else {
+            return Ok(None);
+        };
+        let Some(NativeRcPointee::Sized { .. }) = self.classify_rc_ty(res_ty) else {
+            return Ok(None);
+        };
+        let src_expr = self.expr_of(*rc_v)?;
+        let mut prelude = Vec::new();
+        let (carrier, _) = self.unwrap_native_rc_val(src_ty, src_expr, &mut prelude);
+        let cell = jsast::member(carrier, ptr::PTR);
+        Ok(Some(Lowered::Value(
+            prelude,
+            self.wrap_native_rc_val(res_ty, cell),
+        )))
+    }
+
+    fn lower_native_rc_from_raw(&mut self, op: &Op, args: &[ValueId]) -> Res<Option<Lowered>> {
+        let [ptr_v] = args else {
+            return Ok(None);
+        };
+        let Some(res_v) = op.result else {
+            return Ok(None);
+        };
+        let rc_ty = self.ty_of(res_v)?;
+        let Some(pointee) = self.classify_rc_ty(rc_ty) else {
+            return Ok(None);
+        };
+        let ptr_expr = self.expr_of(*ptr_v)?;
+        let mut prelude = Vec::new();
+        let (_c_id, carrier) = self.recover_live_rc_from_raw(
+            pointee,
+            ptr_expr,
+            "Rc::from_raw: invalid raw pointer",
+            &mut prelude,
+        )?;
+        Ok(Some(Lowered::Value(
+            prelude,
+            self.wrap_native_rc_val(rc_ty, carrier),
+        )))
+    }
+
+    fn lower_native_rc_raw_count(&mut self, args: &[ValueId], inc: bool) -> Res<Option<Lowered>> {
+        let [ptr_v] = args else {
+            return Ok(None);
+        };
+        let Some(pointee_ty) = value::pointee_of(self.table, self.ty_of(*ptr_v)?) else {
+            return Ok(None);
+        };
+        if is_rc_cell_committed_for_pointee(self.table, self.plans, pointee_ty) {
+            return Ok(None);
+        }
+        // Fail closed when any global `Rc<T>` / `Arc<T>` for `pointee_ty` in this `TypeTable`
+        // was disqualified from `NativeRc` (e.g. layout-escape audit).
+        let peeled_pt = self.table.peeled(pointee_ty);
+        for desc in self.table.iter() {
+            if matches!(
+                desc.candidate(),
+                RepresentationCandidate::Rc | RepresentationCandidate::Arc
+            ) {
+                if let TypeKind::Adt { args, .. } = &desc.kind {
+                    if let Some(&arg0) = args.first() {
+                        if (arg0 == pointee_ty || self.table.peeled(arg0) == peeled_pt)
+                            && !self.heap().is_native_rc_ty(self.table, desc.id)
+                        {
+                            return Ok(None);
+                        }
+                    }
+                }
+            }
+        }
+        let Some(pointee) = classify_native_rc_pointee(
+            self.table,
+            self.interns,
+            self.utf16_str_enabled(),
+            pointee_ty,
+        ) else {
+            return Ok(None);
+        };
+        if self.is_fat_str() && matches!(pointee, NativeRcPointee::Str) {
+            return Ok(None);
+        }
+        let ptr_expr = self.expr_of(*ptr_v)?;
+        let mut stmts = Vec::new();
+        let abort_msg = if inc {
+            "Rc::increment_strong_count: invalid raw pointer"
+        } else {
+            "Rc::decrement_strong_count: invalid raw pointer"
+        };
+        let (c_id, carrier) =
+            self.recover_live_rc_from_raw(pointee, ptr_expr, abort_msg, &mut stmts)?;
+        if inc {
+            stmts.push(jsast::expr_stmt(native_rc_cell_inc_strong(c_id)));
+            return Ok(Some(Lowered::Done(stmts)));
+        }
+        let r_id = if pointee.is_fat() {
+            let (b_r, r_id) = self.temp(carrier);
+            stmts.push(b_r);
+            r_id
+        } else {
+            c_id.clone()
+        };
+        let table = self.table;
+        let plans = self.plans;
+        let Some(drop_stmts) =
+            build_native_rc_drop_stmts(table, plans, pointee, &r_id, &c_id, &mut || {
+                self.alloc_temp()
+            })
+        else {
+            return Err(decline(
+                OpClass::Call,
+                "NativeRcDecStrong requires pointee drop glue in WholeProgramPlans::drop_glue",
+            ));
+        };
+        stmts.extend(drop_stmts);
+        Ok(Some(Lowered::Done(stmts)))
+    }
+
+    fn lower_native_rc_new_cyclic_alloc(
+        &mut self,
+        op: &Op,
+        args: &[ValueId],
+    ) -> Res<Option<Lowered>> {
+        if !args.is_empty() {
+            return Ok(None);
+        }
+        let Some(res_v) = op.result else {
+            return Ok(None);
+        };
+        let weak_ty = self.ty_of(res_v)?;
+        let Some(NativeRcPointee::Sized { .. }) = self.classify_weak_ty(weak_ty) else {
+            return Ok(None);
+        };
+        // Exact upstream accounting (`0028-native-rc.patch`): `strong = 0`, `weak = 1`.
+        // If `data_fn` panics, `Weak::drop` decrements `$wc` from 1 to 0; on success,
+        // `new_cyclic_init` converts this implicit weak ref into the strong-held weak count.
+        let cell = rc_cell_literal(0.0, 1.0, jsast::undefined());
+        Ok(Some(Lowered::value(self.wrap_native_rc_val(weak_ty, cell))))
+    }
+
+    fn lower_native_rc_new_cyclic_init(
+        &mut self,
+        op: &Op,
+        args: &[ValueId],
+    ) -> Res<Option<Lowered>> {
+        let [weak_v, val_v] = args else {
+            return Ok(None);
+        };
+        let Some(res_v) = op.result else {
+            return Ok(None);
+        };
+        let weak_ty = self.ty_of(*weak_v)?;
+        let rc_ty = self.ty_of(res_v)?;
+        if !self.heap().is_native_weak_ty(self.table, weak_ty) {
+            return Ok(None);
+        }
+        let Some(NativeRcPointee::Sized { zst, .. }) = self.classify_rc_ty(rc_ty) else {
+            return Ok(None);
+        };
+        let weak_expr = self.expr_of(*weak_v)?;
+        let val_expr = self.expr_of(*val_v)?;
+        let mut prelude = Vec::new();
+        let (c_id, _) = self.unwrap_native_rc_val(weak_ty, weak_expr, &mut prelude);
+        let stored = if zst {
+            if !jsast::is_droppable(&val_expr) {
+                prelude.push(jsast::expr_stmt(val_expr));
+            }
+            jsast::undefined()
+        } else {
+            val_expr
+        };
+        prelude.push(jsast::assign_stmt(
+            jsast::AssignTarget::member(c_id.clone(), RC_VAL),
+            stored,
+        ));
+        prelude.push(jsast::assign_stmt(
+            jsast::AssignTarget::member(c_id.clone(), RC_STRONG),
+            jsast::num(1),
+        ));
+        Ok(Some(Lowered::Value(
+            prelude,
+            self.wrap_native_rc_val(rc_ty, c_id),
+        )))
+    }
+
+    fn lower_native_weak_new(&mut self, op: &Op, args: &[ValueId]) -> Res<Option<Lowered>> {
+        if !args.is_empty() {
+            return Ok(None);
+        }
+        let Some(res_v) = op.result else {
+            return Ok(None);
+        };
+        let weak_ty = self.ty_of(res_v)?;
+        let Some(pointee) = self.classify_weak_ty(weak_ty) else {
+            return Ok(None);
+        };
+        let carrier = match pointee {
+            NativeRcPointee::Sized { .. } => rc_dead_cell_expr(),
+            NativeRcPointee::Slice { .. } | NativeRcPointee::Str => {
+                ptr::fat_dyn(rc_dead_cell_expr(), jsast::num(0))
+            }
+            NativeRcPointee::Dyn => {
+                return Err(decline(
+                    OpClass::Call,
+                    "NativeWeakNew on unsized dyn Trait is unsupported",
+                ));
+            }
+        };
+        Ok(Some(Lowered::value(
+            self.wrap_native_rc_val(weak_ty, carrier),
+        )))
+    }
+
+    fn lower_native_weak_clone(&mut self, args: &[ValueId]) -> Res<Option<Lowered>> {
+        let [recv] = args else {
+            return Ok(None);
+        };
+        let Some(weak_ty) = value::pointee_of(self.table, self.ty_of(*recv)?) else {
+            return Ok(None);
+        };
+        let Some(pointee) = self.classify_weak_ty(weak_ty) else {
+            return Ok(None);
+        };
+        let w_expr = self.expr_of(*recv)?;
+        let mut prelude = Vec::new();
+        let carrier = self.unwrap_native_rc_ref(weak_ty, w_expr, &mut prelude);
+        let (b_r, r_id) = self.temp(carrier);
+        prelude.push(b_r);
+        let c_id = if pointee.is_fat() {
+            let (b_c, c_id) = self.temp(jsast::member(r_id.clone(), ptr::PTR));
+            prelude.push(b_c);
+            c_id
+        } else {
+            r_id.clone()
+        };
+        prelude.push(jsast::if_(
+            jsast::binary(
+                BinOp::Gt,
+                jsast::member(c_id.clone(), RC_WEAK),
+                jsast::num(0),
+            ),
+            vec![jsast::expr_stmt(native_rc_cell_inc_weak(c_id))],
+        ));
+        Ok(Some(Lowered::Value(
+            prelude,
+            self.wrap_native_rc_val(weak_ty, r_id),
+        )))
+    }
+
+    fn lower_native_weak_drop(&mut self, args: &[ValueId]) -> Res<Option<Lowered>> {
+        let [recv] = args else {
+            return Ok(None);
+        };
+        let Some(weak_ty) = value::pointee_of(self.table, self.ty_of(*recv)?) else {
+            return Ok(None);
+        };
+        let Some(pointee) = self.classify_weak_ty(weak_ty) else {
+            return Ok(None);
+        };
+        let w_expr = self.expr_of(*recv)?;
+        let mut stmts = Vec::new();
+        let carrier = self.unwrap_native_rc_ref(weak_ty, w_expr, &mut stmts);
+        let cell_expr = if pointee.is_fat() {
+            jsast::member(carrier, ptr::PTR)
+        } else {
+            carrier
+        };
+        let c_id = self.bind_ident_or_temp(cell_expr, &mut stmts);
+        stmts.extend(emit_native_weak_drop_stmts(c_id));
+        Ok(Some(Lowered::Done(stmts)))
+    }
+
+    fn lower_native_weak_upgrade(&mut self, op: &Op, args: &[ValueId]) -> Res<Option<Lowered>> {
+        let [recv] = args else {
+            return Ok(None);
+        };
+        let Some(res_v) = op.result else {
+            return Ok(None);
+        };
+        let Some(weak_ty) = value::pointee_of(self.table, self.ty_of(*recv)?) else {
+            return Ok(None);
+        };
+        let Some(pointee) = self.classify_weak_ty(weak_ty) else {
+            return Ok(None);
+        };
+        let res_ty = self.ty_of(res_v)?;
+        let peeled_res = self.table.peeled(res_ty);
+        let variants = self.table.variants(peeled_res);
+        let Some(some_v) = variants
+            .iter()
+            .find(|v| value::variant_name(self.interns, v) == "Some")
+        else {
+            return Ok(None);
+        };
+        let Some(rc_ty) = some_v.fields.first().map(|f| f.ty) else {
+            return Ok(None);
+        };
+        if is_rc_cell_committed(self.table, self.plans, rc_ty) {
+            return Ok(None);
+        }
+        let w_expr = self.expr_of(*recv)?;
+        let mut prelude = Vec::new();
+        let carrier = self.unwrap_native_rc_ref(weak_ty, w_expr, &mut prelude);
+        let (b_r, r_id) = self.temp(carrier);
+        prelude.push(b_r);
+        let c_id = if pointee.is_fat() {
+            let (b_c, c_id) = self.temp(jsast::member(r_id.clone(), ptr::PTR));
+            prelude.push(b_c);
+            c_id
+        } else {
+            r_id.clone()
+        };
+        let wrapped_rc = self.wrap_native_rc_val(rc_ty, r_id);
+        let Some(some_expr) = self.build_native_rc_enum_variant(res_ty, "Some", Some(wrapped_rc))
+        else {
+            return Err(decline(
+                OpClass::Call,
+                "NativeWeakUpgrade could not encode Option::Some variant",
+            ));
+        };
+        let Some(none_expr) = self.build_native_rc_enum_variant(res_ty, "None", None) else {
+            return Err(decline(
+                OpClass::Call,
+                "NativeWeakUpgrade could not encode Option::None variant",
+            ));
+        };
+        let out = jsast::cond(
+            jsast::binary(
+                BinOp::Gt,
+                jsast::member(c_id.clone(), RC_STRONG),
+                jsast::num(0),
+            ),
+            jsast::seq(vec![native_rc_cell_inc_strong(c_id), some_expr]),
+            none_expr,
+        );
+        Ok(Some(Lowered::Value(prelude, out)))
+    }
+
+    fn lower_native_weak_counts(
+        &mut self,
+        operation: StandardOperation,
+        args: &[ValueId],
+    ) -> Res<Option<Lowered>> {
+        let [recv] = args else {
+            return Ok(None);
+        };
+        let Some(weak_ty) = value::pointee_of(self.table, self.ty_of(*recv)?) else {
+            return Ok(None);
+        };
+        let Some(pointee) = self.classify_weak_ty(weak_ty) else {
+            return Ok(None);
+        };
+        let w_expr = self.expr_of(*recv)?;
+        let mut prelude = Vec::new();
+        let carrier = self.unwrap_native_rc_ref(weak_ty, w_expr, &mut prelude);
+        let cell_expr = if pointee.is_fat() {
+            jsast::member(carrier, ptr::PTR)
+        } else {
+            carrier
+        };
+        let out = match operation {
+            StandardOperation::NativeWeakStrongCount => {
+                jsast::u32_wrap(jsast::member(cell_expr, RC_STRONG))
+            }
+            StandardOperation::NativeWeakWeakCount => {
+                let c_id = self.bind_ident_or_temp(cell_expr, &mut prelude);
+                // Rust stdlib semantic: `Weak::weak_count` returns 0 when `strong_count == 0`.
+                jsast::cond(
+                    jsast::binary(
+                        BinOp::Gt,
+                        jsast::member(c_id.clone(), RC_STRONG),
+                        jsast::num(0),
+                    ),
+                    jsast::u32_wrap(jsast::binary(
+                        BinOp::Sub,
+                        jsast::member(c_id, RC_WEAK),
+                        jsast::num(1),
+                    )),
+                    jsast::num(0),
+                )
+            }
+            _ => unreachable!("guarded by caller"),
+        };
+        Ok(Some(Lowered::Value(prelude, out)))
+    }
+
+    fn lower_native_weak_ptr_eq(&mut self, args: &[ValueId]) -> Res<Option<Lowered>> {
+        let [a_arg, b_arg] = args else {
+            return Ok(None);
+        };
+        let Some(weak_ty) = value::pointee_of(self.table, self.ty_of(*a_arg)?) else {
+            return Ok(None);
+        };
+        let Some(pointee) = self.classify_weak_ty(weak_ty) else {
+            return Ok(None);
+        };
+        let a_expr = self.expr_of(*a_arg)?;
+        let b_expr = self.expr_of(*b_arg)?;
+        let mut prelude = Vec::new();
+        let a_car = self.unwrap_native_rc_ref(weak_ty, a_expr, &mut prelude);
+        let b_car = self.unwrap_native_rc_ref(weak_ty, b_expr, &mut prelude);
+        let eq = if pointee.is_fat() {
+            jsast::binary(
+                BinOp::StrictEq,
+                jsast::member(a_car, ptr::PTR),
+                jsast::member(b_car, ptr::PTR),
+            )
+        } else {
+            jsast::binary(BinOp::StrictEq, a_car, b_car)
+        };
+        Ok(Some(Lowered::Value(prelude, eq)))
+    }
+
+    fn lower_native_weak_as_ptr_or_into_raw(
+        &mut self,
+        args: &[ValueId],
+        by_value: bool,
+    ) -> Res<Option<Lowered>> {
+        let [arg0] = args else {
+            return Ok(None);
+        };
+        let weak_ty = if by_value {
+            self.ty_of(*arg0)?
+        } else {
+            let Some(pt) = value::pointee_of(self.table, self.ty_of(*arg0)?) else {
+                return Ok(None);
+            };
+            pt
+        };
+        let Some(pointee) = self.classify_weak_ty(weak_ty) else {
+            return Ok(None);
+        };
+        let raw_expr = self.expr_of(*arg0)?;
+        let mut prelude = Vec::new();
+        let carrier = if by_value {
+            self.unwrap_native_rc_val(weak_ty, raw_expr, &mut prelude).0
+        } else {
+            self.unwrap_native_rc_ref(weak_ty, raw_expr, &mut prelude)
+        };
+        let out = self.emit_weak_cell_to_raw_ptr(pointee, carrier, &mut prelude)?;
+        Ok(Some(Lowered::Value(prelude, out)))
+    }
+
+    fn emit_weak_cell_to_raw_ptr(
+        &mut self,
+        pointee: NativeRcPointee,
+        carrier: Expr,
+        prelude: &mut Vec<Stmt>,
+    ) -> Res<Expr> {
+        match pointee {
+            NativeRcPointee::Sized {
+                indirect: false, ..
+            } => {
+                let c_id = self.bind_ident_or_temp(carrier, prelude);
+                Ok(jsast::cond(
+                    jsast::binary(
+                        BinOp::StrictEq,
+                        jsast::member(c_id.clone(), RC_WEAK),
+                        jsast::num(0),
+                    ),
+                    jsast::num(DANGLING_PTR_NUM),
+                    ptr::slot(c_id, jsast::string(RC_VAL)),
+                ))
+            }
+            NativeRcPointee::Sized { indirect: true, .. } => {
+                let c_id = self.bind_ident_or_temp(carrier, prelude);
+                let out_name = self.alloc_temp();
+                let out_id = jsast::id(out_name.clone());
+                prelude.push(jsast::let_uninit(out_name.clone()));
+                let mut non_dangling = Vec::new();
+                let (b_v, v_id) = self.temp(jsast::member(c_id.clone(), RC_VAL));
+                non_dangling.push(b_v);
+                let (b_k, k_id) = self.temp(jsast::cond(
+                    jsast::binary(BinOp::StrictNe, v_id.clone(), jsast::undefined()),
+                    v_id,
+                    jsast::binary(
+                        BinOp::Or,
+                        jsast::member(c_id.clone(), RC_RAW_SENTINEL),
+                        jsast::assign(
+                            jsast::AssignTarget::member(c_id.clone(), RC_RAW_SENTINEL),
+                            jsast::object_of(Vec::new()),
+                        ),
+                    ),
+                ));
+                non_dangling.push(b_k);
+                let map_id = self.bind_rc_raw_map(&mut non_dangling);
+                non_dangling.push(jsast::expr_stmt(jsast::method_call(
+                    map_id,
+                    "set",
+                    vec![k_id.clone(), c_id.clone()],
+                )));
+                non_dangling.push(jsast::assign_stmt(
+                    jsast::AssignTarget::ident(out_name.clone()),
+                    k_id,
+                ));
+                prelude.push(jsast::if_else(
+                    jsast::binary(BinOp::StrictEq, jsast::member(c_id, RC_WEAK), jsast::num(0)),
+                    vec![jsast::assign_stmt(
+                        jsast::AssignTarget::ident(out_name),
+                        jsast::num(DANGLING_PTR_NUM),
+                    )],
+                    non_dangling,
+                ));
+                Ok(out_id)
+            }
+            NativeRcPointee::Slice {
+                elem_utf16_str: true,
+                ..
+            } => Err(decline(
+                OpClass::Call,
+                "raw pointer conversion on Utf16Str Weak<[u16]> is unsupported",
+            )),
+            NativeRcPointee::Slice {
+                elem_utf16_str: false,
+                ..
+            }
+            | NativeRcPointee::Str => {
+                let is_str = matches!(pointee, NativeRcPointee::Str);
+                let r_id = self.bind_ident_or_temp(carrier, prelude);
+                let (b_c, c_id) = self.temp(jsast::member(r_id.clone(), ptr::PTR));
+                prelude.push(b_c);
+                let buf_name = self.alloc_temp();
+                let buf_id = jsast::id(buf_name.clone());
+                prelude.push(jsast::let_uninit(buf_name.clone()));
+                let mut non_dangling = Vec::new();
+                if is_str && !self.is_fat_str() {
+                    non_dangling.push(ensure_str_cell_u8_buf_stmts(&c_id, self.is_host_utf16()));
+                }
+                let sentinel_init = if is_str {
+                    jsast::new(jsast::id("Uint8Array"), vec![jsast::num(0)])
+                } else {
+                    jsast::array(Vec::new())
+                };
+                let (b_v, v_id) = self.temp(jsast::member(c_id.clone(), RC_VAL));
+                non_dangling.push(b_v);
+                let (b_k, k_id) = self.temp(jsast::cond(
+                    jsast::binary(BinOp::StrictNe, v_id.clone(), jsast::undefined()),
+                    v_id,
+                    jsast::binary(
+                        BinOp::Or,
+                        jsast::member(c_id.clone(), RC_RAW_SENTINEL),
+                        jsast::assign(
+                            jsast::AssignTarget::member(c_id.clone(), RC_RAW_SENTINEL),
+                            sentinel_init,
+                        ),
+                    ),
+                ));
+                non_dangling.push(b_k);
+                let map_id = self.bind_rc_raw_map(&mut non_dangling);
+                non_dangling.push(jsast::expr_stmt(jsast::method_call(
+                    map_id,
+                    "set",
+                    vec![k_id.clone(), c_id.clone()],
+                )));
+                non_dangling.push(jsast::assign_stmt(
+                    jsast::AssignTarget::ident(buf_name.clone()),
+                    k_id,
+                ));
+                prelude.push(jsast::if_else(
+                    jsast::binary(BinOp::StrictEq, jsast::member(c_id, RC_WEAK), jsast::num(0)),
+                    vec![jsast::assign_stmt(
+                        jsast::AssignTarget::ident(buf_name),
+                        jsast::num(DANGLING_PTR_NUM),
+                    )],
+                    non_dangling,
+                ));
+                Ok(ptr::fat_slice(
+                    buf_id,
+                    jsast::num(0),
+                    jsast::member(r_id, ptr::META),
+                ))
+            }
+            NativeRcPointee::Dyn => {
+                let r_id = self.bind_ident_or_temp(carrier, prelude);
+                let (b_c, c_id) = self.temp(jsast::member(r_id.clone(), ptr::PTR));
+                let (b_m, m_id) = self.temp(jsast::member(r_id, ptr::META));
+                prelude.push(b_c);
+                prelude.push(b_m);
+                let data_name = self.alloc_temp();
+                let data_id = jsast::id(data_name.clone());
+                prelude.push(jsast::let_uninit(data_name.clone()));
+                let (b_v, v_id) = self.temp(jsast::member(c_id.clone(), RC_VAL));
+                let (b_k, k_id) = self.temp(jsast::cond(
+                    jsast::binary(BinOp::StrictNe, v_id.clone(), jsast::undefined()),
+                    v_id,
+                    jsast::binary(
+                        BinOp::Or,
+                        jsast::member(c_id.clone(), RC_RAW_SENTINEL),
+                        jsast::assign(
+                            jsast::AssignTarget::member(c_id.clone(), RC_RAW_SENTINEL),
+                            jsast::object_of(Vec::new()),
+                        ),
+                    ),
+                ));
+                let mut ind_stmts = vec![b_v, b_k];
+                let map_id = self.bind_rc_raw_map(&mut ind_stmts);
+                ind_stmts.push(jsast::expr_stmt(jsast::method_call(
+                    map_id,
+                    "set",
+                    vec![k_id.clone(), c_id.clone()],
+                )));
+                ind_stmts.push(jsast::assign_stmt(
+                    jsast::AssignTarget::ident(data_name.clone()),
+                    k_id,
+                ));
+                prelude.push(jsast::if_else(
+                    jsast::member(m_id.clone(), VTABLE_DIRECT_FLAG),
+                    vec![jsast::assign_stmt(
+                        jsast::AssignTarget::ident(data_name),
+                        ptr::slot(c_id, jsast::string(RC_VAL)),
+                    )],
+                    ind_stmts,
+                ));
+                Ok(ptr::fat_dyn(data_id, m_id))
+            }
+        }
+    }
+
+    fn lower_native_weak_from_raw(&mut self, op: &Op, args: &[ValueId]) -> Res<Option<Lowered>> {
+        let [ptr_v] = args else {
+            return Ok(None);
+        };
+        let Some(res_v) = op.result else {
+            return Ok(None);
+        };
+        let weak_ty = self.ty_of(res_v)?;
+        let Some(pointee) = self.classify_weak_ty(weak_ty) else {
+            return Ok(None);
+        };
+        let ptr_expr = self.expr_of(*ptr_v)?;
+        let mut prelude = Vec::new();
+        let p_id = self.bind_ident_or_temp(ptr_expr, &mut prelude);
+        let c_name = self.alloc_temp();
+        let c_id = jsast::id(c_name.clone());
+        prelude.push(jsast::let_uninit(c_name.clone()));
+
+        let carrier = match pointee {
+            NativeRcPointee::Sized {
+                indirect: false, ..
+            } => {
+                prelude.push(jsast::if_else(
+                    jsast::binary(
+                        BinOp::StrictEq,
+                        jsast::unary(UnOp::TypeOf, p_id.clone()),
+                        jsast::string("number"),
+                    ),
+                    vec![jsast::assign_stmt(
+                        jsast::AssignTarget::ident(c_name.clone()),
+                        rc_dead_cell_expr(),
+                    )],
+                    vec![
+                        jsast::assign_stmt(jsast::AssignTarget::ident(c_name), ptr::slot_buf(p_id)),
+                        jsast::if_(
+                            jsast::not(c_id.clone()),
+                            vec![jsast::expr_stmt(call_rt(
+                                ShimHelper::JsAbort,
+                                vec![jsast::string("Weak::from_raw: invalid raw pointer")],
+                            ))],
+                        ),
+                    ],
+                ));
+                c_id
+            }
+            NativeRcPointee::Sized { indirect: true, .. } => {
+                let mut non_dangling = Vec::new();
+                let map_id = self.bind_rc_raw_map(&mut non_dangling);
+                non_dangling.push(jsast::assign_stmt(
+                    jsast::AssignTarget::ident(c_name.clone()),
+                    jsast::method_call(map_id, "get", vec![p_id.clone()]),
+                ));
+                non_dangling.push(jsast::if_(
+                    jsast::not(c_id.clone()),
+                    vec![jsast::expr_stmt(call_rt(
+                        ShimHelper::JsAbort,
+                        vec![jsast::string("Weak::from_raw: invalid raw pointer")],
+                    ))],
+                ));
+                prelude.push(jsast::if_else(
+                    jsast::binary(
+                        BinOp::StrictEq,
+                        jsast::unary(UnOp::TypeOf, p_id),
+                        jsast::string("number"),
+                    ),
+                    vec![jsast::assign_stmt(
+                        jsast::AssignTarget::ident(c_name),
+                        rc_dead_cell_expr(),
+                    )],
+                    non_dangling,
+                ));
+                c_id
+            }
+            NativeRcPointee::Slice {
+                elem_utf16_str: true,
+                ..
+            } => {
+                return Err(decline(
+                    OpClass::Call,
+                    "Weak::from_raw on Utf16Str Weak<[u16]> is unsupported",
+                ));
+            }
+            NativeRcPointee::Slice {
+                elem_utf16_str: false,
+                ..
+            }
+            | NativeRcPointee::Str => {
+                let (b_buf, buf_id) = self.temp(ptr::slot_buf(p_id.clone()));
+                prelude.push(b_buf);
+                let mut non_dangling = Vec::new();
+                let map_id = self.bind_rc_raw_map(&mut non_dangling);
+                non_dangling.push(jsast::assign_stmt(
+                    jsast::AssignTarget::ident(c_name.clone()),
+                    jsast::method_call(map_id, "get", vec![buf_id.clone()]),
+                ));
+                non_dangling.push(jsast::if_(
+                    jsast::not(c_id.clone()),
+                    vec![jsast::expr_stmt(call_rt(
+                        ShimHelper::JsAbort,
+                        vec![jsast::string("Weak::from_raw: invalid raw pointer")],
+                    ))],
+                ));
+                prelude.push(jsast::if_else(
+                    jsast::binary(
+                        BinOp::StrictEq,
+                        jsast::unary(UnOp::TypeOf, buf_id),
+                        jsast::string("number"),
+                    ),
+                    vec![jsast::assign_stmt(
+                        jsast::AssignTarget::ident(c_name),
+                        rc_dead_cell_expr(),
+                    )],
+                    non_dangling,
+                ));
+                ptr::fat_dyn(c_id, ptr::slot_len(p_id))
+            }
+            NativeRcPointee::Dyn => {
+                let (b_m, m_id) = self.temp(jsast::member(p_id.clone(), ptr::META));
+                prelude.push(b_m);
+                let mut ind_stmts = Vec::new();
+                let map_id = self.bind_rc_raw_map(&mut ind_stmts);
+                ind_stmts.push(jsast::assign_stmt(
+                    jsast::AssignTarget::ident(c_name.clone()),
+                    jsast::method_call(map_id, "get", vec![jsast::member(p_id.clone(), ptr::PTR)]),
+                ));
+                prelude.push(jsast::if_else(
+                    jsast::member(m_id.clone(), VTABLE_DIRECT_FLAG),
+                    vec![jsast::assign_stmt(
+                        jsast::AssignTarget::ident(c_name),
+                        ptr::slot_buf(jsast::member(p_id, ptr::PTR)),
+                    )],
+                    ind_stmts,
+                ));
+                prelude.push(jsast::if_(
+                    jsast::not(c_id.clone()),
+                    vec![jsast::expr_stmt(call_rt(
+                        ShimHelper::JsAbort,
+                        vec![jsast::string("Weak::from_raw: invalid raw pointer")],
+                    ))],
+                ));
+                ptr::fat_dyn(c_id, m_id)
+            }
+        };
+        Ok(Some(Lowered::Value(
+            prelude,
+            self.wrap_native_rc_val(weak_ty, carrier),
+        )))
+    }
+
+    /// Lowers `Rc::ptr_eq` / `Arc::ptr_eq` (`StandardOperation::RcPtrEq`) for `NativeRc` types
+    /// directly to single-instruction identity equality (`a === b` / `a.$p === b.$p`).
+    pub(super) fn try_lower_native_rc_ptr_eq(&mut self, args: &[ValueId]) -> Res<Option<Lowered>> {
+        if !self.heap().native_rc_enabled() {
+            return Ok(None);
+        }
+        let [a_arg, b_arg] = args else {
+            return Ok(None);
+        };
+        let Some(rc_ty) = value::pointee_of(self.table, self.ty_of(*a_arg)?) else {
+            return Ok(None);
+        };
+        let Some(pointee) = self.classify_rc_ty(rc_ty) else {
+            return Ok(None);
+        };
+        let a_expr = self.expr_of(*a_arg)?;
+        let b_expr = self.expr_of(*b_arg)?;
+        let mut prelude = Vec::new();
+        let a_car = self.unwrap_native_rc_ref(rc_ty, a_expr, &mut prelude);
+        let b_car = self.unwrap_native_rc_ref(rc_ty, b_expr, &mut prelude);
+        let eq = if pointee.is_fat() {
+            jsast::binary(
+                BinOp::StrictEq,
+                jsast::member(a_car, ptr::PTR),
+                jsast::member(b_car, ptr::PTR),
+            )
+        } else {
+            jsast::binary(BinOp::StrictEq, a_car, b_car)
+        };
+        Ok(Some(Lowered::Value(prelude, eq)))
+    }
+
+    /// Inlines direct `OpKind::Drop` sites on `NativeRc`, `NativeWeak`, and `NullNiche`
+    /// `Option<direct NativeRc / NativeWeak>`, avoiding `{ $b, $o }` slot allocation and
+    /// `drop_in_place` wrapper calls.
+    pub(super) fn try_lower_inline_native_rc_drop(
+        &mut self,
+        root: &Root,
+        path: &[Proj],
+    ) -> Res<Option<Lowered>> {
+        if !self.heap().native_rc_enabled() {
+            return Ok(None);
+        }
+        let Some(cur_ty) = self.place_ty_of(root, path) else {
+            return Ok(None);
+        };
+        let (target_ty, nullable) = if self.heap().is_native_rc_ty(self.table, cur_ty)
+            || self.heap().is_native_weak_ty(self.table, cur_ty)
+        {
+            (cur_ty, false)
+        } else if let Some(inner_ty) = self.null_niche_option_inner_ty(cur_ty) {
+            if !self.table.is_indirect(inner_ty)
+                && (self.heap().is_native_rc_ty(self.table, inner_ty)
+                    || self.heap().is_native_weak_ty(self.table, inner_ty))
+            {
+                (inner_ty, true)
+            } else {
+                return Ok(None);
+            }
+        } else {
+            return Ok(None);
+        };
+
+        if let Some(pointee) = self.classify_weak_ty(target_ty) {
+            let walk = self.walk_place(root, path)?;
+            let raw_val = self.read_place(&walk.place);
+            let mut stmts = Vec::new();
+            let val_id = self.bind_ident_or_temp(raw_val, &mut stmts);
+            let mut inner_stmts = Vec::new();
+            let carrier = if !self.table.is_indirect(target_ty) {
+                val_id.clone()
+            } else {
+                let field = rc_ptr_field_name(self.table, self.interns, target_ty);
+                jsast::member(val_id.clone(), field)
+            };
+            let cell_expr = if pointee.is_fat() {
+                jsast::member(carrier, ptr::PTR)
+            } else {
+                carrier
+            };
+            let c_id = self.bind_ident_or_temp(cell_expr, &mut inner_stmts);
+            inner_stmts.extend(emit_native_weak_drop_stmts(c_id));
+            if nullable {
+                stmts.push(jsast::if_(
+                    jsast::binary(BinOp::StrictNe, val_id, jsast::null()),
+                    inner_stmts,
+                ));
+            } else {
+                stmts.extend(inner_stmts);
+            }
+            return Ok(Some(Lowered::Done(stmts)));
+        }
+
+        let Some(pointee) = self.classify_rc_ty(target_ty) else {
+            return Ok(None);
+        };
+        // Keep droppable slice loops out of inline drop sites to avoid duplicating loops;
+        // their canonical `DropGlue(Rc<[U]>)` handles the element drop loop compactly.
+        match pointee {
+            NativeRcPointee::Slice { elem_ty, .. }
+                if !matches!(
+                    resolve_native_rc_drop_glue(self.table, self.plans, elem_ty),
+                    NativeRcDropGlue::Noop
+                ) =>
+            {
+                return Ok(None);
+            }
+            NativeRcPointee::Sized { ty, .. }
+                if matches!(
+                    resolve_native_rc_drop_glue(self.table, self.plans, ty),
+                    NativeRcDropGlue::Unavailable
+                ) =>
+            {
+                return Ok(None);
+            }
+            NativeRcPointee::Dyn if self.plans.track_panic_unwind => {
+                return Ok(None);
+            }
+            _ => {}
+        }
+
+        let walk = self.walk_place(root, path)?;
+        let raw_val = self.read_place(&walk.place);
+        let mut stmts = Vec::new();
+        let val_id = self.bind_ident_or_temp(raw_val, &mut stmts);
+        let mut inner_stmts = Vec::new();
+        let carrier = if !self.table.is_indirect(target_ty) {
+            val_id.clone()
+        } else {
+            let field = rc_ptr_field_name(self.table, self.interns, target_ty);
+            let (b_car, car_id) = self.temp(jsast::member(val_id.clone(), field));
+            inner_stmts.push(b_car);
+            car_id
+        };
+        let c_id = if pointee.is_fat() {
+            let (b_c, c_id) = self.temp(jsast::member(carrier.clone(), ptr::PTR));
+            inner_stmts.push(b_c);
+            c_id
+        } else {
+            carrier.clone()
+        };
+        let table = self.table;
+        let plans = self.plans;
+        let Some(drop_stmts) =
+            build_native_rc_drop_stmts(table, plans, pointee, &carrier, &c_id, &mut || {
+                self.alloc_temp()
+            })
+        else {
+            return Ok(None);
+        };
+        inner_stmts.extend(drop_stmts);
+        if nullable {
+            stmts.push(jsast::if_(
+                jsast::binary(BinOp::StrictNe, val_id, jsast::null()),
+                inner_stmts,
+            ));
+        } else {
+            stmts.extend(inner_stmts);
+        }
+        Ok(Some(Lowered::Done(stmts)))
+    }
+
+    fn place_ty_of(&self, root: &Root, path: &[Proj]) -> Option<TypeId> {
+        let mut cur_ty = self.func.root_ty(*root)?;
+        for proj in path {
+            match proj {
+                Proj::Deref => cur_ty = value::pointee_of(self.table, cur_ty)?,
+                Proj::Field { ty, .. } => cur_ty = *ty,
+                Proj::Downcast { .. } | Proj::Subslice { .. } => {}
+                Proj::Index(_) | Proj::ConstantIndex { .. } => {
+                    let Some(TypeKind::Array { element, .. } | TypeKind::Slice(element)) =
+                        self.table.get(self.table.peeled(cur_ty)).map(|d| &d.kind)
+                    else {
+                        return None;
+                    };
+                    cur_ty = *element;
+                }
+            }
+        }
+        Some(cur_ty)
+    }
+
+    fn null_niche_option_inner_ty(&self, ty: TypeId) -> Option<TypeId> {
+        if self.table.peeled(ty) != ty || self.table.is_indirect(ty) {
+            return None;
+        }
+        let desc = self.table.get(ty)?;
+        if desc.boundary_kind() != BoundaryKind::Option || desc.layout.has_own_drop() {
+            return None;
+        }
+        let EnumRepr::Specialized(SpecializedEnumRepr::NullNiche {
+            none_variant,
+            some_variant,
+        }) = self.table.enum_repr(ty)?
+        else {
+            return None;
+        };
+        let TypeKind::Adt {
+            kind: AdtKind::Enum { variants, .. },
+            ..
+        } = &desc.kind
+        else {
+            return None;
+        };
+        let none_v = variants.get(none_variant)?;
+        let some_v = variants.get(some_variant)?;
+        if !none_v.fields.is_empty() || some_v.fields.len() != 1 {
+            return None;
+        }
+        Some(some_v.fields.iter().next()?.ty)
+    }
+}

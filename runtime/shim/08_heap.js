@@ -1572,4 +1572,12 @@ globalThis.__rt.rc_str_to_raw = (p) => {
   ));
 };
 
+// Module-local WeakMap and frozen dead-cell singleton for GC-native Rc/Arc/Weak
+// raw-pointer recovery and dangling Weak::new() constants without mutating globalThis.
+let _rc_raw_map = null;
+globalThis.__rt.rc_raw_map = () => _rc_raw_map || (_rc_raw_map = new WeakMap());
+let _rc_dead_cell = null;
+globalThis.__rt.rc_dead_cell = () =>
+  _rc_dead_cell || (_rc_dead_cell = Object.freeze({ $rc: 0, $wc: 0, $v: void 0 }));
+
 

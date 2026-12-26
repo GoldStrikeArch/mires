@@ -604,6 +604,66 @@ fn is_opaque_host_handle_desc(desc: &TypeDescriptor) -> bool {
         )
 }
 
+/// Walks transparent wrappers step-by-step and returns `true` iff `ty` resolves to an opaque
+/// host handle without crossing `is_indirect`, a transparent union, or a non-opaque boundary kind
+/// such as `HostBox`, `HostHashMap`, or `HostHashSet` (whose `js.peeled` points to `HostHandle`).
+fn is_opaque_host_handle_meta(table: &TypeTable, mut ty: TypeId) -> bool {
+    let mut seen = BTreeSet::new();
+    while seen.insert(ty) {
+        let Some(desc) = table.get(ty) else {
+            return false;
+        };
+        if desc.js.is_indirect || desc.js.crosses_transparent_union {
+            return false;
+        }
+        if is_opaque_host_handle_desc(desc) {
+            return true;
+        }
+        if desc.boundary_kind() != BoundaryKind::None {
+            return false;
+        }
+        if let TypeKind::Pattern(inner) = desc.kind {
+            ty = inner;
+            continue;
+        }
+        if let Some(transparent) = desc.js.transparent {
+            ty = transparent.ty;
+            continue;
+        }
+        if desc.js.peeled != ty {
+            ty = desc.js.peeled;
+            continue;
+        }
+        return false;
+    }
+    false
+}
+
+fn box_sym_debug_enabled() -> bool {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "opt-in MIRES_BOX_SYM_DEBUG diagnostic trace"
+    )]
+    std::env::var_os("MIRES_BOX_SYM_DEBUG").is_some()
+}
+
+fn describe_ty_for_box_sym_debug(interns: Option<&Interns>, ty: TypeId) -> String {
+    let Some(interns) = interns else {
+        return format!("{ty:?}");
+    };
+    let Some(desc) = interns.types.get(ty) else {
+        return format!("{ty:?}(<missing>)");
+    };
+    let name = desc.name.and_then(|id| interns.str(id)).unwrap_or("<anon>");
+    format!(
+        "{ty:?}({name} bk={:?} b={:?} ind={} kind={:?})",
+        desc.boundary_kind(),
+        desc.boundary(),
+        desc.js.is_indirect,
+        desc.kind,
+    )
+}
+
 fn struct_adt_args_meta(
     table: &TypeTable,
     ty: TypeId,
@@ -749,7 +809,7 @@ fn option_inner_ty(interns: &Interns, ty: TypeId) -> Option<TypeId> {
     saw_none.then_some(some_ty?)
 }
 
-fn result_ok_err_tys(interns: &Interns, ty: TypeId) -> Option<(TypeId, TypeId)> {
+fn result_ok_err_tys(interns: &Interns, ty: TypeId) -> Option<(Option<TypeId>, TypeId)> {
     let table = &interns.types;
     let peeled = table.peeled(ty);
     let desc = table.get(peeled)?;
@@ -778,8 +838,13 @@ fn result_ok_err_tys(interns: &Interns, ty: TypeId) -> Option<(TypeId, TypeId)> 
             _ => return None,
         },
     };
-    let ok_ty = variants[VariantIdx(ok_idx as u32)].fields.first()?.ty;
-    let err_ty = variants[VariantIdx(err_idx as u32)].fields.first()?.ty;
+    let ok_fields = &variants[VariantIdx(ok_idx as u32)].fields;
+    let err_fields = &variants[VariantIdx(err_idx as u32)].fields;
+    if ok_fields.len() > 1 || err_fields.len() != 1 {
+        return None;
+    }
+    let ok_ty = ok_fields.first().map(|f| f.ty);
+    let err_ty = err_fields.first()?.ty;
     Some((ok_ty, err_ty))
 }
 
@@ -876,9 +941,10 @@ fn ty_converts_export(
         },
         TypeKind::Tuple(elems) => {
             !elems.is_empty()
-                && elems
-                    .iter()
-                    .any(|&e| ty_converts_export(interns, e, dir, visited))
+                && (dir == ExportDir::Out
+                    || elems
+                        .iter()
+                        .any(|&e| ty_converts_export(interns, e, dir, visited)))
         }
         TypeKind::Array { element, .. } => {
             dir == ExportDir::Out || ty_converts_export(interns, *element, dir, visited)
@@ -1165,6 +1231,14 @@ fn is_box_sym_safe_marshal_ty(interns: &Interns, root_ty: TypeId, mode: MarshalS
     let table = &interns.types;
     let is_codec = mode.is_codec();
     let dir = mode.dir();
+    let trace_fail = |reason: &str, ty: TypeId| {
+        if box_sym_debug_enabled() {
+            eprintln!(
+                "[box_sym] unsafe_marshal_ty ({reason}): mode={mode:?} ty={}",
+                describe_ty_for_box_sym_debug(Some(interns), ty),
+            );
+        }
+    };
     let mut visited = BTreeSet::new();
     let mut worklist = vec![root_ty];
 
@@ -1180,6 +1254,7 @@ fn is_box_sym_safe_marshal_ty(interns: &Interns, root_ty: TypeId, mode: MarshalS
             continue;
         }
         let Some(desc) = table.get(key_ty) else {
+            trace_fail("missing_desc", key_ty);
             return false;
         };
 
@@ -1187,12 +1262,21 @@ fn is_box_sym_safe_marshal_ty(interns: &Interns, root_ty: TypeId, mode: MarshalS
             check_marshal_boundary_kind(interns, key_ty, desc, dir, &mut worklist)
         {
             if !handled {
+                trace_fail("unsafe_boundary_kind", key_ty);
                 return false;
             }
             continue;
         }
 
-        if desc.boundary() == PinnedBoundary::Host || desc.js.crosses_transparent_union {
+        if desc.js.crosses_transparent_union {
+            trace_fail("crosses_transparent_union", key_ty);
+            return false;
+        }
+        if desc.boundary() == PinnedBoundary::Host {
+            if is_opaque_host_handle_meta(table, key_ty) {
+                continue;
+            }
+            trace_fail("pinned_host", key_ty);
             return false;
         }
 
@@ -1211,22 +1295,32 @@ fn is_box_sym_safe_marshal_ty(interns: &Interns, root_ty: TypeId, mode: MarshalS
                     // Incoming `&[T]` is zero-copy over caller TypedArrays/Arrays (`emit_in.rs`),
                     // so fail closed on `In`; outgoing `&[T]` always allocates a fresh Array/Uint8Array.
                     if dir != ExportDir::Out {
+                        trace_fail("zero_copy_slice_in", key_ty);
                         return false;
                     }
                     let Some(TypeKind::Slice(elem)) =
                         table.get(table.peeled(*pointee)).map(|d| &d.kind)
                     else {
+                        trace_fail("non_slice_fat_ref", key_ty);
                         return false;
                     };
                     worklist.push(*elem);
                 }
-                _ => return false,
+                _ => {
+                    trace_fail("unsafe_ref", key_ty);
+                    return false;
+                }
             },
             TypeKind::Tuple(elems) => {
                 if elems.is_empty() {
                     continue;
                 }
+                // Under `OutputStyle::Export`, `export_boundary/classify.rs` detaches every
+                // non-empty tuple into a fresh JS array (mirroring `[T; N]` and tuple structs),
+                // whereas unchecked `InputStyle::Export` classifies all-identity tuples as
+                // `MarshalPlan::Identity` and must fail closed.
                 if !is_codec && !ty_converts_export(interns, key_ty, dir, &mut BTreeSet::new()) {
+                    trace_fail("identity_tuple", key_ty);
                     return false;
                 }
                 worklist.extend(elems.iter().copied());
@@ -1238,6 +1332,7 @@ fn is_box_sym_safe_marshal_ty(interns: &Interns, root_ty: TypeId, mode: MarshalS
                 if mode == MarshalSafetyMode::ExportIn
                     && !ty_converts_export(interns, *element, ExportDir::In, &mut BTreeSet::new())
                 {
+                    trace_fail("identity_array_in", key_ty);
                     return false;
                 }
                 worklist.push(*element);
@@ -1249,11 +1344,13 @@ fn is_box_sym_safe_marshal_ty(interns: &Interns, root_ty: TypeId, mode: MarshalS
                 if fields.is_empty() {
                     // Non-ZST fieldless struct under Export style classifies as Identity.
                     if !is_codec {
+                        trace_fail("identity_empty_struct", key_ty);
                         return false;
                     }
                     continue;
                 }
                 if !is_codec && !ty_converts_export(interns, key_ty, dir, &mut BTreeSet::new()) {
+                    trace_fail("identity_struct", key_ty);
                     return false;
                 }
                 push_non_omitted_fields(interns, key_ty, 0, fields.as_slice(), &mut worklist);
@@ -1270,10 +1367,14 @@ fn is_box_sym_safe_marshal_ty(interns: &Interns, root_ty: TypeId, mode: MarshalS
                     mode,
                     &mut worklist,
                 ) {
+                    trace_fail("unsafe_enum", key_ty);
                     return false;
                 }
             }
-            _ => return false,
+            _ => {
+                trace_fail("unsupported_kind", key_ty);
+                return false;
+            }
         }
     }
 
@@ -1285,8 +1386,9 @@ fn is_box_sym_safe_export_return(interns: &Interns, ret_ty: TypeId) -> bool {
         return true;
     }
     if let Some((ok_ty, err_ty)) = result_ok_err_tys(interns, ret_ty) {
-        return is_box_sym_safe_marshal_ty(interns, ok_ty, MarshalSafetyMode::ExportOut)
-            && is_box_sym_safe_marshal_ty(interns, err_ty, MarshalSafetyMode::ExportOut);
+        return ok_ty.is_none_or(|ok| {
+            is_box_sym_safe_marshal_ty(interns, ok, MarshalSafetyMode::ExportOut)
+        }) && is_box_sym_safe_marshal_ty(interns, err_ty, MarshalSafetyMode::ExportOut);
     }
     is_box_sym_safe_marshal_ty(interns, ret_ty, MarshalSafetyMode::ExportOut)
 }
@@ -1451,7 +1553,9 @@ fn marshal_body_needs_box_sym_non_enum(
             let Some((ok_ty, _)) = result_ok_err_tys(interns, sig.result) else {
                 return true;
             };
-            !is_box_sym_safe_marshal_ty(interns, ok_ty, MarshalSafetyMode::CodecIn)
+            ok_ty.is_some_and(|ok| {
+                !is_box_sym_safe_marshal_ty(interns, ok, MarshalSafetyMode::CodecIn)
+            })
         }
         _ => false,
     }
@@ -1470,13 +1574,36 @@ pub(crate) fn body_needs_box_sym_non_enum(
         return false;
     };
     if marshal_body_needs_box_sym_non_enum(fn_body.semantic, &fn_body.signature, interns) {
+        if box_sym_debug_enabled() {
+            let args: Vec<String> = fn_body
+                .signature
+                .arguments
+                .iter()
+                .map(|&ty| describe_ty_for_box_sym_debug(interns, ty))
+                .collect();
+            let ret = describe_ty_for_box_sym_debug(interns, fn_body.signature.result);
+            eprintln!(
+                "[box_sym] fallback (marshal_semantic): item={:?} semantic={:?} args=[{}] ret={ret}",
+                fn_body.item,
+                fn_body.semantic,
+                args.join(", "),
+            );
+        }
         return true;
     }
-    fn_body.blocks.iter().any(|block| {
-        matches!(
-            &block.terminator,
-            Terminator::Call(call)
-                if crate::link::emit::host_call_may_expose_box_sym(interns, call)
-        )
-    })
+    for (block_idx, block) in fn_body.blocks.iter().enumerate() {
+        let Terminator::Call(call) = &block.terminator else {
+            continue;
+        };
+        if crate::link::emit::host_call_may_expose_box_sym(interns, call) {
+            if box_sym_debug_enabled() {
+                eprintln!(
+                    "[box_sym] fallback (body_host_call): item={:?} semantic={:?} block={block_idx}",
+                    fn_body.item, fn_body.semantic,
+                );
+            }
+            return true;
+        }
+    }
+    false
 }

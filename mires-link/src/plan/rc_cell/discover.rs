@@ -2,7 +2,7 @@
 //! (`Rc<T>` / `Arc<T>`) and `cell_form` (`RefCell<T>` / `Mutex<T>` / `RwLock<T>`).
 
 use std::borrow::Borrow;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use mires_jir_ssa::repr::{Func, OpKind, PreAbi, RCallee, VerifiedFunc};
 use mires_object::jir::interns::Interns;
@@ -229,12 +229,14 @@ fn is_potential_pod_flat_struct(table: &TypeTable, peeled: TypeId) -> bool {
 ///
 /// - [`Self::Full`]: `try_inline_overwrite`, `bare_swap_access_for`, and `clone_expr` all preserve
 ///   `$rc`, so even `&mut T` operations (`GetMut`/`MakeMut`) are sound.
-/// - [`Self::ReadOnly`]: compact per-variant `IntTag` enums (`<= COMPACT_ENUM_MAX_INLINE_OVERWRITE_VARIANTS`)
-///   preserve `$rc` in `clone_expr` and `try_inline_overwrite`, but `bare_swap_access_for` falls
-///   back to `__rt.overwrite` (which deletes `$rc`), so any `GetMut`/`MakeMut` disqualifies intrusive `$rc`.
+/// - [`Self::ReadOnly`]: `clone_struct_inline` preserves `$rc` by copying declared Rust fields
+///   only, while `try_inline_overwrite_struct` caps inline overwrite at 12 keys (falling back to
+///   `__rt.overwrite`, which deletes `$rc`), so any `&mut T` operation (`GetMut`/`MakeMut`)
+///   disqualifies intrusive `$rc` while read-only `Rc<T>` still embeds `$rc` directly.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum IntrusivePayloadSupport {
     None,
+    ReadOnly,
     Full,
 }
 
@@ -243,7 +245,8 @@ enum IntrusivePayloadSupport {
 /// wrapper cell.
 ///
 /// Fails closed unless `payload_ty` is a sized, non-ZST, uniquely-owned (`needs_clone`) plain JS
-/// object `Struct` (1..=12 worst-case property keys, non-`PodFlat`) or an `IntTag` `Enum`
+/// object `Struct` (1..=12 worst-case property keys -> [`IntrusivePayloadSupport::Full`]; `> 12`
+/// keys -> [`IntrusivePayloadSupport::ReadOnly`], non-`PodFlat`) or an `IntTag` `Enum`
 /// (`IntTagShape::Uniform` or `IntTagShape::CompactPerVariant` within
 /// [`COMPACT_ENUM_MAX_INLINE_OVERWRITE_VARIANTS`] -> [`IntrusivePayloadSupport::Full`], since both
 /// `try_inline_overwrite_compact_enum`, `clone_value`, and `typed_swap` preserve `$rc`),
@@ -295,8 +298,7 @@ fn intrusive_rc_payload_support(
             kind: AdtKind::Struct { fields, .. },
             ..
         } => {
-            if fields.is_empty() || fields.len() > 12 || is_potential_pod_flat_struct(table, peeled)
-            {
+            if fields.is_empty() || is_potential_pod_flat_struct(table, peeled) {
                 return IntrusivePayloadSupport::None;
             }
             let mut worst_case_keys = 0usize;
@@ -313,7 +315,7 @@ fn intrusive_rc_payload_support(
                 }
                 // `SplitI64Fields` runs after `rc_cell` and can split a 64-bit integer field into
                 // two JS properties (`<k>$lo` / `<k>$hi`), so budget 2 keys per W64 field to ensure
-                // `try_inline_overwrite_struct`'s 12-key cap is never exceeded.
+                // `try_inline_overwrite_struct`'s 12-key cap is never exceeded on `&mut T` ops.
                 let key_budget = if matches!(
                     table.get(table.peeled(field.ty)).map(|d| &d.kind),
                     Some(TypeKind::Integer {
@@ -326,11 +328,12 @@ fn intrusive_rc_payload_support(
                     1
                 };
                 worst_case_keys += key_budget;
-                if worst_case_keys > 12 {
-                    return IntrusivePayloadSupport::None;
-                }
             }
-            IntrusivePayloadSupport::Full
+            if worst_case_keys <= 12 {
+                IntrusivePayloadSupport::Full
+            } else {
+                IntrusivePayloadSupport::ReadOnly
+            }
         }
         TypeKind::Adt {
             kind: AdtKind::Enum { variants, .. },
@@ -406,6 +409,17 @@ fn intrusive_rc_payload_support(
 fn is_intrusive_disqualifying_rc_op(op: RcOpKind, support: IntrusivePayloadSupport) -> bool {
     match support {
         IntrusivePayloadSupport::None => true,
+        IntrusivePayloadSupport::ReadOnly => matches!(
+            op,
+            RcOpKind::GetMut
+                | RcOpKind::MakeMut
+                | RcOpKind::TryUnwrap
+                | RcOpKind::FromBox
+                | RcOpKind::FromVec
+                | RcOpKind::FromSliceCopy
+                | RcOpKind::FromStr
+                | RcOpKind::FromString
+        ),
         IntrusivePayloadSupport::Full => matches!(
             op,
             RcOpKind::TryUnwrap
@@ -754,12 +768,12 @@ fn classify_rc_result_repr(
 /// Unpeeled primitive scalars (`bool`, `char`, integers, floats) always have pure bitwise-copy
 /// `Clone` in `core`. Every other type (including ZST structs and transparent newtypes, which may
 /// carry a custom side-effecting `impl Clone`) MUST have a unique direct `(&T) -> T` callee
-/// inside `make_mut`'s original JIR body.
+/// reachable within bounded depth through `alloc`/`core` helper wrappers inside `make_mut`.
 fn resolve_rc_make_mut_clone<F: Borrow<Func>>(
     name: &JsName,
     payload_ty: TypeId,
     types: &TypeTable,
-    interns: &Interns,
+    _interns: &Interns,
     table: &BTreeMap<JsName, LinkItem>,
     funcs: &BTreeMap<JsName, Result<F, Decline>>,
     live: &BTreeSet<JsName>,
@@ -770,68 +784,98 @@ fn resolve_rc_make_mut_clone<F: Borrow<Func>>(
     ) {
         return Some(RcMakeMutClone::CopyScalar);
     }
-    let func = funcs.get(name)?.as_ref().ok()?.borrow();
+    const MAX_DEPTH: u8 = 4;
+    const MAX_VISITED: usize = 16;
+    let mut visited: BTreeSet<JsName> = BTreeSet::new();
+    let mut queue: VecDeque<(JsName, u8)> = VecDeque::new();
     let mut matched: BTreeSet<JsName> = BTreeSet::new();
-    for block in &func.blocks {
-        for op in block.all_ops() {
-            let OpKind::Call {
-                callee: RCallee::Direct { link_name, .. },
-                args,
-                semantic,
-                ..
-            } = &op.kind
-            else {
-                continue;
-            };
-            if semantic.is_host() || args.len() != 1 {
-                continue;
-            }
-            let arg_ok = func
-                .ty(args[0])
-                .and_then(|t| types.get(t).map(|d| &d.kind))
-                .is_some_and(|k| {
-                    matches!(k, TypeKind::Reference { pointee, mutable: false } if *pointee == payload_ty)
-                });
-            let ret_ok = op.result.and_then(|r| func.ty(r)) == Some(payload_ty);
-            if !arg_ok || !ret_ok {
-                continue;
-            }
-            let Some(callee_str) = interns.str(*link_name) else {
-                continue;
-            };
-            let Some(callee_name) = live.get(callee_str) else {
-                continue;
-            };
-            let Some(callee_item) = table.get(callee_name) else {
-                continue;
-            };
-            let (Some(callee_sig), Some(callee_interns)) =
-                (callee_item.jir.fn_signature(), callee_item.jir.interns())
-            else {
-                continue;
-            };
-            if callee_sig.abi.caller_location
-                || callee_sig.abi.spread.is_some()
-                || callee_sig.arguments.len() != 1
-                || callee_sig.abi.parameters != 1
-                || callee_sig.result != payload_ty
-            {
-                continue;
-            }
-            let callee_arg_ok = callee_interns
-                .types
-                .get(callee_sig.arguments[0])
-                .is_some_and(|d| {
-                    matches!(
-                        d.kind,
-                        TypeKind::Reference {
-                            pointee,
-                            mutable: false,
-                        } if pointee == payload_ty
-                    )
-                });
-            if callee_arg_ok {
-                matched.insert(callee_name.clone());
+    visited.insert(name.clone());
+    queue.push_back((name.clone(), 0));
+
+    while let Some((cur_name, depth)) = queue.pop_front() {
+        let Some(cur_item) = table.get(&cur_name) else {
+            continue;
+        };
+        let Some(cur_interns) = cur_item.jir.interns() else {
+            continue;
+        };
+        let Some(Ok(cur_func_ref)) = funcs.get(&cur_name) else {
+            continue;
+        };
+        let cur_func = cur_func_ref.borrow();
+        let cur_types = &cur_interns.types;
+        for block in &cur_func.blocks {
+            for op in block.all_ops() {
+                let OpKind::Call {
+                    callee: RCallee::Direct { link_name, .. },
+                    args,
+                    semantic,
+                    ..
+                } = &op.kind
+                else {
+                    continue;
+                };
+                if semantic.is_host() {
+                    continue;
+                }
+                let Some(callee_str) = cur_interns.str(*link_name) else {
+                    continue;
+                };
+                let direct_clone_sig = args.len() == 1
+                    && cur_func
+                        .ty(args[0])
+                        .and_then(|t| cur_types.get(t).map(|d| &d.kind))
+                        .is_some_and(|k| {
+                            matches!(
+                                k,
+                                TypeKind::Reference {
+                                    pointee,
+                                    mutable: false,
+                                } if *pointee == payload_ty
+                            )
+                        })
+                    && op.result.and_then(|r| cur_func.ty(r)) == Some(payload_ty);
+                if direct_clone_sig {
+                    if let Some(callee_name) = live.get(callee_str) {
+                        if let Some(callee_item) = table.get(callee_name) {
+                            if let (Some(callee_sig), Some(callee_interns)) =
+                                (callee_item.jir.fn_signature(), callee_item.jir.interns())
+                            {
+                                let callee_arg_ok = !callee_sig.abi.caller_location
+                                    && callee_sig.abi.spread.is_none()
+                                    && callee_sig.arguments.len() == 1
+                                    && callee_sig.abi.parameters == 1
+                                    && callee_sig.result == payload_ty
+                                    && callee_interns
+                                        .types
+                                        .get(callee_sig.arguments[0])
+                                        .is_some_and(|d| {
+                                            matches!(
+                                                d.kind,
+                                                TypeKind::Reference {
+                                                    pointee,
+                                                    mutable: false,
+                                                } if pointee == payload_ty
+                                            )
+                                        });
+                                if callee_arg_ok {
+                                    matched.insert(callee_name.clone());
+                                    continue;
+                                }
+                            }
+                        }
+                    }
+                }
+                if depth < MAX_DEPTH && visited.len() < MAX_VISITED {
+                    if let Some((next_key, next_item)) = table.get_key_value(callee_str) {
+                        let is_std_helper = next_item.jir.semantic()
+                            == Some(BodySemantic::Ordinary)
+                            && matches!(next_item.crate_name.as_str(), "core" | "alloc" | "std");
+                        if is_std_helper && visited.insert(next_key.clone()) {
+                            queue.push_back((next_key.clone(), depth + 1));
+                        }
+                    }
+                }
             }
         }
     }
@@ -1061,32 +1105,32 @@ enum RcCellStdOp {
 fn classify_rc_cell_std_op(op: StandardOperation) -> Option<RcCellStdOp> {
     use StandardOperation as S;
     match op {
-        S::RcNew => Some(RcCellStdOp::Rc(RcStdOpSpec {
+        S::RcNew | S::NativeRcNew => Some(RcCellStdOp::Rc(RcStdOpSpec {
             op: RcOpKind::New,
             expected_args: 1,
             rc_source: RcTypeSource::Result,
         })),
-        S::RcClone => Some(RcCellStdOp::Rc(RcStdOpSpec {
+        S::RcClone | S::NativeRcClone => Some(RcCellStdOp::Rc(RcStdOpSpec {
             op: RcOpKind::Clone,
             expected_args: 1,
             rc_source: RcTypeSource::ArgDeref,
         })),
-        S::RcDeref => Some(RcCellStdOp::Rc(RcStdOpSpec {
+        S::RcDeref | S::NativeRcDeref => Some(RcCellStdOp::Rc(RcStdOpSpec {
             op: RcOpKind::Deref,
             expected_args: 1,
             rc_source: RcTypeSource::ArgDeref,
         })),
-        S::RcDrop => Some(RcCellStdOp::Rc(RcStdOpSpec {
+        S::RcDrop | S::NativeRcDrop => Some(RcCellStdOp::Rc(RcStdOpSpec {
             op: RcOpKind::Drop,
             expected_args: 1,
             rc_source: RcTypeSource::ArgDeref,
         })),
-        S::RcFromVec => Some(RcCellStdOp::Rc(RcStdOpSpec {
+        S::RcFromVec | S::NativeRcFromVec => Some(RcCellStdOp::Rc(RcStdOpSpec {
             op: RcOpKind::FromVec,
             expected_args: 1,
             rc_source: RcTypeSource::Result,
         })),
-        S::RcFromSliceCopy => Some(RcCellStdOp::Rc(RcStdOpSpec {
+        S::RcFromSliceCopy | S::NativeRcFromSliceCopy => Some(RcCellStdOp::Rc(RcStdOpSpec {
             op: RcOpKind::FromSliceCopy,
             expected_args: 1,
             rc_source: RcTypeSource::Result,
@@ -1096,12 +1140,12 @@ fn classify_rc_cell_std_op(op: StandardOperation) -> Option<RcCellStdOp> {
             expected_args: 1,
             rc_source: RcTypeSource::Result,
         })),
-        S::RcFromStr => Some(RcCellStdOp::Rc(RcStdOpSpec {
+        S::RcFromStr | S::NativeRcFromStr => Some(RcCellStdOp::Rc(RcStdOpSpec {
             op: RcOpKind::FromStr,
             expected_args: 1,
             rc_source: RcTypeSource::Result,
         })),
-        S::RcFromString => Some(RcCellStdOp::Rc(RcStdOpSpec {
+        S::RcFromString | S::NativeRcFromString => Some(RcCellStdOp::Rc(RcStdOpSpec {
             op: RcOpKind::FromString,
             expected_args: 1,
             rc_source: RcTypeSource::Result,
@@ -1116,7 +1160,7 @@ fn classify_rc_cell_std_op(op: StandardOperation) -> Option<RcCellStdOp> {
             expected_args: 2,
             rc_source: RcTypeSource::TwoArgDeref,
         })),
-        S::RcStrongCount => Some(RcCellStdOp::Rc(RcStdOpSpec {
+        S::RcStrongCount | S::NativeRcStrongCount => Some(RcCellStdOp::Rc(RcStdOpSpec {
             op: RcOpKind::StrongCount,
             expected_args: 1,
             rc_source: RcTypeSource::ArgDeref,
@@ -1131,7 +1175,7 @@ fn classify_rc_cell_std_op(op: StandardOperation) -> Option<RcCellStdOp> {
             expected_args: 1,
             rc_source: RcTypeSource::ArgDeref,
         })),
-        S::RcTryUnwrap => Some(RcCellStdOp::Rc(RcStdOpSpec {
+        S::RcTryUnwrap | S::NativeRcTryTake => Some(RcCellStdOp::Rc(RcStdOpSpec {
             op: RcOpKind::TryUnwrap,
             expected_args: 1,
             rc_source: RcTypeSource::ArgValue,
@@ -1249,6 +1293,28 @@ fn classify_rc_cell_std_op(op: StandardOperation) -> Option<RcCellStdOp> {
         | S::ManagedDealloc
         | S::DropInPlace
         | S::NoAllocShimMarker
+        | S::NativeRcWeakCount
+        | S::NativeRcDowngrade
+        | S::NativeRcGetMutUnchecked
+        | S::NativeRcIsUnique
+        | S::NativeRcDetachWeak
+        | S::NativeRcAsPtr
+        | S::NativeRcIntoRaw
+        | S::NativeRcFromRaw
+        | S::NativeRcIncStrong
+        | S::NativeRcDecStrong
+        | S::NativeRcNewCyclicAlloc
+        | S::NativeRcNewCyclicInit
+        | S::NativeWeakNew
+        | S::NativeWeakClone
+        | S::NativeWeakDrop
+        | S::NativeWeakUpgrade
+        | S::NativeWeakStrongCount
+        | S::NativeWeakWeakCount
+        | S::NativeWeakPtrEq
+        | S::NativeWeakAsPtr
+        | S::NativeWeakIntoRaw
+        | S::NativeWeakFromRaw
         | S::VecIndex
         | S::VecIndexMut
         | S::VecDrop
@@ -1457,7 +1523,28 @@ fn classify_rc_cell_std_op(op: StandardOperation) -> Option<RcCellStdOp> {
         | S::SliceCmp
         | S::PtrSwapNonOverlapping
         | S::PartialOrdLt
-        | S::ZipNew => None,
+        | S::ZipNew
+        | S::NativeRcDowncastUnchecked => None,
+    }
+}
+
+/// Extracts the unpeeled `Rc<T>`/`Arc<T>` `TypeId` from a committed `Rc*` inline operation's
+/// function signature (`arguments`, `result`).
+pub(super) fn rc_ty_from_committed_std_op(
+    op: StandardOperation,
+    arguments: &[TypeId],
+    result: Option<TypeId>,
+    table: &TypeTable,
+) -> Option<TypeId> {
+    let Some(RcCellStdOp::Rc(spec)) = classify_rc_cell_std_op(op) else {
+        return None;
+    };
+    match spec.rc_source {
+        RcTypeSource::Result => result,
+        RcTypeSource::ArgValue => arguments.first().copied(),
+        RcTypeSource::ArgDeref | RcTypeSource::TwoArgDeref => {
+            arguments.first().map(|&arg| deref_unpeeled(table, arg))
+        }
     }
 }
 
@@ -2322,7 +2409,13 @@ impl<'a, F: Borrow<Func>> DiscoveryBuilder<'a, F> {
 
     /// Pass 1: discover `Rc`/`Arc` items and direct `RefCell`/`Mutex`/`RwLock` items, deferring
     /// guard deref and drop-glue items until every `(CellKind, payload)` mapping is collected.
+    ///
+    /// Also inspects direct `NativeRc*` hook callees referenced by `live` items even when
+    /// `filter_live_for_repr` pruned those hook fallback bodies under `NativeRc`, so MIR-inlined
+    /// `Rc::new`/`Rc::clone`/`Rc::deref`/`Rc::drop` call sites (which call `mires_rc_*` directly)
+    /// still promote eligible types to Tier-0 `rcfree` or Tier-1 intrusive `rc_counted`.
     fn scan_live_items(&mut self) {
+        let mut pruned_native_rc_hooks: BTreeSet<JsName> = BTreeSet::new();
         for name in self.live {
             if self.existing_bodies.contains_key(name)
                 || self.existing_ssa_bodies.contains_key(name)
@@ -2332,6 +2425,32 @@ impl<'a, F: Borrow<Func>> DiscoveryBuilder<'a, F> {
             let Some(item) = self.table.get(name) else {
                 continue;
             };
+            for r in &item.refs {
+                if !self.live.contains(r) {
+                    pruned_native_rc_hooks.insert(r.clone());
+                }
+            }
+            if let (Some(Ok(func_ref)), Some(interns)) = (self.funcs.get(name), item.jir.interns())
+            {
+                let func = func_ref.borrow();
+                for block in &func.blocks {
+                    for op in block.all_ops() {
+                        if let OpKind::Call {
+                            callee: RCallee::Direct { link_name, .. },
+                            ..
+                        } = &op.kind
+                        {
+                            if let Some(s) = interns.str(*link_name) {
+                                if !self.live.contains(s) {
+                                    if let Some((k, _)) = self.table.get_key_value(s) {
+                                        pruned_native_rc_hooks.insert(k.clone());
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
             let (Some(body_ref), Some(interns)) = (item.jir.body_ref(), item.jir.interns()) else {
                 continue;
             };
@@ -2370,6 +2489,32 @@ impl<'a, F: Borrow<Func>> DiscoveryBuilder<'a, F> {
                     | BodySemantic::StdContainerDrop,
                 )
                 | None => {}
+            }
+        }
+        for hook_name in &pruned_native_rc_hooks {
+            if self.existing_bodies.contains_key(hook_name)
+                || self.existing_ssa_bodies.contains_key(hook_name)
+            {
+                continue;
+            }
+            let Some(item) = self.table.get(hook_name) else {
+                continue;
+            };
+            let (Some(body_ref), Some(interns)) = (item.jir.body_ref(), item.jir.interns()) else {
+                continue;
+            };
+            let Some(sig) = body_ref.fn_signature() else {
+                continue;
+            };
+            if sig.abi.spread.is_some() {
+                continue;
+            }
+            if let Some(BodySemantic::Standard(op)) = body_ref.semantic() {
+                if op.is_native_rc() {
+                    if let Some(RcCellStdOp::Rc(spec)) = classify_rc_cell_std_op(op) {
+                        self.register_rc_std_op(hook_name, sig, interns, spec);
+                    }
+                }
             }
         }
     }
@@ -2779,6 +2924,7 @@ mod intrusive_compact_enum_tests {
                 peeled: id,
                 byte_element: false,
                 shape: JsShape::Plain,
+                is_freeze: false,
             },
         };
         d.js.shape = JsShape::Int(mires_object::jir::types::IntFacts {
@@ -2839,6 +2985,7 @@ mod intrusive_compact_enum_tests {
                 peeled: id,
                 byte_element: false,
                 shape: JsShape::Enum(WireEnumRepr::Tag { fieldless: false }),
+                is_freeze: false,
             },
         };
         interns.types.insert(desc);
@@ -2945,5 +3092,77 @@ mod intrusive_compact_enum_tests {
             IntrusivePayloadSupport::None,
             "compact enum with literal $rc field must fail closed"
         );
+
+        // 16-field plain struct (> 12 keys) qualifies as ReadOnly intrusive $rc: allows
+        // read-only Rc ops while disqualifying intrusive $rc on GetMut / MakeMut / TryUnwrap.
+        let t_wide_struct = TypeId(5);
+        let mut wide_fields = Vec::with_capacity(16);
+        for fi in 0..16u32 {
+            let fname = interns.intern_str(&format!("f{fi}"));
+            wide_fields.push(FieldDescriptor {
+                key: FieldKey::Name(fname),
+                ty: t_u32,
+                offset: u64::from(fi) * 4,
+            });
+        }
+        let wide_name = interns.intern_str("WideStruct");
+        interns.types.insert(TypeDescriptor {
+            id: t_wide_struct,
+            name: None,
+            kind: TypeKind::Adt {
+                def: mires_object::jir::semantic::DefinitionId {
+                    crate_id: 7,
+                    local_hash: 5,
+                },
+                args: Vec::new(),
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: wide_name,
+                    fields: IndexVec::from(wide_fields),
+                    meta: mires_object::jir::types::StructMeta::default(),
+                },
+            },
+            layout: LayoutFacts::sized(64, std::num::NonZeroU64::new(4).unwrap()),
+            js: JsFacts {
+                is_indirect: true,
+                needs_clone: true,
+                crosses_transparent_union: false,
+                transparent: None,
+                peeled: t_wide_struct,
+                byte_element: false,
+                shape: JsShape::Plain,
+                is_freeze: false,
+            },
+        });
+        let wide_support =
+            intrusive_rc_payload_support(&interns.types, &interns, t_wide_struct, &heap);
+        assert_eq!(wide_support, IntrusivePayloadSupport::ReadOnly);
+        for allowed_op in [
+            RcOpKind::New,
+            RcOpKind::Clone,
+            RcOpKind::Deref,
+            RcOpKind::Drop,
+            RcOpKind::DropGlue,
+            RcOpKind::SameAlloc,
+            RcOpKind::PtrEq,
+            RcOpKind::StrongCount,
+        ] {
+            assert!(
+                !is_intrusive_disqualifying_rc_op(allowed_op, wide_support),
+                "wide struct Rc<{allowed_op:?}> must allow ReadOnly intrusive $rc"
+            );
+        }
+        for blocked_op in [
+            RcOpKind::GetMut,
+            RcOpKind::MakeMut,
+            RcOpKind::TryUnwrap,
+            RcOpKind::FromBox,
+        ] {
+            assert!(
+                is_intrusive_disqualifying_rc_op(blocked_op, wide_support),
+                "wide struct Rc<{blocked_op:?}> must disqualify ReadOnly intrusive $rc"
+            );
+        }
     }
 }

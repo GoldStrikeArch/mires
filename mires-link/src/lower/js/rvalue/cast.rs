@@ -562,9 +562,34 @@ impl<'a> JsCx<'a> {
     /// `Unsize` (`unsize.rs::coerce_unsized`), without the rows that need a vtable name.
     fn coerce_unsized(&mut self, value: Expr, from_ty: TypeId, to_ty: TypeId) -> Res<Expr> {
         let table = self.table;
+        if self.plans.heap.native_rc_enabled()
+            && (self.plans.heap.is_native_rc_ty(table, from_ty)
+                || self.plans.heap.is_native_weak_ty(table, from_ty))
+        {
+            if let Some(res) = self.try_coerce_native_rc_unsized(value.clone(), from_ty, to_ty) {
+                return res;
+            }
+        }
         let from_kind = value::kind(table, from_ty);
         let to_kind = value::kind(table, to_ty);
         match (from_kind, to_kind) {
+            (
+                Some(TypeKind::Reference {
+                    pointee: source,
+                    mutable: false,
+                }),
+                Some(TypeKind::Reference {
+                    pointee: target,
+                    mutable: false,
+                }),
+            ) if self.utf16_str_enabled()
+                && crate::analysis::utf16_str::is_u16_slice_ty(table, *target)
+                && crate::analysis::utf16_str::is_u16_array_ty(table, *source).is_some() =>
+            {
+                let len = crate::analysis::utf16_str::is_u16_array_ty(table, *source)
+                    .expect("checked above");
+                self.lower_utf16_array_ref_to_str(value, len)
+            }
             (
                 Some(
                     TypeKind::Reference {
@@ -605,6 +630,61 @@ impl<'a> JsCx<'a> {
                 "an unsizing coercion between types that are neither pointers nor structs",
             )),
         }
+    }
+
+    /// Lowers `&[u16; N] -> &[u16]` unsizing coercion to a bare JS UTF-16 `string` when
+    /// `Utf16StrPlan` is active.
+    fn lower_utf16_array_ref_to_str(&mut self, value: Expr, len: u64) -> Res<Expr> {
+        if len == 0 {
+            let pre = (!jsast::is_droppable(&value)).then_some(value);
+            return Ok(super::super::ptr::sequenced(pre, jsast::string("")));
+        }
+        if let Expr::Array(elems) = value {
+            if elems.len() as u64 == len
+                && elems.len() <= 32
+                && elems
+                    .iter()
+                    .all(|e| matches!(e, jsast::ArgOrElem::Value(_)))
+            {
+                let args: Vec<Expr> = elems
+                    .into_iter()
+                    .map(|e| match e {
+                        jsast::ArgOrElem::Value(v) => v,
+                        jsast::ArgOrElem::Spread(_) => unreachable!("checked above"),
+                    })
+                    .collect();
+                return Ok(jsast::method_call(
+                    jsast::id("String"),
+                    "fromCharCode",
+                    args,
+                ));
+            }
+            return Ok(shim_call(
+                ShimHelper::U16Key,
+                vec![Expr::Array(elems), jsast::num(0), jsast::num(len as f64)],
+            ));
+        }
+        if len == 1 {
+            return Ok(jsast::method_call(
+                jsast::id("String"),
+                "fromCharCode",
+                vec![jsast::index(value, jsast::num(0))],
+            ));
+        }
+        if len <= 8 {
+            let (setup, arr) = self.reread(value, &[]);
+            let args = (0..len)
+                .map(|i| jsast::index(arr.clone(), jsast::num(i as f64)))
+                .collect();
+            return Ok(super::super::ptr::sequenced(
+                setup,
+                jsast::method_call(jsast::id("String"), "fromCharCode", args),
+            ));
+        }
+        Ok(shim_call(
+            ShimHelper::U16Key,
+            vec![value, jsast::num(0), jsast::num(len as f64)],
+        ))
     }
 
     /// The struct row of `coerce_unsized`: `Adt<..>` to the same `Adt<..>` with one field
@@ -1522,6 +1602,7 @@ mod bool_to_int_tests {
                 peeled: id,
                 byte_element: bytes == 1,
                 shape: mires_object::jir::types::JsShape::Int(IntFacts { signed, width }),
+                is_freeze: false,
             },
         }
     }
@@ -1547,6 +1628,7 @@ mod bool_to_int_tests {
                 peeled: t_bool,
                 byte_element: false,
                 shape: mires_object::jir::types::JsShape::Plain,
+                is_freeze: false,
             },
         });
         interns.intern_type(int_desc(t_u8, false, IntWidth::W8, 1));
@@ -1698,6 +1780,7 @@ mod bool_to_int_tests {
                 peeled: t_f64,
                 byte_element: false,
                 shape: JsShape::Plain,
+                is_freeze: false,
             },
         });
         interns.intern_type(TypeDescriptor {

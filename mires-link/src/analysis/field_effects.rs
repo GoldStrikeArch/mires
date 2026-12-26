@@ -2087,7 +2087,40 @@ fn classify_std_op_for_fn_effects(
         | SO::FormatArgsToString
         | SO::StringFmtWriteFmt
         | SO::PanicHookInstall
-        | SO::DropInPlace => false,
+        | SO::DropInPlace
+        | SO::NativeRcNew
+        | SO::NativeRcClone
+        | SO::NativeRcDeref
+        | SO::NativeRcDrop
+        | SO::NativeRcStrongCount
+        | SO::NativeRcWeakCount
+        | SO::NativeRcDowngrade
+        | SO::NativeRcGetMutUnchecked
+        | SO::NativeRcIsUnique
+        | SO::NativeRcDetachWeak
+        | SO::NativeRcTryTake
+        | SO::NativeRcFromVec
+        | SO::NativeRcFromSliceCopy
+        | SO::NativeRcFromStr
+        | SO::NativeRcFromString
+        | SO::NativeRcAsPtr
+        | SO::NativeRcIntoRaw
+        | SO::NativeRcFromRaw
+        | SO::NativeRcIncStrong
+        | SO::NativeRcDecStrong
+        | SO::NativeRcNewCyclicAlloc
+        | SO::NativeRcNewCyclicInit
+        | SO::NativeRcDowncastUnchecked
+        | SO::NativeWeakNew
+        | SO::NativeWeakClone
+        | SO::NativeWeakDrop
+        | SO::NativeWeakUpgrade
+        | SO::NativeWeakStrongCount
+        | SO::NativeWeakWeakCount
+        | SO::NativeWeakPtrEq
+        | SO::NativeWeakAsPtr
+        | SO::NativeWeakIntoRaw
+        | SO::NativeWeakFromRaw => false,
     }
 }
 

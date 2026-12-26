@@ -5818,6 +5818,7 @@ mod phase_tests {
                     signed: false,
                     width: IntWidth::W32,
                 }),
+                is_freeze: false,
             },
         });
         let file = interns.intern_str("probe.rs");

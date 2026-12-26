@@ -359,10 +359,27 @@ pub(crate) const fn std_op_addr_free_arg_mode(
         }
 
         // Global-allocator `Rc`/`Arc` clone, deref, and drop (`backend/src/jir/classify.rs::rc_op`
-        // guarantees ZST `Global` allocator): reads the inner `NonNull<RcInner<T>>` without
-        // observing the outer `&Rc`/`&mut Rc` slot address and never returns a reference into
-        // `&Rc` itself. `std_op_deep_param0_addr_mode` stays fail-closed for `RefToWrappedAgg`.
-        S::RcClone | S::RcDeref | S::RcDrop => {
+        // guarantees ZST `Global` allocator), plus universal `NativeRc*`/`NativeWeak*` receiver
+        // hooks: read the inner `NonNull`/cell handle without observing the outer `&Rc`/`&mut Rc`/
+        // `&Weak`/`&mut Weak` slot address and never return a reference into the outer handle slot.
+        // `std_op_deep_param0_addr_mode` stays fail-closed for `RefToWrappedAgg`.
+        S::RcClone
+        | S::RcDeref
+        | S::RcDrop
+        | S::NativeRcClone
+        | S::NativeRcDeref
+        | S::NativeRcDrop
+        | S::NativeRcStrongCount
+        | S::NativeRcWeakCount
+        | S::NativeRcDowngrade
+        | S::NativeRcGetMutUnchecked
+        | S::NativeRcIsUnique
+        | S::NativeRcFromStr
+        | S::NativeWeakClone
+        | S::NativeWeakDrop
+        | S::NativeWeakUpgrade
+        | S::NativeWeakStrongCount
+        | S::NativeWeakWeakCount => {
             if arg_idx == 0 {
                 M::NoAddrNoRet
             } else {
@@ -440,7 +457,25 @@ pub(crate) const fn std_op_addr_free_arg_mode(
         | S::VecMemSwap
         | S::ManagedDealloc
         | S::DropInPlace
-        | S::NoAllocShimMarker => M::MayObserveOrEscape,
+        | S::NoAllocShimMarker
+        | S::NativeRcNew
+        | S::NativeRcDetachWeak
+        | S::NativeRcTryTake
+        | S::NativeRcFromVec
+        | S::NativeRcFromSliceCopy
+        | S::NativeRcFromString
+        | S::NativeRcAsPtr
+        | S::NativeRcIntoRaw
+        | S::NativeRcFromRaw
+        | S::NativeRcIncStrong
+        | S::NativeRcDecStrong
+        | S::NativeRcNewCyclicAlloc
+        | S::NativeRcNewCyclicInit
+        | S::NativeRcDowncastUnchecked
+        | S::NativeWeakNew
+        | S::NativeWeakAsPtr
+        | S::NativeWeakIntoRaw
+        | S::NativeWeakFromRaw => M::MayObserveOrEscape,
         S::BoxDrop | S::RefCellReplace => {
             if arg_idx == 0 {
                 M::NoAddrNoRet
@@ -448,7 +483,7 @@ pub(crate) const fn std_op_addr_free_arg_mode(
                 M::MayObserveOrEscape
             }
         }
-        S::RcSameAlloc | S::RcPtrEq => {
+        S::RcSameAlloc | S::RcPtrEq | S::NativeWeakPtrEq => {
             if arg_idx <= 1 {
                 M::NoAddrNoRet
             } else {

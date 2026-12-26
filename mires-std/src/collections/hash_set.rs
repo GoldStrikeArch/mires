@@ -89,12 +89,19 @@ impl<T, S> HashSet<T, S> {
     }
 
     /// Retains only the elements specified by the predicate.
-    #[inline]
+    #[inline(never)]
     pub fn retain<F>(&mut self, mut f: F)
     where
         F: FnMut(&T) -> bool,
     {
-        self.map.retain(|k, _| f(k));
+        let mut i = 0;
+        while i < self.map.keys.len() {
+            if f(&self.map.keys[i]) {
+                i += 1;
+            } else {
+                self.map.remove_dense_entry_at(i);
+            }
+        }
     }
 
     /// Creates an iterator which uses a closure to determine if an element should be removed.

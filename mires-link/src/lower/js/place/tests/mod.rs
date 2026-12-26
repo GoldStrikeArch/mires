@@ -56,6 +56,7 @@ pub(super) fn plain_js(peeled: TypeId, is_indirect: bool) -> JsFacts {
         peeled,
         byte_element: false,
         shape: mires_object::jir::types::JsShape::Plain,
+        is_freeze: false,
     }
 }
 
@@ -154,6 +155,7 @@ fn pod_flat_window_fixture() -> (Interns, PodFlatPlan, Func) {
                 } else {
                     mires_object::jir::types::JsShape::Plain
                 },
+                is_freeze: false,
             },
         }
     };
@@ -419,6 +421,7 @@ fn addr_observing_test_interns() -> Interns {
                 } else {
                     mires_object::jir::types::JsShape::Plain
                 },
+                is_freeze: false,
             },
         }
     };

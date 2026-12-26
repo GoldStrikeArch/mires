@@ -2680,6 +2680,7 @@ mod tests {
                     Some(i) => mires_object::jir::types::JsShape::Int(i),
                     None => mires_object::jir::types::JsShape::Plain,
                 },
+                is_freeze: false,
             },
         }
     }
@@ -3087,6 +3088,7 @@ mod tests {
                 peeled: id,
                 byte_element: false,
                 shape: mires_object::jir::types::JsShape::Plain,
+                is_freeze: false,
             },
         };
         interns
@@ -3749,6 +3751,7 @@ mod tests {
                         Some(i) => mires_object::jir::types::JsShape::Int(i),
                         None => mires_object::jir::types::JsShape::Plain,
                     },
+                    is_freeze: false,
                 },
             };
         let mk_slice = |id: u128, elem: TypeId| TypeDescriptor {
@@ -3764,6 +3767,7 @@ mod tests {
                 peeled: TypeId(id),
                 byte_element: false,
                 shape: mires_object::jir::types::JsShape::Plain,
+                is_freeze: false,
             },
         };
         let mk_ptr = |id: u128, pointee: TypeId, raw: bool, form: PointerForm| TypeDescriptor {
@@ -3792,6 +3796,7 @@ mod tests {
                 peeled: TypeId(id),
                 byte_element: false,
                 shape: mires_object::jir::types::JsShape::Pointer(form),
+                is_freeze: false,
             },
         };
 

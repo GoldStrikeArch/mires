@@ -3066,6 +3066,7 @@ mod offset_tests {
                     signed: false,
                     width: IntWidth::W8,
                 }),
+                is_freeze: false,
             },
         });
         let mut b = FuncBuilder::new(
@@ -3182,6 +3183,7 @@ mod offset_tests {
                     } else {
                         mires_object::jir::types::JsShape::Plain
                     },
+                    is_freeze: false,
                 }
             };
         interns.intern_type(TypeDescriptor {
@@ -3402,6 +3404,7 @@ mod offset_tests {
                     signed: false,
                     width: IntWidth::W8,
                 }),
+                is_freeze: false,
             },
         });
         interns.intern_type(TypeDescriptor {
@@ -3420,6 +3423,7 @@ mod offset_tests {
                 peeled: arr4_ty,
                 byte_element: false,
                 shape: mires_object::jir::types::JsShape::Plain,
+                is_freeze: false,
             },
         });
 
@@ -3528,6 +3532,7 @@ mod offset_tests {
                 peeled: id,
                 byte_element: false,
                 shape,
+                is_freeze: false,
             };
         interns.intern_type(TypeDescriptor {
             id: usize_ty,

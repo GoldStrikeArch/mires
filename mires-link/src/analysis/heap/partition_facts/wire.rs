@@ -15,12 +15,14 @@ use crate::item::JsName;
 use super::{
     try_map_vec, CompactBoxScanAcc, CompactBoxedSet, CompactTrackedZsts, HeapCalleeEdge,
     HeapCalleeGuard, ItemHeapFact, PartAddrFreeParamSummary, PartFieldRefCallDep,
-    PartFieldRefParamSummary, PartOffset0ParamSummary, PartPendingFieldSlotBorrow,
-    PartRawAllocCallSite, PartRawAllocSummary, PartitionHeapFacts, ALL_DROP_SKIP_BITS,
-    ALL_VALID_FLAGS, PARTITION_HEAP_FACTS_SCHEMA,
+    PartFieldRefParamSummary, PartNativeRcAudit, PartOffset0ParamSummary,
+    PartPendingFieldSlotBorrow, PartRawAllocCallSite, PartRawAllocSummary, PartRcCallEdge,
+    PartRcHookItem, PartRcHookTarget, PartitionHeapFacts, ALL_DROP_SKIP_BITS, ALL_VALID_FLAGS,
+    PARTITION_HEAP_FACTS_SCHEMA,
 };
 use crate::analysis::heap::addr_free::AddrFreeUnsizeDep;
 use crate::analysis::heap::boxes::FieldSlotKey;
+use crate::analysis::heap::native_rc::RcFamilyEntry;
 use crate::analysis::heap::{NonAdtBoxKey, NonAdtElemKey, ZstKey};
 
 // -------------------------------------------------------------------------------------------
@@ -974,17 +976,112 @@ impl PartitionHeapFacts {
                     )
                 })
                 .collect::<Vec<_>>(),
-            self.bare_arr_disqualified
-                .iter()
-                .map(|(&idx, tys)| {
-                    (
-                        idx,
-                        tys.iter()
-                            .map(|&t| pools.intern_type(t))
-                            .collect::<Vec<_>>(),
-                    )
-                })
-                .collect::<Vec<_>>(),
+            (
+                self.bare_arr_disqualified
+                    .iter()
+                    .map(|(&idx, tys)| {
+                        (
+                            idx,
+                            tys.iter()
+                                .map(|&t| pools.intern_type(t))
+                                .collect::<Vec<_>>(),
+                        )
+                    })
+                    .collect::<Vec<_>>(),
+                (
+                    self.drop_glues
+                        .iter()
+                        .map(|&(ty, name_idx)| (pools.intern_type(ty), name_idx))
+                        .collect::<Vec<_>>(),
+                    self.rc_tables
+                        .iter()
+                        .map(|entries| {
+                            entries
+                                .iter()
+                                .map(|e| {
+                                    (
+                                        pools.intern_type(e.handle_ty),
+                                        pools.intern_type(e.pointee_ty),
+                                        pools.intern_type(e.peeled_pointee_ty),
+                                        e.inner_ty.map(|t| pools.intern_type(t)),
+                                        e.elig_non_fat,
+                                        e.elig_fat,
+                                    )
+                                })
+                                .collect::<Vec<_>>()
+                        })
+                        .collect::<Vec<_>>(),
+                    self.item_rc_table
+                        .iter()
+                        .map(|(&idx, &tbl_idx)| (idx, tbl_idx))
+                        .collect::<Vec<_>>(),
+                    self.item_rc_hooks
+                        .iter()
+                        .map(|(&idx, h)| {
+                            (
+                                idx,
+                                encode_rc_hook_target(h.target, &mut pools),
+                                h.drop_tys
+                                    .iter()
+                                    .map(|&t| pools.intern_type(t))
+                                    .collect::<Vec<_>>(),
+                            )
+                        })
+                        .collect::<Vec<_>>(),
+                    self.item_rc_call_edges
+                        .iter()
+                        .map(|(&idx, edges)| {
+                            (
+                                idx,
+                                edges
+                                    .iter()
+                                    .map(|e| {
+                                        (
+                                            e.callee,
+                                            encode_rc_hook_target(e.target, &mut pools),
+                                            e.drop_tys
+                                                .iter()
+                                                .map(|&t| pools.intern_type(t))
+                                                .collect::<Vec<_>>(),
+                                        )
+                                    })
+                                    .collect::<Vec<_>>(),
+                            )
+                        })
+                        .collect::<Vec<_>>(),
+                    self.native_rc_audit
+                        .iter()
+                        .map(|(&idx, a)| {
+                            (
+                                idx,
+                                a.all,
+                                a.handles
+                                    .iter()
+                                    .map(|&t| pools.intern_type(t))
+                                    .collect::<Vec<_>>(),
+                                a.inners
+                                    .iter()
+                                    .map(|&t| pools.intern_type(t))
+                                    .collect::<Vec<_>>(),
+                                a.equiv_edges
+                                    .iter()
+                                    .map(|&(x, y)| (pools.intern_type(x), pools.intern_type(y)))
+                                    .collect::<Vec<_>>(),
+                                a.from_vec_deps
+                                    .iter()
+                                    .map(|&(v, r)| {
+                                        (v.map(|t| pools.intern_type(t)), pools.intern_type(r))
+                                    })
+                                    .collect::<Vec<_>>(),
+                                a.from_string_deps
+                                    .iter()
+                                    .map(|&t| pools.intern_type(t))
+                                    .collect::<Vec<_>>(),
+                            )
+                        })
+                        .collect::<Vec<_>>(),
+                ),
+            ),
         );
         let v9_extra_bytes = postcard::to_allocvec(&v9_extra_wire)
             .expect("invariant: PartitionHeapFacts v9 extra serialization is infallible");
@@ -1071,7 +1168,7 @@ impl PartitionHeapFacts {
             Vec<u32>,
             WireUnboxedBoxCandRaw,
             Vec<(u32, Vec<u32>)>,
-            Vec<(u32, Vec<u32>)>,
+            (Vec<(u32, Vec<u32>)>, WireNativeRcExtra),
         );
         let (
             (
@@ -1090,7 +1187,7 @@ impl PartitionHeapFacts {
                 ref_unboxed_box_raw,
                 unboxed_box_cand_raw,
                 unboxed_box_disq_raw,
-                bare_arr_disq_raw,
+                (bare_arr_disq_raw, native_rc_extra_raw),
             ),
             v9_rest,
         ) = postcard::take_from_bytes::<WireV9Extra>(&v9_extra_bytes).ok()?;
@@ -1179,6 +1276,15 @@ impl PartitionHeapFacts {
             bare_arr_disqualified.insert(idx, try_map_vec(tys, |t| resolver.ty(t))?);
         }
 
+        let DecodedNativeRcExtra {
+            drop_glues,
+            rc_tables,
+            item_rc_table,
+            item_rc_hooks,
+            item_rc_call_edges,
+            native_rc_audit,
+        } = decode_native_rc_wire_extra(native_rc_extra_raw, items.len(), &resolver)?;
+
         Some(Self {
             allocator_provider,
             has_native_type_candidate,
@@ -1206,7 +1312,191 @@ impl PartitionHeapFacts {
             unboxed_box_candidates,
             unboxed_box_disqualified,
             bare_arr_disqualified,
+            drop_glues,
+            rc_tables,
+            item_rc_table,
+            item_rc_hooks,
+            item_rc_call_edges,
+            native_rc_audit,
         })
+    }
+}
+
+type WireRcHookTarget = (u8, u32, u32, bool, bool);
+type WireRcTableRaw = Vec<Vec<(u32, u32, u32, Option<u32>, bool, bool)>>;
+type WireRcHooksRaw = Vec<(u32, WireRcHookTarget, Vec<u32>)>;
+type WireRcCallEdgesRaw = Vec<(u32, Vec<(u32, WireRcHookTarget, Vec<u32>)>)>;
+type WireNativeRcAuditRaw = Vec<(
+    u32,
+    bool,
+    Vec<u32>,
+    Vec<u32>,
+    Vec<(u32, u32)>,
+    Vec<(Option<u32>, u32)>,
+    Vec<u32>,
+)>;
+type WireNativeRcExtra = (
+    Vec<(u32, u32)>,
+    WireRcTableRaw,
+    Vec<(u32, u32)>,
+    WireRcHooksRaw,
+    WireRcCallEdgesRaw,
+    WireNativeRcAuditRaw,
+);
+
+struct DecodedNativeRcExtra {
+    drop_glues: Vec<(TypeId, u32)>,
+    rc_tables: Vec<Vec<RcFamilyEntry>>,
+    item_rc_table: BTreeMap<u32, u32>,
+    item_rc_hooks: BTreeMap<u32, PartRcHookItem>,
+    item_rc_call_edges: BTreeMap<u32, Vec<PartRcCallEdge>>,
+    native_rc_audit: BTreeMap<u32, PartNativeRcAudit>,
+}
+
+fn decode_native_rc_wire_extra(
+    raw: WireNativeRcExtra,
+    item_count: usize,
+    resolver: &WirePoolsResolver<'_>,
+) -> Option<DecodedNativeRcExtra> {
+    let (
+        drop_glues_raw,
+        rc_tables_raw,
+        item_rc_table_raw,
+        item_rc_hooks_raw,
+        item_rc_call_edges_raw,
+        native_rc_audit_raw,
+    ) = raw;
+    let drop_glues = try_map_vec(drop_glues_raw, |(ty_idx, name_idx)| {
+        Some((resolver.ty(ty_idx)?, resolver.check_str(name_idx)?))
+    })?;
+    let rc_tables = try_map_vec(rc_tables_raw, |entries_raw| {
+        try_map_vec(
+            entries_raw,
+            |(h_idx, pt_idx, peeled_pt_idx, inner_opt, elig_non_fat, elig_fat)| {
+                let inner_ty = match inner_opt {
+                    Some(t) => Some(resolver.ty(t)?),
+                    None => None,
+                };
+                Some(RcFamilyEntry {
+                    handle_ty: resolver.ty(h_idx)?,
+                    pointee_ty: resolver.ty(pt_idx)?,
+                    peeled_pointee_ty: resolver.ty(peeled_pt_idx)?,
+                    inner_ty,
+                    elig_non_fat,
+                    elig_fat,
+                })
+            },
+        )
+    })?;
+    let mut item_rc_table = BTreeMap::new();
+    for (idx, tbl_idx) in item_rc_table_raw {
+        if (idx as usize) >= item_count || (tbl_idx as usize) >= rc_tables.len() {
+            return None;
+        }
+        item_rc_table.insert(idx, tbl_idx);
+    }
+    let mut item_rc_hooks = BTreeMap::new();
+    for (idx, target_raw, drop_tys_raw) in item_rc_hooks_raw {
+        if (idx as usize) >= item_count {
+            return None;
+        }
+        item_rc_hooks.insert(
+            idx,
+            PartRcHookItem {
+                target: decode_rc_hook_target(target_raw, resolver)?,
+                drop_tys: try_map_vec(drop_tys_raw, |t| resolver.ty(t))?,
+            },
+        );
+    }
+    let mut item_rc_call_edges = BTreeMap::new();
+    for (idx, edges_raw) in item_rc_call_edges_raw {
+        if (idx as usize) >= item_count {
+            return None;
+        }
+        let edges = try_map_vec(edges_raw, |(callee_idx, target_raw, drop_tys_raw)| {
+            Some(PartRcCallEdge {
+                callee: resolver.check_str(callee_idx)?,
+                target: decode_rc_hook_target(target_raw, resolver)?,
+                drop_tys: try_map_vec(drop_tys_raw, |t| resolver.ty(t))?,
+            })
+        })?;
+        item_rc_call_edges.insert(idx, edges);
+    }
+    let mut native_rc_audit = BTreeMap::new();
+    for (idx, all, handles_raw, inners_raw, equiv_raw, from_vec_raw, from_str_raw) in
+        native_rc_audit_raw
+    {
+        if (idx as usize) >= item_count {
+            return None;
+        }
+        let handles = try_map_vec(handles_raw, |t| resolver.ty(t))?;
+        let inners = try_map_vec(inners_raw, |t| resolver.ty(t))?;
+        let equiv_edges =
+            try_map_vec(equiv_raw, |(a, b)| Some((resolver.ty(a)?, resolver.ty(b)?)))?;
+        let from_vec_deps = try_map_vec(from_vec_raw, |(v_opt, r)| {
+            let v = match v_opt {
+                Some(t) => Some(resolver.ty(t)?),
+                None => None,
+            };
+            Some((v, resolver.ty(r)?))
+        })?;
+        let from_string_deps = try_map_vec(from_str_raw, |t| resolver.ty(t))?;
+        native_rc_audit.insert(
+            idx,
+            PartNativeRcAudit {
+                all,
+                handles,
+                inners,
+                equiv_edges,
+                from_vec_deps,
+                from_string_deps,
+            },
+        );
+    }
+    Some(DecodedNativeRcExtra {
+        drop_glues,
+        rc_tables,
+        item_rc_table,
+        item_rc_hooks,
+        item_rc_call_edges,
+        native_rc_audit,
+    })
+}
+
+fn encode_rc_hook_target(
+    target: PartRcHookTarget,
+    pools: &mut WirePoolsBuilder,
+) -> (u8, u32, u32, bool, bool) {
+    match target {
+        PartRcHookTarget::Handle(h) => (0, pools.intern_type(h), 0, false, false),
+        PartRcHookTarget::Pointee {
+            pointee_ty,
+            peeled_pointee_ty,
+            elig_non_fat,
+            elig_fat,
+        } => (
+            1,
+            pools.intern_type(pointee_ty),
+            pools.intern_type(peeled_pointee_ty),
+            elig_non_fat,
+            elig_fat,
+        ),
+    }
+}
+
+fn decode_rc_hook_target(
+    raw: (u8, u32, u32, bool, bool),
+    resolver: &WirePoolsResolver<'_>,
+) -> Option<PartRcHookTarget> {
+    match raw {
+        (0, h_idx, 0, false, false) => Some(PartRcHookTarget::Handle(resolver.ty(h_idx)?)),
+        (1, pt_idx, peeled_pt_idx, elig_non_fat, elig_fat) => Some(PartRcHookTarget::Pointee {
+            pointee_ty: resolver.ty(pt_idx)?,
+            peeled_pointee_ty: resolver.ty(peeled_pt_idx)?,
+            elig_non_fat,
+            elig_fat,
+        }),
+        _ => None,
     }
 }
 

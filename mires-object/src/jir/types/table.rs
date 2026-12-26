@@ -836,6 +836,14 @@ impl TypeTable {
             .is_some_and(|descriptor| descriptor.js.byte_element)
     }
 
+    /// Whether the type satisfies `core::marker::Freeze` (contains no `UnsafeCell` outside
+    /// indirection). Fail-closed (`false`) for unknown type IDs.
+    #[inline]
+    pub fn is_freeze(&self, id: TypeId) -> bool {
+        self.get(id)
+            .is_some_and(|descriptor| descriptor.js.is_freeze)
+    }
+
     /// The JavaScript shape of a pointer type.
     #[inline]
     pub fn pointer_form(&self, id: TypeId) -> Option<PointerForm> {

@@ -92,6 +92,7 @@ fn wrapped_drop_fixture() -> WrappedDropFixture {
                 } else {
                     mires_object::jir::types::JsShape::Plain
                 },
+                is_freeze: false,
             },
         }
     };

@@ -337,6 +337,7 @@ fn test_type_table() -> TypeTable {
             peeled: TypeId(id),
             byte_element: false,
             shape,
+            is_freeze: false,
         },
     };
 

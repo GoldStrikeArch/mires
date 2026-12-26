@@ -37,6 +37,7 @@ use wire::{encode_float_width, encode_int_width};
 
 use super::addr_free::AddrFreeUnsizeDep;
 use super::boxes::{BoxScanAcc, BoxedSet, FieldSlotKey};
+use super::native_rc::{NativeRcAuditAcc, RcFamilyEntry};
 use super::unboxed_box::UnboxedBoxMeta;
 use super::{HeapAnalysis, NonAdtBoxKey, NonAdtElemKey, TrackedSet, ZstKey};
 
@@ -142,7 +143,7 @@ fn try_map_vec<T, U>(src: Vec<T>, mut f: impl FnMut(T) -> Option<U>) -> Option<V
 }
 
 /// Wire schema version embedded in [`PartitionHeapFacts::to_wire_bytes`].
-pub const PARTITION_HEAP_FACTS_SCHEMA: u32 = 16;
+pub const PARTITION_HEAP_FACTS_SCHEMA: u32 = 17;
 
 // Bitflags packed into `ItemHeapFact::flags`.
 const FLAG_IS_ROOT: u64 = 1 << 0;
@@ -179,7 +180,8 @@ const FLAG_BV_CATCH_UNWIND_CHECKS: u64 = 1 << 30;
 const FLAG_WEAK_GETRANDOM_FALLBACK: u64 = 1 << 31;
 const FLAG_FB_SATURATE_UNBOXED_BOX: u64 = 1 << 32;
 const FLAG_HAS_REACT_MEMO_ANCHOR: u64 = 1 << 33;
-const ALL_VALID_FLAGS: u64 = (1u64 << 34) - 1;
+const FLAG_FB_SATURATE_NATIVE_RC: u64 = 1 << 34;
+const ALL_VALID_FLAGS: u64 = (1u64 << 35) - 1;
 
 const DROP_SKIP_NSTR: u8 = 1 << 0;
 const DROP_SKIP_NVEC: u8 = 1 << 1;
@@ -593,6 +595,60 @@ impl ItemHeapFact {
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+enum PartRcHookTarget {
+    Handle(TypeId),
+    Pointee {
+        pointee_ty: TypeId,
+        peeled_pointee_ty: TypeId,
+        elig_non_fat: bool,
+        elig_fat: bool,
+    },
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct PartRcHookItem {
+    target: PartRcHookTarget,
+    drop_tys: Vec<TypeId>,
+}
+
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
+struct PartRcCallEdge {
+    callee: u32,
+    target: PartRcHookTarget,
+    drop_tys: Vec<TypeId>,
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+struct PartNativeRcAudit {
+    all: bool,
+    handles: Vec<TypeId>,
+    inners: Vec<TypeId>,
+    equiv_edges: Vec<(TypeId, TypeId)>,
+    from_vec_deps: Vec<(Option<TypeId>, TypeId)>,
+    from_string_deps: Vec<TypeId>,
+}
+
+impl PartNativeRcAudit {
+    fn from_acc(acc: NativeRcAuditAcc) -> Option<Self> {
+        if acc.is_empty() {
+            return None;
+        }
+        let (all, handles) = match acc.disqualified_handles {
+            TrackedSet::All => (true, Vec::new()),
+            TrackedSet::Exact(s) => (false, s.into_iter().collect()),
+        };
+        Some(Self {
+            all,
+            handles,
+            inners: acc.disqualified_inners.into_iter().collect(),
+            equiv_edges: acc.equiv_edges.into_iter().collect(),
+            from_vec_deps: acc.from_vec_deps.into_iter().collect(),
+            from_string_deps: acc.from_string_deps.into_iter().collect(),
+        })
+    }
+}
+
 /// Compact, deterministic, postcard-serializable per-partition facts for whole-program
 /// [`ByteViewPlan`] and [`HeapAnalysis`] solving.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
@@ -639,6 +695,21 @@ pub struct PartitionHeapFacts {
     unboxed_box_disqualified: BTreeMap<u32, Vec<TypeId>>,
     /// Per-item `Vec<T, Global>` types disqualified from bare JS `Array` erasure.
     bare_arr_disqualified: BTreeMap<u32, Vec<TypeId>>,
+    /// `BodySemantic::DropGlue { ty }` items in this partition (`(ty_or_peeled, str_idx)`) so
+    /// skipping active `NativeRcDrop` / `NativeRcDecStrong` hooks forwards pointee drop glues.
+    drop_glues: Vec<(TypeId, u32)>,
+    /// Deduplicated per-`TypeTable` global `Rc`/`Arc`/`Weak` family catalogs in this partition.
+    rc_tables: Vec<Vec<RcFamilyEntry>>,
+    /// Maps `local_item_idx` -> index into `self.rc_tables` for items whose `TypeTable` contains
+    /// at least one global `Rc`/`Arc`/`Weak` handle.
+    item_rc_table: BTreeMap<u32, u32>,
+    /// Per-item `NativeRc*`/`NativeWeak*` hook classification and forwarded drop-glue types.
+    item_rc_hooks: BTreeMap<u32, PartRcHookItem>,
+    /// Per-item JIR call edges invoking `NativeRc*`/`NativeWeak*` hooks.
+    item_rc_call_edges: BTreeMap<u32, Vec<PartRcCallEdge>>,
+    /// Per-item `NativeRc` layout-escape disqualifications, coercion equivalence edges, and
+    /// deferred `NativeRcFromVec` / `NativeRcFromString` dependencies.
+    native_rc_audit: BTreeMap<u32, PartNativeRcAudit>,
 }
 
 /// Result of whole-program [`ByteViewPlan`] and [`HeapAnalysis`] solving from merged

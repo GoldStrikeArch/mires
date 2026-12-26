@@ -29,8 +29,8 @@ use crate::lower::semantic_ops::map::{
 use crate::ptr_key::TypeTableKey;
 
 use super::{
-    btree_map_op_of, log_disqualify, repr_debug, CollectionItemOp, MapPlanEntry, NativeBody,
-    ReprCx, SupportedMapItem,
+    btree_map_op_of, log_disqualify, repr_debug, resolve_retain_plan, BTreeExtIterFamily,
+    BTreeExtOp, CollectionItemOp, MapPlanEntry, NativeBody, ReprCx, SupportedMapItem,
 };
 
 #[derive(Default)]
@@ -1064,6 +1064,35 @@ fn collect_dead_inline_intrinsic_fallbacks<'a>(
     dead
 }
 
+/// When a `NativeRcDrop` / `NativeRcDecStrong` hook item is skipped because universal `NativeRc`
+/// lowers the drop inline, its emitted JS still invokes `DropGlue(pointee)` (and `DropGlue(elem)`
+/// for slice pointees), so native-collection reachability MUST keep those drop glues live (just
+/// like `plan::rc_cell::audit` and `analysis::heap::FilterReprPolicy`).
+fn enqueue_skipped_native_rc_drop_glues(
+    callee: &LinkItem,
+    live: &BTreeSet<JsName>,
+    drop_glue: &crate::lower::js::host::DropGlueIndex,
+    seen: &mut BTreeSet<JsName>,
+    queue: &mut VecDeque<JsName>,
+) {
+    let Some((pointee, slice_elem)) =
+        crate::analysis::heap::native_rc::native_rc_drop_item_elem_tys(callee)
+    else {
+        return;
+    };
+    let interns = callee.jir.interns();
+    for ty in std::iter::once(pointee).chain(slice_elem) {
+        let peeled = interns.map_or(ty, |i| i.types.peeled(ty));
+        if let Some(glue) = drop_glue.get(&ty).or_else(|| drop_glue.get(&peeled)) {
+            if let Some(target) = live.get(glue.as_str()) {
+                if seen.insert(target.clone()) {
+                    queue.push_back(target.clone());
+                }
+            }
+        }
+    }
+}
+
 /// Enqueues direct calls, drop glues, `Const` symbol links, `VtableEq` targets, and
 /// `PointerCoercion` vtables spliced into `func` by pre-B1 inlining.
 #[expect(
@@ -1077,17 +1106,18 @@ fn enqueue_direct_func_targets(
     vtable_map: &BTreeMap<(TypeId, Option<DefinitionId>), &JsName>,
     live: &BTreeSet<JsName>,
     heap: &crate::analysis::heap::HeapPlan,
+    drop_glue: &crate::lower::js::host::DropGlueIndex,
     seen: &mut BTreeSet<JsName>,
     queue: &mut VecDeque<JsName>,
 ) {
     let mut enqueue_str = |target_str: &str| {
-        if let Some(target) = live.get(target_str) {
-            if table
-                .get(target)
-                .is_some_and(|callee| crate::analysis::heap::is_dead_native_hook_item(heap, callee))
-            {
+        if let Some(callee) = table.get(target_str) {
+            if crate::analysis::heap::is_dead_native_hook_item(heap, callee) {
+                enqueue_skipped_native_rc_drop_glues(callee, live, drop_glue, seen, queue);
                 return;
             }
+        }
+        if let Some(target) = live.get(target_str) {
             if seen.insert(target.clone()) {
                 queue.push_back(target.clone());
             }
@@ -1262,12 +1292,15 @@ pub(super) fn user_reachable_excluding_maps<F: std::borrow::Borrow<Func>>(
     while let Some(name) = queue.pop_front() {
         if let Some(body) = excluded_replaced_bodies.get(&name) {
             for ident in native_body_idents(body) {
-                if let Some(target) = live.get(ident.as_str()) {
-                    if table.get(target).is_some_and(|callee| {
-                        crate::analysis::heap::is_dead_native_hook_item(heap, callee)
-                    }) {
+                if let Some(callee) = table.get(ident.as_str()) {
+                    if crate::analysis::heap::is_dead_native_hook_item(heap, callee) {
+                        enqueue_skipped_native_rc_drop_glues(
+                            callee, live, drop_glue, &mut seen, &mut queue,
+                        );
                         continue;
                     }
+                }
+                if let Some(target) = live.get(ident.as_str()) {
                     if seen.insert(target.clone()) {
                         queue.push_back(target.clone());
                     }
@@ -1279,27 +1312,50 @@ pub(super) fn user_reachable_excluding_maps<F: std::borrow::Borrow<Func>>(
         // resolved custom element `DropGlue`.
         if let Some(&info) = supported_map_items.get(&name) {
             if supported_item_active_in_maps(info, maps, iter_to_maps) {
+                let mut enqueue_if_live = |target: &JsName| {
+                    if live.contains(target) && seen.insert(target.clone()) {
+                        queue.push_back(target.clone());
+                    }
+                };
                 match info.aux_ty {
                     Some(aux_ty) => {
                         if let Some(owners) = iter_to_maps.get(&aux_ty) {
                             for owner in owners {
-                                if let Some(glue) =
-                                    maps.get(owner).and_then(MapPlanEntry::active_drop_glue)
-                                {
-                                    if live.contains(glue) && seen.insert(glue.clone()) {
-                                        queue.push_back(glue.clone());
+                                if let Some(entry) = maps.get(owner) {
+                                    if let Some(glue) = entry.active_drop_glue() {
+                                        enqueue_if_live(glue);
+                                    }
+                                    if let Some(k_glue) = entry.active_key_drop_glue() {
+                                        enqueue_if_live(k_glue);
                                     }
                                 }
                             }
                         }
                     }
                     None => {
-                        if let Some(glue) = maps
-                            .get(&info.map_ty)
-                            .and_then(MapPlanEntry::active_drop_glue)
-                        {
-                            if live.contains(glue) && seen.insert(glue.clone()) {
-                                queue.push_back(glue.clone());
+                        if let Some(entry) = maps.get(&info.map_ty) {
+                            if let Some(glue) = entry.active_drop_glue() {
+                                enqueue_if_live(glue);
+                            }
+                            if let Some(k_glue) = entry.active_key_drop_glue() {
+                                enqueue_if_live(k_glue);
+                            }
+                        }
+                        if info.op == CollectionItemOp::Retain {
+                            if let Some(item) = table.get(&name) {
+                                if let Some(plan) = resolve_retain_plan(
+                                    item,
+                                    table,
+                                    info.kind,
+                                    info.map_ty,
+                                    cx,
+                                    &BTreeSet::new(),
+                                ) {
+                                    enqueue_if_live(&plan.call_mut);
+                                    if let Some(f_glue) = &plan.f_drop_glue {
+                                        enqueue_if_live(f_glue);
+                                    }
+                                }
                             }
                         }
                     }
@@ -1311,6 +1367,7 @@ pub(super) fn user_reachable_excluding_maps<F: std::borrow::Borrow<Func>>(
             continue;
         };
         if crate::analysis::heap::is_dead_native_hook_item(heap, item) {
+            enqueue_skipped_native_rc_drop_glues(item, live, drop_glue, &mut seen, &mut queue);
             continue;
         }
         // Under `heap.native_vec_enabled`, `DropGlue(Vec<T, Global>)` runs a native JS loop over
@@ -1339,12 +1396,15 @@ pub(super) fn user_reachable_excluding_maps<F: std::borrow::Borrow<Func>>(
         ) {
             let mut enqueue_link = |link: Option<&str>| {
                 if let Some(target_str) = link {
-                    if let Some(target) = live.get(target_str) {
-                        if table.get(target).is_some_and(|callee| {
-                            crate::analysis::heap::is_dead_native_hook_item(heap, callee)
-                        }) {
+                    if let Some(callee) = table.get(target_str) {
+                        if crate::analysis::heap::is_dead_native_hook_item(heap, callee) {
+                            enqueue_skipped_native_rc_drop_glues(
+                                callee, live, drop_glue, &mut seen, &mut queue,
+                            );
                             return;
                         }
+                    }
+                    if let Some(target) = live.get(target_str) {
                         if seen.insert(target.clone()) {
                             queue.push_back(target.clone());
                         }
@@ -1373,15 +1433,16 @@ pub(super) fn user_reachable_excluding_maps<F: std::borrow::Borrow<Func>>(
             if dead_inline_intrinsic_fallbacks.contains(referenced.as_str()) {
                 continue;
             }
-            if live.contains(referenced) {
-                if table.get(referenced).is_some_and(|callee| {
-                    crate::analysis::heap::is_dead_native_hook_item(heap, callee)
-                }) {
+            if let Some(callee) = table.get(referenced) {
+                if crate::analysis::heap::is_dead_native_hook_item(heap, callee) {
+                    enqueue_skipped_native_rc_drop_glues(
+                        callee, live, drop_glue, &mut seen, &mut queue,
+                    );
                     continue;
                 }
-                if seen.insert(referenced.clone()) {
-                    queue.push_back(referenced.clone());
-                }
+            }
+            if live.contains(referenced) && seen.insert(referenced.clone()) {
+                queue.push_back(referenced.clone());
             }
         }
         if let (Some(Ok(func)), Some(interns)) = (funcs.get(&name), item.jir.interns()) {
@@ -1392,6 +1453,7 @@ pub(super) fn user_reachable_excluding_maps<F: std::borrow::Borrow<Func>>(
                 &vtable_map,
                 live,
                 heap,
+                drop_glue,
                 &mut seen,
                 &mut queue,
             );
@@ -2753,10 +2815,26 @@ pub(super) fn audit_reachable_items<F: std::borrow::Borrow<Func>>(
                                         | MapOp::Entry
                                         | MapOp::IterMut
                                         | MapOp::ValuesMut,
-                                    ) => {
-                                        audit.maps_with_mut_handle.insert(info.map_ty);
+                                    )
+                                    | CollectionItemOp::BTreeExt(
+                                        BTreeExtOp::IterMut
+                                        | BTreeExtOp::ValuesMut
+                                        | BTreeExtOp::RangeMut
+                                        | BTreeExtOp::FirstEntry
+                                        | BTreeExtOp::LastEntry,
+                                    )
+                                    | CollectionItemOp::Retain => {
+                                        if info.kind != NativeCollectionKind::StdHashSet {
+                                            audit.maps_with_mut_handle.insert(info.map_ty);
+                                        }
                                     }
                                     CollectionItemOp::Basic(MapOp::Get | MapOp::GetKeyValue)
+                                    | CollectionItemOp::BTreeExt(
+                                        BTreeExtOp::FirstKeyValue
+                                        | BTreeExtOp::LastKeyValue
+                                        | BTreeExtOp::IterNext(BTreeExtIterFamily::Range)
+                                        | BTreeExtOp::IterNextBack(BTreeExtIterFamily::Range),
+                                    )
                                     | CollectionItemOp::HashAux(HashAuxOp::IterNext(
                                         HashIterFamily::HostIter
                                         | HashIterFamily::MapIter
@@ -2789,6 +2867,32 @@ pub(super) fn audit_reachable_items<F: std::borrow::Borrow<Func>>(
                                         | MapOp::Drop,
                                     )
                                     | CollectionItemOp::BTreeOrdered(_)
+                                    | CollectionItemOp::BTreeExt(
+                                        BTreeExtOp::PopFirst
+                                        | BTreeExtOp::PopLast
+                                        | BTreeExtOp::IntoKeys
+                                        | BTreeExtOp::IntoValues
+                                        | BTreeExtOp::Range
+                                        | BTreeExtOp::IterNext(
+                                            BTreeExtIterFamily::IterMut
+                                            | BTreeExtIterFamily::ValuesMut
+                                            | BTreeExtIterFamily::IntoKeys
+                                            | BTreeExtIterFamily::IntoValues
+                                            | BTreeExtIterFamily::RangeMut,
+                                        )
+                                        | BTreeExtOp::IterNextBack(
+                                            BTreeExtIterFamily::IterMut
+                                            | BTreeExtIterFamily::ValuesMut
+                                            | BTreeExtIterFamily::IntoKeys
+                                            | BTreeExtIterFamily::IntoValues
+                                            | BTreeExtIterFamily::RangeMut,
+                                        )
+                                        | BTreeExtOp::IterSizeHint(_)
+                                        | BTreeExtOp::IterLen(_)
+                                        | BTreeExtOp::IterClone(_)
+                                        | BTreeExtOp::IterDefault(_)
+                                        | BTreeExtOp::IterDrop(_),
+                                    )
                                     | CollectionItemOp::HashAux(
                                         HashAuxOp::OccupiedKey
                                         | HashAuxOp::OccupiedGet
@@ -2923,10 +3027,18 @@ pub(super) fn audit_reachable_items<F: std::borrow::Borrow<Func>>(
         if let Some(info) = supported_map_items.get(name) {
             if info.is_active_in(active_maps, active_iter_types) {
                 if info.aux_ty.is_none()
-                    && matches!(
+                    && (matches!(
                         info.op,
                         CollectionItemOp::Basic(MapOp::Entry | MapOp::IterMut | MapOp::ValuesMut)
-                    )
+                            | CollectionItemOp::BTreeExt(
+                                BTreeExtOp::IterMut
+                                    | BTreeExtOp::ValuesMut
+                                    | BTreeExtOp::RangeMut
+                                    | BTreeExtOp::FirstEntry
+                                    | BTreeExtOp::LastEntry
+                            )
+                    ) || (info.op == CollectionItemOp::Retain
+                        && info.kind != NativeCollectionKind::StdHashSet))
                 {
                     audit.maps_with_mut_handle.insert(info.map_ty);
                 }
@@ -9253,6 +9365,14 @@ impl<'a, 'b> NativeTypeAuditor<'a, 'b> {
             if matches!(
                 op_kind,
                 CollectionItemOp::Basic(MapOp::Entry | MapOp::IterMut | MapOp::ValuesMut)
+                    | CollectionItemOp::BTreeExt(
+                        BTreeExtOp::IterMut
+                            | BTreeExtOp::ValuesMut
+                            | BTreeExtOp::RangeMut
+                            | BTreeExtOp::FirstEntry
+                            | BTreeExtOp::LastEntry
+                    )
+                    | CollectionItemOp::Retain
             ) {
                 self.audit.maps_with_mut_handle.insert(map_ty);
             } else if op_kind == CollectionItemOp::Basic(MapOp::GetMut)
@@ -9293,6 +9413,12 @@ impl<'a, 'b> NativeTypeAuditor<'a, 'b> {
             } else if matches!(
                 op_kind,
                 CollectionItemOp::Basic(MapOp::GetKeyValue)
+                    | CollectionItemOp::BTreeExt(
+                        BTreeExtOp::FirstKeyValue
+                            | BTreeExtOp::LastKeyValue
+                            | BTreeExtOp::IterNext(BTreeExtIterFamily::Range)
+                            | BTreeExtOp::IterNextBack(BTreeExtIterFamily::Range)
+                    )
                     | CollectionItemOp::HashAux(HashAuxOp::IterNext(
                         HashIterFamily::HostIter | HashIterFamily::MapIter
                     ))
@@ -9343,8 +9469,18 @@ impl<'a, 'b> NativeTypeAuditor<'a, 'b> {
                         match info.op {
                             CollectionItemOp::Basic(
                                 MapOp::GetMut | MapOp::Entry | MapOp::IterMut | MapOp::ValuesMut,
-                            ) => {
-                                self.audit.maps_with_mut_handle.insert(info.map_ty);
+                            )
+                            | CollectionItemOp::BTreeExt(
+                                BTreeExtOp::IterMut
+                                | BTreeExtOp::ValuesMut
+                                | BTreeExtOp::RangeMut
+                                | BTreeExtOp::FirstEntry
+                                | BTreeExtOp::LastEntry,
+                            )
+                            | CollectionItemOp::Retain => {
+                                if info.kind != NativeCollectionKind::StdHashSet {
+                                    self.audit.maps_with_mut_handle.insert(info.map_ty);
+                                }
                             }
                             CollectionItemOp::Basic(MapOp::Get)
                             | CollectionItemOp::HashAux(HashAuxOp::IterNext(
@@ -9364,6 +9500,12 @@ impl<'a, 'b> NativeTypeAuditor<'a, 'b> {
                                 }
                             }
                             CollectionItemOp::Basic(MapOp::GetKeyValue)
+                            | CollectionItemOp::BTreeExt(
+                                BTreeExtOp::FirstKeyValue
+                                | BTreeExtOp::LastKeyValue
+                                | BTreeExtOp::IterNext(BTreeExtIterFamily::Range)
+                                | BTreeExtOp::IterNextBack(BTreeExtIterFamily::Range),
+                            )
                             | CollectionItemOp::HashAux(HashAuxOp::IterNext(
                                 HashIterFamily::HostIter | HashIterFamily::MapIter,
                             )) => {
@@ -9405,6 +9547,32 @@ impl<'a, 'b> NativeTypeAuditor<'a, 'b> {
                                 | MapOp::Drop,
                             )
                             | CollectionItemOp::BTreeOrdered(_)
+                            | CollectionItemOp::BTreeExt(
+                                BTreeExtOp::PopFirst
+                                | BTreeExtOp::PopLast
+                                | BTreeExtOp::IntoKeys
+                                | BTreeExtOp::IntoValues
+                                | BTreeExtOp::Range
+                                | BTreeExtOp::IterNext(
+                                    BTreeExtIterFamily::IterMut
+                                    | BTreeExtIterFamily::ValuesMut
+                                    | BTreeExtIterFamily::IntoKeys
+                                    | BTreeExtIterFamily::IntoValues
+                                    | BTreeExtIterFamily::RangeMut,
+                                )
+                                | BTreeExtOp::IterNextBack(
+                                    BTreeExtIterFamily::IterMut
+                                    | BTreeExtIterFamily::ValuesMut
+                                    | BTreeExtIterFamily::IntoKeys
+                                    | BTreeExtIterFamily::IntoValues
+                                    | BTreeExtIterFamily::RangeMut,
+                                )
+                                | BTreeExtOp::IterSizeHint(_)
+                                | BTreeExtOp::IterLen(_)
+                                | BTreeExtOp::IterClone(_)
+                                | BTreeExtOp::IterDefault(_)
+                                | BTreeExtOp::IterDrop(_),
+                            )
                             | CollectionItemOp::HashAux(
                                 HashAuxOp::OccupiedKey
                                 | HashAuxOp::OccupiedGet

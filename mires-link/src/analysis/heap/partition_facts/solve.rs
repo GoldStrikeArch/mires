@@ -4,13 +4,14 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use mires_object::item::AllocatorProvider;
-use mires_object::jir::semantic::DefinitionId;
+use mires_object::jir::semantic::{DefinitionId, ItemId};
 use mires_object::jir::types::TypeId;
 use mires_object::object::ItemKind;
 
 use crate::analysis::byte_views::ByteViewPlan;
 use crate::analysis::ptr_world::{
-    solve_ptr_world, PtrNode, PtrWorldPartitionSummary, PtrWorldPlan, PtrWorldSolveConfig,
+    solve_ptr_world, ComponentFlags, PtrNode, PtrWorldPartitionSummary, PtrWorldPlan,
+    PtrWorldSolveConfig,
 };
 use crate::analysis::reach::InterceptedOpPolicy;
 use crate::fast_hash::{LookupMap, LookupSet};
@@ -25,8 +26,8 @@ use super::dense_index::{
 use super::{
     CompactBoxScanAcc, CompactBoxedSet, CompactTrackedZsts, HashFieldSlotKey, HashZstKey,
     ItemHeapFact, PartFieldRefCallDep, PartFieldRefParamSummary, PartitionHeapFacts,
-    PartitionHeapSolveResult, FLAG_FB_SATURATE_PACKED_ARR, FLAG_FB_SATURATE_UNBOXED_BOX,
-    FLAG_HAS_REACT_MEMO_ANCHOR,
+    PartitionHeapSolveResult, FLAG_FB_SATURATE_NATIVE_RC, FLAG_FB_SATURATE_PACKED_ARR,
+    FLAG_FB_SATURATE_UNBOXED_BOX, FLAG_HAS_REACT_MEMO_ANCHOR,
 };
 use crate::analysis::heap::addr_free::{
     solve_addr_free_ref_params_from_summaries_with_vtables,
@@ -37,6 +38,9 @@ use crate::analysis::heap::addr_free::{
 use crate::analysis::heap::boxes::{
     apply_pending_field_slot_borrows, solve_safe_field_ref_params_from_summaries, BoxFinalizeCtx,
     BoxScanAcc, BoxedSet, FieldRefCallDep, FieldRefParamSummary, PendingFieldSlotBorrow,
+};
+use crate::analysis::heap::native_rc::{
+    close_disqualified_rcs_from_entries, native_rc_env_enabled, NativeRcAuditAcc, RcFamilyEntry,
 };
 use crate::analysis::heap::{
     debug_enabled, AddrFreeRefParams, HeapAnalysis, HeapPlan, HeapPlanExt, HeapPlanFlags,
@@ -59,6 +63,7 @@ impl ConvergedFlags {
     const NEEDS_TIER_A_ISOLATION: u16 = 1 << 8;
     const RAW_ALLOC_NON_RC_PRE_ISO: u16 = 1 << 9;
     const ANY_BYTE_RETYPE_CANDIDATE: u16 = 1 << 10;
+    const NEXT_NATIVE_RC: u16 = 1 << 11;
 
     const fn empty() -> Self {
         Self(0)
@@ -80,6 +85,7 @@ struct ReachFixpointConverged {
     reach: HeapReachFlags,
     flags: ConvergedFlags,
     next_disq_vecs: BTreeSet<TypeId>,
+    native_rc_disqualified: TrackedSet<TypeId>,
 }
 
 fn collect_reachable_vec_rc_flags(
@@ -138,6 +144,177 @@ struct DensePtrWorldInput<'a> {
     solve_cfg: PtrWorldSolveConfig,
 }
 
+fn skipped_hook_node_kind(node: PtrNode, skipped: &BTreeSet<ItemId>) -> Option<bool> {
+    match node {
+        PtrNode::FnParam { item, .. } | PtrNode::ParamPointee { item, .. }
+            if skipped.contains(&item) =>
+        {
+            Some(false)
+        }
+        PtrNode::FnRet { item } | PtrNode::RetPointee { item } if skipped.contains(&item) => {
+            Some(true)
+        }
+        PtrNode::FnParam { .. }
+        | PtrNode::FnRet { .. }
+        | PtrNode::ParamPointee { .. }
+        | PtrNode::RetPointee { .. }
+        | PtrNode::AdtField { .. }
+        | PtrNode::AnonField { .. }
+        | PtrNode::IndirectPointee { .. }
+        | PtrNode::Static { .. }
+        | PtrNode::AllocSite { .. }
+        | PtrNode::LocalClass { .. }
+        | PtrNode::IndirectSig { .. }
+        | PtrNode::DynVtableSlot { .. }
+        | PtrNode::OpaqueExternal => None,
+    }
+}
+
+fn merge_item_pw_pruning_skipped_hooks(
+    pw: &PtrWorldPartitionSummary,
+    skipped_hooks: &BTreeSet<ItemId>,
+    merged: &mut PtrWorldPartitionSummary,
+) {
+    let touches_skipped = !skipped_hooks.is_empty()
+        && (pw.edges.iter().any(|(a, b)| {
+            skipped_hook_node_kind(*a, skipped_hooks).is_some()
+                || skipped_hook_node_kind(*b, skipped_hooks).is_some()
+        }) || pw
+            .node_flags
+            .keys()
+            .any(|n| skipped_hook_node_kind(*n, skipped_hooks).is_some())
+            || pw.struct_ptr_nodes.values().any(|ns| {
+                ns.iter()
+                    .any(|n| skipped_hook_node_kind(*n, skipped_hooks).is_some())
+            })
+            || pw.item_nodes.values().any(|(_, ns)| {
+                ns.iter()
+                    .any(|n| skipped_hook_node_kind(*n, skipped_hooks).is_some())
+            })
+            || pw.stored_ptr_deps.iter().any(|(o, i)| {
+                skipped_hook_node_kind(*o, skipped_hooks).is_some()
+                    || skipped_hook_node_kind(*i, skipped_hooks).is_some()
+            }));
+    if !touches_skipped {
+        merged.merge(pw);
+        return;
+    }
+
+    // Build local adjacency within this single item so skipped hook `FnParam`/`FnRet` nodes
+    // extracted under `PtrSkipContext::baseline()` are contracted into a local non-skipped
+    // partner (preserving intra-item equivalence and attaching `HAS_W1_SOURCE` on skipped hook
+    // returns) without unifying distinct callers across partitions.
+    let mut adj: BTreeMap<PtrNode, Vec<PtrNode>> = BTreeMap::new();
+    for &(a, b) in &pw.edges {
+        adj.entry(a).or_default().push(b);
+        adj.entry(b).or_default().push(a);
+    }
+    let mut remap: BTreeMap<PtrNode, Option<PtrNode>> = BTreeMap::new();
+    let mut visited: BTreeSet<PtrNode> = BTreeSet::new();
+    let mut stack: Vec<PtrNode> = Vec::new();
+    for &start in adj.keys() {
+        if skipped_hook_node_kind(start, skipped_hooks).is_none() || remap.contains_key(&start) {
+            continue;
+        }
+        visited.clear();
+        stack.clear();
+        visited.insert(start);
+        stack.push(start);
+        let mut comp_skipped = Vec::new();
+        let mut best_real: Option<PtrNode> = None;
+        while let Some(cur) = stack.pop() {
+            if skipped_hook_node_kind(cur, skipped_hooks).is_some() {
+                comp_skipped.push(cur);
+            } else {
+                best_real = Some(match best_real {
+                    Some(prev) => prev.min(cur),
+                    None => cur,
+                });
+            }
+            if let Some(nbs) = adj.get(&cur) {
+                for &nb in nbs {
+                    if visited.insert(nb) {
+                        stack.push(nb);
+                    }
+                }
+            }
+        }
+        for s in comp_skipped {
+            remap.insert(s, best_real);
+        }
+    }
+    let map_node = |n: PtrNode| -> Option<PtrNode> {
+        if skipped_hook_node_kind(n, skipped_hooks).is_some() {
+            remap.get(&n).copied().flatten()
+        } else {
+            Some(n)
+        }
+    };
+
+    let mut active_nodes: BTreeSet<PtrNode> = BTreeSet::new();
+    for &(a, b) in &pw.edges {
+        if let (Some(ma), Some(mb)) = (map_node(a), map_node(b)) {
+            if ma != mb {
+                merged.add_edge(ma, mb);
+                active_nodes.insert(ma);
+                active_nodes.insert(mb);
+            }
+        }
+    }
+    for (&node, &flags) in &pw.node_flags {
+        if let Some(target) = map_node(node) {
+            merged.add_flags(target, flags);
+            active_nodes.insert(target);
+        }
+    }
+    for (&s, &target_opt) in &remap {
+        if skipped_hook_node_kind(s, skipped_hooks) == Some(true) {
+            if let Some(target) = target_opt {
+                merged.add_flags(
+                    target,
+                    ComponentFlags::from_bits(ComponentFlags::HAS_W1_SOURCE),
+                );
+                active_nodes.insert(target);
+            }
+        }
+    }
+    for (&def, nodes) in &pw.struct_ptr_nodes {
+        for &n in nodes {
+            if let Some(target) = map_node(n) {
+                merged.record_struct_node(def, target);
+                active_nodes.insert(target);
+            }
+        }
+    }
+    for &(o, i) in &pw.stored_ptr_deps {
+        if let (Some(mo), Some(mi)) = (map_node(o), map_node(i)) {
+            merged.add_stored_ptr_dep(mo, mi);
+            active_nodes.insert(mo);
+            active_nodes.insert(mi);
+        }
+    }
+    for (&item_id, (pc, nodes)) in &pw.item_nodes {
+        merged.record_item(item_id, *pc);
+        if let Some((_, dest)) = merged.item_nodes.get_mut(&item_id) {
+            for &n in nodes {
+                if let Some(target) = map_node(n) {
+                    if !matches!(
+                        target,
+                        PtrNode::ParamPointee { .. } | PtrNode::RetPointee { .. }
+                    ) || active_nodes.contains(&target)
+                    {
+                        dest.insert(target);
+                    }
+                }
+            }
+        }
+    }
+    merged
+        .vtable_methods
+        .extend(pw.vtable_methods.iter().copied());
+    merged.has_opaque_fallback |= pw.has_opaque_fallback;
+}
+
 fn merge_and_solve_ptr_world_dense(input: DensePtrWorldInput<'_>) -> PtrWorldPlan {
     let DensePtrWorldInput {
         facts,
@@ -154,15 +331,36 @@ fn merge_and_solve_ptr_world_dense(input: DensePtrWorldInput<'_>) -> PtrWorldPla
     let empty_type_set = BTreeSet::new();
     let vec_disq_for_pw = vec_internally_accessed.exact().unwrap_or(&empty_type_set);
     let rc_retyped_for_pw = rc_retyped.exact().unwrap_or(&empty_type_set);
+    let mut skipped_hooks: BTreeSet<ItemId> = BTreeSet::new();
+    for item in &index.items {
+        if dense_skips_hook_item(
+            facts,
+            index,
+            item,
+            final_op_policy,
+            vec_disq_for_pw,
+            rc_retyped.exact(),
+            rc_retyped_for_pw,
+        ) {
+            if let Some(pw) = facts[item.part_idx as usize]
+                .ptr_world_items
+                .get(&item.local_idx)
+            {
+                skipped_hooks.extend(pw.item_nodes.keys().copied());
+            }
+        }
+    }
     for (idx, item) in index.items.iter().enumerate() {
         if color[idx] == 0 {
             continue;
         }
         if dense_skips_hook_item(
             facts,
+            index,
             item,
             final_op_policy,
             vec_disq_for_pw,
+            rc_retyped.exact(),
             rc_retyped_for_pw,
         ) {
             continue;
@@ -171,7 +369,7 @@ fn merge_and_solve_ptr_world_dense(input: DensePtrWorldInput<'_>) -> PtrWorldPla
             .ptr_world_items
             .get(&item.local_idx)
         {
-            merged_ptr_world.merge(pw);
+            merge_item_pw_pruning_skipped_hooks(pw, &skipped_hooks, &mut merged_ptr_world);
             if cli_roots.contains(item.name.as_str()) {
                 for (&item_id, &(pc, _)) in &pw.item_nodes {
                     for pi in 0..pc {
@@ -267,6 +465,7 @@ fn finalize_partition_heap_solve(
         reach,
         flags: conv_flags,
         next_disq_vecs,
+        native_rc_disqualified,
     } = conv;
     let typed_heap_enabled = conv_flags.has(ConvergedFlags::TYPED_HEAP_ENABLED);
     let eff_non_rc_raw_alloc = conv_flags.has(ConvergedFlags::EFF_NON_RC_RAW_ALLOC);
@@ -274,6 +473,7 @@ fn finalize_partition_heap_solve(
     let next_typed = conv_flags.has(ConvergedFlags::NEXT_TYPED);
     let next_vec = conv_flags.has(ConvergedFlags::NEXT_VEC);
     let next_string = conv_flags.has(ConvergedFlags::NEXT_STRING);
+    let next_native_rc = conv_flags.has(ConvergedFlags::NEXT_NATIVE_RC);
     let all_rc_retyped = conv_flags.has(ConvergedFlags::ALL_RC_RETYPED);
     let has_fallback_fn = conv_flags.has(ConvergedFlags::HAS_FALLBACK_FN);
     let needs_tier_a_isolation = conv_flags.has(ConvergedFlags::NEEDS_TIER_A_ISOLATION);
@@ -296,24 +496,12 @@ fn finalize_partition_heap_solve(
         TypedHeapMode::Off
     };
     if debug_enabled() {
-        eprintln!(
-            "[heap.part] typed={} typed_mode={:?} nvec={} nstr={} raw_alloc={} non_rc_raw={} raw_non_rc_pre_iso={} retype_block={} needs_iso={} str_int={} vec_int={} str_into_bytes={} str_from_vec={} vec_from_raw={} bv_raw={} bv_elide_scalar={} fat_str={} str_prov_obs={}",
-            typed_heap_enabled,
+        log_partition_heap_summary(
             typed_heap_mode,
-            next_vec,
-            next_string,
-            reach.raw_alloc_reach.any(),
-            eff_non_rc_raw_alloc,
-            raw_alloc_non_rc_pre_iso,
-            byte_buf_retyped_on_tier_a,
-            needs_tier_a_isolation,
-            reach.has(HeapReachFlags::STRING_INTERNALLY_ACCESSED),
-            reach.has(HeapReachFlags::VEC_INTERNALLY_ACCESSED),
-            reach.has(HeapReachFlags::NATIVE_STR_INTO_BYTES),
-            reach.has(HeapReachFlags::NATIVE_STR_FROM_VEC),
-            reach.has(HeapReachFlags::NATIVE_VEC_FROM_RAW_PARTS),
-            byte_views.raw_byte_derefs(),
-            byte_views.elide_scale_scalar(),
+            &reach,
+            conv_flags,
+            native_rc_disqualified.exact_len(),
+            byte_views,
             fat_str,
             string_provenance_observed,
         );
@@ -389,7 +577,7 @@ fn finalize_partition_heap_solve(
         BTreeSet::new()
     };
     let has_int_to_ptr = reach.effective_has_int_to_ptr();
-    let (vec_internally_accessed, rc_retyped) = collect_reachable_vec_rc_flags(
+    let (vec_internally_accessed, mut rc_retyped) = collect_reachable_vec_rc_flags(
         facts,
         index,
         &scratch.reachable_jir_list,
@@ -397,6 +585,13 @@ fn finalize_partition_heap_solve(
         reach.has(HeapReachFlags::VEC_INTERNALLY_ACCESSED),
         all_rc_retyped,
     );
+    // Compute `rc_retype_reachable` strictly from genuine `retype_rc` hits BEFORE merging
+    // per-type disqualified `NativeRc`/`NativeWeak` handles into `ext.rc_retyped` (their key
+    // spaces are disjoint: handles vs `RcInner`/slice tails), matching monolithic `finalize_plan`.
+    let rc_retype_reachable = reach.has(HeapReachFlags::RC_RETYPE_REACHABLE) || has_fallback_fn;
+    if next_native_rc {
+        rc_retyped.merge(native_rc_disqualified);
+    }
     // Use pre-isolation `reach.raw_alloc_reach.non_rc()` matching monolithic `finalize_plan`.
     let world2_mode = World2Mode::compute(reach.world2_demand(default_allocator));
     if debug_enabled() {
@@ -414,6 +609,7 @@ fn finalize_partition_heap_solve(
             InterceptedOpPolicy::NATIVE_VEC,
             next_vec && !vec_internally_accessed.is_all(),
         )
+        .with_flag(InterceptedOpPolicy::NATIVE_RC, next_native_rc)
         .with_flag(InterceptedOpPolicy::FAT_STR, fat_str)
         .with_flag(
             InterceptedOpPolicy::RC_ALLOC_SLICE,
@@ -449,45 +645,32 @@ fn finalize_partition_heap_solve(
             reach.string_capacity_observed(),
         )
         .with(HeapPlanFlags::NATIVE_VEC, native_vec_enabled)
-        .with(
-            HeapPlanFlags::RC_RETYPE_REACHABLE,
-            reach.has(HeapReachFlags::RC_RETYPE_REACHABLE) || has_fallback_fn,
-        )
+        .with(HeapPlanFlags::NATIVE_RC, next_native_rc)
+        .with(HeapPlanFlags::RC_RETYPE_REACHABLE, rc_retype_reachable)
         .with(HeapPlanFlags::FAT_STR, fat_str);
-    let mut plan = HeapPlan {
+    let plain_box_only = boxes.plain_box_only;
+    let plan = build_final_heap_plan(FinalHeapPlanParts {
         typed_heap_mode,
         world2_mode,
-        flags: plan_flags,
-        raw_alloc_reach: effective_raw_alloc,
-        boxed_defs: boxes.boxed_defs,
-        boxed_non_adt_keys: boxes.boxed_non_adt_keys,
-        raw_field_projected_defs: boxes.raw_field_projected_defs,
-        raw_field_projected_non_adt_keys: boxes.raw_field_projected_non_adt_keys,
-        smi_u32_fields: BTreeSet::new(),
-        split_i64_fields: BTreeSet::new(),
+        plan_flags,
+        effective_raw_alloc,
+        boxes,
         packed_arr_vec_types,
         smi_arr_vec_types,
         bare_arr_vec_types,
         unboxed_box_types,
-        identity_free_array_params: BTreeMap::new(),
         addr_free_ref_params,
         unsize_vtables,
         std_crate_ids,
-        observed_zst_fields: boxes.observed_zst_fields,
-        ext: None,
-    };
-    plan.set_ext(HeapPlanExt {
         vec_internally_accessed,
-        vec_from_raw_disqualified: TrackedSet::empty(),
         rc_retyped,
-        boxed_array_elems: boxes.boxed_array_elems,
         isolated_raw_alloc_needs_byte_slice_ref,
-        ptr_world: Some(ptr_world),
+        ptr_world,
     });
     let analysis = HeapAnalysis {
         plan,
         typed_heap_mode,
-        plain_box_only: boxes.plain_box_only,
+        plain_box_only,
         windowed_chunk_slice_params: BTreeMap::new(),
         has_int_to_ptr,
     };
@@ -499,6 +682,93 @@ fn finalize_partition_heap_solve(
         raw_alloc_non_rc_pre_iso,
         any_byte_retype_candidate,
     }
+}
+
+struct FinalHeapPlanParts {
+    typed_heap_mode: TypedHeapMode,
+    world2_mode: World2Mode,
+    plan_flags: HeapPlanFlags,
+    effective_raw_alloc: RawAllocReach,
+    boxes: crate::analysis::heap::boxes::FinalizedBoxes,
+    packed_arr_vec_types: BTreeSet<TypeId>,
+    smi_arr_vec_types: BTreeSet<TypeId>,
+    bare_arr_vec_types: BTreeSet<TypeId>,
+    unboxed_box_types: BTreeSet<TypeId>,
+    addr_free_ref_params: AddrFreeRefParams,
+    unsize_vtables: BTreeMap<(TypeId, Option<DefinitionId>), u8>,
+    std_crate_ids: BTreeSet<u64>,
+    vec_internally_accessed: TrackedSet<TypeId>,
+    rc_retyped: TrackedSet<TypeId>,
+    isolated_raw_alloc_needs_byte_slice_ref: bool,
+    ptr_world: PtrWorldPlan,
+}
+
+fn log_partition_heap_summary(
+    typed_heap_mode: TypedHeapMode,
+    reach: &HeapReachFlags,
+    conv_flags: ConvergedFlags,
+    rc_disq: usize,
+    byte_views: ByteViewPlan,
+    fat_str: bool,
+    string_provenance_observed: bool,
+) {
+    eprintln!(
+        "[heap.part] typed={} typed_mode={:?} nvec={} nstr={} nrc={} rc_disq={} raw_alloc={} non_rc_raw={} raw_non_rc_pre_iso={} retype_block={} needs_iso={} str_int={} vec_int={} str_into_bytes={} str_from_vec={} vec_from_raw={} bv_raw={} bv_elide_scalar={} fat_str={} str_prov_obs={}",
+        conv_flags.has(ConvergedFlags::TYPED_HEAP_ENABLED),
+        typed_heap_mode,
+        conv_flags.has(ConvergedFlags::NEXT_VEC),
+        conv_flags.has(ConvergedFlags::NEXT_STRING),
+        conv_flags.has(ConvergedFlags::NEXT_NATIVE_RC),
+        rc_disq,
+        reach.raw_alloc_reach.any(),
+        conv_flags.has(ConvergedFlags::EFF_NON_RC_RAW_ALLOC),
+        conv_flags.has(ConvergedFlags::RAW_ALLOC_NON_RC_PRE_ISO),
+        conv_flags.has(ConvergedFlags::BYTE_BUF_RETYPED_ON_TIER_A),
+        conv_flags.has(ConvergedFlags::NEEDS_TIER_A_ISOLATION),
+        reach.has(HeapReachFlags::STRING_INTERNALLY_ACCESSED),
+        reach.has(HeapReachFlags::VEC_INTERNALLY_ACCESSED),
+        reach.has(HeapReachFlags::NATIVE_STR_INTO_BYTES),
+        reach.has(HeapReachFlags::NATIVE_STR_FROM_VEC),
+        reach.has(HeapReachFlags::NATIVE_VEC_FROM_RAW_PARTS),
+        byte_views.raw_byte_derefs(),
+        byte_views.elide_scale_scalar(),
+        fat_str,
+        string_provenance_observed,
+    );
+}
+
+fn build_final_heap_plan(parts: FinalHeapPlanParts) -> HeapPlan {
+    let mut plan = HeapPlan {
+        typed_heap_mode: parts.typed_heap_mode,
+        world2_mode: parts.world2_mode,
+        flags: parts.plan_flags,
+        raw_alloc_reach: parts.effective_raw_alloc,
+        boxed_defs: parts.boxes.boxed_defs,
+        boxed_non_adt_keys: parts.boxes.boxed_non_adt_keys,
+        raw_field_projected_defs: parts.boxes.raw_field_projected_defs,
+        raw_field_projected_non_adt_keys: parts.boxes.raw_field_projected_non_adt_keys,
+        smi_u32_fields: BTreeSet::new(),
+        split_i64_fields: BTreeSet::new(),
+        packed_arr_vec_types: parts.packed_arr_vec_types,
+        smi_arr_vec_types: parts.smi_arr_vec_types,
+        bare_arr_vec_types: parts.bare_arr_vec_types,
+        unboxed_box_types: parts.unboxed_box_types,
+        identity_free_array_params: BTreeMap::new(),
+        addr_free_ref_params: parts.addr_free_ref_params,
+        unsize_vtables: parts.unsize_vtables,
+        std_crate_ids: parts.std_crate_ids,
+        observed_zst_fields: parts.boxes.observed_zst_fields,
+        ext: None,
+    };
+    plan.set_ext(HeapPlanExt {
+        vec_internally_accessed: parts.vec_internally_accessed,
+        vec_from_raw_disqualified: TrackedSet::empty(),
+        rc_retyped: parts.rc_retyped,
+        boxed_array_elems: parts.boxes.boxed_array_elems,
+        isolated_raw_alloc_needs_byte_slice_ref: parts.isolated_raw_alloc_needs_byte_slice_ref,
+        ptr_world: Some(parts.ptr_world),
+    });
+    plan
 }
 
 /// Deterministically solves whole-program [`ByteViewPlan`] and [`HeapAnalysis`] from merged
@@ -526,6 +796,7 @@ pub fn solve_heap_and_byte_views_from_partition_facts_with_allocator(
     let mut skip_rc_alloc_slice = typed_heap_enabled;
     let mut skip_native_string = default_opt && (!fat_str || !string_provenance_observed);
     let mut skip_native_vec = typed_heap_enabled;
+    let mut skip_native_rc = typed_heap_enabled && native_rc_env_enabled();
     let mut observed_tier_a_byte_retype = false;
     let mut needs_tier_a_isolation = false;
     let mut raw_alloc_non_rc_pre_iso = false;
@@ -533,6 +804,7 @@ pub fn solve_heap_and_byte_views_from_partition_facts_with_allocator(
 
     let mut scratch = DenseReachScratch::new(index.items.len(), index.seeds.len());
     let mut disqualified_vecs: BTreeSet<TypeId> = BTreeSet::new();
+    let mut disqualified_rcs: BTreeSet<TypeId> = BTreeSet::new();
     let mut retyped_rc_types: BTreeSet<TypeId> = BTreeSet::new();
     let mut first_iter = true;
 
@@ -547,6 +819,7 @@ pub fn solve_heap_and_byte_views_from_partition_facts_with_allocator(
             .with_flag(InterceptedOpPolicy::RC_ALLOC_SLICE, skip_rc_alloc_slice)
             .with_flag(InterceptedOpPolicy::NATIVE_STRING, skip_native_string)
             .with_flag(InterceptedOpPolicy::NATIVE_VEC, skip_native_vec)
+            .with_flag(InterceptedOpPolicy::NATIVE_RC, skip_native_rc)
             .with_flag(InterceptedOpPolicy::FAT_STR, fat_str)
             .with_flag(InterceptedOpPolicy::SKIP_FAST_STR_HOOKS, typed_heap_enabled);
         let reach = crate::profile::time("heap_solve.bfs", || {
@@ -555,6 +828,7 @@ pub fn solve_heap_and_byte_views_from_partition_facts_with_allocator(
                 &index,
                 policy,
                 &disqualified_vecs,
+                &disqualified_rcs,
                 &retyped_rc_types,
                 &mut scratch,
             )
@@ -617,9 +891,30 @@ pub fn solve_heap_and_byte_views_from_partition_facts_with_allocator(
         }
         let all_rc_retyped = has_fallback_fn;
 
+        let native_rc_disqualified = if skip_native_rc {
+            solve_native_rc_disqualified_dense(
+                facts,
+                &index,
+                &scratch.reachable_jir_list,
+                &scratch.fallback_items_list,
+                skip_native_vec,
+                skip_native_string,
+                &disqualified_vecs,
+                fat_str,
+            )
+        } else {
+            TrackedSet::empty()
+        };
+        let mut next_disq_rcs = disqualified_rcs.clone();
+        if let Some(exact) = native_rc_disqualified.exact() {
+            next_disq_rcs.extend(exact.iter().copied());
+        }
+        let all_rcs_disq = native_rc_disqualified.is_all() || has_fallback_fn;
+
         let next_typed = typed_heap_enabled && !eff_non_rc_raw_alloc && !byte_buf_retyped_on_tier_a;
         let next_rc_alloc_slice = next_typed && skip_rc_alloc_slice && !all_rc_retyped;
         let next_vec = next_typed && skip_native_vec && !all_vecs_int && !eff_non_rc_raw_alloc;
+        let next_native_rc = next_typed && skip_native_rc && !all_rcs_disq;
         let next_string =
             skip_native_string && !reach.has(HeapReachFlags::STRING_INTERNALLY_ACCESSED);
 
@@ -627,7 +922,9 @@ pub fn solve_heap_and_byte_views_from_partition_facts_with_allocator(
             && next_rc_alloc_slice == skip_rc_alloc_slice
             && next_string == skip_native_string
             && next_vec == skip_native_vec
+            && next_native_rc == skip_native_rc
             && next_disq_vecs == disqualified_vecs
+            && next_disq_rcs == disqualified_rcs
             && next_rc_retyped == retyped_rc_types
         {
             return crate::profile::time("heap_solve.finalize", || {
@@ -657,6 +954,7 @@ pub fn solve_heap_and_byte_views_from_partition_facts_with_allocator(
                             .with(ConvergedFlags::NEXT_TYPED, next_typed)
                             .with(ConvergedFlags::NEXT_VEC, next_vec)
                             .with(ConvergedFlags::NEXT_STRING, next_string)
+                            .with(ConvergedFlags::NEXT_NATIVE_RC, next_native_rc)
                             .with(ConvergedFlags::ALL_RC_RETYPED, all_rc_retyped)
                             .with(ConvergedFlags::HAS_FALLBACK_FN, has_fallback_fn)
                             .with(
@@ -672,6 +970,7 @@ pub fn solve_heap_and_byte_views_from_partition_facts_with_allocator(
                                 any_byte_retype_candidate,
                             ),
                         next_disq_vecs,
+                        native_rc_disqualified,
                     },
                 )
             });
@@ -681,9 +980,91 @@ pub fn solve_heap_and_byte_views_from_partition_facts_with_allocator(
         skip_rc_alloc_slice = next_rc_alloc_slice;
         skip_native_string = next_string;
         skip_native_vec = next_vec;
+        skip_native_rc = next_native_rc;
         disqualified_vecs = next_disq_vecs;
+        disqualified_rcs = next_disq_rcs;
         retyped_rc_types = next_rc_retyped;
     }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "dense NativeRc closure consumes reachability lists, container mode flags, and fat_str mode"
+)]
+fn solve_native_rc_disqualified_dense(
+    facts: &[&PartitionHeapFacts],
+    index: &DenseHeapIndex<'_>,
+    reachable_jir_list: &[u32],
+    fallback_items_list: &[u32],
+    skip_native_vec: bool,
+    skip_native_string: bool,
+    disqualified_vecs: &BTreeSet<TypeId>,
+    fat_str: bool,
+) -> TrackedSet<TypeId> {
+    let mut acc = NativeRcAuditAcc::default();
+    let mut active_tables: BTreeSet<(u32, u32)> = BTreeSet::new();
+
+    for &idx in fallback_items_list {
+        let item = &index.items[idx as usize];
+        let part = facts[item.part_idx as usize];
+        if let Some(&tbl_idx) = part.item_rc_table.get(&item.local_idx) {
+            active_tables.insert((item.part_idx, tbl_idx));
+        }
+        if item.fact.has_flag(FLAG_FB_SATURATE_NATIVE_RC) {
+            acc.mark_all();
+            return TrackedSet::All;
+        }
+        if let Some(audit) = part.native_rc_audit.get(&item.local_idx) {
+            if audit.all {
+                acc.mark_all();
+                return TrackedSet::All;
+            }
+            acc.disqualified_handles
+                .extend_exact(audit.handles.iter().copied());
+            acc.disqualified_inners.extend(audit.inners.iter().copied());
+            acc.equiv_edges.extend(audit.equiv_edges.iter().copied());
+        }
+    }
+
+    for &idx in reachable_jir_list {
+        let item = &index.items[idx as usize];
+        let part = facts[item.part_idx as usize];
+        if let Some(&tbl_idx) = part.item_rc_table.get(&item.local_idx) {
+            active_tables.insert((item.part_idx, tbl_idx));
+        }
+        if let Some(audit) = part.native_rc_audit.get(&item.local_idx) {
+            if audit.all {
+                acc.mark_all();
+                return TrackedSet::All;
+            }
+            acc.disqualified_handles
+                .extend_exact(audit.handles.iter().copied());
+            acc.disqualified_inners.extend(audit.inners.iter().copied());
+            acc.equiv_edges.extend(audit.equiv_edges.iter().copied());
+            for &(vec_opt, rc_ty) in &audit.from_vec_deps {
+                let vec_ok =
+                    skip_native_vec && vec_opt.is_some_and(|vt| !disqualified_vecs.contains(&vt));
+                if !vec_ok {
+                    acc.disqualified_handles.insert(rc_ty);
+                }
+            }
+            if !skip_native_string {
+                for &rc_ty in &audit.from_string_deps {
+                    acc.disqualified_handles.insert(rc_ty);
+                }
+            }
+        }
+    }
+
+    let entries = active_tables
+        .into_iter()
+        .flat_map(|(part_idx, tbl_idx)| {
+            facts[part_idx as usize].rc_tables[tbl_idx as usize]
+                .iter()
+                .copied()
+        })
+        .collect::<Vec<RcFamilyEntry>>();
+    close_disqualified_rcs_from_entries(&acc, entries, fat_str)
 }
 
 #[derive(Default)]

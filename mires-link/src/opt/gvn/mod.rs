@@ -56,9 +56,9 @@ pub(super) use key::{
     peeled_desc, OperandKey, PlaceRoot, ProjKey, StdReadOp,
 };
 pub(super) use memory::{
-    is_safe_ref_place, may_mutate_memory, normalize_place_path, places_provably_disjoint,
-    scan_defs_and_flags, DefsTable, FLAG_EXCLUDED, FLAG_MOVED, FLAG_MUTATED, FLAG_NON_PROJ_USE,
-    FLAG_WRITTEN,
+    is_freeze_shared_read_place, is_safe_ref_place, may_mutate_memory, normalize_place_path,
+    places_provably_disjoint, scan_defs_and_flags, DefsTable, FLAG_EXCLUDED, FLAG_MOVED,
+    FLAG_MUTATED, FLAG_NON_PROJ_USE, FLAG_WRITTEN,
 };
 
 /// Fast O(Ops), zero-allocation pre-check: returns `false` when `func` cannot possibly trigger

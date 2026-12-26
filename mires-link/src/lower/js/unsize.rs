@@ -26,7 +26,7 @@ use mires_jsast::jsast::{self, BinOp, Expr, Stmt};
 use mires_object::jir::semantic::DefinitionId;
 use mires_object::jir::types::{
     AdtKind, EnumRepr, EnumTagLayout, FieldKey, IntRepr, RepresentationCandidate, TypeId, TypeKind,
-    VariantIdx, WireEnumRepr,
+    TypeTable, VariantIdx, WireEnumRepr,
 };
 use mires_runtime::rt_helper::ShimHelper;
 
@@ -105,7 +105,109 @@ pub type VtablePicIndex = BTreeMap<DefinitionId, Vec<VtablePicEntry>>;
 /// Empty guarded PIC index used when PIC dispatch is inactive or in unit tests.
 pub static EMPTY_VTABLE_PICS: VtablePicIndex = BTreeMap::new();
 
+/// Whether a vtable for `concrete` requires the `$r: 1` marker consumed by `NativeRc` /
+/// `NativeWeak` `dyn Trait` deref/drop lowering: true iff `concrete` is stored directly in
+/// `cell.$v` (`!is_indirect && !is_zst`) so `&dyn Trait` wraps `{ $b: cell, $o: "$v" }` rather
+/// than passing `cell.$v` as a bare indirect object.
+#[inline]
+pub fn vtable_needs_native_rc_direct_flag(table: &TypeTable, concrete: TypeId) -> bool {
+    let peeled = table.peeled(concrete);
+    !table.is_indirect(peeled) && !table.is_zst(peeled)
+}
+
+/// Builds the JS initializer expression for a `Body::Vtable` item (`[drop, size, align, ...]` or
+/// `Object.assign([...], { $r: 1 })` when `native_rc_enabled` and `concrete` is non-ZST direct).
+pub fn build_vtable_init_expr(
+    table: &TypeTable,
+    concrete: TypeId,
+    native_rc_enabled: bool,
+    slots: Vec<Expr>,
+) -> Expr {
+    let arr = jsast::array(slots);
+    if native_rc_enabled && vtable_needs_native_rc_direct_flag(table, concrete) {
+        jsast::method_call(
+            jsast::id("Object"),
+            "assign",
+            vec![arr, jsast::object_of(vec![("$r", jsast::num(1))])],
+        )
+    } else {
+        arr
+    }
+}
+
 impl JsCx<'_> {
+    /// Whether `ty` is an `Rc<T, Global>` / `Arc<T, Global>` committed to `plan::rc_cell`
+    /// (`rcfree` or `rc_counted`), which takes precedence over universal `NativeRc`.
+    fn is_rc_cell_committed_rc(&self, ty: TypeId) -> bool {
+        crate::plan::rc_cell::is_rc_cell_committed_ty(
+            self.plans.repr.rc_cell_ops,
+            self.plans.items,
+            self.table,
+            ty,
+        )
+    }
+
+    /// Whether `from_ty` and `to_ty` form a matching `NativeRc` (`Rc<A> -> Rc<B>` / `Arc<A> ->
+    /// Arc<B>`) or `NativeWeak` (`Weak<A> -> Weak<B>`) pair not claimed by `plan::rc_cell`.
+    fn is_native_rc_or_weak_coercion_pair(&self, from_ty: TypeId, to_ty: TypeId) -> bool {
+        let heap = self.plans.heap;
+        if !heap.native_rc_enabled() {
+            return false;
+        }
+        if heap.is_native_rc_ty(self.table, from_ty) && heap.is_native_rc_ty(self.table, to_ty) {
+            return !self.is_rc_cell_committed_rc(from_ty) && !self.is_rc_cell_committed_rc(to_ty);
+        }
+        heap.is_native_weak_ty(self.table, from_ty) && heap.is_native_weak_ty(self.table, to_ty)
+    }
+
+    /// Lowers `CoerceUnsized` between `NativeRc` or `NativeWeak` handles (`Rc<Concrete> ->
+    /// Rc<dyn Trait>`, `Rc<[T; N]> -> Rc<[T]>`, and `Arc`/`Weak` equivalents) directly to
+    /// `{ $p: cell, $m: vtable | N }` (or `{ ptr: ... }` when the outer handle is indirect).
+    ///
+    /// Returns `None` when `from_ty -> to_ty` is not an eligible `NativeRc`/`NativeWeak` coercion.
+    pub fn try_coerce_native_rc_unsized(
+        &mut self,
+        value: Expr,
+        from_ty: TypeId,
+        to_ty: TypeId,
+    ) -> Option<Res<Expr>> {
+        if !self.is_native_rc_or_weak_coercion_pair(from_ty, to_ty) {
+            return None;
+        }
+        let table = self.table;
+        let from_pointee = self.plans.heap.native_rc_or_weak_pointee(table, from_ty)?;
+        let to_pointee = self.plans.heap.native_rc_or_weak_pointee(table, to_ty)?;
+        let inner = if table.is_indirect(from_ty) {
+            jsast::member(value, "ptr")
+        } else {
+            value
+        };
+        let fat = match value::kind(table, table.peeled(to_pointee)) {
+            Some(TypeKind::Dynamic { principal, .. }) => {
+                let vtable = match self.vtable_name(from_pointee, *principal) {
+                    Ok(name) => name,
+                    Err(e) => return Some(Err(e)),
+                };
+                mires_jsast::ptr::fat_dyn(inner, jsast::id(vtable))
+            }
+            Some(TypeKind::Slice(_)) => {
+                let Some(TypeKind::Array { length, .. }) =
+                    value::kind(table, table.peeled(from_pointee))
+                else {
+                    return None;
+                };
+                mires_jsast::ptr::fat_dyn(inner, jsast::num(*length as f64))
+            }
+            _ => return None,
+        };
+        let out = if table.is_indirect(to_ty) {
+            jsast::object_of(vec![("ptr", fat)])
+        } else {
+            fat
+        };
+        Some(Ok(out))
+    }
+
     /// The JavaScript name of the vtable of `concrete as dyn trait_ref` (`vtable.rs`).
     pub fn vtable_name(&self, concrete: TypeId, trait_ref: Option<DefinitionId>) -> Res<String> {
         // A vtable is keyed on the type it was built for, which is the *peeled* type only when
@@ -154,6 +256,28 @@ impl JsCx<'_> {
                 OpClass::Unsize,
                 "`dyn` upcast wrapper nesting deeper than 16 levels",
             ));
+        }
+        if self.is_native_rc_or_weak_coercion_pair(from_ty, to_ty) {
+            let table = self.table;
+            let src_fat = if table.is_indirect(from_ty) {
+                jsast::member(value, "ptr")
+            } else {
+                value
+            };
+            let (setup, fat) =
+                self.reread(src_fat, &[mires_jsast::ptr::PTR, mires_jsast::ptr::META]);
+            let super_meta = jsast::index(
+                jsast::member(fat.clone(), mires_jsast::ptr::META),
+                jsast::num(f64::from(slot_idx)),
+            );
+            let rebuilt =
+                mires_jsast::ptr::fat_dyn(jsast::member(fat, mires_jsast::ptr::PTR), super_meta);
+            let out = if table.is_indirect(to_ty) {
+                jsast::object_of(vec![("ptr", rebuilt)])
+            } else {
+                rebuilt
+            };
+            return Ok(super::ptr::sequenced(setup, out));
         }
         let table = self.table;
         let from = table.peeled(from_ty);
@@ -2864,6 +2988,7 @@ mod type_id_tests {
                 peeled: id,
                 byte_element: false,
                 shape: mires_object::jir::types::JsShape::Plain,
+                is_freeze: false,
             },
         }
     }
@@ -5071,5 +5196,79 @@ mod type_id_tests {
             rp_to_rc.contains("__rt.pod_elem_view(") && rp_to_rc.contains("__rt.pod_unelem_view("),
             "&Pair -> &Closure([u32, u32]) must bridge through pod_elem_view + pod_unelem_view: {rp_to_rc}"
         );
+    }
+
+    #[test]
+    fn vtable_native_rc_direct_flag_marks_only_non_zst_direct_concrete_types() {
+        use super::{build_vtable_init_expr, vtable_needs_native_rc_direct_flag};
+        use crate::jir::TypeTable;
+        use mires_object::jir::types::{IntWidth, JsFacts, LayoutFacts, TypeDescriptor};
+
+        let mut table = TypeTable::new();
+        let u32_ty = TypeId(1);
+        let zst_ty = TypeId(2);
+        let ind_ty = TypeId(3);
+        table.insert(TypeDescriptor {
+            id: u32_ty,
+            name: None,
+            kind: TypeKind::Integer {
+                signed: false,
+                width: IntWidth::W32,
+            },
+            layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
+            js: JsFacts::plain(u32_ty),
+        });
+        table.insert(TypeDescriptor {
+            id: zst_ty,
+            name: None,
+            kind: TypeKind::Tuple(Vec::new()),
+            layout: LayoutFacts::sized(0, std::num::NonZeroU64::new(1).unwrap()),
+            js: JsFacts::plain(zst_ty),
+        });
+        let mut ind_js = JsFacts::plain(ind_ty);
+        ind_js.is_indirect = true;
+        table.insert(TypeDescriptor {
+            id: ind_ty,
+            name: None,
+            kind: TypeKind::Tuple(vec![u32_ty, u32_ty]),
+            layout: LayoutFacts::sized(8, std::num::NonZeroU64::new(4).unwrap()),
+            js: ind_js,
+        });
+
+        assert!(vtable_needs_native_rc_direct_flag(&table, u32_ty));
+        assert!(!vtable_needs_native_rc_direct_flag(&table, zst_ty));
+        assert!(!vtable_needs_native_rc_direct_flag(&table, ind_ty));
+
+        let direct_on = jsast::expr_to_string(&build_vtable_init_expr(
+            &table,
+            u32_ty,
+            true,
+            vec![jsast::null(), jsast::num(4), jsast::num(4)],
+        ));
+        assert!(
+            direct_on.contains("Object.assign") && direct_on.contains("$r: 1"),
+            "direct non-ZST vtable must carry `$r: 1`: {direct_on}"
+        );
+        let direct_off = jsast::expr_to_string(&build_vtable_init_expr(
+            &table,
+            u32_ty,
+            false,
+            vec![jsast::null(), jsast::num(4), jsast::num(4)],
+        ));
+        assert!(!direct_off.contains("$r"));
+        let zst_on = jsast::expr_to_string(&build_vtable_init_expr(
+            &table,
+            zst_ty,
+            true,
+            vec![jsast::null(), jsast::num(0), jsast::num(1)],
+        ));
+        assert!(!zst_on.contains("$r"));
+        let ind_on = jsast::expr_to_string(&build_vtable_init_expr(
+            &table,
+            ind_ty,
+            true,
+            vec![jsast::null(), jsast::num(8), jsast::num(4)],
+        ));
+        assert!(!ind_on.contains("$r"));
     }
 }

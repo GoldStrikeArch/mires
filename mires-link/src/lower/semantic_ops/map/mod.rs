@@ -38,7 +38,7 @@ pub(crate) use classify::{
     classify_entry_meta_with_proofs, classify_newtype_key_shape, classify_tier1_i64_layout,
     classify_tier1_layout_with_proofs, collection_kind_of, collection_value_ty,
     deref_collection_kind, drop_glue_collection_kind_of, is_default_random_state,
-    is_str_pair_key_map, is_u16_ty, is_u8_ty, native_vec_string_field, required_value_drop_ty,
+    is_str_pair_key_map, is_u16_ty, is_u8_ty, native_vec_string_field,
     required_value_drop_ty_with_rcfree, value_is_provably_non_undefined, BaselineStringLayout,
     PackedTupleSpec,
 };

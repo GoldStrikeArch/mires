@@ -1,20 +1,29 @@
-//! Whole-program unboxed `Copy`-scalar `HostBox<T>` pass.
+//! Whole-program unboxed immutable `HostBox<T>` pass.
 //!
-//! Identifies plain JS-primitive scalar types (`bool`, `char`, `i8`/`u8`/`i16`/`u16`/`i32`/`u32`,
-//! `f32`/`f64`) whose `HostBox<T>` handles are never mutably borrowed (`BoxMut`), taken
-//! (`BoxTake`), explicitly dropped (`BoxDrop`), liveness-probed (`BoxAlive`), or replaced in place
-//! (2-arg `BoxNew`) anywhere in the live program, and atomically rewrites every remaining site for
-//! each eligible scalar `T`:
-//! - `BoxNew(v)` -> `RawToJs(v)` (direct JS primitive, zero `{ $v, $b }` wrapper allocation)
-//! - `BoxVal(cell)` -> `RawFromJs(cell)` (direct read, zero `__rt.box_val`)
-//! - `BoxRef(cell, clos)` -> `RawFromJs(cell)` + local cell `&T` borrow + direct call to `clos`
+//! Identifies immutable `HostBox<T>` payload types whose handles are never mutably borrowed
+//! (`BoxMut`), taken (`BoxTake`), explicitly dropped (`BoxDrop`), liveness-probed (`BoxAlive`),
+//! or replaced in place (2-arg `BoxNew`) anywhere in the live program, and atomically rewrites
+//! every remaining site for each eligible target `T`:
+//! - Plain JS-primitive `Copy` scalars (`bool`, `char`, `i8..u32`, `f32`, `f64`), thin non-fat
+//!   `&str` (`PointerForm::Str`), and specialized `Option<P>` (`NullNiche`/`SentinelNiche`/
+//!   `ZeroNicheU32`/`TaggedInt`) over non-float primitives or thin `&str`:
+//!   - `BoxNew(v)` -> `RawToJs(v)` (direct JS value, zero `{ $v, $b }` wrapper allocation)
+//!   - `BoxVal(cell)` -> `RawFromJs(cell)` (direct read, zero `__rt.box_val`)
+//!   - `BoxRef(cell, clos)` -> `RawFromJs(cell)` + local `&T` borrow + direct call to `clos`
+//! - `alloc::string::String`, `NullNiche` `Option<String>`, committed `rcfree` `Rc<T>`/`Arc<T>`,
+//!   and `NullNiche` `Option<Rc<T>>`/`Option<Arc<T>>`:
+//!   - `BoxNew(v)` -> `RawToJs` tagged with [`UnboxBoxMarker`] (`s.s` / `rc` / `rc.ptr` / `null`)
+//!   - `BoxVal(cell)` -> `BoxVal` tagged with [`UnboxBoxMarker`] (preserving original `host_box_val`
+//!     callee for fail-closed fallback if `native_string_enabled` / `committed_rcfree` is inactive)
+//!   - `BoxRef(cell, clos)` -> `RawFromJs` tagged with [`UnboxBoxMarker`] + local `&T` borrow +
+//!     direct call to `clos`
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use mires_marker_abi::host::HostIntrinsic;
 use mires_object::jir::StrId;
 
-use crate::item::{ItemKind, JsName, LinkItem};
+use crate::item::{BodyRef, ItemKind, JsName, LinkItem};
 use crate::jir::decline::Decline;
 use crate::jir::interns::Interns;
 use crate::jir::origin::{CallerLocation, OriginId};
@@ -22,14 +31,21 @@ use crate::jir::repr::{
     Carrier, CellDef, Dominators, Func, InvokeOp, Op, OpKind, PreAbi, RBlockId, RCallee, RTerm,
     Root, ValueId, VerifiedFunc,
 };
-use crate::jir::semantic::{CallSemantic, ItemId, TypeId};
-use crate::jir::types::{AdtKind, FieldKey, FloatWidth, IntWidth, TypeKind, TypeTable};
+use crate::jir::semantic::{
+    BodySemantic, CallSemantic, DropGlue, HostPayload, ItemId, StandardOperation, TypeId,
+};
+use crate::jir::types::{
+    AdtKind, AllocatorIdentity, BoundaryKind, EnumRepr, FieldKey, FloatWidth, IntWidth, NominalAbi,
+    PinnedBoundary, PointerForm, RepresentationCandidate, SpecializedEnumRepr, TypeKind, TypeTable,
+};
 use crate::lower::js::host::ItemIndex;
+use crate::lower::js::host_box::UnboxBoxMarker;
 use crate::opt::memo_slots::call_host_intrinsic;
 use crate::opt::tx::{try_rewrite_func_with_interns, Evidence, TxOutcome};
 
 use super::common::{host_marker_op, is_host_handle_like, is_plain_primitive_scalar};
 use super::eq_synth::{ensure_synth_interns, SynthIds};
+use super::read_only::place_ty_of;
 
 /// Canonical structural key for a JS-primitive `Copy` scalar eligible for unboxed `HostBox<T>`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -40,11 +56,97 @@ enum UnboxableScalar {
     Float(FloatWidth),
 }
 
+/// Non-float primitive scalar eligible as the payload of a specialized `Option<P>`.
+///
+/// Floats (`f32`/`f64`) are intentionally excluded inside `Option<P>` because
+/// `common::host_handle_may_be_js_float` does not peel through `Option` and would compare
+/// `State<Option<f64>>` with `===` instead of `Object.is`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum UnboxableNonFloatScalar {
+    Bool,
+    Char,
+    Int { signed: bool, width: IntWidth },
+}
+
+/// Canonical whole-program key for an unboxable immutable `HostBox<T>` payload type.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum UnboxableTarget {
+    Scalar(UnboxableScalar),
+    ThinStrRef,
+    OptionScalar(UnboxableNonFloatScalar),
+    OptionThinStrRef,
+    NativeString,
+    OptionNativeString,
+    RcFree(TypeId),
+    OptionRcFree(TypeId),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TargetRewriteMode {
+    DirectRaw,
+    Tagged {
+        new_marker: UnboxBoxMarker,
+        val_marker: UnboxBoxMarker,
+        ref_marker: UnboxBoxMarker,
+    },
+}
+
+impl UnboxableTarget {
+    const fn rewrite_mode(self) -> TargetRewriteMode {
+        match self {
+            Self::Scalar(_) | Self::ThinStrRef | Self::OptionScalar(_) | Self::OptionThinStrRef => {
+                TargetRewriteMode::DirectRaw
+            }
+            Self::NativeString => TargetRewriteMode::Tagged {
+                new_marker: UnboxBoxMarker::NativeStringNew,
+                val_marker: UnboxBoxMarker::NativeStringVal,
+                ref_marker: UnboxBoxMarker::NativeStringRef,
+            },
+            Self::OptionNativeString => TargetRewriteMode::Tagged {
+                new_marker: UnboxBoxMarker::OptionNativeStringNew,
+                val_marker: UnboxBoxMarker::OptionNativeStringVal,
+                ref_marker: UnboxBoxMarker::OptionNativeStringRef,
+            },
+            Self::RcFree(_) => TargetRewriteMode::Tagged {
+                new_marker: UnboxBoxMarker::RcFreeNew,
+                val_marker: UnboxBoxMarker::RcFreeVal,
+                ref_marker: UnboxBoxMarker::RcFreeRef,
+            },
+            Self::OptionRcFree(_) => TargetRewriteMode::Tagged {
+                new_marker: UnboxBoxMarker::OptionRcFreeNew,
+                val_marker: UnboxBoxMarker::OptionRcFreeVal,
+                ref_marker: UnboxBoxMarker::OptionRcFreeRef,
+            },
+        }
+    }
+
+    const fn new_salt(self) -> u64 {
+        match self.rewrite_mode() {
+            TargetRewriteMode::DirectRaw => 9,
+            TargetRewriteMode::Tagged { new_marker, .. } => new_marker.salt(),
+        }
+    }
+
+    const fn ref_salt(self) -> u64 {
+        match self.rewrite_mode() {
+            TargetRewriteMode::DirectRaw => 10,
+            TargetRewriteMode::Tagged { ref_marker, .. } => ref_marker.salt(),
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ResolvedInner {
     Unknown,
-    NonScalar,
-    Scalar(UnboxableScalar),
+    NonEligible,
+    Target(UnboxableTarget),
+}
+
+/// Whole-program drop and `rc_cell` commitment facts gathered before Phase 1 auditing.
+struct UnboxEligibilityFacts {
+    allow_native_string: bool,
+    committed_rc_tys: BTreeSet<TypeId>,
+    active_drop_tys: BTreeSet<TypeId>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -58,12 +160,12 @@ enum EnvPass {
 enum RefArgPass {
     DirectRef {
         ref_ty: TypeId,
-        scalar_ty: TypeId,
+        inner_ty: TypeId,
     },
     Tuple1Ref {
         tuple_ty: TypeId,
         ref_ty: TypeId,
-        scalar_ty: TypeId,
+        inner_ty: TypeId,
     },
 }
 
@@ -73,6 +175,7 @@ struct BoxRefPlan {
     clos_ty: TypeId,
     clos_fn: JsName,
     callee_item: ItemId,
+    callee_semantic: CallSemantic,
     env_pass: EnvPass,
     ref_pass: RefArgPass,
 }
@@ -80,7 +183,7 @@ struct BoxRefPlan {
 enum SitePlan {
     New { val: ValueId },
     Val { cell: ValueId },
-    Ref(BoxRefPlan),
+    Ref(Box<BoxRefPlan>),
 }
 
 struct PreparedBoxRef {
@@ -91,7 +194,339 @@ struct PreparedBoxRef {
 enum PreparedSite {
     New { val: ValueId },
     Val { cell: ValueId },
-    Ref(PreparedBoxRef),
+    Ref(Box<PreparedBoxRef>),
+}
+
+fn pointee_of(types: &TypeTable, ty: TypeId) -> Option<TypeId> {
+    let peeled = types.peeled(ty);
+    match types.get(peeled).map(|d| &d.kind) {
+        Some(TypeKind::Reference { pointee, .. } | TypeKind::RawPointer { pointee, .. }) => {
+            Some(*pointee)
+        }
+        _ => None,
+    }
+}
+
+fn rc_ty_for_std_op(
+    op: StandardOperation,
+    arguments: &[TypeId],
+    result: Option<TypeId>,
+    types: &TypeTable,
+) -> Option<(TypeId, bool)> {
+    match op {
+        StandardOperation::RcNew
+        | StandardOperation::RcClone
+        | StandardOperation::RcFromVec
+        | StandardOperation::RcFromSliceCopy
+        | StandardOperation::RcFromBox
+        | StandardOperation::RcFromStr
+        | StandardOperation::RcFromString => result.map(|ty| (ty, false)),
+        StandardOperation::RcDeref
+        | StandardOperation::RcDrop
+        | StandardOperation::RcSameAlloc
+        | StandardOperation::RcPtrEq => arguments
+            .first()
+            .and_then(|&a| pointee_of(types, a))
+            .map(|ty| (ty, false)),
+        StandardOperation::RcStrongCount
+        | StandardOperation::RcGetMut
+        | StandardOperation::RcMakeMut => arguments
+            .first()
+            .and_then(|&a| pointee_of(types, a))
+            .map(|ty| (ty, true)),
+        StandardOperation::RcTryUnwrap => arguments
+            .first()
+            .map(|&a| (pointee_of(types, a).unwrap_or(a), true)),
+        _ => None,
+    }
+}
+
+fn compute_eligibility_facts(
+    table: &BTreeMap<JsName, LinkItem>,
+    funcs: &BTreeMap<JsName, Result<VerifiedFunc<PreAbi>, Decline>>,
+    live: &BTreeSet<JsName>,
+    items: &ItemIndex,
+) -> UnboxEligibilityFacts {
+    let mut has_active_string_drop = false;
+    let mut active_drop_tys: BTreeSet<TypeId> = BTreeSet::new();
+    let mut committed_rc_candidates: BTreeSet<TypeId> = BTreeSet::new();
+    let mut disqualified_rc: BTreeSet<TypeId> = BTreeSet::new();
+
+    // 1. Collect all types retaining an active `OpKind::Drop` after `PostReprPruneDrops`.
+    for fname in live {
+        let (Some(Ok(func)), Some(interns)) = (
+            funcs.get(fname),
+            table.get(fname).and_then(|it| it.jir.interns()),
+        ) else {
+            continue;
+        };
+        let types = &interns.types;
+        let doms = Dominators::of(func);
+        for (bi, blk) in func.blocks.iter_enumerated() {
+            if !doms.is_reachable(bi) {
+                continue;
+            }
+            for op in blk.all_ops() {
+                let OpKind::Drop { root, path, glue } = &op.kind else {
+                    continue;
+                };
+                if matches!(glue, DropGlue::None) {
+                    continue;
+                }
+                if let Some(pty) = place_ty_of(func, types, *root, path) {
+                    active_drop_tys.insert(pty);
+                    active_drop_tys.insert(types.peeled(pty));
+                    if types
+                        .get(pty)
+                        .is_some_and(|d| d.candidate() == RepresentationCandidate::String)
+                    {
+                        has_active_string_drop = true;
+                    }
+                }
+                if let DropGlue::Direct(target) = glue {
+                    if let Some(gitem) = interns.str(target.link_name).and_then(|s| table.get(s)) {
+                        match gitem.jir.semantic() {
+                            Some(BodySemantic::Standard(StandardOperation::StringDrop)) => {
+                                has_active_string_drop = true;
+                            }
+                            Some(BodySemantic::DropGlue { ty, .. }) => {
+                                active_drop_tys.insert(ty);
+                                if gitem
+                                    .jir
+                                    .interns()
+                                    .and_then(|gi| gi.types.get(ty))
+                                    .is_some_and(|d| {
+                                        d.candidate() == RepresentationCandidate::String
+                                    })
+                                {
+                                    has_active_string_drop = true;
+                                }
+                            }
+                            Some(BodySemantic::Standard(StandardOperation::RcDrop)) => {
+                                if let (Some(sig), Some(gi)) = (
+                                    gitem.jir.body_ref().and_then(BodyRef::fn_signature),
+                                    gitem.jir.interns(),
+                                ) {
+                                    if let Some((rc_ty, _)) = rc_ty_for_std_op(
+                                        StandardOperation::RcDrop,
+                                        &sig.arguments,
+                                        Some(sig.result),
+                                        &gi.types,
+                                    ) {
+                                        active_drop_tys.insert(rc_ty);
+                                    }
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Discover `Rc<T>` / `Arc<T>` types committed to `rc_cell` (`NativeBody` items removed
+    //    from `funcs` by `WithoutReprBodiesGuard`) with zero refcount-observing ops.
+    for fname in live {
+        let Some(item) = table.get(fname) else {
+            continue;
+        };
+        if item.kind != ItemKind::Fn {
+            continue;
+        }
+        let Some(interns) = item.jir.interns() else {
+            continue;
+        };
+        let is_committed_native = !funcs.contains_key(fname);
+        match item.jir.semantic() {
+            Some(BodySemantic::DropGlue { ty, .. }) => {
+                if interns.types.get(ty).is_some_and(|d| {
+                    matches!(
+                        d.candidate(),
+                        RepresentationCandidate::Rc | RepresentationCandidate::Arc
+                    )
+                }) {
+                    if is_committed_native {
+                        committed_rc_candidates.insert(ty);
+                    } else {
+                        disqualified_rc.insert(ty);
+                    }
+                }
+            }
+            Some(BodySemantic::Standard(std_op)) => {
+                if let Some(sig) = item.jir.body_ref().and_then(BodyRef::fn_signature) {
+                    if let Some((rc_ty, is_counted_op)) =
+                        rc_ty_for_std_op(std_op, &sig.arguments, Some(sig.result), &interns.types)
+                    {
+                        if is_counted_op || !is_committed_native {
+                            disqualified_rc.insert(rc_ty);
+                        } else {
+                            committed_rc_candidates.insert(rc_ty);
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    // Also inspect `ItemIndex` entries for live `Rc` items (covers synthetic unit tests where
+    // `ItemEntry::standard` carries `StandardOperation::Rc*` without `LinkItem::jir` bodies).
+    for entry in items.values() {
+        let Some(std_op) = entry.standard else {
+            continue;
+        };
+        let name = JsName::new(entry.name.clone());
+        if !live.contains(&name) {
+            continue;
+        }
+        let Some(interns) = table.get(&name).and_then(|it| it.jir.interns()) else {
+            continue;
+        };
+        let is_committed_native = !funcs.contains_key(&name);
+        if let Some((rc_ty, is_counted_op)) =
+            rc_ty_for_std_op(std_op, &entry.arguments, entry.result, &interns.types)
+        {
+            if is_counted_op || !is_committed_native {
+                disqualified_rc.insert(rc_ty);
+            } else {
+                committed_rc_candidates.insert(rc_ty);
+            }
+        }
+    }
+
+    let committed_rc_tys = committed_rc_candidates
+        .into_iter()
+        .filter(|ty| !disqualified_rc.contains(ty) && !active_drop_tys.contains(ty))
+        .collect();
+
+    UnboxEligibilityFacts {
+        allow_native_string: !has_active_string_drop,
+        committed_rc_tys,
+        active_drop_tys,
+    }
+}
+
+fn payload_is_structurally_drop_free(
+    types: &TypeTable,
+    payload_ty: TypeId,
+    facts: &UnboxEligibilityFacts,
+) -> bool {
+    let mut visited: BTreeSet<TypeId> = BTreeSet::new();
+    let mut stack: Vec<TypeId> = vec![payload_ty];
+    while let Some(ty) = stack.pop() {
+        if !visited.insert(ty) {
+            continue;
+        }
+        if visited.len() > 256 {
+            return false;
+        }
+        let Some(desc) = types.get(ty) else {
+            return false;
+        };
+        if !desc.layout.needs_drop() {
+            continue;
+        }
+        let peeled = types.peeled(ty);
+        if facts.committed_rc_tys.contains(&ty) || facts.committed_rc_tys.contains(&peeled) {
+            continue;
+        }
+        if facts.active_drop_tys.contains(&ty) {
+            return false;
+        }
+        if let TypeKind::Adt { args, .. } = &desc.kind {
+            match desc.boundary_kind() {
+                BoundaryKind::StdHashMap
+                    if args.len() == 3 && desc.allocator() != AllocatorIdentity::Custom =>
+                {
+                    stack.extend_from_slice(&args[..3]);
+                    continue;
+                }
+                BoundaryKind::StdHashSet
+                    if args.len() == 2 && desc.allocator() != AllocatorIdentity::Custom =>
+                {
+                    stack.extend_from_slice(&args[..2]);
+                    continue;
+                }
+                BoundaryKind::HostHashMap if args.len() == 2 => {
+                    stack.extend_from_slice(&args[..2]);
+                    continue;
+                }
+                BoundaryKind::HostHashSet if args.len() == 1 => {
+                    stack.push(args[0]);
+                    continue;
+                }
+                BoundaryKind::BTreeMap
+                    if args.len() >= 2 && desc.allocator() == AllocatorIdentity::Global =>
+                {
+                    stack.extend_from_slice(&args[..2]);
+                    continue;
+                }
+                BoundaryKind::BTreeSet
+                    if !args.is_empty() && desc.allocator() == AllocatorIdentity::Global =>
+                {
+                    stack.push(args[0]);
+                    continue;
+                }
+                _ => {}
+            }
+        }
+        if desc.layout.has_own_drop() {
+            let TypeKind::Adt { args, .. } = &desc.kind else {
+                return false;
+            };
+            if desc.allocator() != AllocatorIdentity::Global {
+                return false;
+            }
+            match desc.candidate() {
+                RepresentationCandidate::String if facts.allow_native_string => continue,
+                RepresentationCandidate::Vec | RepresentationCandidate::Box => {
+                    let Some(&elem) = args.first() else {
+                        return false;
+                    };
+                    stack.push(elem);
+                    continue;
+                }
+                RepresentationCandidate::BTreeMap => {
+                    if args.len() < 2 {
+                        return false;
+                    }
+                    stack.push(args[0]);
+                    stack.push(args[1]);
+                    continue;
+                }
+                _ => return false,
+            }
+        }
+        match &desc.kind {
+            TypeKind::Str => {}
+            TypeKind::Tuple(elems) => stack.extend_from_slice(elems),
+            TypeKind::Array { element, .. } | TypeKind::Slice(element) => stack.push(*element),
+            TypeKind::Closure { upvars, .. } | TypeKind::CoroutineClosure { upvars, .. } => {
+                stack.extend_from_slice(upvars);
+            }
+            TypeKind::Adt {
+                kind: AdtKind::Struct { fields, .. },
+                ..
+            } => {
+                for f in fields {
+                    stack.push(f.ty);
+                }
+            }
+            TypeKind::Adt {
+                kind: AdtKind::Enum { variants, .. },
+                ..
+            } => {
+                for v in variants {
+                    for f in &v.fields {
+                        stack.push(f.ty);
+                    }
+                }
+            }
+            _ => return false,
+        }
+    }
+    true
 }
 
 fn classify_unboxable_scalar(types: &TypeTable, ty: TypeId) -> Option<UnboxableScalar> {
@@ -112,13 +547,195 @@ fn classify_unboxable_scalar(types: &TypeTable, ty: TypeId) -> Option<UnboxableS
     }
 }
 
-fn classify_resolved_inner(types: &TypeTable, ty: TypeId) -> ResolvedInner {
+fn classify_non_float_scalar(types: &TypeTable, ty: TypeId) -> Option<UnboxableNonFloatScalar> {
+    match classify_unboxable_scalar(types, ty)? {
+        UnboxableScalar::Bool => Some(UnboxableNonFloatScalar::Bool),
+        UnboxableScalar::Char => Some(UnboxableNonFloatScalar::Char),
+        UnboxableScalar::Int { signed, width } => {
+            Some(UnboxableNonFloatScalar::Int { signed, width })
+        }
+        UnboxableScalar::Float(_) => None,
+    }
+}
+
+fn is_thin_str_ref_ty(types: &TypeTable, ty: TypeId) -> bool {
+    let Some(desc) = types.get(ty) else {
+        return false;
+    };
+    if desc.js.transparent.is_some()
+        || !desc.layout.is_sized()
+        || desc.layout.is_zst()
+        || desc.layout.needs_drop()
+        || desc.js.needs_clone
+        || desc.js.is_indirect
+        || desc.js.pointer_form() != Some(PointerForm::Str)
+    {
+        return false;
+    }
+    matches!(
+        desc.kind,
+        TypeKind::Reference {
+            pointee,
+            mutable: false
+        } if matches!(types.get(pointee).map(|d| &d.kind), Some(TypeKind::Str))
+    )
+}
+
+fn is_native_string_ty(types: &TypeTable, ty: TypeId) -> bool {
+    let Some(desc) = types.get(ty) else {
+        return false;
+    };
+    desc.candidate() == RepresentationCandidate::String
+        && desc.abi() == NominalAbi::Rust
+        && desc.boundary() == PinnedBoundary::None
+        && desc.layout.is_sized()
+        && !desc.layout.is_zst()
+        && desc.js.transparent.is_none()
+}
+
+fn is_eligible_rcfree_ty(types: &TypeTable, ty: TypeId, facts: &UnboxEligibilityFacts) -> bool {
+    if !facts.committed_rc_tys.contains(&ty) {
+        return false;
+    }
+    let Some(desc) = types.get(ty) else {
+        return false;
+    };
+    if !matches!(
+        desc.candidate(),
+        RepresentationCandidate::Rc | RepresentationCandidate::Arc
+    ) || desc.allocator() != AllocatorIdentity::Global
+        || desc.abi() != NominalAbi::Rust
+        || desc.boundary() != PinnedBoundary::None
+        || !desc.layout.is_sized()
+        || desc.layout.is_zst()
+    {
+        return false;
+    }
+    let TypeKind::Adt { args, .. } = &desc.kind else {
+        return false;
+    };
+    let Some(&payload_ty) = args.first() else {
+        return false;
+    };
+    payload_is_structurally_drop_free(types, payload_ty, facts)
+}
+
+fn std_option_payload(types: &TypeTable, ty: TypeId, require_null_niche: bool) -> Option<TypeId> {
+    let desc = types.get(ty)?;
+    if desc.boundary_kind() != BoundaryKind::Option
+        || !desc.layout.is_sized()
+        || desc.layout.is_zst()
+        || desc.layout.has_own_drop()
+        || desc.js.is_indirect
+        || desc.js.transparent.is_some()
+        || desc.js.pointer_form().is_some()
+    {
+        return None;
+    }
+    let repr = types.enum_repr(ty)?;
+    let (none_variant, some_variant) = match repr {
+        EnumRepr::Specialized(SpecializedEnumRepr::NullNiche {
+            none_variant,
+            some_variant,
+        }) => (Some(none_variant), Some(some_variant)),
+        EnumRepr::Specialized(
+            SpecializedEnumRepr::SentinelNiche {
+                none_variant,
+                some_variant,
+                ..
+            }
+            | SpecializedEnumRepr::ZeroNicheU32 {
+                none_variant,
+                some_variant,
+                ..
+            },
+        ) if !require_null_niche => (Some(none_variant), Some(some_variant)),
+        EnumRepr::Specialized(SpecializedEnumRepr::TaggedInt(_)) if !require_null_niche => {
+            (None, None)
+        }
+        _ => return None,
+    };
+    let TypeKind::Adt {
+        args,
+        kind: AdtKind::Enum { variants, .. },
+        ..
+    } = &desc.kind
+    else {
+        return None;
+    };
+    if let (Some(nv), Some(sv)) = (none_variant, some_variant) {
+        let none_v = variants.get(nv)?;
+        let some_v = variants.get(sv)?;
+        if !none_v.fields.is_empty() || some_v.fields.len() != 1 {
+            return None;
+        }
+        return Some(some_v.fields.iter().next()?.ty);
+    }
+    if variants.len() != 2 || args.len() != 1 {
+        return None;
+    }
+    let has_empty = variants.iter().any(|v| v.fields.is_empty());
+    let payload_ty = variants
+        .iter()
+        .find(|v| v.fields.len() == 1)
+        .and_then(|v| v.fields.iter().next())
+        .map(|f| f.ty)?;
+    (has_empty && payload_ty == args[0]).then_some(payload_ty)
+}
+
+fn classify_unboxable_target(
+    types: &TypeTable,
+    ty: TypeId,
+    facts: &UnboxEligibilityFacts,
+) -> Option<UnboxableTarget> {
+    if let Some(scalar) = classify_unboxable_scalar(types, ty) {
+        return Some(UnboxableTarget::Scalar(scalar));
+    }
+    if is_thin_str_ref_ty(types, ty) {
+        return Some(UnboxableTarget::ThinStrRef);
+    }
+    if facts.allow_native_string && is_native_string_ty(types, ty) {
+        return Some(UnboxableTarget::NativeString);
+    }
+    if is_eligible_rcfree_ty(types, ty, facts) {
+        return Some(UnboxableTarget::RcFree(ty));
+    }
+    // Check specialized `core::option::Option<P>` payloads.
+    if let Some(payload_ty) = std_option_payload(types, ty, false) {
+        let opt_desc = types.get(ty)?;
+        if !opt_desc.layout.needs_drop() && !opt_desc.js.needs_clone {
+            if let Some(nf) = classify_non_float_scalar(types, payload_ty) {
+                return Some(UnboxableTarget::OptionScalar(nf));
+            }
+            if is_thin_str_ref_ty(types, payload_ty)
+                && std_option_payload(types, ty, true).is_some()
+            {
+                return Some(UnboxableTarget::OptionThinStrRef);
+            }
+        }
+        if std_option_payload(types, ty, true).is_some() {
+            if facts.allow_native_string && is_native_string_ty(types, payload_ty) {
+                return Some(UnboxableTarget::OptionNativeString);
+            }
+            if is_eligible_rcfree_ty(types, payload_ty, facts) {
+                return Some(UnboxableTarget::OptionRcFree(payload_ty));
+            }
+        }
+    }
+    None
+}
+
+fn classify_resolved_inner(
+    types: &TypeTable,
+    ty: TypeId,
+    facts: &UnboxEligibilityFacts,
+) -> ResolvedInner {
     if types.get(ty).is_none() {
         return ResolvedInner::Unknown;
     }
-    match classify_unboxable_scalar(types, ty) {
-        Some(k) => ResolvedInner::Scalar(k),
-        None => ResolvedInner::NonScalar,
+    match classify_unboxable_target(types, ty, facts) {
+        Some(k) => ResolvedInner::Target(k),
+        None => ResolvedInner::NonEligible,
     }
 }
 
@@ -155,14 +772,20 @@ fn option_some_payload_ty(types: &TypeTable, interns: &Interns, ty: TypeId) -> O
     None
 }
 
-fn extract_pointee_resolved(ref_types: &TypeTable, arg_ty: TypeId) -> ResolvedInner {
+fn extract_pointee_resolved(
+    ref_types: &TypeTable,
+    arg_ty: TypeId,
+    facts: &UnboxEligibilityFacts,
+) -> ResolvedInner {
     let arg_peeled = ref_types.peeled(arg_ty);
     let ref_ty = match ref_types.get(arg_peeled).map(|d| &d.kind) {
         Some(TypeKind::Tuple(elems)) if elems.len() == 1 => elems[0],
         _ => arg_ty,
     };
     match ref_types.get(ref_types.peeled(ref_ty)).map(|d| &d.kind) {
-        Some(TypeKind::Reference { pointee, .. }) => classify_resolved_inner(ref_types, *pointee),
+        Some(TypeKind::Reference { pointee, .. }) => {
+            classify_resolved_inner(ref_types, *pointee, facts)
+        }
         _ => ResolvedInner::Unknown,
     }
 }
@@ -170,11 +793,16 @@ fn extract_pointee_resolved(ref_types: &TypeTable, arg_ty: TypeId) -> ResolvedIn
 fn resolve_closure_param_inner(
     types: &TypeTable,
     interns: &Interns,
-    table: &BTreeMap<JsName, LinkItem>,
-    funcs: &BTreeMap<JsName, Result<VerifiedFunc<PreAbi>, Decline>>,
-    items: &ItemIndex,
+    prog: UnboxProgramCtx<'_>,
     clos_ty: TypeId,
 ) -> ResolvedInner {
+    let UnboxProgramCtx {
+        table,
+        funcs,
+        items,
+        facts,
+        ..
+    } = prog;
     let peeled = types.peeled(clos_ty);
     match types.get(peeled).map(|d| &d.kind) {
         Some(TypeKind::Closure { def, .. }) => {
@@ -197,12 +825,12 @@ fn resolve_closure_param_inner(
                 .saturating_sub(usize::from(entry.caller_location));
             if let Some(user_args) = entry.arguments.get(1..user_end) {
                 if user_args.len() == 1 {
-                    let res = extract_pointee_resolved(callee_types, user_args[0]);
+                    let res = extract_pointee_resolved(callee_types, user_args[0], facts);
                     if !matches!(res, ResolvedInner::Unknown) {
                         return res;
                     }
                     if !std::ptr::eq(callee_types, types) {
-                        let fallback = extract_pointee_resolved(types, user_args[0]);
+                        let fallback = extract_pointee_resolved(types, user_args[0], facts);
                         if !matches!(fallback, ResolvedInner::Unknown) {
                             return fallback;
                         }
@@ -217,7 +845,7 @@ fn resolve_closure_param_inner(
                     .saturating_sub(usize::from(callee_fn.sig.abi.caller_location));
                 if let Some(user_args) = callee_fn.sig.arguments.get(1..end) {
                     if user_args.len() == 1 {
-                        return extract_pointee_resolved(callee_types, user_args[0]);
+                        return extract_pointee_resolved(callee_types, user_args[0], facts);
                     }
                 }
             }
@@ -229,7 +857,7 @@ fn resolve_closure_param_inner(
                 .get(*sig)
                 .and_then(|s| s.inputs.first().copied())
             {
-                let res = extract_pointee_resolved(types, input);
+                let res = extract_pointee_resolved(types, input, facts);
                 if !matches!(res, ResolvedInner::Unknown) {
                     return res;
                 }
@@ -253,14 +881,19 @@ fn resolve_closure_param_inner(
                     .map(|i| &i.types)
                     .unwrap_or(types);
                 if let Some(first) = items.get(&item).and_then(|e| e.arguments.first().copied()) {
-                    let res = extract_pointee_resolved(callee_types, first);
+                    let res = extract_pointee_resolved(callee_types, first, facts);
                     if !matches!(res, ResolvedInner::Unknown) {
                         return res;
                     }
                 }
                 if let Some(Ok(callee_fn)) = funcs.get(&cname) {
                     if let Some(&first) = callee_fn.sig.arguments.first() {
-                        return extract_pointee_resolved(callee_types, first);
+                        return extract_pointee_resolved(callee_types, first, facts);
+                    }
+                }
+                if let Some(sig) = table.get(&cname).and_then(|it| it.jir.fn_signature()) {
+                    if let Some(&first) = sig.arguments.first() {
+                        return extract_pointee_resolved(callee_types, first, facts);
                     }
                 }
             }
@@ -273,9 +906,7 @@ fn resolve_closure_param_inner(
 fn resolve_borrow_inner(
     func: &Func,
     interns: &Interns,
-    table: &BTreeMap<JsName, LinkItem>,
-    funcs: &BTreeMap<JsName, Result<VerifiedFunc<PreAbi>, Decline>>,
-    items: &ItemIndex,
+    prog: UnboxProgramCtx<'_>,
     args: &[ValueId],
 ) -> ResolvedInner {
     let [cell, clos] = args else {
@@ -283,9 +914,9 @@ fn resolve_borrow_inner(
     };
     let types = &interns.types;
     if let Some(inner_ty) = host_box_adt_inner_ty(types, func.values[*cell].ty) {
-        return classify_resolved_inner(types, inner_ty);
+        return classify_resolved_inner(types, inner_ty, prog.facts);
     }
-    resolve_closure_param_inner(types, interns, table, funcs, items, func.values[*clos].ty)
+    resolve_closure_param_inner(types, interns, prog, func.values[*clos].ty)
 }
 
 #[derive(Clone, Copy)]
@@ -294,87 +925,20 @@ struct UnboxProgramCtx<'a> {
     funcs: &'a BTreeMap<JsName, Result<VerifiedFunc<PreAbi>, Decline>>,
     live: &'a BTreeSet<JsName>,
     items: &'a ItemIndex,
+    facts: &'a UnboxEligibilityFacts,
 }
 
-fn plan_box_ref_site(
-    op: &Op,
-    args: &[ValueId],
-    scalar: UnboxableScalar,
-    func: &Func,
-    interns: &Interns,
-    prog: UnboxProgramCtx<'_>,
-) -> Option<BoxRefPlan> {
-    let UnboxProgramCtx {
-        table,
-        funcs,
-        live,
-        items,
-    } = prog;
-    let [cell, clos] = args else {
-        return None;
-    };
-    let types = &interns.types;
-    let clos_ty = func.values[*clos].ty;
-    let peeled_clos = types.peeled(clos_ty);
-    let (is_closure, clos_fn) = match types.get(peeled_clos).map(|d| &d.kind)? {
-        TypeKind::Closure { def, .. } => {
-            let item = ItemId {
-                definition: *def,
-                instantiation: peeled_clos.0,
-            };
-            let entry = items.get(&item)?;
-            (true, JsName::new(entry.name.clone()))
-        }
-        TypeKind::FnDef { def, instance, .. } => {
-            let item = instance.map(|d| d.item).unwrap_or(ItemId {
-                definition: *def,
-                instantiation: peeled_clos.0,
-            });
-            let name = items
-                .get(&item)
-                .map(|e| JsName::new(e.name.clone()))
-                .or_else(|| {
-                    instance
-                        .and_then(|d| interns.str(d.link_name))
-                        .map(|s| JsName::new(s.to_owned()))
-                })?;
-            (false, name)
-        }
-        _ => return None,
-    };
-
-    if !live.contains(&clos_fn) {
-        return None;
-    }
-    let (Some(Ok(callee_func)), Some(callee_interns)) = (
-        funcs.get(&clos_fn),
-        table.get(&clos_fn).and_then(|it| it.jir.interns()),
-    ) else {
-        return None;
-    };
-    let callee_types = &callee_interns.types;
-
+fn classify_box_ref_func_abi(
+    callee_func: &Func,
+    callee_types: &TypeTable,
+    is_closure: bool,
+    clos_ty: TypeId,
+    target: UnboxableTarget,
+    facts: &UnboxEligibilityFacts,
+) -> Option<(ItemId, TypeId, EnvPass, RefArgPass)> {
     if callee_func.sig.abi.caller_location || callee_func.sig.abi.spread.is_some() {
         return None;
     }
-
-    // Verify result type agrees (or both ZST).
-    match op.result {
-        Some(res) => {
-            let res_ty = func.values[res].ty;
-            if callee_func.sig.result != res_ty
-                && !(types.is_zst(res_ty) && callee_types.is_zst(callee_func.sig.result))
-            {
-                return None;
-            }
-        }
-        None => {
-            if !callee_types.is_zst(callee_func.sig.result) {
-                return None;
-            }
-        }
-    }
-
     let (env_pass, ref_pass) = if is_closure {
         if callee_func.sig.arguments.len() != 2 || callee_func.params().len() != 2 {
             return None;
@@ -405,10 +969,10 @@ fn plan_box_ref_site(
             TypeKind::Reference {
                 pointee,
                 mutable: false,
-            } if classify_unboxable_scalar(callee_types, *pointee) == Some(scalar) => {
+            } if classify_unboxable_target(callee_types, *pointee, facts) == Some(target) => {
                 RefArgPass::DirectRef {
                     ref_ty: arg1,
-                    scalar_ty: *pointee,
+                    inner_ty: *pointee,
                 }
             }
             TypeKind::Tuple(elems) if elems.len() == 1 => {
@@ -420,13 +984,13 @@ fn plan_box_ref_site(
                 else {
                     return None;
                 };
-                if classify_unboxable_scalar(callee_types, *pointee) != Some(scalar) {
+                if classify_unboxable_target(callee_types, *pointee, facts) != Some(target) {
                     return None;
                 }
                 RefArgPass::Tuple1Ref {
                     tuple_ty: arg1,
                     ref_ty,
-                    scalar_ty: *pointee,
+                    inner_ty: *pointee,
                 }
             }
             _ => return None,
@@ -447,26 +1011,169 @@ fn plan_box_ref_site(
         else {
             return None;
         };
-        if classify_unboxable_scalar(callee_types, *pointee) != Some(scalar) {
+        if classify_unboxable_target(callee_types, *pointee, facts) != Some(target) {
             return None;
         }
         (
             EnvPass::NoneFnDef,
             RefArgPass::DirectRef {
                 ref_ty: arg0,
-                scalar_ty: *pointee,
+                inner_ty: *pointee,
             },
         )
     };
+    Some((callee_func.item, callee_func.sig.result, env_pass, ref_pass))
+}
 
-    // Dry-check that all required type descriptors are compatible with the caller's `TypeTable`.
-    let scalar_ty = match ref_pass {
-        RefArgPass::DirectRef { scalar_ty, .. } | RefArgPass::Tuple1Ref { scalar_ty, .. } => {
-            scalar_ty
+/// Resolves a `FnDef` call targeting a committed `NativeBody` standard op hidden from `funcs` by
+/// `WithoutReprBodiesGuard` (e.g. `state.with(Rc::clone)` or `state.with(String::len)`).
+fn classify_box_ref_native_fndef_abi(
+    callee_table_item: &LinkItem,
+    callee_types: &TypeTable,
+    fallback_item: ItemId,
+    target: UnboxableTarget,
+    prog: UnboxProgramCtx<'_>,
+) -> Option<(ItemId, TypeId, EnvPass, RefArgPass)> {
+    if callee_table_item.kind != ItemKind::Fn {
+        return None;
+    }
+    let (arg0, res_ty) = if let Some(sig) = callee_table_item.jir.fn_signature() {
+        if sig.abi.caller_location || sig.abi.spread.is_some() || sig.arguments.len() != 1 {
+            return None;
         }
+        (sig.arguments[0], sig.result)
+    } else {
+        let entry = prog.items.get(&fallback_item)?;
+        if entry.caller_location || entry.arguments.len() != 1 {
+            return None;
+        }
+        (entry.arguments[0], entry.result?)
     };
-    if types.get(scalar_ty).is_some() && classify_unboxable_scalar(types, scalar_ty) != Some(scalar)
-    {
+    let TypeKind::Reference {
+        pointee,
+        mutable: false,
+    } = callee_types.get(arg0).map(|d| &d.kind)?
+    else {
+        return None;
+    };
+    if classify_unboxable_target(callee_types, *pointee, prog.facts) != Some(target) {
+        return None;
+    }
+    let callee_item = callee_table_item
+        .jir
+        .body_item_id()
+        .unwrap_or(fallback_item);
+    Some((
+        callee_item,
+        res_ty,
+        EnvPass::NoneFnDef,
+        RefArgPass::DirectRef {
+            ref_ty: arg0,
+            inner_ty: *pointee,
+        },
+    ))
+}
+
+fn plan_box_ref_site(
+    op: &Op,
+    args: &[ValueId],
+    target: UnboxableTarget,
+    func: &Func,
+    interns: &Interns,
+    prog: UnboxProgramCtx<'_>,
+) -> Option<BoxRefPlan> {
+    let UnboxProgramCtx {
+        table,
+        funcs,
+        live,
+        items,
+        facts,
+    } = prog;
+    let [cell, clos] = args else {
+        return None;
+    };
+    let types = &interns.types;
+    let clos_ty = func.values[*clos].ty;
+    let peeled_clos = types.peeled(clos_ty);
+    let (is_closure, clos_fn, fallback_item) = match types.get(peeled_clos).map(|d| &d.kind)? {
+        TypeKind::Closure { def, .. } => {
+            let item = ItemId {
+                definition: *def,
+                instantiation: peeled_clos.0,
+            };
+            let entry = items.get(&item)?;
+            (true, JsName::new(entry.name.clone()), item)
+        }
+        TypeKind::FnDef { def, instance, .. } => {
+            let item = instance.map(|d| d.item).unwrap_or(ItemId {
+                definition: *def,
+                instantiation: peeled_clos.0,
+            });
+            let name = items
+                .get(&item)
+                .map(|e| JsName::new(e.name.clone()))
+                .or_else(|| {
+                    instance
+                        .and_then(|d| interns.str(d.link_name))
+                        .map(|s| JsName::new(s.to_owned()))
+                })?;
+            (false, name, item)
+        }
+        _ => return None,
+    };
+
+    if !live.contains(&clos_fn) {
+        return None;
+    }
+    let callee_table_item = table.get(&clos_fn)?;
+    let callee_interns = callee_table_item.jir.interns()?;
+    let callee_types = &callee_interns.types;
+    let std_op_hint = match callee_table_item.jir.semantic() {
+        Some(BodySemantic::Standard(op)) => Some(op),
+        _ => items.get(&fallback_item).and_then(|e| e.standard),
+    };
+    let callee_semantic = std_op_hint.map_or(CallSemantic::Ordinary, CallSemantic::Standard);
+
+    let (callee_item, callee_res_ty, env_pass, ref_pass) = match funcs.get(&clos_fn) {
+        Some(Err(_)) => return None,
+        Some(Ok(callee_func)) => classify_box_ref_func_abi(
+            callee_func,
+            callee_types,
+            is_closure,
+            clos_ty,
+            target,
+            facts,
+        )?,
+        None if !is_closure && std_op_hint.is_some() => classify_box_ref_native_fndef_abi(
+            callee_table_item,
+            callee_types,
+            fallback_item,
+            target,
+            prog,
+        )?,
+        None => return None,
+    };
+
+    match op.result {
+        Some(res) => {
+            let res_ty = func.values[res].ty;
+            if callee_res_ty != res_ty
+                && !(types.is_zst(res_ty) && callee_types.is_zst(callee_res_ty))
+            {
+                return None;
+            }
+        }
+        None => {
+            if !callee_types.is_zst(callee_res_ty) {
+                return None;
+            }
+        }
+    }
+
+    let inner_ty = match ref_pass {
+        RefArgPass::DirectRef { inner_ty, .. } | RefArgPass::Tuple1Ref { inner_ty, .. } => inner_ty,
+    };
+    if !can_ensure_target_ty(types, callee_types, inner_ty, target, facts) {
         return None;
     }
     if let EnvPass::ByRef {
@@ -479,17 +1186,17 @@ fn plan_box_ref_site(
         }
     }
     match ref_pass {
-        RefArgPass::DirectRef { ref_ty, scalar_ty } => {
-            if !can_ensure_ref_ty(types, callee_types, ref_ty, scalar_ty, false) {
+        RefArgPass::DirectRef { ref_ty, inner_ty } => {
+            if !can_ensure_ref_ty(types, callee_types, ref_ty, inner_ty, false) {
                 return None;
             }
         }
         RefArgPass::Tuple1Ref {
             tuple_ty,
             ref_ty,
-            scalar_ty,
+            inner_ty,
         } => {
-            if !can_ensure_ref_ty(types, callee_types, ref_ty, scalar_ty, false)
+            if !can_ensure_ref_ty(types, callee_types, ref_ty, inner_ty, false)
                 || !can_ensure_tuple1_ty(types, callee_types, tuple_ty, ref_ty)
             {
                 return None;
@@ -502,10 +1209,52 @@ fn plan_box_ref_site(
         clos: *clos,
         clos_ty,
         clos_fn,
-        callee_item: callee_func.item,
+        callee_item,
+        callee_semantic,
         env_pass,
         ref_pass,
     })
+}
+
+fn can_ensure_target_ty(
+    caller_types: &TypeTable,
+    callee_types: &TypeTable,
+    inner_ty: TypeId,
+    expected: UnboxableTarget,
+    facts: &UnboxEligibilityFacts,
+) -> bool {
+    if caller_types.get(inner_ty).is_some() {
+        return classify_unboxable_target(caller_types, inner_ty, facts) == Some(expected);
+    }
+    let Some(desc) = callee_types.get(inner_ty) else {
+        return false;
+    };
+    if classify_unboxable_target(callee_types, inner_ty, facts) != Some(expected) {
+        return false;
+    }
+    match expected {
+        UnboxableTarget::Scalar(_) => true,
+        UnboxableTarget::ThinStrRef => {
+            matches!(
+                desc.kind,
+                TypeKind::Reference {
+                    pointee,
+                    mutable: false
+                } if matches!(callee_types.get(pointee).map(|d| &d.kind), Some(TypeKind::Str))
+                    && (caller_types.get(pointee).is_none()
+                        || matches!(caller_types.get(pointee).map(|d| &d.kind), Some(TypeKind::Str)))
+            )
+        }
+        // ADTs (`Option`, `String`, `Rc`) carry nested `TypeId`s and `StrId`s; require `inner_ty`
+        // to already be present in the caller's `TypeTable` (guaranteed whenever `HostBox<T>` or
+        // `State<T>` appears in the caller) and fail closed otherwise.
+        UnboxableTarget::OptionScalar(_)
+        | UnboxableTarget::OptionThinStrRef
+        | UnboxableTarget::NativeString
+        | UnboxableTarget::OptionNativeString
+        | UnboxableTarget::RcFree(_)
+        | UnboxableTarget::OptionRcFree(_) => false,
+    }
 }
 
 fn can_ensure_ref_ty(
@@ -555,28 +1304,69 @@ fn can_ensure_tuple1_ty(
         && desc.aggregate_fields().iter().all(|f| ty_available(f.ty))
 }
 
-fn ensure_scalar_ty_in_interns(
+fn ensure_target_ty_in_interns(
     next_interns: &mut Interns,
     callee_interns: &Interns,
-    scalar_ty: TypeId,
-    expected: UnboxableScalar,
+    inner_ty: TypeId,
+    expected: UnboxableTarget,
+    facts: &UnboxEligibilityFacts,
 ) -> bool {
-    if next_interns.types.get(scalar_ty).is_some() {
-        return classify_unboxable_scalar(&next_interns.types, scalar_ty) == Some(expected);
+    if next_interns.types.get(inner_ty).is_some() {
+        return classify_unboxable_target(&next_interns.types, inner_ty, facts) == Some(expected);
     }
-    let Some(desc) = callee_interns.types.get(scalar_ty) else {
+    let Some(desc) = callee_interns.types.get(inner_ty) else {
         return false;
     };
-    if classify_unboxable_scalar(&callee_interns.types, scalar_ty) != Some(expected) {
+    if classify_unboxable_target(&callee_interns.types, inner_ty, facts) != Some(expected) {
         return false;
     }
-    let mut cloned = desc.clone();
-    cloned.name = cloned
-        .name
-        .and_then(|s| callee_interns.str(s))
-        .map(|s| next_interns.intern_str(s));
-    next_interns.intern_type(cloned);
-    true
+    match expected {
+        UnboxableTarget::Scalar(_) => {
+            let mut cloned = desc.clone();
+            cloned.name = cloned
+                .name
+                .and_then(|s| callee_interns.str(s))
+                .map(|s| next_interns.intern_str(s));
+            next_interns.intern_type(cloned);
+            true
+        }
+        UnboxableTarget::ThinStrRef => {
+            let TypeKind::Reference {
+                pointee,
+                mutable: false,
+            } = desc.kind
+            else {
+                return false;
+            };
+            if next_interns.types.get(pointee).is_none() {
+                let Some(str_desc) = callee_interns.types.get(pointee) else {
+                    return false;
+                };
+                if !matches!(str_desc.kind, TypeKind::Str) {
+                    return false;
+                }
+                let mut cloned_str = str_desc.clone();
+                cloned_str.name = cloned_str
+                    .name
+                    .and_then(|s| callee_interns.str(s))
+                    .map(|s| next_interns.intern_str(s));
+                next_interns.intern_type(cloned_str);
+            }
+            let mut cloned = desc.clone();
+            cloned.name = cloned
+                .name
+                .and_then(|s| callee_interns.str(s))
+                .map(|s| next_interns.intern_str(s));
+            next_interns.intern_type(cloned);
+            true
+        }
+        UnboxableTarget::OptionScalar(_)
+        | UnboxableTarget::OptionThinStrRef
+        | UnboxableTarget::NativeString
+        | UnboxableTarget::OptionNativeString
+        | UnboxableTarget::RcFree(_)
+        | UnboxableTarget::OptionRcFree(_) => false,
+    }
 }
 
 fn ensure_ref_ty_in_interns(
@@ -675,59 +1465,72 @@ fn build_box_ref_direct_call(
     candidate: &mut Func,
     types: &TypeTable,
     ids: &SynthIds,
+    target: UnboxableTarget,
     prepared: &PreparedBoxRef,
     orig_result: Option<ValueId>,
     origin: OriginId,
 ) -> (Vec<Op>, Op) {
     let plan = &prepared.plan;
-    let (scalar_ty, ref_ty, tuple_ty) = match plan.ref_pass {
-        RefArgPass::DirectRef { ref_ty, scalar_ty } => (scalar_ty, ref_ty, None),
+    let (inner_ty, ref_ty, tuple_ty) = match plan.ref_pass {
+        RefArgPass::DirectRef { ref_ty, inner_ty } => (inner_ty, ref_ty, None),
         RefArgPass::Tuple1Ref {
             tuple_ty,
             ref_ty,
-            scalar_ty,
-        } => (scalar_ty, ref_ty, Some(tuple_ty)),
+            inner_ty,
+        } => (inner_ty, ref_ty, Some(tuple_ty)),
     };
 
     let mut prefix = Vec::with_capacity(8);
-    let raw = candidate.push_value(scalar_ty, Carrier::Baseline, origin);
+    let raw = candidate.push_value(inner_ty, Carrier::Baseline, origin);
     prefix.push(host_marker_op(
         Some(raw),
         origin,
         ids.base.s_rawfromjs,
         ids.base.s_memo_synth,
         vec![plan.cell],
-        10,
+        target.ref_salt(),
     ));
 
-    let tmp_cell = candidate.cells.push(CellDef {
-        ty: scalar_ty,
-        boxed: true,
-        origin,
-    });
-    prefix.push(Op {
-        result: None,
-        origin,
-        kind: OpKind::CellAlloc(tmp_cell),
-    });
-    prefix.push(Op {
-        result: None,
-        origin,
-        kind: OpKind::CellStore {
-            cell: tmp_cell,
-            v: raw,
-        },
-    });
     let ref_v = candidate.push_value(ref_ty, Carrier::Baseline, origin);
-    prefix.push(Op {
-        result: Some(ref_v),
-        origin,
-        kind: OpKind::BorrowView {
-            root: Root::Cell(tmp_cell),
-            path: Vec::new(),
-            mutable: false,
-        },
-    });
+    if types.is_indirect(inner_ty) {
+        prefix.push(Op {
+            result: Some(ref_v),
+            origin,
+            kind: OpKind::BorrowView {
+                root: Root::Value(raw),
+                path: Vec::new(),
+                mutable: false,
+            },
+        });
+    } else {
+        let tmp_cell = candidate.cells.push(CellDef {
+            ty: inner_ty,
+            boxed: true,
+            origin,
+        });
+        prefix.push(Op {
+            result: None,
+            origin,
+            kind: OpKind::CellAlloc(tmp_cell),
+        });
+        prefix.push(Op {
+            result: None,
+            origin,
+            kind: OpKind::CellStore {
+                cell: tmp_cell,
+                v: raw,
+            },
+        });
+        prefix.push(Op {
+            result: Some(ref_v),
+            origin,
+            kind: OpKind::BorrowView {
+                root: Root::Cell(tmp_cell),
+                path: Vec::new(),
+                mutable: false,
+            },
+        });
+    }
 
     let second_arg = if let Some(tuple_ty) = tuple_ty {
         let tup = candidate.push_value(tuple_ty, Carrier::Baseline, origin);
@@ -809,20 +1612,25 @@ fn build_box_ref_direct_call(
             },
             args: call_args,
             track_caller: CallerLocation::None,
-            semantic: CallSemantic::Ordinary,
+            semantic: plan.callee_semantic.clone(),
         },
     };
     (prefix, call_op)
 }
 
-fn collect_fn_sites_for_scalar(
+fn tag_boxval_semantic(semantic: &mut CallSemantic, marker: UnboxBoxMarker) -> bool {
+    let CallSemantic::Host(HostPayload::Marker { def, .. }) = semantic else {
+        return false;
+    };
+    *def = marker.def_id();
+    true
+}
+
+fn collect_fn_sites_for_target(
     func: &Func,
     interns: &Interns,
-    table: &BTreeMap<JsName, LinkItem>,
-    funcs: &BTreeMap<JsName, Result<VerifiedFunc<PreAbi>, Decline>>,
-    live: &BTreeSet<JsName>,
-    items: &ItemIndex,
-    scalar: UnboxableScalar,
+    prog: UnboxProgramCtx<'_>,
+    target: UnboxableTarget,
 ) -> Option<BTreeMap<(RBlockId, usize), SitePlan>> {
     let types = &interns.types;
     let doms = Dominators::of(func);
@@ -836,14 +1644,17 @@ fn collect_fn_sites_for_scalar(
             let Some(intr) = call_host_intrinsic(op, interns) else {
                 continue;
             };
-            let OpKind::Call { args, .. } = &op.kind else {
+            let OpKind::Call { args, semantic, .. } = &op.kind else {
                 continue;
             };
             match intr {
                 HostIntrinsic::BoxNew
                     if args.len() == 1
-                        && classify_unboxable_scalar(types, func.values[args[0]].ty)
-                            == Some(scalar) =>
+                        && classify_unboxable_target(
+                            types,
+                            func.values[args[0]].ty,
+                            prog.facts,
+                        ) == Some(target) =>
                 {
                     let res = op.result?;
                     if !is_host_handle_like(types, func.values[res].ty) {
@@ -853,29 +1664,27 @@ fn collect_fn_sites_for_scalar(
                 }
                 HostIntrinsic::BoxVal if args.len() == 1 => {
                     if let Some(res) = op.result {
-                        if classify_unboxable_scalar(types, func.values[res].ty) == Some(scalar) {
+                        if classify_unboxable_target(types, func.values[res].ty, prog.facts)
+                            == Some(target)
+                        {
+                            if matches!(target.rewrite_mode(), TargetRewriteMode::Tagged { .. })
+                                && !matches!(
+                                    semantic,
+                                    CallSemantic::Host(HostPayload::Marker { .. })
+                                )
+                            {
+                                return None;
+                            }
                             sites.insert((bi, oi), SitePlan::Val { cell: args[0] });
                         }
                     }
                 }
                 HostIntrinsic::BoxRef
-                    if resolve_borrow_inner(func, interns, table, funcs, items, args)
-                        == ResolvedInner::Scalar(scalar) =>
+                    if resolve_borrow_inner(func, interns, prog, args)
+                        == ResolvedInner::Target(target) =>
                 {
-                    let plan = plan_box_ref_site(
-                        op,
-                        args,
-                        scalar,
-                        func,
-                        interns,
-                        UnboxProgramCtx {
-                            table,
-                            funcs,
-                            live,
-                            items,
-                        },
-                    )?;
-                    sites.insert((bi, oi), SitePlan::Ref(plan));
+                    let plan = plan_box_ref_site(op, args, target, func, interns, prog)?;
+                    sites.insert((bi, oi), SitePlan::Ref(Box::new(plan)));
                 }
                 _ => {}
             }
@@ -895,21 +1704,23 @@ pub(super) fn run(
     run_with_count(table, funcs, live, items).0
 }
 
-#[expect(
-    clippy::too_many_lines,
-    reason = "whole-program fail-closed audit across all live functions followed by atomic per-scalar transactional rewrite"
-)]
-pub(super) fn run_with_count(
-    table: &mut BTreeMap<JsName, LinkItem>,
-    funcs: &mut BTreeMap<JsName, Result<VerifiedFunc<PreAbi>, Decline>>,
-    live: &BTreeSet<JsName>,
-    items: &ItemIndex,
-) -> (BTreeSet<JsName>, u32) {
-    let mut seen_scalars: BTreeSet<UnboxableScalar> = BTreeSet::new();
-    let mut disqualified: BTreeSet<UnboxableScalar> = BTreeSet::new();
-    let mut scalar_fns: BTreeMap<UnboxableScalar, BTreeSet<JsName>> = BTreeMap::new();
+struct AuditResult {
+    eligible: BTreeSet<UnboxableTarget>,
+    target_fns: BTreeMap<UnboxableTarget, BTreeSet<JsName>>,
+}
 
-    // Phase 1: Whole-program fail-closed audit across ALL `live` functions.
+fn audit_program_targets(prog: UnboxProgramCtx<'_>) -> Option<AuditResult> {
+    let UnboxProgramCtx {
+        table,
+        funcs,
+        live,
+        facts,
+        ..
+    } = prog;
+    let mut seen: BTreeSet<UnboxableTarget> = BTreeSet::new();
+    let mut disqualified: BTreeSet<UnboxableTarget> = BTreeSet::new();
+    let mut target_fns: BTreeMap<UnboxableTarget, BTreeSet<JsName>> = BTreeMap::new();
+
     for fname in live {
         let Some(item) = table.get(fname) else {
             continue;
@@ -922,11 +1733,9 @@ pub(super) fn run_with_count(
         };
         // A declined live function cannot be audited or rewritten -> fail closed globally.
         let Ok(func) = func_res else {
-            return (BTreeSet::new(), 0);
+            return None;
         };
-        let Some(interns) = item.jir.interns() else {
-            return (BTreeSet::new(), 0);
-        };
+        let interns = item.jir.interns()?;
         let types = &interns.types;
         let doms = Dominators::of(func);
 
@@ -950,24 +1759,25 @@ pub(super) fn run_with_count(
                 ) {
                     continue;
                 }
-                let OpKind::Call { args, .. } = &op.kind else {
-                    return (BTreeSet::new(), 0);
+                let OpKind::Call { args, semantic, .. } = &op.kind else {
+                    return None;
                 };
 
                 match intr {
                     HostIntrinsic::BoxNew => {
                         if args.len() == 1 {
-                            match classify_resolved_inner(types, func.values[args[0]].ty) {
-                                ResolvedInner::Unknown => return (BTreeSet::new(), 0),
-                                ResolvedInner::NonScalar => {}
-                                ResolvedInner::Scalar(k) => {
-                                    seen_scalars.insert(k);
-                                    scalar_fns.entry(k).or_default().insert(fname.clone());
+                            match classify_resolved_inner(types, func.values[args[0]].ty, facts) {
+                                ResolvedInner::Unknown => return None,
+                                ResolvedInner::NonEligible => {}
+                                ResolvedInner::Target(k) => {
+                                    seen.insert(k);
+                                    target_fns.entry(k).or_default().insert(fname.clone());
                                     let res_ok = op.result.is_some_and(|res| {
                                         let rty = func.values[res].ty;
                                         let adt_agrees = host_box_adt_inner_ty(types, rty)
                                             .is_none_or(|u| {
-                                                classify_unboxable_scalar(types, u) == Some(k)
+                                                classify_unboxable_target(types, u, facts)
+                                                    == Some(k)
                                             });
                                         is_host_handle_like(types, rty) && adt_agrees
                                     });
@@ -977,60 +1787,68 @@ pub(super) fn run_with_count(
                                 }
                             }
                         } else if let Some(&first) = args.first() {
-                            // 2-arg `box_replace` or non-standard `BoxNew`: disqualify its scalar.
-                            match classify_resolved_inner(types, func.values[first].ty) {
-                                ResolvedInner::Unknown => return (BTreeSet::new(), 0),
-                                ResolvedInner::NonScalar => {}
-                                ResolvedInner::Scalar(k) => {
+                            match classify_resolved_inner(types, func.values[first].ty, facts) {
+                                ResolvedInner::Unknown => return None,
+                                ResolvedInner::NonEligible => {}
+                                ResolvedInner::Target(k) => {
                                     disqualified.insert(k);
                                 }
                             }
                             if let Some(&prev) = args.get(1) {
                                 if let Some(u) = host_box_adt_inner_ty(types, func.values[prev].ty)
                                 {
-                                    if let Some(k2) = classify_unboxable_scalar(types, u) {
+                                    if let Some(k2) = classify_unboxable_target(types, u, facts) {
                                         disqualified.insert(k2);
                                     }
                                 }
                             }
                         } else {
-                            return (BTreeSet::new(), 0);
+                            return None;
                         }
                     }
                     HostIntrinsic::BoxVal => {
                         if args.len() != 1 {
-                            return (BTreeSet::new(), 0);
+                            return None;
                         }
                         let adt_inner = host_box_adt_inner_ty(types, func.values[args[0]].ty)
-                            .map(|u| classify_resolved_inner(types, u));
+                            .map(|u| classify_resolved_inner(types, u, facts));
                         let Some(res) = op.result else {
                             match adt_inner {
-                                Some(ResolvedInner::Scalar(k)) => {
+                                Some(ResolvedInner::Target(k)) => {
                                     disqualified.insert(k);
                                 }
-                                Some(ResolvedInner::NonScalar) => {}
-                                Some(ResolvedInner::Unknown) | None => return (BTreeSet::new(), 0),
+                                Some(ResolvedInner::NonEligible) => {}
+                                Some(ResolvedInner::Unknown) | None => return None,
                             }
                             continue;
                         };
-                        match classify_resolved_inner(types, func.values[res].ty) {
-                            ResolvedInner::Unknown => return (BTreeSet::new(), 0),
-                            ResolvedInner::NonScalar => {
-                                if let Some(ResolvedInner::Scalar(k)) = adt_inner {
+                        match classify_resolved_inner(types, func.values[res].ty, facts) {
+                            ResolvedInner::Unknown => return None,
+                            ResolvedInner::NonEligible => {
+                                if let Some(ResolvedInner::Target(k)) = adt_inner {
                                     disqualified.insert(k);
                                 }
                             }
-                            ResolvedInner::Scalar(k) => {
-                                seen_scalars.insert(k);
-                                scalar_fns.entry(k).or_default().insert(fname.clone());
+                            ResolvedInner::Target(k) => {
+                                seen.insert(k);
+                                target_fns.entry(k).or_default().insert(fname.clone());
+                                let marker_ok =
+                                    matches!(k.rewrite_mode(), TargetRewriteMode::DirectRaw)
+                                        || matches!(
+                                            semantic,
+                                            CallSemantic::Host(HostPayload::Marker { .. })
+                                        );
+                                if !marker_ok {
+                                    disqualified.insert(k);
+                                }
                                 match adt_inner {
                                     None => {}
-                                    Some(ResolvedInner::Scalar(ak)) if ak == k => {}
-                                    Some(ResolvedInner::Scalar(ak)) => {
+                                    Some(ResolvedInner::Target(ak)) if ak == k => {}
+                                    Some(ResolvedInner::Target(ak)) => {
                                         disqualified.insert(k);
                                         disqualified.insert(ak);
                                     }
-                                    Some(ResolvedInner::NonScalar | ResolvedInner::Unknown) => {
+                                    Some(ResolvedInner::NonEligible | ResolvedInner::Unknown) => {
                                         disqualified.insert(k);
                                     }
                                 }
@@ -1038,93 +1856,74 @@ pub(super) fn run_with_count(
                         }
                     }
                     HostIntrinsic::BoxRef => {
-                        match resolve_borrow_inner(func, interns, table, funcs, items, args) {
-                            ResolvedInner::Unknown => return (BTreeSet::new(), 0),
-                            ResolvedInner::NonScalar => {}
-                            ResolvedInner::Scalar(k) => {
-                                seen_scalars.insert(k);
-                                scalar_fns.entry(k).or_default().insert(fname.clone());
-                                if plan_box_ref_site(
-                                    op,
-                                    args,
-                                    k,
-                                    func,
-                                    interns,
-                                    UnboxProgramCtx {
-                                        table,
-                                        funcs,
-                                        live,
-                                        items,
-                                    },
-                                )
-                                .is_none()
-                                {
+                        match resolve_borrow_inner(func, interns, prog, args) {
+                            ResolvedInner::Unknown => return None,
+                            ResolvedInner::NonEligible => {}
+                            ResolvedInner::Target(k) => {
+                                seen.insert(k);
+                                target_fns.entry(k).or_default().insert(fname.clone());
+                                if plan_box_ref_site(op, args, k, func, interns, prog).is_none() {
                                     disqualified.insert(k);
                                 }
                             }
                         }
                     }
                     HostIntrinsic::BoxMut => {
-                        match resolve_borrow_inner(func, interns, table, funcs, items, args) {
-                            ResolvedInner::Unknown => return (BTreeSet::new(), 0),
-                            ResolvedInner::NonScalar => {
+                        match resolve_borrow_inner(func, interns, prog, args) {
+                            ResolvedInner::Unknown => return None,
+                            ResolvedInner::NonEligible => {
                                 if let Some(&clos) = args.get(1) {
-                                    if let ResolvedInner::Scalar(k) = resolve_closure_param_inner(
+                                    if let ResolvedInner::Target(k) = resolve_closure_param_inner(
                                         types,
                                         interns,
-                                        table,
-                                        funcs,
-                                        items,
+                                        prog,
                                         func.values[clos].ty,
                                     ) {
                                         disqualified.insert(k);
                                     }
                                 }
                             }
-                            ResolvedInner::Scalar(k) => {
+                            ResolvedInner::Target(k) => {
                                 disqualified.insert(k);
                             }
                         }
                     }
                     HostIntrinsic::BoxTake => {
                         if args.len() != 1 {
-                            return (BTreeSet::new(), 0);
+                            return None;
                         }
                         let from_adt = host_box_adt_inner_ty(types, func.values[args[0]].ty)
-                            .map(|u| classify_resolved_inner(types, u));
+                            .map(|u| classify_resolved_inner(types, u, facts));
                         let from_opt = op
                             .result
                             .and_then(|res| {
                                 option_some_payload_ty(types, interns, func.values[res].ty)
                             })
-                            .map(|u| classify_resolved_inner(types, u));
+                            .map(|u| classify_resolved_inner(types, u, facts));
                         let mut resolved_any = false;
                         for r in [from_adt, from_opt].into_iter().flatten() {
                             match r {
-                                ResolvedInner::Unknown => return (BTreeSet::new(), 0),
-                                ResolvedInner::NonScalar => resolved_any = true,
-                                ResolvedInner::Scalar(k) => {
+                                ResolvedInner::Unknown => return None,
+                                ResolvedInner::NonEligible => resolved_any = true,
+                                ResolvedInner::Target(k) => {
                                     resolved_any = true;
                                     disqualified.insert(k);
                                 }
                             }
                         }
                         if !resolved_any {
-                            return (BTreeSet::new(), 0);
+                            return None;
                         }
                     }
                     HostIntrinsic::BoxDrop | HostIntrinsic::BoxAlive => {
                         if args.len() != 1 {
-                            return (BTreeSet::new(), 0);
+                            return None;
                         }
-                        let Some(inner) = host_box_adt_inner_ty(types, func.values[args[0]].ty)
-                        else {
-                            return (BTreeSet::new(), 0);
-                        };
-                        match classify_resolved_inner(types, inner) {
-                            ResolvedInner::Unknown => return (BTreeSet::new(), 0),
-                            ResolvedInner::NonScalar => {}
-                            ResolvedInner::Scalar(k) => {
+                        let inner = host_box_adt_inner_ty(types, func.values[args[0]].ty)?;
+                        match classify_resolved_inner(types, inner, facts) {
+                            ResolvedInner::Unknown => return None,
+                            ResolvedInner::NonEligible => {}
+                            ResolvedInner::Target(k) => {
                                 disqualified.insert(k);
                             }
                         }
@@ -1135,17 +1934,195 @@ pub(super) fn run_with_count(
         }
     }
 
-    let eligible: BTreeSet<UnboxableScalar> =
-        seen_scalars.difference(&disqualified).copied().collect();
-    if eligible.is_empty() {
+    let eligible = seen.difference(&disqualified).copied().collect();
+    Some(AuditResult {
+        eligible,
+        target_fns,
+    })
+}
+
+fn rewrite_fn_for_target(
+    func: &VerifiedFunc<PreAbi>,
+    next_interns: &Interns,
+    ids: &SynthIds,
+    target: UnboxableTarget,
+    prepared: &BTreeMap<(RBlockId, usize), PreparedSite>,
+) -> TxOutcome<(), PreAbi> {
+    let mode = target.rewrite_mode();
+    let new_salt = target.new_salt();
+    try_rewrite_func_with_interns(func, next_interns, |candidate| {
+        let n_blocks = candidate.blocks.len();
+        for bi_raw in 0..n_blocks {
+            let bi = RBlockId(bi_raw as u32);
+            let old_ops = std::mem::take(&mut candidate.blocks[bi].plain_ops);
+            let inv_oi = old_ops.len();
+            let mut new_ops = Vec::with_capacity(old_ops.len() + 4);
+
+            for (oi, mut op) in old_ops.into_iter().enumerate() {
+                match prepared.get(&(bi, oi)) {
+                    Some(PreparedSite::New { val }) => {
+                        new_ops.push(host_marker_op(
+                            op.result,
+                            op.origin,
+                            ids.base.s_rawtojs,
+                            ids.base.s_memo_synth,
+                            vec![*val],
+                            new_salt,
+                        ));
+                    }
+                    Some(PreparedSite::Val { cell }) => match mode {
+                        TargetRewriteMode::DirectRaw => {
+                            new_ops.push(host_marker_op(
+                                op.result,
+                                op.origin,
+                                ids.base.s_rawfromjs,
+                                ids.base.s_memo_synth,
+                                vec![*cell],
+                                10,
+                            ));
+                        }
+                        TargetRewriteMode::Tagged { val_marker, .. } => {
+                            let OpKind::Call { semantic, .. } = &mut op.kind else {
+                                return None;
+                            };
+                            if !tag_boxval_semantic(semantic, val_marker) {
+                                return None;
+                            }
+                            new_ops.push(op);
+                        }
+                    },
+                    Some(PreparedSite::Ref(prep)) => {
+                        let (prefix, call_op) = build_box_ref_direct_call(
+                            candidate,
+                            &next_interns.types,
+                            ids,
+                            target,
+                            prep,
+                            op.result,
+                            op.origin,
+                        );
+                        new_ops.extend(prefix);
+                        new_ops.push(call_op);
+                    }
+                    None => new_ops.push(op),
+                }
+            }
+
+            if let Some(site) = prepared.get(&(bi, inv_oi)) {
+                match site {
+                    PreparedSite::New { val } => {
+                        let RTerm::Invoke {
+                            op: inv, normal, ..
+                        } = std::mem::replace(&mut candidate.blocks[bi].term, RTerm::Unreachable)
+                        else {
+                            return None;
+                        };
+                        new_ops.push(host_marker_op(
+                            inv.result,
+                            inv.origin,
+                            ids.base.s_rawtojs,
+                            ids.base.s_memo_synth,
+                            vec![*val],
+                            new_salt,
+                        ));
+                        candidate.blocks[bi].term = RTerm::Goto(normal);
+                    }
+                    PreparedSite::Val { cell } => match mode {
+                        TargetRewriteMode::DirectRaw => {
+                            let RTerm::Invoke {
+                                op: inv, normal, ..
+                            } = std::mem::replace(
+                                &mut candidate.blocks[bi].term,
+                                RTerm::Unreachable,
+                            )
+                            else {
+                                return None;
+                            };
+                            new_ops.push(host_marker_op(
+                                inv.result,
+                                inv.origin,
+                                ids.base.s_rawfromjs,
+                                ids.base.s_memo_synth,
+                                vec![*cell],
+                                10,
+                            ));
+                            candidate.blocks[bi].term = RTerm::Goto(normal);
+                        }
+                        TargetRewriteMode::Tagged { val_marker, .. } => {
+                            let RTerm::Invoke { op: inv, .. } = &mut candidate.blocks[bi].term
+                            else {
+                                return None;
+                            };
+                            let mut op = inv.as_op().clone();
+                            let OpKind::Call { semantic, .. } = &mut op.kind else {
+                                return None;
+                            };
+                            if !tag_boxval_semantic(semantic, val_marker) {
+                                return None;
+                            }
+                            **inv = InvokeOp::try_from_op(op).ok()?;
+                        }
+                    },
+                    PreparedSite::Ref(prep) => {
+                        let (res, origin) = candidate.blocks[bi]
+                            .invoke_op()
+                            .map(|inv| (inv.result, inv.origin))?;
+                        let (prefix, call_op) = build_box_ref_direct_call(
+                            candidate,
+                            &next_interns.types,
+                            ids,
+                            target,
+                            prep,
+                            res,
+                            origin,
+                        );
+                        new_ops.extend(prefix);
+                        let next_inv = InvokeOp::try_from_op(call_op).ok()?;
+                        if let RTerm::Invoke { op: inv, .. } = &mut candidate.blocks[bi].term {
+                            **inv = next_inv;
+                        } else {
+                            return None;
+                        }
+                    }
+                }
+            }
+
+            candidate.blocks[bi].plain_ops = new_ops;
+        }
+        Some((
+            (),
+            Evidence::StructuralOnly(
+                "React HostBox immutable unboxing rewrite; structural SSA transformation",
+            ),
+        ))
+    })
+}
+
+pub(super) fn run_with_count(
+    table: &mut BTreeMap<JsName, LinkItem>,
+    funcs: &mut BTreeMap<JsName, Result<VerifiedFunc<PreAbi>, Decline>>,
+    live: &BTreeSet<JsName>,
+    items: &ItemIndex,
+) -> (BTreeSet<JsName>, u32) {
+    let facts = compute_eligibility_facts(table, funcs, live, items);
+    let Some(audit) = audit_program_targets(UnboxProgramCtx {
+        table,
+        funcs,
+        live,
+        items,
+        facts: &facts,
+    }) else {
+        return (BTreeSet::new(), 0);
+    };
+    if audit.eligible.is_empty() {
         return (BTreeSet::new(), 0);
     }
 
-    // Phase 2: Atomic per-scalar transactional rewriting.
+    // Phase 2: Atomic per-target transactional rewriting.
     let mut touched: BTreeSet<JsName> = BTreeSet::new();
     let mut unboxed_count = 0u32;
-    for scalar in eligible {
-        let Some(target_fns) = scalar_fns.get(&scalar) else {
+    for target in audit.eligible {
+        let Some(target_fns) = audit.target_fns.get(&target) else {
             continue;
         };
         if target_fns.is_empty() {
@@ -1164,9 +2141,14 @@ pub(super) fn run_with_count(
                 all_ok = false;
                 break;
             };
-            let Some(sites) =
-                collect_fn_sites_for_scalar(func, orig_interns, table, funcs, live, items, scalar)
-            else {
+            let prog = UnboxProgramCtx {
+                table,
+                funcs,
+                live,
+                items,
+                facts: &facts,
+            };
+            let Some(sites) = collect_fn_sites_for_target(func, orig_interns, prog, target) else {
                 all_ok = false;
                 break;
             };
@@ -1189,6 +2171,7 @@ pub(super) fn run_with_count(
                         prepared.insert(loc, PreparedSite::Val { cell });
                     }
                     SitePlan::Ref(plan) => {
+                        let plan = *plan;
                         let Some(callee_interns) =
                             table.get(&plan.clos_fn).and_then(|it| it.jir.interns())
                         else {
@@ -1196,35 +2179,37 @@ pub(super) fn run_with_count(
                             break;
                         };
                         let types_ok = match plan.ref_pass {
-                            RefArgPass::DirectRef { ref_ty, scalar_ty } => {
-                                ensure_scalar_ty_in_interns(
+                            RefArgPass::DirectRef { ref_ty, inner_ty } => {
+                                ensure_target_ty_in_interns(
                                     &mut next_interns,
                                     callee_interns,
-                                    scalar_ty,
-                                    scalar,
+                                    inner_ty,
+                                    target,
+                                    &facts,
                                 ) && ensure_ref_ty_in_interns(
                                     &mut next_interns,
                                     callee_interns,
                                     ref_ty,
-                                    scalar_ty,
+                                    inner_ty,
                                     false,
                                 )
                             }
                             RefArgPass::Tuple1Ref {
                                 tuple_ty,
                                 ref_ty,
-                                scalar_ty,
+                                inner_ty,
                             } => {
-                                ensure_scalar_ty_in_interns(
+                                ensure_target_ty_in_interns(
                                     &mut next_interns,
                                     callee_interns,
-                                    scalar_ty,
-                                    scalar,
+                                    inner_ty,
+                                    target,
+                                    &facts,
                                 ) && ensure_ref_ty_in_interns(
                                     &mut next_interns,
                                     callee_interns,
                                     ref_ty,
-                                    scalar_ty,
+                                    inner_ty,
                                     false,
                                 ) && ensure_tuple1_ty_in_interns(
                                     &mut next_interns,
@@ -1253,7 +2238,10 @@ pub(super) fn run_with_count(
                         }
                         let link_name = next_interns.intern_str(plan.clos_fn.as_str());
                         extra_refs.insert(plan.clos_fn.clone());
-                        prepared.insert(loc, PreparedSite::Ref(PreparedBoxRef { plan, link_name }));
+                        prepared.insert(
+                            loc,
+                            PreparedSite::Ref(Box::new(PreparedBoxRef { plan, link_name })),
+                        );
                     }
                 }
             }
@@ -1262,129 +2250,7 @@ pub(super) fn run_with_count(
                 break;
             }
 
-            let outcome = try_rewrite_func_with_interns(func, &next_interns, |candidate| {
-                let n_blocks = candidate.blocks.len();
-                for bi_raw in 0..n_blocks {
-                    let bi = RBlockId(bi_raw as u32);
-                    let old_ops = std::mem::take(&mut candidate.blocks[bi].plain_ops);
-                    let inv_oi = old_ops.len();
-                    let mut new_ops = Vec::with_capacity(old_ops.len() + 4);
-
-                    for (oi, op) in old_ops.into_iter().enumerate() {
-                        match prepared.get(&(bi, oi)) {
-                            Some(PreparedSite::New { val }) => {
-                                new_ops.push(host_marker_op(
-                                    op.result,
-                                    op.origin,
-                                    ids.base.s_rawtojs,
-                                    ids.base.s_memo_synth,
-                                    vec![*val],
-                                    9,
-                                ));
-                            }
-                            Some(PreparedSite::Val { cell }) => {
-                                new_ops.push(host_marker_op(
-                                    op.result,
-                                    op.origin,
-                                    ids.base.s_rawfromjs,
-                                    ids.base.s_memo_synth,
-                                    vec![*cell],
-                                    10,
-                                ));
-                            }
-                            Some(PreparedSite::Ref(prep)) => {
-                                let (prefix, call_op) = build_box_ref_direct_call(
-                                    candidate,
-                                    &next_interns.types,
-                                    &ids,
-                                    prep,
-                                    op.result,
-                                    op.origin,
-                                );
-                                new_ops.extend(prefix);
-                                new_ops.push(call_op);
-                            }
-                            None => new_ops.push(op),
-                        }
-                    }
-
-                    if let Some(site) = prepared.get(&(bi, inv_oi)) {
-                        match site {
-                            PreparedSite::New { val } => {
-                                let RTerm::Invoke {
-                                    op: inv, normal, ..
-                                } = std::mem::replace(
-                                    &mut candidate.blocks[bi].term,
-                                    RTerm::Unreachable,
-                                )
-                                else {
-                                    return None;
-                                };
-                                new_ops.push(host_marker_op(
-                                    inv.result,
-                                    inv.origin,
-                                    ids.base.s_rawtojs,
-                                    ids.base.s_memo_synth,
-                                    vec![*val],
-                                    9,
-                                ));
-                                candidate.blocks[bi].term = RTerm::Goto(normal);
-                            }
-                            PreparedSite::Val { cell } => {
-                                let RTerm::Invoke {
-                                    op: inv, normal, ..
-                                } = std::mem::replace(
-                                    &mut candidate.blocks[bi].term,
-                                    RTerm::Unreachable,
-                                )
-                                else {
-                                    return None;
-                                };
-                                new_ops.push(host_marker_op(
-                                    inv.result,
-                                    inv.origin,
-                                    ids.base.s_rawfromjs,
-                                    ids.base.s_memo_synth,
-                                    vec![*cell],
-                                    10,
-                                ));
-                                candidate.blocks[bi].term = RTerm::Goto(normal);
-                            }
-                            PreparedSite::Ref(prep) => {
-                                let (res, origin) = candidate.blocks[bi]
-                                    .invoke_op()
-                                    .map(|inv| (inv.result, inv.origin))?;
-                                let (prefix, call_op) = build_box_ref_direct_call(
-                                    candidate,
-                                    &next_interns.types,
-                                    &ids,
-                                    prep,
-                                    res,
-                                    origin,
-                                );
-                                new_ops.extend(prefix);
-                                let next_inv = InvokeOp::try_from_op(call_op).ok()?;
-                                if let RTerm::Invoke { op: inv, .. } =
-                                    &mut candidate.blocks[bi].term
-                                {
-                                    **inv = next_inv;
-                                } else {
-                                    return None;
-                                }
-                            }
-                        }
-                    }
-
-                    candidate.blocks[bi].plain_ops = new_ops;
-                }
-                Some((
-                    (),
-                    Evidence::StructuralOnly(
-                        "React HostBox scalar unboxing rewrite; structural SSA transformation",
-                    ),
-                ))
-            });
-
+            let outcome = rewrite_fn_for_target(func, &next_interns, &ids, target, &prepared);
             match outcome {
                 TxOutcome::Committed { func: updated, .. } => {
                     staged.insert(fname.clone(), (updated, next_interns, extra_refs));

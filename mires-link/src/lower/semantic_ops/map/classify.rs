@@ -6,8 +6,8 @@ use crate::jir::interns::Interns;
 use crate::jir::semantic::BodySemantic;
 use crate::jir::types::{
     AdtKind, AllocatorIdentity, BoundaryKind, EnumRepr, FieldKey, IntWidth, NominalAbi,
-    PinnedBoundary, RepresentationCandidate, SpecializedEnumRepr, TypeDescriptor, TypeId, TypeKind,
-    TypeTable, WireEnumRepr,
+    PinnedBoundary, PointerForm, RepresentationCandidate, SpecializedEnumRepr, TypeDescriptor,
+    TypeId, TypeKind, TypeTable, WireEnumRepr,
 };
 use crate::jsast::{self, Expr};
 use crate::lower::semantic_ops::{slot_type, type_get, LowerCx, SemanticDecline, SignatureSlot};
@@ -307,15 +307,6 @@ pub(crate) fn collection_value_ty(
 /// on each stored value, `Ok(None)` when element drops are trivially nonthrowing, or `Err` when
 /// the value type cannot be dropped soundly in JS `Map` insertion order (e.g. `BTreeMap` with
 /// custom `Drop`).
-pub(crate) fn required_value_drop_ty(
-    table: &TypeTable,
-    interns: &Interns,
-    kind: NativeCollectionKind,
-    map_ty: TypeId,
-) -> Result<Option<TypeId>, SemanticDecline> {
-    required_value_drop_ty_with_rcfree(table, interns, kind, map_ty, &BTreeSet::new())
-}
-
 pub(crate) fn required_value_drop_ty_with_rcfree(
     table: &TypeTable,
     interns: &Interns,
@@ -539,12 +530,25 @@ pub(super) enum StrPairElem {
     StrRef,
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(super) struct CowStrLayout {
+    pub(super) tag_key: String,
+    pub(super) borrowed_is_int: bool,
+    pub(super) borrowed_idx: u32,
+    pub(super) borrowed_field: String,
+    pub(super) owned_field: String,
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum KeyKind {
     /// Primitive key (`bool`, `char`, integer <= 64 bits).
     Primitive,
     /// Packed 2-tuple of integers/`char`/`bool` with total width <= 52 bits (e.g. `(usize, u16)`).
     PackedIntTuple(PackedTupleSpec),
+    /// 2-tuple of <=32-bit integers/`char`/`bool` with total width in 53..=64 bits (e.g.
+    /// `(u32, u32)`, `(i32, i32)`, `(usize, usize)`), lowered to the 2-column `(kl, kh)`
+    /// `Uint32Array`×2 Tier-1 flat SoA hash table with zero `BigInt` and zero f64 packing loss.
+    IntPair64(PackedTupleSpec),
     /// 2-tuple of string keys `(String, String)` / `(&str, &str)` / `(String, &str)` /
     /// `(&str, String)`, lowered to a 2-level nested JS `Map<string, Map<string, V>>`.
     StrPair {
@@ -552,8 +556,19 @@ pub(super) enum KeyKind {
         b: StrPairElem,
     },
     StrRef,
+    /// Native JavaScript string handle (`mires::JsString`): bare JS string directly.
+    JsString,
     /// Canonical global `String` key (`{ s, cap }` when `native_string_enabled`, else baseline).
     OwnedString,
+    /// Global `Rc<str>` or `Arc<str>` key (`native_rc` or `rcfree`, non-fat `&str`).
+    RcStr,
+    /// `alloc::borrow::Cow<'_, str>` key (`Borrowed(&str)` | `Owned(String)` under `NativeString`).
+    CowStr,
+    /// Thin raw pointer (`*const T` / `*mut T` to `Sized` pointee `T`), keyed by canonical
+    /// `__rt.addr(p, size, 0)` address identity (never fat pointers).
+    ThinRawPtr {
+        pointee_size: u64,
+    },
     /// `&[u16]` slice key bijected losslessly to a JS UTF-16 string via `__rt.u16_key`.
     U16SliceRef,
     /// Canonical global `Vec<u16>` key bijected losslessly to a JS UTF-16 string via `__rt.u16_key`.
@@ -597,6 +612,19 @@ pub(super) enum KeyLowering {
     SlotDeref,
     /// Argument is a 2-tuple `(A, B)` or `&(A, B)` (indirect JS array `[a, b]`) packed into an exact integer.
     PackedTuple(PackedTupleSpec),
+    /// Argument is a 2-tuple `(A, B)` or `&(A, B)` split directly into `(lo, hi)` `Uint32Array` columns.
+    IntPair64,
+    /// Argument is a global `Rc<str>` / `Arc<str>` (or `&Rc<str>` / `&Arc<str>`) under `native_rc` or `rcfree`.
+    RcStr {
+        ptr_field: Option<String>,
+        is_slot_ref: bool,
+    },
+    /// Argument is a `Cow<'_, str>` (or `&Cow<'_, str>`) under `NativeString` + non-fat `&str`.
+    CowStr(CowStrLayout),
+    /// Argument is an owned thin `*const T` / `*mut T` keyed by `__rt.addr(p, pointee_size, 0)`.
+    ThinRawPtr { pointee_size: u64 },
+    /// Argument is a `{ $b, $o }` slot holding a thin `*const T` / `*mut T` (`&*const T`).
+    ThinRawPtrSlotDeref { pointee_size: u64 },
     /// Argument is a fat-slice `&str` (`{ $b, $o, $l }`) converted to a JS byte string via `__rt.bstr_of`.
     FatStrRef,
     /// Argument is a `{ $b, $o }` slot holding a fat-slice `&str` (`&&str` under `fat_str`).
@@ -801,8 +829,105 @@ fn classify_str_pair_elem(table: &TypeTable, ty: TypeId) -> Option<StrPairElem> 
     }
 }
 
+pub(super) fn cow_str_layout(
+    table: &TypeTable,
+    interns: &Interns,
+    desc: &TypeDescriptor,
+) -> Option<CowStrLayout> {
+    if !desc.layout.is_sized()
+        || desc.layout.is_zst()
+        || desc.layout.has_own_drop()
+        || !desc.js.is_indirect
+        || desc.abi() != NominalAbi::Rust
+        || desc.boundary() != PinnedBoundary::None
+        || desc.tag_key().is_some()
+    {
+        return None;
+    }
+    let borrowed_is_int = match table.enum_repr(desc.id)? {
+        EnumRepr::Wire(WireEnumRepr::Tag { fieldless: false }) => false,
+        EnumRepr::Specialized(SpecializedEnumRepr::IntTag { fieldless: false }) => true,
+        _ => return None,
+    };
+    let TypeKind::Adt {
+        kind: AdtKind::Enum { variants, .. },
+        ..
+    } = &desc.kind
+    else {
+        return None;
+    };
+    if variants.len() != 2 {
+        return None;
+    }
+    let mut borrowed: Option<(u32, String)> = None;
+    let mut owned: Option<String> = None;
+    for (idx, variant) in variants.iter().enumerate() {
+        let [field] = variant.fields.as_slice() else {
+            return None;
+        };
+        let fname = match field.key {
+            FieldKey::Name(id) => interns.str(id)?.to_owned(),
+            FieldKey::Index(i) => format!("_{i}"),
+            FieldKey::Transparent => return None,
+        };
+        let fty = table.peeled(field.ty);
+        let fdesc = table.get(fty)?;
+        match interns.str(variant.name) {
+            Some("Borrowed") => {
+                let TypeKind::Reference {
+                    pointee,
+                    mutable: false,
+                } = fdesc.kind
+                else {
+                    return None;
+                };
+                if table.get(table.peeled(pointee)).map(|d| &d.kind) != Some(&TypeKind::Str) {
+                    return None;
+                }
+                borrowed = Some((idx as u32, fname));
+            }
+            Some("Owned") => {
+                if fdesc.candidate() != RepresentationCandidate::String
+                    || fdesc.allocator() != AllocatorIdentity::Global
+                    || fdesc.layout.has_own_drop()
+                {
+                    return None;
+                }
+                owned = Some(fname);
+            }
+            _ => return None,
+        }
+    }
+    let ((borrowed_idx, borrowed_field), owned_field) = (borrowed?, owned?);
+    Some(CowStrLayout {
+        tag_key: crate::lower::js::value::TAG.to_owned(),
+        borrowed_is_int,
+        borrowed_idx,
+        borrowed_field,
+        owned_field,
+    })
+}
+
+pub(super) fn rc_str_ptr_field(
+    table: &TypeTable,
+    interns: &Interns,
+    desc: &TypeDescriptor,
+) -> Option<Option<String>> {
+    if !desc.js.is_indirect {
+        Some(None)
+    } else if table
+        .struct_fields(desc.id)
+        .is_some_and(|fields| fields.is_empty())
+    {
+        Some(Some("ptr".to_owned()))
+    } else {
+        single_real_field(table, interns, desc.id).map(|(field, _)| Some(field))
+    }
+}
+
 pub(super) fn classify_key_for(
     table: &TypeTable,
+    interns: &Interns,
     kind: NativeCollectionKind,
     desc: &TypeDescriptor,
 ) -> Option<KeyKind> {
@@ -818,7 +943,47 @@ pub(super) fn classify_key_for(
     if !desc.layout.is_sized() || desc.layout.is_zst() {
         return None;
     }
+    if desc.boundary_kind() == BoundaryKind::JsString
+        && !desc.js.is_indirect
+        && !desc.layout.has_own_drop()
+    {
+        return Some(KeyKind::JsString);
+    }
+    if matches!(
+        desc.candidate(),
+        RepresentationCandidate::Rc | RepresentationCandidate::Arc
+    ) && desc.allocator() == AllocatorIdentity::Global
+        && desc.abi() == NominalAbi::Rust
+        && desc.boundary() == PinnedBoundary::None
+    {
+        if let TypeKind::Adt { args, .. } = &desc.kind {
+            if args
+                .first()
+                .and_then(|&t| table.get(table.peeled(t)))
+                .is_some_and(|p| p.kind == TypeKind::Str)
+            {
+                return Some(KeyKind::RcStr);
+            }
+        }
+    }
+    if cow_str_layout(table, interns, desc).is_some() {
+        return Some(KeyKind::CowStr);
+    }
     match &desc.kind {
+        TypeKind::RawPointer { pointee, .. } => {
+            if !matches!(
+                table.pointer_form(desc.id),
+                Some(PointerForm::Thin | PointerForm::Slot)
+            ) {
+                return None;
+            }
+            let p_desc = table.get(table.peeled(*pointee))?;
+            if !p_desc.layout.is_sized() {
+                return None;
+            }
+            let pointee_size = p_desc.layout.size()?;
+            Some(KeyKind::ThinRawPtr { pointee_size })
+        }
         TypeKind::Tuple(elems) if elems.len() == 2 => {
             if let (Some(a), Some(b)) = (
                 classify_str_pair_elem(table, elems[0]),
@@ -832,7 +997,7 @@ pub(super) fn classify_key_for(
             if spec.total_bits() <= 52 {
                 Some(KeyKind::PackedIntTuple(spec))
             } else {
-                None
+                Some(KeyKind::IntPair64(spec))
             }
         }
         TypeKind::Reference {
@@ -883,8 +1048,11 @@ pub(crate) fn is_str_pair_key_map(
         return false;
     };
     matches!(
-        classify_key_for(table, kind, k_desc),
-        Some(KeyKind::StrPair { .. })
+        &k_desc.kind,
+        TypeKind::Tuple(elems)
+            if elems.len() == 2
+                && classify_str_pair_elem(table, elems[0]).is_some()
+                && classify_str_pair_elem(table, elems[1]).is_some()
     )
 }
 
@@ -964,7 +1132,7 @@ pub(crate) fn classify_tier1_layout_with_proofs(
         return None;
     };
     let k_desc = resolve_key_desc_with_proofs(table, *args.first()?, proofs)?;
-    let k_kind = classify_key_for(table, kind, k_desc)?;
+    let k_kind = classify_key_for(table, interns, kind, k_desc)?;
     let (key, key_is_bool) = match k_kind {
         KeyKind::Primitive => match k_desc.kind {
             TypeKind::Bool => (Tier1KeyKind::U32, true),
@@ -986,6 +1154,7 @@ pub(crate) fn classify_tier1_layout_with_proofs(
                 (Tier1KeyKind::F64, false)
             }
         }
+        KeyKind::ThinRawPtr { .. } => (Tier1KeyKind::U32, false),
         _ => return None,
     };
     let val = classify_tier1_val_kind(table, interns, kind, args)?;
@@ -997,7 +1166,8 @@ pub(crate) fn classify_tier1_layout_with_proofs(
 }
 
 /// Determines whether a committed `u64`/`i64`-keyed collection (including proven newtypes like
-/// `ClientId(u64)`) is eligible for the split `(lo, hi)` `Uint32Array`×2 Tier-1 table.
+/// `ClientId(u64)`) or 64-bit `(u32, u32)`/`(i32, i32)` tuple-keyed collection is eligible for
+/// the split `(kl, kh)` `Uint32Array`×2 Tier-1 flat SoA hash table.
 pub(crate) fn classify_tier1_i64_layout(
     table: &TypeTable,
     interns: &Interns,
@@ -1017,12 +1187,15 @@ pub(crate) fn classify_tier1_i64_layout(
         return None;
     };
     let k_desc = resolve_key_desc_with_proofs(table, *args.first()?, proofs)?;
-    let TypeKind::Integer {
-        signed,
-        width: IntWidth::W64,
-    } = k_desc.kind
-    else {
-        return None;
+    let signed = match k_desc.kind {
+        TypeKind::Integer {
+            signed,
+            width: IntWidth::W64,
+        } => signed,
+        _ => match classify_key_for(table, interns, kind, k_desc) {
+            Some(KeyKind::IntPair64(_)) => false,
+            _ => return None,
+        },
     };
     let val = classify_tier1_val_kind(table, interns, kind, args)?;
     Some((val, signed))
@@ -1087,6 +1260,7 @@ pub(crate) fn classify_entry_meta_with_proofs(
         KeyKind::Primitive => EntryKeyEncoding::Direct {
             is_bool: validated.k_desc.kind == TypeKind::Bool,
         },
+        KeyKind::JsString => EntryKeyEncoding::Direct { is_bool: false },
         KeyKind::PackedIntTuple(spec) => EntryKeyEncoding::PackedTuple(spec),
         KeyKind::StrRef if !cx.str_repr.is_fat() => EntryKeyEncoding::Direct { is_bool: false },
         KeyKind::OwnedString if cx.native_string_enabled => EntryKeyEncoding::NativeString,
@@ -1230,7 +1404,7 @@ pub(super) fn validate_collection_desc_with_proofs<'a>(
             };
             (inner_desc, Some(nt.clone()), inner_kind)
         } else {
-            let Some(k_kind) = classify_key_for(cx.table, kind, k_outer_desc) else {
+            let Some(k_kind) = classify_key_for(cx.table, cx.interns, kind, k_outer_desc) else {
                 return Err(SemanticDecline::WrongArgumentType(1));
             };
             (k_outer_desc, None, k_kind)

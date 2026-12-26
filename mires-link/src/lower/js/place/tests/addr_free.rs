@@ -72,6 +72,7 @@ fn addr_free_interns() -> (Interns, AddrFreeSyms) {
                 } else {
                     mires_object::jir::types::JsShape::Plain
                 },
+                is_freeze: false,
             },
         }
     };

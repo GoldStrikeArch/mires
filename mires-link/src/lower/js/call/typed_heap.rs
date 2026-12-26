@@ -357,6 +357,23 @@ impl JsCx<'_> {
         false
     }
 
+    /// Returns `Some(box_ty)` when `box_res` is a `StandardOperation::BoxNew` raw-pointer result
+    /// (`*mut T`) whose sole use chain constructs a committed unboxed `Box<T, Global>` (matching
+    /// rustc's `Box::new` lowering `mires_box_new(x) -> *mut T -> transmute -> Box<T, Global>`).
+    pub(in super::super) fn elided_box_new_unboxed_box_target(
+        &self,
+        box_res: ValueId,
+    ) -> Option<TypeId> {
+        let table = self.table;
+        let heap = self.heap();
+        if !heap.is_unregistered_typed_heap() || heap.unboxed_box_types().is_empty() {
+            return None;
+        }
+        let (_, box_ty) =
+            crate::analysis::heap::trace_box_new_to_global_box(self.func, table, box_res)?;
+        heap.is_unboxed_box_ty(table, box_ty).then_some(box_ty)
+    }
+
     /// Lowers the Tier A typed-heap `Global` hooks (`StandardOperation::is_typed_heap`) directly
     /// at call sites when `self.heap().has_typed_heap()` holds (`Unregistered` or `BlkRegistered`).
     pub(super) fn lower_typed_heap_call(
@@ -384,6 +401,7 @@ impl JsCx<'_> {
                 if let Some(res) = op.result {
                     if let Ok(res_ty) = self.ty_of(res) {
                         if heap.is_unboxed_box_ty(table, res_ty)
+                            || self.elided_box_new_unboxed_box_target(res).is_some()
                             || self.elided_box_new_dyn_unsize_target(res).is_some()
                         {
                             return Ok(Some(Lowered::value(self.expr_of(*val)?)));
@@ -1159,6 +1177,7 @@ mod tests {
                     Some(i) => mires_object::jir::types::JsShape::Int(i),
                     None => mires_object::jir::types::JsShape::Plain,
                 },
+                is_freeze: false,
             },
         }
     }
@@ -2680,6 +2699,858 @@ mod tests {
         assert!(
             out.status.success(),
             "Node unboxed Box<Quad> execution failed:\n{}\nJS:\n{js_unboxed}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "end-to-end lowering + Node.js execution test for droppable recursive unboxed Box<AstNode>, Option<Box<AstNode>>, deref-move, StdContainerDrop no-op, and direct non-recursive Box<LeafDrop> drop inlining"
+    )]
+    fn unboxed_box_droppable_recursive_ast_node_lowering_and_node_execution() {
+        use mires_jir_ssa::repr::{FuncBuilder, Proj, Root};
+        use mires_object::jir::semantic::{DirectItemRef, DropGlue, DropGlueLoop};
+        use mires_object::jir::types::{
+            AdtKind, DropKind, EnumBoundaryKind, EnumMeta, EnumTagLayout, HeapAllocator, IntWidth,
+            JsShape, NominalAbi, PinnedBoundary, SpecializedEnumRepr, StructBoundaryKind,
+            StructCandidate, StructMeta, VariantDescriptor, VariantIdx, WireEnumRepr,
+        };
+        use std::num::NonZeroU64;
+
+        let mut interns = Interns::new();
+        let nz1 = NonZeroU64::new(1).unwrap();
+        let nz4 = NonZeroU64::new(4).unwrap();
+        let unit_ty = TypeId(1);
+        let u8_ty = TypeId(2);
+        let u32_ty = TypeId(3);
+        let ast_ty = TypeId(4);
+        let ptr_mut_ast = TypeId(5);
+        let ptr_const_ast = TypeId(6);
+        let box_ast = TypeId(7);
+        let opt_box_ast = TypeId(8);
+        let ref_mut_box_ast = TypeId(9);
+        let ptr_mut_u8 = TypeId(10);
+        let leaf_ty = TypeId(11);
+        let ptr_mut_leaf = TypeId(12);
+        let ptr_const_leaf = TypeId(13);
+        let box_leaf = TypeId(14);
+        let opt_box_leaf = TypeId(15);
+
+        let s_ast = interns.intern_str("AstNode");
+        let s_leaf = interns.intern_str("LeafDrop");
+        let s_tag = interns.intern_str("tag");
+        let s_child = interns.intern_str("child");
+        let s_box = interns.intern_str("Box");
+        let s_none = interns.intern_str("None");
+        let s_some = interns.intern_str("Some");
+        let s_box_new = interns.intern_str("mires_box_new");
+        let s_dealloc_raw = interns.intern_str("mires_typed_dealloc_raw");
+        let s_dg_ast = interns.intern_str("dg_ast");
+        let s_dg_box_ast = interns.intern_str("dg_box_ast");
+        let s_std_box_drop = interns.intern_str("std_box_ast_drop");
+        let _s_dg_leaf = interns.intern_str("dg_leaf");
+        let s_dg_box_leaf = interns.intern_str("dg_box_leaf");
+        let s_dg_opt_box_leaf = interns.intern_str("dg_opt_box_leaf");
+
+        interns.types.insert(TypeDescriptor {
+            id: unit_ty,
+            name: None,
+            kind: TypeKind::Tuple(Vec::new()),
+            layout: LayoutFacts::zst(),
+            js: JsFacts::plain(unit_ty),
+        });
+        interns.types.insert(TypeDescriptor {
+            id: u8_ty,
+            name: None,
+            kind: TypeKind::Integer {
+                signed: false,
+                width: IntWidth::W8,
+            },
+            layout: LayoutFacts::sized(1, nz1),
+            js: JsFacts::plain(u8_ty),
+        });
+        interns.types.insert(TypeDescriptor {
+            id: u32_ty,
+            name: None,
+            kind: TypeKind::Integer {
+                signed: false,
+                width: IntWidth::W32,
+            },
+            layout: LayoutFacts::sized(4, nz4),
+            js: JsFacts {
+                shape: JsShape::Int(IntFacts {
+                    signed: false,
+                    width: IntWidth::W32,
+                }),
+                ..JsFacts::plain(u32_ty)
+            },
+        });
+        interns.types.insert(TypeDescriptor {
+            id: ast_ty,
+            name: None,
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 7,
+                    local_hash: 1,
+                },
+                args: Vec::new(),
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: s_ast,
+                    fields: IndexVec::from(vec![
+                        FieldDescriptor {
+                            key: FieldKey::Name(s_tag),
+                            ty: u32_ty,
+                            offset: 0,
+                        },
+                        FieldDescriptor {
+                            key: FieldKey::Name(s_child),
+                            ty: opt_box_ast,
+                            offset: 4,
+                        },
+                    ]),
+                    meta: StructMeta::default(),
+                },
+            },
+            layout: LayoutFacts::sized(8, nz4).with_drop(DropKind::Own),
+            js: JsFacts {
+                is_indirect: true,
+                ..JsFacts::plain(ast_ty)
+            },
+        });
+        interns.types.insert(TypeDescriptor {
+            id: leaf_ty,
+            name: None,
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 7,
+                    local_hash: 2,
+                },
+                args: Vec::new(),
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: s_leaf,
+                    fields: IndexVec::from(vec![FieldDescriptor {
+                        key: FieldKey::Name(s_tag),
+                        ty: u32_ty,
+                        offset: 0,
+                    }]),
+                    meta: StructMeta::default(),
+                },
+            },
+            layout: LayoutFacts::sized(4, nz4).with_drop(DropKind::Own),
+            js: JsFacts {
+                is_indirect: true,
+                ..JsFacts::plain(leaf_ty)
+            },
+        });
+
+        for (id, pointee, mutable) in [
+            (ptr_mut_ast, ast_ty, true),
+            (ptr_const_ast, ast_ty, false),
+            (ptr_mut_u8, u8_ty, true),
+            (ptr_mut_leaf, leaf_ty, true),
+            (ptr_const_leaf, leaf_ty, false),
+        ] {
+            interns.types.insert(TypeDescriptor {
+                id,
+                name: None,
+                kind: TypeKind::RawPointer { pointee, mutable },
+                layout: LayoutFacts::sized(4, nz4),
+                js: JsFacts {
+                    shape: JsShape::Pointer(PointerForm::Slot),
+                    ..JsFacts::plain(id)
+                },
+            });
+        }
+        interns.types.insert(TypeDescriptor {
+            id: ref_mut_box_ast,
+            name: None,
+            kind: TypeKind::Reference {
+                pointee: box_ast,
+                mutable: true,
+            },
+            layout: LayoutFacts::sized(4, nz4),
+            js: JsFacts {
+                shape: JsShape::Pointer(PointerForm::Slot),
+                ..JsFacts::plain(ref_mut_box_ast)
+            },
+        });
+        for (bid, pt, cptr, hash) in [
+            (box_ast, ast_ty, ptr_const_ast, 10u64),
+            (box_leaf, leaf_ty, ptr_const_leaf, 11),
+        ] {
+            interns.types.insert(TypeDescriptor {
+                id: bid,
+                name: None,
+                kind: TypeKind::Adt {
+                    def: DefinitionId {
+                        crate_id: 2,
+                        local_hash: hash,
+                    },
+                    args: vec![pt],
+                    abi: NominalAbi::Rust,
+                    boundary: PinnedBoundary::None,
+                    kind: AdtKind::Struct {
+                        name: s_box,
+                        fields: IndexVec::from(vec![FieldDescriptor {
+                            key: FieldKey::Transparent,
+                            ty: cptr,
+                            offset: 0,
+                        }]),
+                        meta: StructMeta {
+                            candidate: StructCandidate::Box(HeapAllocator::Global),
+                            boundary_kind: StructBoundaryKind::Box(HeapAllocator::Global),
+                            ..StructMeta::default()
+                        },
+                    },
+                },
+                layout: LayoutFacts::sized(4, nz4).with_drop(DropKind::Own),
+                js: JsFacts {
+                    peeled: cptr,
+                    shape: JsShape::Pointer(PointerForm::Slot),
+                    ..JsFacts::plain(bid)
+                },
+            });
+        }
+        for (oid, inner, hash) in [(opt_box_ast, box_ast, 20u64), (opt_box_leaf, box_leaf, 21)] {
+            interns.types.insert(TypeDescriptor {
+                id: oid,
+                name: None,
+                kind: TypeKind::Adt {
+                    def: DefinitionId {
+                        crate_id: 1,
+                        local_hash: hash,
+                    },
+                    args: vec![inner],
+                    abi: NominalAbi::Rust,
+                    boundary: PinnedBoundary::None,
+                    kind: AdtKind::Enum {
+                        variants: IndexVec::from(vec![
+                            VariantDescriptor {
+                                name: s_none,
+                                logical_discr: 0,
+                                fields: IndexVec::new(),
+                            },
+                            VariantDescriptor {
+                                name: s_some,
+                                logical_discr: 1,
+                                fields: IndexVec::from(vec![FieldDescriptor {
+                                    key: FieldKey::Index(0),
+                                    ty: inner,
+                                    offset: 0,
+                                }]),
+                            },
+                        ]),
+                        tag_layout: EnumTagLayout::None,
+                        result_ok_variant: None,
+                        tag_key: None,
+                        meta: EnumMeta {
+                            boundary_kind: EnumBoundaryKind::Option,
+                            ..EnumMeta::default()
+                        },
+                    },
+                },
+                layout: LayoutFacts::sized(4, nz4).with_drop(DropKind::Structural),
+                js: JsFacts {
+                    shape: JsShape::Enum(WireEnumRepr::Tag { fieldless: false }),
+                    ..JsFacts::plain(oid)
+                },
+            });
+            interns.types.set_specialized_enum_repr(
+                oid,
+                SpecializedEnumRepr::NullNiche {
+                    none_variant: VariantIdx(0),
+                    some_variant: VariantIdx(1),
+                },
+            );
+        }
+
+        let mk_item = |h: u64| ItemId {
+            definition: DefinitionId {
+                crate_id: 9,
+                local_hash: h,
+            },
+            instantiation: 0,
+        };
+        const O: OriginId = OriginId(0);
+
+        // 1. `build_and_drop_ast(parent_tag, child_tag)`: builds recursive `Box<AstNode>` via
+        //    real rustc `mires_box_new -> *mut AstNode -> Transmute -> Box<AstNode>` and drops it.
+        let build_and_drop_ast = {
+            let mut b = FuncBuilder::new(
+                mk_item(1),
+                Signature {
+                    arguments: vec![u32_ty, u32_ty],
+                    result: unit_ty,
+                    abi: AbiSignature {
+                        parameters: 2,
+                        ..AbiSignature::default()
+                    },
+                },
+            );
+            let e = FuncBuilder::ENTRY;
+            let p_tag = b.param(u32_ty, O);
+            let c_tag = b.param(u32_ty, O);
+            let none = b.op(
+                e,
+                OpKind::Const(ConstTree::Variant {
+                    variant: VariantIdx(0),
+                    fields: Vec::new(),
+                }),
+                opt_box_ast,
+                O,
+            );
+            let child_val = b.op(
+                e,
+                OpKind::Aggregate {
+                    ty: ast_ty,
+                    variant: 0,
+                    active_field: None,
+                    fields: vec![c_tag, none],
+                },
+                ast_ty,
+                O,
+            );
+            let child_raw = b.op(
+                e,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: mk_item(100),
+                        link_name: s_box_new,
+                    },
+                    args: vec![child_val],
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Standard(StandardOperation::BoxNew),
+                },
+                ptr_mut_ast,
+                O,
+            );
+            let child_box = b.op(
+                e,
+                OpKind::Cast {
+                    kind: CastKind::Transmute,
+                    v: child_raw,
+                    from: ptr_mut_ast,
+                    to: box_ast,
+                },
+                box_ast,
+                O,
+            );
+            let some_child = b.op(
+                e,
+                OpKind::Aggregate {
+                    ty: opt_box_ast,
+                    variant: 1,
+                    active_field: None,
+                    fields: vec![child_box],
+                },
+                opt_box_ast,
+                O,
+            );
+            let root_val = b.op(
+                e,
+                OpKind::Aggregate {
+                    ty: ast_ty,
+                    variant: 0,
+                    active_field: None,
+                    fields: vec![p_tag, some_child],
+                },
+                ast_ty,
+                O,
+            );
+            let root_raw = b.op(
+                e,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: mk_item(100),
+                        link_name: s_box_new,
+                    },
+                    args: vec![root_val],
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Standard(StandardOperation::BoxNew),
+                },
+                ptr_mut_ast,
+                O,
+            );
+            let root_box = b.op(
+                e,
+                OpKind::Cast {
+                    kind: CastKind::Transmute,
+                    v: root_raw,
+                    from: ptr_mut_ast,
+                    to: box_ast,
+                },
+                box_ast,
+                O,
+            );
+            let c_root = b.cell(box_ast, true, O);
+            b.effect(e, OpKind::CellAlloc(c_root), O);
+            b.effect(
+                e,
+                OpKind::CellStore {
+                    cell: c_root,
+                    v: root_box,
+                },
+                O,
+            );
+            b.effect(
+                e,
+                OpKind::Drop {
+                    root: Root::Cell(c_root),
+                    path: Vec::new(),
+                    glue: DropGlue::Direct(DirectItemRef {
+                        item: mk_item(2),
+                        link_name: s_dg_box_ast,
+                    }),
+                },
+                O,
+            );
+            b.terminate(e, RTerm::Return(None));
+            b.finish()
+        };
+
+        // 2. `dg_box_ast(p0: &mut Box<AstNode>)`: real rustc `DropGlue(Box<AstNode>)` shape:
+        //    `box_val = Deref(p0)` -> `raw = Field(box_val, 0)` -> `Drop(raw, [Deref], dg_ast)`
+        //    -> `Call(std_box_ast_drop, [p0])`.
+        let dg_box_ast = {
+            let mut b = FuncBuilder::new(
+                mk_item(2),
+                Signature {
+                    arguments: vec![ref_mut_box_ast],
+                    result: unit_ty,
+                    abi: AbiSignature {
+                        parameters: 1,
+                        ..AbiSignature::default()
+                    },
+                },
+            );
+            let e = FuncBuilder::ENTRY;
+            let p0 = b.param(ref_mut_box_ast, O);
+            let bv = b.op(e, OpKind::Deref(p0), box_ast, O);
+            let raw = b.op(
+                e,
+                OpKind::Field {
+                    base: bv,
+                    variant: None,
+                    field: 0,
+                },
+                ptr_const_ast,
+                O,
+            );
+            b.effect(
+                e,
+                OpKind::Drop {
+                    root: Root::Value(raw),
+                    path: vec![Proj::Deref],
+                    glue: DropGlue::Direct(DirectItemRef {
+                        item: mk_item(3),
+                        link_name: s_dg_ast,
+                    }),
+                },
+                O,
+            );
+            b.effect(
+                e,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: mk_item(4),
+                        link_name: s_std_box_drop,
+                    },
+                    args: vec![p0],
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Ordinary,
+                },
+                O,
+            );
+            b.terminate(e, RTerm::Return(None));
+            b.finish()
+        };
+
+        // 3. `std_box_ast_drop(p0: &mut Box<AstNode>)`: `BodySemantic::StdContainerDrop` with
+        //    `*const AstNode -> *mut u8` cast + `TypedDeallocRaw`; must lower to empty no-op!
+        let std_box_ast_drop = {
+            let mut b = FuncBuilder::new(
+                mk_item(4),
+                Signature {
+                    arguments: vec![ref_mut_box_ast],
+                    result: unit_ty,
+                    abi: AbiSignature {
+                        parameters: 1,
+                        ..AbiSignature::default()
+                    },
+                },
+            );
+            let e = FuncBuilder::ENTRY;
+            let p0 = b.param(ref_mut_box_ast, O);
+            let bv = b.op(e, OpKind::Deref(p0), box_ast, O);
+            let raw = b.op(
+                e,
+                OpKind::Field {
+                    base: bv,
+                    variant: None,
+                    field: 0,
+                },
+                ptr_const_ast,
+                O,
+            );
+            let raw_u8 = b.op(
+                e,
+                OpKind::Cast {
+                    kind: CastKind::PtrToPtr,
+                    v: raw,
+                    from: ptr_const_ast,
+                    to: ptr_mut_u8,
+                },
+                ptr_mut_u8,
+                O,
+            );
+            b.effect(
+                e,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: mk_item(101),
+                        link_name: s_dealloc_raw,
+                    },
+                    args: vec![raw_u8],
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Standard(StandardOperation::TypedDeallocRaw),
+                },
+                O,
+            );
+            b.terminate(e, RTerm::Return(None));
+            b.finish()
+        };
+
+        // 4. `unbox_ast(tag: u32) -> AstNode`: builds `Box<AstNode>`, moves `*b` out, shallow-drops
+        //    the box via `std_box_ast_drop`, and returns the moved `AstNode` intact.
+        let unbox_ast = {
+            let mut b = FuncBuilder::new(
+                mk_item(5),
+                Signature {
+                    arguments: vec![u32_ty],
+                    result: ast_ty,
+                    abi: AbiSignature {
+                        parameters: 1,
+                        ..AbiSignature::default()
+                    },
+                },
+            );
+            let e = FuncBuilder::ENTRY;
+            let tag = b.param(u32_ty, O);
+            let none = b.op(
+                e,
+                OpKind::Const(ConstTree::Variant {
+                    variant: VariantIdx(0),
+                    fields: Vec::new(),
+                }),
+                opt_box_ast,
+                O,
+            );
+            let node = b.op(
+                e,
+                OpKind::Aggregate {
+                    ty: ast_ty,
+                    variant: 0,
+                    active_field: None,
+                    fields: vec![tag, none],
+                },
+                ast_ty,
+                O,
+            );
+            let raw = b.op(
+                e,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: mk_item(100),
+                        link_name: s_box_new,
+                    },
+                    args: vec![node],
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Standard(StandardOperation::BoxNew),
+                },
+                ptr_mut_ast,
+                O,
+            );
+            let bx = b.op(
+                e,
+                OpKind::Cast {
+                    kind: CastKind::Transmute,
+                    v: raw,
+                    from: ptr_mut_ast,
+                    to: box_ast,
+                },
+                box_ast,
+                O,
+            );
+            let moved = b.op(e, OpKind::Deref(bx), ast_ty, O);
+            let c0 = b.cell(box_ast, true, O);
+            b.effect(e, OpKind::CellAlloc(c0), O);
+            b.effect(e, OpKind::CellStore { cell: c0, v: bx }, O);
+            let r_box = b.op(
+                e,
+                OpKind::BorrowView {
+                    root: Root::Cell(c0),
+                    path: Vec::new(),
+                    mutable: true,
+                },
+                ref_mut_box_ast,
+                O,
+            );
+            b.effect(
+                e,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: mk_item(4),
+                        link_name: s_std_box_drop,
+                    },
+                    args: vec![r_box],
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Ordinary,
+                },
+                O,
+            );
+            b.terminate(e, RTerm::Return(Some(moved)));
+            b.finish()
+        };
+
+        // 5. `drop_leaf_direct(tag: u32, opt_leaf: Option<Box<LeafDrop>>)`: non-recursive droppable
+        //    `Box<LeafDrop>` and `Option<Box<LeafDrop>>` inline directly to `dg_leaf(b)` without
+        //    allocating any `{ $b: [b], $o: 0 }` slot wrapper!
+        let drop_leaf_direct = {
+            let mut b = FuncBuilder::new(
+                mk_item(6),
+                Signature {
+                    arguments: vec![u32_ty, opt_box_leaf],
+                    result: unit_ty,
+                    abi: AbiSignature {
+                        parameters: 2,
+                        ..AbiSignature::default()
+                    },
+                },
+            );
+            let e = FuncBuilder::ENTRY;
+            let tag = b.param(u32_ty, O);
+            let opt_l = b.param(opt_box_leaf, O);
+            let lv = b.op(
+                e,
+                OpKind::Aggregate {
+                    ty: leaf_ty,
+                    variant: 0,
+                    active_field: None,
+                    fields: vec![tag],
+                },
+                leaf_ty,
+                O,
+            );
+            let raw = b.op(
+                e,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: mk_item(100),
+                        link_name: s_box_new,
+                    },
+                    args: vec![lv],
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Standard(StandardOperation::BoxNew),
+                },
+                ptr_mut_leaf,
+                O,
+            );
+            let bx = b.op(
+                e,
+                OpKind::Cast {
+                    kind: CastKind::Transmute,
+                    v: raw,
+                    from: ptr_mut_leaf,
+                    to: box_leaf,
+                },
+                box_leaf,
+                O,
+            );
+            let c_bx = b.cell(box_leaf, true, O);
+            b.effect(e, OpKind::CellAlloc(c_bx), O);
+            b.effect(e, OpKind::CellStore { cell: c_bx, v: bx }, O);
+            b.effect(
+                e,
+                OpKind::Drop {
+                    root: Root::Cell(c_bx),
+                    path: Vec::new(),
+                    glue: DropGlue::Direct(DirectItemRef {
+                        item: mk_item(7),
+                        link_name: s_dg_box_leaf,
+                    }),
+                },
+                O,
+            );
+            let c_opt = b.cell(opt_box_leaf, true, O);
+            b.effect(e, OpKind::CellAlloc(c_opt), O);
+            b.effect(
+                e,
+                OpKind::CellStore {
+                    cell: c_opt,
+                    v: opt_l,
+                },
+                O,
+            );
+            b.effect(
+                e,
+                OpKind::Drop {
+                    root: Root::Cell(c_opt),
+                    path: Vec::new(),
+                    glue: DropGlue::Direct(DirectItemRef {
+                        item: mk_item(8),
+                        link_name: s_dg_opt_box_leaf,
+                    }),
+                },
+                O,
+            );
+            b.terminate(e, RTerm::Return(None));
+            b.finish()
+        };
+
+        let mut drop_glue = host::DropGlueIndex::new();
+        drop_glue.insert(ast_ty, "dg_ast".to_owned());
+        drop_glue.insert(leaf_ty, "dg_leaf".to_owned());
+
+        let heap = HeapPlan::test_unregistered()
+            .with_unboxed_box_types(BTreeSet::from([box_ast, box_leaf]));
+        let items = std::collections::BTreeMap::new();
+        let opts = crate::opts::Opts::default()
+            .with_optimizer(crate::opts::OptimizerConfig::on())
+            .with_profile(Some(Profile::ReleaseSpeed));
+        let vtables = unsize::VtableIndex::new();
+        let whole_plans = crate::lower::WholeProgramPlans {
+            items: &items,
+            drop_glue: &drop_glue,
+            vtables: &vtables,
+            byte_views: ByteViewPlan::ProxyFreeElideScalar,
+            heap: &heap,
+            track_panic_unwind: false,
+            ..crate::lower::WholeProgramPlans::default()
+        };
+
+        let lower_one = |name: &str, semantic: BodySemantic, func: &Func| -> String {
+            let body = Body::Function(FnBody {
+                item: func.item,
+                locals: IndexVec::new(),
+                blocks: IndexVec::new(),
+                semantic,
+                signature: func.sig.clone(),
+            });
+            let summary = ItemSummary::synthetic_available(JsName::from(name), None);
+            let js_name = JsName::new(name.to_owned());
+            let input = LowerInput {
+                name: &js_name,
+                summary: &summary,
+                body: crate::item::BodyRef::Decoded(&body),
+                origins: None,
+                interns: &interns,
+                table: &interns.types,
+                opts: &opts,
+                call_retargets: crate::lower::EMPTY_CALL_RETARGETS,
+                str_repr: crate::lower::StrWireRepr::Bytes,
+                origin_object: None,
+                plans: &whole_plans,
+                ascii: None,
+            };
+            let verified = func
+                .clone()
+                .into_verified::<crate::jir::repr::AnyStage>(input.table)
+                .expect("valid func");
+            let lowered = crate::lower::lower_func_probe(&input, &verified).expect("lower");
+            jsast::stmt_to_string(&lowered.decl)
+        };
+
+        let js_build_and_drop = lower_one(
+            "build_and_drop_ast",
+            BodySemantic::Ordinary,
+            &build_and_drop_ast,
+        );
+        let js_dg_box_ast = lower_one(
+            "dg_box_ast",
+            BodySemantic::DropGlue {
+                ty: box_ast,
+                loop_bound: DropGlueLoop::General,
+            },
+            &dg_box_ast,
+        );
+        let js_std_box_drop = lower_one(
+            "std_box_ast_drop",
+            BodySemantic::StdContainerDrop,
+            &std_box_ast_drop,
+        );
+        let js_unbox_ast = lower_one("unbox_ast", BodySemantic::Ordinary, &unbox_ast);
+        let js_drop_leaf = lower_one(
+            "drop_leaf_direct",
+            BodySemantic::Ordinary,
+            &drop_leaf_direct,
+        );
+
+        // 1. Recursive `Box<AstNode>` construction via `mires_box_new -> Transmute` must emit zero
+        //    slot wrappers for the box values themselves, and `dg_box_ast` must call `dg_ast($p0.$b[$p0.$o])`
+        //    directly with zero `std_box_ast_drop` call.
+        assert!(
+            !js_build_and_drop.contains("mires_box_new")
+                && js_build_and_drop.matches("$b: [").count() <= 1,
+            "build_and_drop_ast must elide BoxNew slot wrappers for both child and root AstNode:\n{js_build_and_drop}"
+        );
+        assert!(
+            js_dg_box_ast.contains("dg_ast($p0.$b[$p0.$o])")
+                && !js_dg_box_ast.contains("std_box_ast_drop"),
+            "dg_box_ast must call dg_ast($p0.$b[$p0.$o]) directly:\n{js_dg_box_ast}"
+        );
+        assert!(
+            !js_std_box_drop.contains("scale") && !js_std_box_drop.contains("dealloc"),
+            "StdContainerDrop for unboxed Box<AstNode> must lower to empty no-op:\n{js_std_box_drop}"
+        );
+        // 2. Non-recursive droppable `Box<LeafDrop>` and `Option<Box<LeafDrop>>` must call
+        //    `dg_leaf` directly with zero `{ $b: [...], $o: 0 }` wrapper allocations!
+        assert!(
+            !js_drop_leaf.contains("$b: [")
+                && js_drop_leaf.contains("dg_leaf(")
+                && !js_drop_leaf.contains("dg_box_leaf")
+                && !js_drop_leaf.contains("dg_opt_box_leaf"),
+            "non-recursive droppable Box<LeafDrop> / Option<Box<LeafDrop>> must call dg_leaf directly with zero slot wrappers:\n{js_drop_leaf}"
+        );
+
+        let script = format!(
+            "const assert = require('assert');\n\
+             const log = [];\n\
+             function dg_ast(node) {{\n\
+               log.push('ast:' + node.tag);\n\
+               if (node.child !== null) dg_box_ast({{ $b: [node.child], $o: 0 }});\n\
+             }}\n\
+             function dg_leaf(leaf) {{ log.push('leaf:' + leaf.tag); }}\n\
+             {js_std_box_drop}\n\
+             {js_dg_box_ast}\n\
+             {js_build_and_drop}\n\
+             {js_unbox_ast}\n\
+             {js_drop_leaf}\n\
+             build_and_drop_ast(10, 20);\n\
+             assert.deepStrictEqual(log, ['ast:10', 'ast:20']);\n\
+             log.length = 0;\n\
+             const moved = unbox_ast(77);\n\
+             assert.strictEqual(moved.tag, 77);\n\
+             assert.strictEqual(moved.child, null);\n\
+             assert.deepStrictEqual(log, []);\n\
+             drop_leaf_direct(3, null);\n\
+             assert.deepStrictEqual(log, ['leaf:3']);\n\
+             log.length = 0;\n\
+             drop_leaf_direct(4, {{ tag: 5 }});\n\
+             assert.deepStrictEqual(log, ['leaf:4', 'leaf:5']);\n"
+        );
+        let out = std::process::Command::new("node")
+            .arg("-e")
+            .arg(&script)
+            .output()
+            .expect("node must execute");
+        assert!(
+            out.status.success(),
+            "Node droppable unboxed Box<AstNode> execution failed:\n{}\nJS:\n{js_build_and_drop}\n{js_dg_box_ast}\n{js_std_box_drop}\n{js_unbox_ast}\n{js_drop_leaf}",
             String::from_utf8_lossy(&out.stderr)
         );
     }

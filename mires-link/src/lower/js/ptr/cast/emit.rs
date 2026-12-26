@@ -120,11 +120,23 @@ impl<'a> JsCx<'a> {
             }
             return Ok(value);
         }
-        if self.utf16_str_enabled()
-            && crate::analysis::utf16_str::is_u16_slice_ty(table, from)
-            && crate::analysis::utf16_str::is_u16_ty(table, to)
-        {
-            return Ok(ptr::slot(value, jsast::num(0)));
+        if self.utf16_str_enabled() {
+            if crate::analysis::utf16_str::is_u16_slice_ty(table, from) {
+                if crate::analysis::utf16_str::is_u16_ty(table, to) {
+                    return Ok(ptr::slot(value, jsast::num(0)));
+                }
+                if let Some(length) =
+                    crate::analysis::utf16_str::is_u16_array_ty(table, to).filter(|&n| n > 0)
+                {
+                    return Ok(self.cast_utf16_slice_to_array_ptr(value, length, materialization));
+                }
+            } else if crate::analysis::utf16_str::is_u16_ty(table, from) {
+                if let Some(length) =
+                    crate::analysis::utf16_str::is_u16_array_ty(table, to).filter(|&n| n > 0)
+                {
+                    return Ok(self.cast_utf16_elem_to_array_ptr(value, length, materialization));
+                }
+            }
         }
         if table.is_zst(to) {
             // A slice of zero-sized elements holds them nowhere: its `buf` is the data pointer it
@@ -231,6 +243,104 @@ impl<'a> JsCx<'a> {
             depth,
             materialization,
         })
+    }
+
+    /// Materializes a read-only `*const [u16] -> *const [u16; N]` cast (`as_chunks`) from a bare
+    /// JS UTF-16 `string` into a `Uint16Array` window slot `{ $b, $o: 0, $w: N }`.
+    fn cast_utf16_slice_to_array_ptr(
+        &mut self,
+        value: Expr,
+        length: u64,
+        materialization: CastMaterialization,
+    ) -> Expr {
+        let mk_buf = |s: Expr| {
+            jsast::member(
+                shim_call(
+                    ShimHelper::HstrToU16Vec,
+                    vec![
+                        s.clone(),
+                        jsast::num(0),
+                        jsast::member(s, "length"),
+                        jsast::num(0),
+                    ],
+                ),
+                "buf",
+            )
+        };
+        if materialization == CastMaterialization::Callback {
+            let s = jsast::id("$s");
+            return jsast::call(
+                jsast::arrow(
+                    vec!["$s".to_owned()],
+                    ptr::window_slot(mk_buf(s), jsast::num(0), length),
+                ),
+                vec![value],
+            );
+        }
+        let (setup, s) = self.reread(value, &[]);
+        sequenced(setup, ptr::window_slot(mk_buf(s), jsast::num(0), length))
+    }
+
+    /// Lowers a read-only `*const u16 -> *const [u16; N]` cast under `Utf16StrPlan`, where `p.$b`
+    /// may be either a bare JS UTF-16 `string` (from `&[u16]::as_ptr` + optional `offset`) or a
+    /// `Uint16Array`/Array buffer.
+    fn cast_utf16_elem_to_array_ptr(
+        &mut self,
+        value: Expr,
+        length: u64,
+        materialization: CastMaterialization,
+    ) -> Expr {
+        let build_from_slot = |p: Expr, b: Expr| -> Expr {
+            let is_str = jsast::binary(
+                BinOp::StrictEq,
+                jsast::unary(UnOp::TypeOf, b.clone()),
+                jsast::string("string"),
+            );
+            let ta_buf = jsast::member(
+                shim_call(
+                    ShimHelper::HstrToU16Vec,
+                    vec![
+                        b.clone(),
+                        jsast::num(0),
+                        jsast::member(b.clone(), "length"),
+                        jsast::num(0),
+                    ],
+                ),
+                "buf",
+            );
+            if length == 1 {
+                jsast::cond(
+                    is_str,
+                    ptr::window_slot(ta_buf, ptr::slot_off(p.clone()), 1),
+                    SlotExpr::from_expr(p).into_pod_window(None).into_expr(),
+                )
+            } else {
+                let resolved_buf = jsast::cond(is_str, ta_buf, b);
+                ptr::window_slot(resolved_buf, ptr::slot_off(p), length)
+            }
+        };
+        if materialization == CastMaterialization::Callback {
+            let p = jsast::id("$p");
+            let b = jsast::id("$b");
+            let body = build_from_slot(p.clone(), b);
+            return jsast::call(
+                jsast::arrow_block(
+                    vec!["$p".to_owned()],
+                    vec![jsast::const_("$b", ptr::slot_buf(p)), jsast::ret(body)],
+                ),
+                vec![value],
+            );
+        }
+        let (p_setup, p) = self.reread(value, &[BUF, OFF]);
+        let (b_setup, b) = self.reread(ptr::slot_buf(p.clone()), &[]);
+        let mut seq = Vec::new();
+        if let Some(s) = p_setup {
+            seq.push(s);
+        }
+        if let Some(s) = b_setup {
+            seq.push(s);
+        }
+        sequenced_vec(seq, build_from_slot(p, b))
     }
 
     pub(super) fn cast_slice_to_slice(

@@ -2,24 +2,28 @@
 //!
 //! When Tier-A `TypedHeapMode::Unregistered` is active with zero raw-allocator reachability and
 //! zero fallback functions, a `Box<T, Global>` whose sized pointee `T` is always represented as a
-//! fresh plain JS object (struct or tagged non-fieldless enum), is coinductively drop-free, never
-//! enters `_boxes` tracking, and never has its box pointer internals (`Unique<T>`, raw views,
-//! casts, transmutes, foreign/host boundaries, or non-`None` constants) observed can be represented
-//! as bare `T` instead of a 1-element slot wrapper `{ $b: [val], $o: 0 }` (and `Option<Box<T>>`
-//! as bare `T | null`).
+//! fresh plain JS object (struct or tagged non-fieldless enum), never enters `_boxes` tracking,
+//! never aliases a whole-`*b` move-out with a whole-`*b` in-place overwrite, and never has its box
+//! pointer internals (`Unique<T>`, raw views, casts, transmutes, foreign/host boundaries, or
+//! non-`None` constants) observed can be represented as bare `T` instead of a 1-element slot
+//! wrapper `{ $b: [val], $o: 0 }` (and `Option<Box<T>>` as bare `T | null`).
+//!
+//! Supports both coinductively drop-free `T` (whose `Box<T>` drops elide to no-ops) and droppable
+//! indirect `T` (whose `DropGlue(Box<T>)` invokes `drop_in_place::<T>(b)` directly while
+//! `<Box<T, Global> as Drop>::drop` deallocation elides to a no-op).
 //!
 //! Keyed strictly on **unpeeled** `Box<T, Global>` [`TypeId`]s so `*const T` / `*mut T` /
 //! `NonNull<T>` / `Unique<T>` (which share the same `table.peeled(ty)`) are never conflated.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
-use mires_jir_ssa::repr::{Func, Op, OpKind, Proj, RCallee, RTerm, Root, ValueId};
+use mires_jir_ssa::repr::{Carrier, Func, Op, OpKind, Proj, RCallee, RTerm, Root, ValueId};
 use mires_object::jir::interns::Interns;
 use mires_object::jir::semantic::{
     BodySemantic, CallSemantic, CastKind, ConstTree, DefinitionId, DropGlue, StandardOperation,
 };
 use mires_object::jir::types::{
-    AdtKind, AllocatorIdentity, BoundaryKind, EnumRepr, FieldIdx, FieldKey, NominalAbi,
+    AdtKind, AllocatorIdentity, BoundaryKind, EnumRepr, FieldIdx, FieldKey, IntWidth, NominalAbi,
     PinnedBoundary, RepresentationCandidate, SpecializedEnumRepr, TypeId, TypeKind, TypeTable,
     VariantIdx, WireEnumRepr,
 };
@@ -311,7 +315,7 @@ pub(super) fn is_global_box_ty(table: &TypeTable, ty: TypeId) -> bool {
 /// Returns `Some((box_ty, pointee_ty, pointee_def))` iff unpeeled `ty` is a sized `Box<T, Global>`
 /// whose pointee `T` is always represented as a fresh plain JS object (`Struct` or tagged
 /// non-fieldless `Enum`), never `null`/`undefined`/primitive/Array/TypedArray/`PodFlat`.
-pub(super) fn eligible_unboxed_box_ty(
+pub(crate) fn eligible_unboxed_box_ty(
     table: &TypeTable,
     ty: TypeId,
     pod_flat: Option<&PodFlatPlan>,
@@ -321,7 +325,7 @@ pub(super) fn eligible_unboxed_box_ty(
         || desc.abi() != NominalAbi::Rust
         || desc.allocator() != AllocatorIdentity::Global
         || desc.boundary() != PinnedBoundary::None
-        || desc.boundary_kind() != BoundaryKind::None
+        || !matches!(desc.boundary_kind(), BoundaryKind::None | BoundaryKind::Box)
         || desc.js.crosses_transparent_union
         || !desc.layout.is_sized()
         || desc.layout.is_zst()
@@ -674,8 +678,9 @@ fn collect_const_global_boxes<'a>(
 }
 
 /// Returns `Some(box_ty)` when `item` is `DropGlue(Box<T, Global>)`, `<Box<T, Global> as
-/// Drop>::drop`, or `Box::new` for a global `Box<T, Global>`, whose internal `Unique<T>`
-/// projection / dealloc does not disqualify `box_ty`.
+/// Drop>::drop` (`BodySemantic::StdContainerDrop` or `StandardOperation::BoxDrop`), or `Box::new`
+/// for a global `Box<T, Global>`, whose internal `Unique<T>` projection / dealloc does not
+/// disqualify `box_ty`.
 fn self_box_drop_or_new_ty(item: &LinkItem, func: &Func, table: &TypeTable) -> Option<TypeId> {
     match item.jir.semantic()? {
         BodySemantic::DropGlue { ty, .. } if is_global_box_ty(table, ty) => Some(ty),
@@ -684,11 +689,370 @@ fn self_box_drop_or_new_ty(item: &LinkItem, func: &Func, table: &TypeTable) -> O
             let pt = value::pointee_of(table, func.ty(p0)?)?;
             is_global_box_ty(table, pt).then_some(pt)
         }
+        BodySemantic::StdContainerDrop if table.is_zst(func.sig.result) => {
+            let [p0] = func.params() else {
+                return None;
+            };
+            let pt = value::pointee_of(table, func.ty(*p0)?)?;
+            is_global_box_ty(table, pt).then_some(pt)
+        }
         BodySemantic::Standard(StandardOperation::BoxNew) => {
             let sig = item.jir.fn_signature()?;
             is_global_box_ty(table, sig.result).then_some(sig.result)
         }
         _ => None,
+    }
+}
+
+/// Traces a single-use `StandardOperation::BoxNew` raw-pointer result (`*mut T`, matching rustc's
+/// `Box::new` lowering `mires_box_new(x) -> *mut T -> transmute -> Box<T, Global>`) exclusively
+/// through non-escaping `Move`/`Copy`/same-pointee raw casts/transparent pointer aggregates into
+/// its `Box<T, Global>` construction op.
+///
+/// Returns `Some((ctor_val, box_ty))` iff EVERY intermediate value on the chain has `Carrier::Baseline`,
+/// zero terminator uses, and strictly one non-noop op use leading directly into `Box<T, Global>`.
+/// Optionally appends every visited hop result (including `ctor_val`) into `chain_ops`.
+fn trace_box_new_to_global_box_with_hops(
+    func: &Func,
+    table: &TypeTable,
+    box_new_res: ValueId,
+    mut chain_ops: Option<&mut BTreeSet<ValueId>>,
+) -> Option<(ValueId, TypeId)> {
+    let res_ty = func.ty(box_new_res)?;
+    if is_global_box_ty(table, res_ty) || !value::is_raw(table, res_ty) {
+        return None;
+    }
+    let pointee = value::pointee_of(table, res_ty)?;
+    let peeled_t = table.peeled(pointee);
+    if table.is_zst(pointee) || table.is_zst(peeled_t) {
+        return None;
+    }
+
+    let mut cur = box_new_res;
+    let mut hops: Vec<ValueId> = Vec::new();
+    for _ in 0..8 {
+        if !func
+            .values
+            .get(cur)
+            .is_some_and(|d| d.carrier == Carrier::Baseline)
+        {
+            return None;
+        }
+        let mut sole_op: Option<&Op> = None;
+        for block in &func.blocks {
+            let mut term_used = false;
+            block.term.for_each_use(|u| {
+                if u == cur {
+                    term_used = true;
+                }
+            });
+            if term_used {
+                return None;
+            }
+            for op in block.all_ops() {
+                let mut count = 0usize;
+                op.kind.for_each_use(|u| {
+                    if u == cur {
+                        count += 1;
+                    }
+                });
+                if count == 0 {
+                    continue;
+                }
+                if matches!(
+                    &op.kind,
+                    OpKind::Drop {
+                        root: Root::Value(r),
+                        path,
+                        glue: DropGlue::None,
+                    } if *r == cur && path.is_empty()
+                ) {
+                    continue;
+                }
+                if count > 1 || sole_op.is_some() {
+                    return None;
+                }
+                sole_op = Some(op);
+            }
+        }
+        let use_op = sole_op?;
+        let next = use_op.result?;
+        match &use_op.kind {
+            OpKind::Move(src) | OpKind::Copy(src) if *src == cur => {
+                hops.push(next);
+                cur = next;
+            }
+            OpKind::Cast {
+                kind: CastKind::Subtype | CastKind::PtrToPtr | CastKind::Transmute,
+                from,
+                to,
+                v,
+            } if *v == cur => {
+                if !value::is_raw(table, *from) || !value::is_raw(table, *to) {
+                    return None;
+                }
+                if value::pointee_of(table, *from).map(|p| table.peeled(p)) != Some(peeled_t)
+                    || value::pointee_of(table, *to).map(|p| table.peeled(p)) != Some(peeled_t)
+                {
+                    return None;
+                }
+                hops.push(next);
+                if is_global_box_ty(table, *to) {
+                    if let Some(out) = chain_ops.as_deref_mut() {
+                        out.extend(hops);
+                    }
+                    return Some((next, *to));
+                }
+                cur = next;
+            }
+            OpKind::Aggregate {
+                ty,
+                fields,
+                active_field: None,
+                ..
+            } => {
+                let tf = table.transparent_field(*ty)?;
+                if !value::is_raw(table, *ty)
+                    || value::pointee_of(table, *ty).map(|p| table.peeled(p)) != Some(peeled_t)
+                {
+                    return None;
+                }
+                let idx = tf.field.as_usize();
+                if fields.get(idx) != Some(&cur)
+                    || fields.iter().enumerate().any(|(i, &f)| {
+                        i != idx && (f == cur || !func.ty(f).is_some_and(|ft| table.is_zst(ft)))
+                    })
+                {
+                    return None;
+                }
+                hops.push(next);
+                if is_global_box_ty(table, *ty) {
+                    if let Some(out) = chain_ops.as_deref_mut() {
+                        out.extend(hops);
+                    }
+                    return Some((next, *ty));
+                }
+                cur = next;
+            }
+            _ => return None,
+        }
+    }
+    None
+}
+
+/// Shared sole-use `BoxNew(*mut T) -> ... -> Box<T, Global>` tracer used by both whole-program
+/// legality analysis and `typed_heap.rs` lowering so both agree on the exact elided `Box::new`
+/// sites.
+pub(crate) fn trace_box_new_to_global_box(
+    func: &Func,
+    table: &TypeTable,
+    box_new_res: ValueId,
+) -> Option<(ValueId, TypeId)> {
+    trace_box_new_to_global_box_with_hops(func, table, box_new_res, None)
+}
+
+/// Returns `true` iff `kind: from -> to` inside `self_box` (`DropGlue(Box<T, Global>)` or
+/// `<Box<T, Global> as Drop>::drop`) is the standard raw-pointer deallocation cast
+/// (`*const/mut T` / `NonNull<T>` -> `*const/mut u8` / `NonNull<u8>` or same-pointee raw cast).
+fn is_self_box_dealloc_cast(
+    table: &TypeTable,
+    self_box: Option<TypeId>,
+    kind: CastKind,
+    from: TypeId,
+    to: TypeId,
+) -> bool {
+    let Some(box_ty) = self_box else {
+        return false;
+    };
+    if !matches!(
+        kind,
+        CastKind::PtrToPtr | CastKind::Transmute | CastKind::Subtype
+    ) || !value::is_raw(table, from)
+        || !value::is_raw(table, to)
+    {
+        return false;
+    }
+    let Some(box_pt) = value::pointee_of(table, box_ty).map(|p| table.peeled(p)) else {
+        return false;
+    };
+    if value::pointee_of(table, from).map(|p| table.peeled(p)) != Some(box_pt) {
+        return false;
+    }
+    value::pointee_of(table, to).is_some_and(|tp| {
+        let peeled = table.peeled(tp);
+        peeled == box_pt
+            || matches!(
+                value::kind(table, peeled),
+                Some(TypeKind::Integer {
+                    width: IntWidth::W8,
+                    signed: false,
+                })
+            )
+    })
+}
+
+/// Returns the `Box<T, Global>` type when `(root, path)` terminates with `Proj::Deref` directly
+/// dereferencing a `Box<T, Global>` (naming the whole pointee `*b`).
+fn whole_box_deref_path_ty(
+    func: &Func,
+    table: &TypeTable,
+    root: Root,
+    path: &[Proj],
+) -> Option<TypeId> {
+    if !matches!(path.last(), Some(Proj::Deref)) {
+        return None;
+    }
+    let mut cur_ty = func.root_ty(root)?;
+    for (idx, proj) in path.iter().enumerate() {
+        let is_last = idx + 1 == path.len();
+        match proj {
+            Proj::Deref => {
+                if is_last {
+                    return is_global_box_ty(table, cur_ty).then_some(cur_ty);
+                }
+                cur_ty = value::pointee_of(table, cur_ty)?;
+            }
+            Proj::Field { ty, .. } => cur_ty = *ty,
+            Proj::Downcast { .. } | Proj::Subslice { .. } => {}
+            Proj::Index(_) | Proj::ConstantIndex { .. } => {
+                let Some(TypeKind::Array { element, .. } | TypeKind::Slice(element)) =
+                    table.get(table.peeled(cur_ty)).map(|d| &d.kind)
+                else {
+                    return None;
+                };
+                cur_ty = *element;
+            }
+        }
+    }
+    None
+}
+
+/// Returns `Some(box_ty)` when `ptr` directly names a whole `*b` place for `Box<T, Global>`
+/// (either `ptr` itself has type `Box<T, Global>` or traces through `Copy`/`Move`/`Subtype` to
+/// a `BorrowView` whose final projection is `Proj::Deref` of `Box<T, Global>`).
+fn whole_box_pointee_ptr_ty(
+    func: &Func,
+    table: &TypeTable,
+    defs: &HashMap<ValueId, &Op>,
+    mut ptr: ValueId,
+) -> Option<TypeId> {
+    for _ in 0..8 {
+        if let Some(ty) = func.ty(ptr) {
+            if is_global_box_ty(table, ty) {
+                return Some(ty);
+            }
+        }
+        let op = defs.get(&ptr)?;
+        match &op.kind {
+            OpKind::Copy(src)
+            | OpKind::Move(src)
+            | OpKind::Cast {
+                kind: CastKind::Subtype,
+                v: src,
+                ..
+            } => ptr = *src,
+            OpKind::BorrowView { root, path, .. } => {
+                return whole_box_deref_path_ty(func, table, *root, path);
+            }
+            _ => return None,
+        }
+    }
+    None
+}
+
+/// Disqualifies any `Box<T, Global>` that within `func` undergoes BOTH an escaping whole-value
+/// deref-move (`let old = *b;`) AND a whole-`*b` overwrite (`*b = new_val;`). Under bare-object
+/// unboxing, `*b = new_val` mutates the JS object in place via `__rt.overwrite`, which would
+/// otherwise alias and clobber `old`.
+fn disqualify_moved_and_overwritten_boxes(
+    func: &Func,
+    table: &TypeTable,
+    reachable: &BTreeSet<mires_jir_ssa::repr::RBlockId>,
+    self_box: Option<TypeId>,
+    disqualified: &mut BTreeSet<TypeId>,
+) {
+    let mut defs: HashMap<ValueId, &Op> = HashMap::new();
+    for block in &func.blocks {
+        for op in block.all_ops() {
+            if let Some(res) = op.result {
+                defs.insert(res, op);
+            }
+        }
+    }
+
+    let mut overwritten_boxes: BTreeSet<TypeId> = BTreeSet::new();
+    let mut whole_deref_results: Vec<(ValueId, TypeId)> = Vec::new();
+    for &b_id in reachable {
+        let Some(block) = func.blocks.get(b_id) else {
+            continue;
+        };
+        for op in block.all_ops() {
+            match &op.kind {
+                OpKind::StoreThrough { ptr, .. } => {
+                    if let Some(box_ty) = whole_box_pointee_ptr_ty(func, table, &defs, *ptr) {
+                        if Some(box_ty) != self_box {
+                            overwritten_boxes.insert(box_ty);
+                        }
+                    }
+                }
+                OpKind::Deref(ptr) => {
+                    if let Some(res) = op.result {
+                        if let Some(box_ty) = whole_box_pointee_ptr_ty(func, table, &defs, *ptr) {
+                            if Some(box_ty) != self_box {
+                                whole_deref_results.push((res, box_ty));
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    if overwritten_boxes.is_empty() || whole_deref_results.is_empty() {
+        return;
+    }
+
+    let tracked_derefs: HashMap<ValueId, TypeId> = whole_deref_results
+        .into_iter()
+        .filter(|(_, box_ty)| overwritten_boxes.contains(box_ty))
+        .collect();
+    if tracked_derefs.is_empty() {
+        return;
+    }
+
+    for &b_id in reachable {
+        let Some(block) = func.blocks.get(b_id) else {
+            continue;
+        };
+        block.term.for_each_use(|u| {
+            if let Some(&box_ty) = tracked_derefs.get(&u) {
+                disqualified.insert(box_ty);
+            }
+        });
+        for op in block.all_ops() {
+            op.kind.for_each_use(|u| {
+                let Some(&box_ty) = tracked_derefs.get(&u) else {
+                    return;
+                };
+                let field_or_discr_only = matches!(
+                    &op.kind,
+                    OpKind::Field { base, .. } if *base == u
+                ) || matches!(
+                    &op.kind,
+                    OpKind::Discriminant(base) if *base == u
+                ) || matches!(
+                    &op.kind,
+                    OpKind::Drop {
+                        root: Root::Value(r),
+                        path,
+                        glue: DropGlue::None,
+                    } if *r == u && path.is_empty()
+                );
+                if !field_or_discr_only {
+                    disqualified.insert(box_ty);
+                }
+            });
+        }
     }
 }
 
@@ -752,6 +1116,16 @@ pub(super) struct UnboxedBoxScanOut<'a, 't> {
     pub cache: &'a mut EmbeddedGlobalBoxCache<'t>,
 }
 
+/// Immutable per-function context for [`scan_op_for_unboxed_boxes`].
+struct FuncScanCtx<'a, 't> {
+    func: &'a Func,
+    table: &'t TypeTable,
+    interns: &'a Interns,
+    pod_flat: Option<&'a PodFlatPlan>,
+    self_box: Option<TypeId>,
+    box_new_chain_ops: &'a BTreeSet<ValueId>,
+}
+
 /// Scans one reachable JIR function for unboxed `Box<T, Global>` candidates and disqualifiers.
 pub(super) fn scan_func_for_unboxed_boxes_cached<'t>(
     item: &LinkItem,
@@ -784,14 +1158,59 @@ pub(super) fn scan_func_for_unboxed_boxes_cached<'t>(
     }
 
     let self_box = self_box_drop_or_new_ty(item, func, table);
-    for b_id in reachable_blocks(func, table) {
+    let reachable = reachable_blocks(func, table);
+
+    // Pre-collect verified sole-use `BoxNew(*mut T) -> ... -> Box<T, Global>` construction hops
+    // so rustc's `Box::new` transmute/aggregate does not self-disqualify `Box<T, Global>`.
+    let mut box_new_chain_ops: BTreeSet<ValueId> = BTreeSet::new();
+    for &b_id in &reachable {
         let Some(block) = func.blocks.get(b_id) else {
             continue;
         };
         for op in block.all_ops() {
-            scan_op_for_unboxed_boxes(op, func, table, interns, pod_flat, self_box, out);
+            if let OpKind::Call {
+                semantic: CallSemantic::Standard(StandardOperation::BoxNew),
+                ..
+            } = &op.kind
+            {
+                if let Some(res) = op.result {
+                    if let Some((_, box_ty)) = trace_box_new_to_global_box_with_hops(
+                        func,
+                        table,
+                        res,
+                        Some(&mut box_new_chain_ops),
+                    ) {
+                        if let Some((box_ty, _pointee, pointee_def)) =
+                            eligible_unboxed_box_ty(table, box_ty, pod_flat)
+                        {
+                            out.candidates.entry(box_ty).or_insert(UnboxedBoxMeta {
+                                pointee_def,
+                                inner_boxes: Vec::new(),
+                            });
+                        }
+                    }
+                }
+            }
         }
     }
+
+    let ctx = FuncScanCtx {
+        func,
+        table,
+        interns,
+        pod_flat,
+        self_box,
+        box_new_chain_ops: &box_new_chain_ops,
+    };
+    for &b_id in &reachable {
+        let Some(block) = func.blocks.get(b_id) else {
+            continue;
+        };
+        for op in block.all_ops() {
+            scan_op_for_unboxed_boxes(op, &ctx, out);
+        }
+    }
+    disqualify_moved_and_overwritten_boxes(func, table, &reachable, self_box, out.disqualified);
 }
 
 fn scan_cast_for_unboxed_boxes<'t>(
@@ -925,13 +1344,14 @@ fn scan_raw_view_for_unboxed_boxes<'t>(
 
 fn scan_op_for_unboxed_boxes<'t>(
     op: &mires_jir_ssa::repr::Op,
-    func: &Func,
-    table: &'t TypeTable,
-    interns: &Interns,
-    pod_flat: Option<&PodFlatPlan>,
-    self_box: Option<TypeId>,
+    ctx: &FuncScanCtx<'_, 't>,
     out: &mut UnboxedBoxScanOut<'_, 't>,
 ) {
+    let func = ctx.func;
+    let table = ctx.table;
+    let interns = ctx.interns;
+    let pod_flat = ctx.pod_flat;
+    let self_box = ctx.self_box;
     let disq_if_box = |ty: TypeId, disq: &mut BTreeSet<TypeId>| {
         if is_global_box_ty(table, ty) && Some(ty) != self_box {
             disq.insert(ty);
@@ -962,21 +1382,13 @@ fn scan_op_for_unboxed_boxes<'t>(
             match semantic {
                 CallSemantic::Standard(StandardOperation::BoxNew) => {
                     if let Some(res_ty) = op.result.and_then(|r| func.ty(r)) {
-                        if let Some((box_ty, pointee, pointee_def)) =
+                        if let Some((box_ty, _pointee, pointee_def)) =
                             eligible_unboxed_box_ty(table, res_ty, pod_flat)
                         {
-                            if let std::collections::btree_map::Entry::Vacant(e) =
-                                out.candidates.entry(box_ty)
-                            {
-                                if let Some(inner_boxes) =
-                                    box_pointee_static_drop_free(table, pointee)
-                                {
-                                    e.insert(UnboxedBoxMeta {
-                                        pointee_def,
-                                        inner_boxes,
-                                    });
-                                }
-                            }
+                            out.candidates.entry(box_ty).or_insert(UnboxedBoxMeta {
+                                pointee_def,
+                                inner_boxes: Vec::new(),
+                            });
                         }
                     }
                 }
@@ -1015,8 +1427,22 @@ fn scan_op_for_unboxed_boxes<'t>(
                 }
             }
         }
-        OpKind::Aggregate { ty, .. } => disq_if_box(*ty, out.disqualified),
+        OpKind::Aggregate { ty, .. } => {
+            if !op
+                .result
+                .is_some_and(|r| ctx.box_new_chain_ops.contains(&r))
+            {
+                disq_if_box(*ty, out.disqualified);
+            }
+        }
         OpKind::Cast { kind, from, to, .. } => {
+            if op
+                .result
+                .is_some_and(|r| ctx.box_new_chain_ops.contains(&r))
+                || is_self_box_dealloc_cast(table, self_box, *kind, *from, *to)
+            {
+                return;
+            }
             disq_if_box(*from, out.disqualified);
             disq_if_box(*to, out.disqualified);
             scan_cast_for_unboxed_boxes(table, *kind, *from, *to, out);
@@ -1119,9 +1545,35 @@ fn scan_op_for_unboxed_boxes<'t>(
     }
 }
 
-/// Returns `true` iff `OpKind::Drop { root, path, .. }` targets a committed unboxed
-/// `Box<T, Global>` (which is coinductively drop-free under `TypedHeapMode::Unregistered` with
-/// zero raw-allocator reachability).
+/// Returns `true` iff unpeeled `box_ty` is a committed unboxed `Box<T, Global>` whose pointee `T`
+/// is coinductively drop-free (and every transitively contained `Box<U, Global>` inside `T` is
+/// also unboxed), so dropping `box_ty` has zero observable side effects under
+/// `TypedHeapMode::Unregistered` with zero raw-allocator reachability.
+pub(crate) fn is_drop_free_unboxed_box_ty(
+    table: &TypeTable,
+    box_ty: TypeId,
+    heap: &super::HeapPlan,
+) -> bool {
+    if !heap.is_unboxed_box_ty(table, box_ty) {
+        return false;
+    }
+    let Some(TypeKind::Adt { args, .. }) = table.get(box_ty).map(|d| &d.kind) else {
+        return false;
+    };
+    let Some(&pointee) = args.first() else {
+        return false;
+    };
+    box_pointee_static_drop_free(table, pointee).is_some_and(|inner_boxes| {
+        inner_boxes
+            .iter()
+            .all(|&ib| heap.is_unboxed_box_ty(table, ib))
+    })
+}
+
+/// Returns `true` iff `OpKind::Drop { root, path, .. }` targets a committed **drop-free** unboxed
+/// `Box<T, Global>` under `TypedHeapMode::Unregistered` with zero raw-allocator reachability.
+///
+/// Returns `false` for droppable unboxed `Box<T, Global>` so `T`'s own drop glue still executes.
 pub fn drop_targets_unboxed_box(
     func: &Func,
     table: &TypeTable,
@@ -1157,7 +1609,7 @@ pub fn drop_targets_unboxed_box(
             }
         }
     }
-    heap.is_unboxed_box_ty(table, cur_ty)
+    is_drop_free_unboxed_box_ty(table, cur_ty, heap)
 }
 
 /// Solves the final committed set of unboxed `Box<T, Global>` `TypeId`s from scanned candidates,

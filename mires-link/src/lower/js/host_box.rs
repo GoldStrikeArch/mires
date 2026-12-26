@@ -3,12 +3,15 @@
 use std::fmt;
 
 use crate::jir::decline::OpClass;
-use mires_jir_ssa::repr::{Op, ValueId};
+use mires_jir_ssa::repr::{Op, OpKind, ValueId};
 use mires_jsast::jsast::{self, BinOp, Expr};
 use mires_jsast::ptr::{self, PtrProp};
 use mires_marker_abi::host::HostIntrinsic;
-use mires_object::jir::semantic::{ItemId, TypeId};
-use mires_object::jir::types::{EnumRepr, FieldKey, RepresentationCandidate, TypeKind};
+use mires_object::jir::semantic::{CallSemantic, DefinitionId, HostPayload, ItemId, TypeId};
+use mires_object::jir::types::{
+    AdtKind, BoundaryKind, EnumRepr, FieldKey, RepresentationCandidate, SpecializedEnumRepr,
+    TypeKind, TypeTable,
+};
 use mires_runtime::rt_helper::ShimHelper;
 
 use super::{decline, value, JsCx, Res};
@@ -104,6 +107,134 @@ fn is_marker(marker: &str) -> bool {
     HostIntrinsic::from_host_marker(marker).is_some_and(HostIntrinsic::is_host_box)
 }
 
+/// Synthetic `HostPayload::Marker::def` tags shared between `opt::react_memo::unbox_scalar` and
+/// `lower::js::host_box` for conditionally-unboxed `HostBox<T>` representations (`String`,
+/// `Option<String>`, `Rc<T>`/`Arc<T>`, `Option<Rc<T>>`/`Option<Arc<T>>`).
+///
+/// Every tag lives inside `react_memo`'s synthetic `DefinitionId` prefix (`0x4d45_4d4f_0000_0000`)
+/// so `FlatFields` preserves struct flattening across `RawToJs`/`RawFromJs` transfers.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum UnboxBoxMarker {
+    /// `BoxNew(String)` -> `s.s` when `native_string_enabled`, else `__rt.box_new`.
+    NativeStringNew,
+    /// `BoxVal(HostBox<String>)` -> `{ s: c, cap: c.length }` when `native_string_enabled`.
+    NativeStringVal,
+    /// `BoxRef(HostBox<String>)` -> `{ s: c, cap: c.length }` when `native_string_enabled`, else `__rt.box_val`.
+    NativeStringRef,
+    /// `BoxNew(Option<String>)` (`NullNiche`) -> `o === null ? null : o.s` when `native_string_enabled`, else `__rt.box_new`.
+    OptionNativeStringNew,
+    /// `BoxVal(HostBox<Option<String>>)` (`NullNiche`) -> `c === null ? null : { s: c, cap: c.length }` when `native_string_enabled`.
+    OptionNativeStringVal,
+    /// `BoxRef(HostBox<Option<String>>)` (`NullNiche`) -> `c === null ? null : { s: c, cap: c.length }` when `native_string_enabled`, else `__rt.box_val`.
+    OptionNativeStringRef,
+    /// `BoxNew(Rc<T>|Arc<T>)` -> `rc` (`rc_direct`) / `rc.ptr` (`!rc_direct`) when `committed_rcfree`, else `__rt.box_new`.
+    RcFreeNew,
+    /// `BoxVal(HostBox<Rc<T>|Arc<T>>)` -> `c` (`rc_direct`) / `{ ptr: c }` (`!rc_direct`) when `committed_rcfree`.
+    RcFreeVal,
+    /// `BoxRef(HostBox<Rc<T>|Arc<T>>)` -> `c` (`rc_direct`) / `{ ptr: c }` (`!rc_direct`) when `committed_rcfree`, else `__rt.box_val`.
+    RcFreeRef,
+    /// `BoxNew(Option<Rc<T>|Arc<T>>)` (`NullNiche`) -> `o` (`rc_direct`) / `o === null ? null : o.ptr` (`!rc_direct`) when `committed_rcfree`, else `__rt.box_new`.
+    OptionRcFreeNew,
+    /// `BoxVal(HostBox<Option<Rc<T>|Arc<T>>>)` (`NullNiche`) -> `c` (`rc_direct`) / `c === null ? null : { ptr: c }` (`!rc_direct`) when `committed_rcfree`.
+    OptionRcFreeVal,
+    /// `BoxRef(HostBox<Option<Rc<T>|Arc<T>>>)` (`NullNiche`) -> `c` (`rc_direct`) / `c === null ? null : { ptr: c }` (`!rc_direct`) when `committed_rcfree`, else `__rt.box_val`.
+    OptionRcFreeRef,
+}
+
+impl UnboxBoxMarker {
+    const SYNTH_DEF_PREFIX: u64 = 0x4d45_4d4f_0000_0000;
+
+    /// Low-32-bit salt passed to `react_memo::common::synthetic_def`.
+    #[must_use]
+    pub(crate) const fn salt(self) -> u64 {
+        match self {
+            Self::NativeStringNew => 0x0055_4E01,
+            Self::NativeStringVal => 0x0055_4E02,
+            Self::NativeStringRef => 0x0055_4E03,
+            Self::OptionNativeStringNew => 0x0055_4E04,
+            Self::OptionNativeStringVal => 0x0055_4E05,
+            Self::OptionNativeStringRef => 0x0055_4E06,
+            Self::RcFreeNew => 0x0055_4E07,
+            Self::RcFreeVal => 0x0055_4E08,
+            Self::RcFreeRef => 0x0055_4E09,
+            Self::OptionRcFreeNew => 0x0055_4E0A,
+            Self::OptionRcFreeVal => 0x0055_4E0B,
+            Self::OptionRcFreeRef => 0x0055_4E0C,
+        }
+    }
+
+    /// Canonical synthetic [`DefinitionId`] embedded in `HostPayload::Marker::def`.
+    #[must_use]
+    pub(crate) const fn def_id(self) -> DefinitionId {
+        DefinitionId {
+            crate_id: 0,
+            local_hash: Self::SYNTH_DEF_PREFIX ^ self.salt(),
+        }
+    }
+
+    /// Extracts the [`UnboxBoxMarker`] from a call's `HostPayload::Marker::def`, if any.
+    #[must_use]
+    pub(crate) fn from_op(op: &Op) -> Option<Self> {
+        let OpKind::Call {
+            semantic: CallSemantic::Host(HostPayload::Marker { def, .. }),
+            ..
+        } = &op.kind
+        else {
+            return None;
+        };
+        if def.crate_id != 0 {
+            return None;
+        }
+        match def.local_hash ^ Self::SYNTH_DEF_PREFIX {
+            0x0055_4E01 => Some(Self::NativeStringNew),
+            0x0055_4E02 => Some(Self::NativeStringVal),
+            0x0055_4E03 => Some(Self::NativeStringRef),
+            0x0055_4E04 => Some(Self::OptionNativeStringNew),
+            0x0055_4E05 => Some(Self::OptionNativeStringVal),
+            0x0055_4E06 => Some(Self::OptionNativeStringRef),
+            0x0055_4E07 => Some(Self::RcFreeNew),
+            0x0055_4E08 => Some(Self::RcFreeVal),
+            0x0055_4E09 => Some(Self::RcFreeRef),
+            0x0055_4E0A => Some(Self::OptionRcFreeNew),
+            0x0055_4E0B => Some(Self::OptionRcFreeVal),
+            0x0055_4E0C => Some(Self::OptionRcFreeRef),
+            _ => None,
+        }
+    }
+}
+
+/// Returns the `Some(P)` payload type iff `ty` (unpeeled) is a `NullNiche` `core::option::Option<P>`
+/// with an empty `None`, 1-field `Some(P)`, and no own `Drop` impl.
+fn null_niche_option_payload(table: &TypeTable, ty: TypeId) -> Option<TypeId> {
+    let desc = table.get(ty)?;
+    if desc.boundary_kind() != BoundaryKind::Option
+        || desc.layout.has_own_drop()
+        || table.is_indirect(ty)
+    {
+        return None;
+    }
+    let EnumRepr::Specialized(SpecializedEnumRepr::NullNiche {
+        none_variant,
+        some_variant,
+    }) = table.enum_repr(ty)?
+    else {
+        return None;
+    };
+    let TypeKind::Adt {
+        kind: AdtKind::Enum { variants, .. },
+        ..
+    } = &desc.kind
+    else {
+        return None;
+    };
+    let none_v = variants.get(none_variant)?;
+    let some_v = variants.get(some_variant)?;
+    if !none_v.fields.is_empty() || some_v.fields.len() != 1 {
+        return None;
+    }
+    Some(some_v.fields.iter().next()?.ty)
+}
+
 /// Fast-path classification for `mires.host.boxval(cell)`.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum BoxValMode {
@@ -113,10 +244,20 @@ enum BoxValMode {
     Direct,
     /// Native `{ s, cap }` `alloc::string::String`: return `__rt.box_val_nstr(cell)`.
     NativeString,
+    /// Unboxed bare JS `string` `HostBox<String>`: return `{ s: cell, cap: cell.length }`.
+    UnboxedNativeString,
+    /// Unboxed `null | string` `HostBox<Option<String>>`: return `cell === null ? null : { s, cap }`.
+    UnboxedOptionNativeString,
+    /// Unboxed `rcfree` `rc_direct` `HostBox<Rc<T>>` / `HostBox<Option<Rc<T>>>`: return `cell`.
+    UnboxedRcFreeDirect,
+    /// Unboxed `rcfree` `!rc_direct` `HostBox<Rc<T>>`: return `{ ptr: cell }`.
+    UnboxedRcFreeIndirect,
+    /// Unboxed `rcfree` `!rc_direct` `HostBox<Option<Rc<T>>>`: return `cell === null ? null : { ptr: cell }`.
+    UnboxedOptionRcFreeIndirect,
 }
 
 fn classify_box_val(cx: &JsCx<'_>, op: &Op) -> Option<BoxValMode> {
-    let mires_jir_ssa::repr::OpKind::Call { args, .. } = &op.kind else {
+    let OpKind::Call { args, .. } = &op.kind else {
         return None;
     };
     if args.len() != 1 {
@@ -125,6 +266,58 @@ fn classify_box_val(cx: &JsCx<'_>, op: &Op) -> Option<BoxValMode> {
     let result_id = op.result?;
     let result_ty = cx.ty_of(result_id).ok()?;
     let desc = cx.table.get(result_ty)?;
+    if let Some(marker) = UnboxBoxMarker::from_op(op) {
+        return match marker {
+            UnboxBoxMarker::NativeStringVal => (cx.heap().native_string_enabled()
+                && desc.candidate() == RepresentationCandidate::String)
+                .then_some(BoxValMode::UnboxedNativeString),
+            UnboxBoxMarker::OptionNativeStringVal => (cx.heap().native_string_enabled()
+                && null_niche_option_payload(cx.table, result_ty)
+                    .and_then(|p| cx.table.get(p))
+                    .is_some_and(|d| d.candidate() == RepresentationCandidate::String))
+            .then_some(BoxValMode::UnboxedOptionNativeString),
+            UnboxBoxMarker::RcFreeVal => {
+                if matches!(
+                    desc.candidate(),
+                    RepresentationCandidate::Rc | RepresentationCandidate::Arc
+                ) && super::host::committed_rcfree_types(cx).contains(&result_ty)
+                {
+                    Some(if cx.table.is_indirect(result_ty) {
+                        BoxValMode::UnboxedRcFreeIndirect
+                    } else {
+                        BoxValMode::UnboxedRcFreeDirect
+                    })
+                } else {
+                    None
+                }
+            }
+            UnboxBoxMarker::OptionRcFreeVal => {
+                let rc_ty = null_niche_option_payload(cx.table, result_ty)?;
+                let rc_desc = cx.table.get(rc_ty)?;
+                if matches!(
+                    rc_desc.candidate(),
+                    RepresentationCandidate::Rc | RepresentationCandidate::Arc
+                ) && super::host::committed_rcfree_types(cx).contains(&rc_ty)
+                {
+                    Some(if cx.table.is_indirect(rc_ty) {
+                        BoxValMode::UnboxedOptionRcFreeIndirect
+                    } else {
+                        BoxValMode::UnboxedRcFreeDirect
+                    })
+                } else {
+                    None
+                }
+            }
+            UnboxBoxMarker::NativeStringNew
+            | UnboxBoxMarker::NativeStringRef
+            | UnboxBoxMarker::OptionNativeStringNew
+            | UnboxBoxMarker::OptionNativeStringRef
+            | UnboxBoxMarker::RcFreeNew
+            | UnboxBoxMarker::RcFreeRef
+            | UnboxBoxMarker::OptionRcFreeNew
+            | UnboxBoxMarker::OptionRcFreeRef => None,
+        };
+    }
     if cx.table.is_zst(result_ty) {
         // Bypass `T::clone()` only for built-in empty unit/never ZSTs; user ZST ADTs may carry
         // side-effecting `impl Clone`.
@@ -206,14 +399,63 @@ fn lower_op(cx: &mut JsCx<'_>, op: &Op, box_op: HostBoxOp, args: &[ValueId]) -> 
         HostBoxOp::BoxTake => lower_box_take(cx, op, args),
         HostBoxOp::BoxDrop => lower_box_drop(cx, args),
         HostBoxOp::BoxAlive => lower_box_alive(cx, args),
-        HostBoxOp::RawToJs | HostBoxOp::OpaqueToJs => lower_raw_to_js(cx, box_op.intrinsic(), args),
+        HostBoxOp::RawToJs | HostBoxOp::OpaqueToJs => {
+            lower_raw_to_js(cx, box_op.intrinsic(), op, args)
+        }
         HostBoxOp::RawFromJs | HostBoxOp::OpaqueFromJs => {
             lower_raw_from_js(cx, box_op.intrinsic(), op, args)
         }
     }
 }
 
-/// Lowers `mires.host.boxval(cell)` to a closure-free `__rt.box_val(cell)` / `__rt.box_val_nstr(cell)`.
+fn bind_ident_or_temp(cx: &mut JsCx<'_>, expr: Expr) -> (Option<Expr>, Expr) {
+    match expr {
+        Expr::Ident(_) => (None, expr),
+        other => {
+            let tmp = cx.alloc_temp();
+            (
+                Some(jsast::assign(jsast::AssignTarget::ident(&tmp), other)),
+                jsast::id(tmp),
+            )
+        }
+    }
+}
+
+fn wrap_nstr_from_js_str(cx: &mut JsCx<'_>, expr: Expr) -> Expr {
+    let (setup, s) = bind_ident_or_temp(cx, expr);
+    super::ptr::sequenced(
+        setup,
+        jsast::object_of(vec![("s", s.clone()), ("cap", jsast::member(s, "length"))]),
+    )
+}
+
+fn wrap_opt_nstr_from_js(cx: &mut JsCx<'_>, expr: Expr) -> Expr {
+    let (setup, s) = bind_ident_or_temp(cx, expr);
+    let is_null = jsast::binary(BinOp::StrictEq, s.clone(), jsast::null());
+    let some = jsast::object_of(vec![("s", s.clone()), ("cap", jsast::member(s, "length"))]);
+    super::ptr::sequenced(setup, jsast::cond(is_null, jsast::null(), some))
+}
+
+fn unwrap_opt_member_to_js(cx: &mut JsCx<'_>, expr: Expr, prop: &str) -> Expr {
+    let (setup, o) = bind_ident_or_temp(cx, expr);
+    let is_null = jsast::binary(BinOp::StrictEq, o.clone(), jsast::null());
+    super::ptr::sequenced(
+        setup,
+        jsast::cond(is_null, jsast::null(), jsast::member(o, prop)),
+    )
+}
+
+fn wrap_opt_rc_indirect_from_js(cx: &mut JsCx<'_>, expr: Expr) -> Expr {
+    let (setup, c) = bind_ident_or_temp(cx, expr);
+    let is_null = jsast::binary(BinOp::StrictEq, c.clone(), jsast::null());
+    super::ptr::sequenced(
+        setup,
+        jsast::cond(is_null, jsast::null(), jsast::object_of(vec![("ptr", c)])),
+    )
+}
+
+/// Lowers `mires.host.boxval(cell)` to a closure-free `__rt.box_val(cell)` / `__rt.box_val_nstr(cell)`,
+/// or direct reconstruction when `unbox_scalar` unboxed `HostBox<T>`.
 fn lower_box_val(cx: &mut JsCx<'_>, op: &Op, args: &[ValueId]) -> Res<Expr> {
     let [cell] = args else {
         return Err(decline(
@@ -238,6 +480,11 @@ fn lower_box_val(cx: &mut JsCx<'_>, op: &Op, args: &[ValueId]) -> Res<Expr> {
             ShimHelper::BoxValNstr.name(),
             vec![cell_expr],
         )),
+        BoxValMode::UnboxedNativeString => Ok(wrap_nstr_from_js_str(cx, cell_expr)),
+        BoxValMode::UnboxedOptionNativeString => Ok(wrap_opt_nstr_from_js(cx, cell_expr)),
+        BoxValMode::UnboxedRcFreeDirect => Ok(cell_expr),
+        BoxValMode::UnboxedRcFreeIndirect => Ok(jsast::object_of(vec![("ptr", cell_expr)])),
+        BoxValMode::UnboxedOptionRcFreeIndirect => Ok(wrap_opt_rc_indirect_from_js(cx, cell_expr)),
     }
 }
 
@@ -620,11 +867,17 @@ fn lower_box_alive(cx: &mut JsCx<'_>, args: &[ValueId]) -> Res<Expr> {
 }
 
 /// Lowers `mires.host.rawtojs(val)` / `mires.host.opaquetojs(val)` directly to `val`, or
-/// `undefined` when `T` is a ZST.
+/// `undefined` when `T` is a ZST, with representation-aware unboxing for `unbox_scalar`'s
+/// [`UnboxBoxMarker`] transfers (`String`, `Option<String>`, `Rc<T>`/`Arc<T>`, `Option<Rc<T>>`).
 ///
 /// Leaves `val` untouched without `host_argument` boundary conversion so any Rust value can be
 /// carried inside an opaque `JsValue` and later recovered by `rawfromjs` / `opaquefromjs`.
-fn lower_raw_to_js(cx: &mut JsCx<'_>, intrinsic: HostIntrinsic, args: &[ValueId]) -> Res<Expr> {
+fn lower_raw_to_js(
+    cx: &mut JsCx<'_>,
+    intrinsic: HostIntrinsic,
+    op: &Op,
+    args: &[ValueId],
+) -> Res<Expr> {
     let [val] = args else {
         return Err(decline(
             OpClass::Host,
@@ -632,6 +885,76 @@ fn lower_raw_to_js(cx: &mut JsCx<'_>, intrinsic: HostIntrinsic, args: &[ValueId]
         ));
     };
     let val_ty = cx.ty_of(*val)?;
+    if let Some(marker) = UnboxBoxMarker::from_op(op) {
+        match marker {
+            UnboxBoxMarker::NativeStringNew => {
+                if cx.heap().native_string_enabled()
+                    && cx
+                        .table
+                        .get(val_ty)
+                        .is_some_and(|d| d.candidate() == RepresentationCandidate::String)
+                {
+                    return Ok(jsast::member(cx.expr_of(*val)?, "s"));
+                }
+                return lower_box_new(cx, args);
+            }
+            UnboxBoxMarker::OptionNativeStringNew => {
+                if cx.heap().native_string_enabled()
+                    && null_niche_option_payload(cx.table, val_ty)
+                        .and_then(|p| cx.table.get(p))
+                        .is_some_and(|d| d.candidate() == RepresentationCandidate::String)
+                {
+                    let val_expr = cx.expr_of(*val)?;
+                    return Ok(unwrap_opt_member_to_js(cx, val_expr, "s"));
+                }
+                return lower_box_new(cx, args);
+            }
+            UnboxBoxMarker::RcFreeNew => {
+                if cx.table.get(val_ty).is_some_and(|d| {
+                    matches!(
+                        d.candidate(),
+                        RepresentationCandidate::Rc | RepresentationCandidate::Arc
+                    )
+                }) && super::host::committed_rcfree_types(cx).contains(&val_ty)
+                {
+                    let val_expr = cx.expr_of(*val)?;
+                    return Ok(if cx.table.is_indirect(val_ty) {
+                        jsast::member(val_expr, "ptr")
+                    } else {
+                        val_expr
+                    });
+                }
+                return lower_box_new(cx, args);
+            }
+            UnboxBoxMarker::OptionRcFreeNew => {
+                if let Some(rc_ty) = null_niche_option_payload(cx.table, val_ty) {
+                    if cx.table.get(rc_ty).is_some_and(|d| {
+                        matches!(
+                            d.candidate(),
+                            RepresentationCandidate::Rc | RepresentationCandidate::Arc
+                        )
+                    }) && super::host::committed_rcfree_types(cx).contains(&rc_ty)
+                    {
+                        let val_expr = cx.expr_of(*val)?;
+                        return Ok(if cx.table.is_indirect(rc_ty) {
+                            unwrap_opt_member_to_js(cx, val_expr, "ptr")
+                        } else {
+                            val_expr
+                        });
+                    }
+                }
+                return lower_box_new(cx, args);
+            }
+            UnboxBoxMarker::NativeStringVal
+            | UnboxBoxMarker::NativeStringRef
+            | UnboxBoxMarker::OptionNativeStringVal
+            | UnboxBoxMarker::OptionNativeStringRef
+            | UnboxBoxMarker::RcFreeVal
+            | UnboxBoxMarker::RcFreeRef
+            | UnboxBoxMarker::OptionRcFreeVal
+            | UnboxBoxMarker::OptionRcFreeRef => {}
+        }
+    }
     if cx.table.is_zst(val_ty) {
         return Ok(jsast::undefined());
     }
@@ -639,7 +962,8 @@ fn lower_raw_to_js(cx: &mut JsCx<'_>, intrinsic: HostIntrinsic, args: &[ValueId]
 }
 
 /// Lowers `mires.host.rawfromjs(raw)` / `mires.host.opaquefromjs(raw)` directly to `raw`, or
-/// `undefined` when `T` is a ZST.
+/// `undefined` when `T` is a ZST, with representation-aware reconstruction for `unbox_scalar`'s
+/// [`UnboxBoxMarker`] transfers.
 fn lower_raw_from_js(
     cx: &mut JsCx<'_>,
     intrinsic: HostIntrinsic,
@@ -653,7 +977,79 @@ fn lower_raw_from_js(
         ));
     };
     if let Some(res) = op.result {
-        if cx.table.is_zst(cx.ty_of(res)?) {
+        let res_ty = cx.ty_of(res)?;
+        if let Some(marker) = UnboxBoxMarker::from_op(op) {
+            match marker {
+                UnboxBoxMarker::NativeStringRef => {
+                    let raw_expr = cx.expr_of(*raw)?;
+                    if cx.heap().native_string_enabled()
+                        && cx
+                            .table
+                            .get(res_ty)
+                            .is_some_and(|d| d.candidate() == RepresentationCandidate::String)
+                    {
+                        return Ok(wrap_nstr_from_js_str(cx, raw_expr));
+                    }
+                    return Ok(jsast::rt_call(ShimHelper::BoxVal.name(), vec![raw_expr]));
+                }
+                UnboxBoxMarker::OptionNativeStringRef => {
+                    let raw_expr = cx.expr_of(*raw)?;
+                    if cx.heap().native_string_enabled()
+                        && null_niche_option_payload(cx.table, res_ty)
+                            .and_then(|p| cx.table.get(p))
+                            .is_some_and(|d| d.candidate() == RepresentationCandidate::String)
+                    {
+                        return Ok(wrap_opt_nstr_from_js(cx, raw_expr));
+                    }
+                    return Ok(jsast::rt_call(ShimHelper::BoxVal.name(), vec![raw_expr]));
+                }
+                UnboxBoxMarker::RcFreeRef => {
+                    let raw_expr = cx.expr_of(*raw)?;
+                    if cx.table.get(res_ty).is_some_and(|d| {
+                        matches!(
+                            d.candidate(),
+                            RepresentationCandidate::Rc | RepresentationCandidate::Arc
+                        )
+                    }) && super::host::committed_rcfree_types(cx).contains(&res_ty)
+                    {
+                        return Ok(if cx.table.is_indirect(res_ty) {
+                            jsast::object_of(vec![("ptr", raw_expr)])
+                        } else {
+                            raw_expr
+                        });
+                    }
+                    return Ok(jsast::rt_call(ShimHelper::BoxVal.name(), vec![raw_expr]));
+                }
+                UnboxBoxMarker::OptionRcFreeRef => {
+                    let raw_expr = cx.expr_of(*raw)?;
+                    if let Some(rc_ty) = null_niche_option_payload(cx.table, res_ty) {
+                        if cx.table.get(rc_ty).is_some_and(|d| {
+                            matches!(
+                                d.candidate(),
+                                RepresentationCandidate::Rc | RepresentationCandidate::Arc
+                            )
+                        }) && super::host::committed_rcfree_types(cx).contains(&rc_ty)
+                        {
+                            return Ok(if cx.table.is_indirect(rc_ty) {
+                                wrap_opt_rc_indirect_from_js(cx, raw_expr)
+                            } else {
+                                raw_expr
+                            });
+                        }
+                    }
+                    return Ok(jsast::rt_call(ShimHelper::BoxVal.name(), vec![raw_expr]));
+                }
+                UnboxBoxMarker::NativeStringNew
+                | UnboxBoxMarker::NativeStringVal
+                | UnboxBoxMarker::OptionNativeStringNew
+                | UnboxBoxMarker::OptionNativeStringVal
+                | UnboxBoxMarker::RcFreeNew
+                | UnboxBoxMarker::RcFreeVal
+                | UnboxBoxMarker::OptionRcFreeNew
+                | UnboxBoxMarker::OptionRcFreeVal => {}
+            }
+        }
+        if cx.table.is_zst(res_ty) {
             return Ok(jsast::undefined());
         }
     }
@@ -747,12 +1143,7 @@ mod tests {
             layout,
             js: JsFacts {
                 is_indirect,
-                needs_clone: false,
-                crosses_transparent_union: false,
-                transparent: None,
-                peeled: id,
-                byte_element: false,
-                shape: mires_object::jir::types::JsShape::Plain,
+                ..JsFacts::plain(id)
             },
         }
     }
@@ -2975,6 +3366,549 @@ console.log("RAW_TO_FROM_JS_OK");
         assert!(
             js_mut.contains("__rt.box_mut"),
             "box_mut must always keep __rt.box_mut borrow guard: {js_mut}"
+        );
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "covers active and fail-closed fallback lowering for all 12 UnboxBoxMarker variants (String, Option<String>, rc_direct/!rc_direct Rc, Option<Rc>)"
+    )]
+    fn unbox_box_marker_lowers_unboxed_string_option_rc_and_falls_back_when_disabled() {
+        use crate::item::JsName;
+        use mires_object::jir::semantic::StandardOperation;
+        use mires_object::jir::types::{
+            EnumBoundaryKind, EnumMeta, EnumTagLayout, NominalAbi, PinnedBoundary, StructMeta,
+            VariantIdx, WireEnumRepr,
+        };
+
+        let mut interns = build_interns();
+        let t_rc_dir = TypeId(950);
+        let t_rc_ind = TypeId(951);
+        let t_opt_str = TypeId(952);
+        let t_opt_rc_dir = TypeId(953);
+        let t_opt_rc_ind = TypeId(954);
+        let t_ref_rc_dir = TypeId(955);
+        let t_ref_rc_ind = TypeId(956);
+
+        let mk_rc = |id: TypeId, is_indirect: bool, hash: u64| {
+            let mut d = base_desc(
+                id,
+                TypeKind::Adt {
+                    def: def(hash),
+                    args: vec![I32],
+                    abi: NominalAbi::Rust,
+                    boundary: PinnedBoundary::None,
+                    kind: AdtKind::Struct {
+                        name: mires_object::jir::StrId(0),
+                        fields: mires_object::index_vec::IndexVec::new(),
+                        meta: StructMeta {
+                            candidate: StructCandidate::Rc(HeapAllocator::Global),
+                            ..StructMeta::default()
+                        },
+                    },
+                },
+                is_indirect,
+                true,
+                false,
+            );
+            d.layout.drop = mires_object::jir::types::DropKind::Own;
+            d
+        };
+        interns.intern_type(mk_rc(t_rc_dir, false, 950));
+        interns.intern_type(mk_rc(t_rc_ind, true, 951));
+        interns.intern_type(base_desc(
+            t_ref_rc_dir,
+            TypeKind::Reference {
+                pointee: t_rc_dir,
+                mutable: false,
+            },
+            false,
+            false,
+            false,
+        ));
+        interns.intern_type(base_desc(
+            t_ref_rc_ind,
+            TypeKind::Reference {
+                pointee: t_rc_ind,
+                mutable: false,
+            },
+            false,
+            false,
+            false,
+        ));
+
+        let register_std_null_niche_opt = |ins: &mut Interns, id: TypeId, inner: TypeId| {
+            let none_name = ins.intern_str("None");
+            let some_name = ins.intern_str("Some");
+            let mut d = base_desc(
+                id,
+                TypeKind::Adt {
+                    def: def(960 + id.0 as u64),
+                    args: vec![inner],
+                    abi: NominalAbi::Rust,
+                    boundary: PinnedBoundary::None,
+                    kind: AdtKind::Enum {
+                        variants: mires_object::index_vec::IndexVec::from(vec![
+                            VariantDescriptor {
+                                name: none_name,
+                                fields: mires_object::index_vec::IndexVec::new(),
+                                logical_discr: 0,
+                            },
+                            VariantDescriptor {
+                                name: some_name,
+                                fields: mires_object::index_vec::IndexVec::from(vec![
+                                    FieldDescriptor {
+                                        key: FieldKey::Transparent,
+                                        ty: inner,
+                                        offset: 0,
+                                    },
+                                ]),
+                                logical_discr: 1,
+                            },
+                        ]),
+                        tag_layout: EnumTagLayout::None,
+                        result_ok_variant: None,
+                        tag_key: None,
+                        meta: EnumMeta {
+                            structural_eq: false,
+                            boundary_kind: EnumBoundaryKind::Option,
+                        },
+                    },
+                },
+                false,
+                false,
+                false,
+            );
+            d.js.shape =
+                mires_object::jir::types::JsShape::Enum(WireEnumRepr::Tag { fieldless: false });
+            ins.intern_type(d);
+            ins.types.set_specialized_enum_repr(
+                id,
+                SpecializedEnumRepr::NullNiche {
+                    none_variant: VariantIdx(0),
+                    some_variant: VariantIdx(1),
+                },
+            );
+        };
+        register_std_null_niche_opt(&mut interns, t_opt_str, NATIVE_STRING);
+        register_std_null_niche_opt(&mut interns, t_opt_rc_dir, t_rc_dir);
+        register_std_null_niche_opt(&mut interns, t_opt_rc_ind, t_rc_ind);
+
+        let s_rawtojs = interns.intern_str("mires.host.rawtojs");
+        let s_rawfromjs = interns.intern_str("mires.host.rawfromjs");
+        let s_boxval = interns.intern_str("mires.host.boxval");
+        let s_link = interns.intern_str("__mires_react_memo");
+
+        let mut items = ItemIndex::new();
+        items.insert(
+            item(970),
+            ItemEntry {
+                name: "rc_dir_clone".to_owned(),
+                params: Some(1),
+                caller_location: false,
+                caller_location_def: None,
+                is_core: false,
+                is_zst_closure_receiver: false,
+                standard: Some(StandardOperation::RcClone),
+                arguments: vec![t_ref_rc_dir],
+                result: Some(t_rc_dir),
+            },
+        );
+        items.insert(
+            item(971),
+            ItemEntry {
+                name: "rc_ind_clone".to_owned(),
+                params: Some(1),
+                caller_location: false,
+                caller_location_def: None,
+                is_core: false,
+                is_zst_closure_receiver: false,
+                standard: Some(StandardOperation::RcClone),
+                arguments: vec![t_ref_rc_ind],
+                result: Some(t_rc_ind),
+            },
+        );
+        let mut rc_ops = std::collections::BTreeMap::new();
+        for (name, rc_direct) in [("rc_dir_clone", true), ("rc_ind_clone", false)] {
+            rc_ops.insert(
+                JsName::new(name.to_owned()),
+                crate::plan::rc_cell::RcCellInlineOp {
+                    op: StandardOperation::RcClone,
+                    payload_indirect: false,
+                    payload_zst: false,
+                    rc_payload: Some(crate::plan::rc_cell::RcPayloadKind::Sized {
+                        indirect: false,
+                        zst: false,
+                    }),
+                    rc_direct,
+                    guard_direct: false,
+                    lock_ok_repr: None,
+                },
+            );
+        }
+        let mut drop_glue = DropGlueIndex::new();
+        drop_glue.insert(NATIVE_STRING, "drop_string".to_owned());
+        drop_glue.insert(t_rc_dir, "drop_rc_dir".to_owned());
+        drop_glue.insert(t_rc_ind, "drop_rc_ind".to_owned());
+
+        let heap_nstr = HeapPlan::default().with_native_string(true);
+        let heap_off = HeapPlan::default();
+        let active_nstr_plans = WholeProgramPlans {
+            items: &items,
+            drop_glue: &drop_glue,
+            heap: &heap_nstr,
+            repr: CommittedReprBundle {
+                rc_cell_ops: Some(&rc_ops),
+                has_rc_cell: true,
+                ..CommittedReprBundle::EMPTY
+            },
+            ..WholeProgramPlans::default()
+        };
+        let active_off_plans = WholeProgramPlans {
+            items: &items,
+            drop_glue: &drop_glue,
+            heap: &heap_off,
+            repr: CommittedReprBundle {
+                rc_cell_ops: Some(&rc_ops),
+                has_rc_cell: true,
+                ..CommittedReprBundle::EMPTY
+            },
+            ..WholeProgramPlans::default()
+        };
+        let plain_plans = WholeProgramPlans {
+            items: &items,
+            drop_glue: &drop_glue,
+            heap: &heap_nstr,
+            ..WholeProgramPlans::default()
+        };
+        let opts = Opts::default();
+        let summary = empty_summary();
+
+        let lower_marker_op = |section,
+                               marker: UnboxBoxMarker,
+                               arg_ty: TypeId,
+                               res_ty: TypeId,
+                               plans: &WholeProgramPlans<'_>|
+         -> (bool, Result<String, crate::jir::decline::Decline>) {
+            let mut b = FuncBuilder::new(
+                item(980),
+                Signature {
+                    abi: AbiSignature {
+                        parameters: 1,
+                        spread: None,
+                        caller_location: false,
+                        inline: InlineHint::None,
+                    },
+                    arguments: vec![arg_ty],
+                    result: res_ty,
+                },
+            );
+            let mut plan = Plan::default();
+            let p = b.param(arg_ty, NO_ORIGIN);
+            plan.names.insert(p, "x".to_owned());
+            let r = b.op(
+                FuncBuilder::ENTRY,
+                OpKind::Call {
+                    callee: crate::jir::repr::RCallee::Direct {
+                        item: ItemId {
+                            definition: marker.def_id(),
+                            instantiation: 0,
+                        },
+                        link_name: s_link,
+                    },
+                    args: vec![p],
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Host(HostPayload::Marker {
+                        section,
+                        def: marker.def_id(),
+                        helpers: Vec::new(),
+                    }),
+                },
+                res_ty,
+                NO_ORIGIN,
+            );
+            b.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(r)));
+            let func = b.finish();
+            let op = func.blocks[RBlockId(0)].all_ops().next().unwrap();
+            let mut cx = JsCx::for_test(
+                &func,
+                &plan,
+                &interns.types,
+                &interns,
+                &opts,
+                &summary,
+                TestLowerConfig {
+                    plans,
+                    ..TestLowerConfig::default()
+                },
+            );
+            let intercept = can_intercept_boxval(&cx, op);
+            let js = lower_call(&mut cx, op).map(|e| jsast::expr_to_string(&e));
+            (intercept, js)
+        };
+
+        // 1. NativeString active vs fallback.
+        assert_eq!(
+            lower_marker_op(
+                s_rawtojs,
+                UnboxBoxMarker::NativeStringNew,
+                NATIVE_STRING,
+                HANDLE,
+                &active_nstr_plans,
+            )
+            .1
+            .unwrap(),
+            "x.s"
+        );
+        assert_eq!(
+            lower_marker_op(
+                s_boxval,
+                UnboxBoxMarker::NativeStringVal,
+                HANDLE,
+                NATIVE_STRING,
+                &active_nstr_plans,
+            ),
+            (true, Ok("{ s: x, cap: x.length }".to_owned()))
+        );
+        assert_eq!(
+            lower_marker_op(
+                s_rawfromjs,
+                UnboxBoxMarker::NativeStringRef,
+                HANDLE,
+                NATIVE_STRING,
+                &active_nstr_plans,
+            )
+            .1
+            .unwrap(),
+            "{ s: x, cap: x.length }"
+        );
+        assert!(lower_marker_op(
+            s_rawtojs,
+            UnboxBoxMarker::NativeStringNew,
+            NATIVE_STRING,
+            HANDLE,
+            &active_off_plans,
+        )
+        .1
+        .unwrap()
+        .starts_with("__rt.box_new(x"));
+        assert!(
+            !lower_marker_op(
+                s_boxval,
+                UnboxBoxMarker::NativeStringVal,
+                HANDLE,
+                NATIVE_STRING,
+                &active_off_plans,
+            )
+            .0
+        );
+        assert_eq!(
+            lower_marker_op(
+                s_rawfromjs,
+                UnboxBoxMarker::NativeStringRef,
+                HANDLE,
+                NATIVE_STRING,
+                &active_off_plans,
+            )
+            .1
+            .unwrap(),
+            "__rt.box_val(x)"
+        );
+
+        // 2. Option<String> active vs fallback.
+        assert_eq!(
+            lower_marker_op(
+                s_rawtojs,
+                UnboxBoxMarker::OptionNativeStringNew,
+                t_opt_str,
+                HANDLE,
+                &active_nstr_plans,
+            )
+            .1
+            .unwrap(),
+            "x === null ? null : x.s"
+        );
+        assert_eq!(
+            lower_marker_op(
+                s_boxval,
+                UnboxBoxMarker::OptionNativeStringVal,
+                HANDLE,
+                t_opt_str,
+                &active_nstr_plans,
+            ),
+            (
+                true,
+                Ok("x === null ? null : { s: x, cap: x.length }".to_owned())
+            )
+        );
+        assert_eq!(
+            lower_marker_op(
+                s_rawfromjs,
+                UnboxBoxMarker::OptionNativeStringRef,
+                HANDLE,
+                t_opt_str,
+                &active_nstr_plans,
+            )
+            .1
+            .unwrap(),
+            "x === null ? null : { s: x, cap: x.length }"
+        );
+        assert!(
+            !lower_marker_op(
+                s_boxval,
+                UnboxBoxMarker::OptionNativeStringVal,
+                HANDLE,
+                t_opt_str,
+                &active_off_plans,
+            )
+            .0
+        );
+
+        // 3. Committed rcfree Rc (rc_direct & !rc_direct) active vs non-rcfree fallback.
+        assert_eq!(
+            lower_marker_op(
+                s_rawtojs,
+                UnboxBoxMarker::RcFreeNew,
+                t_rc_dir,
+                HANDLE,
+                &active_nstr_plans,
+            )
+            .1
+            .unwrap(),
+            "x"
+        );
+        assert_eq!(
+            lower_marker_op(
+                s_boxval,
+                UnboxBoxMarker::RcFreeVal,
+                HANDLE,
+                t_rc_dir,
+                &active_nstr_plans,
+            ),
+            (true, Ok("x".to_owned()))
+        );
+        assert_eq!(
+            lower_marker_op(
+                s_rawfromjs,
+                UnboxBoxMarker::RcFreeRef,
+                HANDLE,
+                t_rc_dir,
+                &active_nstr_plans,
+            )
+            .1
+            .unwrap(),
+            "x"
+        );
+        assert_eq!(
+            lower_marker_op(
+                s_rawtojs,
+                UnboxBoxMarker::RcFreeNew,
+                t_rc_ind,
+                HANDLE,
+                &active_nstr_plans,
+            )
+            .1
+            .unwrap(),
+            "x.ptr"
+        );
+        assert_eq!(
+            lower_marker_op(
+                s_boxval,
+                UnboxBoxMarker::RcFreeVal,
+                HANDLE,
+                t_rc_ind,
+                &active_nstr_plans,
+            ),
+            (true, Ok("{ ptr: x }".to_owned()))
+        );
+        assert!(lower_marker_op(
+            s_rawtojs,
+            UnboxBoxMarker::RcFreeNew,
+            t_rc_dir,
+            HANDLE,
+            &plain_plans,
+        )
+        .1
+        .unwrap()
+        .starts_with("__rt.box_new(x"));
+        assert!(
+            !lower_marker_op(
+                s_boxval,
+                UnboxBoxMarker::RcFreeVal,
+                HANDLE,
+                t_rc_dir,
+                &plain_plans,
+            )
+            .0
+        );
+        assert_eq!(
+            lower_marker_op(
+                s_rawfromjs,
+                UnboxBoxMarker::RcFreeRef,
+                HANDLE,
+                t_rc_dir,
+                &plain_plans,
+            )
+            .1
+            .unwrap(),
+            "__rt.box_val(x)"
+        );
+
+        // 4. Option<Rc> active (rc_direct & !rc_direct) vs non-rcfree fallback.
+        assert_eq!(
+            lower_marker_op(
+                s_rawtojs,
+                UnboxBoxMarker::OptionRcFreeNew,
+                t_opt_rc_dir,
+                HANDLE,
+                &active_nstr_plans,
+            )
+            .1
+            .unwrap(),
+            "x"
+        );
+        assert_eq!(
+            lower_marker_op(
+                s_boxval,
+                UnboxBoxMarker::OptionRcFreeVal,
+                HANDLE,
+                t_opt_rc_dir,
+                &active_nstr_plans,
+            ),
+            (true, Ok("x".to_owned()))
+        );
+        assert_eq!(
+            lower_marker_op(
+                s_rawtojs,
+                UnboxBoxMarker::OptionRcFreeNew,
+                t_opt_rc_ind,
+                HANDLE,
+                &active_nstr_plans,
+            )
+            .1
+            .unwrap(),
+            "x === null ? null : x.ptr"
+        );
+        assert_eq!(
+            lower_marker_op(
+                s_boxval,
+                UnboxBoxMarker::OptionRcFreeVal,
+                HANDLE,
+                t_opt_rc_ind,
+                &active_nstr_plans,
+            ),
+            (true, Ok("x === null ? null : { ptr: x }".to_owned()))
+        );
+        assert!(
+            !lower_marker_op(
+                s_boxval,
+                UnboxBoxMarker::OptionRcFreeVal,
+                HANDLE,
+                t_opt_rc_dir,
+                &plain_plans,
+            )
+            .0
         );
     }
 }

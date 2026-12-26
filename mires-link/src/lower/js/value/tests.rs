@@ -35,6 +35,7 @@ fn mk_u32(id: TypeId) -> TypeDescriptor {
                 signed: false,
                 width: mires_object::jir::types::IntWidth::W32,
             }),
+            is_freeze: false,
         },
     }
 }
@@ -53,6 +54,7 @@ fn mk_zst(id: TypeId) -> TypeDescriptor {
             peeled: id,
             byte_element: false,
             shape: mires_object::jir::types::JsShape::Plain,
+            is_freeze: false,
         },
     }
 }
@@ -74,6 +76,7 @@ fn mk_arr(id: TypeId, elem: TypeId, len: u64) -> TypeDescriptor {
             peeled: id,
             byte_element: false,
             shape: mires_object::jir::types::JsShape::Plain,
+            is_freeze: false,
         },
     }
 }
@@ -135,6 +138,7 @@ fn mk_struct(
             peeled: id,
             byte_element: false,
             shape: mires_object::jir::types::JsShape::Plain,
+            is_freeze: false,
         },
     }
 }
@@ -198,6 +202,7 @@ fn mk_int_tag_enum(
             shape: mires_object::jir::types::JsShape::Enum(
                 mires_object::jir::types::WireEnumRepr::Tag { fieldless: false },
             ),
+            is_freeze: false,
         },
     }
 }
@@ -260,6 +265,7 @@ fn uniform_int_tag_keys_covers_2_to_12_keys_and_skips_zst() {
             peeled: f64_ty,
             byte_element: false,
             shape: mires_object::jir::types::JsShape::Plain,
+            is_freeze: false,
         },
     });
     let e_float = TypeId(15);
@@ -682,6 +688,7 @@ fn clone_expr_skips_redundant_clone_on_fresh_shallow_values_and_keeps_aliasing_o
             shape: mires_object::jir::types::JsShape::Enum(
                 mires_object::jir::types::WireEnumRepr::Tag { fieldless: false },
             ),
+            is_freeze: false,
         },
     });
     interns.types.set_specialized_enum_repr(
@@ -717,6 +724,7 @@ fn clone_expr_skips_redundant_clone_on_fresh_shallow_values_and_keeps_aliasing_o
                     },
                 ]),
             ),
+            is_freeze: false,
         },
     });
 
@@ -1216,6 +1224,7 @@ fn build_pod_flat_value_fixture() -> (Interns, crate::plan::pod_flat::PodFlatPla
                 signed: false,
                 width: IntWidth::W8,
             }),
+            is_freeze: false,
         },
     });
     interns.intern_type(mk_u32(u32_ty));
@@ -1277,6 +1286,7 @@ fn build_pod_flat_value_fixture() -> (Interns, crate::plan::pod_flat::PodFlatPla
             peeled: flat_u8_ty,
             byte_element: false,
             shape: mires_object::jir::types::JsShape::Plain,
+            is_freeze: false,
         },
     });
 
@@ -1555,6 +1565,7 @@ fn clone_expr_elides_clone_on_fresh_shallow_iifes_and_keeps_unsafe_iifes() {
                 signed: false,
                 width: IntWidth::W8,
             }),
+            is_freeze: false,
         },
     });
     interns.intern_type(TypeDescriptor {
@@ -1570,6 +1581,7 @@ fn clone_expr_elides_clone_on_fresh_shallow_iifes_and_keeps_unsafe_iifes() {
             peeled: f64_ty,
             byte_element: false,
             shape: mires_object::jir::types::JsShape::Plain,
+            is_freeze: false,
         },
     });
     interns.intern_type(TypeDescriptor {
@@ -1588,6 +1600,7 @@ fn clone_expr_elides_clone_on_fresh_shallow_iifes_and_keeps_unsafe_iifes() {
             peeled: arr_u8_ty,
             byte_element: false,
             shape: mires_object::jir::types::JsShape::Plain,
+            is_freeze: false,
         },
     });
     let mut d_complex = mk_struct(
@@ -2037,6 +2050,7 @@ fn uninit_with_plans_uses_typed_arrays_for_nonzero_primitive_arrays() {
             Some(i) => mires_object::jir::types::JsShape::Int(i),
             None => mires_object::jir::types::JsShape::Plain,
         },
+        is_freeze: false,
     };
     interns.intern_type(TypeDescriptor {
         id: u8_ty,
@@ -2181,6 +2195,7 @@ fn repr_u128_and_i128_discriminant_literals_and_resign_mask_preserve_high_bit() 
                         signed,
                     },
                 ),
+                is_freeze: false,
             },
         }
     };
@@ -3007,6 +3022,7 @@ fn compact_per_variant_int_tag_shapes_normalize_fresh_zero_clone_and_execute_in_
             shape: mires_object::jir::types::JsShape::Pointer(
                 mires_object::jir::types::PointerForm::Thin,
             ),
+            is_freeze: false,
         },
     });
 
@@ -3300,6 +3316,7 @@ fn tagged_small_enum_virtual_product_helpers_handle_unit_and_shared_key_variants
             shape: mires_object::jir::types::JsShape::Pointer(
                 mires_object::jir::types::PointerForm::Thin,
             ),
+            is_freeze: false,
         },
     });
 

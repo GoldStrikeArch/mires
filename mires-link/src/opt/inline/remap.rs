@@ -3958,6 +3958,7 @@ fn js_facts_match(source: InternsView<'_>, target: &Interns, a: &JsFacts, b: &Js
         peeled,
         byte_element,
         shape,
+        is_freeze,
     } = a;
     *is_indirect == b.is_indirect
         && *needs_clone == b.needs_clone
@@ -3965,6 +3966,7 @@ fn js_facts_match(source: InternsView<'_>, target: &Interns, a: &JsFacts, b: &Js
         && *transparent == b.transparent
         && *peeled == b.peeled
         && *byte_element == b.byte_element
+        && *is_freeze == b.is_freeze
         && js_shapes_match(source, target, shape, &b.shape)
 }
 

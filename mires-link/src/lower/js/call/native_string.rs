@@ -1246,7 +1246,17 @@ impl JsCx<'_> {
         let [s_v] = args else {
             return Ok(None);
         };
+        let host_or_utf16 =
+            self.is_host_utf16() || (self.utf16_str_enabled() && !self.is_fat_str());
         let Some(result) = op.result else {
+            if host_or_utf16 {
+                let s_expr = self.expr_of(*s_v)?;
+                let mut setup = Vec::new();
+                if !jsast::is_droppable(&s_expr) {
+                    setup.push(jsast::expr_stmt(s_expr));
+                }
+                return Ok(Some(Lowered::Done(setup)));
+            }
             return Ok(None);
         };
         // Fused fast path: when `s.encode_utf16()` is consumed solely by `VecFromEncodeUtf16` or
@@ -1258,7 +1268,7 @@ impl JsCx<'_> {
         {
             return Ok(Some(Lowered::value(jsast::undefined())));
         }
-        if !self.is_host_utf16() {
+        if !host_or_utf16 {
             return Ok(None);
         }
         let res_ty = self.ty_of(result)?;
@@ -1267,7 +1277,13 @@ impl JsCx<'_> {
         };
         let mut setup = Vec::new();
         let s_expr = self.expr_of(*s_v)?;
-        let s = self.bind_atom(&mut setup, s_expr).into_expr();
+        let s_host =
+            if self.is_host_utf16() || matches!(&s_expr, jsast::Expr::Str(lit) if lit.is_ascii()) {
+                s_expr
+            } else {
+                shim_call(ShimHelper::BstrOut, vec![s_expr])
+            };
+        let s = self.bind_atom(&mut setup, s_host).into_expr();
         let chars_obj = jsast::object_of(vec![
             ("s", s.clone()),
             ("i", jsast::num(0)),
@@ -1282,18 +1298,40 @@ impl JsCx<'_> {
         op: &mires_jir_ssa::repr::Op,
         args: &[ValueId],
     ) -> Res<Option<Lowered>> {
-        if !self.is_host_utf16() {
+        if !self.is_host_utf16() && !(self.utf16_str_enabled() && !self.is_fat_str()) {
             return Ok(None);
         }
         let [iter_ref_v] = args else {
             return Ok(None);
         };
-        let Some(result) = op.result else {
-            return Ok(None);
-        };
         let iter_ty = self.peel_ref_pointee(self.ty_of(*iter_ref_v)?)?;
         let Some((chars_key, _extra_key)) = self.encode_utf16_outer_keys(iter_ty) else {
             return Ok(None);
+        };
+        let Some(result) = op.result else {
+            let mut setup = Vec::new();
+            let iter_expr = self.expr_of(*iter_ref_v)?;
+            let iter_id = self.bind_atom(&mut setup, iter_expr).into_expr();
+            let (bind_c, c_id) = self.temp(jsast::member(iter_id, chars_key));
+            setup.push(bind_c);
+            let (bind_i, i_id) = self.temp(jsast::member(c_id.clone(), "i"));
+            setup.push(bind_i);
+            setup.push(jsast::if_(
+                jsast::binary(
+                    jsast::BinOp::Lt,
+                    i_id.clone(),
+                    jsast::member(c_id.clone(), "e"),
+                ),
+                vec![jsast::assign_stmt(
+                    jsast::AssignTarget::member(c_id, "i"),
+                    jsast::binary(
+                        jsast::BinOp::BitOr,
+                        jsast::binary(jsast::BinOp::Add, i_id, jsast::num(1)),
+                        jsast::num(0),
+                    ),
+                )],
+            ));
+            return Ok(Some(Lowered::Done(setup)));
         };
         let Some((none_idx, (some_idx, some_key))) = self.option_variants(result)? else {
             return Ok(None);
@@ -1354,18 +1392,23 @@ impl JsCx<'_> {
         op: &mires_jir_ssa::repr::Op,
         args: &[ValueId],
     ) -> Res<Option<Lowered>> {
-        if !self.is_host_utf16() {
+        if !self.is_host_utf16() && !(self.utf16_str_enabled() && !self.is_fat_str()) {
             return Ok(None);
         }
         let [iter_ref_v] = args else {
             return Ok(None);
         };
-        let Some(result) = op.result else {
-            return Ok(None);
-        };
         let iter_ty = self.peel_ref_pointee(self.ty_of(*iter_ref_v)?)?;
         let Some((chars_key, _extra_key)) = self.encode_utf16_outer_keys(iter_ty) else {
             return Ok(None);
+        };
+        let Some(result) = op.result else {
+            let iter_expr = self.expr_of(*iter_ref_v)?;
+            let mut setup = Vec::new();
+            if !jsast::is_droppable(&iter_expr) {
+                setup.push(jsast::expr_stmt(iter_expr));
+            }
+            return Ok(Some(Lowered::Done(setup)));
         };
         let Some((opt_ty, some_idx, some_key)) = self.size_hint_some_layout(result)? else {
             return Ok(None);
@@ -1402,7 +1445,7 @@ impl JsCx<'_> {
     }
 
     fn lower_encode_utf16_count(&mut self, args: &[ValueId]) -> Res<Option<Lowered>> {
-        if !self.is_host_utf16() {
+        if !self.is_host_utf16() && !(self.utf16_str_enabled() && !self.is_fat_str()) {
             return Ok(None);
         }
         let [iter_v] = args else {
@@ -1516,8 +1559,7 @@ impl JsCx<'_> {
         if self.utf16_str_enabled() {
             // Validate eligibility before emitting vec_id setup so declined paths stay clean.
             if self.direct_encode_utf16_str_arg(*iter_v).is_none()
-                && (!self.is_host_utf16()
-                    || self.encode_utf16_outer_keys(self.ty_of(*iter_v)?).is_none())
+                && self.encode_utf16_outer_keys(self.ty_of(*iter_v)?).is_none()
             {
                 return Ok(None);
             }
@@ -1614,7 +1656,7 @@ impl JsCx<'_> {
             };
             return Ok(Some(s_id));
         }
-        if !self.is_host_utf16() {
+        if !self.is_host_utf16() && !(self.utf16_str_enabled() && !self.is_fat_str()) {
             return Ok(None);
         }
         let iter_ty = self.ty_of(iter_v)?;
@@ -2155,6 +2197,7 @@ mod tests {
                     Some(i) => mires_object::jir::types::JsShape::Int(i),
                     None => mires_object::jir::types::JsShape::Plain,
                 },
+                is_freeze: false,
             },
         }
     }

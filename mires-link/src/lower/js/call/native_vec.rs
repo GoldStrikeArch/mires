@@ -105,6 +105,40 @@ struct FastVecRcDropElem {
     elem_drop_glue: Option<crate::item::JsName>,
 }
 
+/// Inline direct `NativeRc` / `NativeWeak` element drop kind for `Vec::clear` / `Vec::truncate`
+/// / `Vec::insert` / `Vec::resize` loops.
+#[derive(Clone, Debug, Eq, PartialEq)]
+enum FastVecNativeRcDropKind {
+    /// Drop-free `NativeRc` (`Sized` drop-free, `Str`, or drop-free `Slice`).
+    RcDropFree { fat: bool },
+    /// Droppable `Sized` `NativeRc` with a live payload drop glue.
+    RcSizedDrop {
+        indirect: bool,
+        elem_drop_glue: crate::item::JsName,
+    },
+    /// `Dyn` `NativeRc` (`{ $p: cell, $m: vtable }`).
+    RcDyn,
+    /// `NativeWeak` (sized or fat; always unwind-free).
+    Weak { fat: bool },
+}
+
+/// Inline direct `NativeRc` / `NativeWeak` (or `NullNiche Option<...>`) element drop metadata.
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct FastVecNativeRcDropElem {
+    nullable: bool,
+    kind: FastVecNativeRcDropKind,
+}
+
+impl FastVecNativeRcDropElem {
+    #[inline]
+    const fn may_unwind(&self) -> bool {
+        matches!(
+            self.kind,
+            FastVecNativeRcDropKind::RcSizedDrop { .. } | FastVecNativeRcDropKind::RcDyn
+        )
+    }
+}
+
 /// Active non-noop drop action for one `Vec<T, Global>` element.
 enum VecElemDropAction {
     /// Live element drop glue function name from `WholeProgramPlans::drop_glue`.
@@ -117,6 +151,8 @@ enum VecElemDropAction {
     },
     /// Direct inline `$rc` decrement (and optional payload drop glue when `$rc === 0`).
     InlineRc(FastVecRcDropElem),
+    /// Direct inline `NativeRc` / `NativeWeak` drop (with `$v = undefined; $wc -= 1`).
+    InlineNativeRc(FastVecNativeRcDropElem),
 }
 
 /// Resolved drop behavior for elements of a `Vec<T, Global>` during `Vec::clear` / `Vec::truncate`
@@ -1245,6 +1281,9 @@ impl JsCx<'_> {
         if let Some(rc_drop) = self.classify_fast_vec_rc_drop_elem(info) {
             return VecElemDrop::Active(VecElemDropAction::InlineRc(rc_drop));
         }
+        if let Some(native_rc_drop) = self.classify_fast_vec_native_rc_drop_elem(info) {
+            return VecElemDrop::Active(VecElemDropAction::InlineNativeRc(native_rc_drop));
+        }
         let glue = self.plans.drop_glue.get(&info.elem_ty).or_else(|| {
             (info.peeled_elem != info.elem_ty
                 && self.is_drop_preserving_transparent_wrapper(info.elem_ty, info.peeled_elem))
@@ -1468,6 +1507,222 @@ impl JsCx<'_> {
         stmts
     }
 
+    fn classify_fast_vec_native_rc_drop_elem(
+        &self,
+        info: &NativeVecInfo,
+    ) -> Option<FastVecNativeRcDropElem> {
+        if !self.heap().native_rc_enabled()
+            || !matches!(info.storage, NativeVecStorage::JsArray { .. })
+            || self.table.is_indirect(info.elem_ty)
+        {
+            return None;
+        }
+        if let Some(kind) = self.direct_native_rc_drop_kind(info.elem_ty) {
+            return Some(FastVecNativeRcDropElem {
+                nullable: false,
+                kind,
+            });
+        }
+        let payload_ty = self.null_niche_option_payload_ty(info.elem_ty)?;
+        let kind = self.direct_native_rc_drop_kind(payload_ty)?;
+        Some(FastVecNativeRcDropElem {
+            nullable: true,
+            kind,
+        })
+    }
+
+    fn direct_native_rc_drop_kind(&self, ty: TypeId) -> Option<FastVecNativeRcDropKind> {
+        use super::native_rc::{
+            classify_native_rc_pointee, is_rc_cell_committed, resolve_native_rc_drop_glue,
+            NativeRcDropGlue, NativeRcPointee,
+        };
+        if self.table.is_indirect(ty) {
+            return None;
+        }
+        if self.heap().is_native_weak_ty(self.table, ty) {
+            let pt = self.heap().native_rc_or_weak_pointee(self.table, ty)?;
+            let pointee =
+                classify_native_rc_pointee(self.table, self.interns, self.utf16_str_enabled(), pt)?;
+            return Some(FastVecNativeRcDropKind::Weak {
+                fat: pointee.is_fat(),
+            });
+        }
+        if !self.heap().is_native_rc_ty(self.table, ty)
+            || is_rc_cell_committed(self.table, self.plans, ty)
+        {
+            return None;
+        }
+        let pt = self.heap().native_rc_or_weak_pointee(self.table, ty)?;
+        let pointee =
+            classify_native_rc_pointee(self.table, self.interns, self.utf16_str_enabled(), pt)?;
+        match pointee {
+            NativeRcPointee::Str => Some(FastVecNativeRcDropKind::RcDropFree { fat: true }),
+            NativeRcPointee::Sized {
+                ty: p_ty, indirect, ..
+            } => match resolve_native_rc_drop_glue(self.table, self.plans, p_ty) {
+                NativeRcDropGlue::Noop => Some(FastVecNativeRcDropKind::RcDropFree { fat: false }),
+                NativeRcDropGlue::Call(glue) => Some(FastVecNativeRcDropKind::RcSizedDrop {
+                    indirect,
+                    elem_drop_glue: crate::item::JsName::new(glue),
+                }),
+                NativeRcDropGlue::Unavailable => None,
+            },
+            NativeRcPointee::Slice { elem_ty, .. } => {
+                match resolve_native_rc_drop_glue(self.table, self.plans, elem_ty) {
+                    NativeRcDropGlue::Noop => {
+                        Some(FastVecNativeRcDropKind::RcDropFree { fat: true })
+                    }
+                    NativeRcDropGlue::Call(_) | NativeRcDropGlue::Unavailable => None,
+                }
+            }
+            NativeRcPointee::Dyn => Some(FastVecNativeRcDropKind::RcDyn),
+        }
+    }
+
+    fn emit_inline_native_rc_drop_stmts(
+        &mut self,
+        rc: &FastVecNativeRcDropElem,
+        val_expr: Expr,
+    ) -> Vec<Stmt> {
+        use super::native_rc::{
+            emit_native_weak_drop_stmts, native_rc_cell_dec_strong, native_rc_cell_dec_weak,
+            VTABLE_DIRECT_FLAG,
+        };
+        let mut stmts = Vec::new();
+        let e_id = self.bind_temp_if_needed(val_expr, &mut stmts);
+        let release_cell = |c: &Expr| -> Vec<Stmt> {
+            vec![
+                jsast::assign_stmt(
+                    jsast::AssignTarget::member(c.clone(), "$v"),
+                    jsast::undefined(),
+                ),
+                jsast::expr_stmt(native_rc_cell_dec_weak(c.clone())),
+            ]
+        };
+        let mut inner = Vec::new();
+        match &rc.kind {
+            FastVecNativeRcDropKind::Weak { fat } => {
+                let c_id = if *fat {
+                    let (bc, cid) = self.temp(jsast::member(e_id.clone(), ptr::PTR));
+                    inner.push(bc);
+                    cid
+                } else {
+                    e_id.clone()
+                };
+                inner.extend(emit_native_weak_drop_stmts(c_id));
+            }
+            FastVecNativeRcDropKind::RcDropFree { fat } => {
+                let fat_cell = if *fat {
+                    let (bc, cid) = self.temp(jsast::member(e_id.clone(), ptr::PTR));
+                    inner.push(bc);
+                    Some(cid)
+                } else {
+                    None
+                };
+                let c_id = fat_cell.as_ref().unwrap_or(&e_id);
+                inner.push(jsast::if_(
+                    jsast::binary(
+                        jsast::BinOp::StrictEq,
+                        native_rc_cell_dec_strong(c_id.clone()),
+                        jsast::num(0),
+                    ),
+                    release_cell(c_id),
+                ));
+            }
+            FastVecNativeRcDropKind::RcSizedDrop {
+                indirect,
+                elem_drop_glue,
+            } => {
+                let arg = if *indirect {
+                    jsast::member(e_id.clone(), "$v")
+                } else {
+                    ptr::slot(e_id.clone(), jsast::string("$v"))
+                };
+                let drop_stmt =
+                    jsast::expr_stmt(jsast::call(jsast::id(elem_drop_glue.as_str()), vec![arg]));
+                let mut zero_body = Vec::new();
+                if self.plans.track_panic_unwind {
+                    let err_name = self.alloc_temp();
+                    let err_id = jsast::id(err_name.clone());
+                    let mut handler = release_cell(&e_id);
+                    handler.push(jsast::throw(err_id));
+                    zero_body.push(Stmt::TryCatch {
+                        body: vec![drop_stmt],
+                        binding: err_name,
+                        handler,
+                    });
+                    zero_body.extend(release_cell(&e_id));
+                } else {
+                    zero_body.push(drop_stmt);
+                    zero_body.extend(release_cell(&e_id));
+                }
+                inner.push(jsast::if_(
+                    jsast::binary(
+                        jsast::BinOp::StrictEq,
+                        native_rc_cell_dec_strong(e_id.clone()),
+                        jsast::num(0),
+                    ),
+                    zero_body,
+                ));
+            }
+            FastVecNativeRcDropKind::RcDyn => {
+                let (bc, c_id) = self.temp(jsast::member(e_id.clone(), ptr::PTR));
+                inner.push(bc);
+                let (bm, m_id) = self.temp(jsast::member(e_id.clone(), ptr::META));
+                let (bd, d_id) = self.temp(jsast::index(
+                    m_id.clone(),
+                    jsast::num(super::VTABLE_DROP_SLOT),
+                ));
+                let receiver = jsast::cond(
+                    jsast::member(m_id, VTABLE_DIRECT_FLAG),
+                    ptr::slot(c_id.clone(), jsast::string("$v")),
+                    jsast::member(c_id.clone(), "$v"),
+                );
+                let call_drop = vec![
+                    bm,
+                    bd,
+                    jsast::if_(
+                        jsast::binary(jsast::BinOp::StrictNe, d_id.clone(), jsast::null()),
+                        vec![jsast::expr_stmt(jsast::call(d_id, vec![receiver]))],
+                    ),
+                ];
+                let mut zero_body = Vec::new();
+                if self.plans.track_panic_unwind {
+                    let err_name = self.alloc_temp();
+                    let err_id = jsast::id(err_name.clone());
+                    let mut handler = release_cell(&c_id);
+                    handler.push(jsast::throw(err_id));
+                    zero_body.push(Stmt::TryCatch {
+                        body: call_drop,
+                        binding: err_name,
+                        handler,
+                    });
+                    zero_body.extend(release_cell(&c_id));
+                } else {
+                    zero_body.extend(call_drop);
+                    zero_body.extend(release_cell(&c_id));
+                }
+                inner.push(jsast::if_(
+                    jsast::binary(
+                        jsast::BinOp::StrictEq,
+                        native_rc_cell_dec_strong(c_id),
+                        jsast::num(0),
+                    ),
+                    zero_body,
+                ));
+            }
+        }
+        if rc.nullable {
+            stmts.push(jsast::if_(
+                jsast::binary(jsast::BinOp::StrictNe, e_id, jsast::null()),
+                inner,
+            ));
+        } else {
+            stmts.extend(inner);
+        }
+        stmts
+    }
+
     /// Emits a `Vec::clear` / `Vec::truncate` drop loop over `[start_idx, old_len)` that sets
     /// `v.len = start_idx` BEFORE dropping elements, runs element drops in forward Rust order,
     /// clears/shrinks backing storage, and preserves Rust's exact `SliceDropGuard` unwind &
@@ -1491,6 +1746,7 @@ impl JsCx<'_> {
         let elem_may_unwind = match action {
             VecElemDropAction::Call(_) | VecElemDropAction::CallNullable { .. } => true,
             VecElemDropAction::InlineRc(rc) => rc.elem_drop_glue.is_some(),
+            VecElemDropAction::InlineNativeRc(rc) => rc.may_unwind(),
         };
 
         let mut body = Vec::new();
@@ -1576,6 +1832,12 @@ impl JsCx<'_> {
                 VecElemDropAction::InlineRc(rc) => {
                     let b = buf_opt.as_ref().expect("InlineRc requires JsArray buffer");
                     cx.emit_inline_rc_drop_stmts(rc, jsast::index(b.clone(), idx_expr))
+                }
+                VecElemDropAction::InlineNativeRc(rc) => {
+                    let b = buf_opt
+                        .as_ref()
+                        .expect("InlineNativeRc requires JsArray buffer");
+                    cx.emit_inline_native_rc_drop_stmts(rc, jsast::index(b.clone(), idx_expr))
                 }
             }
         };
@@ -2400,6 +2662,10 @@ impl JsCx<'_> {
                 self.emit_inline_rc_drop_stmts(rc, val.clone()),
                 rc.elem_drop_glue.is_some(),
             ),
+            VecElemDropAction::InlineNativeRc(rc) => (
+                self.emit_inline_native_rc_drop_stmts(rc, val.clone()),
+                rc.may_unwind(),
+            ),
         }
     }
 
@@ -2918,6 +3184,50 @@ impl JsCx<'_> {
             FastVecCloneElem::RcInnerDirect(meta) => {
                 self.emit_uncommitted_rc_inner_inc(meta, elem_id, None)
             }
+            FastVecCloneElem::NativeRcDirect { fat, nullable } => {
+                let target = if *fat {
+                    jsast::member(elem_id.clone(), ptr::PTR)
+                } else {
+                    elem_id.clone()
+                };
+                let inc = jsast::expr_stmt(super::native_rc::native_rc_cell_inc_strong(target));
+                if *nullable {
+                    vec![jsast::if_(
+                        jsast::binary(jsast::BinOp::StrictNe, elem_id, jsast::null()),
+                        vec![inc],
+                    )]
+                } else {
+                    vec![inc]
+                }
+            }
+            FastVecCloneElem::NativeWeakDirect { fat, nullable } => {
+                let mut inner = Vec::new();
+                let c_id = if *fat {
+                    let (bc, cid) = self.temp(jsast::member(elem_id.clone(), ptr::PTR));
+                    inner.push(bc);
+                    cid
+                } else {
+                    elem_id.clone()
+                };
+                inner.push(jsast::if_(
+                    jsast::binary(
+                        jsast::BinOp::Gt,
+                        jsast::member(c_id.clone(), "$wc"),
+                        jsast::num(0),
+                    ),
+                    vec![jsast::expr_stmt(super::native_rc::native_rc_cell_inc_weak(
+                        c_id,
+                    ))],
+                ));
+                if *nullable {
+                    vec![jsast::if_(
+                        jsast::binary(jsast::BinOp::StrictNe, elem_id, jsast::null()),
+                        inner,
+                    )]
+                } else {
+                    inner
+                }
+            }
         }
     }
 
@@ -2950,6 +3260,56 @@ impl JsCx<'_> {
             )],
             FastVecCloneElem::RcInnerDirect(meta) => {
                 self.emit_uncommitted_rc_inner_inc(meta, elem_id, Some(delta))
+            }
+            FastVecCloneElem::NativeRcDirect { fat, nullable } => {
+                let target = if *fat {
+                    jsast::member(elem_id.clone(), ptr::PTR)
+                } else {
+                    elem_id.clone()
+                };
+                let inc = jsast::expr_stmt(jsast::compound_assign(
+                    jsast::CompoundOp::Add,
+                    jsast::AssignTarget::member(target, "$rc"),
+                    delta,
+                ));
+                if *nullable {
+                    vec![jsast::if_(
+                        jsast::binary(jsast::BinOp::StrictNe, elem_id, jsast::null()),
+                        vec![inc],
+                    )]
+                } else {
+                    vec![inc]
+                }
+            }
+            FastVecCloneElem::NativeWeakDirect { fat, nullable } => {
+                let mut inner = Vec::new();
+                let c_id = if *fat {
+                    let (bc, cid) = self.temp(jsast::member(elem_id.clone(), ptr::PTR));
+                    inner.push(bc);
+                    cid
+                } else {
+                    elem_id.clone()
+                };
+                inner.push(jsast::if_(
+                    jsast::binary(
+                        jsast::BinOp::Gt,
+                        jsast::member(c_id.clone(), "$wc"),
+                        jsast::num(0),
+                    ),
+                    vec![jsast::expr_stmt(jsast::compound_assign(
+                        jsast::CompoundOp::Add,
+                        jsast::AssignTarget::member(c_id, "$wc"),
+                        delta,
+                    ))],
+                ));
+                if *nullable {
+                    vec![jsast::if_(
+                        jsast::binary(jsast::BinOp::StrictNe, elem_id, jsast::null()),
+                        inner,
+                    )]
+                } else {
+                    inner
+                }
             }
         }
     }
@@ -3663,7 +4023,9 @@ impl JsCx<'_> {
             }
             FastVecCloneElem::RcCountedDirect
             | FastVecCloneElem::OptionRcCountedDirect
-            | FastVecCloneElem::RcInnerDirect(_) => {
+            | FastVecCloneElem::RcInnerDirect(_)
+            | FastVecCloneElem::NativeRcDirect { .. }
+            | FastVecCloneElem::NativeWeakDirect { .. } => {
                 let packed = match info.storage {
                     NativeVecStorage::JsArray { packed, .. } => packed,
                     NativeVecStorage::Zst
@@ -3775,10 +4137,54 @@ impl JsCx<'_> {
                 DirectRcCommitStatus::Uncommitted => {}
             }
         }
+        // Direct `NativeRc` / `NativeWeak` (and `NullNiche Option<...>`): increment `$rc` / `$wc`
+        // inline without falling into `RcInnerDirect`'s `RcInner` slot increment.
+        if self.heap().native_rc_enabled() {
+            if let Some(kind) = self.classify_direct_native_rc_clone(info.elem_ty, false) {
+                return Some(kind);
+            }
+            if let Some(payload_ty) = self.null_niche_option_payload_ty(info.elem_ty) {
+                if let Some(kind) = self.classify_direct_native_rc_clone(payload_ty, true) {
+                    return Some(kind);
+                }
+            }
+        }
         // Uncommitted direct `Rc<T, Global>` / `Arc<T, Global>` (or `NullNiche Option<...>`):
         // e.g. `Weak<T>` declined `rc_cell`, `native-repr=off`, or incremental ThinLTO.
         self.direct_global_rc_elem_meta(info.elem_ty)
             .map(FastVecCloneElem::RcInnerDirect)
+    }
+
+    fn classify_direct_native_rc_clone(
+        &self,
+        ty: TypeId,
+        nullable: bool,
+    ) -> Option<FastVecCloneElem> {
+        use super::native_rc::{classify_native_rc_pointee, is_rc_cell_committed};
+        if self.table.is_indirect(ty) {
+            return None;
+        }
+        if self.heap().is_native_weak_ty(self.table, ty) {
+            let pt = self.heap().native_rc_or_weak_pointee(self.table, ty)?;
+            let pointee =
+                classify_native_rc_pointee(self.table, self.interns, self.utf16_str_enabled(), pt)?;
+            return Some(FastVecCloneElem::NativeWeakDirect {
+                fat: pointee.is_fat(),
+                nullable,
+            });
+        }
+        if self.heap().is_native_rc_ty(self.table, ty)
+            && !is_rc_cell_committed(self.table, self.plans, ty)
+        {
+            let pt = self.heap().native_rc_or_weak_pointee(self.table, ty)?;
+            let pointee =
+                classify_native_rc_pointee(self.table, self.interns, self.utf16_str_enabled(), pt)?;
+            return Some(FastVecCloneElem::NativeRcDirect {
+                fat: pointee.is_fat(),
+                nullable,
+            });
+        }
+        None
     }
 
     /// Walks `RcInner<T>` / `ArcInner<T>`'s offset-0 `strong` field through single-non-ZST-field
@@ -3859,6 +4265,9 @@ impl JsCx<'_> {
             RepresentationCandidate::Rc | RepresentationCandidate::Arc => (elem_ty, false),
             _ => (self.null_niche_option_payload_ty(elem_ty)?, true),
         };
+        if self.heap().is_native_rc_ty(table, rc_ty) {
+            return None;
+        }
         let rc_desc = table.get(rc_ty)?;
         let is_arc = match rc_desc.candidate() {
             RepresentationCandidate::Rc => false,
@@ -5385,6 +5794,20 @@ impl JsCx<'_> {
                     let v = self.expr_of(*v_v)?;
                     Ok(Some(Lowered::value(jsast::member(v, "buf"))))
                 }
+                StandardOperation::NativeVecAsPtr | StandardOperation::NativeVecAsMutPtr => {
+                    let v = self.expr_of(*v_v)?;
+                    Ok(Some(Lowered::value(ptr::slot(
+                        jsast::member(v, "buf"),
+                        jsast::num(0),
+                    ))))
+                }
+                StandardOperation::NativeVecCapacity => {
+                    let v = self.expr_of(*v_v)?;
+                    Ok(Some(Lowered::value(jsast::member(
+                        jsast::member(v, "buf"),
+                        "length",
+                    ))))
+                }
                 _ => Err(super::super::decline(
                     crate::jir::decline::OpClass::Call,
                     "forbidden capacity/raw/mut-slice op on Utf16Str Vec<u16>",
@@ -6253,6 +6676,19 @@ impl JsCx<'_> {
                 };
                 Ok(Some(Lowered::value(res)))
             }
+            StandardOperation::VecCapacity => {
+                let [v_v] = args else {
+                    return Ok(None);
+                };
+                if !is_u16_vec_ref(*v_v)? {
+                    return Ok(None);
+                }
+                let v = self.expr_of(*v_v)?;
+                Ok(Some(Lowered::value(jsast::member(
+                    jsast::member(v, "buf"),
+                    "length",
+                ))))
+            }
             StandardOperation::VecShrinkToFit => {
                 let [v_v] = args else {
                     return Ok(None);
@@ -6599,6 +7035,10 @@ enum FastVecCloneElem {
     /// Uncommitted direct `Rc<T, Global>` / `Arc<T, Global>` (or `NullNiche Option<...>`):
     /// increments `e.$b[e.$o].<strong_path>` with exact Rust overflow abort.
     RcInnerDirect(UncommittedRcCloneMeta),
+    /// Direct `NativeRc` (`{ $rc, $wc, $v }` or `{ $p, $m }`) or `NullNiche Option<NativeRc>`.
+    NativeRcDirect { fat: bool, nullable: bool },
+    /// Direct `NativeWeak` (`{ $rc, $wc, $v }` or `{ $p, $m }`) or `NullNiche Option<NativeWeak>`.
+    NativeWeakDirect { fat: bool, nullable: bool },
 }
 
 #[cfg(test)]
@@ -6634,6 +7074,7 @@ mod v6_2d_tests {
             peeled: id,
             byte_element: false,
             shape: mires_object::jir::types::JsShape::Plain,
+            is_freeze: false,
         };
 
         let table: &mut TypeTable = &mut interns.types;
@@ -6833,6 +7274,7 @@ mod v6_2d_tests {
             peeled: id,
             byte_element: false,
             shape: mires_object::jir::types::JsShape::Plain,
+            is_freeze: false,
         };
 
         let elem_def = DefinitionId {
@@ -7023,6 +7465,7 @@ mod v6_2d_tests {
             peeled: id,
             byte_element: false,
             shape: mires_object::jir::types::JsShape::Plain,
+            is_freeze: false,
         };
 
         let elem_def = DefinitionId {
@@ -7687,6 +8130,7 @@ function check(T, clone, extend, cutoff) {
             peeled: id,
             byte_element: false,
             shape: mires_object::jir::types::JsShape::Plain,
+            is_freeze: false,
         };
         interns.types.insert(TypeDescriptor {
             id: elem_ty,
@@ -7864,6 +8308,7 @@ function check(T, clone, extend, cutoff) {
                 peeled: id,
                 byte_element: false,
                 shape: mires_object::jir::types::JsShape::Plain,
+                is_freeze: false,
             };
             let table = &mut interns.types;
             table.insert(TypeDescriptor {
@@ -8560,6 +9005,7 @@ assert.strictEqual(v7.buf.length, 1);
                     crosses_transparent_union: false,
                     byte_element: false,
                     shape,
+                    is_freeze: false,
                 },
             }
         };
