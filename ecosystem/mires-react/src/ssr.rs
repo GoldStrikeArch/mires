@@ -239,11 +239,37 @@ fn join_html_vec<T: mires::HostValue + Copy>(vec: Vec<T>) -> SsrHtml {
     SsrHtml(js_arr_join(mires::vec_into_js_array(vec), ""))
 }
 
+#[cfg(all(not(mires), test))]
+std::thread_local! {
+    static TEST_SSR_STATIC_FRAGMENTS: core::cell::RefCell<Vec<String>> =
+        const { core::cell::RefCell::new(Vec::new()) };
+}
+
+#[cfg(all(not(mires), test))]
+pub(crate) fn take_test_ssr_static_fragments() -> Vec<String> {
+    TEST_SSR_STATIC_FRAGMENTS.with(|log| core::mem::take(&mut *log.borrow_mut()))
+}
+
+#[cfg(all(not(mires), test))]
+pub(crate) fn last_test_ssr_static_fragment() -> Option<String> {
+    TEST_SSR_STATIC_FRAGMENTS.with(|log| log.borrow().last().cloned())
+}
+
 /// Wraps a compile-time static HTML literal fragment as [`SsrHtml`].
 #[inline(always)]
 #[must_use]
 pub fn ssr_html_from_str(static_html: &str) -> SsrHtml {
-    SsrHtml(JsValue::erase(static_html))
+    #[cfg(all(not(mires), test))]
+    {
+        TEST_SSR_STATIC_FRAGMENTS.with(|log| {
+            log.borrow_mut().push(String::from(static_html));
+        });
+        SsrHtml(HostHandle::__host_stub(0).as_value())
+    }
+    #[cfg(not(all(not(mires), test)))]
+    {
+        SsrHtml(JsValue::erase(static_html))
+    }
 }
 
 /// Concatenates two [`SsrHtml`] fragments via pure JS `+` (`mires.host.add`).

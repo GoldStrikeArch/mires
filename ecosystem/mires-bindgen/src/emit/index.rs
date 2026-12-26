@@ -13,7 +13,7 @@ use super::deps::{collect_scope_dependencies, collect_type_deps};
 use super::ident::{
     class_rust_ident, is_js_ident, is_reserved_rust_crate_mod, qualify_js_name,
     sanitize_generic_param_ident, sanitize_snake_ident, sanitize_type_ident,
-    sanitize_type_params_with_renames, strip_raw_prefix,
+    sanitize_type_params_with_renames, strip_keyword_escape,
 };
 use super::react::is_react_class_component;
 use super::render::{EmitContext, EmitSink};
@@ -842,6 +842,9 @@ impl IndexedProgram {
             candidate
         };
 
+        // Pass 2a: register all type declarations (`class`, `interface`, `type`, `enum`) before
+        // namespaces so declaration-merged `interface foo` + `namespace foo` always give the type
+        // `foo` and cleanly disambiguate the namespace to `foo_ns` regardless of declaration order.
         for decl in &scope.decls {
             match decl {
                 ScopedDecl::Class(cls) => {
@@ -922,46 +925,50 @@ impl IndexedProgram {
                     };
                     self.insert_symbol(scope_id, e.name.clone(), entry);
                 }
-                ScopedDecl::Namespace(ns) => {
-                    let mut rust_mod = sanitize_snake_ident(&ns.name.replace('.', "_"));
-                    if used_rust_names.contains(&rust_mod)
+                ScopedDecl::Namespace(_) | ScopedDecl::Function(_) | ScopedDecl::Const(_) => {}
+            }
+        }
+
+        // Pass 2b: register namespaces after types so same-named modules never steal type names.
+        for decl in &scope.decls {
+            if let ScopedDecl::Namespace(ns) = decl {
+                let mut rust_mod = sanitize_snake_ident(&ns.name.replace('.', "_"));
+                if used_rust_names.contains(&rust_mod)
+                    || reserved_builders.contains(&rust_mod)
+                    || is_reserved_rust_crate_mod(&rust_mod)
+                {
+                    let base = strip_keyword_escape(&rust_mod).to_owned();
+                    rust_mod = format!("{base}_ns");
+                    let mut n = 2usize;
+                    while used_rust_names.contains(&rust_mod)
                         || reserved_builders.contains(&rust_mod)
                         || is_reserved_rust_crate_mod(&rust_mod)
                     {
-                        let base = strip_raw_prefix(&rust_mod).to_owned();
-                        rust_mod = format!("{base}_ns");
-                        let mut n = 2usize;
-                        while used_rust_names.contains(&rust_mod)
-                            || reserved_builders.contains(&rust_mod)
-                            || is_reserved_rust_crate_mod(&rust_mod)
-                        {
-                            rust_mod = format!("{base}_ns_{n}");
-                            n += 1;
-                        }
+                        rust_mod = format!("{base}_ns_{n}");
+                        n += 1;
                     }
-                    used_rust_names.insert(rust_mod.clone());
-                    let ns_key = scope_id.child_ns_key(&ns.name);
-                    let mut rust_path = match scope_id {
-                        ScopeId::Root => Vec::new(),
-                        ScopeId::Namespace(parent) => {
-                            self.ns_rust_paths.get(parent).cloned().unwrap_or_default()
-                        }
-                    };
-                    rust_path.push(rust_mod.clone());
-                    self.ns_mod_names.insert(ns_key.clone(), rust_mod.clone());
-                    self.ns_rust_paths.insert(ns_key.clone(), rust_path);
-                    // Only insert into `symbols` if no class/interface/type with the same TS name
-                    // already exists (declaration merging like `class JSZip` + `namespace JSZip`).
-                    if self.lookup_symbol(scope_id, &ns.name).is_none() {
-                        let entry = SymbolEntry {
-                            rust_name: rust_mod,
-                            shape: SymbolShape::Namespace,
-                        };
-                        self.insert_symbol(scope_id, ns.name.clone(), entry);
-                    }
-                    self.register_scope_symbols(&ns.scope, ScopeId::Namespace(&ns_key));
                 }
-                ScopedDecl::Function(_) | ScopedDecl::Const(_) => {}
+                used_rust_names.insert(rust_mod.clone());
+                let ns_key = scope_id.child_ns_key(&ns.name);
+                let mut rust_path = match scope_id {
+                    ScopeId::Root => Vec::new(),
+                    ScopeId::Namespace(parent) => {
+                        self.ns_rust_paths.get(parent).cloned().unwrap_or_default()
+                    }
+                };
+                rust_path.push(rust_mod.clone());
+                self.ns_mod_names.insert(ns_key.clone(), rust_mod.clone());
+                self.ns_rust_paths.insert(ns_key.clone(), rust_path);
+                // Only insert into `symbols` if no class/interface/type with the same TS name
+                // already exists (declaration merging like `class JSZip` + `namespace JSZip`).
+                if self.lookup_symbol(scope_id, &ns.name).is_none() {
+                    let entry = SymbolEntry {
+                        rust_name: rust_mod,
+                        shape: SymbolShape::Namespace,
+                    };
+                    self.insert_symbol(scope_id, ns.name.clone(), entry);
+                }
+                self.register_scope_symbols(&ns.scope, ScopeId::Namespace(&ns_key));
             }
         }
     }

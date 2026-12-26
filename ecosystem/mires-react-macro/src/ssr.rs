@@ -7,7 +7,7 @@
 //! probe so `Context` / `JsContext` handles push SSR context values before evaluating `body` while
 //! unrelated user `.provider(a, b)` methods run unchanged).
 
-use proc_macro2::TokenStream;
+use proc_macro2::{Span, TokenStream};
 use quote::{format_ident, quote, quote_spanned};
 use syn::{Block, Expr, Ident, ItemFn, Stmt, Type};
 
@@ -1076,6 +1076,27 @@ fn emit_child_into_parts(child: &RsxChild, parts: &mut SsrParts) {
     }
 }
 
+fn wrap_ssr_lit_children_probe(
+    builder_expr: TokenStream,
+    lit: &syn::LitStr,
+    tail: TokenStream,
+) -> TokenStream {
+    let escaped = escape_html_static(&lit.value());
+    let b_ident = Ident::new("__mires_b", Span::mixed_site());
+    let c_ident = Ident::new("__mires_c", Span::mixed_site());
+    let probe_call = quote_spanned! { lit.span() => #b_ident.__mires_lit_children_probe() };
+    let conv_call = quote_spanned! { lit.span() => .into_ssr_lit_child(#lit, #escaped) };
+    let set_call = quote_spanned! { lit.span() => #b_ident.__mires_lit_children(#c_ident) };
+    quote! {
+        match #builder_expr {
+            #b_ident => {
+                let #c_ident = #probe_call #conv_call;
+                #set_call #tail
+            }
+        }
+    }
+}
+
 fn expand_component_ssr(comp: &ComponentElement) -> TokenStream {
     if comp.attrs.iter().any(|a| {
         matches!(
@@ -1087,51 +1108,58 @@ fn expand_component_ssr(comp: &ComponentElement) -> TokenStream {
     }
     let path = &comp.path;
     let turbofish = comp.turbofish.as_ref();
-    let prop_calls: Vec<TokenStream> = comp
-        .attrs
-        .iter()
-        .map(|attr| match attr {
+    let mut builder_expr = quote! { #path::__mires_props_builder #turbofish() };
+    for attr in &comp.attrs {
+        match attr {
             ComponentAttr::Prop(prop) => {
                 let ident = &prop.ident;
                 match &prop.value {
                     AttrValue::Lit(lit) => {
                         let raw = strip_raw_ident(ident);
-                        let lit_setter = format_ident!("__mires_lit_{raw}", span = ident.span());
-                        quote_spanned! { lit.span() => .#lit_setter(#lit) }
+                        if raw == "children" {
+                            builder_expr =
+                                wrap_ssr_lit_children_probe(builder_expr, lit, quote! {});
+                        } else {
+                            let lit_setter =
+                                format_ident!("__mires_lit_{raw}", span = ident.span());
+                            let call = quote_spanned! { lit.span() => .#lit_setter(#lit) };
+                            builder_expr = quote! { #builder_expr #call };
+                        }
                     }
                     AttrValue::Expr(expr) => {
                         let mut rewritten = expr.clone();
                         rewrite_expr_for_ssr(&mut rewritten);
-                        quote! { .#ident(#rewritten) }
+                        builder_expr = quote! { #builder_expr .#ident(#rewritten) };
                     }
-                    AttrValue::BoolTrue(span) => quote_spanned! { *span => .#ident(true) },
+                    AttrValue::BoolTrue(span) => {
+                        let call = quote_spanned! { *span => .#ident(true) };
+                        builder_expr = quote! { #builder_expr #call };
+                    }
                 }
             }
             ComponentAttr::Spread(_) | ComponentAttr::DataOrAria { .. } => {
                 unreachable!("component spread and data/aria attrs bail out above")
             }
-        })
-        .collect();
+        }
+    }
 
-    let children_call = match comp.children.as_slice() {
-        [] => quote! {},
+    let built_props = match comp.children.as_slice() {
+        [] => quote! { #builder_expr .build() },
         [RsxChild::Text(lit)] => {
-            let escaped = escape_html_static(&lit.value());
-            quote_spanned! { lit.span() => .__mires_lit_children_ssr(#lit, #escaped) }
+            wrap_ssr_lit_children_probe(builder_expr, lit, quote! { .build() })
         }
         children => {
             let html = expand_ssr_children(children);
-            quote! { .children(::mires_react::__private::ssr_html_node(#html)) }
+            quote! {
+                #builder_expr
+                    .children(::mires_react::__private::ssr_html_node(#html))
+                    .build()
+            }
         }
     };
 
     quote! {
-        #path::__mires_ssr_render(
-            #path::__mires_props_builder #turbofish()
-                #(#prop_calls)*
-                #children_call
-                .build()
-        )
+        #path::__mires_ssr_render(#built_props)
     }
 }
 

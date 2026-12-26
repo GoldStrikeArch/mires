@@ -3008,3 +3008,201 @@ fn publish_mixed_rsc_barrel_preserves_client_boundary_and_npm_verification() {
         );
     }
 }
+
+#[test]
+fn publish_use_client_never_tags_shared_or_shared_react_chunks() {
+    let dir = crate::util::TempDirGuard::create_unique(
+        &env::temp_dir(),
+        "cargo-mires-shared-react-no-use-client",
+    )
+    .unwrap();
+    let root = dir.path();
+    let deps = root.join("deps");
+    let out_dir = root.join("dist");
+    fs::create_dir_all(&deps).unwrap();
+
+    let primary_js = concat!(
+        "import { shared_pure } from \"./shared.mjs\";\n",
+        "export function computeTax(x) { return shared_pure(x); }\n",
+        "export { Counter } from \"./app.client.mjs\";\n",
+    );
+    let shared_js = "export function shared_pure(x) { return x * 10; }\n";
+    let shared_react_js = concat!(
+        "import { useState } from \"react\";\n",
+        "import { jsx } from \"react/jsx-runtime\";\n",
+        "import { shared_pure } from \"./shared.mjs\";\n",
+        "export function Counter(step) { return jsx(\"div\", { n: useState(shared_pure(step)) }); }\n",
+        "//# sourceMappingURL=shared.react.mjs.map\n",
+    );
+    let client_js = concat!(
+        "\"use client\";\n",
+        "import { Counter } from \"./shared.react.mjs\";\n",
+        "export { Counter };\n",
+        "//# sourceMappingURL=app.client.mjs.map\n",
+    );
+    let modal_js = concat!(
+        "import { jsx } from \"react/jsx-runtime\";\n",
+        "export function Modal() { return jsx(\"dialog\", {}); }\n",
+        "//# sourceMappingURL=modal.mjs.map\n",
+    );
+    let ssr_js = concat!(
+        "import { renderToString } from \"react-dom/server\";\n",
+        "import { Counter } from \"./shared.react.mjs\";\n",
+        "export function renderSsr(step) { return renderToString(Counter(step)); }\n",
+    );
+
+    let raw_artifact = deps.join("app-5555");
+    let uplifted = root.join("app.wasm");
+    fs::write(&raw_artifact, primary_js).unwrap();
+    fs::write(&uplifted, primary_js).unwrap();
+    fs::write(deps.join("shared.mjs"), shared_js).unwrap();
+    fs::write(deps.join("shared.react.mjs"), shared_react_js).unwrap();
+    fs::write(
+        deps.join("shared.react.mjs.map"),
+        r#"{"version":3,"file":"shared.react.mjs","sources":["src/lib.rs"],"mappings":"AAAA;AACA"}"#,
+    )
+    .unwrap();
+    fs::write(deps.join("app.client.mjs"), client_js).unwrap();
+    fs::write(
+        deps.join("app.client.mjs.map"),
+        r#"{"version":3,"file":"app.client.mjs","sources":["src/lib.rs"],"mappings":";AAAA;AACA"}"#,
+    )
+    .unwrap();
+    fs::write(deps.join("modal.mjs"), modal_js).unwrap();
+    fs::write(
+        deps.join("modal.mjs.map"),
+        r#"{"version":3,"file":"modal.mjs","sources":["src/modal.rs"],"mappings":"AAAA"}"#,
+    )
+    .unwrap();
+    fs::write(deps.join("ssr.mjs"), ssr_js).unwrap();
+
+    let mut primary_art = test_artifact(ArtifactKind::Program, primary_js.len() as u64, zero_sha());
+    primary_art.imports = BTreeMap::from([
+        ("./shared.mjs".to_owned(), Some("shared.mjs".to_owned())),
+        (
+            "./app.client.mjs".to_owned(),
+            Some("app.client.mjs".to_owned()),
+        ),
+    ]);
+    let shared_art = test_artifact(ArtifactKind::Program, shared_js.len() as u64, zero_sha());
+    let mut shared_react_art = test_artifact(
+        ArtifactKind::Program,
+        shared_react_js.len() as u64,
+        zero_sha(),
+    );
+    shared_react_art.source_map = Some("shared.react.mjs.map".to_owned());
+    shared_react_art.imports = BTreeMap::from([
+        ("react".to_owned(), None),
+        ("react/jsx-runtime".to_owned(), None),
+        ("./shared.mjs".to_owned(), Some("shared.mjs".to_owned())),
+    ]);
+    let mut client_art = test_artifact(ArtifactKind::Program, client_js.len() as u64, zero_sha());
+    client_art.source_map = Some("app.client.mjs.map".to_owned());
+    client_art.imports = BTreeMap::from([(
+        "./shared.react.mjs".to_owned(),
+        Some("shared.react.mjs".to_owned()),
+    )]);
+    let mut modal_art = test_artifact(ArtifactKind::Program, modal_js.len() as u64, zero_sha());
+    modal_art.source_map = Some("modal.mjs.map".to_owned());
+    modal_art.imports = BTreeMap::from([("react/jsx-runtime".to_owned(), None)]);
+    let mut ssr_art = test_artifact(ArtifactKind::Program, ssr_js.len() as u64, zero_sha());
+    ssr_art.imports = BTreeMap::from([
+        ("react-dom/server".to_owned(), None),
+        (
+            "./shared.react.mjs".to_owned(),
+            Some("shared.react.mjs".to_owned()),
+        ),
+    ]);
+
+    let manifest = test_manifest(
+        BTreeMap::from([
+            (
+                "shared".to_owned(),
+                test_entry(EntryKind::Shared, "shared.mjs"),
+            ),
+            (
+                "shared.react".to_owned(),
+                test_entry(EntryKind::Shared, "shared.react.mjs"),
+            ),
+            (
+                "app.client".to_owned(),
+                test_entry(EntryKind::Shared, "app.client.mjs"),
+            ),
+            (
+                "modal".to_owned(),
+                test_entry(EntryKind::Entry, "modal.mjs"),
+            ),
+            ("ssr".to_owned(), test_entry(EntryKind::Entry, "ssr.mjs")),
+        ]),
+        BTreeMap::from([
+            ("app-5555".to_owned(), primary_art),
+            ("shared.mjs".to_owned(), shared_art),
+            ("shared.react.mjs".to_owned(), shared_react_art),
+            (
+                "shared.react.mjs.map".to_owned(),
+                test_artifact(ArtifactKind::SourceMap, 64, zero_sha()),
+            ),
+            ("app.client.mjs".to_owned(), client_art),
+            (
+                "app.client.mjs.map".to_owned(),
+                test_artifact(ArtifactKind::SourceMap, 64, zero_sha()),
+            ),
+            ("modal.mjs".to_owned(), modal_art),
+            (
+                "modal.mjs.map".to_owned(),
+                test_artifact(ArtifactKind::SourceMap, 64, zero_sha()),
+            ),
+            ("ssr.mjs".to_owned(), ssr_art),
+        ]),
+    );
+    fs::write(
+        deps.join("app-5555.artifacts.json"),
+        serde_json::to_vec_pretty(&manifest).unwrap(),
+    )
+    .unwrap();
+
+    let mut ctx = sample_context(out_dir.clone());
+    ctx.workspace_root = root.to_path_buf();
+    ctx.config.use_client = true;
+    ctx.config.source_map = true;
+    ctx.config.dts = false;
+    let toolchain = sample_toolchain("dylib-1", "mires-link-1");
+
+    publish_artifacts(&ctx, &toolchain, &uplifted, Some(&raw_artifact)).unwrap();
+
+    // `shared.mjs` and `shared.react.mjs` MUST stay free of `"use client";` (and unshifted map).
+    let emitted_shared = fs::read_to_string(out_dir.join("shared.mjs")).unwrap();
+    assert!(
+        !emitted_shared.contains("use client"),
+        "shared.mjs must never get use client:\n{emitted_shared}"
+    );
+    let emitted_shared_react = fs::read_to_string(out_dir.join("shared.react.mjs")).unwrap();
+    assert!(
+        !emitted_shared_react.contains("use client"),
+        "shared.react.mjs must never get use client (SSR imports it directly):\n{emitted_shared_react}"
+    );
+    let shared_react_map: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(out_dir.join("shared.react.mjs.map")).unwrap())
+            .unwrap();
+    assert_eq!(shared_react_map["mappings"], "AAAA;AACA");
+
+    // `<crate>.client.mjs` keeps its single `"use client";\n` from `mires-link` intact.
+    let emitted_client = fs::read_to_string(out_dir.join("app.client.mjs")).unwrap();
+    assert!(emitted_client.starts_with("\"use client\";\n"));
+    assert_eq!(emitted_client.matches("\"use client\"").count(), 1);
+    let client_map: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(out_dir.join("app.client.mjs.map")).unwrap())
+            .unwrap();
+    assert_eq!(client_map["mappings"], ";AAAA;AACA");
+
+    // Manual React `EntryKind::Entry` chunk gets `"use client";\n` + shifted source map.
+    let emitted_modal = fs::read_to_string(out_dir.join("modal.mjs")).unwrap();
+    assert!(emitted_modal.starts_with("\"use client\";\n"));
+    let modal_map: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(out_dir.join("modal.mjs.map")).unwrap()).unwrap();
+    assert_eq!(modal_map["mappings"], ";AAAA");
+
+    // `ssr.mjs` stays server-only with no `"use client";`.
+    let emitted_ssr = fs::read_to_string(out_dir.join("ssr.mjs")).unwrap();
+    assert!(!emitted_ssr.contains("use client"));
+}

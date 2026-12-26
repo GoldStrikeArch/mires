@@ -226,30 +226,230 @@ pub(super) fn has_toml_table(content: &str, expected: &[&str]) -> bool {
     TomlDoc::parse(content).is_ok_and(|doc| doc.has_table(expected))
 }
 
+/// How a crate directory relative to an enclosing Cargo `[workspace]` relates to that workspace.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum WorkspaceRelation {
+    /// Excluded by `[workspace].exclude` (exact match, glob match, or descendant of an excluded
+    /// directory).
+    Excluded,
+    /// Explicitly included by `[workspace].members` (exact match or Cargo glob match) and not
+    /// excluded.
+    Member,
+    /// Under an enclosing `[workspace]` that neither excludes this path nor matches it in
+    /// `[workspace].members`.
+    NotInMembers,
+}
+
+/// Classifies how `rel_posix` (a POSIX path relative to an enclosing workspace root) relates to
+/// `[workspace].exclude` and `[workspace].members` in `workspace_toml`.
+pub(super) fn workspace_relation_for_rel_path(
+    workspace_toml: &str,
+    rel_posix: &str,
+) -> WorkspaceRelation {
+    let Ok(doc) = TomlDoc::parse(workspace_toml) else {
+        return WorkspaceRelation::NotInMembers;
+    };
+    let Some(path_segs) = normalized_posix_segments(rel_posix) else {
+        return WorkspaceRelation::NotInMembers;
+    };
+    if matches_workspace_exclude(&doc, &path_segs) {
+        return WorkspaceRelation::Excluded;
+    }
+    if matches_workspace_members(&doc, &path_segs) {
+        return WorkspaceRelation::Member;
+    }
+    WorkspaceRelation::NotInMembers
+}
+
 /// Returns `true` if `[workspace]` in `workspace_toml` excludes `rel_posix` (a POSIX path
 /// relative to the workspace root).
 pub(super) fn workspace_excludes_rel_path(workspace_toml: &str, rel_posix: &str) -> bool {
     let Ok(doc) = TomlDoc::parse(workspace_toml) else {
         return false;
     };
+    let Some(path_segs) = normalized_posix_segments(rel_posix) else {
+        return false;
+    };
+    matches_workspace_exclude(&doc, &path_segs)
+}
+
+fn matches_workspace_exclude(doc: &TomlDoc, path_segs: &[String]) -> bool {
+    if path_segs.is_empty() {
+        return false;
+    }
     let Some(TomlValue::Array(arr)) = doc.get_value(&["workspace", "exclude"]).map(|e| &e.value)
     else {
         return false;
     };
-
-    let rel_norm = rel_posix.trim_start_matches("./").trim_end_matches('/');
     arr.elements.iter().any(|elem| {
         let ArrayElementKind::String(pat) = &elem.value else {
             return false;
         };
-        let pat_norm = pat.trim_start_matches("./").trim_end_matches('/');
-        if let Some(prefix) = pat_norm.strip_suffix("/*") {
-            !prefix.is_empty() && rel_norm.starts_with(&format!("{prefix}/"))
-        } else {
-            !pat_norm.is_empty()
-                && (rel_norm == pat_norm || rel_norm.starts_with(&format!("{pat_norm}/")))
+        let Some(pat_segs) = normalized_posix_segments(pat) else {
+            return false;
+        };
+        if pat_segs.is_empty() {
+            return false;
         }
+        // Cargo excludes both the matched path itself and any nested directory beneath it.
+        (1..=path_segs.len())
+            .any(|prefix_len| glob_path_matches(&pat_segs, &path_segs[..prefix_len]))
     })
+}
+
+fn matches_workspace_members(doc: &TomlDoc, path_segs: &[String]) -> bool {
+    let Some(TomlValue::Array(arr)) = doc.get_value(&["workspace", "members"]).map(|e| &e.value)
+    else {
+        return false;
+    };
+    arr.elements.iter().any(|elem| {
+        let ArrayElementKind::String(pat) = &elem.value else {
+            return false;
+        };
+        let Some(pat_segs) = normalized_posix_segments(pat) else {
+            return false;
+        };
+        glob_path_matches(&pat_segs, path_segs)
+    })
+}
+
+fn normalized_posix_segments(raw: &str) -> Option<Vec<String>> {
+    let mut segs = Vec::new();
+    for seg in raw.replace('\\', "/").split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => return None,
+            other => segs.push(other.to_owned()),
+        }
+    }
+    Some(segs)
+}
+
+fn glob_path_matches(pat_segs: &[String], path_segs: &[String]) -> bool {
+    let mut prev = vec![false; path_segs.len() + 1];
+    prev[0] = true;
+    let mut next = vec![false; path_segs.len() + 1];
+    for pat_seg in pat_segs {
+        next.fill(false);
+        if pat_seg == "**" {
+            for j in 0..=path_segs.len() {
+                next[j] = prev[j] || (j > 0 && next[j - 1]);
+            }
+        } else {
+            for j in 1..=path_segs.len() {
+                if prev[j - 1] && glob_segment_matches(pat_seg, &path_segs[j - 1]) {
+                    next[j] = true;
+                }
+            }
+        }
+        std::mem::swap(&mut prev, &mut next);
+    }
+    prev[path_segs.len()]
+}
+
+enum GlobAtom {
+    Wildcard,
+    AnyChar,
+    Literal(char),
+    CharClass {
+        negated: bool,
+        ranges: Vec<(char, char)>,
+    },
+}
+
+fn parse_glob_segment_atoms(pat: &str) -> Vec<GlobAtom> {
+    let chars: Vec<char> = pat.chars().collect();
+    let mut atoms = Vec::with_capacity(chars.len());
+    let mut i = 0usize;
+    while i < chars.len() {
+        match chars[i] {
+            '*' => {
+                if !matches!(atoms.last(), Some(GlobAtom::Wildcard)) {
+                    atoms.push(GlobAtom::Wildcard);
+                }
+                i += 1;
+            }
+            '?' => {
+                atoms.push(GlobAtom::AnyChar);
+                i += 1;
+            }
+            '[' => {
+                let mut j = i + 1;
+                let negated = j < chars.len() && matches!(chars[j], '!' | '^');
+                if negated {
+                    j += 1;
+                }
+                let class_start = j;
+                let mut ranges = Vec::new();
+                let mut closed = false;
+                while j < chars.len() {
+                    if chars[j] == ']' && j > class_start {
+                        closed = true;
+                        j += 1;
+                        break;
+                    }
+                    let start_ch = chars[j];
+                    if j + 2 < chars.len() && chars[j + 1] == '-' && chars[j + 2] != ']' {
+                        let end_ch = chars[j + 2];
+                        ranges.push((start_ch.min(end_ch), start_ch.max(end_ch)));
+                        j += 3;
+                    } else {
+                        ranges.push((start_ch, start_ch));
+                        j += 1;
+                    }
+                }
+                if closed {
+                    atoms.push(GlobAtom::CharClass { negated, ranges });
+                    i = j;
+                } else {
+                    atoms.push(GlobAtom::Literal('['));
+                    i += 1;
+                }
+            }
+            ch => {
+                atoms.push(GlobAtom::Literal(ch));
+                i += 1;
+            }
+        }
+    }
+    atoms
+}
+
+fn glob_segment_matches(pat: &str, text: &str) -> bool {
+    let atoms = parse_glob_segment_atoms(pat);
+    let chars: Vec<char> = text.chars().collect();
+    let mut prev = vec![false; chars.len() + 1];
+    prev[0] = true;
+    let mut next = vec![false; chars.len() + 1];
+    for atom in &atoms {
+        next.fill(false);
+        match atom {
+            GlobAtom::Wildcard => {
+                for j in 0..=chars.len() {
+                    next[j] = prev[j] || (j > 0 && next[j - 1]);
+                }
+            }
+            GlobAtom::AnyChar => {
+                next[1..].copy_from_slice(&prev[..chars.len()]);
+            }
+            GlobAtom::Literal(expected) => {
+                for j in 1..=chars.len() {
+                    next[j] = prev[j - 1] && chars[j - 1] == *expected;
+                }
+            }
+            GlobAtom::CharClass { negated, ranges } => {
+                for j in 1..=chars.len() {
+                    if prev[j - 1] {
+                        let ch = chars[j - 1];
+                        let in_set = ranges.iter().any(|&(lo, hi)| ch >= lo && ch <= hi);
+                        next[j] = if *negated { !in_set } else { in_set };
+                    }
+                }
+            }
+        }
+        std::mem::swap(&mut prev, &mut next);
+    }
+    prev[chars.len()]
 }
 
 fn upsert_toml_table_string_key(

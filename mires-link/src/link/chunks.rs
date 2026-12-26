@@ -89,17 +89,62 @@ pub(crate) struct RscClientSplit {
     pub(crate) reexports_default: bool,
 }
 
+/// Validated RSC client/server boundary mode for a [`LinkTarget::Split`] link.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) enum SplitRscMode {
+    /// `--rsc-split` is disabled: emit no automatic `"use client";` directives.
+    Off,
+    /// `--rsc-split` is active; primary stays plain (all Server/Universal or zero primary exports)
+    /// while manual `EntryKind::Entry` client chunks receive `"use client";\n`.
+    ActivePlainPrimary,
+    /// `--rsc-split` is active; every primary export is `Client` so primary emits
+    /// `"use client";\n`, and manual `EntryKind::Entry` client chunks also receive `"use client";\n`.
+    ActiveClientPrimary,
+    /// `--rsc-split` is active; mixed primary exports split into a barrel + synthesized
+    /// `<crate>.client` boundary chunk, and manual `EntryKind::Entry` client chunks also receive
+    /// `"use client";\n`.
+    ActiveMixedBarrel(RscClientSplit),
+}
+
+impl SplitRscMode {
+    const fn is_active(&self) -> bool {
+        !matches!(self, Self::Off)
+    }
+
+    const fn primary_use_client(&self) -> bool {
+        matches!(self, Self::ActiveClientPrimary)
+    }
+
+    const fn rsc_client(&self) -> Option<&RscClientSplit> {
+        match self {
+            Self::ActiveMixedBarrel(split) => Some(split),
+            Self::Off | Self::ActivePlainPrimary | Self::ActiveClientPrimary => None,
+        }
+    }
+}
+
+/// Outcome of classifying primary (un-chunked) exports under `--rsc-split`.
+enum PrimaryRscPlan {
+    NoClientDirective,
+    AllClient,
+    MixedSplit {
+        split: RscClientSplit,
+        client_entries: Vec<String>,
+    },
+}
+
 /// Validated output target for a link run: either a single bundle or an entry + split chunks.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) enum LinkTarget<'a> {
     Single {
         output: Option<&'a Path>,
+        use_client: bool,
     },
     Split {
         output: &'a Path,
         shared_name: String,
         chunks: BTreeMap<String, ChunkSpec>,
-        rsc_client: Option<RscClientSplit>,
+        rsc_mode: SplitRscMode,
     },
 }
 
@@ -116,6 +161,7 @@ pub(super) struct PlannedChunkBucket {
 
 pub(super) struct PlannedEntryBucket {
     roots: Vec<JsName>,
+    use_client: bool,
     bucket: PlannedChunkBucket,
 }
 
@@ -233,7 +279,10 @@ impl<'a> ResolvedLinkConfig<'a> {
             }
             return Some(Self {
                 opts: effective,
-                target: LinkTarget::Single { output },
+                target: LinkTarget::Single {
+                    output,
+                    use_client: false,
+                },
             });
         }
 
@@ -324,26 +373,37 @@ impl<'a> ResolvedLinkConfig<'a> {
             }
         }
 
-        let mut rsc_client: Option<RscClientSplit> = None;
+        let mut split_rsc_mode = if rsc_split {
+            SplitRscMode::ActivePlainPrimary
+        } else {
+            SplitRscMode::Off
+        };
         if rsc_split {
             if let Some(out_path) = output {
-                if let Some((split, client_entries)) =
-                    plan_rsc_client_split(table, &chunks, crate_name, out_path)
-                {
-                    let marker_name =
-                        alloc_internal_rsc_chunk_name(esm.shared_chunk(), &unique_chunks);
-                    let first_entry = client_entries
-                        .first()
-                        .expect("invariant: mixed RSC split has at least one client entry")
-                        .clone();
-                    unique_chunks.push((marker_name, first_entry));
-                    chunks.insert(
-                        split.chunk_label.clone(),
-                        ChunkSpec {
-                            entries: client_entries,
-                        },
-                    );
-                    rsc_client = Some(split);
+                match plan_rsc_client_split(table, &chunks, crate_name, out_path) {
+                    PrimaryRscPlan::NoClientDirective => {}
+                    PrimaryRscPlan::AllClient => {
+                        split_rsc_mode = SplitRscMode::ActiveClientPrimary;
+                    }
+                    PrimaryRscPlan::MixedSplit {
+                        split,
+                        client_entries,
+                    } => {
+                        let marker_name =
+                            alloc_internal_rsc_chunk_name(esm.shared_chunk(), &unique_chunks);
+                        let first_entry = client_entries
+                            .first()
+                            .expect("invariant: mixed RSC split has at least one client entry")
+                            .clone();
+                        unique_chunks.push((marker_name, first_entry));
+                        chunks.insert(
+                            split.chunk_label.clone(),
+                            ChunkSpec {
+                                entries: client_entries,
+                            },
+                        );
+                        split_rsc_mode = SplitRscMode::ActiveMixedBarrel(split);
+                    }
                 }
             }
         }
@@ -356,7 +416,10 @@ impl<'a> ResolvedLinkConfig<'a> {
         if chunks.is_empty() {
             return Some(Self {
                 opts: effective,
-                target: LinkTarget::Single { output },
+                target: LinkTarget::Single {
+                    output,
+                    use_client: split_rsc_mode.primary_use_client(),
+                },
             });
         }
 
@@ -395,7 +458,7 @@ impl<'a> ResolvedLinkConfig<'a> {
                 output,
                 shared_name,
                 chunks,
-                rsc_client,
+                rsc_mode: split_rsc_mode,
             },
         })
     }
@@ -558,6 +621,7 @@ struct RscChunkIsolation<'a> {
     has_universal: bool,
     universal_reachable: HashSet<&'a str>,
     non_client_reachable: HashSet<&'a str>,
+    client_entry_chunks: BTreeSet<ChunkId>,
 }
 
 impl<'a> RscChunkIsolation<'a> {
@@ -566,18 +630,21 @@ impl<'a> RscChunkIsolation<'a> {
         partition: &ChunkPartition<'a>,
         primary_id: ChunkId,
         rsc_client_id: Option<ChunkId>,
+        rsc_split: bool,
         extra_roots: &BTreeSet<&str>,
     ) -> Self {
         let react_client_tainted = collect_react_client_tainted(table);
         let mut has_universal = false;
         let mut universal_reachable: HashSet<&'a str> = HashSet::new();
         let mut non_client_reachable: HashSet<&'a str> = HashSet::new();
-        if rsc_client_id.is_none() && react_client_tainted.is_empty() {
+        let mut client_entry_chunks: BTreeSet<ChunkId> = BTreeSet::new();
+        if !rsc_split && rsc_client_id.is_none() && react_client_tainted.is_empty() {
             return Self {
                 react_client_tainted,
                 has_universal,
                 universal_reachable,
                 non_client_reachable,
+                client_entry_chunks,
             };
         }
 
@@ -638,7 +705,11 @@ impl<'a> RscChunkIsolation<'a> {
                     RscExportKind::Server => {
                         insert_table_keys(table, &entry.plan.reachable, &mut non_client_reachable);
                     }
-                    RscExportKind::Client => {}
+                    RscExportKind::Client => {
+                        if rsc_split && !entry.plan.roots.is_empty() {
+                            client_entry_chunks.insert(id);
+                        }
+                    }
                 }
             }
         }
@@ -648,6 +719,7 @@ impl<'a> RscChunkIsolation<'a> {
             has_universal,
             universal_reachable,
             non_client_reachable,
+            client_entry_chunks,
         }
     }
 
@@ -713,9 +785,10 @@ pub(super) fn plan_chunks(
     cgu_map: &CguPartitionMap,
     shared_name: &str,
     chunks: &BTreeMap<String, ChunkSpec>,
-    rsc_client: Option<&RscClientSplit>,
+    rsc_mode: &SplitRscMode,
     label: &str,
 ) -> Option<PlannedChunks> {
+    let rsc_client = rsc_mode.rsc_client();
     let mut entries: IndexVec<ChunkId, EntryChunkBucket<'_>> =
         IndexVec::with_capacity(chunks.len() + 1);
     let claimed: BTreeSet<&JsName> = chunks
@@ -796,8 +869,14 @@ pub(super) fn plan_chunks(
         }
     }
 
-    let rsc_isolation =
-        RscChunkIsolation::analyze(table, &partition, primary_id, rsc_client_id, &extra_roots);
+    let rsc_isolation = RscChunkIsolation::analyze(
+        table,
+        &partition,
+        primary_id,
+        rsc_client_id,
+        rsc_mode.is_active(),
+        &extra_roots,
+    );
 
     // Only named entries have stable filenames. Cargo can rename the primary during
     // publication, so no other unit may import from it. A primary export needed by a
@@ -943,9 +1022,19 @@ pub(super) fn plan_chunks(
         .entries
         .into_vec()
         .into_iter()
-        .map(|entry| PlannedEntryBucket {
-            roots: entry.plan.roots.into_iter().cloned().collect(),
-            bucket: entry.bucket.into_planned(),
+        .enumerate()
+        .map(|(idx, entry)| {
+            let id = ChunkId::new(idx);
+            let use_client = if id == primary_id {
+                rsc_client_id.is_none() && rsc_mode.primary_use_client()
+            } else {
+                rsc_isolation.client_entry_chunks.contains(&id)
+            };
+            PlannedEntryBucket {
+                roots: entry.plan.roots.into_iter().cloned().collect(),
+                use_client,
+                bucket: entry.bucket.into_planned(),
+            }
         })
         .collect();
     let planned_rsc_client =
@@ -1029,6 +1118,9 @@ pub(super) fn write_chunks(input: WriteChunksInput<'_>) -> Option<(PrintedUnit, 
                         },
                     }
                 }
+                None if planned.entries[planned.primary].use_client => {
+                    UnitDest::ClientEntryFile(output.to_owned())
+                }
                 None => UnitDest::File(output.to_owned()),
             }
         } else if planned.is_rsc_client(at) {
@@ -1046,7 +1138,15 @@ pub(super) fn write_chunks(input: WriteChunksInput<'_>) -> Option<(PrintedUnit, 
             }
             UnitDest::SharedFile(path)
         } else {
-            UnitDest::File(output.with_file_name(format!("{}.{chunk_ext}", bucket.label)))
+            let ChunkOwner::Entry(entry_id) = at else {
+                unreachable!("non-shared chunk owner must be Entry")
+            };
+            let path = output.with_file_name(format!("{}.{chunk_ext}", bucket.label));
+            if planned.entries[entry_id].use_client {
+                UnitDest::ClientEntryFile(path)
+            } else {
+                UnitDest::File(path)
+            }
         };
         units.push(Unit {
             label: bucket.label.clone(),
@@ -1626,17 +1726,22 @@ fn alloc_internal_rsc_chunk_name(
     }
 }
 
-/// Classifies all primary (un-chunked) exports by their transitive external JS imports.
+/// Classifies all primary (un-chunked) exports by their transitive external JS imports and
+/// direct React element/fragment symbol usage.
 ///
-/// Returns `Some((split, client_item_names))` ONLY when primary exports are mixed (containing both
-/// at least one `Client` export and at least one `Server` or `Universal` export). All-Universal /
-/// All-Server and All-Client primary modules return `None` so zero extra files are synthesized.
+/// - Mixed primary exports (at least one `Client` and at least one `Server`/`Universal`) return
+///   [`PrimaryRscPlan::MixedSplit`], synthesizing `<crate>.client.<ext>`.
+/// - All-Client primary exports (at least one `Client`, zero `Server`/`Universal`) return
+///   [`PrimaryRscPlan::AllClient`] so no extra chunk is created while the primary module itself
+///   emits `"use client";\n`.
+/// - Zero primary exports, all Server/Universal, or conflicting default exports return
+///   [`PrimaryRscPlan::NoClientDirective`].
 fn plan_rsc_client_split(
     table: &BTreeMap<JsName, LinkItem>,
     existing_chunks: &BTreeMap<String, ChunkSpec>,
     crate_name: &str,
     output: &Path,
-) -> Option<(RscClientSplit, Vec<String>)> {
+) -> PrimaryRscPlan {
     let claimed: BTreeSet<&JsName> = existing_chunks
         .values()
         .flat_map(|spec| &spec.entries)
@@ -1674,7 +1779,7 @@ fn plan_rsc_client_split(
 
     // Fail closed if duplicate default exports exist so `export_clause` reports the conflict cleanly.
     if default_identities.len() > 1 {
-        return None;
+        return PrimaryRscPlan::NoClientDirective;
     }
 
     let mut has_non_client = false;
@@ -1705,19 +1810,22 @@ fn plan_rsc_client_split(
         }
     }
 
-    if client_entries.is_empty() || !has_non_client {
-        return None;
+    if client_entries.is_empty() {
+        return PrimaryRscPlan::NoClientDirective;
+    }
+    if !has_non_client {
+        return PrimaryRscPlan::AllClient;
     }
 
     let chunk_label = rsc_client_chunk_label(crate_name, output);
-    Some((
-        RscClientSplit {
+    PrimaryRscPlan::MixedSplit {
+        split: RscClientSplit {
             chunk_label,
             reexported_names,
             reexports_default,
         },
-        client_entries.into_iter().collect(),
-    ))
+        client_entries: client_entries.into_iter().collect(),
+    }
 }
 
 /// The `import { .. } from "./<chunk>.js"` one chunk reaches another chunk's items through.

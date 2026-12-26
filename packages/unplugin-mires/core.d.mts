@@ -238,7 +238,7 @@ export interface MiresVirtualDtsShimOptions {
 export interface MiresEmittedEntry {
   readonly path: string;
   readonly sourceMap: string | null;
-  readonly kind: "entry" | "chunk" | "runtime" | "local-asset";
+  readonly kind: "entry" | "chunk" | "shared" | "runtime" | "local-asset";
   readonly isLocalAsset: boolean;
   readonly refreshEligible: boolean;
 }

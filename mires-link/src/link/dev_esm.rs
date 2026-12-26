@@ -178,6 +178,7 @@ pub(super) struct DevEsmEmitInput<'a> {
     pub(super) layout: &'a [FinalizedStep],
     pub(super) out_path: &'a Path,
     pub(super) test_main: Option<&'a str>,
+    pub(super) use_client: bool,
 }
 
 pub(super) fn emit_dev_esm(input: DevEsmEmitInput<'_>) -> DevEsmOutput {
@@ -191,6 +192,7 @@ pub(super) fn emit_dev_esm(input: DevEsmEmitInput<'_>) -> DevEsmOutput {
         layout,
         out_path,
         test_main,
+        use_client,
     } = input;
     let out_dir = out_path
         .parent()
@@ -244,6 +246,7 @@ pub(super) fn emit_dev_esm(input: DevEsmEmitInput<'_>) -> DevEsmOutput {
             partition_list: &partition_list,
             has_globals,
             test_main,
+            use_client,
         },
         &mut graph,
     );
@@ -1383,6 +1386,7 @@ struct EntryBarrelSpec<'a, 'b> {
     partition_list: &'b [(String, Vec<usize>)],
     has_globals: bool,
     test_main: Option<&'b str>,
+    use_client: bool,
 }
 
 fn build_entry_barrel<'a>(
@@ -1399,6 +1403,7 @@ fn build_entry_barrel<'a>(
         partition_list,
         has_globals,
         test_main,
+        use_client,
     } = spec;
     let globals_exports = &mut graph.globals_exports;
     let part_exports = &mut graph.part_exports;
@@ -1497,7 +1502,11 @@ fn build_entry_barrel<'a>(
     let classes_js = synthesize_classes(opts, &class_unit, &no_renames);
     let uses_rt = opts.runtime_mode() != RuntimeMode::None && classes_js.contains(SHIM_NAMESPACE);
 
-    let mut js = prologue(stem);
+    let mut js = if use_client {
+        format!("\"use client\";\n{}", prologue(stem))
+    } else {
+        prologue(stem)
+    };
     if uses_rt {
         let spec = format!("./{parts_dir_name}/runtime.mjs");
         js.push_str("import * as __rt from ");
@@ -2192,6 +2201,7 @@ mod tests {
             layout: &layout,
             out_path: &out_path,
             test_main: None,
+            use_client: false,
         });
         assert_eq!(dcx.errors(), 0);
         assert_eq!(out.stats.total_partitions, 3);
@@ -2254,6 +2264,7 @@ mod tests {
             layout: &layout,
             out_path: &out_path,
             test_main: None,
+            use_client: false,
         });
         assert_eq!(dcx.errors(), 0);
         assert_eq!(out.stats.total_partitions, 2);
@@ -2400,6 +2411,7 @@ mod tests {
             layout: &layout,
             out_path: &out_path,
             test_main: None,
+            use_client: false,
         });
         assert_eq!(dcx.errors(), 0);
         assert_eq!(out.stats.total_partitions, 2);
@@ -2493,6 +2505,7 @@ mod tests {
             layout: &layout1,
             out_path: &out_path,
             test_main: None,
+            use_client: false,
         });
         assert_eq!(dcx1.errors(), 0);
         assert_eq!(out1.stats.total_partitions, 3);
@@ -2529,6 +2542,7 @@ mod tests {
             layout: &layout2,
             out_path: &out_path,
             test_main: None,
+            use_client: false,
         });
         assert_eq!(dcx2.errors(), 0);
         assert_eq!(out2.stats.total_partitions, 3);
@@ -2673,6 +2687,7 @@ mod tests {
             layout: &layout1,
             out_path: &out_path,
             test_main: None,
+            use_client: false,
         });
         assert_eq!(dcx1.errors(), 0);
         assert_eq!(out1.stats.written_partitions, 2);
@@ -2731,6 +2746,7 @@ mod tests {
             layout: &layout2,
             out_path: &out_path,
             test_main: None,
+            use_client: false,
         });
         assert_eq!(dcx2.errors(), 0);
         assert_eq!(out2.stats.written_partitions, 1);
@@ -2760,6 +2776,7 @@ mod tests {
             layout: &layout2,
             out_path: &out_path,
             test_main: None,
+            use_client: false,
         });
         assert_eq!(dcx3.errors(), 0);
         assert_eq!(out3.stats.written_partitions, 2);
@@ -2909,6 +2926,7 @@ mod tests {
             layout: &layout,
             out_path: &out_path,
             test_main: Some("my_test_main$h0000000000000005"),
+            use_client: false,
         });
         assert_eq!(dcx.errors(), 0);
         // Stale file must be removed cleanly.
@@ -2980,6 +2998,7 @@ mod tests {
             layout: &layout,
             out_path: &out_path,
             test_main: None,
+            use_client: false,
         });
         assert_eq!(dcx.errors(), 0);
         // Synthetic `__rt` import must not force a `globals.mjs` file.
@@ -3056,6 +3075,7 @@ mod tests {
             layout: &layout_a,
             out_path: &bin_a,
             test_main: None,
+            use_client: false,
         });
         assert_eq!(dcx_a.errors(), 0);
         // `arrow_helper` is non-hoisted so only `def_fn` lands in a partition.
@@ -3086,6 +3106,7 @@ mod tests {
             layout: &layout_b,
             out_path: &bin_b,
             test_main: None,
+            use_client: false,
         });
         assert_eq!(dcx_b.errors(), 0);
         assert!(dir.join("bin_a.parts").is_dir());
@@ -3174,6 +3195,7 @@ mod tests {
             layout: &layout,
             out_path: &out_path,
             test_main: None,
+            use_client: false,
         });
         assert!(dcx.errors() >= 1);
 

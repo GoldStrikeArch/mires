@@ -21,8 +21,8 @@ use crate::scaffold::DependencySpecs;
 
 use cargo_toml::{
     has_toml_table, parse_package_name, patch_cargo_toml, plan_gitignore_update,
-    validate_cargo_toml, workspace_excludes_rel_path, CargoJsDirPatch, CargoPatchOptions,
-    GitignoreRequirements,
+    validate_cargo_toml, workspace_excludes_rel_path, workspace_relation_for_rel_path,
+    CargoJsDirPatch, CargoPatchOptions, GitignoreRequirements, WorkspaceRelation,
 };
 use js_project::{
     find_existing_esbuild_config, find_existing_next_config, find_existing_vite_config,
@@ -542,10 +542,10 @@ fn find_enclosing_workspace_root(
                         .ok()
                         .map(path_to_posix_rel)
                         .unwrap_or_default();
-                    if workspace_excludes_rel_path(&text, &rel_posix) {
-                        return None;
-                    }
-                    return Some((ancestor.to_path_buf(), text));
+                    return match workspace_relation_for_rel_path(&text, &rel_posix) {
+                        WorkspaceRelation::Member => Some((ancestor.to_path_buf(), text)),
+                        WorkspaceRelation::Excluded | WorkspaceRelation::NotInMembers => None,
+                    };
                 }
             }
         }
@@ -554,6 +554,31 @@ fn find_enclosing_workspace_root(
         }
     }
     None
+}
+
+/// Returns `true` if the nearest ancestor Cargo `[workspace]` does not include `abs_crate` in its
+/// `members` (or explicitly excludes it), meaning a newly initialized `Cargo.toml` at `abs_crate`
+/// must emit an empty `[workspace]` table so Cargo treats it as a valid standalone root.
+fn has_enclosing_non_member_workspace(abs_crate: &Path) -> bool {
+    for ancestor in abs_crate.ancestors().skip(1) {
+        let candidate = ancestor.join("Cargo.toml");
+        if candidate.is_file() {
+            if let Ok(text) = fs::read_to_string(&candidate) {
+                if has_toml_table(&text, &["workspace"]) {
+                    let rel_posix = abs_crate
+                        .strip_prefix(ancestor)
+                        .ok()
+                        .map(path_to_posix_rel)
+                        .unwrap_or_default();
+                    return !matches!(
+                        workspace_relation_for_rel_path(&text, &rel_posix),
+                        WorkspaceRelation::Member
+                    );
+                }
+            }
+        }
+    }
+    false
 }
 
 fn is_cwd_in_workspace(cwd: &Path, ws_root: &Path, ws_cargo_toml: &str) -> bool {
@@ -600,7 +625,8 @@ fn load_or_init_cargo_toml(
         };
         let pkg =
             derive_init_crate_name(fs_root, cwd, defaulted_to_rust, init_opts.name.as_deref())?;
-        return Ok((build_minimal_cargo_toml(&pkg), true));
+        let standalone_workspace = has_enclosing_non_member_workspace(fs_root);
+        return Ok((build_minimal_cargo_toml(&pkg, standalone_workspace), true));
     }
 
     let raw = fs::read_to_string(cargo_toml_path).map_err(|err| {
@@ -720,8 +746,14 @@ fn virtual_workspace_error(cargo_toml_path: &Path, display_root: &Path) -> Mires
     ))
 }
 
-fn build_minimal_cargo_toml(pkg: &str) -> String {
-    format!("[package]\nname = \"{pkg}\"\nversion = \"0.1.0\"\nedition = \"2021\"\n")
+fn build_minimal_cargo_toml(pkg: &str, standalone_workspace: bool) -> String {
+    if standalone_workspace {
+        format!(
+            "[package]\nname = \"{pkg}\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[workspace]\n"
+        )
+    } else {
+        format!("[package]\nname = \"{pkg}\"\nversion = \"0.1.0\"\nedition = \"2021\"\n")
+    }
 }
 
 fn derive_init_crate_name(

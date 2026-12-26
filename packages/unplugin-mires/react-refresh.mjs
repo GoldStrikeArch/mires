@@ -27,6 +27,13 @@ const REGEX_PREFIX_KEYWORDS = new Set([
 ]);
 
 const CONTINUATION_INFIX_KEYWORDS = new Set(["in", "instanceof"]);
+const UNARY_PREFIX_CONTINUATION_KEYWORDS = new Set([
+  "typeof",
+  "void",
+  "delete",
+  "await",
+  "new",
+]);
 const CONTINUATION_PREV_PUNCT = new Set([
   ",",
   "=",
@@ -696,16 +703,12 @@ export function extractModuleExports(code, preTokens = null) {
           if (t.type === "punct" && t.value === ";") {
             break;
           }
-          if (!expectingBinding && t.hadNewlineBefore) {
-            const prev = tokens[j - 1];
-            const prevContinues =
-              prev && prev.type === "punct" && CONTINUATION_PREV_PUNCT.has(prev.value);
-            const nextContinues =
-              (t.type === "punct" && CONTINUATION_NEXT_PUNCT.has(t.value)) ||
-              (t.type === "ident" && CONTINUATION_INFIX_KEYWORDS.has(t.value));
-            if (!prevContinues && !nextContinues) {
-              break;
-            }
+          if (
+            !expectingBinding &&
+            t.hadNewlineBefore &&
+            !isAsiContinuationAcrossNewline(tokens[j - 1], t)
+          ) {
+            break;
           }
           if (expectingBinding) {
             if (t.type === "ident") {
@@ -897,19 +900,25 @@ function scanTokenRange(tokens, startIdx, endIdx) {
 }
 
 const COMPOUND_ASSIGN_SINGLE = new Set(["+", "-", "*", "/", "%", "&", "|", "^"]);
+function isAsiContinuationAcrossNewline(prev, next) {
+  const prevContinues =
+    Boolean(prev) &&
+    ((prev.type === "punct" && CONTINUATION_PREV_PUNCT.has(prev.value)) ||
+      (prev.type === "ident" &&
+        (CONTINUATION_INFIX_KEYWORDS.has(prev.value) ||
+          UNARY_PREFIX_CONTINUATION_KEYWORDS.has(prev.value))));
+  const nextContinues =
+    (next.type === "punct" && CONTINUATION_NEXT_PUNCT.has(next.value)) ||
+    (next.type === "ident" && CONTINUATION_INFIX_KEYWORDS.has(next.value));
+  return prevContinues || nextContinues;
+}
+
 const COMPOUND_ASSIGN_DOUBLE = new Set(["*", "&", "|", "?", "<", ">"]);
 const OBJECT_MUTATOR_METHODS = new Set([
   "assign",
   "defineProperty",
   "defineProperties",
   "setPrototypeOf",
-]);
-const UNARY_PREFIX_CONTINUATION_KEYWORDS = new Set([
-  "typeof",
-  "void",
-  "delete",
-  "await",
-  "new",
 ]);
 
 function assignmentOperatorLength(tokens, idx, endIdx) {
@@ -1097,19 +1106,12 @@ function findTopLevelStatementEnd(tokens, startIdx) {
       if (t.type === "punct" && t.value === ";") {
         return scan;
       }
-      if (scan > startIdx && t.hadNewlineBefore) {
-        const prev = tokens[scan - 1];
-        const prevContinues =
-          (prev.type === "punct" && CONTINUATION_PREV_PUNCT.has(prev.value)) ||
-          (prev.type === "ident" &&
-            (CONTINUATION_INFIX_KEYWORDS.has(prev.value) ||
-              UNARY_PREFIX_CONTINUATION_KEYWORDS.has(prev.value)));
-        const nextContinues =
-          (t.type === "punct" && CONTINUATION_NEXT_PUNCT.has(t.value)) ||
-          (t.type === "ident" && CONTINUATION_INFIX_KEYWORDS.has(t.value));
-        if (!prevContinues && !nextContinues) {
-          return scan - 1;
-        }
+      if (
+        scan > startIdx &&
+        t.hadNewlineBefore &&
+        !isAsiContinuationAcrossNewline(tokens[scan - 1], t)
+      ) {
+        return scan - 1;
       }
     }
     if (t.type === "punct") {
@@ -1562,10 +1564,7 @@ function collectTopLevelDeclarations(code, tokens) {
               if (
                 scan > bindStartIdx &&
                 t.hadNewlineBefore &&
-                !CONTINUATION_PREV_PUNCT.has(tokens[scan - 1].value) &&
-                !(tokens[scan - 1].type === "ident" && CONTINUATION_INFIX_KEYWORDS.has(tokens[scan - 1].value)) &&
-                !CONTINUATION_NEXT_PUNCT.has(t.value) &&
-                !(t.type === "ident" && CONTINUATION_INFIX_KEYWORDS.has(t.value))
+                !isAsiContinuationAcrossNewline(tokens[scan - 1], t)
               ) {
                 break;
               }

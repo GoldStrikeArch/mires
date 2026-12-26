@@ -1268,6 +1268,7 @@ function isReactElementType(t, depth = 0) {
 }
 
 const emittedNames = new Set();
+const emittedTypeNames = new Set();
 const allocatedTopLevelNames = new Set();
 const topLevelExportedSymbols = new Map();
 const supportNameBySymbol = new Map();
@@ -2631,6 +2632,9 @@ function emitSymbol(
   const exportKw = isExported ? (isDefault ? "" : "export ") : "";
   const doc = formatDocComment(target, indent);
   const flags = target.flags;
+  const hasMergedType =
+    Boolean(flags & (ts.SymbolFlags.Interface | ts.SymbolFlags.TypeAlias)) &&
+    !emittedTypeNames.has(emitKey);
 
   // Enum
   if (flags & (ts.SymbolFlags.RegularEnum | ts.SymbolFlags.ConstEnum)) {
@@ -2664,36 +2668,31 @@ function emitSymbol(
   }
 
   // Function (including function-declared React components with expanded props / compound members)
-  if (flags & ts.SymbolFlags.Function) {
-    const fnType = checker.getTypeOfSymbolAtLocation(target, decls[0] || sourceFile);
+  if ((isExported || !hasMergedType) && (flags & ts.SymbolFlags.Function)) {
+    const fnDecl = decls.find((d) => ts.isFunctionDeclaration(d)) || decls[0] || sourceFile;
+    const fnType = checker.getTypeOfSymbolAtLocation(target, fnDecl);
     if (isErrorType(fnType)) {
       console.error(`Could not resolve type of function ${declName}.`);
       sawBrokenExport = true;
       return;
     }
+    let handledFn = false;
     if (reactFlag && (/^[A-Z]/.test(declName) || isDefault)) {
-      const inspected = inspectReactComponentType(
-        fnType,
-        decls[0] || sourceFile,
-        0,
-        memberFilter
-      );
+      const inspected = inspectReactComponentType(fnType, fnDecl, 0, memberFilter);
       if (memberFilter) {
         if (inspected && inspected.subParts.length > 0) {
           out.push(`${doc}${indent}${exportKw}declare const ${declName}: ${inspected.expr};\n\n`);
           if (isDefault) out.push(`${indent}export default ${declName};\n\n`);
         }
-        return;
-      }
-      if (inspected) {
+        handledFn = true;
+      } else if (inspected) {
         if (inspected.subParts.length > 0) {
           out.push(`${doc}${indent}${exportKw}declare const ${declName}: ${inspected.expr};\n\n`);
           if (isDefault) out.push(`${indent}export default ${declName};\n\n`);
-          return;
-        }
-        if (inspected.reactSigs && inspected.reactSigs.length > 0) {
+          handledFn = true;
+        } else if (inspected.reactSigs && inspected.reactSigs.length > 0) {
           for (const sig of inspected.reactSigs) {
-            const { tps, propsExpr } = formatReactSigParts(sig, decls[0] || sourceFile);
+            const { tps, propsExpr } = formatReactSigParts(sig, fnDecl);
             const paramsStr = propsExpr !== null ? `props: ${propsExpr}` : "";
             out.push(
               `${doc}${indent}${exportKw}declare function ${declName}${tps}(${paramsStr}): React.JSX.Element;\n`
@@ -2701,56 +2700,60 @@ function emitSymbol(
           }
           out.push("\n");
           if (isDefault) out.push(`${indent}export default ${declName};\n\n`);
-          return;
+          handledFn = true;
         }
       }
     }
-    if (memberFilter) {
+    if (!handledFn && !memberFilter) {
+      const sigs = fnType.getCallSignatures();
+      for (const sig of sigs) {
+        const sDecl = sig.getDeclaration();
+        const tps = sDecl && sDecl.typeParameters ? formatTypeParams(sDecl.typeParameters) : "";
+        const params = formatSignatureParams(sig, sDecl || sourceFile);
+        const retType = sig.getReturnType();
+        if (isErrorType(retType)) {
+          console.error(`Could not resolve return type of function ${declName}.`);
+          sawBrokenExport = true;
+          return;
+        }
+        const ret = typeToCleanString(retType, sDecl || sourceFile, {
+          typeNode: sDecl && sDecl.type ? sDecl.type : undefined,
+        });
+        out.push(
+          `${doc}${indent}${exportKw}declare function ${declName}${tps}(${params}): ${ret};\n`
+        );
+      }
+      out.push("\n");
+      if (isDefault) out.push(`${indent}export default ${declName};\n\n`);
+    }
+    if (!hasMergedType) {
       return;
     }
-    const sigs = fnType.getCallSignatures();
-    for (const sig of sigs) {
-      const sDecl = sig.getDeclaration();
-      const tps = sDecl && sDecl.typeParameters ? formatTypeParams(sDecl.typeParameters) : "";
-      const params = formatSignatureParams(sig, sDecl || sourceFile);
-      const retType = sig.getReturnType();
-      if (isErrorType(retType)) {
-        console.error(`Could not resolve return type of function ${declName}.`);
-        sawBrokenExport = true;
-        return;
-      }
-      const ret = typeToCleanString(retType, sDecl || sourceFile, {
-        typeNode: sDecl && sDecl.type ? sDecl.type : undefined,
-      });
-      out.push(`${doc}${indent}${exportKw}declare function ${declName}${tps}(${params}): ${ret};\n`);
-    }
-    out.push("\n");
-    if (isDefault) out.push(`${indent}export default ${declName};\n\n`);
-    return;
   }
 
   // Variable / Constant (including React FC / ForwardRef / Compound / OverridableComponent)
-  if (flags & (ts.SymbolFlags.Variable | ts.SymbolFlags.BlockScopedVariable)) {
-    const varType = checker.getTypeOfSymbolAtLocation(target, decls[0] || sourceFile);
+  if (
+    (isExported || !hasMergedType) &&
+    (flags & (ts.SymbolFlags.Variable | ts.SymbolFlags.BlockScopedVariable))
+  ) {
+    const varDecl = decls.find((d) => ts.isVariableDeclaration(d)) || decls[0] || sourceFile;
+    const varType = checker.getTypeOfSymbolAtLocation(target, varDecl);
     if (isErrorType(varType)) {
       console.error(`Could not resolve type of variable ${declName}.`);
       sawBrokenExport = true;
       return;
     }
+    let handledVar = false;
     if (reactFlag) {
-      const reactExpr = emitReactComponentTypeExpr(
-        varType,
-        decls[0] || sourceFile,
-        0,
-        memberFilter
-      );
+      const reactExpr = emitReactComponentTypeExpr(varType, varDecl, 0, memberFilter);
       if (reactExpr) {
         out.push(`${doc}${indent}${exportKw}declare const ${declName}: ${reactExpr};\n\n`);
         if (isDefault) out.push(`${indent}export default ${declName};\n\n`);
-        return;
+        handledVar = true;
       }
     }
     if (
+      !handledVar &&
       emitHybridCallableConst(
         out,
         exportKw,
@@ -2760,23 +2763,25 @@ function emitSymbol(
         indent,
         isDefault,
         memberFilter,
-        decls[0] || sourceFile,
+        varDecl,
         0
       )
     ) {
+      handledVar = true;
+    }
+    if (!handledVar && !memberFilter) {
+      const tyStr = typeToCleanString(varType, varDecl);
+      out.push(`${doc}${indent}${exportKw}declare const ${declName}: ${tyStr};\n\n`);
+      if (isDefault) out.push(`${indent}export default ${declName};\n\n`);
+    }
+    if (!hasMergedType) {
       return;
     }
-    if (memberFilter) {
-      return;
-    }
-    const tyStr = typeToCleanString(varType, decls[0] || sourceFile);
-    out.push(`${doc}${indent}${exportKw}declare const ${declName}: ${tyStr};\n\n`);
-    if (isDefault) out.push(`${indent}export default ${declName};\n\n`);
-    return;
   }
 
   // Interface
-  if (flags & ts.SymbolFlags.Interface) {
+  if ((flags & ts.SymbolFlags.Interface) && !emittedTypeNames.has(emitKey)) {
+    emittedTypeNames.add(emitKey);
     const ifaceDecl = decls.find((d) => ts.isInterfaceDeclaration(d));
     const ifaceType = checker.getDeclaredTypeOfSymbol(target);
     if (isErrorType(ifaceType)) {
@@ -2813,7 +2818,8 @@ function emitSymbol(
   }
 
   // Type Alias (expands Omit/Pick/Partial/Required/infer/conditional/mapped/discriminated unions!)
-  if (flags & ts.SymbolFlags.TypeAlias) {
+  if ((flags & ts.SymbolFlags.TypeAlias) && !emittedTypeNames.has(emitKey)) {
+    emittedTypeNames.add(emitKey);
     const aliasDecl = decls.find((d) => ts.isTypeAliasDeclaration(d));
     const aliasType = checker.getDeclaredTypeOfSymbol(target);
     if (isErrorType(aliasType)) {

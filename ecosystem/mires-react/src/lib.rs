@@ -2243,4 +2243,503 @@ mod tests {
 
         let _keep: fn(DocsViewArgs) -> Element = DocsView;
     }
+
+    #[test]
+    #[expect(
+        clippy::boxed_local,
+        reason = "exercises #[prop(into)] children: Box<str>"
+    )]
+    fn prop_into_children_two_tier_probe_supports_str_types_custom_nodes_and_generics() {
+        use alloc::borrow::Cow;
+        use alloc::sync::Arc;
+
+        #[derive(Clone)]
+        struct CustomNode(ReactNode);
+
+        impl From<ReactNode> for CustomNode {
+            fn from(node: ReactNode) -> Self {
+                Self(node)
+            }
+        }
+
+        #[derive(Clone)]
+        struct BothNode {
+            _node: Option<ReactNode>,
+        }
+
+        impl From<ReactNode> for BothNode {
+            fn from(node: ReactNode) -> Self {
+                Self { _node: Some(node) }
+            }
+        }
+
+        impl From<&'static str> for BothNode {
+            fn from(_raw: &'static str) -> Self {
+                Self { _node: None }
+            }
+        }
+
+        #[derive(Clone)]
+        struct IntOnlyChild {
+            _n: i32,
+        }
+
+        impl From<i32> for IntOnlyChild {
+            fn from(n: i32) -> Self {
+                Self { _n: n }
+            }
+        }
+
+        #[component]
+        fn BadgeCow(#[prop(into)] children: Cow<'static, str>) -> Element {
+            rsx! { <span>{children.as_ref()}</span> }
+        }
+
+        #[component]
+        fn BadgeJsStr(#[prop(into)] children: JsString) -> Element {
+            rsx! { <span>{children}</span> }
+        }
+
+        #[component]
+        fn BadgeBoxStr(#[prop(into)] children: Box<str>) -> Element {
+            rsx! { <span>{&*children}</span> }
+        }
+
+        #[component]
+        fn BadgeArcStr(#[prop(into)] children: Arc<str>) -> Element {
+            rsx! { <span>{&*children}</span> }
+        }
+
+        #[component]
+        fn BadgeOptCow(#[prop(into)] children: Option<Cow<'static, str>>) -> Element {
+            let text = children.as_deref().unwrap_or("");
+            rsx! { <span>{text}</span> }
+        }
+
+        #[component]
+        fn BadgeDefCow(
+            #[prop(into, default = Cow::Borrowed("default"))] children: Cow<'static, str>,
+        ) -> Element {
+            rsx! { <span>{children.as_ref()}</span> }
+        }
+
+        #[component]
+        fn CustomNodeWrap(#[prop(into)] children: CustomNode) -> Element {
+            rsx! { <div>{children.0}</div> }
+        }
+
+        #[component]
+        fn BothNodeWrap(#[prop(into)] children: BothNode) -> Element {
+            rsx! { <div>{children._node}</div> }
+        }
+
+        #[component]
+        fn GenReactWrap<T: From<ReactNode> + 'static>(#[prop(into)] children: T) -> Element {
+            let _ = children;
+            rsx! { <span /> }
+        }
+
+        #[component]
+        fn GenStrWrap<T: From<&'static str> + 'static>(#[prop(into)] children: T) -> Element {
+            let _ = children;
+            rsx! { <span /> }
+        }
+
+        #[component]
+        fn GenAnyWrap<T: 'static>(#[prop(into)] children: T) -> Element {
+            let _ = children;
+            rsx! { <span /> }
+        }
+
+        #[component]
+        fn CallerGenericReact<U: From<ReactNode> + Clone + 'static>() -> Element {
+            rsx! { <GenReactWrap::<U>>"Generic & <react>"</GenReactWrap> }
+        }
+
+        #[component]
+        fn CallerGenericStr<U: From<&'static str> + Clone + 'static>() -> Element {
+            rsx! { <GenStrWrap::<U>>"Generic & <str>"</GenStrWrap> }
+        }
+
+        #[component]
+        fn AllLiteralChildrenView() -> Element {
+            rsx! {
+                <div>
+                    <BadgeCow>"New & <hot>"</BadgeCow>
+                    <BadgeCow children="Attr & <cow>" />
+                    <BadgeJsStr>"Hot"</BadgeJsStr>
+                    <BadgeBoxStr>"Boxed"</BadgeBoxStr>
+                    <BadgeArcStr>"Arced"</BadgeArcStr>
+                    <BadgeOptCow>"Opt"</BadgeOptCow>
+                    <BadgeOptCow />
+                    <BadgeDefCow>"Def"</BadgeDefCow>
+                    <BadgeDefCow />
+                    <CustomNodeWrap>"Custom & <safe>"</CustomNodeWrap>
+                    <CustomNodeWrap children="Attr & <safe>" />
+                    <BothNodeWrap>"Both & <safe>"</BothNodeWrap>
+                    <GenReactWrap::<CustomNode>>"Gen & <node>"</GenReactWrap>
+                    <GenReactWrap::<ReactNode>>"Gen & <rn>"</GenReactWrap>
+                    <GenStrWrap::<Cow<'static, str>>>"Gen & <cow>"</GenStrWrap>
+                    <GenStrWrap::<JsString>>"GenJs"</GenStrWrap>
+                    <GenStrWrap::<Box<str>>>"GenBox"</GenStrWrap>
+                    <GenStrWrap::<Arc<str>>>"GenArc"</GenStrWrap>
+                    <GenStrWrap::<ReactNode>>"Gen & <rn-via-str>"</GenStrWrap>
+                    <GenAnyWrap::<CustomNode>>"Any & <node>"</GenAnyWrap>
+                    <GenAnyWrap::<Cow<'static, str>>>"Any & <cow>"</GenAnyWrap>
+                    <GenAnyWrap::<IntOnlyChild> children={42} />
+                </div>
+            }
+        }
+
+        // Probe types are zero-sized and resolve deterministically to Tier 1 (`From<ReactNode>`)
+        // vs Tier 2 (`From<&'static str>`).
+        assert_eq!(size_of::<crate::__private::LitChildProbe<CustomNode>>(), 0);
+        assert_eq!(
+            size_of::<crate::__private::LitChildStrFallback<Cow<'static, str>>>(),
+            0
+        );
+
+        assert!(!BadgeCow::__mires_props_builder()
+            .__mires_lit_children_probe()
+            .uses_react_node_tier());
+        assert!(!BadgeJsStr::__mires_props_builder()
+            .__mires_lit_children_probe()
+            .uses_react_node_tier());
+        assert!(!BadgeBoxStr::__mires_props_builder()
+            .__mires_lit_children_probe()
+            .uses_react_node_tier());
+        assert!(!BadgeArcStr::__mires_props_builder()
+            .__mires_lit_children_probe()
+            .uses_react_node_tier());
+        assert!(!BadgeOptCow::__mires_props_builder()
+            .__mires_lit_children_probe()
+            .uses_react_node_tier());
+        assert!(!BadgeDefCow::__mires_props_builder()
+            .__mires_lit_children_probe()
+            .uses_react_node_tier());
+        assert!(CustomNodeWrap::__mires_props_builder()
+            .__mires_lit_children_probe()
+            .uses_react_node_tier());
+        assert!(BothNodeWrap::__mires_props_builder()
+            .__mires_lit_children_probe()
+            .uses_react_node_tier());
+        assert!(GenReactWrap::__mires_props_builder::<CustomNode>()
+            .__mires_lit_children_probe()
+            .uses_react_node_tier());
+        assert!(!GenStrWrap::__mires_props_builder::<Cow<'static, str>>()
+            .__mires_lit_children_probe()
+            .uses_react_node_tier());
+        assert!(GenStrWrap::__mires_props_builder::<ReactNode>()
+            .__mires_lit_children_probe()
+            .uses_react_node_tier());
+        assert!(GenAnyWrap::__mires_props_builder::<CustomNode>()
+            .__mires_lit_children_probe()
+            .uses_react_node_tier());
+        assert!(!GenAnyWrap::__mires_props_builder::<Cow<'static, str>>()
+            .__mires_lit_children_probe()
+            .uses_react_node_tier());
+
+        // Exercise Tier 2 builder conversions directly at runtime.
+        let cow_b = BadgeCow::__mires_props_builder();
+        let cow_val = cow_b
+            .__mires_lit_children_probe()
+            .into_lit_child("New & <hot>");
+        let cow_props = cow_b.__mires_lit_children(cow_val).build();
+        assert!(matches!(cow_props.children, Cow::Borrowed("New & <hot>")));
+
+        let box_b = BadgeBoxStr::__mires_props_builder();
+        let box_val = box_b
+            .__mires_lit_children_probe()
+            .into_lit_child("Boxed & <1>");
+        let box_props = box_b.__mires_lit_children(box_val).build();
+        assert_eq!(&*box_props.children, "Boxed & <1>");
+
+        let arc_b = BadgeArcStr::__mires_props_builder();
+        let arc_val = arc_b
+            .__mires_lit_children_probe()
+            .into_lit_child("Arced & <2>");
+        let arc_props = arc_b.__mires_lit_children(arc_val).build();
+        assert_eq!(&*arc_props.children, "Arced & <2>");
+
+        let opt_b = BadgeOptCow::__mires_props_builder();
+        let opt_val = opt_b
+            .__mires_lit_children_probe()
+            .into_lit_child("Opt & <3>");
+        let opt_props = opt_b.__mires_lit_children(opt_val).build();
+        assert!(matches!(
+            opt_props.children,
+            Some(Cow::Borrowed("Opt & <3>"))
+        ));
+
+        let _keep_all: fn() -> Element = AllLiteralChildrenView;
+        let _keep_gen_react: fn() -> Element = CallerGenericReact::<CustomNode>;
+        let _keep_gen_str: fn() -> Element = CallerGenericStr::<Cow<'static, str>>;
+
+        #[cfg(feature = "ssr")]
+        {
+            use crate::__private::SsrHtml;
+            let _ssr_all: fn() -> SsrHtml = __mires_ssr_AllLiteralChildrenView;
+            let _ssr_gen_react: fn() -> SsrHtml = __mires_ssr_CallerGenericReact::<CustomNode>;
+            let _ssr_gen_str: fn() -> SsrHtml = __mires_ssr_CallerGenericStr::<Cow<'static, str>>;
+        }
+    }
+
+    #[cfg(feature = "ssr")]
+    #[test]
+    #[expect(
+        clippy::boxed_local,
+        reason = "exercises #[prop(into)] children: Box<str> in compiled SSR"
+    )]
+    fn ssr_lit_children_probe_escapes_react_node_tier_and_preserves_raw_str_tier() {
+        use alloc::borrow::Cow;
+        use alloc::sync::Arc;
+        use core::cell::RefCell;
+
+        #[derive(Clone)]
+        struct CustomNode {
+            ssr_html: String,
+        }
+
+        impl From<ReactNode> for CustomNode {
+            fn from(_node: ReactNode) -> Self {
+                let ssr_html = crate::ssr::last_test_ssr_static_fragment().expect(
+                    "Tier 1 SSR conversion must pass escaped HTML through ssr_html_from_str",
+                );
+                Self { ssr_html }
+            }
+        }
+
+        #[derive(Clone)]
+        struct BothNode {
+            via_react_node: bool,
+            text: String,
+        }
+
+        impl From<ReactNode> for BothNode {
+            fn from(_node: ReactNode) -> Self {
+                let text = crate::ssr::last_test_ssr_static_fragment().expect(
+                    "Tier 1 SSR conversion must pass escaped HTML through ssr_html_from_str",
+                );
+                Self {
+                    via_react_node: true,
+                    text,
+                }
+            }
+        }
+
+        impl From<&'static str> for BothNode {
+            fn from(raw: &'static str) -> Self {
+                Self {
+                    via_react_node: false,
+                    text: String::from(raw),
+                }
+            }
+        }
+
+        type Log = Rc<RefCell<Vec<String>>>;
+
+        #[component]
+        fn CustomNodeWrap(#[prop(into)] children: CustomNode, log: Log) -> Element {
+            log.borrow_mut().push(children.ssr_html);
+            rsx! { <span /> }
+        }
+
+        #[component]
+        fn BothNodeWrap(#[prop(into)] children: BothNode, log: Log) -> Element {
+            assert!(
+                children.via_react_node,
+                "Tier 1 (From<ReactNode>) must beat Tier 2 (From<&'static str>) when both exist"
+            );
+            log.borrow_mut().push(children.text);
+            rsx! { <span /> }
+        }
+
+        #[component]
+        fn BadgeCow(#[prop(into)] children: Cow<'static, str>, log: Log) -> Element {
+            assert!(
+                matches!(children, Cow::Borrowed(_)),
+                "Cow<'static, str> literal child must stay Cow::Borrowed without allocating"
+            );
+            log.borrow_mut().push(String::from(children.as_ref()));
+            rsx! { <span /> }
+        }
+
+        #[component]
+        fn BadgeBoxStr(#[prop(into)] children: Box<str>, log: Log) -> Element {
+            log.borrow_mut().push(String::from(&*children));
+            rsx! { <span /> }
+        }
+
+        #[component]
+        fn BadgeArcStr(#[prop(into)] children: Arc<str>, log: Log) -> Element {
+            log.borrow_mut().push(String::from(&*children));
+            rsx! { <span /> }
+        }
+
+        #[component]
+        fn BadgeOptCow(#[prop(into)] children: Option<Cow<'static, str>>, log: Log) -> Element {
+            let cow = children.expect("Some literal child");
+            assert!(matches!(cow, Cow::Borrowed(_)));
+            log.borrow_mut().push(String::from(cow.as_ref()));
+            rsx! { <span /> }
+        }
+
+        #[component]
+        fn GenReactWrap<T: From<ReactNode> + 'static>(
+            #[prop(into)] children: T,
+            sink: Rc<RefCell<Option<T>>>,
+        ) -> Element {
+            *sink.borrow_mut() = Some(children);
+            rsx! { <span /> }
+        }
+
+        #[component]
+        fn GenStrWrap<T: From<&'static str> + 'static>(
+            #[prop(into)] children: T,
+            sink: Rc<RefCell<Option<T>>>,
+        ) -> Element {
+            *sink.borrow_mut() = Some(children);
+            rsx! { <span /> }
+        }
+
+        #[component]
+        fn SsrCustomPage(log: Log) -> Element {
+            rsx! { <CustomNodeWrap log={log}>"Custom & <safe>"</CustomNodeWrap> }
+        }
+
+        #[component]
+        fn SsrCustomAttrPage(log: Log) -> Element {
+            rsx! { <CustomNodeWrap log={log} children="Attr & <safe>" /> }
+        }
+
+        #[component]
+        fn SsrBothPage(log: Log) -> Element {
+            rsx! { <BothNodeWrap log={log}>"Both & <safe>"</BothNodeWrap> }
+        }
+
+        #[component]
+        fn SsrCowPage(log: Log) -> Element {
+            rsx! { <BadgeCow log={log}>"New & <hot>"</BadgeCow> }
+        }
+
+        #[component]
+        fn SsrCowAttrPage(log: Log) -> Element {
+            rsx! { <BadgeCow log={log} children="Attr & <hot>" /> }
+        }
+
+        #[component]
+        fn SsrBoxPage(log: Log) -> Element {
+            rsx! { <BadgeBoxStr log={log}>"Box & <1>"</BadgeBoxStr> }
+        }
+
+        #[component]
+        fn SsrArcPage(log: Log) -> Element {
+            rsx! { <BadgeArcStr log={log}>"Arc & <2>"</BadgeArcStr> }
+        }
+
+        #[component]
+        fn SsrOptCowPage(log: Log) -> Element {
+            rsx! { <BadgeOptCow log={log}>"Opt & <3>"</BadgeOptCow> }
+        }
+
+        #[component]
+        fn SsrGenReactPage(sink: Rc<RefCell<Option<CustomNode>>>) -> Element {
+            rsx! { <GenReactWrap::<CustomNode> sink={sink}>"Gen & <node>"</GenReactWrap> }
+        }
+
+        #[component]
+        fn SsrGenStrCowPage(sink: Rc<RefCell<Option<Cow<'static, str>>>>) -> Element {
+            rsx! { <GenStrWrap::<Cow<'static, str>> sink={sink}>"Gen & <cow>"</GenStrWrap> }
+        }
+
+        #[component]
+        fn SsrGenStrBothPage(sink: Rc<RefCell<Option<BothNode>>>) -> Element {
+            rsx! { <GenStrWrap::<BothNode> sink={sink}>"Gen & <both>"</GenStrWrap> }
+        }
+
+        // 1. CustomNode (From<ReactNode> only) receives compile-time escaped HTML.
+        let _ = crate::ssr::take_test_ssr_static_fragments();
+        let log = Rc::new(RefCell::new(Vec::new()));
+        let _ = __mires_ssr_SsrCustomPage(Rc::clone(&log));
+        assert_eq!(*log.borrow(), vec!["Custom &amp; &lt;safe&gt;"]);
+        let frags = crate::ssr::take_test_ssr_static_fragments();
+        assert_eq!(frags, vec!["Custom &amp; &lt;safe&gt;", "<span></span>"]);
+
+        // 1b. Attribute form `children="..."` also receives compile-time escaped HTML.
+        let log = Rc::new(RefCell::new(Vec::new()));
+        let _ = __mires_ssr_SsrCustomAttrPage(Rc::clone(&log));
+        assert_eq!(*log.borrow(), vec!["Attr &amp; &lt;safe&gt;"]);
+        let _ = crate::ssr::take_test_ssr_static_fragments();
+
+        // 2. BothNode (From<ReactNode> + From<&'static str>) picks Tier 1 compile-time escaping.
+        let log = Rc::new(RefCell::new(Vec::new()));
+        let _ = __mires_ssr_SsrBothPage(Rc::clone(&log));
+        assert_eq!(*log.borrow(), vec!["Both &amp; &lt;safe&gt;"]);
+        let _ = crate::ssr::take_test_ssr_static_fragments();
+
+        // 3. BadgeCow (From<&'static str>) receives raw unescaped text and never routes the
+        //    escaped string through ssr_html_from_str.
+        let log = Rc::new(RefCell::new(Vec::new()));
+        let _ = __mires_ssr_SsrCowPage(Rc::clone(&log));
+        assert_eq!(*log.borrow(), vec!["New & <hot>"]);
+        assert_eq!(
+            crate::ssr::take_test_ssr_static_fragments(),
+            vec!["<span></span>"]
+        );
+
+        let log = Rc::new(RefCell::new(Vec::new()));
+        let _ = __mires_ssr_SsrCowAttrPage(Rc::clone(&log));
+        assert_eq!(*log.borrow(), vec!["Attr & <hot>"]);
+        let _ = crate::ssr::take_test_ssr_static_fragments();
+
+        // 4. Box<str>, Arc<str>, Option<Cow<'static, str>> all receive raw unescaped text.
+        let log = Rc::new(RefCell::new(Vec::new()));
+        let _ = __mires_ssr_SsrBoxPage(Rc::clone(&log));
+        let _ = __mires_ssr_SsrArcPage(Rc::clone(&log));
+        let _ = __mires_ssr_SsrOptCowPage(Rc::clone(&log));
+        assert_eq!(*log.borrow(), vec!["Box & <1>", "Arc & <2>", "Opt & <3>"]);
+        let _ = crate::ssr::take_test_ssr_static_fragments();
+
+        // 5. Generic components resolve Tier 1 vs Tier 2 cleanly at the call site.
+        let custom_sink = Rc::new(RefCell::new(None));
+        let _ = __mires_ssr_SsrGenReactPage(Rc::clone(&custom_sink));
+        assert_eq!(
+            custom_sink.borrow().as_ref().expect("captured").ssr_html,
+            "Gen &amp; &lt;node&gt;"
+        );
+        let _ = crate::ssr::take_test_ssr_static_fragments();
+
+        let cow_sink = Rc::new(RefCell::new(None));
+        let _ = __mires_ssr_SsrGenStrCowPage(Rc::clone(&cow_sink));
+        assert!(matches!(
+            cow_sink.borrow().as_ref(),
+            Some(Cow::Borrowed("Gen & <cow>"))
+        ));
+        assert_eq!(
+            crate::ssr::take_test_ssr_static_fragments(),
+            vec!["<span></span>"]
+        );
+
+        let both_sink = Rc::new(RefCell::new(None));
+        let _ = __mires_ssr_SsrGenStrBothPage(Rc::clone(&both_sink));
+        let both_val = both_sink.borrow();
+        let both_val = both_val.as_ref().expect("captured");
+        assert!(both_val.via_react_node);
+        assert_eq!(both_val.text, "Gen &amp; &lt;both&gt;");
+        let _ = crate::ssr::take_test_ssr_static_fragments();
+
+        let _keep_fns = (
+            SsrCustomPage as fn(Log) -> Element,
+            SsrCustomAttrPage as fn(Log) -> Element,
+            SsrBothPage as fn(Log) -> Element,
+            SsrCowPage as fn(Log) -> Element,
+            SsrCowAttrPage as fn(Log) -> Element,
+            SsrBoxPage as fn(Log) -> Element,
+            SsrArcPage as fn(Log) -> Element,
+            SsrOptCowPage as fn(Log) -> Element,
+            SsrGenReactPage as fn(Rc<RefCell<Option<CustomNode>>>) -> Element,
+            SsrGenStrCowPage as fn(Rc<RefCell<Option<Cow<'static, str>>>>) -> Element,
+            SsrGenStrBothPage as fn(Rc<RefCell<Option<BothNode>>>) -> Element,
+        );
+    }
 }

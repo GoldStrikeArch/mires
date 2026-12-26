@@ -276,6 +276,19 @@ pub(super) fn strip_raw_prefix(ident: &str) -> &str {
     ident.strip_prefix("r#").unwrap_or(ident)
 }
 
+/// Strips any `r#` raw-identifier prefix and any redundant keyword-escape trailing `_`
+/// (e.g. `type_` -> `type`, `match_` -> `match`, `self_` -> `self`) when preparing a base
+/// identifier for a non-empty `_{suffix}` companion or overload name.
+pub(super) fn strip_keyword_escape(ident: &str) -> &str {
+    let raw = strip_raw_prefix(ident);
+    if let Some(stem) = raw.strip_suffix('_') {
+        if is_rust_raw_keyword(stem) || is_rust_non_raw_keyword(stem) {
+            return stem;
+        }
+    }
+    raw
+}
+
 /// Allocates a unique free-function identifier inside `js_bindings!` without `r#` raw prefixes
 /// (because `js_bindings!` generates `mod __mires_binding_{ident}`, which rejects `r#` idents).
 pub(super) fn allocate_unique_free_fn_ident(js_name: &str, used: &mut BTreeSet<String>) -> String {
@@ -283,9 +296,10 @@ pub(super) fn allocate_unique_free_fn_ident(js_name: &str, used: &mut BTreeSet<S
     if used.insert(first.clone()) {
         return first;
     }
+    let base = strip_keyword_escape(&first);
     let mut n = 2usize;
     loop {
-        let candidate = format!("{first}_{n}");
+        let candidate = format!("{base}_{n}");
         if used.insert(candidate.clone()) {
             return candidate;
         }
@@ -307,7 +321,7 @@ pub(super) fn allocate_unique_fn_ident(js_name: &str, used: &mut BTreeSet<String
     if used.insert(first.clone()) {
         return first;
     }
-    let base = strip_raw_prefix(&first).to_owned();
+    let base = strip_keyword_escape(&first).to_owned();
     let mut n = 2usize;
     loop {
         let candidate = escape_rust_ident(&format!("{base}_{n}"));
@@ -324,7 +338,7 @@ pub(super) fn allocate_unique_field_ident(js_name: &str, used: &mut BTreeSet<Str
         used.insert(first.clone());
         return first;
     }
-    let base = strip_raw_prefix(&first).to_owned();
+    let base = strip_keyword_escape(&first).to_owned();
     let prop_candidate = escape_rust_ident(&format!("{base}_prop"));
     if used.insert(prop_candidate.clone()) {
         return prop_candidate;

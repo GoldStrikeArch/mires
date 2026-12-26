@@ -17,7 +17,7 @@ use super::ident::{
     format_f64_literal, format_generics, format_generics_with_defaults, is_js_ident, is_js_name,
     is_reserved_rust_crate_mod, parse_ts_int, qualify_js_name, sanitize_generic_param_ident,
     sanitize_non_raw_snake_ident, sanitize_param_ident, sanitize_snake_ident, sanitize_type_ident,
-    sanitize_type_params_with_renames, snake_to_camel, strip_raw_prefix,
+    sanitize_type_params_with_renames, snake_to_camel, strip_keyword_escape, strip_raw_prefix,
 };
 use super::index::{
     callable_interface_fn_type, is_hybrid_callable_interface, IndexedProgram, TsCallSig,
@@ -239,7 +239,12 @@ pub(super) fn allocate_companion_ident(
     reserved: &BTreeSet<String>,
     free_fn: bool,
 ) -> String {
-    let raw_candidate = format!("{base_raw}_{suffix}");
+    let base = if suffix.is_empty() {
+        strip_raw_prefix(base_raw)
+    } else {
+        strip_keyword_escape(base_raw)
+    };
+    let raw_candidate = format!("{base}_{suffix}");
     let first = if free_fn {
         sanitize_non_raw_snake_ident(&raw_candidate)
     } else {
@@ -249,7 +254,7 @@ pub(super) fn allocate_companion_ident(
         used.insert(first.clone());
         return first;
     }
-    let clean_base = strip_raw_prefix(&first).to_owned();
+    let clean_base = strip_keyword_escape(&first).to_owned();
     let mut n = 2usize;
     loop {
         let next_raw = format!("{clean_base}_{n}");
@@ -307,10 +312,10 @@ pub(super) fn allocate_overload_ident(
         };
     }
 
-    let base_raw = strip_raw_prefix(&base_ident);
+    let base_raw = strip_keyword_escape(&base_ident);
     let candidate_suffix: Option<&str> = if this_req_names.len() == 1 {
-        let p = strip_raw_prefix(&this_req_names[0]);
-        if primary_req_names.len() == 1 && strip_raw_prefix(&primary_req_names[0]) == p {
+        let p = strip_keyword_escape(&this_req_names[0]);
+        if primary_req_names.len() == 1 && strip_keyword_escape(&primary_req_names[0]) == p {
             None
         } else {
             Some(p)
@@ -319,15 +324,15 @@ pub(super) fn allocate_overload_ident(
         && this_req_names
             .iter()
             .zip(primary_req_names.iter())
-            .all(|(a, b)| strip_raw_prefix(a) == strip_raw_prefix(b))
+            .all(|(a, b)| strip_keyword_escape(a) == strip_keyword_escape(b))
     {
-        this_req_names.last().map(|s| strip_raw_prefix(s))
+        this_req_names.last().map(|s| strip_keyword_escape(s))
     } else {
         this_req_names
             .iter()
             .zip(primary_req_names.iter())
-            .find(|(a, b)| strip_raw_prefix(a) != strip_raw_prefix(b))
-            .map(|(a, _)| strip_raw_prefix(a))
+            .find(|(a, b)| strip_keyword_escape(a) != strip_keyword_escape(b))
+            .map(|(a, _)| strip_keyword_escape(a))
     };
 
     if let Some(suffix) = candidate_suffix {

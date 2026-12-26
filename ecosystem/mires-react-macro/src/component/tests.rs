@@ -1936,8 +1936,12 @@ fn component_lit_children_handles_into_custom_node_and_ssr_compile_time_escaping
         }"#,
     );
     assert!(
-        custom_into.contains("IntoLitReactChild < MyNode >"),
-        "required `#[prop(into)] children: MyNode` must convert literals via IntoLitReactChild:\n{custom_into}"
+        custom_into.contains("pub fn __mires_lit_children_probe (& self) -> :: mires_react :: __private :: LitChildProbe < MyNode >"),
+        "required `#[prop(into)] children: MyNode` must expose 2-tier LitChildProbe<MyNode>:\n{custom_into}"
+    );
+    assert!(
+        custom_into.contains("pub fn __mires_lit_children (self , __mires_value : MyNode ,)"),
+        "required `#[prop(into)] children: MyNode` must accept resolved MyNode:\n{custom_into}"
     );
 
     let opt_custom_into = expand_ok(
@@ -1947,41 +1951,45 @@ fn component_lit_children_handles_into_custom_node_and_ssr_compile_time_escaping
         }"#,
     );
     assert!(
-        opt_custom_into.contains("IntoLitReactChild < MyNode >"),
-        "optional `#[prop(into)] children: Option<MyNode>` must convert literals via IntoLitReactChild:\n{opt_custom_into}"
+        opt_custom_into.contains("pub fn __mires_lit_children_probe (& self) -> :: mires_react :: __private :: LitChildProbe < MyNode >"),
+        "optional `#[prop(into)] children: Option<MyNode>` must expose 2-tier LitChildProbe<MyNode>:\n{opt_custom_into}"
     );
 
-    let str_into = expand_ok(
+    let cow_into = expand_ok(
         "",
-        r#"pub fn StrWrap(#[prop(into)] children: String) -> Element {
+        r#"pub fn CowWrap(#[prop(into)] children: Cow<'static, str>) -> Element {
+            rsx! { <p>{children.as_ref()}</p> }
+        }"#,
+    );
+    assert!(
+        cow_into.contains("LitChildProbe < Cow < 'static , str > >"),
+        "`#[prop(into)] children: Cow<'static, str>` must expose LitChildProbe:\n{cow_into}"
+    );
+
+    let plain_str = expand_ok(
+        "",
+        r#"pub fn PlainStrWrap(children: String) -> Element {
             rsx! { <p>{children}</p> }
         }"#,
     );
     assert!(
-        !str_into.contains("IntoLitReactChild"),
-        "`#[prop(into)] children: String` must keep direct Into<String> literal conversion:\n{str_into}"
+        plain_str.contains("LitChildStrFallback < String >"),
+        "non-`into` `children: String` must expose LitChildStrFallback<String>:\n{plain_str}"
+    );
+
+    let react_node_comp = expand_ok(
+        "",
+        r#"pub fn Card(children: ReactNode) -> Element {
+            rsx! { <article>{children}</article> }
+        }"#,
+    );
+    assert!(
+        react_node_comp.contains("LitChildProbe < ReactNode >"),
+        "ReactNode component builder must expose LitChildProbe<ReactNode>:\n{react_node_comp}"
     );
 
     #[cfg(feature = "ssr")]
     {
-        assert!(
-            custom_into.contains("pub fn __mires_lit_children_ssr")
-                && custom_into.contains("IntoSsrLitReactChild < MyNode >"),
-            "SSR custom `#[prop(into)] children` must use compile-time escaped IntoSsrLitReactChild:\n{custom_into}"
-        );
-
-        let react_node_comp = expand_ok(
-            "",
-            r#"pub fn Card(children: ReactNode) -> Element {
-                rsx! { <article>{children}</article> }
-            }"#,
-        );
-        assert!(
-            react_node_comp.contains("pub fn __mires_lit_children_ssr")
-                && react_node_comp.contains("ssr_html_from_str (__mires_escaped_html)"),
-            "ReactNode component builder must consume compile-time escaped HTML directly:\n{react_node_comp}"
-        );
-
         let caller = expand_ok(
             "",
             r#"pub fn Page() -> Element {
@@ -1990,7 +1998,7 @@ fn component_lit_children_handles_into_custom_node_and_ssr_compile_time_escaping
         );
         assert!(
             caller.contains(
-                r#". __mires_lit_children_ssr ("a < b & \"c\" 'd'" , "a &lt; b &amp; &quot;c&quot; &#x27;d&#x27;")"#
+                r#"__mires_lit_children_probe () . into_ssr_lit_child ("a < b & \"c\" 'd'" , "a &lt; b &amp; &quot;c&quot; &#x27;d&#x27;")"#
             ),
             "compiled SSR caller must pre-escape literal text child at compile time:\n{caller}"
         );

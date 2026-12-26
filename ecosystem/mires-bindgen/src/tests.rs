@@ -6531,3 +6531,229 @@ fn v2_local_source_infer_module_specifier_uses_relative_posix_path() {
 
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[test]
+fn tsc_preserves_declaration_merged_interface_and_type_alongside_hybrid_callable_const() {
+    let dts = r#"
+        export interface foo {
+            bar: number;
+        }
+        export const foo: ((x: number) => void) & { baz(): string; };
+
+        export type qux = {
+            flag: boolean;
+        };
+        export const qux: ((s: string) => number) & { reset(): void; };
+
+        export interface plain {
+            count: number;
+        }
+        export const plain: { label: string };
+
+        export function useFoo(input: foo): number;
+    "#;
+
+    let check_code = |code: &str, label: &str| {
+        assert_valid_generated_rust(code);
+
+        // Merged `interface foo` + hybrid callable `const foo`:
+        // `pub struct foo` (type ns) + `pub fn foo` (value ns) + `pub mod foo_ns` (type ns, disambiguated).
+        for expected in [
+            "pub struct foo {",
+            "pub bar: f64,",
+            r#"#[js(call = "foo")]"#,
+            "pub fn foo(x: f64);",
+            "pub mod foo_ns {",
+            r#"#[js(call = "foo.baz")]"#,
+            "pub fn baz() -> JsString;",
+            "pub struct qux {",
+            "pub flag: bool,",
+            r#"#[js(call = "qux")]"#,
+            "pub fn qux(s: &str) -> f64;",
+            "pub mod qux_ns {",
+            r#"#[js(call = "qux.reset")]"#,
+            "pub fn reset();",
+            "pub struct plain {",
+            "pub count: f64,",
+            r#"#[js(get = "plain")]"#,
+            "pub fn plain() -> JsObject;",
+            "pub fn use_foo(input: foo) -> f64;",
+        ] {
+            assert!(
+                code.contains(expected),
+                "[{label}] missing `{expected}` in:\n{code}"
+            );
+        }
+        assert!(
+            !code.contains("pub struct foo_") && !code.contains("pub mod foo {"),
+            "[{label}] merged interface/namespace must stay collision-free (`struct foo` + `mod foo_ns`):\n{code}"
+        );
+    };
+
+    // 1. Pure-Rust pipeline
+    let pure_out = generate_from_dts(
+        dts,
+        &BindgenOptions {
+            module: Some("merged-hybrid".to_owned()),
+            emit_header: true,
+            ..BindgenOptions::default()
+        },
+    )
+    .expect("pure-Rust merged hybrid bindgen succeeds");
+    check_code(&pure_out.code, "pure-rust");
+
+    // 2. Real TypeScript compiler API (`ts_resolve.cjs`) end-to-end pipeline
+    let root = make_temp_test_dir("merged-hybrid-tsc");
+    let entry = root.join("index.d.ts");
+    std::fs::write(&entry, dts).expect("write index.d.ts");
+
+    let flattened = ts_resolve::resolve_with_tsc(&entry, false, &[])
+        .expect("ts_resolve.cjs flattens merged interface + hybrid callable const");
+    for expected in [
+        "export interface foo {",
+        "bar: number;",
+        "export declare function foo(x: number): void;",
+        "export declare namespace foo {",
+        "export function baz(): string;",
+        "export interface qux {",
+        "flag: boolean;",
+        "export declare function qux(s: string): number;",
+        "export declare namespace qux {",
+        "export function reset(): void;",
+        "export interface plain {",
+        "count: number;",
+        "export declare const plain:",
+    ] {
+        assert!(
+            flattened.contains(expected),
+            "ts_resolve.cjs output missing `{expected}`:\n{flattened}"
+        );
+    }
+
+    let tsc_out = generate_from_file(
+        &entry,
+        &BindgenOptions {
+            module: Some("merged-hybrid".to_owned()),
+            emit_header: true,
+            ts_resolve: true,
+            ..BindgenOptions::default()
+        },
+    )
+    .expect("tsc merged hybrid bindgen succeeds");
+    check_code(&tsc_out.code, "ts-resolve");
+
+    // 3. `--include useFoo` retains `interface foo` as a supporting type without leaking
+    //    unrequested `foo` / `foo.baz` value exports.
+    let filtered = ts_resolve::resolve_with_tsc(&entry, false, &["useFoo".to_owned()])
+        .expect("ts_resolve --include useFoo succeeds");
+    assert!(
+        filtered.contains("interface foo {") && filtered.contains("bar: number;"),
+        "expected supporting `interface foo` in --include output:\n{filtered}"
+    );
+    assert!(
+        !filtered.contains("function foo(") && !filtered.contains("namespace foo"),
+        "unrequested value bindings for `foo` must not leak into support queue:\n{filtered}"
+    );
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn keyword_escaped_companion_and_overload_idents_omit_double_underscore() {
+    let dts = r#"
+        export function type(value: string, opt?: number): void;
+        export function type(value: string, mode: boolean): void;
+        export function match(input: string, flags?: string): boolean;
+        export function move(x: number, y?: number): void;
+        export function self(name: string, extra?: number): void;
+        export function loop<T = unknown>(seed: string): T;
+
+        export class Matcher {
+            self(input: string, flags?: string): boolean;
+            type(value: string, opt?: number): void;
+            match(input: string, flags?: string): boolean;
+        }
+    "#;
+
+    let out = generate_from_dts(
+        dts,
+        &BindgenOptions {
+            module: Some("kw-companions".to_owned()),
+            emit_header: true,
+            ..BindgenOptions::default()
+        },
+    )
+    .expect("keyword companion bindgen succeeds");
+
+    assert_valid_generated_rust(&out.code);
+
+    for expected in [
+        "pub fn type_(value: &str);",
+        "pub fn type_with(value: &str, opt: f64);",
+        "pub fn type_mode(value: &str, mode: bool);",
+        "pub fn match_(input: &str) -> bool;",
+        "pub fn match_with(input: &str, flags: &str) -> bool;",
+        "pub fn move_(x: f64);",
+        "pub fn move_with(x: f64, y: f64);",
+        "pub fn self_(name: &str);",
+        "pub fn self_with(name: &str, extra: f64);",
+        "pub fn loop_(seed: &str) -> JsValue;",
+        "pub fn loop_typed<T>(seed: &str) -> T;",
+        "pub fn self_(&self, input: &str) -> bool;",
+        "pub fn self_with(&self, input: &str, flags: &str) -> bool;",
+        "pub fn r#type(&self, value: &str);",
+        "pub fn type_with(&self, value: &str, opt: f64);",
+        "pub fn r#match(&self, input: &str) -> bool;",
+        "pub fn match_with(&self, input: &str, flags: &str) -> bool;",
+    ] {
+        assert!(
+            out.code.contains(expected),
+            "missing `{expected}` in:\n{}",
+            out.code
+        );
+    }
+
+    for forbidden in ["type__", "match__", "move__", "self__", "loop__"] {
+        assert!(
+            !out.code.contains(forbidden),
+            "must not emit double-underscore keyword companion `{forbidden}`:\n{}",
+            out.code
+        );
+    }
+
+    // Collision guard still protects an existing `typeWith` export by disambiguating `type`'s
+    // optional companion to `type_with_2`.
+    let collision_dts = r#"
+        export function type(value: string, opt?: number): void;
+        export function typeWith(value: string, label: string): void;
+    "#;
+    let collision_out = generate_from_dts(
+        collision_dts,
+        &BindgenOptions {
+            module: Some("kw-collision".to_owned()),
+            emit_header: true,
+            ..BindgenOptions::default()
+        },
+    )
+    .expect("keyword companion collision guard succeeds");
+
+    assert_valid_generated_rust(&collision_out.code);
+    for expected in [
+        r#"#[js(call = "type")]"#,
+        "pub fn type_(value: &str);",
+        "pub fn type_with_2(value: &str, opt: f64);",
+        r#"#[js(call = "typeWith")]"#,
+        "pub fn type_with(value: &str, label: &str);",
+    ] {
+        assert!(
+            collision_out.code.contains(expected),
+            "missing `{expected}` in:\n{}",
+            collision_out.code
+        );
+    }
+    assert!(
+        !collision_out.code.contains("type__"),
+        "must not emit double underscore on collision fallback:\n{}",
+        collision_out.code
+    );
+}

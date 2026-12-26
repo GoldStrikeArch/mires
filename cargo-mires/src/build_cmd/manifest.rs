@@ -6,7 +6,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use mires_config::{Artifact, ArtifactManifest, JsonChunkInfo, Sha256Hex};
+use mires_config::{Artifact, ArtifactManifest, EntryKind, JsonChunkInfo, Sha256Hex};
 
 use crate::error::{io_err, Result};
 use crate::util::{
@@ -703,12 +703,18 @@ fn primary_should_emit_use_client_with_direct(
 }
 
 /// Returns `true` if a code-split chunk should receive a `"use client";` directive when
-/// `--use-client` is enabled: only chunks importing React client APIs, never `ssr` chunks.
+/// `--use-client` is enabled: only non-shared entry chunks importing React client APIs, never
+/// shared internal chunks (`shared.mjs`, `shared.react.mjs`, `shared.runtime.mjs`, or pre-tagged
+/// `<crate>.client.mjs`) and never `ssr` chunks.
 pub(crate) fn chunk_should_emit_use_client(
     chunk_name: Option<&str>,
+    entry_kind: Option<EntryKind>,
     artifact_doc: &Artifact,
     js_text: &str,
 ) -> bool {
+    if entry_kind.is_some_and(EntryKind::is_shared) {
+        return false;
+    }
     if chunk_name.is_some_and(|name| name.eq_ignore_ascii_case("ssr")) {
         return false;
     }

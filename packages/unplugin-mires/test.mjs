@@ -31,6 +31,11 @@ import {
   getMiresTurbopackConfig,
   withMires,
 } from "./next.mjs";
+import {
+  computeNonComponentExportFingerprints,
+  extractModuleExports,
+  nonComponentFingerprintsEqual,
+} from "./react-refresh.mjs";
 import { miresRollupPlugin } from "./rollup.mjs";
 import { miresPlugin as miresVitePlugin } from "./vite.mjs";
 import {
@@ -3610,7 +3615,7 @@ test("indexEmittedFiles excludes shared chunks and shared/runtime manifest artif
     assert.equal(emitted.get(ssrPath).refreshEligible, true);
     assert.equal(emitted.get(ssrPath).kind, "chunk");
     assert.equal(emitted.get(sharedPath).refreshEligible, false);
-    assert.equal(emitted.get(sharedPath).kind, "chunk");
+    assert.equal(emitted.get(sharedPath).kind, "shared");
     assert.equal(emitted.get(sharedRuntimePath).refreshEligible, false);
     assert.equal(emitted.get(sharedRuntimePath).kind, "runtime");
     assert.equal(emitted.get(extraSharedPath).refreshEligible, false);
@@ -5181,4 +5186,157 @@ test("resolveCargoMiresCommand supports @mires/cli resolveBinaryPath() helper an
   } finally {
     tmp.cleanup();
   }
+});
+
+test("loadModule never prepends use client onto shared.mjs or shared.react.mjs in auto or true mode", async () => {
+  const tmp = makeTempWorkspace("unplugin-shared-react-use-client-");
+  try {
+    const outDir = path.join(tmp.dir, "target", "mires");
+    fs.mkdirSync(outDir, { recursive: true });
+    const rsFile = path.join(tmp.dir, "src", "lib.rs");
+    fs.mkdirSync(path.dirname(rsFile), { recursive: true });
+    fs.writeFileSync(rsFile, "// stub\n", "utf8");
+
+    const barrelPath = path.join(outDir, "app.mjs");
+    const sharedPath = path.join(outDir, "shared.mjs");
+    const sharedReactPath = path.join(outDir, "shared.react.mjs");
+    const sharedReactMapPath = `${sharedReactPath}.map`;
+    const clientPath = path.join(outDir, "app.client.mjs");
+    const modalPath = path.join(outDir, "modal.mjs");
+    const manifestOnlySharedReactPath = path.join(outDir, "extra.react.mjs");
+
+    const barrelCode =
+      'import { helper } from "./shared.mjs";\nexport function compute(x) { return helper(x); }\nexport { Counter } from "./app.client.mjs";\n';
+    const sharedCode = "export function helper(x) { return x + 1; }\n";
+    const sharedReactCode =
+      'import { useState } from "react";\nexport function Counter() { return useState(0); }\n//# sourceMappingURL=shared.react.mjs.map\n';
+    const sharedReactMap = {
+      version: 3,
+      file: "shared.react.mjs",
+      sources: ["src/lib.rs"],
+      names: [],
+      mappings: "AAAA;AACA",
+    };
+    const clientCode =
+      '"use client";\nimport { Counter } from "./shared.react.mjs";\nexport { Counter };\n';
+    const modalCode =
+      'import { jsx } from "react/jsx-runtime";\nexport function Modal() { return jsx("dialog", {}); }\n';
+    const manifestOnlySharedReactCode =
+      'import { useState } from "react";\nexport function ExtraShared() { return useState(1); }\n';
+
+    fs.writeFileSync(barrelPath, barrelCode, "utf8");
+    fs.writeFileSync(sharedPath, sharedCode, "utf8");
+    fs.writeFileSync(sharedReactPath, sharedReactCode, "utf8");
+    fs.writeFileSync(sharedReactMapPath, JSON.stringify(sharedReactMap), "utf8");
+    fs.writeFileSync(clientPath, clientCode, "utf8");
+    fs.writeFileSync(modalPath, modalCode, "utf8");
+    fs.writeFileSync(manifestOnlySharedReactPath, manifestOnlySharedReactCode, "utf8");
+
+    const report = {
+      schema: 1,
+      package: "app",
+      profile: "dev",
+      format: "esm",
+      out_dir: outDir,
+      program: barrelPath,
+      source_map: null,
+      dts: null,
+      runtime_file: null,
+      package_json: null,
+      manifest_path: null,
+      manifest: {
+        entries: {
+          shared: { kind: "shared", program: "shared.mjs" },
+          "shared.react": { kind: "shared", program: "shared.react.mjs" },
+          "app.client": { kind: "shared", program: "app.client.mjs" },
+          "extra.react": { kind: "shared", program: "extra.react.mjs" },
+          modal: { kind: "entry", program: "modal.mjs" },
+        },
+        artifacts: {
+          "app.mjs": { kind: "program", source_map: null },
+          "shared.mjs": { kind: "program", source_map: null },
+          "shared.react.mjs": { kind: "program", source_map: "shared.react.mjs.map" },
+          "app.client.mjs": { kind: "program", source_map: null },
+          "extra.react.mjs": { kind: "program", source_map: null },
+          "modal.mjs": { kind: "program", source_map: null },
+        },
+      },
+      chunks: [
+        { name: "shared", kind: "shared", path: sharedPath, source_map: null, dts: null, sha256: "0".repeat(64), bytes: sharedCode.length },
+        { name: "shared.react", kind: "shared", path: sharedReactPath, source_map: sharedReactMapPath, dts: null, sha256: "0".repeat(64), bytes: sharedReactCode.length },
+        { name: "app.client", kind: "shared", path: clientPath, source_map: null, dts: null, sha256: "0".repeat(64), bytes: clientCode.length },
+        { name: "modal", kind: "entry", path: modalPath, source_map: null, dts: null, sha256: "0".repeat(64), bytes: modalCode.length },
+      ],
+      external_imports: ["react", "react/jsx-runtime"],
+      dep_files: [rsFile],
+      elapsed_secs: 0.01,
+    };
+
+    for (const useClient of ["auto", true]) {
+      const session = createMiresBuildSession({
+        crateDir: tmp.dir,
+        projectRoot: tmp.dir,
+        useClient,
+        execBuild: async () => report,
+      });
+      await session.build();
+      const emitted = session.getEmittedFiles();
+      assert.equal(emitted.get(sharedPath)?.kind, "shared");
+      assert.equal(emitted.get(sharedReactPath)?.kind, "shared");
+      assert.equal(emitted.get(manifestOnlySharedReactPath)?.kind, "shared");
+      assert.equal(emitted.get(clientPath)?.kind, "chunk");
+      assert.equal(emitted.get(clientPath)?.refreshEligible, true);
+
+      const loadedShared = await session.loadModule(sharedPath);
+      assert.ok(
+        !loadedShared.code.includes("use client"),
+        `useClient=${String(useClient)} must never tag shared.mjs:\n${loadedShared.code}`
+      );
+
+      const loadedSharedReact = await session.loadModule(sharedReactPath);
+      assert.ok(
+        !loadedSharedReact.code.includes("use client"),
+        `useClient=${String(useClient)} must never tag shared.react.mjs:\n${loadedSharedReact.code}`
+      );
+      assert.equal(loadedSharedReact.map?.mappings, "AAAA;AACA");
+
+      const loadedManifestOnlySharedReact = await session.loadModule(manifestOnlySharedReactPath);
+      assert.ok(
+        !loadedManifestOnlySharedReact.code.includes("use client"),
+        `useClient=${String(useClient)} must never tag manifest-indexed shared chunk:\n${loadedManifestOnlySharedReact.code}`
+      );
+
+      const loadedClient = await session.loadModule(clientPath);
+      assert.equal(loadedClient.code.match(/"use client"/g)?.length, 1);
+
+      const loadedModal = await session.loadModule(modalPath);
+      assert.ok(loadedModal.code.startsWith('"use client";\n'));
+    }
+  } finally {
+    tmp.cleanup();
+  }
+});
+
+test("react-refresh ASI newline check treats unary prefix keywords as continuations in const/let/var bindings", () => {
+  const codeA = [
+    "const helper = 1",
+    "export const tag = typeof",
+    "  helper",
+    "export function Card() { return tag; }",
+  ].join("\n");
+  const codeB = [
+    "const helper = 2",
+    "export const tag = typeof",
+    "  helper",
+    "export function Card() { return tag; }",
+  ].join("\n");
+  const exportsA = extractModuleExports(codeA);
+  const exportsB = extractModuleExports(codeB);
+  const fpA = computeNonComponentExportFingerprints(codeA, exportsA);
+  const fpB = computeNonComponentExportFingerprints(codeB, exportsB);
+  assert.equal(
+    nonComponentFingerprintsEqual(fpA, fpB),
+    false,
+    "editing `helper` referenced across `typeof\\nhelper` must change `tag` fingerprint"
+  );
 });

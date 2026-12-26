@@ -1308,33 +1308,112 @@ pub fn pack_rust_props<P: 'static>(props: P) -> mires::JsObject {
     }
 }
 
-/// Converts a static string literal child into a custom `#[prop(into)] children: T` type via
-/// `From<ReactNode>` without requiring `From<&str>` on `T` and without forcing a `From<ReactNode>`
-/// bound on unrelated `#[prop(into)]` components unless string-literal children are passed.
-pub trait IntoLitReactChild<T> {
-    fn into_lit_react_child(self) -> T;
+/// Fallback tier (Tier 2) for static string-literal `children` conversion: converts `&'static str`
+/// directly via `From<&'static str>` (e.g. `Cow<'static, str>`, `JsString`, `Box<str>`, `Arc<str>`,
+/// `String`, `&'static str`), passing the raw unescaped literal in compiled SSR so string-typed
+/// children are never double-escaped.
+#[repr(transparent)]
+pub struct LitChildStrFallback<T>(core::marker::PhantomData<fn() -> T>);
+
+impl<T> LitChildStrFallback<T> {
+    /// Zero-sized probe value.
+    pub const NEW: Self = Self(core::marker::PhantomData);
 }
 
-impl<T: From<ReactNode>> IntoLitReactChild<T> for &'static str {
+/// 2-tier Deref-chain probe for static string-literal `children` conversion on `#[component]`
+/// `#[prop(into)] children: T` and [`ReactNode`] builders:
+///
+/// - **Tier 1** (inherent on `LitChildProbe<T>`): `T: From<ReactNode>` — wraps via
+///   [`ReactNode::text`] in VDOM and compile-time HTML-escaped `ssr_html_node(ssr_html_from_str)`
+///   in compiled SSR.
+/// - **Tier 2** (`Deref` to [`LitChildStrFallback<T>`]): `T: From<&'static str>` — converts the
+///   raw unescaped literal via `T::from(raw)` in both VDOM and compiled SSR.
+///
+/// Types implementing both `From<ReactNode>` and `From<&'static str>` (such as [`ReactNode`]
+/// itself) deterministically resolve to Tier 1 so compiled SSR keeps compile-time HTML escaping.
+///
+/// Types implementing neither `From<ReactNode>` nor `From<&'static str>` fail closed at compile
+/// time when given a string-literal child:
+///
+/// ```compile_fail
+/// use mires_react::prelude::*;
+///
+/// #[derive(Clone)]
+/// struct IntOnly(i32);
+///
+/// impl From<i32> for IntOnly {
+///     fn from(n: i32) -> Self {
+///         Self(n)
+///     }
+/// }
+///
+/// #[component]
+/// fn IntOnlyWrap(#[prop(into)] children: IntOnly) -> Element {
+///     rsx! { <span>{children.0}</span> }
+/// }
+///
+/// fn bad() -> Element {
+///     rsx! { <IntOnlyWrap>"not an int"</IntOnlyWrap> }
+/// }
+/// ```
+#[repr(transparent)]
+pub struct LitChildProbe<T>(LitChildStrFallback<T>);
+
+impl<T> LitChildProbe<T> {
+    /// Zero-sized probe value.
+    pub const NEW: Self = Self(LitChildStrFallback::NEW);
+}
+
+impl<T> core::ops::Deref for LitChildProbe<T> {
+    type Target = LitChildStrFallback<T>;
+
     #[inline(always)]
-    fn into_lit_react_child(self) -> T {
-        T::from(ReactNode::text(self))
+    fn deref(&self) -> &Self::Target {
+        &self.0
     }
 }
 
-/// Compile-time HTML-escaped SSR counterpart to [`IntoLitReactChild`].
-#[cfg(feature = "ssr")]
-pub trait IntoSsrLitReactChild<T> {
-    fn into_ssr_lit_react_child(self) -> T;
+impl<T: From<ReactNode>> LitChildProbe<T> {
+    #[inline(always)]
+    #[must_use]
+    pub fn into_lit_child(&self, raw: &'static str) -> T {
+        T::from(ReactNode::text(raw))
+    }
+
+    #[cfg(feature = "ssr")]
+    #[inline(always)]
+    #[must_use]
+    pub fn into_ssr_lit_child(&self, _raw: &'static str, escaped_html: &'static str) -> T {
+        T::from(crate::ssr::ssr_html_node(crate::ssr::ssr_html_from_str(
+            escaped_html,
+        )))
+    }
+
+    #[inline(always)]
+    #[must_use]
+    pub const fn uses_react_node_tier(&self) -> bool {
+        true
+    }
 }
 
-#[cfg(feature = "ssr")]
-impl<T: From<ReactNode>> IntoSsrLitReactChild<T> for &'static str {
+impl<T: From<&'static str>> LitChildStrFallback<T> {
     #[inline(always)]
-    fn into_ssr_lit_react_child(self) -> T {
-        T::from(crate::ssr::ssr_html_node(crate::ssr::ssr_html_from_str(
-            self,
-        )))
+    #[must_use]
+    pub fn into_lit_child(&self, raw: &'static str) -> T {
+        T::from(raw)
+    }
+
+    #[cfg(feature = "ssr")]
+    #[inline(always)]
+    #[must_use]
+    pub fn into_ssr_lit_child(&self, raw: &'static str, _escaped_html: &'static str) -> T {
+        T::from(raw)
+    }
+
+    #[inline(always)]
+    #[must_use]
+    pub const fn uses_react_node_tier(&self) -> bool {
+        false
     }
 }
 

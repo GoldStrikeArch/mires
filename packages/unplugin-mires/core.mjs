@@ -1744,7 +1744,11 @@ export function indexEmittedFiles(report) {
     emitted.set(chunkPath, {
       path: chunkPath,
       sourceMap: chunkMap,
-      kind: isSharedRuntimeChunk ? "runtime" : "chunk",
+      kind: isSharedRuntimeChunk
+        ? "runtime"
+        : isSharedChunk && !isRscClientBoundaryChunk
+          ? "shared"
+          : "chunk",
       isLocalAsset: false,
       refreshEligible: !isSharedChunk || isRscClientBoundaryChunk,
     });
@@ -1807,14 +1811,19 @@ export function indexEmittedFiles(report) {
           (manifestEntry?.kind === "shared" &&
             (manifestEntry.name === "runtime" || manifestEntry.name.endsWith(".runtime")));
         const isEntryArtifact = manifestEntry?.kind === "entry";
+        const isSharedArtifact = manifestEntry?.kind === "shared";
         const isRscClientArtifact =
-          manifestEntry?.kind === "shared" &&
+          isSharedArtifact &&
           typeof manifestEntry.name === "string" &&
           manifestEntry.name.endsWith(".client");
         emitted.set(absPath, {
           path: absPath,
           sourceMap: relMap,
-          kind: isRuntimeArtifact ? "runtime" : "chunk",
+          kind: isRuntimeArtifact
+            ? "runtime"
+            : isSharedArtifact && !isRscClientArtifact
+              ? "shared"
+              : "chunk",
           isLocalAsset: false,
           refreshEligible: !isRuntimeArtifact && (isEntryArtifact || isRscClientArtifact),
         });
@@ -2535,6 +2544,7 @@ export function createMiresBuildSession(options = {}, meta = {}) {
     const prependClient =
       !entry.isLocalAsset &&
       entry.kind !== "runtime" &&
+      entry.kind !== "shared" &&
       shouldPrependUseClient(code, useClientMode, entry.path);
     if (prependClient) {
       code = `"use client";\n${code}`;

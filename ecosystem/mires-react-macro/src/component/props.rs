@@ -6,9 +6,7 @@ use proc_macro2::{Span, TokenStream};
 use quote::{format_ident, quote};
 use syn::{Ident, Lifetime};
 
-use crate::props_common::{
-    is_owned_string_type, is_react_node_type, strip_raw_ident, ParamSlot, PropShape, RenameProps,
-};
+use crate::props_common::{is_react_node_type, strip_raw_ident, ParamSlot, PropShape, RenameProps};
 
 use super::emit::ComponentEmitCtx;
 use super::export::rename_export_prop_key;
@@ -491,8 +489,20 @@ pub(super) fn emit_required_setters(bctx: &PropsBuilderCtx<'_>) -> TokenStream {
             quote! { __mires_value: #field_ty }
         };
 
-        let lit_method = if is_children && is_react_node_type(field_ty) {
+        let lit_method = if is_children {
+            let (probe_ty, probe_ctor) = lit_children_probe_tokens(field_ty, into);
             quote! {
+                #[doc(hidden)]
+                #[inline(always)]
+                #[allow(
+                    dead_code,
+                    non_snake_case,
+                    reason = "generated React component required string-literal children probe"
+                )]
+                pub fn __mires_lit_children_probe(&self) -> #probe_ty {
+                    #probe_ctor
+                }
+
                 #[doc(hidden)]
                 #[inline]
                 #[allow(
@@ -502,31 +512,9 @@ pub(super) fn emit_required_setters(bctx: &PropsBuilderCtx<'_>) -> TokenStream {
                 )]
                 pub fn #lit_setter(
                     self,
-                    __mires_value: &'static str,
+                    __mires_value: #field_ty,
                 ) -> #builder_ident #next_args {
-                    self.#field_ident(::mires_react::__private::ReactNode::text(__mires_value))
-                }
-            }
-        } else if is_children && into && !is_owned_string_type(field_ty) {
-            quote! {
-                #[doc(hidden)]
-                #[inline]
-                #[allow(
-                    dead_code,
-                    non_snake_case,
-                    reason = "generated React component required `into` string-literal children setter"
-                )]
-                pub fn #lit_setter<
-                    __MiresS: ::mires_react::__private::IntoLitReactChild<#field_ty>,
-                >(
-                    self,
-                    __mires_value: __MiresS,
-                ) -> #builder_ident #next_args {
-                    let __mires_conv: #field_ty =
-                        ::mires_react::__private::IntoLitReactChild::into_lit_react_child(
-                            __mires_value,
-                        );
-                    self.#field_ident(__mires_conv)
+                    self.#field_ident(__mires_value)
                 }
             }
         } else {
@@ -548,74 +536,6 @@ pub(super) fn emit_required_setters(bctx: &PropsBuilderCtx<'_>) -> TokenStream {
             }
         };
 
-        #[cfg(feature = "ssr")]
-        let ssr_lit_children_method = if is_children {
-            if is_react_node_type(field_ty) {
-                quote! {
-                    #[doc(hidden)]
-                    #[inline]
-                    #[allow(
-                        dead_code,
-                        non_snake_case,
-                        reason = "generated React component required SSR string-literal children setter"
-                    )]
-                    pub fn __mires_lit_children_ssr(
-                        self,
-                        _raw: &'static str,
-                        __mires_escaped_html: &'static str,
-                    ) -> #builder_ident #next_args {
-                        self.#field_ident(::mires_react::__private::ssr_html_node(
-                            ::mires_react::__private::ssr_html_from_str(__mires_escaped_html),
-                        ))
-                    }
-                }
-            } else if into && !is_owned_string_type(field_ty) {
-                quote! {
-                    #[doc(hidden)]
-                    #[inline]
-                    #[allow(
-                        dead_code,
-                        non_snake_case,
-                        reason = "generated React component required `into` SSR string-literal children setter"
-                    )]
-                    pub fn __mires_lit_children_ssr<
-                        __MiresS: ::mires_react::__private::IntoSsrLitReactChild<#field_ty>,
-                    >(
-                        self,
-                        _raw: &'static str,
-                        __mires_escaped_html: __MiresS,
-                    ) -> #builder_ident #next_args {
-                        let __mires_conv: #field_ty =
-                            ::mires_react::__private::IntoSsrLitReactChild::into_ssr_lit_react_child(
-                                __mires_escaped_html,
-                            );
-                        self.#field_ident(__mires_conv)
-                    }
-                }
-            } else {
-                quote! {
-                    #[doc(hidden)]
-                    #[inline]
-                    #[allow(
-                        dead_code,
-                        non_snake_case,
-                        reason = "generated React component required SSR string-literal children setter"
-                    )]
-                    pub fn __mires_lit_children_ssr<__MiresS: ::core::convert::Into<#field_ty>>(
-                        self,
-                        __mires_raw: __MiresS,
-                        _escaped_html: &'static str,
-                    ) -> #builder_ident #next_args {
-                        self.#lit_setter(__mires_raw)
-                    }
-                }
-            }
-        } else {
-            quote! {}
-        };
-        #[cfg(not(feature = "ssr"))]
-        let ssr_lit_children_method = quote! {};
-
         methods.push(quote! {
             #[doc(hidden)]
             #[inline]
@@ -635,7 +555,6 @@ pub(super) fn emit_required_setters(bctx: &PropsBuilderCtx<'_>) -> TokenStream {
             }
 
             #lit_method
-            #ssr_lit_children_method
         });
     }
     quote! {
@@ -766,6 +685,20 @@ fn emit_spread_and_mixin_methods(bctx: &PropsBuilderCtx<'_>) -> Vec<TokenStream>
     methods
 }
 
+fn lit_children_probe_tokens(ty: &syn::Type, into: bool) -> (TokenStream, TokenStream) {
+    if is_react_node_type(ty) || into {
+        (
+            quote! { ::mires_react::__private::LitChildProbe<#ty> },
+            quote! { ::mires_react::__private::LitChildProbe::NEW },
+        )
+    } else {
+        (
+            quote! { ::mires_react::__private::LitChildStrFallback<#ty> },
+            quote! { ::mires_react::__private::LitChildStrFallback::NEW },
+        )
+    }
+}
+
 fn emit_optional_lit_methods(
     field_ident: &Ident,
     lit_setter: &Ident,
@@ -782,10 +715,21 @@ fn emit_optional_lit_methods(
         }
     };
 
-    let lit_method = if is_children && is_react_node_type(inner_ty) {
-        let assigned =
-            wrap_val(quote! { ::mires_react::__private::ReactNode::text(__mires_value) });
+    if is_children {
+        let (probe_ty, probe_ctor) = lit_children_probe_tokens(inner_ty, into);
+        let assigned = wrap_val(quote! { __mires_value });
         quote! {
+            #[doc(hidden)]
+            #[inline(always)]
+            #[allow(
+                dead_code,
+                non_snake_case,
+                reason = "generated React component optional string-literal children probe"
+            )]
+            pub fn __mires_lit_children_probe(&self) -> #probe_ty {
+                #probe_ctor
+            }
+
             #[doc(hidden)]
             #[inline]
             #[allow(
@@ -793,29 +737,7 @@ fn emit_optional_lit_methods(
                 non_snake_case,
                 reason = "generated React component optional string-literal children setter"
             )]
-            pub fn #lit_setter(mut self, __mires_value: &'static str) -> Self {
-                self.#field_ident = #assigned;
-                self
-            }
-        }
-    } else if is_children && into && !is_owned_string_type(inner_ty) {
-        let assigned = wrap_val(quote! {
-            ::mires_react::__private::IntoLitReactChild::into_lit_react_child(__mires_value)
-        });
-        quote! {
-            #[doc(hidden)]
-            #[inline]
-            #[allow(
-                dead_code,
-                non_snake_case,
-                reason = "generated React component optional `into` string-literal children setter"
-            )]
-            pub fn #lit_setter<
-                __MiresS: ::mires_react::__private::IntoLitReactChild<#inner_ty>,
-            >(
-                mut self,
-                __mires_value: __MiresS,
-            ) -> Self {
+            pub fn #lit_setter(mut self, __mires_value: #inner_ty) -> Self {
                 self.#field_ident = #assigned;
                 self
             }
@@ -838,85 +760,6 @@ fn emit_optional_lit_methods(
                 self
             }
         }
-    };
-
-    #[cfg(feature = "ssr")]
-    let ssr_lit_children_method = if is_children {
-        if is_react_node_type(inner_ty) {
-            let assigned = wrap_val(quote! {
-                ::mires_react::__private::ssr_html_node(
-                    ::mires_react::__private::ssr_html_from_str(__mires_escaped_html),
-                )
-            });
-            quote! {
-                #[doc(hidden)]
-                #[inline]
-                #[allow(
-                    dead_code,
-                    non_snake_case,
-                    reason = "generated React component optional SSR string-literal children setter"
-                )]
-                pub fn __mires_lit_children_ssr(
-                    mut self,
-                    _raw: &'static str,
-                    __mires_escaped_html: &'static str,
-                ) -> Self {
-                    self.#field_ident = #assigned;
-                    self
-                }
-            }
-        } else if into && !is_owned_string_type(inner_ty) {
-            let assigned = wrap_val(quote! {
-                ::mires_react::__private::IntoSsrLitReactChild::into_ssr_lit_react_child(
-                    __mires_escaped_html,
-                )
-            });
-            quote! {
-                #[doc(hidden)]
-                #[inline]
-                #[allow(
-                    dead_code,
-                    non_snake_case,
-                    reason = "generated React component optional `into` SSR string-literal children setter"
-                )]
-                pub fn __mires_lit_children_ssr<
-                    __MiresS: ::mires_react::__private::IntoSsrLitReactChild<#inner_ty>,
-                >(
-                    mut self,
-                    _raw: &'static str,
-                    __mires_escaped_html: __MiresS,
-                ) -> Self {
-                    self.#field_ident = #assigned;
-                    self
-                }
-            }
-        } else {
-            quote! {
-                #[doc(hidden)]
-                #[inline]
-                #[allow(
-                    dead_code,
-                    non_snake_case,
-                    reason = "generated React component optional SSR string-literal children setter"
-                )]
-                pub fn __mires_lit_children_ssr<__MiresS: ::core::convert::Into<#inner_ty>>(
-                    self,
-                    __mires_raw: __MiresS,
-                    _escaped_html: &'static str,
-                ) -> Self {
-                    self.#lit_setter(__mires_raw)
-                }
-            }
-        }
-    } else {
-        quote! {}
-    };
-    #[cfg(not(feature = "ssr"))]
-    let ssr_lit_children_method = quote! {};
-
-    quote! {
-        #lit_method
-        #ssr_lit_children_method
     }
 }
 

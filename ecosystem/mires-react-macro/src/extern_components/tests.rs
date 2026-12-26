@@ -309,7 +309,9 @@ fn extern_components_js_value_props_use_into_extern_js_prop_and_omit_undefined()
     );
     assert!(out.contains("pub fn __mires_lit_variant"), "{out}");
     assert!(out.contains("pub fn __mires_lit_payload"), "{out}");
+    assert!(
+        out.contains("pub fn __mires_lit_children_probe (& self) -> :: mires_react :: __private :: LitChildStrFallback < & 'static str >"),
+        "{out}"
+    );
     assert!(out.contains("pub fn __mires_lit_children"), "{out}");
-    #[cfg(feature = "ssr")]
-    assert!(out.contains("pub fn __mires_lit_children_ssr"), "{out}");
 }

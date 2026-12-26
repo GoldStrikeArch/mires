@@ -202,6 +202,7 @@ fn emit_required_prop_methods(
         }
     };
 
+    let is_children = strip_raw_ident(field_ident) == "children";
     let (
         fn_generics,
         param_ty,
@@ -213,6 +214,11 @@ fn emit_required_prop_methods(
         lit_body,
         lit_reason,
     ) = if is_react_node_type(ty) {
+        let lit_param_ty = if is_children {
+            quote! { ::mires_react::__private::ReactNode }
+        } else {
+            quote! { &str }
+        };
         (
             quote! {},
             quote! { impl ::mires_react::__private::IntoReactNode },
@@ -220,7 +226,7 @@ fn emit_required_prop_methods(
             quote! { let __mires_val = __mires_value.into_react_node().as_value(); },
             "generated external component required ReactNode prop setter",
             quote! {},
-            quote! { &str },
+            lit_param_ty,
             quote! { self.#field_ident(__mires_value) },
             "generated external component required string-literal prop setter",
         )
@@ -348,54 +354,14 @@ fn emit_required_prop_methods(
         },
     });
 
-    #[cfg(feature = "ssr")]
-    let ssr_lit_children_method = if strip_raw_ident(field_ident) == "children" {
-        if is_react_node_type(ty) {
-            quote! {
-                #[doc(hidden)]
-                #[inline(always)]
-                #[allow(
-                    dead_code,
-                    non_snake_case,
-                    reason = "generated external component required SSR string-literal children setter"
-                )]
-                pub fn __mires_lit_children_ssr(
-                    self,
-                    _raw: &'static str,
-                    __mires_escaped_html: &'static str,
-                ) -> #ret_ty
-                #where_clause
-                {
-                    self.#field_ident(::mires_react::__private::ssr_html_node(
-                        ::mires_react::__private::ssr_html_from_str(__mires_escaped_html),
-                    ))
-                }
-            }
-        } else {
-            quote! {
-                #[doc(hidden)]
-                #[inline(always)]
-                #[allow(
-                    dead_code,
-                    non_snake_case,
-                    reason = "generated external component required SSR string-literal children setter"
-                )]
-                pub fn __mires_lit_children_ssr #lit_generics(
-                    self,
-                    __mires_raw: #lit_param_ty,
-                    _escaped_html: &'static str,
-                ) -> #ret_ty
-                #where_clause
-                {
-                    self.#lit_setter(__mires_raw)
-                }
-            }
-        }
+    let lit_children_probe = if is_children {
+        emit_lit_children_probe(
+            is_react_node_type(ty),
+            "generated external component required string-literal children probe",
+        )
     } else {
         quote! {}
     };
-    #[cfg(not(feature = "ssr"))]
-    let ssr_lit_children_method = quote! {};
 
     let lit_method = emit_setter_method(SetterMethodSpec {
         method_ident: lit_setter,
@@ -410,8 +376,8 @@ fn emit_required_prop_methods(
 
     quote! {
         #main_method
+        #lit_children_probe
         #lit_method
-        #ssr_lit_children_method
     }
 }
 
@@ -554,20 +520,28 @@ pub(super) fn emit_optional_setter(
     kind: &OptionalSetterKind<'_>,
 ) -> TokenStream {
     let receiver = target.receiver();
+    let is_children = strip_raw_ident(field_ident) == "children";
     let (fn_generics, param_ty, where_clause, body, reason, lit_spec) = match kind {
-        OptionalSetterKind::ReactNode => (
-            quote! {},
-            quote! { impl ::mires_react::__private::IntoReactNode },
-            quote! {},
-            target.emit_unconditional(quote! { __mires_value.into_react_node().as_value() }),
-            "generated external component optional ReactNode prop setter",
-            Some((
+        OptionalSetterKind::ReactNode => {
+            let lit_param = if is_children {
+                quote! { ::mires_react::__private::ReactNode }
+            } else {
+                quote! { &str }
+            };
+            (
                 quote! {},
-                quote! { &str },
-                quote! { self.#field_ident(__mires_value) },
-                "generated external component optional string-literal prop setter",
-            )),
-        ),
+                quote! { impl ::mires_react::__private::IntoReactNode },
+                quote! {},
+                target.emit_unconditional(quote! { __mires_value.into_react_node().as_value() }),
+                "generated external component optional ReactNode prop setter",
+                Some((
+                    quote! {},
+                    lit_param,
+                    quote! { self.#field_ident(__mires_value) },
+                    "generated external component optional string-literal prop setter",
+                )),
+            )
+        }
         OptionalSetterKind::Style => (
             quote! {},
             quote! { impl ::mires_react::__private::IntoStyle },
@@ -723,45 +697,7 @@ pub(super) fn emit_optional_setter(
             None,
         ),
         OptionalSetterKind::Generic(inner_ty) => {
-            let (lts, named_inner) = inject_elided_lifetimes(inner_ty);
-            let val_generics = if lts.is_empty() {
-                quote! { <__MiresV: ::mires_react::__private::IntoExternOptionalProp<#named_inner>> }
-            } else {
-                quote! { <#(#lts,)* __MiresV: ::mires_react::__private::IntoExternOptionalProp<#named_inner>> }
-            };
-            let lit_generics = if lts.is_empty() {
-                quote! { <__MiresS: ::core::convert::Into<#named_inner>> }
-            } else {
-                quote! { <#(#lts,)* __MiresS: ::core::convert::Into<#named_inner>> }
-            };
-            (
-                val_generics,
-                quote! { __MiresV },
-                quote! {},
-                target.emit_if_some(
-                    quote! { __mires_v },
-                    quote! {
-                        ::mires_react::__private::IntoExternOptionalProp::into_extern_optional_prop(
-                            __mires_value,
-                        )
-                    },
-                    quote! {{
-                        let __mires_ep = __mires_v;
-                        ::mires_react::__private::extern_prop_probe(&__mires_ep)
-                            .into_extern_prop(__mires_ep)
-                    }},
-                ),
-                "generated external component optional prop setter",
-                Some((
-                    lit_generics,
-                    quote! { __MiresS },
-                    quote! {
-                        let __mires_v: #named_inner = ::core::convert::Into::into(__mires_value);
-                        self.#field_ident(::core::option::Option::Some(__mires_v))
-                    },
-                    "generated external component optional string-literal prop setter",
-                )),
-            )
+            optional_generic_setter_spec(field_ident, target, inner_ty)
         }
     };
 
@@ -775,16 +711,14 @@ pub(super) fn emit_optional_setter(
         reason,
         body,
     });
-    #[cfg(feature = "ssr")]
-    let ssr_lit_children_method = emit_optional_ssr_lit_children(
-        field_ident,
-        lit_setter,
-        kind,
-        lit_spec.as_ref(),
-        &where_clause,
-    );
-    #[cfg(not(feature = "ssr"))]
-    let ssr_lit_children_method = quote! {};
+    let lit_children_probe = if is_children && lit_spec.is_some() {
+        emit_lit_children_probe(
+            matches!(kind, OptionalSetterKind::ReactNode),
+            "generated external component optional string-literal children probe",
+        )
+    } else {
+        quote! {}
+    };
 
     let lit_method = lit_spec.map(|(lit_gen, lit_param, lit_body, lit_reason)| {
         emit_setter_method(SetterMethodSpec {
@@ -801,64 +735,86 @@ pub(super) fn emit_optional_setter(
 
     quote! {
         #main_method
+        #lit_children_probe
         #lit_method
-        #ssr_lit_children_method
     }
 }
 
-#[cfg(feature = "ssr")]
-fn emit_optional_ssr_lit_children(
+type OptionalLitSpec = (TokenStream, TokenStream, TokenStream, &'static str);
+type OptionalSetterParts = (
+    TokenStream,
+    TokenStream,
+    TokenStream,
+    TokenStream,
+    &'static str,
+    Option<OptionalLitSpec>,
+);
+
+fn optional_generic_setter_spec(
     field_ident: &Ident,
-    lit_setter: &Ident,
-    kind: &OptionalSetterKind<'_>,
-    lit_spec: Option<&(TokenStream, TokenStream, TokenStream, &'static str)>,
-    where_clause: &TokenStream,
-) -> TokenStream {
-    if strip_raw_ident(field_ident) != "children" {
-        return quote! {};
-    }
-    if matches!(kind, OptionalSetterKind::ReactNode) {
-        quote! {
-            #[doc(hidden)]
-            #[inline(always)]
-            #[allow(
-                dead_code,
-                non_snake_case,
-                reason = "generated external component optional SSR string-literal children setter"
-            )]
-            pub fn __mires_lit_children_ssr(
-                self,
-                _raw: &'static str,
-                __mires_escaped_html: &'static str,
-            ) -> Self
-            #where_clause
-            {
-                self.#field_ident(::mires_react::__private::ssr_html_node(
-                    ::mires_react::__private::ssr_html_from_str(__mires_escaped_html),
-                ))
-            }
-        }
-    } else if let Some((lit_gen, lit_param, _, _)) = lit_spec {
-        quote! {
-            #[doc(hidden)]
-            #[inline(always)]
-            #[allow(
-                dead_code,
-                non_snake_case,
-                reason = "generated external component optional SSR string-literal children setter"
-            )]
-            pub fn __mires_lit_children_ssr #lit_gen(
-                self,
-                __mires_raw: #lit_param,
-                _escaped_html: &'static str,
-            ) -> Self
-            #where_clause
-            {
-                self.#lit_setter(__mires_raw)
-            }
-        }
+    target: &OptionalStoreTarget<'_>,
+    inner_ty: &Type,
+) -> OptionalSetterParts {
+    let (lts, named_inner) = inject_elided_lifetimes(inner_ty);
+    let val_generics = if lts.is_empty() {
+        quote! { <__MiresV: ::mires_react::__private::IntoExternOptionalProp<#named_inner>> }
     } else {
-        quote! {}
+        quote! { <#(#lts,)* __MiresV: ::mires_react::__private::IntoExternOptionalProp<#named_inner>> }
+    };
+    let lit_generics = if lts.is_empty() {
+        quote! { <__MiresS: ::core::convert::Into<#named_inner>> }
+    } else {
+        quote! { <#(#lts,)* __MiresS: ::core::convert::Into<#named_inner>> }
+    };
+    (
+        val_generics,
+        quote! { __MiresV },
+        quote! {},
+        target.emit_if_some(
+            quote! { __mires_v },
+            quote! {
+                ::mires_react::__private::IntoExternOptionalProp::into_extern_optional_prop(
+                    __mires_value,
+                )
+            },
+            quote! {{
+                let __mires_ep = __mires_v;
+                ::mires_react::__private::extern_prop_probe(&__mires_ep)
+                    .into_extern_prop(__mires_ep)
+            }},
+        ),
+        "generated external component optional prop setter",
+        Some((
+            lit_generics,
+            quote! { __MiresS },
+            quote! {
+                let __mires_v: #named_inner = ::core::convert::Into::into(__mires_value);
+                self.#field_ident(::core::option::Option::Some(__mires_v))
+            },
+            "generated external component optional string-literal prop setter",
+        )),
+    )
+}
+
+fn emit_lit_children_probe(is_react_node: bool, reason: &'static str) -> TokenStream {
+    let (probe_ty, probe_ctor) = if is_react_node {
+        (
+            quote! { ::mires_react::__private::LitChildProbe<::mires_react::__private::ReactNode> },
+            quote! { ::mires_react::__private::LitChildProbe::NEW },
+        )
+    } else {
+        (
+            quote! { ::mires_react::__private::LitChildStrFallback<&'static str> },
+            quote! { ::mires_react::__private::LitChildStrFallback::NEW },
+        )
+    };
+    quote! {
+        #[doc(hidden)]
+        #[inline(always)]
+        #[allow(dead_code, non_snake_case, reason = #reason)]
+        pub fn __mires_lit_children_probe(&self) -> #probe_ty {
+            #probe_ctor
+        }
     }
 }
 

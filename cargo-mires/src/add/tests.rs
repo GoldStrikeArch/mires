@@ -3177,3 +3177,236 @@ fn vite_config_plugins_formatting_handles_inline_empty_multiline_and_4space_inde
         )
     );
 }
+
+#[test]
+fn workspace_member_glob_matching_and_exclude_precedence() {
+    use super::cargo_toml::{workspace_relation_for_rel_path, WorkspaceRelation};
+
+    let ws = concat!(
+        "[workspace]\n",
+        "resolver = \"2\"\n",
+        "members = [\"crates/*\", \"packages/**\", \"apps/app-?\", \"tools/[ab]*\"]\n",
+        "exclude = [\"crates/excluded\", \"packages/legacy/*\"]\n",
+    );
+
+    assert_eq!(
+        workspace_relation_for_rel_path(ws, "crates/ui"),
+        WorkspaceRelation::Member
+    );
+    assert_eq!(
+        workspace_relation_for_rel_path(ws, "crates/ui/nested"),
+        WorkspaceRelation::NotInMembers
+    );
+    assert_eq!(
+        workspace_relation_for_rel_path(ws, "apps/web/rust"),
+        WorkspaceRelation::NotInMembers
+    );
+    assert_eq!(
+        workspace_relation_for_rel_path(ws, "packages/deep/sub/crate"),
+        WorkspaceRelation::Member
+    );
+    assert_eq!(
+        workspace_relation_for_rel_path(ws, "apps/app-1"),
+        WorkspaceRelation::Member
+    );
+    assert_eq!(
+        workspace_relation_for_rel_path(ws, "apps/app-10"),
+        WorkspaceRelation::NotInMembers
+    );
+    assert_eq!(
+        workspace_relation_for_rel_path(ws, "tools/alpha"),
+        WorkspaceRelation::Member
+    );
+    assert_eq!(
+        workspace_relation_for_rel_path(ws, "tools/gamma"),
+        WorkspaceRelation::NotInMembers
+    );
+    // `exclude` takes precedence over `members` and applies to descendants.
+    assert_eq!(
+        workspace_relation_for_rel_path(ws, "crates/excluded"),
+        WorkspaceRelation::Excluded
+    );
+    assert_eq!(
+        workspace_relation_for_rel_path(ws, "crates/excluded/sub"),
+        WorkspaceRelation::Excluded
+    );
+    assert_eq!(
+        workspace_relation_for_rel_path(ws, "packages/legacy/old/rust"),
+        WorkspaceRelation::Excluded
+    );
+}
+
+#[test]
+fn add_init_rust_inside_unmatching_ancestor_workspace_emits_standalone_workspace_table() {
+    use crate::cli::AddInitRustOptions;
+    use std::process::Command;
+
+    let repo = temp_dir("init-rust-unmatching-workspace");
+    let crates_core = repo.join("crates").join("core");
+    let web_dir = repo.join("apps").join("web");
+    fs::create_dir_all(crates_core.join("src")).unwrap();
+    fs::create_dir_all(&web_dir).unwrap();
+    fs::write(
+        repo.join("Cargo.toml"),
+        "[workspace]\nresolver = \"2\"\nmembers = [\"crates/*\"]\nexclude = [\"ignored/*\"]\n",
+    )
+    .unwrap();
+    fs::write(
+        crates_core.join("Cargo.toml"),
+        "[package]\nname = \"core-lib\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    fs::write(crates_core.join("src").join("lib.rs"), "").unwrap();
+    fs::write(
+        web_dir.join("package.json"),
+        "{\n  \"name\": \"web\",\n  \"devDependencies\": { \"vite\": \"^8.0.0\" }\n}\n",
+    )
+    .unwrap();
+    fs::write(
+        web_dir.join("vite.config.ts"),
+        "import { defineConfig } from \"vite\";\nexport default defineConfig({ plugins: [] });\n",
+    )
+    .unwrap();
+
+    // 1. Running `cargo mires add --init-rust --vite` inside `monorepo/apps/web/` (NOT matched by
+    //    `members = ["crates/*"]`) creates `apps/web/rust/Cargo.toml` WITH `[workspace]` so Cargo
+    //    accepts it as a valid standalone root and Next steps uses `--manifest-path`.
+    let web_opts = AddCliOptions {
+        vite: true,
+        init_rust: Some(AddInitRustOptions {
+            name: None,
+            example: false,
+        }),
+        ..AddCliOptions::default()
+    };
+    let report = add_to_project_with_cwd(&web_opts, &web_dir).unwrap();
+    let rust_manifest = web_dir.join("rust").join("Cargo.toml");
+    let cargo_text = fs::read_to_string(&rust_manifest).unwrap();
+    assert!(
+        cargo_text.contains("[workspace]\n"),
+        "generated Cargo.toml outside ancestor workspace members must declare [workspace]:\n{cargo_text}"
+    );
+    assert_eq!(report.workspace_membership, WorkspaceMembership::Standalone);
+
+    let steps = next_steps_lines(&report, &web_opts);
+    let expected_manifest = PathBuf::from("rust")
+        .join("Cargo.toml")
+        .display()
+        .to_string();
+    assert!(
+        steps.iter().any(|line| {
+            line == &format!("cargo mires types --manifest-path {expected_manifest}")
+        }),
+        "Next steps must use --manifest-path, got: {steps:?}"
+    );
+    assert!(
+        steps.iter().all(|line| !line.contains(" -p ")),
+        "Next steps must NOT emit bogus `-p` flag, got: {steps:?}"
+    );
+
+    let meta_out = Command::new("cargo")
+        .args([
+            "metadata",
+            "--no-deps",
+            "--format-version",
+            "1",
+            "--manifest-path",
+        ])
+        .arg(&rust_manifest)
+        .output()
+        .expect("spawn cargo metadata");
+    assert!(
+        meta_out.status.success(),
+        "cargo metadata must succeed for generated standalone crate:\nstderr: {}",
+        String::from_utf8_lossy(&meta_out.stderr)
+    );
+
+    // Re-running is idempotent and preserves Standalone membership.
+    let rerun = add_to_project_with_cwd(&web_opts, &web_dir).unwrap();
+    assert_eq!(rerun.workspace_membership, WorkspaceMembership::Standalone);
+    assert!(rerun
+        .actions
+        .iter()
+        .all(|a| a.status == ActionStatus::Unchanged));
+
+    // 2. Excluded path (`ignored/demo`) also emits `[workspace]` and validates with Cargo.
+    let excluded_opts = AddCliOptions {
+        path: PathBuf::from("ignored").join("demo"),
+        init_rust: Some(AddInitRustOptions {
+            name: None,
+            example: false,
+        }),
+        ..AddCliOptions::default()
+    };
+    let excluded_report = add_to_project_with_cwd(&excluded_opts, &repo).unwrap();
+    let excluded_manifest = repo.join("ignored").join("demo").join("Cargo.toml");
+    assert!(fs::read_to_string(&excluded_manifest)
+        .unwrap()
+        .contains("[workspace]\n"));
+    assert_eq!(
+        excluded_report.workspace_membership,
+        WorkspaceMembership::Standalone
+    );
+    let excluded_meta = Command::new("cargo")
+        .args([
+            "metadata",
+            "--no-deps",
+            "--format-version",
+            "1",
+            "--manifest-path",
+        ])
+        .arg(&excluded_manifest)
+        .output()
+        .expect("spawn cargo metadata");
+    assert!(
+        excluded_meta.status.success(),
+        "cargo metadata failed for excluded crate:\n{}",
+        String::from_utf8_lossy(&excluded_meta.stderr)
+    );
+
+    // 3. Path matching `members = ["crates/*"]` (`crates/web-ui`) joins the workspace cleanly
+    //    WITHOUT emitting `[workspace]`, and Next steps uses `-p web-ui`.
+    let member_opts = AddCliOptions {
+        path: PathBuf::from("crates").join("web-ui"),
+        init_rust: Some(AddInitRustOptions {
+            name: None,
+            example: false,
+        }),
+        ..AddCliOptions::default()
+    };
+    let member_report = add_to_project_with_cwd(&member_opts, &repo).unwrap();
+    let member_manifest = repo.join("crates").join("web-ui").join("Cargo.toml");
+    let member_cargo = fs::read_to_string(&member_manifest).unwrap();
+    assert!(
+        !member_cargo.contains("[workspace]"),
+        "crate matching ancestor workspace members should join workspace:\n{member_cargo}"
+    );
+    assert_eq!(
+        member_report.workspace_membership,
+        WorkspaceMembership::SameWorkspace
+    );
+    assert!(
+        next_steps_lines(&member_report, &member_opts)
+            .iter()
+            .any(|line| line.contains(" -p web-ui")),
+        "workspace member Next steps should use -p web-ui"
+    );
+    let member_meta = Command::new("cargo")
+        .args([
+            "metadata",
+            "--no-deps",
+            "--format-version",
+            "1",
+            "--manifest-path",
+        ])
+        .arg(&member_manifest)
+        .output()
+        .expect("spawn cargo metadata");
+    assert!(
+        member_meta.status.success(),
+        "cargo metadata failed for new workspace member:\n{}",
+        String::from_utf8_lossy(&member_meta.stderr)
+    );
+
+    fs::remove_dir_all(&repo).unwrap();
+}

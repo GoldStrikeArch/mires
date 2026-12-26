@@ -64,18 +64,16 @@ impl SuspensePropsBuilder {
     }
 
     #[doc(hidden)]
+    #[inline(always)]
     #[must_use]
-    pub fn __mires_lit_children(self, value: &str) -> Self {
-        self.children(value)
+    pub fn __mires_lit_children_probe(&self) -> crate::__private::LitChildProbe<ReactNode> {
+        crate::__private::LitChildProbe::NEW
     }
 
-    #[cfg(feature = "ssr")]
     #[doc(hidden)]
     #[must_use]
-    pub fn __mires_lit_children_ssr(self, _raw: &'static str, escaped_html: &'static str) -> Self {
-        self.children(crate::ssr::ssr_html_node(crate::ssr::ssr_html_from_str(
-            escaped_html,
-        )))
+    pub fn __mires_lit_children(self, value: ReactNode) -> Self {
+        self.children(value)
     }
 
     #[must_use]
@@ -317,18 +315,16 @@ impl ErrorBoundaryPropsBuilder {
     }
 
     #[doc(hidden)]
+    #[inline(always)]
     #[must_use]
-    pub fn __mires_lit_children(self, value: &str) -> Self {
-        self.children(value)
+    pub fn __mires_lit_children_probe(&self) -> crate::__private::LitChildProbe<ReactNode> {
+        crate::__private::LitChildProbe::NEW
     }
 
-    #[cfg(feature = "ssr")]
     #[doc(hidden)]
     #[must_use]
-    pub fn __mires_lit_children_ssr(self, _raw: &'static str, escaped_html: &'static str) -> Self {
-        self.children(crate::ssr::ssr_html_node(crate::ssr::ssr_html_from_str(
-            escaped_html,
-        )))
+    pub fn __mires_lit_children(self, value: ReactNode) -> Self {
+        self.children(value)
     }
 
     #[must_use]

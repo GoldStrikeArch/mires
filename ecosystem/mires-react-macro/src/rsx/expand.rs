@@ -435,6 +435,26 @@ fn expand_component_props<E: NodeExpander>(
     expand_component_props_inner(comp, None, expander)
 }
 
+fn wrap_lit_children_probe(
+    builder_expr: TokenStream,
+    lit: &syn::LitStr,
+    tail: TokenStream,
+) -> TokenStream {
+    let b_ident = Ident::new("__mires_b", Span::mixed_site());
+    let c_ident = Ident::new("__mires_c", Span::mixed_site());
+    let probe_call = quote_spanned! { lit.span() => #b_ident.__mires_lit_children_probe() };
+    let conv_call = quote_spanned! { lit.span() => .into_lit_child(#lit) };
+    let set_call = quote_spanned! { lit.span() => #b_ident.__mires_lit_children(#c_ident) };
+    quote! {
+        match #builder_expr {
+            #b_ident => {
+                let #c_ident = #probe_call #conv_call;
+                #set_call #tail
+            }
+        }
+    }
+}
+
 fn expand_component_props_inner<E: NodeExpander>(
     comp: &ComponentElement,
     custom_children: Option<TokenStream>,
@@ -442,35 +462,52 @@ fn expand_component_props_inner<E: NodeExpander>(
 ) -> TokenStream {
     let path = &comp.path;
     let turbofish = comp.turbofish.as_ref();
-    let prop_calls: Vec<TokenStream> = comp
-        .attrs
-        .iter()
-        .map(|attr| match attr {
+    let mut builder_expr = quote! { #path::__mires_props_builder #turbofish() };
+    for attr in &comp.attrs {
+        match attr {
             ComponentAttr::Prop(prop) => {
                 let ident = &prop.ident;
                 match &prop.value {
                     AttrValue::Lit(lit) => {
                         let raw = strip_raw_ident(ident);
-                        let lit_setter = format_ident!("__mires_lit_{raw}", span = ident.span());
-                        quote_spanned! { lit.span() => .#lit_setter(#lit) }
+                        if raw == "children" {
+                            builder_expr = wrap_lit_children_probe(builder_expr, lit, quote! {});
+                        } else {
+                            let lit_setter =
+                                format_ident!("__mires_lit_{raw}", span = ident.span());
+                            let call = quote_spanned! { lit.span() => .#lit_setter(#lit) };
+                            builder_expr = quote! { #builder_expr #call };
+                        }
                     }
                     AttrValue::Expr(expr) => {
                         let expr_tokens = expander.expand_expr(expr);
-                        quote! { .#ident(#expr_tokens) }
+                        builder_expr = quote! { #builder_expr .#ident(#expr_tokens) };
                     }
-                    AttrValue::BoolTrue(span) => quote_spanned! { *span => .#ident(true) },
+                    AttrValue::BoolTrue(span) => {
+                        let call = quote_spanned! { *span => .#ident(true) };
+                        builder_expr = quote! { #builder_expr #call };
+                    }
                 }
             }
             ComponentAttr::DataOrAria { js_name, value } => {
                 let val_tokens = expand_html_attr_value(value, expander);
-                quote! { .__mires_attr(#js_name, ::mires_react::__private::prop_val(#val_tokens)) }
+                builder_expr = quote! {
+                    #builder_expr .__mires_attr(#js_name, ::mires_react::__private::prop_val(#val_tokens))
+                };
             }
             ComponentAttr::Spread(expr) => {
                 let expr_tokens = expander.expand_expr(expr);
-                quote! { .__mires_spread(#expr_tokens) }
+                builder_expr = quote! { #builder_expr .__mires_spread(#expr_tokens) };
             }
-        })
-        .collect();
+        }
+    }
+
+    let build_call = quote_spanned! { path.span() => .build() };
+    if custom_children.is_none() {
+        if let [RsxChild::Text(lit)] = comp.children.as_slice() {
+            return wrap_lit_children_probe(builder_expr, lit, build_call);
+        }
+    }
 
     let children_call = if let Some(ch_expr) = custom_children {
         quote! { .children(#ch_expr) }
@@ -482,10 +519,8 @@ fn expand_component_props_inner<E: NodeExpander>(
         expand_component_children(&comp.children, expander)
     };
 
-    let build_call = quote_spanned! { path.span() => .build() };
     quote! {
-        #path::__mires_props_builder #turbofish()
-            #(#prop_calls)*
+        #builder_expr
             #children_call
             #build_call
     }
@@ -497,8 +532,8 @@ fn expand_component_children<E: NodeExpander>(
 ) -> TokenStream {
     match children {
         [] => quote! {},
-        [RsxChild::Text(lit)] => {
-            quote_spanned! { lit.span() => .__mires_lit_children(#lit) }
+        [RsxChild::Text(_)] => {
+            unreachable!("single literal text children are lowered via wrap_lit_children_probe")
         }
         [single] => {
             let child_expr = expand_child_into_react_node(single, expander);

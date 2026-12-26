@@ -28,6 +28,10 @@ pub(in super::super) enum UnitDest {
     Stdout,
     /// Entry unit written to a file on disk (emits public exports, classes, and `.d.ts` sidecars).
     File(PathBuf),
+    /// Entry unit written to a file on disk classified as a React Client Component boundary under
+    /// `--rsc-split`: emits `"use client";\n` (with shifted source map), public exports, classes,
+    /// and its own `.d.ts` sidecar.
+    ClientEntryFile(PathBuf),
     /// Mixed RSC primary barrel written to a file on disk: emits public exports, classes,
     /// explicit named re-exports from its synthesized client boundary chunk, and unified `.d.ts`.
     RscBarrelFile {
@@ -55,6 +59,7 @@ impl UnitDest {
         match self {
             Self::Stdout => None,
             Self::File(path)
+            | Self::ClientEntryFile(path)
             | Self::RscBarrelFile { path, .. }
             | Self::ClientBoundaryFile(path)
             | Self::SharedFile(path) => Some(path.as_path()),
@@ -66,12 +71,15 @@ impl UnitDest {
     }
 
     pub(in super::super) const fn emits_dts(&self) -> bool {
-        matches!(self, Self::File(_) | Self::RscBarrelFile { .. })
+        matches!(
+            self,
+            Self::File(_) | Self::ClientEntryFile(_) | Self::RscBarrelFile { .. }
+        )
     }
 
     pub(in super::super) const fn leading_directive(&self) -> Option<&'static str> {
         match self {
-            Self::ClientBoundaryFile(_) => Some("\"use client\";\n"),
+            Self::ClientEntryFile(_) | Self::ClientBoundaryFile(_) => Some("\"use client\";\n"),
             Self::Stdout | Self::File(_) | Self::RscBarrelFile { .. } | Self::SharedFile(_) => None,
         }
     }
@@ -81,9 +89,11 @@ impl UnitDest {
             Self::RscBarrelFile {
                 client_reexport, ..
             } => Some(client_reexport),
-            Self::Stdout | Self::File(_) | Self::ClientBoundaryFile(_) | Self::SharedFile(_) => {
-                None
-            }
+            Self::Stdout
+            | Self::File(_)
+            | Self::ClientEntryFile(_)
+            | Self::ClientBoundaryFile(_)
+            | Self::SharedFile(_) => None,
         }
     }
 }

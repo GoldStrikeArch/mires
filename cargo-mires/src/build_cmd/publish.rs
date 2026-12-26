@@ -6,7 +6,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
-use mires_config::{Artifact, ArtifactKind, ArtifactManifest, SafeRelPath, Sha256Hex};
+use mires_config::{Artifact, ArtifactKind, ArtifactManifest, EntryKind, SafeRelPath, Sha256Hex};
 
 use crate::cli::OutputFormat;
 use crate::error::{command_failed, io_err, MiresError, Result};
@@ -682,10 +682,10 @@ impl<'a> ArtifactPublisher<'a> {
             .and_then(|n| n.to_str())
             .map(str::to_owned);
 
-        let entry_name_by_program: BTreeMap<&str, &str> = doc
+        let entry_by_program: BTreeMap<&str, (&str, EntryKind)> = doc
             .entries
             .iter()
-            .map(|(entry_name, entry)| (entry.program.as_str(), entry_name.as_str()))
+            .map(|(entry_name, entry)| (entry.program.as_str(), (entry_name.as_str(), entry.kind)))
             .collect();
 
         let mut shifted_maps: BTreeSet<String> = BTreeSet::new();
@@ -707,10 +707,16 @@ impl<'a> ArtifactPublisher<'a> {
                 .is_some_and(|ext| matches!(ext, "js" | "mjs"));
 
             if is_js_chunk {
-                let chunk_name = entry_name_by_program.get(name.as_str()).copied();
-                if let Some((prepended, bytes_len, sha)) =
-                    self.publish_chunk_js_artifact(src_dir, name, chunk_name, artifact_doc)?
-                {
+                let entry_info = entry_by_program.get(name.as_str()).copied();
+                let chunk_name = entry_info.map(|(entry_name, _)| entry_name);
+                let entry_kind = entry_info.map(|(_, kind)| kind);
+                if let Some((prepended, bytes_len, sha)) = self.publish_chunk_js_artifact(
+                    src_dir,
+                    name,
+                    chunk_name,
+                    entry_kind,
+                    artifact_doc,
+                )? {
                     if prepended {
                         if let Some(map_name) = artifact_doc.source_map.as_deref() {
                             shifted_maps.insert(map_name.to_owned());
@@ -756,6 +762,7 @@ impl<'a> ArtifactPublisher<'a> {
         src_dir: &Path,
         rel_name: &str,
         chunk_name: Option<&str>,
+        entry_kind: Option<EntryKind>,
         artifact_doc: &Artifact,
     ) -> Result<Option<(bool, u64, Sha256Hex)>> {
         if !self.copied.insert(rel_name.to_owned()) {
@@ -776,7 +783,7 @@ impl<'a> ArtifactPublisher<'a> {
         let mut prepended = false;
         let final_bytes = if self.ctx.config.use_client {
             if let Ok(mut text) = String::from_utf8(raw_bytes.clone()) {
-                if chunk_should_emit_use_client(chunk_name, artifact_doc, &text) {
+                if chunk_should_emit_use_client(chunk_name, entry_kind, artifact_doc, &text) {
                     text = format!("\"use client\";\n{text}");
                     prepended = true;
                 }

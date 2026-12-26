@@ -951,6 +951,7 @@ pub(super) enum FinalizedStep {
 enum FinalizedEmitPlan<'a> {
     SingleUnit {
         output: Option<&'a Path>,
+        use_client: bool,
         layout: Vec<FinalizedStep>,
         stubs: Vec<EmittedItem>,
         test_main: Option<&'a str>,
@@ -971,6 +972,7 @@ enum FinalizedEmitPlan<'a> {
     },
     DevEsm {
         out_path: &'a Path,
+        use_client: bool,
         layout: Vec<FinalizedStep>,
         stubs: Vec<EmittedItem>,
         reachable: Vec<JsName>,
@@ -1732,8 +1734,13 @@ impl<'a> LoweredProgram<'a> {
         } else {
             None
         };
-        let is_dev_esm = matches!(self.config.target, LinkTarget::Single { output: Some(_) })
-            && opts.use_dev_modules()
+        let is_dev_esm = matches!(
+            self.config.target,
+            LinkTarget::Single {
+                output: Some(_),
+                ..
+            }
+        ) && opts.use_dev_modules()
             && opts.optimization_report().is_none();
 
         let mut precomputed_box_sym = if is_single
@@ -1790,7 +1797,7 @@ impl<'a> LoweredProgram<'a> {
                 output,
                 shared_name,
                 chunks,
-                rsc_client,
+                rsc_mode,
             } => {
                 debug_assert!(
                     self.test_main.is_none(),
@@ -1805,7 +1812,7 @@ impl<'a> LoweredProgram<'a> {
                     &self.cgu_map,
                     &shared_name,
                     &chunks,
-                    rsc_client.as_ref(),
+                    &rsc_mode,
                     label,
                 );
                 let table = convert_table_to_emitted(self.table, &self.cgu_map);
@@ -1822,7 +1829,7 @@ impl<'a> LoweredProgram<'a> {
                     },
                 }
             }
-            LinkTarget::Single { output } => {
+            LinkTarget::Single { output, use_client } => {
                 let (stubs, layout) = finalize_single_unit_layout(
                     dcx,
                     &self.table,
@@ -1842,6 +1849,7 @@ impl<'a> LoweredProgram<'a> {
                         caches: self.caches,
                         plan: FinalizedEmitPlan::DevEsm {
                             out_path,
+                            use_client,
                             layout,
                             stubs,
                             reachable: self.reachable,
@@ -1872,6 +1880,7 @@ impl<'a> LoweredProgram<'a> {
                     caches: self.caches,
                     plan: FinalizedEmitPlan::SingleUnit {
                         output,
+                        use_client,
                         layout,
                         stubs,
                         test_main: unit_test_main,
@@ -2282,6 +2291,7 @@ impl FinalizedProgram<'_> {
         match plan {
             FinalizedEmitPlan::DevEsm {
                 out_path,
+                use_client,
                 layout,
                 stubs,
                 reachable,
@@ -2298,6 +2308,7 @@ impl FinalizedProgram<'_> {
                         layout: &layout,
                         out_path,
                         test_main,
+                        use_client,
                     })
                 });
                 write_sidecar_reports(dcx, &opts, &conflicts, &lane_run);
@@ -2352,6 +2363,7 @@ impl FinalizedProgram<'_> {
             }
             FinalizedEmitPlan::SingleUnit {
                 output,
+                use_client,
                 layout,
                 stubs,
                 test_main,
@@ -2363,9 +2375,13 @@ impl FinalizedProgram<'_> {
                 pruned_dropped_items,
                 pruned_dropped_bytes,
             } => {
+                let dest = match output {
+                    Some(path) if use_client => UnitDest::ClientEntryFile(path.to_path_buf()),
+                    other => UnitDest::from_opt_path(other),
+                };
                 let unit = Unit {
                     label: label.to_owned(),
-                    dest: UnitDest::from_opt_path(output),
+                    dest,
                     items: ordered_items(&table, &layout, &stubs),
                     exports: BTreeSet::new(),
                     test_main,
@@ -4755,7 +4771,7 @@ assert.strictEqual(get_drops(), 2);
             output,
             shared_name,
             chunks,
-            rsc_client,
+            rsc_mode,
         } = &cfg.target
         else {
             panic!("expected split target");
@@ -4767,7 +4783,7 @@ assert.strictEqual(get_drops(), 2);
             &partition::CguPartitionMap::default(),
             shared_name,
             chunks,
-            rsc_client.as_ref(),
+            rsc_mode,
             "app",
         )
         .expect("plan split program");
@@ -4862,7 +4878,7 @@ assert.strictEqual(get_drops(), 2);
             output,
             shared_name,
             chunks,
-            rsc_client,
+            rsc_mode,
         } = &cfg.target
         else {
             panic!("expected split target");
@@ -4875,7 +4891,7 @@ assert.strictEqual(get_drops(), 2);
             &partition::CguPartitionMap::default(),
             shared_name,
             chunks,
-            rsc_client.as_ref(),
+            rsc_mode,
             "app",
         )
         .expect("plan split program");
@@ -7137,6 +7153,10 @@ assert.strictEqual(get_drops(), 2);
             fs::write(&out_path, js.as_bytes()).unwrap();
             assert!(!sub.join("ui_only.client.mjs").exists());
             assert!(!sub.join("shared.mjs").exists());
+            assert!(
+                js.starts_with("\"use client\";\n"),
+                "all-client primary module must emit leading use client:\n{js}"
+            );
             assert!(js.contains("CounterPanel"));
             VerifiedManifest::read_and_verify(
                 &mires_jsast::artifact::manifest_path(&out_path),
@@ -8096,6 +8116,285 @@ assert.strictEqual(get_drops(), 2);
                 String::from_utf8_lossy(&out.stderr)
             );
         }
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn rsc_split_all_client_direct_react_element_emits_use_client_and_shifted_source_map() {
+        use mires_jsast::artifact::VerifiedManifest;
+
+        let dir = rsc_test_temp_dir("all_client_direct_element");
+        let base_opts = rsc_test_base_opts();
+        let sources = BTreeMap::from([(
+            "src/lib.rs".to_owned(),
+            (0..25)
+                .map(|i| format!("// line {i}\n"))
+                .collect::<String>(),
+        )]);
+
+        let make_direct_btn = || {
+            let mut btn = duplicate(
+                "NoMemoBtn",
+                "function NoMemoBtn(label) {\n  return { $$typeof: Symbol[\"for\"](\"react.transitional.element\"), type: 'button', key: null, ref: null, props: { onClick: () => {}, children: label } };\n}\n",
+                Some(70),
+                Some(70),
+            );
+            btn.map = crate::item::ItemMap {
+                sources: vec!["src/lib.rs".to_owned()],
+                names: Vec::new(),
+                segments: vec![crate::item::MapSegment {
+                    line: 0,
+                    col: 0,
+                    source: 0,
+                    src_line: 10,
+                    src_col: 0,
+                    name: None,
+                }],
+            };
+            btn.linkage = Linkage::exported("NoMemoBtn".into());
+            btn.dts = Some(rsc_test_dts(
+                "pub fn NoMemoBtn(label: String) -> Element",
+                vec![mires_jsast::dts::DtsParam {
+                    name: "label".to_owned(),
+                    ty: "string".to_owned(),
+                    optional: false,
+                }],
+                "unknown",
+            ));
+            btn
+        };
+
+        // 1. Release / single-unit all-client crate with ZERO `"react"` imports emits
+        //    `"use client";\n`, shifted source map, `.d.mts`, and NO `.client.mjs`.
+        {
+            let sub = dir.join("release_single");
+            fs::create_dir_all(&sub).unwrap();
+            let out_path = sub.join("btn_only.mjs");
+            let opts = base_opts
+                .clone()
+                .with_minify(crate::opts::MinifyMode::All)
+                .with_comments(false);
+
+            let dcx = Sink::new();
+            let js = resolve_with_rsc_split(
+                &dcx,
+                &opts,
+                &sources,
+                vec![make_direct_btn()],
+                "btn_only",
+                Some(&out_path),
+                true,
+            );
+            assert_eq!(dcx.errors(), 0);
+            fs::write(&out_path, js.as_bytes()).unwrap();
+
+            assert!(
+                js.starts_with("\"use client\";\n"),
+                "all-client direct-element primary must emit use client:\n{js}"
+            );
+            assert!(!js.contains("from \"react\""));
+            assert!(!sub.join("btn_only.client.mjs").exists());
+            assert!(sub.join("btn_only.d.mts").is_file());
+
+            let map: serde_json::Value =
+                serde_json::from_str(&fs::read_to_string(sub.join("btn_only.mjs.map")).unwrap())
+                    .unwrap();
+            assert_eq!(map["file"], "btn_only.mjs");
+            let map_lines: Vec<&str> = map["mappings"].as_str().unwrap().split(';').collect();
+            assert_eq!(map_lines[0], "AAAA");
+            let btn_line = js
+                .lines()
+                .position(|line| line.contains("function NoMemoBtn("))
+                .expect("NoMemoBtn definition line");
+            assert!(btn_line >= 1);
+            assert_ne!(map_lines[btn_line], "AAAA");
+            assert_eq!(map_lines[btn_line - 1], "AAAA");
+
+            VerifiedManifest::read_and_verify(
+                &mires_jsast::artifact::manifest_path(&out_path),
+                &sub,
+            )
+            .expect("all-client direct-element manifest verifies");
+        }
+
+        // 2. Same crate under `--dev-esm` + `--rsc-split` also emits `"use client";\n`.
+        {
+            let sub = dir.join("dev_esm_single");
+            fs::create_dir_all(&sub).unwrap();
+            let out_path = sub.join("btn_dev.mjs");
+            let opts = base_opts.clone().with_dev_modules(true);
+
+            let dcx = Sink::new();
+            let js = resolve_with_rsc_split(
+                &dcx,
+                &opts,
+                &sources,
+                vec![make_direct_btn()],
+                "btn_dev",
+                Some(&out_path),
+                true,
+            );
+            assert_eq!(dcx.errors(), 0);
+            assert!(
+                js.starts_with("\"use client\";\n"),
+                "dev-esm all-client direct-element entry must emit use client:\n{js}"
+            );
+        }
+
+        // 3. Same crate with `rsc_split = false` emits NO `"use client";`.
+        {
+            let sub = dir.join("rsc_off");
+            fs::create_dir_all(&sub).unwrap();
+            let out_path = sub.join("btn_plain.mjs");
+            let dcx = Sink::new();
+            let js = resolve_with_rsc_split(
+                &dcx,
+                &base_opts,
+                &sources,
+                vec![make_direct_btn()],
+                "btn_plain",
+                Some(&out_path),
+                false,
+            );
+            assert_eq!(dcx.errors(), 0);
+            assert!(!js.contains("use client"));
+        }
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn rsc_split_manual_entry_chunks_tag_direct_react_client_but_never_server_or_universal() {
+        use mires_jsast::artifact::VerifiedManifest;
+
+        let dir = rsc_test_temp_dir("manual_entry_direct_element");
+        let base_opts = rsc_test_base_opts();
+        let out_path = dir.join("site.mjs");
+        let sources = BTreeMap::from([(
+            "src/lib.rs".to_owned(),
+            (0..25)
+                .map(|i| format!("// line {i}\n"))
+                .collect::<String>(),
+        )]);
+
+        let mut pure_api = duplicate(
+            "computeTax",
+            "function computeTax(x) { return x * 0.2; }\n",
+            Some(80),
+            Some(80),
+        );
+        pure_api.linkage = Linkage::exported("computeTax".into());
+
+        let mut modal = duplicate(
+            "ModalDialog",
+            "function ModalDialog(title) {\n  return { $$typeof: Symbol[\"for\"](\"react.transitional.element\"), type: 'dialog', key: null, ref: null, props: { title } };\n}\n",
+            Some(81),
+            Some(81),
+        );
+        modal.map = crate::item::ItemMap {
+            sources: vec!["src/lib.rs".to_owned()],
+            names: Vec::new(),
+            segments: vec![crate::item::MapSegment {
+                line: 0,
+                col: 0,
+                source: 0,
+                src_line: 14,
+                src_col: 0,
+                name: None,
+            }],
+        };
+        modal.linkage = Linkage::exported("ModalDialog".into()).with_chunk("modal".to_owned());
+        modal.dts = Some(rsc_test_dts(
+            "pub fn ModalDialog(title: String) -> Element",
+            vec![],
+            "unknown",
+        ));
+
+        let mut ssr_imp = duplicate(
+            "$__ext_renderToString",
+            "import { renderToString as $__ext_renderToString } from \"react-dom/server\";\n",
+            Some(82),
+            Some(82),
+        );
+        ssr_imp.kind = ItemKind::Import;
+        ssr_imp.linkage = Linkage::internal();
+        ssr_imp.debug_path = "react-dom/server".to_owned();
+
+        let mut render_ssr = duplicate(
+            "renderSsr",
+            "function renderSsr() { return $__ext_renderToString({ $$typeof: Symbol[\"for\"](\"react.transitional.element\"), type: 'p', key: null, ref: null, props: {} }); }\n",
+            Some(83),
+            Some(83),
+        );
+        render_ssr
+            .refs
+            .insert(JsName::new("$__ext_renderToString".to_owned()));
+        render_ssr.linkage = Linkage::exported("renderSsr".into()).with_chunk("ssr".to_owned());
+
+        let mut util_fn = duplicate(
+            "formatMoney",
+            "function formatMoney(n) { return `$${n}`; }\n",
+            Some(84),
+            Some(84),
+        );
+        util_fn.linkage = Linkage::exported("formatMoney".into()).with_chunk("util".to_owned());
+
+        let dcx = Sink::new();
+        let primary_js = resolve_with_rsc_split(
+            &dcx,
+            &base_opts,
+            &sources,
+            vec![pure_api, modal, ssr_imp, render_ssr, util_fn],
+            "site",
+            Some(&out_path),
+            true,
+        );
+        assert_eq!(dcx.errors(), 0);
+        fs::write(&out_path, primary_js.as_bytes()).unwrap();
+
+        // All-universal primary stays free of `"use client";`.
+        assert!(
+            !primary_js.contains("use client"),
+            "all-universal primary must not emit use client:\n{primary_js}"
+        );
+
+        // Manual client chunk with direct `"react.transitional.element"` (zero `"react"` imports)
+        // emits `"use client";\n`, shifted source map, and its own `.d.mts`.
+        let modal_js = fs::read_to_string(dir.join("modal.mjs")).unwrap();
+        assert!(
+            modal_js.starts_with("\"use client\";\n"),
+            "manual client entry chunk must emit use client:\n{modal_js}"
+        );
+        assert!(!modal_js.contains("from \"react\""));
+        assert!(dir.join("modal.d.mts").is_file());
+        let modal_map: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(dir.join("modal.mjs.map")).unwrap()).unwrap();
+        let modal_map_lines: Vec<&str> =
+            modal_map["mappings"].as_str().unwrap().split(';').collect();
+        assert_eq!(modal_map_lines[0], "AAAA");
+        let modal_line = modal_js
+            .lines()
+            .position(|line| line.contains("function ModalDialog("))
+            .expect("ModalDialog definition line");
+        assert!(modal_line >= 1);
+        assert_ne!(modal_map_lines[modal_line], "AAAA");
+        assert_eq!(modal_map_lines[modal_line - 1], "AAAA");
+
+        // Server (`react-dom/server`) and universal manual chunks MUST NOT emit `"use client";`.
+        let ssr_js = fs::read_to_string(dir.join("ssr.mjs")).unwrap();
+        assert!(
+            !ssr_js.contains("use client"),
+            "server chunk must not emit use client:\n{ssr_js}"
+        );
+        let util_js = fs::read_to_string(dir.join("util.mjs")).unwrap();
+        assert!(
+            !util_js.contains("use client"),
+            "universal chunk must not emit use client:\n{util_js}"
+        );
+
+        VerifiedManifest::read_and_verify(&mires_jsast::artifact::manifest_path(&out_path), &dir)
+            .expect("manual entry RSC manifest verifies");
 
         fs::remove_dir_all(&dir).unwrap();
     }

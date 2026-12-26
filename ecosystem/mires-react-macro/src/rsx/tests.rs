@@ -695,7 +695,8 @@ fn single_ref_non_spread_uses_direct_ref_element_preserving_attr_order() {
 fn component_single_text_child_uses_lit_children_setter() {
     let md = expand_ok(r#"<Markdown>"**From Rust**"</Markdown>"#);
     assert!(
-        md.contains(r#". __mires_lit_children ("**From Rust**")"#),
+        md.contains(r#". __mires_lit_children_probe () . into_lit_child ("**From Rust**")"#)
+            && md.contains(". __mires_lit_children ("),
         "{md}"
     );
     assert!(!md.contains("into_react_node"), "{md}");
