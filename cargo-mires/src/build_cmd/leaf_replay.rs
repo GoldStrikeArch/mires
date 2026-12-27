@@ -105,7 +105,15 @@ pub(crate) struct PreBuildInputSnapshot {
 impl PreBuildInputSnapshot {
     /// Capture input file timestamps and racy digests right **before** invoking `cargo rustc`.
     pub(crate) fn capture_before_cargo(id: &LeafReplayIdentity<'_>, plan_path: &Path) -> Self {
-        let started_at = SystemTime::now();
+        Self::capture_before_cargo_inner(id, plan_path, None, SystemTime::now())
+    }
+
+    fn capture_before_cargo_inner(
+        id: &LeafReplayIdentity<'_>,
+        plan_path: &Path,
+        dep_files_override: Option<&[PathBuf]>,
+        started_at: SystemTime,
+    ) -> Self {
         let leaf_crate_dir = canonicalize_clean(&id.ctx.package.manifest_dir);
         let ws_canon = canonicalize_clean(&id.ctx.workspace_root);
         let target_dir_canon = canonicalize_clean(id.target_dir);
@@ -127,7 +135,8 @@ impl PreBuildInputSnapshot {
         );
         collect_tree_files_iterative(&leaf_crate_dir.join("src"), &mut candidate_paths);
 
-        for dep in &id.ctx.dep_files {
+        let dep_slice = dep_files_override.unwrap_or(&id.ctx.dep_files);
+        for dep in dep_slice {
             let canon = canonicalize_clean(dep);
             if canon.file_name().and_then(|n| n.to_str()) == Some("Cargo.toml") {
                 if let Some(parent) = canon.parent() {
@@ -1038,6 +1047,8 @@ fn record_leaf_plan_with_env(
         Some(map) => LiveEnvSource::Utf8(map),
         None => LiveEnvSource::process(),
     };
+    let pre_snapshot =
+        PreBuildInputSnapshot::capture_before_cargo_inner(id, plan_path, dep_files_override, now);
     record_leaf_plan_inner(
         id,
         cache_key,
@@ -1048,7 +1059,7 @@ fn record_leaf_plan_with_env(
         RecordTiming {
             pre_build_now: now,
             post_build_now: SystemTime::now().max(now),
-            pre_snapshot: None,
+            pre_snapshot: Some(&pre_snapshot),
         },
         env_source,
     )
@@ -1162,7 +1173,7 @@ fn build_leaf_compile_plan(
     let local_dep_pkgs =
         collect_local_dep_packages(&dep_files, &leaf_crate_dir, &id.ctx.workspace_root)?;
 
-    let (manifest_stamps, has_cargo_config_env) = collect_manifest_stamps(
+    let (manifest_stamps, config_env_keys) = collect_manifest_stamps(
         &id.ctx.package.manifest_path,
         &leaf_crate_dir,
         &id.ctx.workspace_root,
@@ -1170,6 +1181,13 @@ fn build_leaf_compile_plan(
         &dep_files,
         timing,
     )?;
+    if config_env_keys
+        .iter()
+        .any(|key| is_secret_cargo_env_key(key))
+    {
+        return None;
+    }
+    let has_cargo_config_env = !config_env_keys.is_empty();
     let manifest_paths: BTreeSet<PathBuf> =
         manifest_stamps.iter().map(|s| s.path.clone()).collect();
     let target_dir_canon = canonicalize_clean(id.target_dir);
@@ -1227,13 +1245,17 @@ fn build_leaf_compile_plan(
     let (output_stamps, has_parts_dir) =
         collect_output_stamps(&raw_output_path, &uplifted_path, timing.post_build_now)?;
 
-    let outer_env_salt = if capture.cargo_injected_keys.is_empty() {
+    let mut all_outer_env_keys: BTreeSet<String> =
+        capture.cargo_injected_keys.iter().cloned().collect();
+    all_outer_env_keys.extend(config_env_keys);
+
+    let outer_env_salt = if all_outer_env_keys.is_empty() {
         String::new()
     } else {
         generate_env_digest_salt()
     };
     let mut cargo_injected_outer_env = BTreeMap::new();
-    for key in &capture.cargo_injected_keys {
+    for key in &all_outer_env_keys {
         let outer_hash = hash_live_outer_env(&outer_env_salt, key, live_env);
         cargo_injected_outer_env.insert(key.clone(), outer_hash);
     }
@@ -2147,23 +2169,446 @@ fn collect_cargo_config_candidate_paths(
     }
 }
 
-fn toml_text_may_define_env_section(text: &str) -> bool {
-    for raw_line in text.lines() {
-        let trimmed = strip_toml_comment(raw_line).trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        if trimmed == "[env]"
-            || trimmed.starts_with("[env]")
-            || trimmed.starts_with("[env.")
-            || trimmed.starts_with("env.")
-            || trimmed.starts_with("env =")
-            || trimmed.starts_with("env=")
-        {
-            return true;
+struct TomlScanner<'a> {
+    bytes: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> TomlScanner<'a> {
+    fn new(s: &'a str) -> Self {
+        Self {
+            bytes: s.as_bytes(),
+            pos: 0,
         }
     }
-    false
+
+    fn peek(&self) -> Option<u8> {
+        self.bytes.get(self.pos).copied()
+    }
+
+    fn starts_with(&self, pat: &[u8]) -> bool {
+        self.bytes[self.pos..].starts_with(pat)
+    }
+
+    fn skip_hws(&mut self) {
+        while let Some(b' ' | b'\t') = self.peek() {
+            self.pos += 1;
+        }
+    }
+
+    fn skip_ws_and_comments(&mut self) {
+        loop {
+            match self.peek() {
+                Some(b' ' | b'\t' | b'\r' | b'\n') => self.pos += 1,
+                Some(b'#') => {
+                    while let Some(ch) = self.peek() {
+                        self.pos += 1;
+                        if ch == b'\n' {
+                            break;
+                        }
+                    }
+                }
+                _ => break,
+            }
+        }
+    }
+
+    fn skip_line_tail(&mut self) -> Option<()> {
+        self.skip_hws();
+        match self.peek() {
+            None => Some(()),
+            Some(b'\n') => {
+                self.pos += 1;
+                Some(())
+            }
+            Some(b'\r') => {
+                self.pos += 1;
+                if self.peek() == Some(b'\n') {
+                    self.pos += 1;
+                }
+                Some(())
+            }
+            Some(b'#') => {
+                while let Some(ch) = self.peek() {
+                    self.pos += 1;
+                    if ch == b'\n' {
+                        break;
+                    }
+                }
+                Some(())
+            }
+            Some(_) => None,
+        }
+    }
+
+    fn parse_basic_string(&mut self) -> Option<String> {
+        if self.peek() != Some(b'"') {
+            return None;
+        }
+        self.pos += 1;
+        let mut out = String::new();
+        while let Some(b) = self.peek() {
+            self.pos += 1;
+            match b {
+                b'"' => return Some(out),
+                b'\n' | b'\r' => return None,
+                b'\\' => {
+                    let esc = self.peek()?;
+                    self.pos += 1;
+                    match esc {
+                        b'"' => out.push('"'),
+                        b'\\' => out.push('\\'),
+                        b'b' => out.push('\u{0008}'),
+                        b'f' => out.push('\u{000C}'),
+                        b'n' => out.push('\n'),
+                        b'r' => out.push('\r'),
+                        b't' => out.push('\t'),
+                        b'u' | b'U' => {
+                            let n = if esc == b'u' { 4 } else { 8 };
+                            if self.pos + n > self.bytes.len() {
+                                return None;
+                            }
+                            let hex =
+                                std::str::from_utf8(&self.bytes[self.pos..self.pos + n]).ok()?;
+                            self.pos += n;
+                            let code = u32::from_str_radix(hex, 16).ok()?;
+                            out.push(char::from_u32(code)?);
+                        }
+                        _ => return None,
+                    }
+                }
+                _ => {
+                    let start = self.pos - 1;
+                    let s = std::str::from_utf8(&self.bytes[start..]).ok()?;
+                    let ch = s.chars().next()?;
+                    out.push(ch);
+                    self.pos = start + ch.len_utf8();
+                }
+            }
+        }
+        None
+    }
+
+    fn parse_literal_string(&mut self) -> Option<String> {
+        if self.peek() != Some(b'\'') {
+            return None;
+        }
+        self.pos += 1;
+        let start = self.pos;
+        while let Some(b) = self.peek() {
+            if b == b'\'' {
+                let s = std::str::from_utf8(&self.bytes[start..self.pos]).ok()?;
+                self.pos += 1;
+                return Some(s.to_owned());
+            }
+            if b == b'\n' || b == b'\r' {
+                return None;
+            }
+            self.pos += 1;
+        }
+        None
+    }
+
+    fn skip_multiline_basic_string(&mut self) -> Option<()> {
+        if !self.starts_with(b"\"\"\"") {
+            return None;
+        }
+        self.pos += 3;
+        while self.pos < self.bytes.len() {
+            if self.starts_with(b"\"\"\"") {
+                self.pos += 3;
+                // TOML allows up to 2 extra quotes at the end of a multiline basic string.
+                let mut extra = 0;
+                while extra < 2 && self.peek() == Some(b'"') {
+                    self.pos += 1;
+                    extra += 1;
+                }
+                return Some(());
+            }
+            let b = self.bytes[self.pos];
+            self.pos += 1;
+            if b == b'\\' {
+                let next = self.peek()?;
+                if matches!(next, b' ' | b'\t' | b'\r' | b'\n') {
+                    while let Some(b' ' | b'\t' | b'\r' | b'\n') = self.peek() {
+                        self.pos += 1;
+                    }
+                } else {
+                    self.pos += 1;
+                }
+            }
+        }
+        None
+    }
+
+    fn skip_multiline_literal_string(&mut self) -> Option<()> {
+        if !self.starts_with(b"'''") {
+            return None;
+        }
+        self.pos += 3;
+        while self.pos < self.bytes.len() {
+            if self.starts_with(b"'''") {
+                self.pos += 3;
+                let mut extra = 0;
+                while extra < 2 && self.peek() == Some(b'\'') {
+                    self.pos += 1;
+                    extra += 1;
+                }
+                return Some(());
+            }
+            self.pos += 1;
+        }
+        None
+    }
+
+    fn parse_key_segment(&mut self) -> Option<String> {
+        self.skip_hws();
+        match self.peek()? {
+            b'"' => self.parse_basic_string(),
+            b'\'' => self.parse_literal_string(),
+            _ => {
+                let start = self.pos;
+                while let Some(b) = self.peek() {
+                    if b.is_ascii_alphanumeric() || b == b'_' || b == b'-' {
+                        self.pos += 1;
+                    } else {
+                        break;
+                    }
+                }
+                if self.pos == start {
+                    return None;
+                }
+                std::str::from_utf8(&self.bytes[start..self.pos])
+                    .ok()
+                    .map(str::to_owned)
+            }
+        }
+    }
+
+    fn parse_dotted_key(&mut self) -> Option<Vec<String>> {
+        let mut segs = vec![self.parse_key_segment()?];
+        loop {
+            self.skip_hws();
+            if self.peek() == Some(b'.') {
+                self.pos += 1;
+                segs.push(self.parse_key_segment()?);
+            } else {
+                break;
+            }
+        }
+        Some(segs)
+    }
+
+    fn skip_value(&mut self, depth: usize) -> Option<()> {
+        if depth > 64 {
+            return None;
+        }
+        self.skip_hws();
+        if self.starts_with(b"\"\"\"") {
+            return self.skip_multiline_basic_string();
+        }
+        if self.starts_with(b"'''") {
+            return self.skip_multiline_literal_string();
+        }
+        match self.peek()? {
+            b'"' => self.parse_basic_string().map(|_| ()),
+            b'\'' => self.parse_literal_string().map(|_| ()),
+            b'[' => {
+                self.pos += 1;
+                loop {
+                    self.skip_ws_and_comments();
+                    if self.peek() == Some(b']') {
+                        self.pos += 1;
+                        return Some(());
+                    }
+                    self.skip_value(depth + 1)?;
+                    self.skip_ws_and_comments();
+                    match self.peek() {
+                        Some(b',') => self.pos += 1,
+                        Some(b']') => {
+                            self.pos += 1;
+                            return Some(());
+                        }
+                        _ => return None,
+                    }
+                }
+            }
+            b'{' => {
+                self.pos += 1;
+                self.skip_ws_and_comments();
+                if self.peek() == Some(b'}') {
+                    self.pos += 1;
+                    return Some(());
+                }
+                loop {
+                    self.skip_ws_and_comments();
+                    let _ = self.parse_dotted_key()?;
+                    self.skip_hws();
+                    if self.peek() != Some(b'=') {
+                        return None;
+                    }
+                    self.pos += 1;
+                    self.skip_value(depth + 1)?;
+                    self.skip_ws_and_comments();
+                    match self.peek() {
+                        Some(b',') => {
+                            self.pos += 1;
+                            self.skip_ws_and_comments();
+                            if self.peek() == Some(b'}') {
+                                self.pos += 1;
+                                return Some(());
+                            }
+                        }
+                        Some(b'}') => {
+                            self.pos += 1;
+                            return Some(());
+                        }
+                        _ => return None,
+                    }
+                }
+            }
+            b'\n' | b'\r' | b'#' | b',' | b']' | b'}' => None,
+            _ => {
+                let start = self.pos;
+                while let Some(b) = self.peek() {
+                    if matches!(b, b'\n' | b'\r' | b'#' | b',' | b']' | b'}') {
+                        break;
+                    }
+                    self.pos += 1;
+                }
+                (self.pos > start).then_some(())
+            }
+        }
+    }
+
+    fn parse_env_inline_table(&mut self, env_keys: &mut BTreeSet<String>) -> Option<()> {
+        self.skip_hws();
+        if self.peek() != Some(b'{') {
+            return None;
+        }
+        self.pos += 1;
+        self.skip_ws_and_comments();
+        if self.peek() == Some(b'}') {
+            self.pos += 1;
+            return Some(());
+        }
+        loop {
+            self.skip_ws_and_comments();
+            let key = self.parse_dotted_key()?;
+            env_keys.insert(key[0].clone());
+            self.skip_hws();
+            if self.peek() != Some(b'=') {
+                return None;
+            }
+            self.pos += 1;
+            self.skip_value(1)?;
+            self.skip_ws_and_comments();
+            match self.peek() {
+                Some(b',') => {
+                    self.pos += 1;
+                    self.skip_ws_and_comments();
+                    if self.peek() == Some(b'}') {
+                        self.pos += 1;
+                        return Some(());
+                    }
+                }
+                Some(b'}') => {
+                    self.pos += 1;
+                    return Some(());
+                }
+                _ => return None,
+            }
+        }
+    }
+}
+
+/// Fail-closed TOML `[env]` key extractor for `.cargo/config(.toml)` files.
+///
+/// Parses standard `[env]`, `[ env ]`, `["env"]`, `['env']`, `[env.KEY]`, `[[env.KEY]]`,
+/// top-level dotted `env.KEY = ...`, and top-level inline table `env = { ... }` forms while
+/// respecting TOML basic/literal/multiline strings and `#` comments. Returns `None` (fail closed,
+/// refusing leaf replay recording) on any malformed, unclosed, or deeply nested TOML construct.
+fn extract_cargo_config_env_keys(text: &str) -> Option<BTreeSet<String>> {
+    #[derive(Clone, Copy, Eq, PartialEq)]
+    enum Section {
+        Root,
+        EnvTable,
+        EnvSubtable,
+        Other,
+    }
+
+    let mut scanner = TomlScanner::new(text);
+    let mut section = Section::Root;
+    let mut env_keys = BTreeSet::new();
+
+    loop {
+        scanner.skip_ws_and_comments();
+        let Some(next) = scanner.peek() else {
+            break;
+        };
+        if next == b'[' {
+            scanner.pos += 1;
+            let is_array = scanner.peek() == Some(b'[');
+            if is_array {
+                scanner.pos += 1;
+            }
+            let path = scanner.parse_dotted_key()?;
+            scanner.skip_hws();
+            if scanner.peek() != Some(b']') {
+                return None;
+            }
+            scanner.pos += 1;
+            if is_array {
+                if scanner.peek() != Some(b']') {
+                    return None;
+                }
+                scanner.pos += 1;
+            }
+            scanner.skip_line_tail()?;
+
+            if !is_array && path.len() == 1 && path[0] == "env" {
+                section = Section::EnvTable;
+            } else if path.len() >= 2 && path[0] == "env" {
+                env_keys.insert(path[1].clone());
+                section = Section::EnvSubtable;
+            } else if is_array && path.len() == 1 && path[0] == "env" {
+                // `[[env]]` is not valid Cargo `[env]` syntax; fail closed.
+                return None;
+            } else {
+                section = Section::Other;
+            }
+        } else {
+            let path = scanner.parse_dotted_key()?;
+            scanner.skip_hws();
+            if scanner.peek() != Some(b'=') {
+                return None;
+            }
+            scanner.pos += 1;
+
+            match section {
+                Section::EnvTable => {
+                    env_keys.insert(path[0].clone());
+                    scanner.skip_value(0)?;
+                }
+                Section::Root => {
+                    if path.len() == 1 && path[0] == "env" {
+                        scanner.parse_env_inline_table(&mut env_keys)?;
+                    } else if path.len() >= 2 && path[0] == "env" {
+                        env_keys.insert(path[1].clone());
+                        scanner.skip_value(0)?;
+                    } else {
+                        scanner.skip_value(0)?;
+                    }
+                }
+                Section::EnvSubtable | Section::Other => {
+                    scanner.skip_value(0)?;
+                }
+            }
+            scanner.skip_line_tail()?;
+        }
+    }
+
+    Some(env_keys)
 }
 
 fn collect_manifest_stamps(
@@ -2173,7 +2618,7 @@ fn collect_manifest_stamps(
     cwd: &Path,
     dep_files: &[PathBuf],
     timing: RecordTiming<'_>,
-) -> Option<(Vec<LeafPathStamp>, bool)> {
+) -> Option<(Vec<LeafPathStamp>, BTreeSet<String>)> {
     let mut required_files: BTreeSet<PathBuf> = BTreeSet::new();
     let mut optional_files: BTreeSet<PathBuf> = BTreeSet::new();
     let mut cargo_config_files: BTreeSet<PathBuf> = BTreeSet::new();
@@ -2235,29 +2680,19 @@ fn collect_manifest_stamps(
         stamps.insert(path, stamp);
     }
 
-    let mut has_cargo_config_env = false;
+    let mut config_env_keys = BTreeSet::new();
     for cfg_path in &cargo_config_files {
         if matches!(
             stamps.get(cfg_path).map(|s| &s.kind),
             Some(LeafStampKind::File { .. })
         ) {
-            match fs::read_to_string(cfg_path) {
-                Ok(text) => {
-                    if toml_text_may_define_env_section(&text) {
-                        has_cargo_config_env = true;
-                        break;
-                    }
-                }
-                // Fail closed if an existing Cargo config cannot be inspected.
-                Err(_) => {
-                    has_cargo_config_env = true;
-                    break;
-                }
-            }
+            let text = fs::read_to_string(cfg_path).ok()?;
+            let keys = extract_cargo_config_env_keys(&text)?;
+            config_env_keys.extend(keys);
         }
     }
 
-    Some((stamps.into_values().collect(), has_cargo_config_env))
+    Some((stamps.into_values().collect(), config_env_keys))
 }
 
 fn is_rustc_two_token_option(arg: &str) -> bool {
@@ -2656,8 +3091,10 @@ fn stamp_matches_pre_build(path: &Path, pre: &LeafPathStamp, pre_build_now: Syst
 /// - If `path` was snapshotted before the build, it must still match the pre-build snapshot
 ///   (exact `len`, `mtime`, and `racy_sha256` when within `RACY_MTIME_WINDOW`) with
 ///   `mtime <= pre_build_now`.
-/// - If `path` was not in the pre-build snapshot, its `mtime` must be strictly earlier than
-///   `pre_build_now` (`mtime < pre_build_now`).
+/// - If `path` was not in the pre-build snapshot, its `mtime` must be settled at least
+///   `RACY_MTIME_WINDOW` before `pre_build_now` so coarse kernel clocks (Linux
+///   `CLOCK_REALTIME_COARSE`) and 1s-granularity filesystems cannot misclassify a mid-build
+///   edit as pre-build.
 fn capture_verified_input_file_stamp(
     path: &Path,
     pre_build_now: SystemTime,
@@ -2675,23 +3112,17 @@ fn capture_verified_input_file_stamp(
     }
     let modified = meta.modified().ok()?;
     let age = pre_build_now.duration_since(modified).ok()?;
-    if age.is_zero() {
+    if age < RACY_MTIME_WINDOW {
         return None;
     }
     let since_epoch = modified.duration_since(UNIX_EPOCH).ok()?;
-    let is_settled = age >= RACY_MTIME_WINDOW;
-    let racy_sha256 = if is_settled {
-        None
-    } else {
-        Some(mires_config::sha256_file(path).ok()?.as_str().to_owned())
-    };
     Some(LeafPathStamp {
         path: path.to_path_buf(),
         kind: LeafStampKind::File {
             len: meta.len(),
             mtime_secs: since_epoch.as_secs(),
             mtime_nanos: since_epoch.subsec_nanos(),
-            racy_sha256,
+            racy_sha256: None,
         },
     })
 }
@@ -2735,22 +3166,16 @@ fn capture_verified_input_dir_stamp(
     }
     let modified = meta.modified().ok()?;
     let age = pre_build_now.duration_since(modified).ok()?;
-    if age.is_zero() {
+    if age < RACY_MTIME_WINDOW {
         return None;
     }
     let since_epoch = modified.duration_since(UNIX_EPOCH).ok()?;
-    let is_settled = age >= RACY_MTIME_WINDOW;
-    let racy_entries = if is_settled {
-        None
-    } else {
-        Some(read_sorted_dir_entries(path)?)
-    };
     Some(LeafPathStamp {
         path: path.to_path_buf(),
         kind: LeafStampKind::Dir {
             mtime_secs: since_epoch.as_secs(),
             mtime_nanos: since_epoch.subsec_nanos(),
-            racy_entries,
+            racy_entries: None,
         },
     })
 }
@@ -3163,6 +3588,16 @@ C:\\Users\\dev\\my\\ proj\\inc.txt:
         capture_path: PathBuf,
     }
 
+    fn settle_file_mtime(path: &Path) {
+        let settled = SystemTime::now() - RACY_MTIME_WINDOW - Duration::from_secs(2);
+        fs::OpenOptions::new()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_modified(settled)
+            .unwrap();
+    }
+
     #[cfg(unix)]
     fn setup_mock_replay_fixture(label: &str) -> MockReplayFixture {
         let guard = TempDirGuard::create_unique(&env::temp_dir(), label).unwrap();
@@ -3174,6 +3609,7 @@ C:\\Users\\dev\\my\\ proj\\inc.txt:
         let dep_info = deps_dir.join("app-aaaa.d");
         let outside_inc = root.join("external-data.txt");
         fs::write(&outside_inc, "v1-data").unwrap();
+        settle_file_mtime(&outside_inc);
         fs::write(
             &dep_info,
             format!(
@@ -3761,6 +4197,8 @@ C:\\Users\\dev\\my\\ proj\\inc.txt:
         fs::write(&dep_lib_rs, "pub fn shared() -> u32 { 1 }\n").unwrap();
         fs::write(&ext_src_rs, "pub fn run() -> u32 { 1 }\n").unwrap();
         fs::write(&ext_helper_rs, "pub const K: u32 = 1;\n").unwrap();
+        settle_file_mtime(&ext_src_rs);
+        settle_file_mtime(&ext_helper_rs);
         fs::write(&shared_rlib, b"rlib-v1").unwrap();
         fs::write(
             &shared_dep_info,
@@ -3928,6 +4366,8 @@ C:\\Users\\dev\\my\\ proj\\inc.txt:
         let inside_data = shared_dir.join("src").join("template.txt");
         fs::write(&outside_data, "data-v1").unwrap();
         fs::write(&inside_data, "tmpl-v1").unwrap();
+        settle_file_mtime(&outside_data);
+        settle_file_mtime(&inside_data);
         fs::write(
             &shared_dep_info,
             format!(
@@ -3988,6 +4428,7 @@ C:\\Users\\dev\\my\\ proj\\inc.txt:
         );
 
         // 3. Re-record, then edit non-`.rs` `crates/shared/src/template.txt` -> invalidates!
+        settle_file_mtime(&outside_data);
         assert!(record_leaf_plan_with_env(
             &id,
             &key,
@@ -4013,6 +4454,7 @@ C:\\Users\\dev\\my\\ proj\\inc.txt:
         );
 
         // 4. Re-record, then change non-leaf `# env-dep:SHARED_FEATURE` -> invalidates!
+        settle_file_mtime(&inside_data);
         assert!(record_leaf_plan_with_env(
             &id,
             &key,
@@ -4735,5 +5177,150 @@ C:\\Users\\dev\\my\\ proj\\inc.txt:
         let reacquired =
             TargetDirLock::acquire(&ctx.target_directory).expect("re-acquire lock after Miss");
         drop(reacquired);
+    }
+
+    #[test]
+    fn extract_cargo_config_env_keys_handles_all_toml_spellings_and_fails_closed() {
+        let toml = r#"
+# [env]
+# FAKE_COMMENT = "1"
+[build]
+rustflags = ["""
+[env]
+NOT_REAL = "1"
+"""]
+
+[ env ]
+FOO = "bar"
+"QUOTED_KEY" = { value = "v", force = true }
+
+["env"]
+SECOND = "2"
+
+['env'.SUB_KEY]
+value = "sub"
+force = true
+"#;
+        let keys = extract_cargo_config_env_keys(toml).expect("valid toml must parse");
+        assert_eq!(
+            keys,
+            BTreeSet::from([
+                "FOO".to_owned(),
+                "QUOTED_KEY".to_owned(),
+                "SECOND".to_owned(),
+                "SUB_KEY".to_owned(),
+            ])
+        );
+
+        let inline = "env\t= { A = \"1\", 'B' = { value = \"2\", force = true } }\n";
+        assert_eq!(
+            extract_cargo_config_env_keys(inline).expect("inline env table"),
+            BTreeSet::from(["A".to_owned(), "B".to_owned()])
+        );
+
+        let dotted = "env.DOTTED_A = \"1\"\n\"env\".'DOTTED_B'.value = \"2\"\n";
+        assert_eq!(
+            extract_cargo_config_env_keys(dotted).expect("dotted root env"),
+            BTreeSet::from(["DOTTED_A".to_owned(), "DOTTED_B".to_owned()])
+        );
+
+        // Malformed TOML fails closed (`None`).
+        assert!(extract_cargo_config_env_keys("[env\nFOO = \"bar\"\n").is_none());
+        assert!(extract_cargo_config_env_keys("env = { FOO = \"unclosed\n").is_none());
+        assert!(extract_cargo_config_env_keys("[[env]]\nFOO = \"bar\"\n").is_none());
+    }
+
+    #[test]
+    fn shadowed_cargo_config_env_key_invalidates_replay_when_outer_shell_unsets_it() {
+        let fx = setup_mock_replay_fixture("shadowed-cfg-env");
+        let cargo_dir = fx.ctx.workspace_root.join(".cargo");
+        fs::create_dir_all(&cargo_dir).unwrap();
+        fs::write(
+            cargo_dir.join("config.toml"),
+            "[env]\nCFG_DEFAULT = \"from_config\"\n",
+        )
+        .unwrap();
+
+        let cargo = CargoSelection::default();
+        let id = LeafReplayIdentity {
+            ctx: &fx.ctx,
+            cargo: &cargo,
+            toolchain: &fx.toolchain,
+            target_dir: &fx.ctx.target_directory,
+            build_fp: "buildfp-1",
+            link_fp: "linkfp-1",
+            react_report: false,
+            verbose: false,
+        };
+        let (key, plan_path) = compute_plan_key_and_path(&id);
+        let settled_now = SystemTime::now() + RACY_MTIME_WINDOW + Duration::from_secs(2);
+
+        // Build 1: outer shell shadows `CFG_DEFAULT="from_shell"`, so Cargo does NOT inject it
+        // (`capture.cargo_injected_keys` is empty). `record_leaf_plan_with_env` must still record
+        // `CFG_DEFAULT`'s salted outer-shell hash from `.cargo/config.toml`!
+        let outer_b1 = BTreeMap::from([
+            ("APP_MODE".to_owned(), "dev".to_owned()),
+            ("CFG_DEFAULT".to_owned(), "from_shell".to_owned()),
+        ]);
+        assert!(record_leaf_plan_with_env(
+            &id,
+            &key,
+            &plan_path,
+            &fx.capture_path,
+            &fx.uplifted,
+            Some(&fx.ctx.dep_files),
+            settled_now,
+            Some(&outer_b1),
+        ));
+
+        // Same outer env still validates cleanly.
+        let plan: LeafCompilePlan = serde_json::from_slice(&fs::read(&plan_path).unwrap()).unwrap();
+        assert!(plan.cargo_injected_outer_env.contains_key("CFG_DEFAULT"));
+        let res_b1 = validate_plan_for_replay(
+            &plan,
+            &id,
+            &key,
+            settled_now,
+            LiveEnvSource::Utf8(&outer_b1),
+        );
+        assert!(res_b1.is_ok(), "same outer env must validate: {res_b1:?}");
+
+        // Build 2: outer shell unsets `CFG_DEFAULT`; direct rustc replay MUST miss and fall back
+        // to Cargo so `CFG_DEFAULT="from_config"` is injected!
+        let outer_b2 = BTreeMap::from([("APP_MODE".to_owned(), "dev".to_owned())]);
+        assert!(validate_plan_for_replay(
+            &plan,
+            &id,
+            &key,
+            settled_now,
+            LiveEnvSource::Utf8(&outer_b2),
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn unsnapshotted_input_within_racy_mtime_window_fails_closed() {
+        let guard =
+            TempDirGuard::create_unique(&env::temp_dir(), "cargo-mires-racy-unsnap").unwrap();
+        let file = guard.path().join("outside.txt");
+        fs::write(&file, b"v1").unwrap();
+        let mtime = fs::metadata(&file).unwrap().modified().unwrap();
+
+        // 1ms after mtime (simulating Linux CLOCK_REALTIME_COARSE / 1s-granularity FS lag)
+        // must fail closed when `pre_snapshot` is None.
+        let racy_now = mtime + Duration::from_millis(1);
+        assert!(
+            capture_verified_input_file_stamp(&file, racy_now, None).is_none(),
+            "unsnapshotted file within RACY_MTIME_WINDOW must fail closed"
+        );
+        assert!(
+            capture_verified_input_dir_stamp(guard.path(), racy_now, None).is_none(),
+            "unsnapshotted dir within RACY_MTIME_WINDOW must fail closed"
+        );
+
+        // Once settled past RACY_MTIME_WINDOW, unsnapshotted file/dir stamps cleanly.
+        let settled_now = mtime + RACY_MTIME_WINDOW + Duration::from_secs(1);
+        assert!(capture_verified_input_file_stamp(&file, settled_now, None).is_some());
+        assert!(capture_verified_input_dir_stamp(guard.path(), settled_now, None).is_some());
     }
 }

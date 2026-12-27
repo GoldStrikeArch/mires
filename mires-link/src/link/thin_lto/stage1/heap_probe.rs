@@ -1313,6 +1313,26 @@ pub(super) fn finish_heap_facts_with_misses(
         );
     }
 
+    // Ensure every external item queried by `PtrItemLookup` (`fn_sig_by_name`, `fn_sig_by_id`,
+    // `standard_op`) and `byte_views::effects` (`target.jir.semantic()`) during
+    // `scan_partition_heap_facts` has its header/signature/interns loaded (`Decoded` or
+    // `EvictedFn`) and enum-specialized BEFORE `temp_interns_items` runs, so:
+    // 1. warm incremental scans see enum-specialized `TypeTable`s bit-identical to cold builds, and
+    // 2. `decode_name_set` can never decode an item that temporarily held `temp_interns_items`.
+    crate::profile::time("thin_lto.stage1_heap.decode_ext_sigs", || {
+        decode_ptr_world_external_sig_targets(
+            dcx,
+            table,
+            &probe.miss_parts,
+            &pre_hit_names,
+            enum_repr,
+            std_crate_ids,
+            opts,
+            ram_caches,
+            prebuilt,
+        );
+    });
+
     // Ensure every unique backing `Object` touched by EACH `need_heap` miss partition has at least
     // one item in THAT partition with enum-specialized `linked_interns` loaded so
     // `collect_partition_referenced_types` sees the exact same `TypeTable` set even when all items
@@ -1394,25 +1414,6 @@ pub(super) fn finish_heap_facts_with_misses(
             );
         }
     }
-
-    // Ensure every external item queried by `PtrItemLookup` (`fn_sig_by_name`, `fn_sig_by_id`,
-    // `standard_op`) and `byte_views::effects` (`target.jir.semantic()`) during
-    // `scan_partition_heap_facts` has its header/signature/interns loaded (`Decoded` or
-    // `EvictedFn`) so warm incremental scans produce bit-identical `PartitionHeapFacts` to cold
-    // scans where all sibling partitions were already decoded.
-    crate::profile::time("thin_lto.stage1_heap.decode_ext_sigs", || {
-        decode_ptr_world_external_sig_targets(
-            dcx,
-            table,
-            &probe.miss_parts,
-            &pre_hit_names,
-            enum_repr,
-            std_crate_ids,
-            opts,
-            ram_caches,
-            prebuilt,
-        );
-    });
 
     enum EcastScanTask {
         WholePart { m_idx: usize },
@@ -2163,6 +2164,12 @@ fn decode_ptr_world_external_sig_targets(
             hydrate_stage1_pre_abi_hits(table, &candidates, enum_repr, opts, ram_caches, prebuilt);
         if !decode_vec.is_empty() {
             partition::decode_name_set(dcx, table, &decode_vec, opts);
+            specialize_enum_subset_once(
+                table,
+                enum_repr,
+                &decode_vec,
+                &mut prebuilt.specialized_items,
+            );
         }
     }
 }

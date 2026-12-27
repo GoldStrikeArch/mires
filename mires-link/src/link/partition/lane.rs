@@ -330,14 +330,7 @@ pub(crate) fn splice_hit_partitions<L: PartitionLane>(
         }
         state.outcomes = outcomes_vec.into_iter().collect();
         state.lex_facts = lex_facts_vec.into_iter().collect();
-
-        if state.miss_indices.is_empty() && state.hit_extra_refs.is_empty() {
-            if hit_pre_splice_refs.len() > 256 && crate::par::num_threads() > 1 {
-                crate::par::for_each_mut(&mut hit_pre_splice_refs, |(_, refs)| refs.clear());
-            }
-        } else {
-            state.hit_pre_splice_refs = hit_pre_splice_refs;
-        }
+        state.hit_pre_splice_refs = hit_pre_splice_refs;
     }
 
     let mut seen_synth_extra: HashSet<JsName> = HashSet::new();
@@ -381,6 +374,12 @@ pub(crate) fn splice_hit_partitions<L: PartitionLane>(
                 state.added_items = true;
             }
         }
+    }
+    if state.miss_indices.is_empty() && state.hit_extra_refs.is_empty() {
+        if state.hit_pre_splice_refs.len() > 256 && crate::par::num_threads() > 1 {
+            crate::par::for_each_mut(&mut state.hit_pre_splice_refs, |(_, refs)| refs.clear());
+        }
+        state.hit_pre_splice_refs.clear();
     }
     state
 }
