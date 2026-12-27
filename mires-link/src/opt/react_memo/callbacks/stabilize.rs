@@ -479,7 +479,7 @@ pub(in super::super) fn stabilize_event_only_callbacks_with_counts_cached(
     use std::sync::Arc;
 
     // Only functions containing a `c(N)` memo cache allocation can have stabilized callback slots.
-    let work: Vec<(&JsName, &Func, &Interns)> = live
+    let work: Vec<(&JsName, &Func, mires_jir_ssa::repr::CarrierPolicy, &Interns)> = live
         .iter()
         .filter_map(|fname| {
             let (Some(Ok(func)), Some(interns)) = (
@@ -488,7 +488,12 @@ pub(in super::super) fn stabilize_event_only_callbacks_with_counts_cached(
             ) else {
                 return None;
             };
-            func_has_memo_cache(func, interns).then_some((fname, func.as_func(), interns))
+            func_has_memo_cache(func, interns).then_some((
+                fname,
+                func.as_func(),
+                func.carrier_policy(),
+                interns,
+            ))
         })
         .collect();
     if work.is_empty() {
@@ -504,11 +509,12 @@ pub(in super::super) fn stabilize_event_only_callbacks_with_counts_cached(
         let el_ctors_digest = hash_element_ctors(element_ctors);
         let keys: Vec<Option<Hash128>> = work
             .iter()
-            .map(|&(fname, _, _)| {
+            .map(|&(fname, _, policy, _)| {
                 let local_raw = ctx.digest_state.local_raw_of(fname)?;
                 let mut kh = Hasher128::new();
-                kh.write(b"mires.react.cb_fn.v2\0");
+                kh.write(b"mires.react.cb_fn.v3\0");
                 kh.write(&local_raw.to_bytes());
+                crate::link::thin_lto::stage2::post_o_cache::hash_carrier_policy(&mut kh, policy);
                 kh.write(&ctx.program_react_equiv.to_bytes());
                 kh.write(&ctx.items_digest.to_bytes());
                 kh.write(&el_ctors_digest.to_bytes());
@@ -520,7 +526,7 @@ pub(in super::super) fn stabilize_event_only_callbacks_with_counts_cached(
         let probe: Vec<Hash128> = keys.iter().copied().flatten().collect();
         let hits = ctx.cache.get_react_callbacks_fn_batch(&probe);
         let mut hit_iter = hits.into_iter();
-        for (&(fname, func, interns), key_opt) in work.iter().zip(keys) {
+        for (&(fname, func, _, interns), key_opt) in work.iter().zip(keys) {
             let hit = key_opt.and_then(|_| hit_iter.next().flatten());
             match hit {
                 Some(CachedReactCallbackResult::Unchanged) => {}
@@ -541,7 +547,7 @@ pub(in super::super) fn stabilize_event_only_callbacks_with_counts_cached(
             }
         }
     } else {
-        for (fname, func, interns) in work {
+        for (fname, func, _, interns) in work {
             miss_work.push((fname, func, interns, None));
         }
     }

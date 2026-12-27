@@ -543,6 +543,21 @@ pub(super) fn decode_for_miss_partitions(
         decode_name_set(dcx, table, &extra_vec, opts);
     }
 
+    // Wave 2a: Now that `external_deps` and `inline_imports` have been decoded (including warm
+    // `PartitionOnly` builds where `alloc` hit cache and `dep_item` started as `LinkJir::Encoded`
+    // with `semantic() == None`), queue `Vec::{remove,swap_remove,insert,split_off}` cold
+    // `assert_failed` / `insert_mut` helper hops so `VecOobAssertIndex` stays identical between
+    // warm and cold builds.
+    decode_vec_oob_assert_hops(
+        dcx,
+        table,
+        partitions,
+        miss_indices,
+        extra_miss_offered,
+        opts,
+        load_origins,
+    );
+
     // Now that `cha_vtable_names` are decoded, ensure every `VtableMethod::Method` and
     // `drop_in_place` target actually named in each decoded `Body::Vtable` is in
     // `cha_target_methods` and decoded (including targets not matched by `drop_glue_from_summary`
@@ -662,5 +677,397 @@ pub(super) fn decode_for_miss_partitions(
         cha_vtable_names,
         cha_target_methods,
         pre_abi_hits,
+    }
+}
+
+fn decode_vec_oob_assert_hops(
+    dcx: &Sink,
+    table: &mut BTreeMap<JsName, LinkItem>,
+    partitions: &IndexVec<PartIdx, PartitionWork>,
+    miss_indices: &[PartIdx],
+    extra_miss_offered: &[JsName],
+    opts: &Opts,
+    load_origins: bool,
+) {
+    let mut vec_oob_to_decode: BTreeSet<JsName> = BTreeSet::new();
+    let mut queue_vec_oob_hops = |dep: &JsName| {
+        let Some(dep_item) = table.get(dep) else {
+            return;
+        };
+        let Some(BodySemantic::Standard(op)) = dep_item.jir.semantic() else {
+            return;
+        };
+        if !is_vec_oob_assert_semantic(BodySemantic::Standard(op)) {
+            return;
+        }
+        for hop in &dep_item.refs {
+            if let Some(hop_item) = table.get(hop) {
+                let needs_hop = item_needs_decode(hop_item, load_origins)
+                    || (op == StandardOperation::VecInsert
+                        && matches!(hop_item.jir, LinkJir::EvictedFn { .. }));
+                if needs_hop {
+                    vec_oob_to_decode.insert(hop.clone());
+                }
+                if op == StandardOperation::VecInsert {
+                    for hop2 in &hop_item.refs {
+                        if let Some(hop2_item) = table.get(hop2) {
+                            if item_needs_decode(hop2_item, load_origins) {
+                                vec_oob_to_decode.insert(hop2.clone());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    };
+    for &idx in miss_indices {
+        let slice = &partitions[idx].slice;
+        for dep in slice
+            .external_deps
+            .iter()
+            .chain(slice.inline_imports.iter())
+        {
+            queue_vec_oob_hops(dep);
+        }
+    }
+    for name in extra_miss_offered {
+        if let Some(item) = table.get(name) {
+            for dep in &item.refs {
+                queue_vec_oob_hops(dep);
+            }
+        }
+    }
+    if !vec_oob_to_decode.is_empty() {
+        let vec_oob_vec: Vec<JsName> = vec_oob_to_decode.into_iter().collect();
+        decode_name_set(dcx, table, &vec_oob_vec, opts);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::num::NonZeroU64;
+
+    use mires_object::index_vec::{Idx, IndexVec};
+    use mires_object::item::{write_object, JirItem, JsItem, JsItemPayload, ObjectIdentity};
+    use mires_object::jir::hash::Hash128;
+    use mires_object::jir::interns::Interns;
+    use mires_object::jir::origin::{Origin, OriginId, OriginKind, OriginTable};
+    use mires_object::jir::semantic::{
+        AbiSignature, BasicBlock, Body, BodySemantic, DefinitionId, FnBody, InlineHint, ItemId,
+        Local, LocalRole, Signature, StandardOperation, Terminator, TypeId,
+    };
+    use mires_object::jir::types::{IntWidth, JsFacts, LayoutFacts, TypeDescriptor, TypeKind};
+    use mires_object::object::{ItemKind, Linkage};
+    use mires_object::opts::Profile;
+
+    use crate::item::read_object;
+    use crate::link::partition::cache::FullKey;
+    use crate::link::partition::PartitionId;
+    use crate::link::thin_lto::stage1::{
+        GlobalDecisionFlags, ThinLtoB1Plan, ThinLtoPartitionSlice, ThinLtoPlan,
+    };
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "end-to-end warm-Encoded PartitionOnly decode test constructs 6-item JIR object fixture"
+    )]
+    fn warm_encoded_vec_dep_decodes_assert_failed_and_insert_mut() {
+        const USIZE_TY: TypeId = TypeId(1);
+        const NEVER_TY: TypeId = TypeId(2);
+        const UNIT_TY: TypeId = TypeId(3);
+
+        let mut interns = Interns::new();
+        interns.intern_type(TypeDescriptor {
+            id: USIZE_TY,
+            name: None,
+            kind: TypeKind::Integer {
+                signed: false,
+                width: IntWidth::W32,
+            },
+            layout: LayoutFacts::sized(4, NonZeroU64::new(4).unwrap()),
+            js: JsFacts::plain(USIZE_TY),
+        });
+        interns.intern_type(TypeDescriptor {
+            id: NEVER_TY,
+            name: None,
+            kind: TypeKind::Never,
+            layout: LayoutFacts::sized(0, NonZeroU64::new(1).unwrap()),
+            js: JsFacts::plain(NEVER_TY),
+        });
+        interns.intern_type(TypeDescriptor {
+            id: UNIT_TY,
+            name: None,
+            kind: TypeKind::Tuple(Vec::new()),
+            layout: LayoutFacts::sized(0, NonZeroU64::new(1).unwrap()),
+            js: JsFacts::plain(UNIT_TY),
+        });
+
+        let mk_fn_item = |ins: &mut Interns,
+                          name: &str,
+                          crate_name: &str,
+                          hash: u64,
+                          semantic: BodySemantic,
+                          args: Vec<TypeId>,
+                          result: TypeId,
+                          refs: &[&str]|
+         -> JsItem {
+            let debug_path = format!("{crate_name}::{name}");
+            let path = ins.intern_str(&debug_path);
+            let id = ItemId {
+                definition: DefinitionId {
+                    crate_id: if crate_name == "alloc" { 2 } else { 10 },
+                    local_hash: hash,
+                },
+                instantiation: 0,
+            };
+            let mut locals = IndexVec::new();
+            locals.push(Local {
+                role: LocalRole::Return,
+                ty: result,
+            });
+            for &arg_ty in &args {
+                locals.push(Local {
+                    role: LocalRole::Argument,
+                    ty: arg_ty,
+                });
+            }
+            let local_origins: IndexVec<_, _> = (0..locals.len()).map(|_| OriginId(0)).collect();
+            let body = Body::Function(FnBody {
+                item: id,
+                signature: Signature {
+                    arguments: args.clone(),
+                    result,
+                    abi: AbiSignature {
+                        parameters: args.len() as u16,
+                        spread: None,
+                        caller_location: false,
+                        inline: InlineHint::None,
+                    },
+                },
+                semantic,
+                locals,
+                blocks: IndexVec::from(vec![BasicBlock {
+                    cleanup: false,
+                    statements: Vec::new(),
+                    terminator: Terminator::Return,
+                }]),
+            });
+            let origins = OriginTable {
+                origins: IndexVec::from(vec![Origin {
+                    kind: OriginKind::Terminator,
+                    source: None,
+                    local_name: None,
+                    inline_stack: Vec::new(),
+                }]),
+                statements: Vec::new(),
+                terminators: IndexVec::from(vec![OriginId(0)]),
+                locals: local_origins,
+                item_path: path,
+                root: None,
+            };
+            JsItem::new_jir(
+                JsName::new(name.to_owned()),
+                ItemKind::Fn,
+                refs.iter().map(|r| JsName::new((*r).to_owned())).collect(),
+                Vec::new(),
+                Linkage::internal(),
+                debug_path,
+                JsItemPayload::encoded(JirItem { body, origins }),
+            )
+        };
+
+        let items = vec![
+            mk_fn_item(
+                &mut interns,
+                "assert_failed_remove$h1",
+                "alloc",
+                1,
+                BodySemantic::Ordinary,
+                vec![USIZE_TY, USIZE_TY],
+                NEVER_TY,
+                &[],
+            ),
+            mk_fn_item(
+                &mut interns,
+                "vec_remove$h1",
+                "alloc",
+                2,
+                BodySemantic::Standard(StandardOperation::VecRemove),
+                vec![USIZE_TY],
+                UNIT_TY,
+                &["assert_failed_remove$h1"],
+            ),
+            mk_fn_item(
+                &mut interns,
+                "assert_failed_insert$h1",
+                "alloc",
+                3,
+                BodySemantic::Ordinary,
+                vec![USIZE_TY, USIZE_TY],
+                NEVER_TY,
+                &[],
+            ),
+            mk_fn_item(
+                &mut interns,
+                "vec_insert_mut$h1",
+                "alloc",
+                4,
+                BodySemantic::Ordinary,
+                vec![USIZE_TY],
+                UNIT_TY,
+                &["assert_failed_insert$h1"],
+            ),
+            mk_fn_item(
+                &mut interns,
+                "vec_insert$h1",
+                "alloc",
+                5,
+                BodySemantic::Standard(StandardOperation::VecInsert),
+                vec![USIZE_TY],
+                UNIT_TY,
+                &["vec_insert_mut$h1"],
+            ),
+            mk_fn_item(
+                &mut interns,
+                "user_caller$h1",
+                "app",
+                6,
+                BodySemantic::Ordinary,
+                vec![USIZE_TY],
+                UNIT_TY,
+                &["vec_remove$h1", "vec_insert$h1"],
+            ),
+        ];
+
+        let bytes = write_object(
+            &items,
+            "test_vec_oob",
+            &ObjectIdentity::default(),
+            interns,
+            &BTreeMap::new(),
+        );
+
+        let decoded = read_object(&bytes)
+            .expect("read test object")
+            .expect("valid test object");
+        let mut table: BTreeMap<JsName, LinkItem> = BTreeMap::new();
+        for item in decoded.items {
+            table.insert(item.name.clone(), item);
+        }
+
+        // Every item starts `LinkJir::Encoded` (simulating a warm `PartitionOnly` build where
+        // `alloc` hit its partition cache and was never decoded in Stage 1).
+        assert!(
+            table
+                .values()
+                .all(|it| matches!(it.jir, LinkJir::Encoded { .. })),
+            "all items must start Encoded before decode_for_miss_partitions"
+        );
+        assert!(table["vec_remove$h1"].jir.semantic().is_none());
+        assert!(table["vec_insert$h1"].jir.semantic().is_none());
+
+        let user_name = JsName::new("user_caller$h1".to_owned());
+        let vec_remove_name = JsName::new("vec_remove$h1".to_owned());
+        let vec_insert_name = JsName::new("vec_insert$h1".to_owned());
+        let mut partitions = IndexVec::new();
+        partitions.push(PartitionWork {
+            slice: ThinLtoPartitionSlice {
+                partition: PartitionId {
+                    crate_name: "app".to_owned(),
+                    bucket: 0,
+                },
+                items: vec![user_name.clone()],
+                inline_imports: BTreeSet::new(),
+                imported_sole_callers: BTreeMap::new(),
+                external_deps: BTreeSet::from([vec_remove_name, vec_insert_name]),
+                relevant_cha: BTreeMap::new(),
+                local_only_callees: BTreeSet::new(),
+                narrow_key: FullKey::from_hash(Hash128::of(b"narrow")),
+                full_key: FullKey::from_hash(Hash128::of(b"full")),
+            },
+            offered_items: vec![user_name],
+        });
+
+        let plan = ThinLtoPlan {
+            partitions: BTreeMap::new(),
+            slices: BTreeMap::new(),
+            str_prov: crate::link::compile::StrProvState::Primitive,
+            global_flags: GlobalDecisionFlags::default(),
+            byte_views: crate::analysis::byte_views::ByteViewPlan::default(),
+            heap: crate::analysis::heap::HeapPlan::default(),
+            enum_repr: crate::plan::enum_repr::EnumReprPlan::default(),
+            pod_flat: crate::plan::pod_flat::PodFlatPlan::default(),
+            erased_cast_facts: None,
+            had_disqualified_erased_adt_candidate: false,
+            hook_install_reachable: false,
+            unused_custom_panic_hook_names: BTreeSet::new(),
+            allocator_provider: Default::default(),
+            part_heap_facts: None,
+            heap_iso_override: None,
+            prebuilt_funcs: BTreeMap::new(),
+            specialized_items: BTreeSet::new(),
+            stage1_pre_abi_hits: BTreeMap::new(),
+            b1_plan: ThinLtoB1Plan::PartitionOnly,
+            host_str_mode: crate::link::compile::LaneHostStrMode::Off,
+            cha_targets: BTreeMap::new(),
+            vtables_from_summary: BTreeMap::new(),
+            drop_glue_from_summary: BTreeMap::new(),
+            sole_callers: BTreeMap::new(),
+            spill_prefix: "$s".to_owned(),
+            sentinel_err: JsName::new("$err".to_owned()),
+        };
+
+        let opts = Opts::for_profile(Profile::ReleaseFast);
+        let dcx = Sink::new();
+        let mut reachable: Vec<JsName> = table.keys().cloned().collect();
+        let mut live: BTreeSet<JsName> = reachable.iter().cloned().collect();
+        let mut extra_miss_offered: Vec<JsName> = Vec::new();
+        let miss_indices = [PartIdx::new(0)];
+
+        decode_for_miss_partitions(
+            &mut table,
+            &mut reachable,
+            &mut live,
+            &mut extra_miss_offered,
+            &MissDecodeCtx {
+                dcx: &dcx,
+                partitions: &partitions,
+                miss_indices: &miss_indices,
+                plan: &plan,
+                opts: &opts,
+                run_whole_program_b1: false,
+                pre_abi_cache: None,
+                allow_skip_s3_decode: false,
+            },
+        );
+
+        assert!(
+            matches!(table["vec_remove$h1"].jir, LinkJir::Decoded { .. }),
+            "vec_remove must be decoded"
+        );
+        assert!(
+            matches!(
+                table["assert_failed_remove$h1"].jir,
+                LinkJir::Decoded { .. }
+            ),
+            "warm Encoded Vec::remove dep must decode its 1-hop assert_failed helper"
+        );
+        assert!(
+            matches!(table["vec_insert$h1"].jir, LinkJir::Decoded { .. }),
+            "vec_insert must be decoded"
+        );
+        assert!(
+            matches!(table["vec_insert_mut$h1"].jir, LinkJir::Decoded { .. }),
+            "warm Encoded Vec::insert dep must decode its 1-hop insert_mut helper"
+        );
+        assert!(
+            matches!(
+                table["assert_failed_insert$h1"].jir,
+                LinkJir::Decoded { .. }
+            ),
+            "warm Encoded Vec::insert dep must decode its 2-hop assert_failed helper"
+        );
     }
 }

@@ -88,8 +88,10 @@ pub(crate) fn opts_hash(opts: &Opts) -> Hash128 {
 
 /// Deterministic [`opts_hash`] parameterized by an explicit [`crate::env::LinkEnv`] snapshot.
 pub(crate) fn opts_hash_with_env(opts: &Opts, env: &crate::env::LinkEnv) -> Hash128 {
+    use mires_object::opts::DiscoverChunks;
+
     let mut hasher = Hasher128::new();
-    hasher.write(b"mires.partition.opts.v8\0");
+    hasher.write(b"mires.partition.opts.v9\0");
     let link_tuple = (
         opts.comments(),
         opts.source_map(),
@@ -105,6 +107,23 @@ pub(crate) fn opts_hash_with_env(opts: &Opts, env: &crate::env::LinkEnv) -> Hash
     let link_bytes = postcard::to_allocvec(&link_tuple)
         .expect("postcard serialization of lowering opts is infallible");
     hash_bytes(&mut hasher, &link_bytes);
+    let discover_tag: u8 = match opts.discover_chunks() {
+        DiscoverChunks::Auto => 0,
+        DiscoverChunks::On => 1,
+        DiscoverChunks::Off => 2,
+    };
+    hasher.write(&[discover_tag]);
+    let mut chunks: Vec<(&str, &str)> = opts
+        .chunks()
+        .iter()
+        .map(|(name, entry)| (name.as_str(), entry.as_str()))
+        .collect();
+    chunks.sort_unstable();
+    hasher.write(&(chunks.len() as u64).to_le_bytes());
+    for (name, entry) in chunks {
+        hash_bytes(&mut hasher, name.as_bytes());
+        hash_bytes(&mut hasher, entry.as_bytes());
+    }
     let mut roots: Vec<&str> = opts.roots().iter().map(String::as_str).collect();
     roots.sort_unstable();
     roots.dedup();

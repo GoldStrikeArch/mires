@@ -8349,3 +8349,607 @@ fn stage1_heap_specializes_stage1b_decoded_item_heap_hits_and_defers_unchanged_h
 
     std::fs::remove_dir_all(&cache_dir).expect("clean temp cache dir");
 }
+
+#[test]
+fn opts_hash_and_thin_lto_opts_hash_distinguish_chunking_flags() {
+    use mires_object::opts::{ChunkName, DiscoverChunks};
+
+    let base = Opts::for_profile(Profile::ReleaseSpeed);
+    let with_discover_off = base.clone().with_discover_chunks(DiscoverChunks::Off);
+    let with_discover_on = base.clone().with_discover_chunks(DiscoverChunks::On);
+    let with_chunk = base
+        .clone()
+        .try_with_chunks(vec![(
+            ChunkName::parse("admin").expect("valid chunk name"),
+            "admin_entry".to_owned(),
+        )])
+        .expect("valid chunks");
+    let with_two_chunks_a = base
+        .clone()
+        .try_with_chunks(vec![
+            (
+                ChunkName::parse("alpha").expect("valid chunk name"),
+                "a_entry".to_owned(),
+            ),
+            (
+                ChunkName::parse("beta").expect("valid chunk name"),
+                "b_entry".to_owned(),
+            ),
+        ])
+        .expect("valid chunks");
+    let with_two_chunks_b = base
+        .clone()
+        .try_with_chunks(vec![
+            (
+                ChunkName::parse("beta").expect("valid chunk name"),
+                "b_entry".to_owned(),
+            ),
+            (
+                ChunkName::parse("alpha").expect("valid chunk name"),
+                "a_entry".to_owned(),
+            ),
+        ])
+        .expect("valid chunks");
+
+    let env = crate::env::LinkEnv::capture();
+    let p_base = partition::opts_hash_with_env(&base, &env);
+    let p_off = partition::opts_hash_with_env(&with_discover_off, &env);
+    let p_on = partition::opts_hash_with_env(&with_discover_on, &env);
+    let p_chunk = partition::opts_hash_with_env(&with_chunk, &env);
+    assert_ne!(
+        p_base, p_off,
+        "discover_chunks Auto vs Off must change opts_hash"
+    );
+    assert_ne!(
+        p_base, p_on,
+        "discover_chunks Auto vs On must change opts_hash"
+    );
+    assert_ne!(
+        p_off, p_on,
+        "discover_chunks Off vs On must change opts_hash"
+    );
+    assert_ne!(p_base, p_chunk, "explicit chunks must change opts_hash");
+    assert_eq!(
+        partition::opts_hash_with_env(&with_two_chunks_a, &env),
+        partition::opts_hash_with_env(&with_two_chunks_b, &env),
+        "chunk order must be canonicalized deterministically"
+    );
+
+    let t_base = thin_lto_opts_hash_with_env(&base, &env);
+    let t_off = thin_lto_opts_hash_with_env(&with_discover_off, &env);
+    let t_chunk = thin_lto_opts_hash_with_env(&with_chunk, &env);
+    assert_ne!(
+        t_base, t_off,
+        "discover_chunks must change thin_lto_opts_hash"
+    );
+    assert_ne!(
+        t_base, t_chunk,
+        "explicit chunks must change thin_lto_opts_hash"
+    );
+
+    // Also verify attribute-discovered chunking (`Linkage::exported(...).with_chunk(...)`)
+    // changes Stage 1 slice keys even when `opts` itself is identical (`DiscoverChunks::Auto`).
+    let mut table_plain = BTreeMap::new();
+    let app_fn = fn_item(
+        "app_fn",
+        "app",
+        "app::app_fn",
+        &[],
+        b"app",
+        Some(base_thin(16)),
+    );
+    let mut export_plain = fn_item(
+        "other_export",
+        "other",
+        "other::export",
+        &[],
+        b"other",
+        Some(base_thin(16)),
+    );
+    export_plain.linkage = Linkage::exported(JsName::new("other_export".to_owned()));
+    table_plain.insert(app_fn.name.clone(), app_fn.clone());
+    table_plain.insert(export_plain.name.clone(), export_plain.clone());
+
+    let mut table_chunked = table_plain.clone();
+    table_chunked.get_mut(&export_plain.name).unwrap().linkage =
+        Linkage::exported(JsName::new("other_export".to_owned())).with_chunk("admin".to_owned());
+
+    let reach = vec![app_fn.name, export_plain.name];
+    let cgu = CguPartitionMap::default();
+    let plan_plain = solve_stage1_summary_only_with_str_prov_mode_and_cgu(
+        &table_plain,
+        &reach,
+        &base,
+        None,
+        StrProvenanceMode::Auto,
+        &cgu,
+    );
+    let plan_chunked = solve_stage1_summary_only_with_str_prov_mode_and_cgu(
+        &table_chunked,
+        &reach,
+        &base,
+        None,
+        StrProvenanceMode::Auto,
+        &cgu,
+    );
+    let app_pid = PartitionId {
+        crate_name: "app".to_owned(),
+        bucket: 0,
+    };
+    assert_ne!(
+        plan_plain.slices[&app_pid].full_key, plan_chunked.slices[&app_pid].full_key,
+        "attribute-discovered chunking in another partition must invalidate app partition slice key"
+    );
+}
+
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "pins P1-11 cache key soundness across heap_probe, repr_probe, and str_prov"
+)]
+fn stage1_p1_11_heap_repr_strprov_cache_key_soundness_and_zero_skew() {
+    use mires_object::index_vec::IndexVec;
+    use mires_object::item::{write_object, JirItem, JsItem, JsItemPayload, ObjectIdentity};
+    use mires_object::jir::semantic::{
+        BasicBlock, Body, FnBody, Local, LocalRole, StandardOperation, Terminator,
+    };
+    use mires_object::jir::types::IntWidth;
+    use mires_object::opts::{OptimizerConfig, OptimizerPass, OptimizerPassMask};
+
+    const U32_TY: TypeId = TypeId(2);
+
+    // 1. `heap_probe`:
+    //    (a) `compute_item_heap_fact_key_s2` must produce the EXACT same key for an item
+    //        referencing a stdlib `BodySemantic::Standard(VecPush)` dep before decoding
+    //        (`LinkJir::Encoded`, `semantic() == None`) and after decoding (`LinkJir::Decoded`,
+    //        `semantic() == Some(Standard(VecPush))`).
+    let mut interns = Interns::new();
+    interns.intern_type(stage1_int_desc(U32_TY, false, IntWidth::W32));
+    let mk_body = |crate_id: u64, local_hash: u64, semantic: BodySemantic| {
+        let id = ItemId {
+            definition: DefinitionId {
+                crate_id,
+                local_hash,
+            },
+            instantiation: 0,
+        };
+        Body::Function(FnBody {
+            item: id,
+            signature: Signature {
+                arguments: vec![U32_TY],
+                result: U32_TY,
+                abi: AbiSignature {
+                    parameters: 1,
+                    spread: None,
+                    caller_location: false,
+                    inline: InlineHint::None,
+                },
+            },
+            semantic,
+            locals: IndexVec::from(vec![
+                Local {
+                    role: LocalRole::Return,
+                    ty: U32_TY,
+                },
+                Local {
+                    role: LocalRole::Argument,
+                    ty: U32_TY,
+                },
+            ]),
+            blocks: IndexVec::from(vec![BasicBlock {
+                cleanup: false,
+                statements: Vec::new(),
+                terminator: Terminator::Return,
+            }]),
+        })
+    };
+
+    let push_path = interns.intern_str("alloc::vec::Vec::push");
+    let push_body = mk_body(2, 1, BodySemantic::Standard(StandardOperation::VecPush));
+    let push_origins = make_stage1_origins(push_path, &push_body);
+    let caller_path = interns.intern_str("app::caller");
+    let caller_body = mk_body(9, 1, BodySemantic::Ordinary);
+    let caller_origins = make_stage1_origins(caller_path, &caller_body);
+    let obj_bytes = write_object(
+        &[
+            JsItem::new_jir(
+                JsName::new("alloc_vec_push$h1".to_owned()),
+                ItemKind::Fn,
+                BTreeSet::new(),
+                Vec::new(),
+                Linkage::internal(),
+                "alloc::vec::Vec::push".to_owned(),
+                JsItemPayload::encoded(JirItem {
+                    body: push_body,
+                    origins: push_origins,
+                }),
+            ),
+            JsItem::new_jir(
+                JsName::new("app_caller$h1".to_owned()),
+                ItemKind::Fn,
+                BTreeSet::from([JsName::new("alloc_vec_push$h1".to_owned())]),
+                Vec::new(),
+                Linkage::internal(),
+                "app::caller".to_owned(),
+                JsItemPayload::encoded(JirItem {
+                    body: caller_body,
+                    origins: caller_origins,
+                }),
+            ),
+        ],
+        "p1_11_heap_skew",
+        &ObjectIdentity::default(),
+        interns,
+        &BTreeMap::new(),
+    );
+
+    let (warm_table, _) = load_lazy_table(&[&obj_bytes]);
+    let mut cold_table = warm_table.clone();
+    let dcx = Sink::new();
+    let opts = Opts::for_profile(Profile::ReleaseSpeed);
+    let push_name = JsName::new("alloc_vec_push$h1".to_owned());
+    let caller_name = JsName::new("app_caller$h1".to_owned());
+    partition::decode_name_set(
+        &dcx,
+        &mut cold_table,
+        std::slice::from_ref(&push_name),
+        &opts,
+    );
+    assert!(warm_table[&push_name].jir.semantic().is_none());
+    assert_eq!(
+        cold_table[&push_name].jir.semantic(),
+        Some(BodySemantic::Standard(StandardOperation::VecPush))
+    );
+
+    let std_ids: BTreeSet<u64> = [2u64].into_iter().collect();
+    let enum_repr = EnumReprPlan::default();
+    let pod_flat = PodFlatPlan::default();
+    let tid_scope = BTreeSet::new();
+    let miss_parts = vec![heap_probe::HeapMissPartition {
+        part_idx: 0,
+        heap_key: crate::link::partition::cache::HeapFactsKey::from_hash(Hash128::of(b"h")),
+        ecast_key: crate::link::partition::cache::ErasedCastFactsKey::from_hash(Hash128::of(b"e")),
+        flags: heap_probe::HeapMissFlags::NEED_HEAP,
+        item_names: vec![caller_name.clone()],
+    }];
+    let warm_env = heap_probe::build_item_heap_key_env(
+        &warm_table,
+        &miss_parts,
+        &std_ids,
+        &enum_repr,
+        &pod_flat,
+        &tid_scope,
+        None,
+    );
+    let cold_env = heap_probe::build_item_heap_key_env(
+        &cold_table,
+        &miss_parts,
+        &std_ids,
+        &enum_repr,
+        &pod_flat,
+        &tid_scope,
+        None,
+    );
+    let k_pre = heap_probe::compute_item_heap_fact_key_s2(
+        &caller_name,
+        &warm_table[&caller_name],
+        &warm_table,
+        &warm_env,
+    );
+    let k_post = heap_probe::compute_item_heap_fact_key_s2(
+        &caller_name,
+        &cold_table[&caller_name],
+        &cold_table,
+        &cold_env,
+    );
+    assert!(k_pre.is_some());
+    assert_eq!(
+        k_pre, k_post,
+        "ItemHeapFactKey must NOT skew between pre_probe (Encoded stdlib dep) and post-decode scan (Decoded StandardOperation dep)"
+    );
+
+    //    (b) `compute_heap_facts_key` must fall back to `semantic_hash` when an external dep lacks
+    //        a valid `PhysicalSummary` (`valid_physical(summary) == None`), and must pin stdlib
+    //        deps via `semantic_hash` even when `PhysicalSummary` is absent/present.
+    let build_heap_key = |ext_sem_bytes: &[u8]| {
+        let mut t = BTreeMap::new();
+        let owner = fn_item(
+            "owner_fn",
+            "app",
+            "app::owner_fn",
+            &["ext_dep"],
+            b"owner_v1",
+            Some(base_thin(16)),
+        );
+        // `fn_item` constructs a summary with `physical: None` (`valid_physical == None`).
+        let ext = fn_item(
+            "ext_dep",
+            "dep",
+            "dep::ext_dep",
+            &[],
+            ext_sem_bytes,
+            Some(base_thin(16)),
+        );
+        t.insert(owner.name.clone(), owner);
+        t.insert(ext.name.clone(), ext);
+        let reach: Vec<JsName> = t.keys().cloned().collect();
+        let (entries, reach_index, _) = build_reachable_index(&t, &reach);
+        let (part_ids, part_items, item_part) =
+            partition_dense_entries(&entries, &opts, &CguPartitionMap::default());
+        let scan = scan_summaries_dense(&t, &entries, &reach_index, &item_part, &std_ids, false);
+        let view = Stage1ProgramView {
+            table: &t,
+            entries: &entries,
+            reach_index: &reach_index,
+            part_ids: &part_ids,
+            part_items: &part_items,
+            item_part: &item_part,
+            opts: &opts,
+        };
+        let app_part = part_ids
+            .iter()
+            .position(|p| p.crate_name == "app")
+            .expect("app partition") as u32;
+        let hooks = BTreeSet::new();
+        let h_opts = heap_probe::heap_facts_opts_digest(&opts, &std_ids);
+        let ctx = HeapFactsProbeCtx {
+            scan: &scan,
+            all_custom_panic_hook_names: &hooks,
+            part_repr_slice_hashes: None,
+        };
+        heap_probe::compute_heap_facts_key(&view, app_part, &std_ids, h_opts, &ctx).0
+    };
+    assert_ne!(
+        build_heap_key(b"ext_v1"),
+        build_heap_key(b"ext_v2"),
+        "compute_heap_facts_key must fall back to semantic_hash when external dep has valid_physical == None"
+    );
+
+    // 2. `repr_probe`: whole-partition `compute_repr_facts_key` with `!part_has_host` must cover
+    //    signature/semantic metadata of non-offered external `Fn` deps (`!is_offered_item`).
+    let build_repr_key = |ext_js: &str| {
+        let mut t = BTreeMap::new();
+        let owner = fn_item(
+            "owner_fn",
+            "app",
+            "app::owner_fn",
+            &["ext_non_offered"],
+            b"owner_v1",
+            Some(base_thin(16)),
+        );
+        // Non-offered external `ItemKind::Fn` (no JIR body -> `!is_offered_item(dep, opts)`).
+        let ext = LinkItem {
+            name: JsName::new("ext_non_offered".to_owned()),
+            kind: ItemKind::Fn,
+            js: ext_js.to_owned(),
+            refs: BTreeSet::new(),
+            zombies: Vec::new(),
+            linkage: Linkage::internal(),
+            debug_path: "dep::ext_non_offered".to_owned(),
+            crate_name: "dep".to_owned(),
+            synthesized: None,
+            map: ItemMap::default(),
+            dts: None,
+            optimization: Default::default(),
+            allocator_provider: Default::default(),
+            jir: LinkJir::Synthesized,
+        };
+        assert!(!slices::is_offered_item(&ext, &opts));
+        t.insert(owner.name.clone(), owner);
+        t.insert(ext.name.clone(), ext);
+        let reach: Vec<JsName> = t.keys().cloned().collect();
+        let (entries, reach_index, _) = build_reachable_index(&t, &reach);
+        let (part_ids, part_items, item_part) =
+            partition_dense_entries(&entries, &opts, &CguPartitionMap::default());
+        let view = Stage1ProgramView {
+            table: &t,
+            entries: &entries,
+            reach_index: &reach_index,
+            part_ids: &part_ids,
+            part_items: &part_items,
+            item_part: &item_part,
+            opts: &opts,
+        };
+        let app_part = part_ids
+            .iter()
+            .position(|p| p.crate_name == "app")
+            .expect("app partition") as u32;
+        let extra_roots = BTreeSet::new();
+        let r_opts = repr_probe::repr_facts_opts_digest(&opts);
+        repr_probe::compute_repr_facts_key(&view, app_part, r_opts, &extra_roots, false).0
+    };
+    assert_ne!(
+        build_repr_key("function ext_non_offered() { return 1; }"),
+        build_repr_key("function ext_non_offered() { return 2; }"),
+        "whole-partition compute_repr_facts_key must fail closed on non-offered external Fn changes even when !part_has_host"
+    );
+
+    // 3. `str_prov`: `compute_strprov_snapshot_ctx_key` must distinguish `opts.optimizer()` /
+    //    `PassConfig` changes (e.g. toggling `ast_dce`).
+    let opts_full = Opts::for_profile(Profile::ReleaseSpeed);
+    let opts_no_dce = match opts_full.optimizer() {
+        OptimizerConfig::On {
+            weight_alloc,
+            thin_lto,
+            ..
+        } => opts_full.clone().with_optimizer(OptimizerConfig::On {
+            passes: OptimizerPassMask::ALL.without(OptimizerPass::AstDce),
+            weight_alloc,
+            thin_lto,
+        }),
+        OptimizerConfig::Off { .. } => panic!("ReleaseSpeed must enable OptimizerConfig::On"),
+    };
+    assert_ne!(
+        str_prov::compute_strprov_snapshot_ctx_key(&opts_full, &std_ids, false, false),
+        str_prov::compute_strprov_snapshot_ctx_key(&opts_no_dce, &std_ids, false, false),
+        "compute_strprov_snapshot_ctx_key must include opts.optimizer() / PassConfig (e.g. ast_dce)"
+    );
+}
+
+#[test]
+fn stage1_p2_3_react_import_detection_item_cap_and_single_cgu_bucket_count() {
+    use mires_object::item::SynthesizedItem;
+    use std::sync::Arc;
+
+    let mk_import = |name: &str, debug_path: &str, synthesized: Option<SynthesizedItem>| LinkItem {
+        name: JsName::new(name.to_owned()),
+        kind: ItemKind::Import,
+        js: String::new(),
+        refs: BTreeSet::new(),
+        zombies: Vec::new(),
+        linkage: Linkage::fixed(JsName::new(name.to_owned())),
+        debug_path: debug_path.to_owned(),
+        crate_name: "generated".to_owned(),
+        synthesized,
+        map: ItemMap::default(),
+        dts: None,
+        optimization: Default::default(),
+        allocator_provider: Default::default(),
+        jir: LinkJir::Synthesized,
+    };
+
+    // 1. `is_react_import_item` prefers `SynthesizedItem::ExternImport { module, .. }`,
+    //    falling back to `debug_path` ONLY when `synthesized.is_none()`.
+    let ext_react = mk_import(
+        "imp_react",
+        "arbitrary/debug/path",
+        Some(SynthesizedItem::ExternImport {
+            module: "react/jsx-runtime".to_owned(),
+            exported_name: "jsx".to_owned(),
+        }),
+    );
+    let ext_compiler_rt = mk_import(
+        "imp_rt",
+        "arbitrary/debug/path",
+        Some(SynthesizedItem::ExternImport {
+            module: "react/compiler-runtime".to_owned(),
+            exported_name: "c".to_owned(),
+        }),
+    );
+    let ext_non_react_spoofed_debug = mk_import(
+        "imp_other",
+        "react",
+        Some(SynthesizedItem::ExternImport {
+            module: "preact".to_owned(),
+            exported_name: "h".to_owned(),
+        }),
+    );
+    let fallback_react = mk_import("imp_fb", "react", None);
+    let fallback_other = mk_import("imp_fb_other", "lit-html", None);
+    assert!(is_react_import_item(&ext_react));
+    assert!(is_react_import_item(&ext_compiler_rt));
+    assert!(
+        !is_react_import_item(&ext_non_react_spoofed_debug),
+        "must inspect ExternImport.module, not debug_path, when synthesized is Some"
+    );
+    assert!(is_react_import_item(&fallback_react));
+    assert!(!is_react_import_item(&fallback_other));
+
+    // 2. `partition_dense_entries_with_limit`: under `ReleaseFast`, do NOT collapse
+    //    `StableItemName` to `CrateCoalesced` when `entries.len() > max_full_strprov_items`.
+    let mut table = BTreeMap::new();
+    table.insert(ext_react.name.clone(), ext_react);
+    for idx in 0..8 {
+        let n = format!("app_fn_{idx:02}");
+        let it = fn_item(
+            &n,
+            "app",
+            &format!("app::{n}"),
+            &[],
+            n.as_bytes(),
+            Some(base_thin(16)),
+        );
+        table.insert(it.name.clone(), it);
+    }
+    let reach: Vec<JsName> = table.keys().cloned().collect();
+    let (entries, _, _) = build_reachable_index(&table, &reach);
+    let rf_opts = Opts::for_profile(Profile::ReleaseFast);
+    let (coalesced_pids, _, _) = buckets::partition_dense_entries_with_limit(
+        &entries,
+        &rf_opts,
+        &CguPartitionMap::default(),
+        16,
+    );
+    let coalesced_app: Vec<&PartitionId> = coalesced_pids
+        .iter()
+        .filter(|p| p.crate_name == "app")
+        .collect();
+    assert_eq!(
+        coalesced_app.len(),
+        1,
+        "within max_full_strprov_items, React ReleaseFast collapses to CrateCoalesced"
+    );
+    assert_eq!(coalesced_app[0].bucket, 0);
+
+    let (stable_pids, _, _) = buckets::partition_dense_entries_with_limit(
+        &entries,
+        &rf_opts,
+        &CguPartitionMap::default(),
+        4,
+    );
+    let stable_app: Vec<&PartitionId> = stable_pids
+        .iter()
+        .filter(|p| p.crate_name == "app")
+        .collect();
+    assert!(
+        stable_app.len() > 1,
+        "above max_full_strprov_items, ReleaseFast must stay in StableItemName buckets: {stable_app:?}"
+    );
+
+    // 3. `single_object_crate`: 1 object-backed CGU + 1 fallback (`None`) item in the SAME crate
+    //    must NOT split into 2 partitions; >= 2 distinct bit-31 CGU buckets are required.
+    let mut interns = Interns::new();
+    interns.intern_str("solo_only_cgu");
+    let obj_bytes = mires_object::item::write_object(
+        &[],
+        "solo_only_cgu",
+        &mires_object::item::ObjectIdentity::default(),
+        interns,
+        &BTreeMap::new(),
+    );
+    let obj_cgu0 = Arc::new(
+        mires_object::object::read(&obj_bytes)
+            .expect("read dummy object")
+            .expect("valid dummy object")
+            .object,
+    );
+    let mut cgu = CguPartitionMap::default();
+    cgu.register_object("prog.solo.deadbeef-cgu.0.rcgu.o", &obj_cgu0);
+
+    let mut fn_with_obj = fn_item(
+        "fn_obj",
+        "solo",
+        "solo::fn_obj",
+        &[],
+        b"obj",
+        Some(base_thin(16)),
+    );
+    if let LinkJir::SummaryOnly { summary, .. } = &fn_with_obj.jir {
+        fn_with_obj.jir = LinkJir::Encoded {
+            summary: summary.clone(),
+            object: Arc::clone(&obj_cgu0),
+            linked_interns: None,
+        };
+    }
+    let fn_no_obj = fn_item(
+        "fn_synth",
+        "solo",
+        "solo::fn_synth",
+        &[],
+        b"synth",
+        Some(base_thin(16)),
+    );
+    let mut solo_table = BTreeMap::new();
+    solo_table.insert(fn_with_obj.name.clone(), fn_with_obj);
+    solo_table.insert(fn_no_obj.name.clone(), fn_no_obj);
+    let solo_reach: Vec<JsName> = solo_table.keys().cloned().collect();
+    let (solo_entries, _, _) = build_reachable_index(&solo_table, &solo_reach);
+    let rs_opts = Opts::for_profile(Profile::ReleaseSpeed);
+    let (solo_pids, _, _) = partition_dense_entries(&solo_entries, &rs_opts, &cgu);
+    assert_eq!(
+        solo_pids.len(),
+        1,
+        "single CGU + None-object fallback item must NOT falsely trigger 2-CGU split: {solo_pids:?}"
+    );
+    assert_eq!(solo_pids[0].bucket, 0);
+}

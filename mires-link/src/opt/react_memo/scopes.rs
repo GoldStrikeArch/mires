@@ -449,13 +449,20 @@ fn memoize_c0_components_impl(
 
     for (fn_name, anchor) in targets {
         let cache_key: Option<Hash128> = if let Some(ctx) = cache_ctx.as_mut() {
-            if let Some(local_raw) = ctx.digest_state.local_raw_of(&fn_name) {
+            let fn_policy = funcs
+                .get(&fn_name)
+                .and_then(|r| r.as_ref().ok())
+                .map(VerifiedFunc::carrier_policy);
+            if let (Some(local_raw), Some(policy)) =
+                (ctx.digest_state.local_raw_of(&fn_name), fn_policy)
+            {
                 let prog_eq =
                     ctx.digest_state
                         .program_react_equiv(live, table, funcs, Some(ctx.cache));
                 let mut kh = Hasher128::new();
-                kh.write(b"mires.react.scope_fn.v2\0");
+                kh.write(b"mires.react.scope_fn.v3\0");
                 kh.write(&local_raw.to_bytes());
+                crate::link::thin_lto::stage2::post_o_cache::hash_carrier_policy(&mut kh, policy);
                 hash_scope_anchor(&mut kh, anchor);
                 kh.write(&[u8::from(strip_empty_c0)]);
                 kh.write(&prog_eq.to_bytes());
@@ -828,7 +835,7 @@ impl AggForwardFacts {
             if !doms.is_reachable(bi) {
                 continue;
             }
-            for (oi, op) in blk.plain_ops.iter().enumerate() {
+            for (oi, op) in blk.all_ops().enumerate() {
                 match &op.kind {
                     OpKind::Move(src) => {
                         moved_vals.insert(*src);
@@ -914,17 +921,6 @@ impl AggForwardFacts {
                                 agg_fields.insert(res, fields.clone());
                             }
                         }
-                    }
-                    _ => {}
-                }
-            }
-            if let Some(inv) = blk.invoke_op() {
-                match &inv.kind {
-                    OpKind::Move(src) => {
-                        moved_vals.insert(*src);
-                    }
-                    OpKind::SetField { base, .. } | OpKind::SetDiscriminant { base, .. } => {
-                        mutated_vals.insert(*base);
                     }
                     _ => {}
                 }
@@ -1225,6 +1221,10 @@ fn sweep_dead_agg_ops(
                 | OpKind::RawView {
                     root: Root::Cell(c),
                     ..
+                }
+                | OpKind::Drop {
+                    root: Root::Cell(c),
+                    ..
                 } => {
                     live_cell_reads.insert(*c);
                 }
@@ -1334,7 +1334,7 @@ fn cse_immutable_str_as_str(
         if !doms.is_reachable(bi) {
             continue;
         }
-        for (oi, op) in blk.plain_ops.iter().enumerate() {
+        for (oi, op) in blk.all_ops().enumerate() {
             match &op.kind {
                 OpKind::CellAlloc(cell) => {
                     *cell_alloc_count.entry(*cell).or_insert(0) += 1;

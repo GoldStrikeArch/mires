@@ -51,12 +51,12 @@ use crate::plan::pod_flat::PodFlatPlan;
 
 use super::stage2::ThinLtoLowerer;
 
-#[cfg(test)]
-use self::buckets::build_reachable_index;
 use self::buckets::{
     build_reach_index_from_sorted, build_sorted_reachable_names, collect_entries_from_sorted,
-    is_react_import_item, partition_dense_entries,
+    is_react_import_item, partition_dense_entries_with_limit,
 };
+#[cfg(test)]
+use self::buckets::{build_reachable_index, partition_dense_entries};
 use self::heap_probe::{
     build_stage1_item_id_map, compute_heap_iso_key, finish_heap_facts_with_misses,
     probe_partition_heap_facts_s2, resolve_ecast_content_hashes, resolve_heap_content_hashes,
@@ -80,14 +80,15 @@ use self::str_prov::{
 use self::summary::build_sole_callers_map;
 use self::summary::{
     compute_all_cha_digests, compute_sole_callers_dense, scan_summaries_dense, solve_globals,
-    ChaDigestInput, GlobalDecisionFlags, GlobalDecisions, SummaryScan, NO_SOLE_CALLER,
+    ChaDigestInput, GlobalDecisions, SummaryScan, NO_SOLE_CALLER,
 };
 
 pub(crate) use self::buckets::{FastStrBuildHasher, FastStrMap};
 pub(crate) use self::repr_probe::specialize_enum_subset_once;
+pub(crate) use self::summary::GlobalDecisionFlags;
 
 /// Domain-separation tag for Stage 2 ThinLTO partition cache keys.
-pub(crate) const THIN_LTO_CACHE_TAG: &[u8] = b"mires.thin_lto.slice.v26\0";
+pub(crate) const THIN_LTO_CACHE_TAG: &[u8] = b"mires.thin_lto.slice.v27\0";
 
 /// Soft item cap per partition before oversized CGU partitions are deterministically sub-split
 /// into balanced module-aligned sub-partitions for multi-core scaling.
@@ -1198,8 +1199,12 @@ pub(super) fn solve_stage1_full_with_mode(
         let (entries, part_ids, part_items, item_part) =
             crate::profile::time("thin_lto.stage1.buckets", || {
                 let entries = collect_entries_from_sorted(table, &sorted_names);
-                let (part_ids, part_items, item_part) =
-                    partition_dense_entries(&entries, input.opts, input.cgu_map);
+                let (part_ids, part_items, item_part) = partition_dense_entries_with_limit(
+                    &entries,
+                    input.opts,
+                    input.cgu_map,
+                    max_full_strprov_items,
+                );
                 (entries, part_ids, part_items, item_part)
             });
         let entries_len = entries.len();
@@ -1874,7 +1879,7 @@ pub(crate) fn thin_lto_opts_hash(opts: &Opts) -> Hash128 {
 /// snapshot.
 pub(crate) fn thin_lto_opts_hash_with_env(opts: &Opts, env: &crate::env::LinkEnv) -> Hash128 {
     let mut hasher = Hasher128::new();
-    hasher.write(b"mires.thin_lto.opts.v6\0");
+    hasher.write(b"mires.thin_lto.opts.v7\0");
     hasher.write(&partition::opts_hash_with_env(opts, env).to_bytes());
     let ecma_tag = match opts.ecma_target() {
         EcmaTarget::Es2018 => 0u8,

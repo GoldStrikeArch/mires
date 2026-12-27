@@ -49,6 +49,7 @@ pub(super) fn compute_slice_keys(
     hash_str(&mut hasher, ctx.sentinel_err.as_str());
 
     hash_global_flags(&mut hasher, ctx.globals);
+    hasher.write(&[u8::from(crate::link::is_chunked(ctx.opts, ctx.table))]);
 
     hash_str(&mut hasher, &parts.pid.crate_name);
     hasher.write(&parts.pid.bucket.to_le_bytes());

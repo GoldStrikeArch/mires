@@ -1386,6 +1386,12 @@ impl<'a, 'm> InlineCx<'a, 'm> {
                     Some(BudgetReplayFail::FixupHit)
                 } else if use_waves && !inc.prev_trace.used_waves {
                     Some(BudgetReplayFail::NotWaves)
+                } else if !use_waves
+                    && (inc.prev_work_growth != 0
+                        || inc.prev_trace.final_growth > budget_limit
+                        || !inc.prev_trace.allows_budget(self.cost.budget))
+                {
+                    Some(BudgetReplayFail::NonWaveWorkGrowth)
                 } else {
                     None
                 };
@@ -2218,9 +2224,14 @@ impl<'a, 'm> InlineCx<'a, 'm> {
         }
         if !use_waves {
             // SpeedFirst with generous budget that happened to hit program budget in `prev`:
-            // only accept if `prev_work_growth == 0`, `final_growth <= budget_limit`, and
-            // `work_set` charges 0 growth with zero budget-checked peak > 0 or budget rejections.
-            if inc.prev_work_growth != 0 || inc.prev_trace.final_growth > budget_limit {
+            // only accept if `prev_work_growth == 0`, `prev_trace.allows_budget(self.cost.budget)`
+            // (so a larger budget cannot admit previously rejected `keep_set` sites and a smaller
+            // budget cannot reject accepted peaks), `final_growth <= budget_limit`, and `work_set`
+            // charges 0 growth with zero budget-checked peak > 0 or budget rejections.
+            if inc.prev_work_growth != 0
+                || inc.prev_trace.final_growth > budget_limit
+                || !inc.prev_trace.allows_budget(self.cost.budget)
+            {
                 return InlineIncrementalOutcome {
                     verified_exact: false,
                     fail_reason: Some(BudgetReplayFail::NonWaveWorkGrowth),
@@ -7162,6 +7173,191 @@ mod tests {
 
             assert_eq!(out_multi.stats.applied, out_single.stats.applied);
             assert_eq!(funcs_s1, funcs_s2);
+        }
+    }
+
+    #[test]
+    fn speed_first_non_wave_incremental_replay_bails_when_budget_crosses_min_rejected() {
+        use crate::lower::js::host::ItemEntry;
+        use crate::opt::inline::{run_with_shared_interns_filtered_opts, InlineRunOpts};
+        use mires_object::jir::semantic::InlineHint;
+
+        let header = make_header("speed_first_non_wave_replay");
+        let j = |s: &str| JsName::new(s.to_owned());
+
+        let mut interns = make_i32_interns();
+        let mut leaf = make_leaf(7001, 1);
+        leaf.sig.abi.inline = InlineHint::Never;
+        let caller_a = make_caller(&mut interns, 7002, &[(7001, "leaf_fn")]);
+        let caller_b = make_caller(&mut interns, 7003, &[(7001, "leaf_fn")]);
+
+        let mk_entry = |name: &str| ItemEntry {
+            name: name.to_owned(),
+            params: Some(1),
+            standard: None,
+            arguments: vec![I32],
+            result: Some(I32),
+            caller_location: false,
+            caller_location_def: None,
+            is_core: false,
+            is_zst_closure_receiver: false,
+        };
+        let mut items = ItemIndex::new();
+        items.insert(make_item(7001), mk_entry("leaf_fn"));
+        items.insert(make_item(7002), mk_entry("work_caller_a"));
+        items.insert(make_item(7003), mk_entry("work_caller_b"));
+
+        let mut funcs: BTreeMap<JsName, Result<VerifiedFunc<PreAbi>, Decline>> = BTreeMap::new();
+        funcs.insert(
+            j("leaf_fn"),
+            Ok(leaf.into_verified::<PreAbi>(&interns.types).expect("leaf")),
+        );
+        funcs.insert(
+            j("work_caller_a"),
+            Ok(caller_a
+                .into_verified::<PreAbi>(&interns.types)
+                .expect("caller_a")),
+        );
+        funcs.insert(
+            j("work_caller_b"),
+            Ok(caller_b
+                .into_verified::<PreAbi>(&interns.types)
+                .expect("caller_b")),
+        );
+        let sizes: BTreeMap<JsName, u64> = funcs.keys().map(|k| (k.clone(), 40)).collect();
+        let im: BTreeMap<JsName, &Interns> = funcs.keys().map(|k| (k.clone(), &interns)).collect();
+        let graph = callgraph::build(&funcs, &im);
+
+        fn make_meta<'a>(
+            funcs: &BTreeMap<JsName, Result<VerifiedFunc<PreAbi>, Decline>>,
+            ins: &'a Interns,
+            header: &'a Header,
+        ) -> BTreeMap<JsName, Metadata<'a>> {
+            funcs
+                .keys()
+                .map(|n| {
+                    (
+                        n.clone(),
+                        Metadata {
+                            universe: ins,
+                            interns: Cow::Borrowed(ins),
+                            origins: None,
+                            header: Some(header),
+                            summary: None,
+                        },
+                    )
+                })
+                .collect()
+        }
+        let measure_cb =
+            |_: &JsName, _: &VerifiedFunc<PreAbi>, _: &Metadata<'_>| Some((40u64, BTreeSet::new()));
+
+        // Simulate a `SpeedFirst` (`!use_waves`, `budget >= SPEED_BUDGET_FLOOR = 24_576`) trace
+        // that hit program budget in `prev` with `final_growth = 25_000` and a rejected `keep_set`
+        // site needing `min_rejected = 28_000`.
+        let prev_trace = InlineBudgetTrace {
+            used_waves: false,
+            hit_program_budget: true,
+            final_growth: 25_000,
+            max_accepted_budget_after: 25_000,
+            min_rejected_budget_after: 28_000,
+            ..InlineBudgetTrace::default()
+        };
+
+        // Verify BOTH multi-SCC (`run_inline_dag_incremental`) and singleton-SCC fast paths.
+        for (label, work_set) in [
+            (
+                "multi_scc",
+                BTreeSet::from([j("work_caller_a"), j("work_caller_b")]),
+            ),
+            ("singleton_scc", BTreeSet::from([j("work_caller_a")])),
+        ] {
+            // 1. Growing budget to `30_000` (`program_bytes = 60_000`, `>= min_rejected = 28_000`)
+            //    MUST fail closed even though `final_growth (25_000) <= 30_000` and `work_growth == 0`!
+            let mut funcs_grow = funcs.clone();
+            let mut meta_grow = make_meta(&funcs_grow, &interns, &header);
+            let out_grow = run_with_shared_interns_filtered_opts(
+                &mut funcs_grow,
+                &mut meta_grow,
+                InlineConfig {
+                    graph: &graph,
+                    items: &items,
+                    measure: &measure_cb,
+                    sole_referrer: &|_, _| false,
+                    zombie_free: &|_| true,
+                    // SpeedFirst budget = max(program_bytes / 2, 24_576) -> 60_000 / 2 = 30_000.
+                    program_bytes: 60_000,
+                    sizes: &sizes,
+                    allow_std_post_repr: true,
+                    profile: Some(crate::opts::Profile::ReleaseSpeed),
+                    call_retargets: None,
+                    fat_str: false,
+                },
+                InlineRunOpts {
+                    eligible_callers: Some(work_set.clone()),
+                    dirty_work_set: None,
+                    read_only_post_sizes: None,
+                    prev_item_levels: None,
+                    record_budget_trace: false,
+                    incremental_budget: Some(InlineIncrementalBudget {
+                        prev_trace: &prev_trace,
+                        prev_work_growth: 0,
+                        same_partition_scope: true,
+                    }),
+                    record_pre_mutation: false,
+                },
+            );
+            let outcome_grow = out_grow.incremental_outcome.expect("incremental outcome");
+            assert!(
+                !outcome_grow.verified_exact,
+                "{label}: SpeedFirst !use_waves replay must fail closed when budget crosses min_rejected_budget_after: {outcome_grow:?}"
+            );
+            assert_eq!(
+                outcome_grow.fail_reason,
+                Some(BudgetReplayFail::NonWaveWorkGrowth),
+                "{label}: expected NonWaveWorkGrowth"
+            );
+
+            // 2. Staying strictly inside `[max_accepted (25_000), min_rejected (28_000))` at
+            //    budget `26_000` (`program_bytes = 52_000`) with 0 work growth succeeds cleanly.
+            let mut funcs_ok = funcs.clone();
+            let mut meta_ok = make_meta(&funcs_ok, &interns, &header);
+            let out_ok = run_with_shared_interns_filtered_opts(
+                &mut funcs_ok,
+                &mut meta_ok,
+                InlineConfig {
+                    graph: &graph,
+                    items: &items,
+                    measure: &measure_cb,
+                    sole_referrer: &|_, _| false,
+                    zombie_free: &|_| true,
+                    // SpeedFirst budget = 52_000 / 2 = 26_000 in [25_000, 28_000).
+                    program_bytes: 52_000,
+                    sizes: &sizes,
+                    allow_std_post_repr: true,
+                    profile: Some(crate::opts::Profile::ReleaseSpeed),
+                    call_retargets: None,
+                    fat_str: false,
+                },
+                InlineRunOpts {
+                    eligible_callers: Some(work_set),
+                    dirty_work_set: None,
+                    read_only_post_sizes: None,
+                    prev_item_levels: None,
+                    record_budget_trace: false,
+                    incremental_budget: Some(InlineIncrementalBudget {
+                        prev_trace: &prev_trace,
+                        prev_work_growth: 0,
+                        same_partition_scope: true,
+                    }),
+                    record_pre_mutation: false,
+                },
+            );
+            let outcome_ok = out_ok.incremental_outcome.expect("incremental outcome");
+            assert!(
+                outcome_ok.verified_exact,
+                "{label}: SpeedFirst !use_waves replay inside [25_000, 28_000) with 0 work growth should succeed: {outcome_ok:?}"
+            );
         }
     }
 }

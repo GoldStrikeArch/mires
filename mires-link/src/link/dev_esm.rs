@@ -1064,7 +1064,14 @@ fn scan_item<'a>(
         && item.has_jir_summary
         && !scan_dyn_imports
         && !may_mutate_global
-        && (!uses_rt || all_rt_members_known_fast(js, known_rt_helpers))
+        && (if uses_rt {
+            all_rt_members_known_fast(js, known_rt_helpers)
+        } else {
+            // Bare `__rt` appears in `item.refs`, but `globalThis.__rt` is a property read on
+            // `globalThis` and is omitted from free-identifier `refs`. Fall through to `jslex`
+            // whenever the substring `"__rt"` appears so `globalThis.__rt` is never missed.
+            !js.contains(SHIM_NAMESPACE)
+        })
     {
         return ItemScan {
             uses_rt,
@@ -1723,10 +1730,44 @@ fn file_matches_hash(path: &Path, expected_header: &[u8]) -> bool {
     buf[..want] == expected_header[..want]
 }
 
-fn cached_full_dev_runtime() -> &'static (Hash128, String, String) {
-    static FULL_DEV_RUNTIME: OnceLock<(Hash128, String, String)> = OnceLock::new();
-    FULL_DEV_RUNTIME.get_or_init(|| {
-        let body = crate::runtime_emit::emit_full_shim(true);
+const fn should_include_devtools_formatters(opts: &Opts) -> bool {
+    matches!(opts.profile(), Some(crate::opts::Profile::Dev)) && !opts.is_optimized()
+}
+
+fn emit_dev_esm_runtime_body(options: RuntimeBundleOptions) -> String {
+    if options.include_devtools_formatters {
+        crate::runtime_emit::emit_full_shim_with_options(true, options)
+    } else {
+        let members: BTreeSet<String> = crate::runtime_shim::shim()
+            .order
+            .iter()
+            .filter(|name| name.as_str() != crate::runtime_emit::DEVTOOLS_FORMATTERS_MEMBER)
+            .cloned()
+            .collect();
+        crate::runtime_emit::emit_minimal_shim_with_options(
+            &members,
+            crate::runtime_emit::RuntimeFormat::EsmModule,
+            options,
+        )
+        .expect("invariant: bundled shim members always resolve cleanly")
+    }
+}
+
+fn cached_full_dev_runtime(
+    include_devtools_formatters: bool,
+) -> &'static (Hash128, String, String) {
+    static FULL_DEV_RUNTIME_PLAIN: OnceLock<(Hash128, String, String)> = OnceLock::new();
+    static FULL_DEV_RUNTIME_DEVTOOLS: OnceLock<(Hash128, String, String)> = OnceLock::new();
+    let slot = if include_devtools_formatters {
+        &FULL_DEV_RUNTIME_DEVTOOLS
+    } else {
+        &FULL_DEV_RUNTIME_PLAIN
+    };
+    slot.get_or_init(|| {
+        let body = emit_dev_esm_runtime_body(RuntimeBundleOptions {
+            include_devtools_formatters,
+            ..Default::default()
+        });
         let mut hasher = Hasher128::new();
         hasher.write(b"mires.dev_esm.runtime.v1\0");
         hasher.write(body.as_bytes());
@@ -1748,46 +1789,25 @@ fn write_runtime_module(
     dev_esm_written: Option<&crate::daemon::DevEsmWrittenCache>,
 ) {
     let runtime_path = parts_dir.join("runtime.mjs");
-    let (digest, header, full_text): (Hash128, Cow<'_, str>, Cow<'_, str>) =
-        match opts.runtime_mode() {
-            RuntimeMode::Inline => {
-                if opts.minify() == MinifyMode::Off {
-                    let (digest, header, full) = cached_full_dev_runtime();
-                    (
-                        *digest,
-                        Cow::Borrowed(header.as_str()),
-                        Cow::Borrowed(full.as_str()),
-                    )
-                } else {
-                    let body = crate::runtime_emit::emit_full_shim_with_options(
-                        true,
-                        RuntimeBundleOptions {
-                            minify: true,
-                            box_sym_mode: BoxSymMode::NonEnumerable,
-                            ..Default::default()
-                        },
-                    );
-                    let mut hasher = Hasher128::new();
-                    hasher.write(b"mires.dev_esm.runtime.v1\0");
-                    hasher.write(body.as_bytes());
-                    let digest = hasher.finish();
-                    let header = format_hash_header(digest);
-                    let mut full = String::with_capacity(header.len() + body.len());
-                    full.push_str(&header);
-                    full.push_str(&body);
-                    (digest, Cow::Owned(header), Cow::Owned(full))
-                }
-            }
-            RuntimeMode::External => {
-                let raw_spec = opts
-                    .esm_shim_module()
-                    .or(fallback_shim_spec)
-                    .unwrap_or("./shim.js");
-                let rebased =
-                    rebase_relative_specifier(raw_spec).unwrap_or_else(|| raw_spec.to_owned());
-                let mut body = String::from("export * from ");
-                write_js_string(&mut body, &rebased);
-                body.push_str(";\n");
+    let (digest, header, full_text): (Hash128, Cow<'_, str>, Cow<'_, str>) = match opts
+        .runtime_mode()
+    {
+        RuntimeMode::Inline => {
+            let include_devtools_formatters = should_include_devtools_formatters(opts);
+            if opts.minify() == MinifyMode::Off {
+                let (digest, header, full) = cached_full_dev_runtime(include_devtools_formatters);
+                (
+                    *digest,
+                    Cow::Borrowed(header.as_str()),
+                    Cow::Borrowed(full.as_str()),
+                )
+            } else {
+                let body = emit_dev_esm_runtime_body(RuntimeBundleOptions {
+                    minify: true,
+                    box_sym_mode: BoxSymMode::NonEnumerable,
+                    include_devtools_formatters,
+                    ..Default::default()
+                });
                 let mut hasher = Hasher128::new();
                 hasher.write(b"mires.dev_esm.runtime.v1\0");
                 hasher.write(body.as_bytes());
@@ -1798,8 +1818,42 @@ fn write_runtime_module(
                 full.push_str(&body);
                 (digest, Cow::Owned(header), Cow::Owned(full))
             }
-            RuntimeMode::None => return,
-        };
+        }
+        RuntimeMode::External => {
+            let raw_spec = opts
+                .esm_shim_module()
+                .or(fallback_shim_spec)
+                .unwrap_or("./shim.js");
+            let rebased =
+                rebase_relative_specifier(raw_spec).unwrap_or_else(|| raw_spec.to_owned());
+            let mut body = String::from("export * from ");
+            write_js_string(&mut body, &rebased);
+            body.push_str(";\n");
+            let mut hasher = Hasher128::new();
+            hasher.write(b"mires.dev_esm.runtime.v1\0");
+            hasher.write(body.as_bytes());
+            let digest = hasher.finish();
+            let header = format_hash_header(digest);
+            let mut full = String::with_capacity(header.len() + body.len());
+            full.push_str(&header);
+            full.push_str(&body);
+            (digest, Cow::Owned(header), Cow::Owned(full))
+        }
+        RuntimeMode::None => {
+            if let Some(cache) = dev_esm_written {
+                cache.remove(&runtime_path);
+            }
+            if let Err(err) = fs::remove_file(&runtime_path) {
+                if err.kind() != std::io::ErrorKind::NotFound {
+                    dcx.err(format!(
+                        "error removing stale dev runtime `{}`: {err}",
+                        runtime_path.display()
+                    ));
+                }
+            }
+            return;
+        }
+    };
 
     let runtime_exists =
         existing.is_none_or(|map| map.get("runtime.mjs").copied().unwrap_or(false));
@@ -2170,10 +2224,11 @@ fn cleanup_stale_part_files(
         return;
     }
 
+    let keep_runtime = opts.runtime_mode() != RuntimeMode::None && any_uses_rt;
     let mut live_mjs: LookupSet<&str> = LookupSet::with_capacity(
-        usize::from(any_uses_rt) + usize::from(has_globals) + partition_list.len(),
+        usize::from(keep_runtime) + usize::from(has_globals) + partition_list.len(),
     );
-    if any_uses_rt {
+    if keep_runtime {
         live_mjs.insert("runtime.mjs");
     }
     if has_globals {
@@ -3591,5 +3646,226 @@ mod tests {
         assert_eq!(b.partition_bucket(), expected);
         assert!(expected < 32);
         assert_eq!(expected & 0x8000_0000, 0);
+    }
+
+    #[test]
+    fn scan_item_fast_path_detects_global_this_rt_without_bare_rt_ref() {
+        let dir = temp_dir("global-this-rt-fast-path");
+        let out_path = dir.join("app.mjs");
+
+        // Verified JIR function (`has_jir_summary = true`, `lex_facts = None`) referencing
+        // `globalThis.__rt` without bare `__rt` in `refs`.
+        let mut item = make_item(
+            "read_global_rt",
+            ItemKind::Fn,
+            "app",
+            "app::read_global_rt",
+            Linkage::exported(JsName::new("read_global_rt".to_owned())),
+            &["globalThis"],
+            "function read_global_rt() { return globalThis.__rt.box(7); }\n",
+        );
+        item.has_jir_summary = true;
+        let part_file_name = partition_filename(&item.partition_id());
+        let (table, reachable) = build_table(vec![item]);
+        let layout = vec![FinalizedStep::Item(JsName::new(
+            "read_global_rt".to_owned(),
+        ))];
+
+        let dcx = Sink::new();
+        let opts = dev_esm_opts(RuntimeDelivery::Inline, false);
+        let _ = emit_dev_esm(DevEsmEmitInput {
+            dcx: &dcx,
+            opts: &opts,
+            sources: &BTreeMap::new(),
+            table: &table,
+            reachable: &reachable,
+            stubs: &[],
+            layout: &layout,
+            out_path: &out_path,
+            test_main: None,
+            caches: None,
+        });
+        assert_eq!(dcx.errors(), 0);
+
+        let parts_dir = dir.join("app.parts");
+        assert!(
+            parts_dir.join("runtime.mjs").is_file(),
+            "globalThis.__rt usage must emit runtime.mjs"
+        );
+        let part_js = fs::read_to_string(parts_dir.join(part_file_name)).expect("read part file");
+        assert!(
+            part_js.contains("import * as __rt from \"./runtime.mjs\";"),
+            "partition using globalThis.__rt must import runtime.mjs: {part_js}"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn switching_to_runtime_mode_none_removes_stale_runtime_mjs_and_evicts_cache() {
+        let dir = temp_dir("runtime-none-stale-cleanup");
+        let out_path = dir.join("app.mjs");
+        let parts_dir = dir.join("app.parts");
+        let runtime_path = parts_dir.join("runtime.mjs");
+
+        let item = make_item(
+            "uses_box",
+            ItemKind::Fn,
+            "app",
+            "app::uses_box",
+            Linkage::exported(JsName::new("uses_box".to_owned())),
+            &["__rt"],
+            "function uses_box(v) { return __rt.box(v); }\n",
+        );
+        let part_file_name = partition_filename(&item.partition_id());
+        let (table, reachable) = build_table(vec![item]);
+        let layout = vec![FinalizedStep::Item(JsName::new("uses_box".to_owned()))];
+        let caches = crate::daemon::LinkCaches::new();
+
+        // 1. Emit under Inline mode -> creates `.parts/runtime.mjs` and caches its stamp.
+        let dcx1 = Sink::new();
+        let opts_inline = dev_esm_opts(RuntimeDelivery::Inline, false);
+        let _ = emit_dev_esm(DevEsmEmitInput {
+            dcx: &dcx1,
+            opts: &opts_inline,
+            sources: &BTreeMap::new(),
+            table: &table,
+            reachable: &reachable,
+            stubs: &[],
+            layout: &layout,
+            out_path: &out_path,
+            test_main: None,
+            caches: Some(&caches),
+        });
+        assert_eq!(dcx1.errors(), 0);
+        assert!(runtime_path.is_file());
+
+        // 2. Switch to RuntimeDelivery::None -> must remove stale `.parts/runtime.mjs` and stop
+        //    importing it from partitions.
+        let dcx2 = Sink::new();
+        let opts_none = dev_esm_opts(RuntimeDelivery::None, false);
+        let _ = emit_dev_esm(DevEsmEmitInput {
+            dcx: &dcx2,
+            opts: &opts_none,
+            sources: &BTreeMap::new(),
+            table: &table,
+            reachable: &reachable,
+            stubs: &[],
+            layout: &layout,
+            out_path: &out_path,
+            test_main: None,
+            caches: Some(&caches),
+        });
+        assert_eq!(dcx2.errors(), 0);
+        assert!(
+            !runtime_path.exists(),
+            "switching to RuntimeMode::None must delete stale .parts/runtime.mjs"
+        );
+        let part_js = fs::read_to_string(parts_dir.join(&part_file_name)).expect("read part");
+        assert!(!part_js.contains("./runtime.mjs"));
+
+        // 3. Also verify direct `write_runtime_module` under `RuntimeMode::None` removes stale file.
+        fs::write(&runtime_path, "// stale\n").expect("write stale runtime");
+        let dcx3 = Sink::new();
+        write_runtime_module(
+            &dcx3,
+            &opts_none,
+            &parts_dir,
+            None,
+            None,
+            Some(&caches.dev_esm_written),
+        );
+        assert_eq!(dcx3.errors(), 0);
+        assert!(!runtime_path.exists());
+
+        // 4. Switching back to Inline recreates `.parts/runtime.mjs` cleanly.
+        let dcx4 = Sink::new();
+        let _ = emit_dev_esm(DevEsmEmitInput {
+            dcx: &dcx4,
+            opts: &opts_inline,
+            sources: &BTreeMap::new(),
+            table: &table,
+            reachable: &reachable,
+            stubs: &[],
+            layout: &layout,
+            out_path: &out_path,
+            test_main: None,
+            caches: Some(&caches),
+        });
+        assert_eq!(dcx4.errors(), 0);
+        assert!(runtime_path.is_file());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dev_runtime_devtools_formatters_align_with_profile_and_optimization() {
+        let dir = temp_dir("runtime-devtools-alignment");
+        let item = make_item(
+            "uses_box",
+            ItemKind::Fn,
+            "app",
+            "app::uses_box",
+            Linkage::exported(JsName::new("uses_box".to_owned())),
+            &["__rt"],
+            "function uses_box(v) { return __rt.box(v); }\n",
+        );
+        let (table, reachable) = build_table(vec![item]);
+        let layout = vec![FinalizedStep::Item(JsName::new("uses_box".to_owned()))];
+
+        let emit_runtime_text = |tag: &str, opts: &Opts| -> String {
+            let out_path = dir.join(format!("{tag}.mjs"));
+            let dcx = Sink::new();
+            let _ = emit_dev_esm(DevEsmEmitInput {
+                dcx: &dcx,
+                opts,
+                sources: &BTreeMap::new(),
+                table: &table,
+                reachable: &reachable,
+                stubs: &[],
+                layout: &layout,
+                out_path: &out_path,
+                test_main: None,
+                caches: None,
+            });
+            assert_eq!(dcx.errors(), 0, "{tag}: unexpected errors");
+            fs::read_to_string(dir.join(format!("{tag}.parts")).join("runtime.mjs"))
+                .expect("read runtime.mjs")
+        };
+
+        // Unoptimized Profile::Dev -> includes DevTools custom formatters (matching emit/runtime.rs).
+        let dev_unopt = dev_esm_opts(RuntimeDelivery::Inline, false)
+            .with_profile(Some(crate::opts::Profile::Dev));
+        let rt_dev_unopt = emit_runtime_text("dev_unopt", &dev_unopt);
+        assert!(
+            rt_dev_unopt.contains("devtoolsFormatters"),
+            "unoptimized Dev profile must include devtoolsFormatters"
+        );
+
+        // Optimized Profile::Dev -> omits DevTools formatters.
+        let dev_opt = dev_esm_opts(RuntimeDelivery::Inline, false)
+            .with_profile(Some(crate::opts::Profile::Dev))
+            .with_optimized();
+        let rt_dev_opt = emit_runtime_text("dev_opt", &dev_opt);
+        assert!(
+            !rt_dev_opt.contains("devtoolsFormatters"),
+            "optimized Dev profile must omit devtoolsFormatters"
+        );
+
+        // Release / no profile -> omits DevTools formatters.
+        let no_profile = dev_esm_opts(RuntimeDelivery::Inline, false);
+        let rt_plain = emit_runtime_text("no_profile", &no_profile);
+        assert!(
+            !rt_plain.contains("devtoolsFormatters"),
+            "default (non-Dev) profile must omit devtoolsFormatters"
+        );
+
+        // Cached digests differ cleanly between DevTools-enabled and plain runtimes.
+        assert_ne!(
+            cached_full_dev_runtime(true).0,
+            cached_full_dev_runtime(false).0
+        );
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -195,6 +195,7 @@ impl<'a> ThinScan<'a> {
                 }
                 if matches!(kind, AggregateKind::RawPointer { .. }) {
                     self.flags.insert(ThinFlags::HAS_RAW_BYTE_DEREF);
+                    self.flags.insert(ThinFlags::MAY_READ_ORIGIN_SPANS);
                 }
                 self.check_direct_container_ty(*result);
                 if matches!(kind, AggregateKind::RawPointer { .. })
@@ -470,6 +471,7 @@ impl<'a> ThinScan<'a> {
             }
             CallSemantic::RawParts => {
                 self.flags.insert(ThinFlags::HAS_RAW_BYTE_DEREF);
+                self.flags.insert(ThinFlags::MAY_READ_ORIGIN_SPANS);
             }
             CallSemantic::Standard(op) => {
                 if op.is_type_id_cmp() {
@@ -887,17 +889,29 @@ impl<'a> ThinScan<'a> {
                             {
                                 if let Some(pointee) = types.pointee(ptr_ty) {
                                     if let Some(tail) = types.unsized_tail(types.peeled(pointee)) {
-                                        let tail_peeled = types.peeled(tail.ty);
-                                        let tail_supported =
-                                            types.unsized_tail(tail_peeled).is_some()
-                                                || matches!(
-                                                    types.get(tail_peeled).map(|d| &d.kind),
-                                                    Some(
-                                                        TypeKind::Slice(_)
-                                                            | TypeKind::Str
-                                                            | TypeKind::Dynamic { .. }
-                                                    )
-                                                );
+                                        // Iteratively peel nested DST wrappers (e.g.
+                                        // `Outer<Inner<Foreign>>`) to check the leaf unsized tail;
+                                        // bound depth to fail closed on cyclic descriptors.
+                                        let mut cur = types.peeled(tail.ty);
+                                        let mut depth = 0usize;
+                                        let mut cyclic = false;
+                                        while let Some(next_tail) = types.unsized_tail(cur) {
+                                            depth += 1;
+                                            if depth > 64 {
+                                                cyclic = true;
+                                                break;
+                                            }
+                                            cur = types.peeled(next_tail.ty);
+                                        }
+                                        let tail_supported = !cyclic
+                                            && matches!(
+                                                types.get(cur).map(|d| &d.kind),
+                                                Some(
+                                                    TypeKind::Slice(_)
+                                                        | TypeKind::Str
+                                                        | TypeKind::Dynamic { .. }
+                                                )
+                                            );
                                         if !tail_supported {
                                             self.flags.insert(ThinFlags::MAY_READ_ORIGIN_SPANS);
                                         }
@@ -2784,13 +2798,11 @@ fn is_infallible_intrinsic(name: &str, intr_types: &[TypeId], types: &TypeTable)
         | "discriminant_value"
         | "needs_drop"
         | "type_id"
-        | "type_id_eq"
         | "type_name"
         | "catch_unwind"
-        | "const_eval_select"
         | "ptr_metadata"
         | "select_unpredictable" => true,
-        "size_of" | "align_of" | "min_align_of" => intr_types
+        "size_of" | "align_of" => intr_types
             .first()
             .and_then(|&ty| types.get(ty))
             .is_some_and(|d| d.layout.size().is_some()),

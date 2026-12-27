@@ -2890,11 +2890,12 @@ impl<'a> ThinLtoMissRunner<'a> {
             }
         };
 
+        let dynamic_witness_enabled = crate::opt::dynamic_witness::enabled();
         let fe_opt_env_hash = post_o_cache.map(|_| {
             let mut h = Hasher128::new();
-            h.write(b"mires.b1.fe_opt_env.v1\0");
+            h.write(b"mires.b1.fe_opt_env.v2\0");
             h.write(&opts_digest.to_bytes());
-            h.write(&[u8::from(witness_enabled)]);
+            h.write(&[u8::from(witness_enabled), u8::from(dynamic_witness_enabled)]);
             h.write(&field_effects.content_digest().to_bytes());
             h.finish()
         });
@@ -3568,6 +3569,14 @@ impl ThinLtoMissRunner<'_> {
                         env_digest,
                         &d.exact,
                         |n| d.local_raw_of(n),
+                        |n, vf_func| {
+                            let item = self.table.get(n)?;
+                            let cur_ins = item.jir.interns()?;
+                            let ex = d.exact_of(n)?;
+                            Some(post_o_cache::compute_func_interns_binding_hash(
+                                n, vf_func, item, cur_ins, ex,
+                            ))
+                        },
                         |n| d.equiv_for_fn_dso(n, self.table, all_funcs),
                     ) {
                         let mut touched = BTreeSet::new();
@@ -3587,17 +3596,38 @@ impl ThinLtoMissRunner<'_> {
                         self.opts,
                         &work.item_index,
                     );
-                    let touched_input_local_raw_hashes: Option<BTreeMap<JsName, Hash128>> = touched
-                        .iter()
-                        .map(|n| d.local_raw_of(n).map(|h| (n.clone(), h)))
-                        .collect();
-                    if let Some(touched_input_local_raw_hashes) = touched_input_local_raw_hashes {
-                        let mut modified_funcs = BTreeMap::new();
-                        for name in &touched {
-                            if let Some(Ok(vf)) = all_funcs.get(name) {
-                                modified_funcs.insert(name.clone(), Arc::new(vf.clone()));
-                            }
-                        }
+                    let mut touched_input_local_raw_hashes = BTreeMap::new();
+                    let mut touched_output_binding_hashes = BTreeMap::new();
+                    let mut modified_funcs = BTreeMap::new();
+                    let mut all_valid = true;
+                    for name in &touched {
+                        let (Some(Ok(vf)), Some(item), Some(lraw), Some(&ex)) = (
+                            all_funcs.get(name),
+                            self.table.get(name),
+                            d.local_raw_of(name),
+                            pre_exact.get(name),
+                        ) else {
+                            all_valid = false;
+                            break;
+                        };
+                        let Some(cur_ins) = item.jir.interns() else {
+                            all_valid = false;
+                            break;
+                        };
+                        touched_input_local_raw_hashes.insert(name.clone(), lraw);
+                        touched_output_binding_hashes.insert(
+                            name.clone(),
+                            post_o_cache::compute_func_interns_binding_hash(
+                                name,
+                                vf.as_func(),
+                                item,
+                                cur_ins,
+                                ex,
+                            ),
+                        );
+                        modified_funcs.insert(name.clone(), Arc::new(vf.clone()));
+                    }
+                    if all_valid {
                         cache.insert_dead_static_once(
                             env_digest,
                             pre_exact,
@@ -3605,6 +3635,7 @@ impl ThinLtoMissRunner<'_> {
                             CachedDeadStaticOnceResult {
                                 modified_funcs,
                                 touched_input_local_raw_hashes,
+                                touched_output_binding_hashes,
                             },
                         );
                     }
@@ -4193,14 +4224,19 @@ impl ThinLtoMissRunner<'_> {
                             return crate::opt::react_memo::ReactMemoOutcome::default();
                         }
                         let live_d = env_digests.live(&self.live);
+                        let witness_flags = [
+                            u8::from(crate::opt::witness::enabled()),
+                            u8::from(crate::opt::dynamic_witness::enabled()),
+                        ];
                         let mut env_h = Hasher128::new();
-                        env_h.write(b"mires.b1.react_memo.v4\0");
+                        env_h.write(b"mires.b1.react_memo.v5\0");
                         env_h.write(&d.universes_digest_cached(&self.live, live_d).to_bytes());
                         env_h.write(&live_d.to_bytes());
                         env_h.write(&env_digests.repr_keys(&repr.bodies).to_bytes());
                         env_h.write(&env_digests.item_index(&work.item_index).to_bytes());
                         env_h.write(&env_digests.heap(&work.eff_heap.snapshot.heap).to_bytes());
                         post_o_cache::hash_type_set(&mut env_h, &repr.committed_rcfree_types);
+                        env_h.write(&witness_flags);
                         env_h.write(
                             &crate::opt::react_memo::compute_live_table_meta_digest(
                                 self.table, &self.live,
@@ -4562,8 +4598,16 @@ impl ThinLtoMissRunner<'_> {
                 }
             }
             if let (Some(cache), Some(d)) = (post_o_cache, post_o_digests.as_mut()) {
+                let fat_region_enabled =
+                    crate::env::read_bool_knob(crate::env::EnvKnob::FatStrRegion) != Some(false);
+                let str_prov_mode_tag = match crate::analysis::str_provenance::env_mode() {
+                    crate::analysis::str_provenance::StrProvenanceMode::Auto => 0u8,
+                    crate::analysis::str_provenance::StrProvenanceMode::Fat => 1,
+                    crate::analysis::str_provenance::StrProvenanceMode::Off => 2,
+                };
                 let mut env_h = Hasher128::new();
-                env_h.write(b"mires.b1.fat_region.v3\0");
+                env_h.write(b"mires.b1.fat_region.v4\0");
+                env_h.write(&self.opts_digest.to_bytes());
                 env_h.write(&d.all_universes_digest().to_bytes());
                 env_h.write(&env_digests.repr_bodies(&repr.bodies).to_bytes());
                 env_h.write(&env_digests.vtable_index(&work.vtable_index).to_bytes());
@@ -4571,6 +4615,8 @@ impl ThinLtoMissRunner<'_> {
                 env_h.write(&[
                     u8::from(work.eff_heap.snapshot.heap.native_string_enabled()),
                     u8::from(fast_direct_bytes),
+                    u8::from(fat_region_enabled),
+                    str_prov_mode_tag,
                 ]);
                 let env_digest = env_h.finish();
 
@@ -5036,7 +5082,8 @@ impl ThinLtoMissRunner<'_> {
             };
             if let (Some(cache), Some(d)) = (post_o_cache, post_o_digests.as_mut()) {
                 let mut env_h = Hasher128::new();
-                env_h.write(b"mires.b1.host_str_region.v3\0");
+                env_h.write(b"mires.b1.host_str_region.v4\0");
+                env_h.write(&self.opts_digest.to_bytes());
                 env_h.write(&d.all_universes_digest().to_bytes());
                 env_h.write(&env_digests.repr_bodies(&repr.bodies).to_bytes());
                 env_h.write(&env_digests.item_index(&work.item_index).to_bytes());
@@ -5049,6 +5096,7 @@ impl ThinLtoMissRunner<'_> {
                     u8::from(input.native_string_enabled),
                     u8::from(input.native_vec_enabled),
                     u8::from(input.string_capacity_observed),
+                    u8::from(crate::analysis::host_str_region::env_enabled()),
                 ]);
                 let env_digest = env_h.finish();
 

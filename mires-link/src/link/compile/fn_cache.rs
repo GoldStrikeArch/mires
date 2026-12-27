@@ -5541,9 +5541,10 @@ fn hash_ptr_node(hasher: &mut Hasher128, node: PtrNode) {
 
 pub(crate) fn compute_ptr_world_plan_digest(pw: &PtrWorldPlan) -> Hash128 {
     let mut h = Hasher128::new();
-    h.write(b"mires.fn_cache.pw_plan.v1\0");
+    h.write(b"mires.fn_cache.pw_plan.v2\0");
     h.write(&pw.opaque_component.0.to_le_bytes());
     h.write(&[
+        u8::from(pw.u16_pure_world1),
         u8::from(pw.any_world2_linear),
         u8::from(pw.config.default_allocator()),
         u8::from(pw.config.optimized()),
@@ -5552,6 +5553,10 @@ pub(crate) fn compute_ptr_world_plan_digest(pw: &PtrWorldPlan) -> Hash128 {
         pw.config.world2_mode.tag(),
         pw.config.global_byte_view as u8,
     ]);
+    h.write(&(pw.escaped_raw_byte_structs.len() as u64).to_le_bytes());
+    for &def in &pw.escaped_raw_byte_structs {
+        hash_def_id(&mut h, def);
+    }
     h.write(&(pw.components.len() as u64).to_le_bytes());
     for &c in &pw.components {
         hash_component_summary(&mut h, c);
@@ -6460,6 +6465,10 @@ fn hash_soa_aggregate(hasher: &mut Hasher128, agg: &SoaAggregate) {
     }
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "hashes SoA plan slice including callee and DropGlueIndex noop_drop_fn status"
+)]
 fn hash_soa_slice(
     hasher: &mut Hasher128,
     soa: &SoaPlan,
@@ -6467,7 +6476,10 @@ fn hash_soa_slice(
     skip_soa: bool,
     item: &LinkItem,
     interns: &Interns,
+    visited_tys: &[TypeId],
     peeled_tys: &[TypeId],
+    all_fn_names: &[&str],
+    drop_glue: &DropGlueIndex,
 ) {
     let types = &interns.types;
     let fast = env_hash
@@ -6495,6 +6507,24 @@ fn hash_soa_slice(
     ]);
     if skip_soa || soa.is_empty() {
         return;
+    }
+    // Pin `soa.is_noop_drop_fn_str` for every referenced callee / `DropGlue::Direct` link name
+    // and every `DropGlueIndex` target reachable from this function's type closure so drop-elision
+    // decisions in `lower/js/call` and `lower/js/host` never serve stale cached JS.
+    hasher.write(&(all_fn_names.len() as u64).to_le_bytes());
+    for &sym in all_fn_names {
+        hasher.write(&[u8::from(soa.is_noop_drop_fn_str(sym))]);
+    }
+    if !drop_glue.is_empty() {
+        hasher.write(&[1]);
+        for &ty in visited_tys.iter().chain(peeled_tys.iter()) {
+            let is_noop = env_hash
+                .drop_glue_name(drop_glue, ty)
+                .is_some_and(|glue_name| soa.is_noop_drop_fn_str(glue_name));
+            hasher.write(&[u8::from(is_noop)]);
+        }
+    } else {
+        hasher.write(&[0]);
     }
     for &pty in peeled_tys {
         hasher.write(&[u8::from(soa.contains_sub_agg(types, pty))]);
@@ -9283,7 +9313,7 @@ pub(super) fn compute_fn_lower_key_with_scratch(
     let retargets = merged_retargets.as_ref().unwrap_or(plan_retargets);
 
     let mut hasher = Hasher128::new();
-    hasher.write(b"mires.daemon.fn_lower.v4\0");
+    hasher.write(b"mires.daemon.fn_lower.v5\0");
     hasher.write(&exe_fingerprint().to_bytes());
     hasher.write(&input.opts_digest.to_bytes());
     let str_repr_tag = match str_repr {
@@ -9630,7 +9660,10 @@ pub(super) fn compute_fn_lower_key_with_scratch(
         skip_soa,
         item,
         input.interns,
+        closure_ref.visited_tys(),
         peeled_tys,
+        &all_fn_names,
+        lcx.ctx.drop_glue,
     );
     hash_erased_cast_slice(
         &mut hasher,
@@ -10168,15 +10201,20 @@ pub(super) fn compute_fn_lower_batch_env_digest(
     let hash_items_and_indexes = || -> Hash128 {
         let mut h = Hasher128::new();
         h.write(&env_hash.core_location_meta_hash.to_bytes());
+        let soa_active = !lcx.soa.is_empty();
         h.write(&(lcx.ctx.items.len() as u64).to_le_bytes());
         for (&id, entry) in lcx.ctx.items {
             hash_item_id(&mut h, id);
             hash_item_entry(&mut h, entry);
+            h.write(&[u8::from(
+                soa_active && lcx.soa.is_noop_drop_fn_str(&entry.name),
+            )]);
         }
         h.write(&(lcx.ctx.drop_glue.len() as u64).to_le_bytes());
         for (&ty, name) in lcx.ctx.drop_glue {
             h.write(&ty.0.to_le_bytes());
             hash_str_lp(&mut h, name);
+            h.write(&[u8::from(soa_active && lcx.soa.is_noop_drop_fn_str(name))]);
         }
         h.write(&(lcx.ctx.vec_oob_asserts.len() as u64).to_le_bytes());
         for (&id, &aid) in lcx.ctx.vec_oob_asserts {
@@ -10344,7 +10382,7 @@ pub(super) fn compute_fn_lower_batch_env_digest(
         };
 
     let mut common = Hasher128::new();
-    common.write(b"mires.daemon.fn_lower.memo_batch.v1\0");
+    common.write(b"mires.daemon.fn_lower.memo_batch.v2\0");
     common.write(&exe_fingerprint().to_bytes());
     common.write(&opts_digest.to_bytes());
     let bv_tag = match lcx.ctx.byte_views {
@@ -10484,7 +10522,7 @@ pub(super) fn compute_fn_lower_memo_key<'a>(
         || (!owned_closure.rc_arc_tys.is_empty() && !env_hash.rc_cell_entries.is_empty());
 
     let mut h = Hasher128::new();
-    h.write(b"mires.daemon.fn_lower.memo.v1\0");
+    h.write(b"mires.daemon.fn_lower.memo.v2\0");
     h.write(&group_env_digest.to_bytes());
     h.write(&[
         str_repr_tag,
@@ -10542,6 +10580,15 @@ pub(super) fn compute_fn_lower_memo_key<'a>(
     if !skip_soa && !lcx.soa.is_empty() {
         for &pty in &owned_closure.peeled_tys {
             h.write(&[u8::from(lcx.soa.contains_sub_agg(&interns.types, pty))]);
+        }
+        for sym in &owned_scan.referenced_fn_names {
+            h.write(&[u8::from(lcx.soa.is_noop_drop_fn(sym))]);
+        }
+        for sym in &owned_closure.extra_fn_names {
+            h.write(&[u8::from(lcx.soa.is_noop_drop_fn(sym))]);
+        }
+        for target in retargets.values() {
+            h.write(&[u8::from(lcx.soa.is_noop_drop_fn(target))]);
         }
     }
     // Keep `bounds_facts` per-function so edits affecting 1-2 functions' bounds still memo-hit
@@ -13005,5 +13052,516 @@ mod tests {
             &mut extra_defs,
         );
         assert_eq!(k_pre, k_cached);
+    }
+
+    #[test]
+    fn compute_ptr_world_plan_digest_tracks_u16_pure_world1_and_escaped_raw_byte_structs() {
+        use crate::analysis::byte_views::ByteViewMode;
+        use crate::analysis::heap::World2Mode;
+        use crate::analysis::ptr_world::{
+            ComponentSummary, PtrComponentId, PtrWorldPlan, PtrWorldSolveConfig,
+        };
+        use mires_object::index_vec::IndexVec;
+        use mires_object::jir::semantic::DefinitionId;
+
+        let mut pw = PtrWorldPlan {
+            components: IndexVec::from(vec![ComponentSummary::pure_world1()]),
+            node_to_component: BTreeMap::new(),
+            item_summaries: BTreeMap::new(),
+            escaped_raw_byte_structs: BTreeSet::new(),
+            u16_pure_world1: false,
+            any_world2_linear: false,
+            opaque_component: PtrComponentId(0),
+            config: PtrWorldSolveConfig::from_modes(
+                true,
+                true,
+                World2Mode::Off,
+                ByteViewMode::ProxyFreeElideScalar,
+                false,
+                false,
+            ),
+        };
+        let d_base = compute_ptr_world_plan_digest(&pw);
+
+        pw.u16_pure_world1 = true;
+        let d_u16 = compute_ptr_world_plan_digest(&pw);
+        assert_ne!(
+            d_base, d_u16,
+            "flipping `u16_pure_world1` must change `compute_ptr_world_plan_digest`"
+        );
+
+        pw.u16_pure_world1 = false;
+        pw.escaped_raw_byte_structs.insert(DefinitionId {
+            crate_id: 7,
+            local_hash: 0x1234_5678,
+        });
+        let d_escaped = compute_ptr_world_plan_digest(&pw);
+        assert_ne!(
+            d_base, d_escaped,
+            "inserting into `escaped_raw_byte_structs` must change `compute_ptr_world_plan_digest`"
+        );
+        assert_ne!(d_u16, d_escaped);
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "constructs full SoA-eligible Vec<Pair> fixture to exercise FnLowerKey and batch env digest"
+    )]
+    fn soa_noop_drop_fns_change_fn_lower_key_and_batch_env_digest() {
+        use crate::item::LinkJir;
+        use crate::jir::ItemSummary;
+        use crate::lower::js::host::{DropGlueIndex, ItemEntry, ItemIndex};
+        use crate::plan::native_types::NativeBody;
+        use crate::plan::soa_vec::SoaPlan;
+        use mires_jir_ssa::repr::{FuncBuilder, OpKind, RBlockId, RCallee, RTerm, Root};
+        use mires_object::index_vec::IndexVec;
+        use mires_object::jir::origin::{CallerLocation, OriginId};
+        use mires_object::jir::semantic::{
+            AbiSignature, Body, BodySemantic, CallSemantic, DirectItemRef, DropGlue, FnBody,
+            InlineHint, ItemId, Signature, StandardOperation,
+        };
+        use mires_object::jir::types::{
+            AdtKind, FieldDescriptor, FieldKey, HeapAllocator, IntFacts, IntWidth, JsFacts,
+            JsShape, LayoutFacts, NominalAbi, PinnedBoundary, PointerForm, StructCandidate,
+            StructMeta, TypeDescriptor, TypeKind,
+        };
+
+        let mut interns = Interns::new();
+        let u32_ty = TypeId(1);
+        let unit_ty = TypeId(2);
+        let pair_ty = TypeId(3);
+        let global_ty = TypeId(4);
+        let vec_ty = TypeId(5);
+        let mut_vec_ty = TypeId(6);
+
+        let f0 = interns.intern_str("f0");
+        let f1 = interns.intern_str("f1");
+        let pair_name_s = interns.intern_str("Pair");
+        let global_name_s = interns.intern_str("Global");
+        let vec_name_s = interns.intern_str("Vec");
+        let vec_new_sym = interns.intern_str("mires_vec_new");
+        let drop_sym = interns.intern_str("drop_vec_pair$h1");
+
+        interns.intern_type(TypeDescriptor {
+            id: u32_ty,
+            name: None,
+            kind: TypeKind::Integer {
+                signed: false,
+                width: IntWidth::W32,
+            },
+            layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
+            js: JsFacts {
+                shape: JsShape::Int(IntFacts {
+                    signed: false,
+                    width: IntWidth::W32,
+                }),
+                ..JsFacts::plain(u32_ty)
+            },
+        });
+        interns.intern_type(TypeDescriptor {
+            id: unit_ty,
+            name: None,
+            kind: TypeKind::Tuple(Vec::new()),
+            layout: LayoutFacts::sized(0, std::num::NonZeroU64::new(1).unwrap()),
+            js: JsFacts::plain(unit_ty),
+        });
+        interns.intern_type(TypeDescriptor {
+            id: pair_ty,
+            name: Some(pair_name_s),
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 9,
+                    local_hash: 1,
+                },
+                args: Vec::new(),
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: pair_name_s,
+                    fields: IndexVec::from(vec![
+                        FieldDescriptor {
+                            key: FieldKey::Name(f0),
+                            ty: u32_ty,
+                            offset: 0,
+                        },
+                        FieldDescriptor {
+                            key: FieldKey::Name(f1),
+                            ty: u32_ty,
+                            offset: 4,
+                        },
+                    ]),
+                    meta: StructMeta::default(),
+                },
+            },
+            layout: LayoutFacts::sized(8, std::num::NonZeroU64::new(4).unwrap()),
+            js: JsFacts {
+                is_indirect: true,
+                ..JsFacts::plain(pair_ty)
+            },
+        });
+        interns.intern_type(TypeDescriptor {
+            id: global_ty,
+            name: Some(global_name_s),
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 2,
+                },
+                args: Vec::new(),
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: global_name_s,
+                    fields: IndexVec::new(),
+                    meta: StructMeta::default(),
+                },
+            },
+            layout: LayoutFacts::sized(0, std::num::NonZeroU64::new(1).unwrap()),
+            js: JsFacts::plain(global_ty),
+        });
+        interns.intern_type(TypeDescriptor {
+            id: vec_ty,
+            name: Some(vec_name_s),
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 3,
+                },
+                args: vec![pair_ty, global_ty],
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: vec_name_s,
+                    fields: IndexVec::new(),
+                    meta: StructMeta {
+                        candidate: StructCandidate::Vec(HeapAllocator::Global),
+                        ..StructMeta::default()
+                    },
+                },
+            },
+            layout: LayoutFacts::sized(12, std::num::NonZeroU64::new(4).unwrap()),
+            js: JsFacts {
+                is_indirect: true,
+                ..JsFacts::plain(vec_ty)
+            },
+        });
+        interns.intern_type(TypeDescriptor {
+            id: mut_vec_ty,
+            name: None,
+            kind: TypeKind::Reference {
+                pointee: vec_ty,
+                mutable: true,
+            },
+            layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
+            js: JsFacts {
+                shape: JsShape::Pointer(PointerForm::Thin),
+                ..JsFacts::plain(mut_vec_ty)
+            },
+        });
+
+        let drop_id = ItemId {
+            definition: DefinitionId {
+                crate_id: 9,
+                local_hash: 100,
+            },
+            instantiation: 1,
+        };
+        let caller_id = ItemId {
+            definition: DefinitionId {
+                crate_id: 9,
+                local_hash: 101,
+            },
+            instantiation: 1,
+        };
+
+        let drop_sig = Signature {
+            arguments: vec![mut_vec_ty],
+            result: unit_ty,
+            abi: AbiSignature {
+                parameters: 1,
+                spread: None,
+                caller_location: false,
+                inline: InlineHint::None,
+            },
+        };
+        let mut drop_fb = FuncBuilder::new(drop_id, drop_sig.clone());
+        let _p0 = drop_fb.param(mut_vec_ty, OriginId(0));
+        drop_fb.terminate(RBlockId(0), RTerm::Return(None));
+        let drop_vf = drop_fb
+            .finish()
+            .into_verified::<mires_jir_ssa::repr::PreAbi>(&interns.types)
+            .expect("valid drop glue");
+
+        let caller_sig = Signature {
+            arguments: vec![u32_ty],
+            result: unit_ty,
+            abi: AbiSignature {
+                parameters: 1,
+                spread: None,
+                caller_location: false,
+                inline: InlineHint::None,
+            },
+        };
+        let mut caller_fb = FuncBuilder::new(caller_id, caller_sig.clone());
+        let _cp0 = caller_fb.param(u32_ty, OriginId(0));
+        let cell = caller_fb.cell(vec_ty, false, OriginId(0));
+        caller_fb.effect(RBlockId(0), OpKind::CellAlloc(cell), OriginId(0));
+        let v_new = caller_fb.op(
+            RBlockId(0),
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: ItemId {
+                        definition: DefinitionId {
+                            crate_id: 2,
+                            local_hash: 1,
+                        },
+                        instantiation: 0,
+                    },
+                    link_name: vec_new_sym,
+                },
+                args: Vec::new(),
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Standard(StandardOperation::NativeVecNew),
+            },
+            vec_ty,
+            OriginId(0),
+        );
+        caller_fb.effect(
+            RBlockId(0),
+            OpKind::CellStore { cell, v: v_new },
+            OriginId(0),
+        );
+        caller_fb.effect(
+            RBlockId(0),
+            OpKind::Drop {
+                root: Root::Cell(cell),
+                path: Vec::new(),
+                glue: DropGlue::Direct(DirectItemRef {
+                    item: drop_id,
+                    link_name: drop_sym,
+                }),
+            },
+            OriginId(0),
+        );
+        caller_fb.terminate(RBlockId(0), RTerm::Return(None));
+        let caller_vf = caller_fb
+            .finish()
+            .into_verified::<mires_jir_ssa::repr::PreAbi>(&interns.types)
+            .expect("valid caller")
+            .into_abi_rewritten_unchanged();
+
+        let interns_arc = Arc::new(interns);
+        let drop_name = JsName::new("drop_vec_pair$h1".to_owned());
+        let caller_name = JsName::new("caller_drops_vec$h1".to_owned());
+
+        let mk_decoded = |name: &JsName,
+                          id: ItemId,
+                          sig: Signature,
+                          semantic: BodySemantic,
+                          linkage: mires_object::object::Linkage| {
+            let mut item = mk_dummy_item(name.as_str());
+            item.linkage = linkage;
+            let body = Body::Function(FnBody {
+                item: id,
+                signature: sig,
+                semantic,
+                locals: IndexVec::new(),
+                blocks: IndexVec::new(),
+            });
+            let summary = ItemSummary::synthetic_available(name.clone(), Some(id))
+                .with_linkage(item.linkage.clone());
+            item.jir = LinkJir::Decoded {
+                summary: Arc::new(summary),
+                body: Box::new(body),
+                linked_interns: Some(Arc::clone(&interns_arc)),
+                origins: Some(Box::new(OriginTable::empty(pair_name_s))),
+                object: None,
+            };
+            item
+        };
+
+        let mut table = BTreeMap::new();
+        table.insert(
+            drop_name.clone(),
+            mk_decoded(
+                &drop_name,
+                drop_id,
+                drop_sig,
+                BodySemantic::StdContainerDrop,
+                mires_object::object::Linkage::rooted(drop_name.clone()),
+            ),
+        );
+        let mut caller_item = mk_decoded(
+            &caller_name,
+            caller_id,
+            caller_sig,
+            BodySemantic::Ordinary,
+            mires_object::object::Linkage::exported(caller_name.clone()),
+        );
+        caller_item.refs.insert(drop_name.clone());
+        table.insert(caller_name.clone(), caller_item);
+
+        let mut plan_funcs: BTreeMap<JsName, Result<_, crate::decline::Decline>> = BTreeMap::new();
+        plan_funcs.insert(drop_name.clone(), Ok(drop_vf.as_func().clone()));
+        plan_funcs.insert(caller_name.clone(), Ok(caller_vf.as_func().clone()));
+        let repr_bodies: BTreeMap<JsName, NativeBody> = BTreeMap::new();
+        let live: BTreeSet<JsName> = [drop_name.clone(), caller_name.clone()]
+            .into_iter()
+            .collect();
+        let opts = Opts::for_profile(crate::opts::Profile::ReleaseSpeed);
+        let heap = HeapPlan::default()
+            .with_typed_heap_mode(crate::analysis::heap::TypedHeapMode::Unregistered)
+            .with_native_vec(true);
+
+        let soa_with_noop =
+            crate::plan::soa_vec::plan(&table, &plan_funcs, &repr_bodies, &live, &opts, &heap);
+        assert!(
+            !soa_with_noop.is_empty() && soa_with_noop.is_noop_drop_fn(&drop_name),
+            "expected SoA planner to mark `{drop_name}` as a noop_drop_fn"
+        );
+        let soa_without_noop = SoaPlan::from_layouts_for_test(soa_with_noop.layouts().clone());
+        assert!(
+            !soa_without_noop.is_noop_drop_fn(&drop_name),
+            "control SoaPlan must share layouts but omit noop_drop_fns"
+        );
+
+        let opts_digest = thin_lto_opts_hash(&opts);
+        let opt_cx = OptFuncCx {
+            opts: &opts,
+            bounds_facts: None,
+            effects: None,
+        };
+        let mut items_idx = ItemIndex::new();
+        items_idx.insert(
+            drop_id,
+            ItemEntry {
+                name: drop_name.as_str().to_owned(),
+                params: Some(1),
+                standard: None,
+                arguments: vec![mut_vec_ty],
+                result: Some(unit_ty),
+                caller_location: false,
+                caller_location_def: None,
+                is_core: false,
+                is_zst_closure_receiver: false,
+            },
+        );
+        let mut drop_glue = DropGlueIndex::new();
+        drop_glue.insert(vec_ty, drop_name.as_str().to_owned());
+        let vtables = VtableIndex::new();
+        let repr = ReprOutcome::default();
+        let pod_flat = PodFlatPlan::default();
+        let flat_i64 = FlatI64ArrayPlan::default();
+        let flat_fields = FlatFieldsPlan::default();
+        let str_region = InstalledStrRegion::uniform(false);
+        let empty_abi = AbiPlan::default();
+        let empty_windowed = BTreeMap::new();
+        let sentinel_err = JsName::new("$err".to_owned());
+        let names = vec![caller_name.clone(), drop_name];
+        let defined = live.clone();
+        let tc = TypeTableHashCache::from_interns([interns_arc.as_ref()]);
+        let ctx = super::super::phase_c::Ctx {
+            opts: &opts,
+            items: &items_idx,
+            drop_glue: &drop_glue,
+            vec_oob_asserts: crate::lower::js::host::EMPTY_VEC_OOB_ASSERTS,
+            vtables: &vtables,
+            byte_views: ByteViewPlan::default(),
+            heap: &heap,
+            fat_str: false,
+            track_panic_unwind: false,
+        };
+
+        let compute_both = |soa: &SoaPlan| {
+            let env_hash = LinkPhaseEnvHash::build_full(
+                &items_idx,
+                &repr,
+                &str_region,
+                &vtables,
+                &heap,
+                LinkPhaseEnvExtras {
+                    precomputed_pw_digest: None,
+                    drop_glue: Some(&drop_glue),
+                    vec_oob_asserts: None,
+                    type_cache: None,
+                    erased_cast_facts: None,
+                    base_windowed: None,
+                    base_readonly: None,
+                    bounds_fast: None,
+                    pod_flat: None,
+                    flat_i64_array: None,
+                    flat_fields: None,
+                    soa: Some(soa),
+                },
+            );
+            let lcx = LowerAllCx {
+                table: &table,
+                names: &names,
+                ctx: &ctx,
+                plan: &empty_abi,
+                repr: &repr,
+                repr_body_overrides: None,
+                soa,
+                pod_flat: &pod_flat,
+                flat_i64_array: &flat_i64,
+                flat_fields: &flat_fields,
+                str_region: &str_region,
+                effects: None,
+                windowed_chunk_slice_params: &empty_windowed,
+                has_int_to_ptr: false,
+                defined: &defined,
+                live: &live,
+                fault: None,
+                bigints: None,
+                vtable_pics: None,
+            };
+            let fn_key = compute_fn_lower_key(&FnLowerKeyInput {
+                name: &caller_name,
+                item: &table[&caller_name],
+                func: &caller_vf,
+                interns: interns_arc.as_ref(),
+                lcx: &lcx,
+                opt_cx: &opt_cx,
+                abi_plan: &empty_abi,
+                heap: &heap,
+                windowed: &empty_windowed,
+                ascii: None,
+                readonly_callees: None,
+                erased_cast_facts: None,
+                spill_prefix: "$s",
+                sentinel_err: &sentinel_err,
+                opts_digest,
+                is_streaming: true,
+                type_cache: &tc,
+                env_hash: &env_hash,
+                precomputed_post_opt: None,
+                phase_c_cache: None,
+            })
+            .expect("FnLowerKey must succeed");
+            let batch_digest = compute_fn_lower_batch_env_digest(
+                &lcx,
+                &env_hash,
+                opts_digest,
+                true,
+                "$s",
+                &sentinel_err,
+                None,
+                None,
+                None,
+            );
+            (fn_key, batch_digest.common_digest)
+        };
+
+        let (k_with, batch_with) = compute_both(&soa_with_noop);
+        let (k_without, batch_without) = compute_both(&soa_without_noop);
+        assert_ne!(
+            k_with, k_without,
+            "adding/removing a callee in `soa.noop_drop_fns` must change `compute_fn_lower_key`"
+        );
+        assert_ne!(
+            batch_with, batch_without,
+            "adding/removing an indexed item in `soa.noop_drop_fns` must change `compute_fn_lower_batch_env_digest`"
+        );
     }
 }

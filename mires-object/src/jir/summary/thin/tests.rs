@@ -2862,3 +2862,294 @@ fn may_read_origin_spans_tracks_zombies_casts_and_untracked_spans() {
         .flags
         .contains(ThinFlags::MAY_READ_ORIGIN_SPANS));
 }
+
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "regression test exercises all three MAY_READ_ORIGIN_SPANS failure modes in one fixture"
+)]
+fn thin_summary_may_read_origin_spans_covers_fallible_intrinsics_raw_parts_and_nested_dst() {
+    use crate::jir::interns::StrId;
+    use crate::jir::semantic::AggregateKind;
+    use crate::jir::types::{FieldIdx, TransparentField};
+
+    let mut interns = test_interns();
+    let const_eval_sel = interns.intern_str("const_eval_select");
+    let type_id_eq = interns.intern_str("type_id_eq");
+    let min_align_of = interns.intern_str("min_align_of");
+    let size_of = interns.intern_str("size_of");
+    let align_of = interns.intern_str("align_of");
+    let raw_parts_sym = interns.intern_str("slice_from_raw_parts");
+
+    // 1. Intrinsics that can emit `cx.zombie` (`const_eval_select`, `type_id_eq`, `min_align_of`)
+    //    must set `MAY_READ_ORIGIN_SPANS`, while sized `size_of`/`align_of` stay clear.
+    let intr_fn = |name: StrId, types: Vec<TypeId>| {
+        mk_fn(
+            BodySemantic::Ordinary,
+            Vec::new(),
+            USIZE,
+            InlineHint::None,
+            Vec::new(),
+            vec![
+                BasicBlock {
+                    cleanup: false,
+                    statements: Vec::new(),
+                    terminator: Terminator::Call(Call {
+                        callee: Callee::Intrinsic {
+                            name,
+                            types,
+                            fallback: None,
+                        },
+                        semantic: CallSemantic::Ordinary,
+                        arguments: Vec::new(),
+                        destination: place(0, USIZE),
+                        target: Some(BlockId(1)),
+                        unwind: Unwind::Unreachable,
+                        track_caller: CallerLocation::None,
+                    }),
+                },
+                BasicBlock {
+                    cleanup: false,
+                    statements: Vec::new(),
+                    terminator: Terminator::Return,
+                },
+            ],
+        )
+    };
+    for (label, sym, tys) in [
+        ("const_eval_select", const_eval_sel, vec![]),
+        ("type_id_eq", type_id_eq, vec![]),
+        ("min_align_of", min_align_of, vec![USIZE]),
+    ] {
+        assert!(
+            ThinSummary::of(&intr_fn(sym, tys), &interns)
+                .flags
+                .contains(ThinFlags::MAY_READ_ORIGIN_SPANS),
+            "intrinsic `{label}` can hit cx.zombie and must set MAY_READ_ORIGIN_SPANS"
+        );
+    }
+    for (label, sym) in [("size_of", size_of), ("align_of", align_of)] {
+        assert!(
+            !ThinSummary::of(&intr_fn(sym, vec![USIZE]), &interns)
+                .flags
+                .contains(ThinFlags::MAY_READ_ORIGIN_SPANS),
+            "sized intrinsic `{label}` must stay infallible (no MAY_READ_ORIGIN_SPANS)"
+        );
+    }
+
+    // 2. `AggregateKind::RawPointer` and `CallSemantic::RawParts` call `cast_pointer_at` ->
+    //    `zombie` / `is_slice_align_to_origin` and must set `MAY_READ_ORIGIN_SPANS`.
+    let raw_ptr_agg = mk_fn(
+        BodySemantic::Ordinary,
+        vec![PTR_U8, USIZE],
+        PTR_U8,
+        InlineHint::None,
+        Vec::new(),
+        vec![BasicBlock {
+            cleanup: false,
+            statements: vec![Statement {
+                kind: StatementKind::Assign {
+                    destination: place(0, PTR_U8),
+                    value: Rvalue::Aggregate {
+                        kind: AggregateKind::RawPointer {
+                            pointee: U8,
+                            mutable: false,
+                        },
+                        result: PTR_U8,
+                        operands: vec![copy(1, PTR_U8), copy(2, USIZE)],
+                    },
+                },
+            }],
+            terminator: Terminator::Return,
+        }],
+    );
+    assert!(
+        ThinSummary::of(&raw_ptr_agg, &interns)
+            .flags
+            .contains(ThinFlags::MAY_READ_ORIGIN_SPANS),
+        "AggregateKind::RawPointer must set MAY_READ_ORIGIN_SPANS"
+    );
+
+    let raw_parts_call = mk_fn(
+        BodySemantic::Ordinary,
+        vec![PTR_U8, USIZE],
+        PTR_U8,
+        InlineHint::None,
+        Vec::new(),
+        vec![
+            BasicBlock {
+                cleanup: false,
+                statements: Vec::new(),
+                terminator: Terminator::Call(Call {
+                    callee: Callee::Direct(DirectItemRef {
+                        item: item(77),
+                        link_name: raw_parts_sym,
+                    }),
+                    semantic: CallSemantic::RawParts,
+                    arguments: vec![copy(1, PTR_U8), copy(2, USIZE)],
+                    destination: place(0, PTR_U8),
+                    target: Some(BlockId(1)),
+                    unwind: Unwind::Unreachable,
+                    track_caller: CallerLocation::None,
+                }),
+            },
+            BasicBlock {
+                cleanup: false,
+                statements: Vec::new(),
+                terminator: Terminator::Return,
+            },
+        ],
+    );
+    assert!(
+        ThinSummary::of(&raw_parts_call, &interns)
+            .flags
+            .contains(ThinFlags::MAY_READ_ORIGIN_SPANS),
+        "CallSemantic::RawParts must set MAY_READ_ORIGIN_SPANS"
+    );
+
+    // 3. Nested DST `Projection::Deref`: `Outer<Inner<Foreign>>` must walk to the leaf unsized
+    //    tail and set `MAY_READ_ORIGIN_SPANS`, whereas `Outer<Inner<[u8]>>` and `Outer<Inner<str>>`
+    //    have supported leaf tails and must leave `MAY_READ_ORIGIN_SPANS` clear.
+    const FOREIGN_TY: TypeId = TypeId(401);
+    const INNER_FOREIGN: TypeId = TypeId(402);
+    const OUTER_FOREIGN: TypeId = TypeId(403);
+    const REF_OUTER_FOREIGN: TypeId = TypeId(404);
+    const SLICE_U8_TY: TypeId = TypeId(405);
+    const INNER_SLICE: TypeId = TypeId(406);
+    const OUTER_SLICE: TypeId = TypeId(407);
+    const REF_OUTER_SLICE: TypeId = TypeId(408);
+    const INNER_STR: TypeId = TypeId(409);
+    const OUTER_STR: TypeId = TypeId(410);
+    const REF_OUTER_STR: TypeId = TypeId(411);
+
+    let f_head = interns.intern_str("head");
+    let f_tail = interns.intern_str("tail");
+    let inner_name = interns.intern_str("Inner");
+    let outer_name = interns.intern_str("Outer");
+
+    let mut foreign_desc = base_desc(FOREIGN_TY, TypeKind::Foreign(def(401)), 0);
+    foreign_desc.layout = LayoutFacts::unsized_layout(0, NonZeroU64::MIN);
+    foreign_desc.js.is_indirect = true;
+    interns.intern_type(foreign_desc);
+
+    let mut slice_desc = base_desc(SLICE_U8_TY, TypeKind::Slice(U8), 0);
+    slice_desc.layout = LayoutFacts::unsized_layout(0, NonZeroU64::MIN);
+    slice_desc.js.is_indirect = true;
+    interns.intern_type(slice_desc);
+
+    let mk_dst_wrapper = |id: TypeId, def_hash: u64, name: StrId, tail_ty: TypeId| {
+        let mut d = base_desc(
+            id,
+            TypeKind::Adt {
+                def: def(def_hash),
+                args: vec![tail_ty],
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name,
+                    fields: IndexVec::from(vec![
+                        FieldDescriptor {
+                            key: FieldKey::Name(f_head),
+                            ty: U8,
+                            offset: 0,
+                        },
+                        FieldDescriptor {
+                            key: FieldKey::Name(f_tail),
+                            ty: tail_ty,
+                            offset: 4,
+                        },
+                    ]),
+                    meta: StructMeta::default(),
+                },
+            },
+            0,
+        );
+        d.layout = LayoutFacts::unsized_layout(4, NonZeroU64::new(4).unwrap());
+        d.js.is_indirect = true;
+        d.js.shape = JsShape::UnsizedTail(TransparentField {
+            field: FieldIdx(1),
+            ty: tail_ty,
+        });
+        d
+    };
+    let mk_fat_tail_ref = |id: TypeId, pointee: TypeId| {
+        let mut d = base_desc(
+            id,
+            TypeKind::Reference {
+                pointee,
+                mutable: false,
+            },
+            8,
+        );
+        d.js.shape = JsShape::Pointer(PointerForm::FatTail);
+        d
+    };
+
+    interns.intern_type(mk_dst_wrapper(INNER_FOREIGN, 402, inner_name, FOREIGN_TY));
+    interns.intern_type(mk_dst_wrapper(
+        OUTER_FOREIGN,
+        403,
+        outer_name,
+        INNER_FOREIGN,
+    ));
+    interns.intern_type(mk_fat_tail_ref(REF_OUTER_FOREIGN, OUTER_FOREIGN));
+
+    interns.intern_type(mk_dst_wrapper(INNER_SLICE, 406, inner_name, SLICE_U8_TY));
+    interns.intern_type(mk_dst_wrapper(OUTER_SLICE, 407, outer_name, INNER_SLICE));
+    interns.intern_type(mk_fat_tail_ref(REF_OUTER_SLICE, OUTER_SLICE));
+
+    interns.intern_type(mk_dst_wrapper(INNER_STR, 409, inner_name, STR));
+    interns.intern_type(mk_dst_wrapper(OUTER_STR, 410, outer_name, INNER_STR));
+    interns.intern_type(mk_fat_tail_ref(REF_OUTER_STR, OUTER_STR));
+
+    let deref_dst_fn = |ref_ty: TypeId| {
+        mk_fn(
+            BodySemantic::Ordinary,
+            vec![ref_ty],
+            U8,
+            InlineHint::None,
+            Vec::new(),
+            vec![BasicBlock {
+                cleanup: false,
+                statements: vec![Statement {
+                    kind: StatementKind::Assign {
+                        destination: place(0, U8),
+                        value: Rvalue::Use(Operand {
+                            kind: OperandKind::Copy(Place {
+                                local: LocalId(1),
+                                projection: vec![
+                                    Projection::Deref,
+                                    Projection::Field {
+                                        field: FieldIdx(0),
+                                        ty: U8,
+                                    },
+                                ],
+                                ty: U8,
+                            }),
+                            ty: U8,
+                        }),
+                    },
+                }],
+                terminator: Terminator::Return,
+            }],
+        )
+    };
+    assert!(
+        ThinSummary::of(&deref_dst_fn(REF_OUTER_FOREIGN), &interns)
+            .flags
+            .contains(ThinFlags::MAY_READ_ORIGIN_SPANS),
+        "nested DST Outer<Inner<Foreign>> deref must set MAY_READ_ORIGIN_SPANS"
+    );
+    assert!(
+        !ThinSummary::of(&deref_dst_fn(REF_OUTER_SLICE), &interns)
+            .flags
+            .contains(ThinFlags::MAY_READ_ORIGIN_SPANS),
+        "nested DST Outer<Inner<[u8]>> deref has supported leaf tail"
+    );
+    assert!(
+        !ThinSummary::of(&deref_dst_fn(REF_OUTER_STR), &interns)
+            .flags
+            .contains(ThinFlags::MAY_READ_ORIGIN_SPANS),
+        "nested DST Outer<Inner<str>> deref has supported leaf tail"
+    );
+}

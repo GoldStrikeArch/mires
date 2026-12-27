@@ -36,7 +36,7 @@ use super::super::stage2::{
     object_section_checksum, ObjectEnumReprHashCache, ZERO_HASH,
 };
 use super::keys::{
-    backing_object, hash_item_kind, hash_linkage, hash_opt_hash, hash_opt_type_id,
+    backing_object, hash_item_kind, hash_linkage, hash_opt_abi, hash_opt_hash, hash_opt_type_id,
     hash_semantic_key, hash_str, hash_type_id, section_checksum,
 };
 use super::slices::is_offered_item;
@@ -729,6 +729,7 @@ pub(super) fn hash_repr_dep_interface(
         match dep.jir.summary() {
             Some(summary) => {
                 hasher.write(&[1]);
+                hash_opt_abi(hasher, summary.abi());
                 hash_opt_type_id(hasher, summary.thin().and_then(|t| t.drop_glue_ty()));
                 if let Some(phys) = valid_physical(summary) {
                     hasher.write(&[1]);
@@ -743,6 +744,9 @@ pub(super) fn hash_repr_dep_interface(
                 }
             }
             None => hasher.write(&[0]),
+        }
+        if !is_offered_item(dep, opts) {
+            hash_str(hasher, &dep.js);
         }
     }
 }
@@ -762,7 +766,7 @@ pub(super) fn compute_repr_facts_key(
     let part_items = &view.part_items[part_idx as usize];
     let opts = view.opts;
     let mut hasher = Hasher128::new();
-    hasher.write(b"mires.thin_lto.repr_facts.v2\0");
+    hasher.write(b"mires.thin_lto.repr_facts.v3\0");
     hasher.write(&repr_opts_digest.to_bytes());
     hash_str(&mut hasher, &pid.crate_name);
     hasher.write(&pid.bucket.to_le_bytes());
@@ -852,6 +856,13 @@ pub(super) fn compute_repr_facts_key(
     hasher.write(&((ext_reach.len() + ext_non_reach.len()) as u64).to_le_bytes());
     let mut r_pos = 0usize;
     let mut nr_pos = 0usize;
+    let hash_ext_dep = |hasher: &mut Hasher128, dep: &LinkItem| {
+        // Mirror `compute_repr_micro_shard_key`: cover signature/semantic metadata for
+        // non-offered external functions even when `!part_has_host` so vtable/`ConstTree::Dyn`
+        // eager lookups stay fail-closed.
+        let need_sig = part_has_host || (dep.kind == ItemKind::Fn && !is_offered_item(dep, opts));
+        hash_repr_dep_interface(hasher, table, dep, opts, need_sig);
+    };
     while r_pos < ext_reach.len() || nr_pos < ext_non_reach.len() {
         let take_reach = match (ext_reach.get(r_pos), ext_non_reach.get(nr_pos)) {
             (Some(&r_idx), Some(&nr_name)) => entries[r_idx as usize].0 <= nr_name,
@@ -862,13 +873,13 @@ pub(super) fn compute_repr_facts_key(
         if take_reach {
             let (dep_name, dep) = entries[ext_reach[r_pos] as usize];
             hash_str(&mut hasher, dep_name.as_str());
-            hash_repr_dep_interface(&mut hasher, table, dep, opts, part_has_host);
+            hash_ext_dep(&mut hasher, dep);
             r_pos += 1;
         } else {
             let dep_name = ext_non_reach[nr_pos];
             hash_str(&mut hasher, dep_name.as_str());
             match table.get(dep_name) {
-                Some(dep) => hash_repr_dep_interface(&mut hasher, table, dep, opts, part_has_host),
+                Some(dep) => hash_ext_dep(&mut hasher, dep),
                 None => hasher.write(&[0]),
             }
             nr_pos += 1;

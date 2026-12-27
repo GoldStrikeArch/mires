@@ -2,6 +2,7 @@
 
 use std::collections::BTreeMap;
 
+use mires_object::item::SynthesizedItem;
 use mires_object::jir::hash::{Hash128, Hasher128};
 
 use crate::fast_hash::LookupMap;
@@ -315,25 +316,49 @@ pub(super) fn alloc_sub_partition_id(
 /// Returns `true` when `item` is an ESM import targeting the React / ReactDOM runtime
 /// (`"react"`, `"react/*"`, `"react-dom"`, `"react-dom/*"`).
 ///
+/// Prefers structured `SynthesizedItem::ExternImport { module, .. }` metadata when present,
+/// falling back to `debug_path` only when `synthesized` is `None`.
+///
 /// Used by Stage 1 to keep `Profile::ReleaseFast` in `PartitionOnly` for non-React programs while
 /// admitting React programs to bounded `WholeProgram` B1 so `opt::react_memo` maintains full
 /// memoization parity across all release profiles.
 #[inline]
 pub(super) fn is_react_import_item(item: &LinkItem) -> bool {
-    item.kind == ItemKind::Import
-        && (matches!(item.debug_path.as_str(), "react" | "react-dom")
-            || item.debug_path.starts_with("react/")
-            || item.debug_path.starts_with("react-dom/"))
+    if item.kind != ItemKind::Import {
+        return false;
+    }
+    let module = match item.synthesized.as_ref() {
+        Some(SynthesizedItem::ExternImport { module, .. }) => module.as_str(),
+        Some(_) => return false,
+        None => item.debug_path.as_str(),
+    };
+    matches!(module, "react" | "react-dom")
+        || module.starts_with("react/")
+        || module.starts_with("react-dom/")
 }
 
+#[cfg(test)]
 pub(super) fn partition_dense_entries(
     entries: &[(&JsName, &LinkItem)],
     opts: &Opts,
     cgu_map: &CguPartitionMap,
 ) -> (Vec<PartitionId>, Vec<Vec<u32>>, Vec<u32>) {
+    partition_dense_entries_with_limit(entries, opts, cgu_map, super::MAX_FULL_STRPROV_ITEMS)
+}
+
+pub(super) fn partition_dense_entries_with_limit(
+    entries: &[(&JsName, &LinkItem)],
+    opts: &Opts,
+    cgu_map: &CguPartitionMap,
+    max_full_strprov_items: usize,
+) -> (Vec<PartitionId>, Vec<Vec<u32>>, Vec<u32>) {
+    // Only collapse `ReleaseFast` `StableItemName` buckets into `CrateCoalesced` for React apps
+    // when the program is within `max_full_strprov_items` (otherwise `b1_eligible` is `false`
+    // and whole-program B1 cannot engage anyway).
     let strategy = match Stage1BucketStrategy::for_opts(opts) {
         Stage1BucketStrategy::StableItemName { .. }
-            if entries.iter().any(|&(_, item)| is_react_import_item(item)) =>
+            if entries.len() <= max_full_strprov_items
+                && entries.iter().any(|&(_, item)| is_react_import_item(item)) =>
         {
             Stage1BucketStrategy::CrateCoalesced
         }
@@ -413,22 +438,26 @@ pub(super) fn partition_dense_entries(
         };
     let grouped: BTreeMap<PartitionId, Vec<u32>> = if let Some(only_pid) = single_object_crate {
         let mut by_cgu: BTreeMap<PartitionId, Vec<u32>> = BTreeMap::new();
+        let mut distinct_cgu_buckets = 0usize;
         if let Some(idxs) = grouped.get(&only_pid) {
             for &idx in idxs {
                 let item = entries[idx as usize].1;
-                let bucket = backing_object(&item.jir)
-                    .and_then(|obj| cgu_map.bucket_for_object(obj))
-                    .unwrap_or(only_pid.bucket);
-                by_cgu
-                    .entry(PartitionId {
-                        crate_name: only_pid.crate_name.clone(),
-                        bucket,
-                    })
-                    .or_default()
-                    .push(idx);
+                let cgu_bucket =
+                    backing_object(&item.jir).and_then(|obj| cgu_map.bucket_for_object(obj));
+                let bucket = cgu_bucket.unwrap_or(only_pid.bucket);
+                let entry = by_cgu.entry(PartitionId {
+                    crate_name: only_pid.crate_name.clone(),
+                    bucket,
+                });
+                if matches!(entry, std::collections::btree_map::Entry::Vacant(_))
+                    && cgu_bucket.is_some_and(|b| (b & 0x8000_0000) != 0)
+                {
+                    distinct_cgu_buckets += 1;
+                }
+                entry.or_default().push(idx);
             }
         }
-        if by_cgu.len() >= 2 {
+        if distinct_cgu_buckets >= 2 {
             let mut merged = by_cgu;
             for (pid, idxs) in grouped {
                 if pid != only_pid {

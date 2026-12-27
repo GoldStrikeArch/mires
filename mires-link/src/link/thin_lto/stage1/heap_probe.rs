@@ -7,7 +7,7 @@ use std::sync::Arc;
 use mires_jir_ssa::repr::{OpKind, PreAbi, RCallee, VerifiedFunc};
 use mires_object::item::AllocatorProvider;
 use mires_object::jir::hash::{Hash128, Hasher128};
-use mires_object::jir::semantic::{BodySemantic, CallSemantic, CastKind, GlobalReference, ItemId};
+use mires_object::jir::semantic::{CallSemantic, CastKind, GlobalReference, ItemId};
 use mires_object::jir::types::TypeKind;
 use mires_object::object::{ItemKind, SectionId};
 
@@ -22,7 +22,7 @@ use crate::diag::Sink;
 use crate::fast_hash::{LookupMap, LookupSet};
 use crate::item::{JsName, LinkItem};
 use crate::jir::decline::Decline;
-use crate::jir::summary::{ItemSummary, ThinFlags};
+use crate::jir::summary::{ItemClass, ItemSummary, ThinFlags};
 use crate::link::compile::phase_c_cache::PhaseCAnalysesMemCache;
 use crate::link::compile::StrProvState;
 use crate::link::partition;
@@ -350,9 +350,68 @@ pub(super) struct TierAIsoInput<'a> {
     pub(super) str_prov: StrProvState,
 }
 
+/// Pure S2 external-dependency metadata digest shared by both whole-partition
+/// [`compute_heap_facts_key`] and per-item [`compute_item_heap_fact_key_s2`].
+///
+/// Never inspects decoded `dep.jir.semantic()` (which varies between `LinkJir::Encoded` in
+/// `pre_probe` and `LinkJir::Decoded` after `decode_ptr_world_external_sig_targets`), guaranteeing
+/// zero key skew between pre-probe and post-decode scan. Plain non-stdlib external functions with
+/// a valid `PhysicalSummary` and `ThinSummary` hash only interface metadata (so body-only edits in
+/// sibling user crates still cache-hit), while stdlib / `HOST` / `HAS_HOST_OR_ZOMBIE` / missing
+/// `PhysicalSummary` / missing `ThinSummary` deps fail closed via `summary.semantic_hash()`.
+fn hash_heap_ext_dep_s2(hasher: &mut Hasher128, dep: &LinkItem, std_crate_ids: &BTreeSet<u64>) {
+    hash_str(hasher, &dep.crate_name);
+    hash_str(hasher, &dep.debug_path);
+    match dep.jir.summary() {
+        Some(summary) => {
+            hasher.write(&[1]);
+            match summary.key.item.map(|id| id.definition.crate_id) {
+                Some(cid) => {
+                    hasher.write(&[1]);
+                    hasher.write(&cid.to_le_bytes());
+                }
+                None => hasher.write(&[0]),
+            }
+            hasher.write(&summary.class().0.to_le_bytes());
+            let thin = summary.thin();
+            match thin.and_then(|t| t.drop_glue_ty()) {
+                Some(drop_ty) => {
+                    hasher.write(&[1]);
+                    hash_type_id(hasher, drop_ty);
+                }
+                None => hasher.write(&[0]),
+            }
+            let may_have_special_semantic = partition::is_core_or_alloc_item(dep, std_crate_ids)
+                || matches!(dep.crate_name.as_str(), "std" | "mires_std")
+                || dep.debug_path.contains("mires_typed_")
+                || summary.class().contains(ItemClass::HOST)
+                || thin.is_none_or(|t| t.flags.contains(ThinFlags::HAS_HOST_OR_ZOMBIE));
+            if let Some(phys) = valid_physical(summary) {
+                hasher.write(&[1]);
+                hash_type_id(hasher, phys.result.ty);
+                hasher.write(&(phys.parameters.len() as u64).to_le_bytes());
+                for param in &phys.parameters {
+                    hash_type_id(hasher, param.ty);
+                }
+                if may_have_special_semantic {
+                    hasher.write(&[1]);
+                    hash_opt_hash(hasher, summary.semantic_hash());
+                } else {
+                    hasher.write(&[0]);
+                }
+            } else {
+                hasher.write(&[2]);
+                hash_opt_hash(hasher, summary.semantic_hash());
+            }
+        }
+        None => hasher.write(&[0]),
+    }
+}
+
 pub(super) fn compute_heap_facts_key(
     view: &Stage1ProgramView<'_>,
     part_idx: u32,
+    std_crate_ids: &BTreeSet<u64>,
     heap_opts_digest: Hash128,
     ctx: &HeapFactsProbeCtx<'_>,
 ) -> (HeapFactsKey, bool, bool, bool, bool) {
@@ -369,7 +428,7 @@ pub(super) fn compute_heap_facts_key(
         .part_repr_slice_hashes
         .map(|hashes| hashes[part_idx as usize]);
     let mut hasher = Hasher128::new();
-    hasher.write(b"mires.thin_lto.heap_facts.v4\0");
+    hasher.write(b"mires.thin_lto.heap_facts.v5\0");
     hasher.write(&heap_opts_digest.to_bytes());
     hash_str(&mut hasher, &pid.crate_name);
     hasher.write(&pid.bucket.to_le_bytes());
@@ -485,30 +544,7 @@ pub(super) fn compute_heap_facts_key(
     ext_non_reach.dedup();
     let hash_ext_dep_meta = |hasher: &mut Hasher128, dep_name: &JsName, dep: &LinkItem| {
         hash_str(hasher, dep_name.as_str());
-        hash_str(hasher, &dep.crate_name);
-        hash_str(hasher, &dep.debug_path);
-        match dep.jir.summary() {
-            Some(summary) => {
-                match summary.key.item.map(|id| id.definition.crate_id) {
-                    Some(cid) => {
-                        hasher.write(&[1]);
-                        hasher.write(&cid.to_le_bytes());
-                    }
-                    None => hasher.write(&[0]),
-                }
-                if let Some(phys) = valid_physical(summary) {
-                    hasher.write(&[1]);
-                    hash_type_id(hasher, phys.result.ty);
-                    hasher.write(&(phys.parameters.len() as u64).to_le_bytes());
-                    for param in &phys.parameters {
-                        hash_type_id(hasher, param.ty);
-                    }
-                } else {
-                    hasher.write(&[0]);
-                }
-            }
-            None => hasher.write(&[0, 0]),
-        }
+        hash_heap_ext_dep_s2(hasher, dep, std_crate_ids);
     };
     hasher.write(&((ext_reach.len() + ext_non_reach.len()) as u64).to_le_bytes());
     let mut r_pos = 0usize;
@@ -607,7 +643,7 @@ pub(super) fn probe_partition_heap_facts_s2(
     let mut part_indices: Vec<usize> = (0..part_ids.len()).collect();
     let probe_one = |p_idx: usize| {
         let (heap_key, has_any_body, cacheable, mentions_type_id, mentions_panic_hook) =
-            compute_heap_facts_key(view, p_idx as u32, heap_opts_digest, ctx);
+            compute_heap_facts_key(view, p_idx as u32, std_crate_ids, heap_opts_digest, ctx);
         let ecast_key = compute_ecast_facts_key(heap_key);
         let mut disk_heap_hash = None;
         let cached_heap = if cacheable {
@@ -1765,6 +1801,7 @@ pub(super) fn finish_heap_facts_with_misses(
 pub(super) struct ItemHeapKeyEnv<'a> {
     base_digest: Hash128,
     need_origins: bool,
+    std_crate_ids: &'a BTreeSet<u64>,
     object_enum_hashes: LookupMap<ObjSectionKey, Hash128>,
     tid_fold_scope: &'a BTreeSet<JsName>,
     panic_hooks: Option<&'a BTreeSet<JsName>>,
@@ -1777,7 +1814,7 @@ pub(super) struct ItemHeapKeyEnv<'a> {
 pub(super) fn build_item_heap_key_env_cached<'a>(
     table: &BTreeMap<JsName, LinkItem>,
     miss_parts: &[HeapMissPartition],
-    std_crate_ids: &BTreeSet<u64>,
+    std_crate_ids: &'a BTreeSet<u64>,
     enum_repr: &EnumReprPlan,
     enum_repr_digest: Hash128,
     pod_flat: &PodFlatPlan,
@@ -1788,7 +1825,7 @@ pub(super) fn build_item_heap_key_env_cached<'a>(
     phase_c: Option<&PhaseCAnalysesMemCache>,
 ) -> ItemHeapKeyEnv<'a> {
     let mut base = Hasher128::new();
-    base.write(b"mires.daemon.item_heap_fact.v2\0");
+    base.write(b"mires.daemon.item_heap_fact.v3\0");
     base.write(&exe_fingerprint().to_bytes());
     base.write(&PARTITION_HEAP_FACTS_SCHEMA.to_le_bytes());
     base.write(&opts_digest.to_bytes());
@@ -1831,6 +1868,7 @@ pub(super) fn build_item_heap_key_env_cached<'a>(
     ItemHeapKeyEnv {
         base_digest,
         need_origins: partition::needs_origins(opts),
+        std_crate_ids,
         object_enum_hashes,
         tid_fold_scope,
         panic_hooks,
@@ -1841,7 +1879,7 @@ pub(super) fn build_item_heap_key_env_cached<'a>(
 pub(super) fn build_item_heap_key_env<'a>(
     table: &BTreeMap<JsName, LinkItem>,
     miss_parts: &[HeapMissPartition],
-    std_crate_ids: &BTreeSet<u64>,
+    std_crate_ids: &'a BTreeSet<u64>,
     enum_repr: &EnumReprPlan,
     pod_flat: &PodFlatPlan,
     tid_fold_scope: &'a BTreeSet<JsName>,
@@ -1962,66 +2000,7 @@ pub(super) fn compute_item_heap_fact_key_s2(
             hash_str(&mut hasher, dep_name.as_str());
             if let Some(dep) = table.get(dep_name) {
                 hasher.write(&[1]);
-                hash_str(&mut hasher, &dep.crate_name);
-                hash_str(&mut hasher, &dep.debug_path);
-                if let Some(dep_sum) = dep.jir.summary() {
-                    match dep_sum.key.item.map(|id| id.definition.crate_id) {
-                        Some(cid) => {
-                            hasher.write(&[1]);
-                            hasher.write(&cid.to_le_bytes());
-                        }
-                        None => hasher.write(&[0]),
-                    }
-                    if let Some(phys) = valid_physical(dep_sum) {
-                        hasher.write(&[1]);
-                        hash_type_id(&mut hasher, phys.result.ty);
-                        hasher.write(&(phys.parameters.len() as u64).to_le_bytes());
-                        for param in &phys.parameters {
-                            hash_type_id(&mut hasher, param.ty);
-                        }
-                    } else {
-                        hasher.write(&[2]);
-                        hash_opt_hash(&mut hasher, dep_sum.semantic_hash());
-                    }
-                } else {
-                    hasher.write(&[0]);
-                }
-                // Normalize `None` (Encoded warm dep) and `Some(BodySemantic::Ordinary)` (Decoded
-                // cold dep) identically, and synthesize `DropGlue` from `ThinSummary::drop_glue_ty()`
-                // when `dep` is still `Encoded`, so cold and warm builds derive identical
-                // `ItemHeapFactKey`s.
-                match dep.jir.semantic() {
-                    Some(BodySemantic::Ordinary) | None => {
-                        if let Some(drop_ty) = dep
-                            .jir
-                            .summary()
-                            .and_then(ItemSummary::thin)
-                            .and_then(|t| t.drop_glue_ty())
-                        {
-                            hasher.write(&[2]);
-                            hash_type_id(&mut hasher, drop_ty);
-                        } else {
-                            hasher.write(&[0]);
-                        }
-                    }
-                    Some(BodySemantic::DropGlue { ty, .. }) => {
-                        hasher.write(&[2]);
-                        hash_type_id(&mut hasher, ty);
-                    }
-                    Some(sem) => {
-                        let mut stack_buf = [0u8; 32];
-                        let bytes = match postcard::to_slice(&sem, &mut stack_buf) {
-                            Ok(slice) => std::borrow::Cow::Borrowed(&*slice),
-                            Err(_) => std::borrow::Cow::Owned(
-                                postcard::to_allocvec(&sem)
-                                    .expect("BodySemantic serialization is infallible"),
-                            ),
-                        };
-                        hasher.write(&[1]);
-                        hasher.write(&(bytes.len() as u64).to_le_bytes());
-                        hasher.write(&bytes);
-                    }
-                }
+                hash_heap_ext_dep_s2(&mut hasher, dep, env.std_crate_ids);
             } else {
                 hasher.write(&[0]);
             }

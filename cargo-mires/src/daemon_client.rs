@@ -350,6 +350,7 @@ mod tests {
         assert_eq!(sock_a1, sock_a2);
         assert_ne!(sock_a1, sock_b_sha);
         assert_ne!(sock_a1, sock_b_dir);
+        #[cfg(unix)]
         assert!(
             sock_a1.as_os_str().len() <= MAX_UNIX_SOCK_PATH_LEN,
             "socket path too long ({} bytes): {}",

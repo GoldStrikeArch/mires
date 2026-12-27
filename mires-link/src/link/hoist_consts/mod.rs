@@ -1026,7 +1026,6 @@ impl HoistAstScan {
             .iter()
             .chain(self.raw_strings.iter())
             .chain(self.bigint.hard_excluded.iter())
-            .chain(self.bigint.object_packed_props.iter())
             .chain(self.bigint.candidate_props.iter())
             .chain(self.tag_candidates.iter())
             .chain(self.tag_bad.iter())
@@ -1034,6 +1033,12 @@ impl HoistAstScan {
             .chain(self.bound_idents.iter())
         {
             total = total.saturating_add(s.len() + std::mem::size_of::<String>());
+        }
+        for (outer, inner) in &self.bigint.conditional_exclusions {
+            total = total
+                .saturating_add(std::mem::size_of::<(String, String)>())
+                .saturating_add(outer.len())
+                .saturating_add(inner.len());
         }
         total.max(64)
     }
@@ -3243,7 +3248,11 @@ fn rewrite_pass2_items<R: HoistRow>(
         let mut needs_shadowed = false;
         let mut has_unhoisted_scalar_arr = false;
         let mut has_self_target = false;
+        let mut has_pure_factory = false;
         for key in &hit.keys {
+            if key.tag == FastHoistTag::PureFactory {
+                has_pure_factory = true;
+            }
             if let Some(bucket) = cfg.const_map.get(key) {
                 let mut any_non_self = false;
                 for (_, target) in bucket {
@@ -3275,6 +3284,12 @@ fn rewrite_pass2_items<R: HoistRow>(
                 needs_shadowed = true;
             }
         }
+        if has_self_target && has_pure_factory && !cfg.const_map.is_empty() {
+            needs_rewrite = true;
+            if !cfg.seeded_targets.is_empty() {
+                needs_shadowed = true;
+            }
+        }
         if needs_rewrite {
             let precomputed_shadowed = if !needs_shadowed {
                 Some(BTreeSet::new())
@@ -3299,64 +3314,67 @@ fn rewrite_pass2_items<R: HoistRow>(
             } else {
                 None
             };
-            // Fail closed on `has_scalar_arr_bstr` (nested bstr inside unhoisted scalar array
-            // could match arbitrary bstr entries in `const_map` not listed in `hit.keys`).
-            let cache_key = if phase_c_cache.is_some() && !hit.has_scalar_arr_bstr {
-                entry.item().and_then(|item| {
-                    let pre_hash = item.cached_stmt_hash()?;
-                    let shadowed = precomputed_shadowed.as_ref()?;
-                    let mut h = Hasher128::new();
-                    h.write(b"mires.hoist.pass2_rewrite.v1\0");
-                    h.write(&(item_name.len() as u64).to_le_bytes());
-                    h.write(item_name.as_bytes());
-                    h.write(&pre_hash.to_bytes());
-                    h.write(&[
-                        u8::from(cfg.allow_bigint),
-                        u8::from(cfg.bstr_strings),
-                        u8::from(hit.has_u8_lut),
-                        u8::from(hit.has_unreachable),
-                    ]);
-                    if hit.has_unreachable {
-                        match cfg.unreachable_fn {
-                            Some(ur) => {
-                                h.write(&[1]);
-                                h.write(&(ur.as_str().len() as u64).to_le_bytes());
-                                h.write(ur.as_str().as_bytes());
-                            }
-                            None => h.write(&[0]),
-                        }
-                    }
-                    h.write(&(shadowed.len() as u64).to_le_bytes());
-                    for s in shadowed {
-                        h.write(&(s.len() as u64).to_le_bytes());
-                        h.write(s.as_bytes());
-                    }
-                    h.write(&(item.refs.len() as u64).to_le_bytes());
-                    for r in item.refs {
-                        h.write(&(r.as_str().len() as u64).to_le_bytes());
-                        h.write(r.as_str().as_bytes());
-                    }
-                    h.write(&(hit.keys.len() as u64).to_le_bytes());
-                    for k in &hit.keys {
-                        h.write(&[k.tag as u8]);
-                        h.write(&k.hash.to_bytes());
-                        match cfg.const_map.get(k) {
-                            Some(bucket) => {
-                                h.write(&(bucket.len() as u64).to_le_bytes());
-                                for (expr, target) in bucket {
-                                    super::compile::fn_cache::hash_expr_canonical(expr, &mut h);
-                                    h.write(&(target.as_str().len() as u64).to_le_bytes());
-                                    h.write(target.as_str().as_bytes());
+            // Fail closed on `has_scalar_arr_bstr` and `has_pure_factory`:
+            // - nested `Bstr` inside an unhoisted/self-targeted `ScalarArr`, or
+            // - nested `Bstr`/`Loc` inside a shadowed/self-targeted `PureFactory`
+            // can match `const_map` entries not listed in `hit.keys`.
+            let cache_key =
+                if phase_c_cache.is_some() && !hit.has_scalar_arr_bstr && !has_pure_factory {
+                    entry.item().and_then(|item| {
+                        let pre_hash = item.cached_stmt_hash()?;
+                        let shadowed = precomputed_shadowed.as_ref()?;
+                        let mut h = Hasher128::new();
+                        h.write(b"mires.hoist.pass2_rewrite.v1\0");
+                        h.write(&(item_name.len() as u64).to_le_bytes());
+                        h.write(item_name.as_bytes());
+                        h.write(&pre_hash.to_bytes());
+                        h.write(&[
+                            u8::from(cfg.allow_bigint),
+                            u8::from(cfg.bstr_strings),
+                            u8::from(hit.has_u8_lut),
+                            u8::from(hit.has_unreachable),
+                        ]);
+                        if hit.has_unreachable {
+                            match cfg.unreachable_fn {
+                                Some(ur) => {
+                                    h.write(&[1]);
+                                    h.write(&(ur.as_str().len() as u64).to_le_bytes());
+                                    h.write(ur.as_str().as_bytes());
                                 }
+                                None => h.write(&[0]),
                             }
-                            None => h.write(&0u64.to_le_bytes()),
                         }
-                    }
-                    Some(h.finish())
-                })
-            } else {
-                None
-            };
+                        h.write(&(shadowed.len() as u64).to_le_bytes());
+                        for s in shadowed {
+                            h.write(&(s.len() as u64).to_le_bytes());
+                            h.write(s.as_bytes());
+                        }
+                        h.write(&(item.refs.len() as u64).to_le_bytes());
+                        for r in item.refs {
+                            h.write(&(r.as_str().len() as u64).to_le_bytes());
+                            h.write(r.as_str().as_bytes());
+                        }
+                        h.write(&(hit.keys.len() as u64).to_le_bytes());
+                        for k in &hit.keys {
+                            h.write(&[k.tag as u8]);
+                            h.write(&k.hash.to_bytes());
+                            match cfg.const_map.get(k) {
+                                Some(bucket) => {
+                                    h.write(&(bucket.len() as u64).to_le_bytes());
+                                    for (expr, target) in bucket {
+                                        super::compile::fn_cache::hash_expr_canonical(expr, &mut h);
+                                        h.write(&(target.as_str().len() as u64).to_le_bytes());
+                                        h.write(target.as_str().as_bytes());
+                                    }
+                                }
+                                None => h.write(&0u64.to_le_bytes()),
+                            }
+                        }
+                        Some(h.finish())
+                    })
+                } else {
+                    None
+                };
             candidates.push(CandidateTask {
                 idx: hit.idx,
                 allow_u8_lut: hit.has_u8_lut,
@@ -5712,5 +5730,156 @@ mod par_tests {
         assert!(!synth_fat[0].js.contains("bstr_bytes_const"));
         assert!(synth_fat[0].js.contains("bstr_bytes"));
         assert!(fat_rows[0].1.as_ref().unwrap().refs.is_empty());
+    }
+
+    #[test]
+    fn pass2_rewrite_cache_bypasses_shadowed_pure_factory_with_shifting_nested_bstr() {
+        use super::super::compile::phase_c_cache::{CachedRetainedAst, PhaseCAnalysesMemCache};
+        use super::super::compile::{Decl, LoweredBody, LoweredRow as PhaseCLoweredRow, PhaseCRow};
+
+        let opts = crate::opts::Opts::default().with_optimized();
+        let allow_bigint = opts.ecma_target().supports_bigint_literals();
+        let bstr_strings = true;
+        let long_bstr = "β".repeat(crate::lower::js::constant::HOIST_STRING_BYTES + 4);
+        let earlier_bstr = "α".repeat(crate::lower::js::constant::HOIST_STRING_BYTES + 4);
+
+        let mk_cached_row = |name: &str, decl: Stmt| -> PhaseCRow<()> {
+            let js_name = JsName::new(name.to_owned());
+            let refs = super::super::compile::refs_of(&decl, &js_name);
+            let ast = Arc::new(CachedRetainedAst::build(
+                Arc::new(decl),
+                allow_bigint,
+                bstr_strings,
+                true,
+            ));
+            PhaseCRow::Retained(Box::new(PhaseCLoweredRow {
+                name: js_name,
+                result: Ok(LoweredBody {
+                    decl: Decl::from_cached_arc(ast, true),
+                    refs,
+                    zombies: Vec::new(),
+                    loc: None,
+                    names: Vec::new(),
+                    dts: None,
+                    js_alloc_origins: Vec::new(),
+                    bigints: BTreeSet::new(),
+                    hoisted_consts: BTreeMap::new(),
+                }),
+                stats: OptStats::default(),
+                alloc: None,
+            }))
+        };
+
+        let run_build = |include_earlier_bstr: bool,
+                         cache: &PhaseCAnalysesMemCache|
+         -> (String, JsName) {
+            let mut table: BTreeMap<JsName, LinkItem> = BTreeMap::new();
+            let mut defined: BTreeSet<JsName> = BTreeSet::new();
+            let mut live: BTreeSet<JsName> = BTreeSet::new();
+            let mut rows: Vec<PhaseCRow<()>> = Vec::new();
+
+            // Surviving seeded PureFactory const (`$cr$h_pf = () => long_bstr`).
+            let pf_name = "$cr$h_pf";
+            let pf_expr = Expr::Arrow(
+                Vec::new(),
+                ArrowBody::Expr(Box::new(Expr::Str(long_bstr.clone()))),
+            );
+            let pf_decl = jsast::const_(pf_name, pf_expr.clone());
+            let pf_refs =
+                super::super::compile::refs_of(&pf_decl, &JsName::new(pf_name.to_owned()));
+            table.insert(
+                JsName::new(pf_name.to_owned()),
+                mk_const_link(pf_name, pf_refs),
+            );
+            defined.insert(JsName::new(pf_name.to_owned()));
+            live.insert(JsName::new(pf_name.to_owned()));
+            rows.push(mk_cached_row(pf_name, pf_decl));
+
+            // Function that shadows `$cr$h_pf` with a parameter and returns the same PureFactory
+            // containing `long_bstr`. `HoistRewriter` skips the shadowed PureFactory and walks
+            // into its body to rewrite `long_bstr` to the hoisted `$hc_*` identifier.
+            let shadowed_fn_decl = jsast::function(
+                "shadowed_user",
+                vec![pf_name.to_owned()],
+                vec![Stmt::Return(Some(pf_expr))],
+            );
+            defined.insert(JsName::new("shadowed_user".to_owned()));
+            live.insert(JsName::new("shadowed_user".to_owned()));
+            rows.push(mk_cached_row("shadowed_user", shadowed_fn_decl));
+
+            // Two extra uses of `long_bstr` so `long_bstr` qualifies for hoisting.
+            for idx in 0..2 {
+                let n = format!("bstr_user_{idx}");
+                defined.insert(JsName::new(n.clone()));
+                live.insert(JsName::new(n.clone()));
+                rows.push(mk_cached_row(
+                    &n,
+                    jsast::function(
+                        &n,
+                        Vec::new(),
+                        vec![Stmt::Return(Some(Expr::Str(long_bstr.clone())))],
+                    ),
+                ));
+            }
+
+            if include_earlier_bstr {
+                // Lexically earlier `Bstr` (`"α..."` < `"β..."`), shifting `long_bstr`'s `$hc_N`
+                // ID from `$hc_0` to `$hc_1`.
+                for idx in 0..2 {
+                    let n = format!("earlier_user_{idx}");
+                    defined.insert(JsName::new(n.clone()));
+                    live.insert(JsName::new(n.clone()));
+                    rows.push(mk_cached_row(
+                        &n,
+                        jsast::function(
+                            &n,
+                            Vec::new(),
+                            vec![Stmt::Return(Some(Expr::Str(earlier_bstr.clone())))],
+                        ),
+                    ));
+                }
+            }
+
+            let skipped = HoistSkippedSummary::default();
+            run_sparse_cached(
+                &mut table,
+                &mut rows,
+                &skipped,
+                &mut defined,
+                &mut live,
+                &opts,
+                false,
+                Some(cache),
+            );
+
+            let bstr_hc = table
+                .iter()
+                .find_map(|(k, v)| {
+                    (k.as_str().starts_with("$hc_") && v.js.contains(&long_bstr)).then(|| k.clone())
+                })
+                .expect("long_bstr must be hoisted to a $hc_* const");
+            let shadowed_js = match &rows[1] {
+                PhaseCRow::Retained(r) => r.result.as_ref().unwrap().decl.as_stmt().to_string(),
+                _ => panic!("expected Retained row"),
+            };
+            (shadowed_js, bstr_hc)
+        };
+
+        let cache = PhaseCAnalysesMemCache::new();
+        let (js1, hc1) = run_build(false, &cache);
+        assert!(
+            js1.contains(hc1.as_str()),
+            "build 1 must rewrite nested Bstr inside shadowed PureFactory to `{hc1}`: {js1}"
+        );
+
+        let (js2, hc2) = run_build(true, &cache);
+        assert_ne!(
+            hc1, hc2,
+            "adding lexically earlier Bstr must shift $hc_* ID"
+        );
+        assert!(
+            js2.contains(hc2.as_str()) && !js2.contains(hc1.as_str()),
+            "build 2 must NOT serve stale `{hc1}` from Pass 2 rewrite cache; expected `{hc2}`: {js2}"
+        );
     }
 }

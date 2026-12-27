@@ -44492,3 +44492,152 @@ fn keyed_inline_propset_wrapped_element_and_inlined_props_aggregate_memoize() {
         "inlined child <span> ObjLit must sink out of loop body block into the cache-miss path"
     );
 }
+
+#[test]
+fn forward_immutable_aggregate_preserves_cell_store_for_invoke_drop() {
+    use mires_jir_ssa::repr::{InvokeOp, Op};
+    use mires_object::index_vec::IndexVec;
+    use mires_object::jir::semantic::DirectItemRef;
+    use mires_object::jir::types::{FieldDescriptor, PinnedBoundary, StructMeta};
+    use std::num::NonZeroU64;
+
+    let mut interns = base_interns();
+    let align4 = NonZeroU64::new(4).expect("align 4");
+    let drop_fn_sym = interns.intern_str("drop_guard_glue");
+    let pair_ty = TypeId(950);
+    let pair_name = interns.intern_str("PairWithDrop");
+    let f0_name = interns.intern_str("a");
+    let f1_name = interns.intern_str("b");
+    interns.types.insert(TypeDescriptor {
+        id: pair_ty,
+        name: None,
+        kind: TypeKind::Adt {
+            def: synthetic_def(950),
+            args: Vec::new(),
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
+            kind: AdtKind::Struct {
+                name: pair_name,
+                fields: IndexVec::from(vec![
+                    FieldDescriptor {
+                        key: FieldKey::Name(f0_name),
+                        ty: U32,
+                        offset: 0,
+                    },
+                    FieldDescriptor {
+                        key: FieldKey::Name(f1_name),
+                        ty: U32,
+                        offset: 4,
+                    },
+                ]),
+                meta: StructMeta::default(),
+            },
+        },
+        layout: LayoutFacts::sized(8, align4),
+        js: JsFacts::plain(pair_ty),
+    });
+
+    let item_id = ItemId {
+        definition: synthetic_def(951),
+        instantiation: 0,
+    };
+    let drop_item_id = ItemId {
+        definition: synthetic_def(952),
+        instantiation: 0,
+    };
+    let mut b = FuncBuilder::new(
+        item_id,
+        Signature {
+            arguments: vec![U32, U32],
+            result: U32,
+            abi: AbiSignature {
+                parameters: 2,
+                ..AbiSignature::default()
+            },
+        },
+    );
+    let e = FuncBuilder::ENTRY;
+    let normal_bb = b.block();
+    let unwind_bb = b.block();
+    let a = b.param(U32, O);
+    let b_param = b.param(U32, O);
+
+    // Construct a readonly `Aggregate` pair, project its first field (so `facts.agg_fields` is
+    // non-empty and `sweep_dead_agg_ops` runs!), and also store a `PairWithDrop` into `cell`
+    // whose ONLY consumer is an unwinding `RTerm::Invoke(OpKind::Drop { root: Root::Cell(cell) })`.
+    let agg_ro = b.op(
+        e,
+        OpKind::Aggregate {
+            ty: pair_ty,
+            variant: 0,
+            active_field: None,
+            fields: vec![a, b_param],
+        },
+        pair_ty,
+        O,
+    );
+    let field0 = b.op(
+        e,
+        OpKind::Field {
+            base: agg_ro,
+            variant: None,
+            field: 0,
+        },
+        U32,
+        O,
+    );
+    let cell = b.cell(pair_ty, false, O);
+    b.effect(e, OpKind::CellAlloc(cell), O);
+    let agg_drop = b.op(
+        e,
+        OpKind::Aggregate {
+            ty: pair_ty,
+            variant: 0,
+            active_field: None,
+            fields: vec![a, b_param],
+        },
+        pair_ty,
+        O,
+    );
+    b.effect(e, OpKind::CellStore { cell, v: agg_drop }, O);
+    let drop_op = InvokeOp::try_from_op(Op {
+        result: None,
+        origin: O,
+        kind: OpKind::Drop {
+            root: Root::Cell(cell),
+            path: Vec::new(),
+            glue: DropGlue::Direct(DirectItemRef {
+                item: drop_item_id,
+                link_name: drop_fn_sym,
+            }),
+        },
+    })
+    .expect("Drop is a valid InvokeOp");
+    b.terminate(
+        e,
+        RTerm::Invoke {
+            op: Box::new(drop_op),
+            normal: BlockTarget::new(normal_bb, Vec::new()),
+            unwind: BlockTarget::new(unwind_bb, Vec::new()),
+        },
+    );
+    b.terminate(normal_bb, RTerm::Return(Some(field0)));
+    b.terminate(unwind_bb, RTerm::Throw(None));
+
+    let mut func = b.finish();
+    let heap = HeapPlan::default();
+    let committed_rcfree = BTreeSet::new();
+    let _changed =
+        scopes::forward_immutable_aggregate_fields(&mut func, &interns, &heap, &committed_rcfree);
+
+    // The `CellStore` feeding `Invoke(OpKind::Drop { root: Root::Cell(cell), glue: Direct(..) })`
+    // MUST NOT be swept!
+    let has_cell_store = func.blocks[e]
+        .plain_ops
+        .iter()
+        .any(|op| matches!(op.kind, OpKind::CellStore { cell: c, .. } if c == cell));
+    assert!(
+        has_cell_store,
+        "forward_immutable_aggregate_fields must preserve CellStore feeding an Invoke(Drop) on the cell"
+    );
+}

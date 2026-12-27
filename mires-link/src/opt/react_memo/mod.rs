@@ -379,6 +379,25 @@ impl<'a> ReactDigestState<'a> {
     }
 }
 
+fn hash_live_carrier_policies(
+    h: &mut mires_object::jir::hash::Hasher128,
+    funcs: &BTreeMap<JsName, Result<VerifiedFunc<PreAbi>, Decline>>,
+    live: &BTreeSet<JsName>,
+) {
+    use crate::link::thin_lto::stage2::post_o_cache::{hash_carrier_policy, hash_str_lp};
+    use mires_jir_ssa::repr::CarrierPolicy;
+
+    for name in live {
+        if let Some(Ok(vf)) = funcs.get(name) {
+            let policy = vf.carrier_policy();
+            if policy != CarrierPolicy::BASELINE {
+                hash_str_lp(h, name.as_str());
+                hash_carrier_policy(h, policy);
+            }
+        }
+    }
+}
+
 pub(crate) fn compute_live_table_meta_digest(
     table: &BTreeMap<JsName, LinkItem>,
     live: &BTreeSet<JsName>,
@@ -516,14 +535,20 @@ pub(crate) fn run_with_rcfree_cached(
                 (ram_cache, digest_state.as_mut(), shared_env_digests)
             {
                 let prog_eq = ds.program_react_equiv(live, table, funcs, Some(cache));
+                let witness_flags = [
+                    u8::from(crate::opt::witness::enabled()),
+                    u8::from(crate::opt::dynamic_witness::enabled()),
+                ];
                 let mut kh = Hasher128::new();
-                kh.write(b"mires.react.zero_copy.v1\0");
+                kh.write(b"mires.react.zero_copy.v2\0");
                 kh.write(&prog_eq.to_bytes());
                 kh.write(&items_d.to_bytes());
                 kh.write(&heap_d.to_bytes());
                 kh.write(&rcfree_d.to_bytes());
                 kh.write(&live_d.to_bytes());
                 kh.write(&meta_d.to_bytes());
+                kh.write(&witness_flags);
+                hash_live_carrier_policies(&mut kh, funcs, live);
                 let key = kh.finish();
                 if let Some(entry) = cache.get_react_zero_copy(key) {
                     let raw_ok = entry.touched_input_local_raw_hashes.iter().all(|(n, &lh)| {
@@ -829,13 +854,14 @@ pub(crate) fn run_with_rcfree_cached(
                 {
                     let prog_eq = ds.program_react_equiv(live, table, funcs, Some(cache));
                     let mut kh = Hasher128::new();
-                    kh.write(b"mires.react.keyed.v2\0");
+                    kh.write(b"mires.react.keyed.v3\0");
                     kh.write(&prog_eq.to_bytes());
                     kh.write(&items_d.to_bytes());
                     kh.write(&heap_d.to_bytes());
                     kh.write(&rcfree_d.to_bytes());
                     kh.write(&live_d.to_bytes());
                     kh.write(&meta_d.to_bytes());
+                    hash_live_carrier_policies(&mut kh, funcs, live);
                     let key = kh.finish();
                     if let Some(entry) = cache.get_react_keyed(key) {
                         let raw_ok = entry

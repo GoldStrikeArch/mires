@@ -627,10 +627,8 @@ fn apply_duplicate(
             if should_prefer_incoming_backing(existing, *existing_rank, &item, item_rank) {
                 let mut winner = item;
                 merge_summaries_fast(&mut winner, existing);
-                merge_metadata_fast(&mut winner, existing);
-                let winner_crate = std::mem::take(&mut winner.crate_name);
+                merge_metadata_fast(existing, &winner);
                 adopt_body(existing, winner);
-                existing.crate_name = winner_crate;
                 *existing_rank = item_rank;
             } else {
                 merge_summaries_fast(existing, &item);
@@ -664,13 +662,16 @@ fn apply_duplicate(
     }
 }
 
-/// Replaces the item's body with the duplicate's, and its printed text with it.
+/// Replaces the item's body, printed text, and emitting-crate provenance (`crate_name`,
+/// `debug_path`) with the winning duplicate's.
 ///
-/// An item's JavaScript and its JIR body are two spellings of one thing: taking one without the
-/// other would print a body the summary does not describe. What does **not** move is everything
-/// the *link step* decided about the name — linkage above all. Objects are read before rlibs and
-/// an rlib's items are demoted as they are read, so adopting a whole `LinkItem` from an rlib would
-/// quietly un-root the program's entry point.
+/// An item's JavaScript, JIR body, and crate provenance move together whenever a duplicate wins
+/// (`Merge`, `Available(Right)`, `Choose { keep: Right }`, or `declined_cleanup`) so duplicate
+/// merging stays strictly associative between `dedup_with_source_ranks` and
+/// `merge_leaf_with_rlib_base`. What does **not** move is everything the *link step* decided about
+/// the name — linkage above all. Objects are read before rlibs and an rlib's items are demoted as
+/// they are read, so adopting a whole `LinkItem` from an rlib would quietly un-root the program's
+/// entry point.
 fn adopt_body(existing: &mut LinkItem, winner: LinkItem) {
     existing.js = winner.js;
     existing.refs = winner.refs;
@@ -678,6 +679,8 @@ fn adopt_body(existing: &mut LinkItem, winner: LinkItem) {
     existing.zombies = winner.zombies;
     existing.synthesized = winner.synthesized;
     existing.jir = winner.jir;
+    existing.crate_name = winner.crate_name;
+    existing.debug_path = winner.debug_path;
     if existing.dts.is_none() {
         existing.dts = winner.dts;
     }
@@ -1055,5 +1058,250 @@ mod tests {
         assert!(entry.linkage.is_exported());
         assert_eq!(entry.crate_name, "dep");
         assert_eq!(entry.js, "/*dep*/");
+    }
+
+    fn mk_declined_item(
+        name: &str,
+        crate_name: &str,
+        debug_path: &str,
+        cleanup_zombie: bool,
+    ) -> LinkItem {
+        let js_name = JsName::new(name.to_owned());
+        let id = ItemId {
+            definition: DefinitionId {
+                crate_id: 7,
+                local_hash: 42,
+            },
+            instantiation: 42,
+        };
+        let summary = ItemSummary::synthetic_unavailable(
+            js_name.clone(),
+            Some(id),
+            crate::jir::decline::EncodeDecline::ThreadLocal,
+        );
+        let zombies = if cleanup_zombie {
+            vec![crate::item::Zombie {
+                loc: "src/lib.rs:1:1".to_owned(),
+                message: format!("{CLEANUP_LOWERING_REQUIRED} (encoding: None)"),
+            }]
+        } else {
+            Vec::new()
+        };
+        LinkItem {
+            name: js_name,
+            kind: ItemKind::Fn,
+            js: format!("/*declined:{crate_name}*/"),
+            refs: BTreeSet::new(),
+            zombies,
+            linkage: Linkage::internal(),
+            debug_path: debug_path.to_owned(),
+            crate_name: crate_name.to_owned(),
+            synthesized: None,
+            map: ItemMap::default(),
+            dts: None,
+            optimization: Default::default(),
+            allocator_provider: Default::default(),
+            jir: LinkJir::from_summary(summary),
+        }
+    }
+
+    fn mk_unwind_merge_item(
+        name: &str,
+        crate_name: &str,
+        debug_path: &str,
+        js: &str,
+        hash: u64,
+    ) -> LinkItem {
+        let mut item = mk_merge_item(name, crate_name, debug_path, js, hash);
+        if let Some(summary) = item.jir.summary_mut() {
+            if let crate::jir::summary::SummaryPayload::Available { class, .. } =
+                &mut summary.payload
+            {
+                class.insert(crate::jir::summary::ItemClass::UNWIND);
+            }
+        }
+        item
+    }
+
+    #[test]
+    fn crate_name_is_strictly_associative_between_full_dedup_and_rlib_base_merge() {
+        let assert_parity = |label: &str,
+                             leaf: LinkItem,
+                             rlib1: LinkItem,
+                             rlib2: LinkItem,
+                             expected_crate: &str| {
+            let name = leaf.name.clone();
+            let dcx_full = Sink::new();
+            let full = dedup_with_source_ranks(
+                &dcx_full,
+                vec![leaf.clone(), rlib1.clone(), rlib2.clone()],
+                &[0, 1, 2],
+                None,
+            );
+            assert_eq!(dcx_full.errors(), 0, "{label}: full dedup errors");
+
+            let dcx_base = Sink::new();
+            let rlib_base =
+                dedup_with_source_ranks_returning_ranks(&dcx_base, vec![rlib1, rlib2], &[1, 2]);
+            assert_eq!(dcx_base.errors(), 0, "{label}: rlib_base errors");
+            let merged = merge_leaf_with_rlib_base(&dcx_base, vec![leaf], &rlib_base, None);
+            assert_eq!(dcx_base.errors(), 0, "{label}: merge_leaf errors");
+
+            let f = &full[&name];
+            let m = &merged[&name];
+            assert_eq!(m.crate_name, f.crate_name, "{label}: crate_name diverged");
+            assert_eq!(
+                m.crate_name, expected_crate,
+                "{label}: unexpected winner crate"
+            );
+            assert_eq!(m.debug_path, f.debug_path, "{label}: debug_path diverged");
+            assert_eq!(m.js, f.js, "{label}: js diverged");
+            assert_eq!(m.linkage, f.linkage, "{label}: linkage diverged");
+            assert_eq!(m.zombies, f.zombies, "{label}: zombies diverged");
+        };
+
+        // 1. Exact live-reproduced 3-way `(leaf[B1, "app"], rlib1[B2, "dep"], rlib2[B2, "alloc"])`
+        //    where `Choose(Right)` picks B2 over B1 and `Merge` prefers defining crate `alloc`.
+        let mut leaf_exported = mk_merge_item(
+            "alloc$vec$grow$h01",
+            "app",
+            "alloc::vec::grow",
+            "/*leaf-B1*/",
+            200,
+        );
+        leaf_exported.linkage = Linkage::exported(JsName::new("alloc$vec$grow$h01".to_owned()));
+        assert_parity(
+            "choose-right-then-merge-defining",
+            leaf_exported,
+            mk_merge_item(
+                "alloc$vec$grow$h01",
+                "dep",
+                "alloc::vec::grow",
+                "/*dep-B2*/",
+                100,
+            ),
+            mk_merge_item(
+                "alloc$vec$grow$h01",
+                "alloc",
+                "vec::grow",
+                "/*alloc-B2*/",
+                100,
+            ),
+            "alloc",
+        );
+
+        // 2. `Choose(Left)` on `(leaf[B1], rlib1[B2])` followed by `Merge` with `rlib2[B1]`:
+        //    `rlib1 * rlib2` hits `Choose(Right)` -> must adopt `alloc` so `leaf * (rlib1 * rlib2)`
+        //    matches `(leaf * rlib1) * rlib2`.
+        assert_parity(
+            "choose-left-then-rlib-choose-right",
+            mk_merge_item(
+                "alloc$str$join$h02",
+                "app",
+                "alloc::str::join",
+                "/*app-B1*/",
+                100,
+            ),
+            mk_merge_item(
+                "alloc$str$join$h02",
+                "dep",
+                "alloc::str::join",
+                "/*dep-B2*/",
+                200,
+            ),
+            mk_merge_item(
+                "alloc$str$join$h02",
+                "alloc",
+                "str::join",
+                "/*alloc-B1*/",
+                100,
+            ),
+            "alloc",
+        );
+
+        // 3. `Choose(Right)` where `rlib1` is already the defining crate (`alloc`, rank 1) and
+        //    `rlib2` is a higher-rank non-defining crate (`dep`, rank 2).
+        assert_parity(
+            "choose-right-defining-rlib1-beats-rlib2",
+            mk_merge_item(
+                "alloc$box$new$h03",
+                "app",
+                "alloc::box::new",
+                "/*app-B1*/",
+                200,
+            ),
+            mk_merge_item(
+                "alloc$box$new$h03",
+                "alloc",
+                "box::new",
+                "/*alloc-B2*/",
+                100,
+            ),
+            mk_merge_item(
+                "alloc$box$new$h03",
+                "dep",
+                "alloc::box::new",
+                "/*dep-B2*/",
+                100,
+            ),
+            "alloc",
+        );
+
+        // 4. `Available(Right)` when leaf has no body and rlibs share body B2.
+        assert_parity(
+            "available-right-then-merge",
+            mk_declined_item("alloc$rc$clone$h04", "app", "alloc::rc::clone", false),
+            mk_merge_item(
+                "alloc$rc$clone$h04",
+                "dep",
+                "alloc::rc::clone",
+                "/*dep-B2*/",
+                100,
+            ),
+            mk_merge_item(
+                "alloc$rc$clone$h04",
+                "alloc",
+                "rc::clone",
+                "/*alloc-B2*/",
+                100,
+            ),
+            "alloc",
+        );
+
+        // 5. `declined_cleanup` beating a cleanup-free leaf body across two rlibs.
+        assert_parity(
+            "declined-cleanup-over-cleanup-free-leaf",
+            mk_merge_item(
+                "alloc$sync$drop$h05",
+                "app",
+                "alloc::sync::drop",
+                "/*app-nocleanup*/",
+                50,
+            ),
+            mk_declined_item("alloc$sync$drop$h05", "dep", "alloc::sync::drop", true),
+            mk_declined_item("alloc$sync$drop$h05", "alloc", "sync::drop", true),
+            "alloc",
+        );
+
+        // 6. `declined_cleanup` on rlib1 superseded by an unwind-capable body on rlib2.
+        assert_parity(
+            "declined-cleanup-superseded-by-unwind-body",
+            mk_merge_item(
+                "alloc$vec$drain$h06",
+                "app",
+                "alloc::vec::drain",
+                "/*app-nocleanup*/",
+                50,
+            ),
+            mk_declined_item("alloc$vec$drain$h06", "dep", "alloc::vec::drain", true),
+            mk_unwind_merge_item(
+                "alloc$vec$drain$h06",
+                "alloc",
+                "vec::drain",
+                "/*alloc-unwind*/",
+                90,
+            ),
+            "alloc",
+        );
     }
 }

@@ -762,8 +762,8 @@ pub struct Object {
     pub header: Header,
     interns_section: LazySection,
     interns_cache: OnceLock<Result<Interns, ObjectError>>,
-    /// The S3 blob table.
-    pub blobs: Vec<BlobEntry>,
+    /// Lazily decoded S3 blob table (always verified against S3 checksum before decoding).
+    blobs_cache: OnceLock<Result<Vec<BlobEntry>, ObjectError>>,
     /// The section table, for size reports.
     pub sections: Vec<SectionEntry>,
     bodies: LazySection,
@@ -777,11 +777,15 @@ impl Clone for Object {
             Some(decoded) => OnceLock::from(decoded.clone()),
             None => OnceLock::new(),
         };
+        let blobs_cache = match self.blobs_cache.get() {
+            Some(decoded) => OnceLock::from(decoded.clone()),
+            None => OnceLock::new(),
+        };
         Self {
             header: self.header.clone(),
             interns_section: self.interns_section.clone(),
             interns_cache,
-            blobs: self.blobs.clone(),
+            blobs_cache,
             sections: self.sections.clone(),
             bodies: self.bodies.clone(),
             origins: self.origins.clone(),
@@ -796,7 +800,7 @@ impl fmt::Debug for Object {
             .field("header", &self.header)
             .field("interns_decoded", &self.interns_cache.get().is_some())
             .field("interns_section_len", &self.interns_section.len())
-            .field("blobs", &self.blobs)
+            .field("blobs_decoded", &self.blobs_cache.get().is_some())
             .field("sections", &self.sections)
             .field("bodies_len", &self.bodies.len())
             .field("origins_len", &self.origins.len())
@@ -958,11 +962,6 @@ fn read_shared_impl(
 
     let records: Vec<ItemRecord> = codec::decode(&backing[s2_range], "summary index")?;
 
-    let s3 = &backing[s3_range.clone()];
-    let mut s3_cursor = Cursor { bytes: s3, at: 0 };
-    let blob_table_len = s3_cursor.u32()? as usize;
-    let blobs: Vec<BlobEntry> = codec::decode(s3_cursor.take(blob_table_len)?, "blob table")?;
-
     let make_section = |id: SectionId, sec_range: Range<usize>, checksum: Hash128| {
         LazySection::new(
             id,
@@ -975,19 +974,23 @@ fn read_shared_impl(
         )
     };
 
-    Ok(Some(RawObject {
-        object: Object {
-            header,
-            interns_section: make_section(SectionId::Interns, s1_range, s1_checksum),
-            interns_cache: OnceLock::new(),
-            blobs,
-            sections,
-            bodies: make_section(SectionId::Bodies, s3_range, s3_checksum),
-            origins: make_section(SectionId::Origins, s4_range, s4_checksum),
-            sources: make_section(SectionId::Sources, s5_range, s5_checksum),
-        },
-        records,
-    }))
+    let object = Object {
+        header,
+        interns_section: make_section(SectionId::Interns, s1_range, s1_checksum),
+        interns_cache: OnceLock::new(),
+        blobs_cache: OnceLock::new(),
+        sections,
+        bodies: make_section(SectionId::Bodies, s3_range, s3_checksum),
+        origins: make_section(SectionId::Origins, s4_range, s4_checksum),
+        sources: make_section(SectionId::Sources, s5_range, s5_checksum),
+    };
+    if !lazy {
+        // S3 checksum is already verified above; decode the blob table eagerly on non-lazy reads
+        // so malformed S3 blob headers fail immediately just like before.
+        object.blobs()?;
+    }
+
+    Ok(Some(RawObject { object, records }))
 }
 
 impl Object {
@@ -1002,6 +1005,23 @@ impl Object {
         self.origins.verify()?;
         self.sources.verify()?;
         Ok(())
+    }
+
+    /// Lazily decodes the S3 blob table after verifying the S3 (`Bodies`) section checksum.
+    pub fn blobs(&self) -> Result<&[BlobEntry], ObjectError> {
+        self.blobs_cache
+            .get_or_init(|| {
+                self.bodies.with_verified(|s3| {
+                    let mut s3_cursor = Cursor { bytes: s3, at: 0 };
+                    let blob_table_len = s3_cursor.u32()? as usize;
+                    Ok(codec::decode(
+                        s3_cursor.take(blob_table_len)?,
+                        "blob table",
+                    )?)
+                })
+            })
+            .as_deref()
+            .map_err(Clone::clone)
     }
 
     /// Lazily decompresses and decodes section S1 (`Interns`) on first access.
@@ -1435,7 +1455,11 @@ mod tests {
         let object = read(&bytes).unwrap().unwrap();
         assert_eq!(object.header, test_header("crate"));
         assert_eq!(object.records.len(), 4);
-        assert_eq!(object.blobs.len(), 2, "identical bodies share one blob");
+        assert_eq!(
+            object.blobs().unwrap().len(),
+            2,
+            "identical bodies share one blob"
+        );
 
         let names: Vec<&str> = object
             .records
@@ -1820,26 +1844,36 @@ mod tests {
             );
         }
 
-        // 2. Corrupting S3 succeeds on `read_shared_lazy`, lets S1/S4/S5 decode, and fails closed
-        //    on first access to S3 (`body()` or `verify_all_sections()`).
+        // 2. Corrupting S3 (either its leading blob-table header or its trailing body bytes)
+        //    never decodes unverified S3 bytes during `read_shared_lazy`, lets S1/S4/S5 decode,
+        //    and fails cleanly with an S3 checksum mismatch on first S3 access (`blobs()`,
+        //    `body()`, or `verify_all_sections()`).
         {
             let s3 = section_entry(SectionId::Bodies);
-            let mut corrupt = bytes.clone();
-            corrupt[s3.offset as usize + s3.len as usize - 1] ^= 0x55;
-            let len = corrupt.len();
-            let raw = read_shared_lazy(Arc::from(corrupt), 0..len)
-                .unwrap()
-                .unwrap();
-            assert!(raw.interns().is_ok());
-            assert!(raw.sources().is_ok());
-            assert!(raw.origins(&raw.records[0].summary).is_ok());
-            let err = raw.body(&raw.records[0].summary).unwrap_err();
-            assert!(
-                matches!(&err, ObjectError::Corrupt(msg) if msg.contains("S3 bodies")),
-                "{err}"
-            );
-            let err2 = raw.verify_all_sections().unwrap_err();
-            assert_eq!(err, err2);
+            for offset in [s3.offset as usize, s3.offset as usize + s3.len as usize - 1] {
+                let mut corrupt = bytes.clone();
+                corrupt[offset] ^= 0x55;
+                let len = corrupt.len();
+                let raw = read_shared_lazy(Arc::from(corrupt), 0..len)
+                    .unwrap()
+                    .unwrap();
+                assert!(raw.interns().is_ok());
+                assert!(raw.sources().is_ok());
+                assert!(raw.origins(&raw.records[0].summary).is_ok());
+                let err_blobs = raw.blobs().unwrap_err();
+                assert!(
+                    matches!(&err_blobs, ObjectError::Corrupt(msg) if msg.contains("S3 bodies")),
+                    "{err_blobs}"
+                );
+                let err = raw.body(&raw.records[0].summary).unwrap_err();
+                assert!(
+                    matches!(&err, ObjectError::Corrupt(msg) if msg.contains("S3 bodies")),
+                    "{err}"
+                );
+                assert_eq!(err_blobs, err);
+                let err2 = raw.verify_all_sections().unwrap_err();
+                assert_eq!(err, err2);
+            }
         }
 
         // 3. Corrupting S1, S4, or S5 succeeds on `read_shared_lazy` and fails closed on access.

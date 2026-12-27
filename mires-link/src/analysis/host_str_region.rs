@@ -3297,7 +3297,7 @@ fn compute_host_str_fn_env_digest(
     non_fn_digest: mires_object::jir::hash::Hash128,
 ) -> mires_object::jir::hash::Hash128 {
     let mut h = mires_object::jir::hash::Hasher128::new();
-    h.write(b"mires.host_str.fn_env.v1\0");
+    h.write(b"mires.host_str.fn_env.v2\0");
     h.write(&[u8::from(native_vec_enabled)]);
     h.write(&non_fn_digest.to_bytes());
     hash_item_index(&mut h, item_index);
@@ -3306,8 +3306,8 @@ fn compute_host_str_fn_env_digest(
     for name in repr_bodies.keys() {
         hash_str_lp(&mut h, name.as_str());
     }
-    // Hash per-item signature str-carrying bit + semantic for every table item consulted by
-    // `FuncScanCx` (`sig_carries_js_str`, `repr_body_requires_bytes`, `repr_body_str_adts`).
+    // Hash per-item signature str-carrying bit, full `fn_sig_key_of_item`, `BodySemantic`,
+    // `is_rc_from_box_str`, and repr-body metadata consulted by `FuncScanCx`.
     h.write(&(table.len() as u64).to_le_bytes());
     for (name, item) in table {
         let sig_str = item
@@ -3323,9 +3323,35 @@ fn compute_host_str_fn_env_digest(
                     })
             });
         let is_repr = repr_bodies.contains_key(name);
-        if sig_str || is_repr {
+        let is_rc_box_str = is_rc_from_box_str(item);
+        let semantic = item.jir.semantic();
+        if sig_str || is_repr || is_rc_box_str || semantic.is_some() {
             hash_str_lp(&mut h, name.as_str());
-            h.write(&[u8::from(sig_str), u8::from(is_repr)]);
+            h.write(&[
+                u8::from(sig_str),
+                u8::from(is_repr),
+                u8::from(is_rc_box_str),
+            ]);
+            match semantic {
+                None => h.write(&[0]),
+                Some(sem) => {
+                    h.write(&[1]);
+                    crate::link::thin_lto::stage2::post_o_cache::hash_body_semantic(&mut h, sem);
+                }
+            }
+            if sig_str {
+                match fn_sig_key_of_item(item) {
+                    None => h.write(&[0]),
+                    Some((inputs, output)) => {
+                        h.write(&[1]);
+                        h.write(&(inputs.len() as u64).to_le_bytes());
+                        for t in inputs {
+                            h.write(&t.0.to_le_bytes());
+                        }
+                        h.write(&output.0.to_le_bytes());
+                    }
+                }
+            }
             if is_repr {
                 h.write(&[u8::from(repr_body_requires_bytes(item))]);
                 for ty in repr_body_str_adts(item) {
@@ -6180,5 +6206,210 @@ mod tests {
             compute_host_str_region_cached(mk_input(), Some(&ram_cache), Some(&digests));
         assert_eq!(format!("{cached_cold:?}"), format!("{indirect_region:?}"));
         assert_eq!(format!("{cached_warm:?}"), format!("{indirect_region:?}"));
+    }
+
+    #[test]
+    fn host_str_fn_env_digest_tracks_sig_key_semantic_and_rc_from_box_str() {
+        use std::num::NonZeroU64;
+
+        let mut interns = Interns::default();
+        let align1 = NonZeroU64::new(1).expect("align 1");
+        let align4 = NonZeroU64::new(4).expect("align 4");
+        let align8 = NonZeroU64::new(8).expect("align 8");
+        let t_unit = TypeId(900);
+        let t_u32 = TypeId(901);
+        let t_str = TypeId(902);
+        let t_ref_str = TypeId(903);
+        let t_mut_ptr_str = TypeId(906);
+        let t_box_str = TypeId(904);
+        let t_box_u32 = TypeId(905);
+        for d in [
+            TypeDescriptor {
+                id: t_unit,
+                name: None,
+                kind: TypeKind::Tuple(Vec::new()),
+                layout: LayoutFacts::sized(0, align1),
+                js: JsFacts::plain(t_unit),
+            },
+            TypeDescriptor {
+                id: t_u32,
+                name: None,
+                kind: TypeKind::Integer {
+                    signed: false,
+                    width: IntWidth::W32,
+                },
+                layout: LayoutFacts::sized(4, align4),
+                js: JsFacts::plain(t_u32),
+            },
+            TypeDescriptor {
+                id: t_str,
+                name: None,
+                kind: TypeKind::Str,
+                layout: LayoutFacts::unsized_layout(0, align1),
+                js: JsFacts::plain(t_str),
+            },
+            TypeDescriptor {
+                id: t_ref_str,
+                name: None,
+                kind: TypeKind::Reference {
+                    pointee: t_str,
+                    mutable: false,
+                },
+                layout: LayoutFacts::sized(8, align8),
+                js: JsFacts {
+                    shape: mires_object::jir::types::JsShape::Pointer(
+                        mires_object::jir::types::PointerForm::FatSlice,
+                    ),
+                    ..JsFacts::plain(t_ref_str)
+                },
+            },
+            TypeDescriptor {
+                id: t_mut_ptr_str,
+                name: None,
+                kind: TypeKind::RawPointer {
+                    pointee: t_str,
+                    mutable: true,
+                },
+                layout: LayoutFacts::sized(8, align8),
+                js: JsFacts {
+                    shape: mires_object::jir::types::JsShape::Pointer(
+                        mires_object::jir::types::PointerForm::FatSlice,
+                    ),
+                    ..JsFacts::plain(t_mut_ptr_str)
+                },
+            },
+            TypeDescriptor {
+                id: t_box_str,
+                name: None,
+                kind: TypeKind::Adt {
+                    def: DefinitionId {
+                        crate_id: 2,
+                        local_hash: 910,
+                    },
+                    args: vec![t_str],
+                    abi: mires_object::jir::types::NominalAbi::Rust,
+                    boundary: mires_object::jir::types::PinnedBoundary::None,
+                    kind: AdtKind::Struct {
+                        name: interns.intern_str("Box"),
+                        fields: IndexVec::new(),
+                        meta: mires_object::jir::types::StructMeta::default(),
+                    },
+                },
+                layout: LayoutFacts::sized(8, align8),
+                js: JsFacts {
+                    shape: mires_object::jir::types::JsShape::Pointer(
+                        mires_object::jir::types::PointerForm::FatSlice,
+                    ),
+                    ..JsFacts::plain(t_mut_ptr_str)
+                },
+            },
+            TypeDescriptor {
+                id: t_box_u32,
+                name: None,
+                kind: TypeKind::Adt {
+                    def: DefinitionId {
+                        crate_id: 2,
+                        local_hash: 911,
+                    },
+                    args: vec![t_u32],
+                    abi: mires_object::jir::types::NominalAbi::Rust,
+                    boundary: mires_object::jir::types::PinnedBoundary::None,
+                    kind: AdtKind::Struct {
+                        name: interns.intern_str("Box"),
+                        fields: IndexVec::new(),
+                        meta: mires_object::jir::types::StructMeta::default(),
+                    },
+                },
+                layout: LayoutFacts::sized(4, align4),
+                js: JsFacts::plain(t_box_u32),
+            },
+        ] {
+            interns.types.insert(d);
+        }
+        let shared = Arc::new(interns);
+        let id = ItemId {
+            definition: DefinitionId {
+                crate_id: 1,
+                local_hash: 920,
+            },
+            instantiation: 0,
+        };
+        let mk_item_sem = |args: Vec<TypeId>, semantic: BodySemantic| {
+            let sig = Signature {
+                abi: AbiSignature {
+                    parameters: args.len() as u16,
+                    ..AbiSignature::default()
+                },
+                arguments: args,
+                result: t_unit,
+            };
+            let mut it = mk_test_str_link_item("target_fn", id, sig.clone(), &shared, false);
+            let body = Body::Function(FnBody {
+                item: id,
+                locals: IndexVec::new(),
+                blocks: IndexVec::new(),
+                semantic,
+                signature: sig,
+            });
+            let summary = ItemSummary::synthetic_available(JsName::from("target_fn"), Some(id));
+            it.jir = crate::item::LinkJir::from_decoded(
+                summary,
+                body,
+                crate::jir::origin::OriginTable::empty(mires_object::jir::interns::StrId(0)),
+                Arc::clone(&shared),
+            );
+            it
+        };
+        let env_for = |item: LinkItem| {
+            let table = BTreeMap::from([(item.name.clone(), item)]);
+            let str_caches = build_str_type_caches(&table);
+            compute_host_str_fn_env_digest(
+                &table,
+                &str_caches,
+                &BTreeMap::new(),
+                &ItemIndex::new(),
+                &DropGlueIndex::new(),
+                true,
+                mires_object::jir::hash::Hash128::of(b"non_fn"),
+            )
+        };
+
+        // 1. Changing `fn(&str)` -> `fn(&str, u32)` changes `fn_sig_key_of_item`.
+        let d_1arg = env_for(mk_item_sem(vec![t_ref_str], BodySemantic::Ordinary));
+        let d_2arg = env_for(mk_item_sem(vec![t_ref_str, t_u32], BodySemantic::Ordinary));
+        assert_ne!(
+            d_1arg, d_2arg,
+            "fn(&str) vs fn(&str, u32) must produce distinct host_str fn_env digests"
+        );
+
+        // 2. Changing `BodySemantic` (`Ordinary` -> `JsExportOut`) changes the digest.
+        let d_export_out = env_for(mk_item_sem(vec![t_ref_str], BodySemantic::JsExportOut));
+        assert_ne!(
+            d_1arg, d_export_out,
+            "BodySemantic::Ordinary vs JsExportOut must produce distinct host_str fn_env digests"
+        );
+        // Also verify `BodySemantic` changes digest even when signature carries no `&str`.
+        let d_u32_ord = env_for(mk_item_sem(vec![t_u32], BodySemantic::Ordinary));
+        let d_u32_export_out = env_for(mk_item_sem(vec![t_u32], BodySemantic::JsExportOut));
+        assert_ne!(
+            d_u32_ord, d_u32_export_out,
+            "BodySemantic change on non-str-sig item must still alter host_str fn_env digest"
+        );
+
+        // 3. Flipping `is_rc_from_box_str` changes the digest.
+        let item_rc_str = mk_item_sem(
+            vec![t_box_str],
+            BodySemantic::Standard(StandardOperation::RcFromBox),
+        );
+        let item_rc_u32 = mk_item_sem(
+            vec![t_box_u32],
+            BodySemantic::Standard(StandardOperation::RcFromBox),
+        );
+        let item_ord_box_str = mk_item_sem(vec![t_box_str], BodySemantic::Ordinary);
+        assert!(is_rc_from_box_str(&item_rc_str));
+        assert!(!is_rc_from_box_str(&item_rc_u32));
+        assert!(!is_rc_from_box_str(&item_ord_box_str));
+        assert_ne!(env_for(item_rc_str.clone()), env_for(item_rc_u32));
+        assert_ne!(env_for(item_rc_str), env_for(item_ord_box_str));
     }
 }

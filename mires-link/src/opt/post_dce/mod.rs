@@ -747,6 +747,7 @@ fn optimize_whole_program_post_dce_inner(
                                         && funcs.get(name).is_some_and(|r| {
                                             r.as_ref().is_ok_and(|vf| {
                                                 !snapshot.stripped_loc_items.contains(&vf.item)
+                                                    && !snapshot.f64_fmt_items.contains(&vf.item)
                                             })
                                         })
                                 });
@@ -839,6 +840,9 @@ fn optimize_whole_program_post_dce_inner(
                                                 .flags
                                                 .has(scan::PostDceScanFlags::TW_SIG_USES_TW)
                                             || scan.tw_dce_would_change == Some(true)
+                                            || scan
+                                                .flags
+                                                .has(scan::PostDceScanFlags::IS_F64_DISPLAY_SIG)
                                             || scan
                                                 .direct_callee_items
                                                 .iter()
@@ -986,6 +990,15 @@ fn optimize_whole_program_post_dce_inner(
     );
     mutated_funcs.extend(f64_mutated.iter().cloned());
     non_callsite_mutated_or_eligible.extend(f64_mutated);
+    if !f64_fmt_items.is_empty() {
+        for (name, res) in funcs.iter() {
+            if let Ok(vf) = res {
+                if f64_fmt_items.contains(&vf.item) {
+                    non_callsite_mutated_or_eligible.insert(name.clone());
+                }
+            }
+        }
+    }
 
     if complete {
         let mut cp_mutated: BTreeSet<JsName> = BTreeSet::new();
@@ -1088,5 +1101,371 @@ pub(crate) fn apply_post_dce_to_retry_map(
                 *vf = verified;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod snapshot_delta_tests {
+    use super::*;
+    use crate::item::{ItemMap, LinkJir, Linkage};
+    use crate::jir::origin::{CallerLocation, OriginId, OriginTable};
+    use crate::lower::js::host::ItemEntry;
+    use mires_jir_ssa::repr::{FuncBuilder, OpKind, PreAbi, RCallee, RTerm};
+    use mires_object::index_vec::IndexVec;
+    use mires_object::item::ItemKind;
+    use mires_object::jir::interns::Interns;
+    use mires_object::jir::semantic::{
+        AbiSignature, Body, BodySemantic, CallSemantic, ConstTree, DefinitionId, FnBody, ItemId,
+        Signature,
+    };
+    use mires_object::jir::summary::ItemSummary;
+    use mires_object::jir::types::{
+        AdtKind, FieldDescriptor, FieldKey, FloatWidth, IntWidth, JsFacts, LayoutFacts, NominalAbi,
+        PinnedBoundary, PointerForm, StructMeta, TypeDescriptor, TypeId, TypeKind,
+    };
+    use std::num::NonZeroU64;
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "end-to-end PostDceSnapshot delta fast-path regression test for f64 Display::fmt body edits"
+    )]
+    fn post_dce_snapshot_delta_rejects_f64_display_fmt_body_edits() {
+        let mut interns = Interns::default();
+        let align1 = NonZeroU64::new(1).expect("align 1");
+        let align4 = NonZeroU64::new(4).expect("align 4");
+        let align8 = NonZeroU64::new(8).expect("align 8");
+        let t_unit = TypeId(10);
+        let t_f64 = TypeId(11);
+        let t_ref_f64 = TypeId(12);
+        let t_u32 = TypeId(13);
+        let t_fmt = TypeId(14);
+        let t_mut_fmt = TypeId(15);
+
+        let s_formatter = interns.intern_str("Formatter");
+        let s_options = interns.intern_str("options");
+        let s_buf = interns.intern_str("buf");
+        let pad_name = "core$fmt$mires_pad_float$h0123456789abcdef";
+        let s_pad = interns.intern_str(pad_name);
+        let s_f64_fmt = interns.intern_str("core_f64_display_fmt");
+
+        for d in [
+            TypeDescriptor {
+                id: t_unit,
+                name: None,
+                kind: TypeKind::Tuple(Vec::new()),
+                layout: LayoutFacts::sized(0, align1),
+                js: JsFacts::plain(t_unit),
+            },
+            TypeDescriptor {
+                id: t_f64,
+                name: None,
+                kind: TypeKind::Float(FloatWidth::F64),
+                layout: LayoutFacts::sized(8, align8),
+                js: JsFacts::plain(t_f64),
+            },
+            TypeDescriptor {
+                id: t_ref_f64,
+                name: None,
+                kind: TypeKind::Reference {
+                    pointee: t_f64,
+                    mutable: false,
+                },
+                layout: LayoutFacts::sized(4, align4),
+                js: JsFacts {
+                    shape: mires_object::jir::types::JsShape::Pointer(PointerForm::Thin),
+                    ..JsFacts::plain(t_ref_f64)
+                },
+            },
+            TypeDescriptor {
+                id: t_u32,
+                name: None,
+                kind: TypeKind::Integer {
+                    signed: false,
+                    width: IntWidth::W32,
+                },
+                layout: LayoutFacts::sized(4, align4),
+                js: JsFacts::plain(t_u32),
+            },
+            TypeDescriptor {
+                id: t_fmt,
+                name: None,
+                kind: TypeKind::Adt {
+                    def: DefinitionId {
+                        crate_id: 2,
+                        local_hash: 100,
+                    },
+                    args: Vec::new(),
+                    abi: NominalAbi::Rust,
+                    boundary: PinnedBoundary::None,
+                    kind: AdtKind::Struct {
+                        name: s_formatter,
+                        fields: IndexVec::from(vec![
+                            FieldDescriptor {
+                                key: FieldKey::Name(s_options),
+                                ty: t_u32,
+                                offset: 0,
+                            },
+                            FieldDescriptor {
+                                key: FieldKey::Name(s_buf),
+                                ty: t_u32,
+                                offset: 4,
+                            },
+                        ]),
+                        meta: StructMeta::default(),
+                    },
+                },
+                layout: LayoutFacts::sized(8, align4),
+                js: JsFacts::plain(t_fmt),
+            },
+            TypeDescriptor {
+                id: t_mut_fmt,
+                name: None,
+                kind: TypeKind::Reference {
+                    pointee: t_fmt,
+                    mutable: true,
+                },
+                layout: LayoutFacts::sized(4, align4),
+                js: JsFacts {
+                    shape: mires_object::jir::types::JsShape::Pointer(PointerForm::Thin),
+                    ..JsFacts::plain(t_mut_fmt)
+                },
+            },
+        ] {
+            interns.types.insert(d);
+        }
+        let shared = Arc::new(interns);
+
+        let pad_id = ItemId {
+            definition: DefinitionId {
+                crate_id: 2,
+                local_hash: 1,
+            },
+            instantiation: 0,
+        };
+        let fmt_id = ItemId {
+            definition: DefinitionId {
+                crate_id: 2,
+                local_hash: 2,
+            },
+            instantiation: 0,
+        };
+        let fmt_sig = Signature {
+            arguments: vec![t_ref_f64, t_mut_fmt],
+            result: t_unit,
+            abi: AbiSignature {
+                parameters: 2,
+                ..AbiSignature::default()
+            },
+        };
+        let build_fmt_vf = |arg3_bits: u128| {
+            let mut b = FuncBuilder::new(fmt_id, fmt_sig.clone());
+            let x = b.param(t_ref_f64, OriginId(0));
+            let f = b.param(t_mut_fmt, OriginId(0));
+            let c0 = b.op(
+                FuncBuilder::ENTRY,
+                OpKind::Const(ConstTree::Scalar {
+                    bits: 0,
+                    width: IntWidth::W32,
+                }),
+                t_u32,
+                OriginId(0),
+            );
+            let c3 = b.op(
+                FuncBuilder::ENTRY,
+                OpKind::Const(ConstTree::Scalar {
+                    bits: arg3_bits,
+                    width: IntWidth::W32,
+                }),
+                t_u32,
+                OriginId(0),
+            );
+            let c4 = b.op(
+                FuncBuilder::ENTRY,
+                OpKind::Const(ConstTree::Scalar {
+                    bits: 0,
+                    width: IntWidth::W32,
+                }),
+                t_u32,
+                OriginId(0),
+            );
+            b.effect(
+                FuncBuilder::ENTRY,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: pad_id,
+                        link_name: s_pad,
+                    },
+                    args: vec![x, f, c0, c3, c4],
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Ordinary,
+                },
+                OriginId(0),
+            );
+            b.terminate(FuncBuilder::ENTRY, RTerm::Return(None));
+            b.finish()
+                .into_verified::<PreAbi>(&shared.types)
+                .expect("fmt_vf verifies")
+                .into_abi_rewritten_unchanged()
+        };
+
+        let fmt_name = JsName::new("core_f64_display_fmt".to_owned());
+        let mut fmt_item = LinkItem {
+            name: fmt_name.clone(),
+            kind: ItemKind::Fn,
+            js: String::new(),
+            refs: BTreeSet::from([JsName::new(pad_name.to_owned())]),
+            zombies: Vec::new(),
+            linkage: Linkage::exported(fmt_name.clone()),
+            debug_path: "core::fmt::float::<impl Display for f64>::fmt".to_owned(),
+            crate_name: "core".to_owned(),
+            map: ItemMap::default(),
+            dts: None,
+            optimization: Default::default(),
+            allocator_provider: Default::default(),
+            synthesized: None,
+            jir: LinkJir::default(),
+        };
+        let fmt_body = Body::Function(FnBody {
+            item: fmt_id,
+            locals: mires_object::index_vec::IndexVec::new(),
+            blocks: mires_object::index_vec::IndexVec::new(),
+            semantic: BodySemantic::Ordinary,
+            signature: fmt_sig.clone(),
+        });
+        let fmt_summary = ItemSummary::synthetic_available(fmt_name.clone(), Some(fmt_id));
+        fmt_item.jir = LinkJir::from_decoded(
+            fmt_summary,
+            fmt_body,
+            OriginTable::empty(s_f64_fmt),
+            Arc::clone(&shared),
+        );
+
+        let table = BTreeMap::from([(fmt_name.clone(), fmt_item)]);
+        let live = BTreeSet::from([fmt_name.clone()]);
+        let mut items = ItemIndex::new();
+        items.insert(
+            pad_id,
+            ItemEntry {
+                name: pad_name.to_owned(),
+                params: Some(5),
+                result: Some(t_unit),
+                arguments: vec![t_ref_f64, t_mut_fmt, t_u32, t_u32, t_u32],
+                caller_location: false,
+                caller_location_def: None,
+                is_core: true,
+                is_zst_closure_receiver: false,
+                standard: None,
+            },
+        );
+        items.insert(
+            fmt_id,
+            ItemEntry {
+                name: fmt_name.as_str().to_owned(),
+                params: Some(2),
+                result: Some(t_unit),
+                arguments: vec![t_ref_f64, t_mut_fmt],
+                caller_location: false,
+                caller_location_def: None,
+                is_core: true,
+                is_zst_closure_receiver: false,
+                standard: None,
+            },
+        );
+        let repr = ReprOutcome::default();
+        let str_region = InstalledStrRegion::UniformBytes;
+        let opts = Opts::default();
+        let cache = PhaseCAnalysesMemCache::new();
+        let can_use = |_: &JsName| true;
+
+        // Pass 1: verified `<f64 as Display>::fmt` body (`arg3 == 1`) populates snapshot with
+        // `fmt_id` in `snapshot.f64_fmt_items`.
+        let mut funcs1 = BTreeMap::from([(fmt_name.clone(), Ok(build_fmt_vf(1)))]);
+        let d1 = Hash128::of(b"f64_fmt_v1");
+        let _ = optimize_whole_program_post_dce_inner(
+            &mut funcs1,
+            PostDceInput {
+                table: &table,
+                live: &live,
+                items: &items,
+                repr: &repr,
+                str_region: &str_region,
+                opts: &opts,
+                can_use_native_string: &can_use,
+            },
+            Some((&|_| Some(d1), &|_| Some(d1), &cache)),
+        );
+        let env_digest = compute_post_dce_env_digest(
+            &funcs1,
+            &PostDceInput {
+                table: &table,
+                live: &live,
+                items: &items,
+                repr: &repr,
+                str_region: &str_region,
+                opts: &opts,
+                can_use_native_string: &can_use,
+            },
+            true,
+        );
+        let snap1 = cache
+            .get_post_dce_snapshot(env_digest)
+            .expect("snapshot populated on pass 1");
+        assert!(
+            snap1.f64_fmt_items.contains(&fmt_id),
+            "pass 1 must record verified f64 Display::fmt item"
+        );
+
+        // Pass 2: edit ONLY `core_f64_display_fmt`'s constant arg `1 -> 2` (so `scan_content_hash`
+        // stays identical, but `is_verified_f64_display_fmt_body` flips `true -> false`).
+        // The delta fast-path MUST reject and recompute the snapshot with empty `f64_fmt_items`!
+        let mut funcs2 = BTreeMap::from([(fmt_name.clone(), Ok(build_fmt_vf(2)))]);
+        let d2 = Hash128::of(b"f64_fmt_v2");
+        let _ = optimize_whole_program_post_dce_inner(
+            &mut funcs2,
+            PostDceInput {
+                table: &table,
+                live: &live,
+                items: &items,
+                repr: &repr,
+                str_region: &str_region,
+                opts: &opts,
+                can_use_native_string: &can_use,
+            },
+            Some((&|_| Some(d2), &|_| Some(d2), &cache)),
+        );
+        let snap2 = cache
+            .get_post_dce_snapshot(env_digest)
+            .expect("snapshot updated on pass 2");
+        assert!(
+            !snap2.f64_fmt_items.contains(&fmt_id),
+            "delta fast-path must reject body edit to f64 Display::fmt (`true -> false`)"
+        );
+
+        // Pass 3 (reverse direction): edit `2 -> 1` so `is_verified_f64_display_fmt_body` flips
+        // `false -> true` while `IS_F64_DISPLAY_SIG` was already set. Delta fast-path MUST reject
+        // and recompute the snapshot with `fmt_id` back in `f64_fmt_items`!
+        let mut funcs3 = BTreeMap::from([(fmt_name, Ok(build_fmt_vf(1)))]);
+        let d3 = Hash128::of(b"f64_fmt_v3");
+        let _ = optimize_whole_program_post_dce_inner(
+            &mut funcs3,
+            PostDceInput {
+                table: &table,
+                live: &live,
+                items: &items,
+                repr: &repr,
+                str_region: &str_region,
+                opts: &opts,
+                can_use_native_string: &can_use,
+            },
+            Some((&|_| Some(d3), &|_| Some(d3), &cache)),
+        );
+        let snap3 = cache
+            .get_post_dce_snapshot(env_digest)
+            .expect("snapshot updated on pass 3");
+        assert!(
+            snap3.f64_fmt_items.contains(&fmt_id),
+            "delta fast-path must reject body edit to IS_F64_DISPLAY_SIG fn (`false -> true`)"
+        );
     }
 }

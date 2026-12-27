@@ -17,6 +17,7 @@ use crate::link::partition::cache::{
     exe_fingerprint, ContentKey, PartitionCache, StrProvProgramKey, StrProvWitnessKey,
 };
 use crate::link::partition::{self, PartitionId};
+use crate::opt::pass_config::PassConfig;
 use crate::opts::Opts;
 use crate::plan::enum_repr::EnumReprPlan;
 
@@ -465,17 +466,28 @@ pub(super) struct Stage1StrProvMissInput<'a> {
 
 const MAX_INCREMENTAL_STRPROV_CHANGED_ITEMS: usize = 64;
 
-fn compute_strprov_snapshot_ctx_key(
+pub(super) fn compute_strprov_snapshot_ctx_key(
     opts: &Opts,
     core_and_alloc_ids: &BTreeSet<u64>,
     has_type_id: bool,
     hook_install_reachable: bool,
 ) -> StrProvSnapshotCtxKey {
     let mut hasher = Hasher128::new();
-    hasher.write(b"mires.daemon.strprov_snapshot_ctx.v1\0");
+    hasher.write(b"mires.daemon.strprov_snapshot_ctx.v2\0");
     hasher.write(&exe_fingerprint().to_bytes());
+    let passes = PassConfig::from_opts(opts);
+    let opt_tuple = (opts.optimizer(), opts.profile());
+    let opt_bytes = postcard::to_allocvec(&opt_tuple)
+        .expect("postcard serialization of strprov optimizer opts is infallible");
+    hasher.write(&(opt_bytes.len() as u64).to_le_bytes());
+    hasher.write(&opt_bytes);
+    passes.hash_env_into(&mut hasher);
     hasher.write(&[
         u8::from(opts.is_optimized()),
+        u8::from(passes.is_optimized()),
+        u8::from(passes.ast_dce()),
+        u8::from(passes.bstr_opt()),
+        u8::from(passes.enum_repr()),
         u8::from(has_type_id),
         u8::from(hook_install_reachable),
     ]);

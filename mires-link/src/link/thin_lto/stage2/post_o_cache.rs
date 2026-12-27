@@ -646,11 +646,13 @@ pub(crate) struct CachedPruneDropsResult {
 }
 
 /// Cached whole-program outcome of `opt::dead_static_once::run` keyed by environment + exact/equiv
-/// digests and validated fail-closed against `local_raw_id` of every modified function.
+/// digests and validated fail-closed against `local_raw_id` and post-rewrite output-to-interns
+/// binding of every modified function.
 #[derive(Clone, Debug)]
 pub(crate) struct CachedDeadStaticOnceResult {
     pub(crate) modified_funcs: BTreeMap<JsName, Arc<VerifiedFunc<PreAbi>>>,
     pub(crate) touched_input_local_raw_hashes: BTreeMap<JsName, Hash128>,
+    pub(crate) touched_output_binding_hashes: BTreeMap<JsName, Hash128>,
 }
 
 /// Cached rewritten function paired with optional updated `Interns` and final `item.refs` set.
@@ -1830,14 +1832,26 @@ impl PostOB1MemCache {
         env_digest: Hash128,
         cur_exact: &BTreeMap<JsName, Hash128>,
         mut local_raw_for_fn: impl FnMut(&JsName) -> Option<Hash128>,
+        mut output_binding_for_fn: impl FnMut(&JsName, &Func) -> Option<Hash128>,
         compute_equiv_dso: impl FnMut(&JsName) -> Option<Hash128>,
     ) -> Option<CachedDeadStaticOnceResult> {
         self.dead_static_once
             .probe_validated(env_digest, cur_exact, compute_equiv_dso, |entry| {
-                entry
-                    .touched_input_local_raw_hashes
-                    .iter()
-                    .all(|(name, &hash)| local_raw_for_fn(name) == Some(hash))
+                entry.touched_input_local_raw_hashes.len() == entry.modified_funcs.len()
+                    && entry.touched_output_binding_hashes.len() == entry.modified_funcs.len()
+                    && entry.modified_funcs.iter().all(|(name, vf)| {
+                        let Some(&expected_local_raw) =
+                            entry.touched_input_local_raw_hashes.get(name)
+                        else {
+                            return false;
+                        };
+                        let Some(&expected_binding) = entry.touched_output_binding_hashes.get(name)
+                        else {
+                            return false;
+                        };
+                        local_raw_for_fn(name) == Some(expected_local_raw)
+                            && output_binding_for_fn(name, vf.as_func()) == Some(expected_binding)
+                    })
             })
     }
 
@@ -1853,7 +1867,8 @@ impl PostOB1MemCache {
                 .modified_funcs
                 .values()
                 .map(|vf| estimate_func_bytes(vf.as_func()))
-                .sum::<usize>();
+                .sum::<usize>()
+            + value.touched_output_binding_hashes.len().saturating_mul(32);
         self.dead_static_once
             .insert(env_digest, fn_exact, Some(fn_equiv), value, weight);
     }
@@ -5194,11 +5209,25 @@ impl StageFnDigests {
             }
         }
         if !erasable_work.is_empty() {
-            let mut misses: Vec<(&JsName, Hash128, Hash128)> = Vec::new();
+            let mut misses: Vec<(&JsName, Hash128, Hash128, Option<Hash128>)> = Vec::new();
             if let Some(cache) = ram_cache {
-                let probe_keys: Vec<Hash128> = erasable_work.iter().map(|&(_, ex, _)| ex).collect();
+                let keyed_work: Vec<(&JsName, Hash128, Hash128, Option<Hash128>)> = erasable_work
+                    .into_iter()
+                    .map(|(name, ex, tt)| {
+                        let cache_key = table
+                            .get(name)
+                            .and_then(|item| item.jir.interns())
+                            .zip(funcs.get(name).and_then(|r| r.as_ref().ok()))
+                            .map(|(ins, f)| non_react_equiv_cache_key(ex, f.borrow(), ins, table));
+                        (name, ex, tt, cache_key)
+                    })
+                    .collect();
+                let probe_keys: Vec<Hash128> =
+                    keyed_work.iter().filter_map(|&(_, _, _, k)| k).collect();
                 let hits = cache.get_fn_equiv_batch(&probe_keys);
-                for (entry, hit) in erasable_work.into_iter().zip(hits) {
+                let mut hit_iter = hits.into_iter();
+                for entry in keyed_work {
+                    let hit = entry.3.and_then(|_| hit_iter.next().flatten());
                     if let Some(eq_h) = hit {
                         map.insert(entry.0.clone(), eq_h);
                     } else {
@@ -5206,37 +5235,43 @@ impl StageFnDigests {
                     }
                 }
             } else {
-                misses = erasable_work;
+                misses = erasable_work
+                    .into_iter()
+                    .map(|(name, ex, tt)| (name, ex, tt, None))
+                    .collect();
             }
             if !misses.is_empty() {
-                let compute_one = |&(name, ex, tt): &(&JsName, Hash128, Hash128)| {
-                    let (Some(item), Some(Ok(f))) = (table.get(name), funcs.get(name)) else {
-                        return (name.clone(), ex, exact_as_non_react_equiv(ex), false);
+                let compute_one =
+                    |&(name, ex, tt, cache_key): &(&JsName, Hash128, Hash128, Option<Hash128>)| {
+                        let (Some(item), Some(Ok(f))) = (table.get(name), funcs.get(name)) else {
+                            return (name.clone(), cache_key, exact_as_non_react_equiv(ex), false);
+                        };
+                        let Some(interns) = item.jir.interns() else {
+                            return (name.clone(), cache_key, exact_as_non_react_equiv(ex), false);
+                        };
+                        let eq = compute_non_react_equiv_hash_with_table(
+                            name,
+                            item,
+                            f.borrow(),
+                            interns,
+                            tt,
+                            Some(table),
+                        );
+                        (name.clone(), cache_key, eq, true)
                     };
-                    let Some(interns) = item.jir.interns() else {
-                        return (name.clone(), ex, exact_as_non_react_equiv(ex), false);
-                    };
-                    let eq = compute_non_react_equiv_hash_with_table(
-                        name,
-                        item,
-                        f.borrow(),
-                        interns,
-                        tt,
-                        Some(table),
-                    );
-                    (name.clone(), ex, eq, true)
-                };
-                let computed: Vec<(JsName, Hash128, Hash128, bool)> =
+                let computed: Vec<(JsName, Option<Hash128>, Hash128, bool)> =
                     if misses.len() > 16 && crate::par::num_threads() > 1 {
                         crate::par::map(&misses, compute_one)
                     } else {
                         misses.iter().map(compute_one).collect()
                     };
                 let mut to_cache: Vec<(Hash128, Hash128)> = Vec::new();
-                for (name, ex, eq, cacheable) in computed {
+                for (name, cache_key, eq, cacheable) in computed {
                     map.insert(name, eq);
-                    if cacheable && ram_cache.is_some() {
-                        to_cache.push((ex, eq));
+                    if cacheable {
+                        if let Some(key) = cache_key {
+                            to_cache.push((key, eq));
+                        }
                     }
                 }
                 if let Some(cache) = ram_cache {
@@ -7429,7 +7464,7 @@ fn hash_allocator_provider(hasher: &mut Hasher128, provider: AllocatorProvider) 
     hasher.write(&[tag]);
 }
 
-fn hash_body_semantic(hasher: &mut Hasher128, semantic: BodySemantic) {
+pub(crate) fn hash_body_semantic(hasher: &mut Hasher128, semantic: BodySemantic) {
     match semantic {
         BodySemantic::Ordinary => hasher.write(&[0]),
         BodySemantic::DropGlue { ty, loop_bound } => {
@@ -8152,7 +8187,11 @@ fn is_marker_like_str(s: &str) -> bool {
 fn is_react_reserved_key_str(s: &str) -> bool {
     s.is_empty()
         || is_marker_like_str(s)
-        || matches!(s, "type" | "key" | "ref" | "props" | "length")
+        || s.contains("__miresRefreshRegister")
+        || matches!(
+            s,
+            "type" | "key" | "ref" | "props" | "length" | "displayName"
+        )
 }
 
 #[inline]
@@ -10219,7 +10258,7 @@ struct BackwardDepGraph {
     val_load_cell: Vec<Option<CellId>>,
     val_addr_cell: Vec<Option<CellId>>,
     val_addr_val: Vec<Option<ValueId>>,
-    val_ptr_base: Vec<Option<ValueId>>,
+    val_ptr_parents: Vec<Vec<ValueId>>,
     val_def_is_fresh_alloc: Vec<bool>,
     cell_stores: Vec<Vec<ValueId>>,
     mut_addr_taken_cells: Vec<bool>,
@@ -10229,20 +10268,49 @@ struct BackwardDepGraph {
     deref_results: Vec<ValueId>,
 }
 
-impl BackwardDepGraph {
-    fn trace_ptr_root(&self, mut v: ValueId) -> ValueId {
-        for _ in 0..16 {
-            let Some(Some(prev)) = self.val_ptr_base.get(v.0 as usize) else {
-                break;
-            };
-            if *prev == v {
-                break;
-            }
-            v = *prev;
-        }
-        v
+fn is_safe_result_std_call(
+    func: &Func,
+    interns: &Interns,
+    op: &Op,
+    callee: &RCallee,
+    args: &[ValueId],
+    semantic: &CallSemantic,
+) -> bool {
+    let has_non_zst_result = op.result.is_some_and(|res| {
+        func.values.get(res).is_some_and(|vd| {
+            interns
+                .types
+                .get(interns.types.peeled(vd.ty))
+                .is_some_and(|d| !d.layout.is_zst())
+        })
+    });
+    if !has_non_zst_result || !matches!(callee, RCallee::Direct { .. }) {
+        return false;
     }
+    let is_std_or_box_new = matches!(semantic, CallSemantic::Standard(_))
+        || matches!(
+            call_host_intrinsic(op, interns),
+            Some(HostIntrinsic::BoxNew)
+        );
+    if !is_std_or_box_new {
+        return false;
+    }
+    // Fail closed if any argument is a mutable reference (e.g. `Vec::push(&mut v, alloc_ptr)`),
+    // which can store a fresh-alloc pointer into an external container without returning it.
+    !args.iter().any(|&a| {
+        func.values.get(a).is_some_and(|vd| {
+            matches!(
+                interns
+                    .types
+                    .get(interns.types.peeled(vd.ty))
+                    .map(|d| &d.kind),
+                Some(TypeKind::Reference { mutable: true, .. })
+            )
+        })
+    })
+}
 
+impl BackwardDepGraph {
     #[expect(
         clippy::too_many_lines,
         reason = "single-pass SSA backward dependency, pointer-origin, and memory-escape graph builder"
@@ -10257,7 +10325,7 @@ impl BackwardDepGraph {
         let mut val_load_cell: Vec<Option<CellId>> = vec![None; n_vals];
         let mut val_addr_cell: Vec<Option<CellId>> = vec![None; n_vals];
         let mut val_addr_val: Vec<Option<ValueId>> = vec![None; n_vals];
-        let mut val_ptr_base: Vec<Option<ValueId>> = vec![None; n_vals];
+        let mut val_ptr_parents: Vec<Vec<ValueId>> = vec![Vec::new(); n_vals];
         let mut val_def_is_fresh_alloc: Vec<bool> = vec![false; n_vals];
         let mut cell_stores: Vec<Vec<ValueId>> = vec![Vec::new(); n_cells];
         let mut mut_addr_taken_cells: Vec<bool> = vec![false; n_cells];
@@ -10398,28 +10466,53 @@ impl BackwardDepGraph {
                             ..
                         }
                         | OpKind::SliceView { ptr: s, .. }
+                        | OpKind::Field { base: s, .. }
+                        | OpKind::Repeat { v: s, .. }
                         | OpKind::Binary {
                             op: BinaryOp::Offset,
                             l: s,
                             ..
                         } => {
-                            if let Some(slot) = val_ptr_base.get_mut(ri) {
-                                *slot = Some(*s);
+                            if let Some(parents) = val_ptr_parents.get_mut(ri) {
+                                parents.push(*s);
+                            }
+                        }
+                        OpKind::Aggregate { fields, .. } => {
+                            if let Some(parents) = val_ptr_parents.get_mut(ri) {
+                                parents.extend(fields.iter().copied());
+                            }
+                        }
+                        OpKind::Intrinsic { name, args, .. } => {
+                            if let Some(parents) = val_ptr_parents.get_mut(ri) {
+                                if matches!(interns.str(*name), Some("offset" | "arith_offset")) {
+                                    if let Some(&base) = args.first() {
+                                        parents.push(base);
+                                    }
+                                } else {
+                                    parents.extend(args.iter().copied());
+                                }
                             }
                         }
                         OpKind::Call {
-                            semantic: CallSemantic::GlobalAllocator,
+                            callee,
+                            args,
+                            semantic,
                             ..
                         } => {
-                            if let Some(slot) = val_def_is_fresh_alloc.get_mut(ri) {
-                                *slot = true;
+                            if matches!(semantic, CallSemantic::GlobalAllocator) {
+                                if let Some(slot) = val_def_is_fresh_alloc.get_mut(ri) {
+                                    *slot = true;
+                                }
+                            } else if is_safe_result_std_call(
+                                func, interns, op, callee, args, semantic,
+                            ) {
+                                if let Some(parents) = val_ptr_parents.get_mut(ri) {
+                                    parents.extend(args.iter().copied());
+                                }
                             }
                         }
                         OpKind::Deref(_) => deref_results.push(res),
                         OpKind::Const(_)
-                        | OpKind::Aggregate { .. }
-                        | OpKind::Repeat { .. }
-                        | OpKind::Field { .. }
                         | OpKind::SetField { .. }
                         | OpKind::Discriminant(_)
                         | OpKind::SetDiscriminant { .. }
@@ -10428,8 +10521,6 @@ impl BackwardDepGraph {
                         | OpKind::StoreThrough { .. }
                         | OpKind::Binary { .. }
                         | OpKind::Unary { .. }
-                        | OpKind::Call { .. }
-                        | OpKind::Intrinsic { .. }
                         | OpKind::Host { .. }
                         | OpKind::Drop { .. }
                         | OpKind::Assert { .. }
@@ -10451,6 +10542,9 @@ impl BackwardDepGraph {
                         }
                         if let Some(sdeps) = val_deps_scalar.get_mut(base.0 as usize) {
                             sdeps.push(*v);
+                        }
+                        if let Some(parents) = val_ptr_parents.get_mut(base.0 as usize) {
+                            parents.push(*v);
                         }
                     }
                     OpKind::BorrowView {
@@ -10528,6 +10622,9 @@ impl BackwardDepGraph {
                     if let Some(sdeps) = val_deps_scalar.get_mut(param.0 as usize) {
                         sdeps.push(arg);
                     }
+                    if let Some(parents) = val_ptr_parents.get_mut(param.0 as usize) {
+                        parents.push(arg);
+                    }
                 }
             });
         }
@@ -10539,33 +10636,8 @@ impl BackwardDepGraph {
         // into a local `Cell` or fresh `GlobalAllocator` buffer when its pointer never escaped to
         // an opaque call/memory store that an alias `Deref` could read from.
         if !store_throughs.is_empty() {
-            let trace_root = |mut cur: ValueId| -> ValueId {
-                for _ in 0..32 {
-                    match val_ptr_base.get(cur.0 as usize).copied().flatten() {
-                        Some(next) if next != cur => cur = next,
-                        _ => break,
-                    }
-                }
-                cur
-            };
-            let mut mark_cell_escape = |u: ValueId| {
-                let root = trace_root(u);
-                if let Some(Some(c)) = val_def_cell.get(root.0 as usize) {
-                    if let Some(slot) = escaped_cells.get_mut(c.0 as usize) {
-                        *slot = true;
-                    }
-                }
-            };
-            let mut mark_alloc_escape = |u: ValueId| {
-                let root = trace_root(u);
-                if val_def_is_fresh_alloc
-                    .get(root.0 as usize)
-                    .copied()
-                    .unwrap_or(false)
-                {
-                    escaped_allocs[root.0 as usize] = true;
-                }
-            };
+            let mut cell_escape_seeds: Vec<ValueId> = Vec::new();
+            let mut alloc_escape_seeds: Vec<ValueId> = Vec::new();
             for block in &func.blocks {
                 for op in block.all_ops() {
                     match &op.kind {
@@ -10575,67 +10647,68 @@ impl BackwardDepGraph {
                             semantic,
                             ..
                         } => {
-                            let is_safe_result_std = op.result.is_some()
-                                && matches!(callee, RCallee::Direct { .. })
-                                && (matches!(semantic, CallSemantic::Standard(_))
-                                    || matches!(
-                                        call_host_intrinsic(op, interns),
-                                        Some(HostIntrinsic::BoxNew)
-                                    ));
+                            let is_safe_result_std =
+                                is_safe_result_std_call(func, interns, op, callee, args, semantic);
                             callee.for_each_use(|u| {
-                                mark_cell_escape(u);
-                                mark_alloc_escape(u);
+                                cell_escape_seeds.push(u);
+                                alloc_escape_seeds.push(u);
                             });
                             for &a in args {
-                                mark_cell_escape(a);
+                                cell_escape_seeds.push(a);
                                 if !is_safe_result_std {
-                                    mark_alloc_escape(a);
+                                    alloc_escape_seeds.push(a);
                                 }
                             }
                         }
                         OpKind::Intrinsic { name, args, .. } => {
                             let intr = IntrinsicId::from_interns(interns, *name);
+                            let intr_str = interns.str(*name);
                             if intr == IntrinsicId::CopyNonOverlapping && args.len() == 3 {
-                                mark_cell_escape(args[0]);
-                                mark_alloc_escape(args[0]);
+                                cell_escape_seeds.push(args[0]);
+                                alloc_escape_seeds.push(args[0]);
                             } else if intr == IntrinsicId::WriteViaMove && args.len() == 2 {
-                                mark_cell_escape(args[1]);
-                                mark_alloc_escape(args[1]);
+                                cell_escape_seeds.push(args[1]);
+                                alloc_escape_seeds.push(args[1]);
+                            } else if matches!(intr_str, Some("offset" | "arith_offset"))
+                                && op.result.is_some()
+                            {
+                                // Pointer provenance is linked via `val_ptr_parents[res] -> args[0]`,
+                                // so any downstream escape of `res` marks the base cell/alloc escaped.
                             } else {
                                 for &a in args {
-                                    mark_cell_escape(a);
-                                    mark_alloc_escape(a);
+                                    cell_escape_seeds.push(a);
+                                    alloc_escape_seeds.push(a);
                                 }
                             }
                         }
                         OpKind::Host { args, .. } => {
                             for &a in args {
-                                mark_cell_escape(a);
-                                mark_alloc_escape(a);
+                                cell_escape_seeds.push(a);
+                                alloc_escape_seeds.push(a);
                             }
                         }
                         OpKind::NativeMap(m) => {
                             m.action.for_each_use(|u| {
-                                mark_cell_escape(u);
-                                mark_alloc_escape(u);
+                                cell_escape_seeds.push(u);
+                                alloc_escape_seeds.push(u);
                             });
                         }
                         OpKind::StoreThrough { v, .. }
                         | OpKind::CellStore { v, .. }
                         | OpKind::SetField { v, .. }
                         | OpKind::SpillWrite { v, .. } => {
-                            mark_cell_escape(*v);
-                            mark_alloc_escape(*v);
+                            cell_escape_seeds.push(*v);
+                            alloc_escape_seeds.push(*v);
                         }
                         OpKind::Aggregate { fields, .. } => {
                             for &f in fields {
-                                mark_cell_escape(f);
-                                mark_alloc_escape(f);
+                                cell_escape_seeds.push(f);
+                                alloc_escape_seeds.push(f);
                             }
                         }
                         OpKind::Repeat { v, .. } => {
-                            mark_cell_escape(*v);
-                            mark_alloc_escape(*v);
+                            cell_escape_seeds.push(*v);
+                            alloc_escape_seeds.push(*v);
                         }
                         OpKind::Const(_)
                         | OpKind::Copy(_)
@@ -10660,8 +10733,8 @@ impl BackwardDepGraph {
                 }
                 match &block.term {
                     RTerm::Return(Some(v)) | RTerm::Throw(Some(v)) => {
-                        mark_cell_escape(*v);
-                        mark_alloc_escape(*v);
+                        cell_escape_seeds.push(*v);
+                        alloc_escape_seeds.push(*v);
                     }
                     RTerm::Goto(_)
                     | RTerm::Switch { .. }
@@ -10669,6 +10742,42 @@ impl BackwardDepGraph {
                     | RTerm::Throw(None)
                     | RTerm::Unreachable
                     | RTerm::Invoke { .. } => {}
+                }
+            }
+
+            let mut cell_vis = vec![false; n_vals];
+            while let Some(v) = cell_escape_seeds.pop() {
+                let vi = v.0 as usize;
+                if vi >= n_vals || cell_vis[vi] {
+                    continue;
+                }
+                cell_vis[vi] = true;
+                if let Some(Some(c)) = val_addr_cell.get(vi) {
+                    if let Some(slot) = escaped_cells.get_mut(c.0 as usize) {
+                        *slot = true;
+                    }
+                }
+                for &p in &val_ptr_parents[vi] {
+                    if !cell_vis.get(p.0 as usize).copied().unwrap_or(true) {
+                        cell_escape_seeds.push(p);
+                    }
+                }
+            }
+
+            let mut alloc_vis = vec![false; n_vals];
+            while let Some(v) = alloc_escape_seeds.pop() {
+                let vi = v.0 as usize;
+                if vi >= n_vals || alloc_vis[vi] {
+                    continue;
+                }
+                alloc_vis[vi] = true;
+                if val_def_is_fresh_alloc.get(vi).copied().unwrap_or(false) {
+                    escaped_allocs[vi] = true;
+                }
+                for &p in &val_ptr_parents[vi] {
+                    if !alloc_vis.get(p.0 as usize).copied().unwrap_or(true) {
+                        alloc_escape_seeds.push(p);
+                    }
                 }
             }
         }
@@ -10681,7 +10790,7 @@ impl BackwardDepGraph {
             val_load_cell,
             val_addr_cell,
             val_addr_val,
-            val_ptr_base,
+            val_ptr_parents,
             val_def_is_fresh_alloc,
             cell_stores,
             mut_addr_taken_cells,
@@ -10758,7 +10867,14 @@ impl BackwardDepGraph {
                 let vi = v.0 as usize;
                 if let Some(deps) = self.val_deps_scalar.get(vi) {
                     for &u in deps {
-                        if let Some(slot) = ptr_sens.get_mut(u.0 as usize) {
+                        let ui = u.0 as usize;
+                        if let Some(slot) = val_sens.get_mut(ui) {
+                            if !*slot {
+                                *slot = true;
+                                vq.push(u);
+                            }
+                        }
+                        if let Some(slot) = ptr_sens.get_mut(ui) {
                             if !*slot {
                                 *slot = true;
                                 pq.push(u);
@@ -10827,7 +10943,14 @@ impl BackwardDepGraph {
             while let Some(c) = cpq.pop() {
                 if let Some(stores) = self.cell_stores.get(c.0 as usize) {
                     for &sv in stores {
-                        if let Some(slot) = ptr_sens.get_mut(sv.0 as usize) {
+                        let svi = sv.0 as usize;
+                        if let Some(slot) = val_sens.get_mut(svi) {
+                            if !*slot {
+                                *slot = true;
+                                vq.push(sv);
+                            }
+                        }
+                        if let Some(slot) = ptr_sens.get_mut(svi) {
                             if !*slot {
                                 *slot = true;
                                 pq.push(sv);
@@ -10896,6 +11019,10 @@ impl BackwardDepGraph {
         if self.store_throughs.is_empty() {
             return;
         }
+        let n_vals = self.val_ptr_parents.len();
+        let mut vis_stamp = vec![0u32; n_vals];
+        let mut stamp = 0u32;
+        let mut ptr_work: Vec<ValueId> = Vec::new();
         loop {
             let any_mut_cell_sens = cell_sens
                 .iter()
@@ -10910,28 +11037,69 @@ impl BackwardDepGraph {
                 if val_sens.get(v.0 as usize).copied().unwrap_or(true) {
                     continue;
                 }
-                let root = self.trace_ptr_root(ptr);
-                let is_sens = if let Some(Some(c)) = self.val_def_cell.get(root.0 as usize) {
-                    let ci = c.0 as usize;
-                    cell_sens.get(ci).copied().unwrap_or(true)
-                        || (self.escaped_cells.get(ci).copied().unwrap_or(true) && any_deref_sens)
-                } else if self
-                    .val_def_is_fresh_alloc
-                    .get(root.0 as usize)
-                    .copied()
-                    .unwrap_or(false)
-                {
-                    val_sens.get(root.0 as usize).copied().unwrap_or(true)
-                        || val_sens.get(ptr.0 as usize).copied().unwrap_or(true)
-                        || (self
-                            .escaped_allocs
-                            .get(root.0 as usize)
-                            .copied()
-                            .unwrap_or(true)
-                            && any_deref_sens)
-                } else {
-                    any_mut_cell_sens || any_deref_sens
-                };
+                stamp = stamp.wrapping_add(1);
+                if stamp == 0 {
+                    vis_stamp.fill(0);
+                    stamp = 1;
+                }
+                ptr_work.clear();
+                ptr_work.push(ptr);
+                let mut is_sens = val_sens.get(ptr.0 as usize).copied().unwrap_or(true);
+                let mut saw_known_origin = false;
+                while !is_sens {
+                    let Some(cur) = ptr_work.pop() else {
+                        break;
+                    };
+                    let ci = cur.0 as usize;
+                    if ci >= n_vals {
+                        is_sens = true;
+                        break;
+                    }
+                    if vis_stamp[ci] == stamp {
+                        continue;
+                    }
+                    vis_stamp[ci] = stamp;
+                    if let Some(Some(c)) = self.val_addr_cell.get(ci) {
+                        saw_known_origin = true;
+                        let cell_i = c.0 as usize;
+                        if cell_sens.get(cell_i).copied().unwrap_or(true)
+                            || (self.escaped_cells.get(cell_i).copied().unwrap_or(true)
+                                && any_deref_sens)
+                        {
+                            is_sens = true;
+                            break;
+                        }
+                        continue;
+                    }
+                    if self
+                        .val_def_is_fresh_alloc
+                        .get(ci)
+                        .copied()
+                        .unwrap_or(false)
+                    {
+                        saw_known_origin = true;
+                        if val_sens.get(ci).copied().unwrap_or(true)
+                            || (self.escaped_allocs.get(ci).copied().unwrap_or(true)
+                                && any_deref_sens)
+                        {
+                            is_sens = true;
+                            break;
+                        }
+                        continue;
+                    }
+                    let parents = &self.val_ptr_parents[ci];
+                    if parents.is_empty() {
+                        if any_mut_cell_sens || any_deref_sens {
+                            is_sens = true;
+                            break;
+                        }
+                    } else {
+                        ptr_work.extend(parents.iter().copied());
+                    }
+                }
+                if !is_sens && !saw_known_origin && (any_mut_cell_sens || any_deref_sens) {
+                    is_sens = true;
+                }
                 if is_sens {
                     if let Some(slot) = val_sens.get_mut(v.0 as usize) {
                         *slot = true;
@@ -11255,13 +11423,17 @@ fn compute_static_ptr_taint(func: &Func, interns: &Interns) -> Vec<bool> {
 }
 
 /// True iff `func` matches the structural shape that `heap::isolation::refine::eval_pure_const_0arg_callee`
-/// can constant-evaluate (0-arg function whose ops are strictly `Const`/`Copy`/`Move`/`Drop(None)`/
-/// 0-arg `Direct` calls).
-fn is_pure_const_0arg_candidate(func: &Func) -> bool {
-    if !func.sig.arguments.is_empty() {
+/// can constant-evaluate (0-arg function whose reachable blocks contain strictly `Const`/`Copy`/
+/// `Move`/`Drop(None)`/0-arg `Direct` calls).
+fn is_pure_const_0arg_candidate(func: &Func, interns: &Interns) -> bool {
+    if !func.params().is_empty() {
         return false;
     }
-    func.blocks.iter().all(|block| {
+    let reached = crate::analysis::byte_views::reachable_blocks(func, &interns.types);
+    reached.into_iter().all(|b_id| {
+        let Some(block) = func.blocks.get(b_id) else {
+            return true;
+        };
         block.all_ops().all(|op| match &op.kind {
             OpKind::Const(_) | OpKind::Copy(_) | OpKind::Move(_) => true,
             OpKind::Drop { glue, .. } => matches!(glue, DropGlue::None),
@@ -11305,7 +11477,7 @@ fn callee_body_is_ordinary(
     table: Option<&BTreeMap<JsName, LinkItem>>,
 ) -> bool {
     let Some(tbl) = table else {
-        return true;
+        return false;
     };
     let Some(name_str) = interns.str(link_name) else {
         return false;
@@ -11313,7 +11485,38 @@ fn callee_body_is_ordinary(
     let Some(item) = tbl.get(name_str) else {
         return false;
     };
-    item.kind == ItemKind::Fn && matches!(item.jir.semantic(), None | Some(BodySemantic::Ordinary))
+    item.kind == ItemKind::Fn && matches!(item.jir.semantic(), Some(BodySemantic::Ordinary))
+}
+
+/// Computes the fail-closed lookup key for `PostOB1MemCache::fn_equiv_by_exact` by committing
+/// both the caller's exact digest AND the exact table-dependent `callee_body_is_ordinary`
+/// classification of every `CallSemantic::Ordinary` + `RCallee::Direct` call in `func`.
+fn non_react_equiv_cache_key(
+    exact: Hash128,
+    func: &Func,
+    interns: &Interns,
+    table: &BTreeMap<JsName, LinkItem>,
+) -> Hash128 {
+    let mut h = Hasher128::new();
+    h.write(b"mires.post_o_cache.fn_equiv_key.v1\0");
+    h.write(&exact.to_bytes());
+    for block in &func.blocks {
+        for op in block.all_ops() {
+            if let OpKind::Call {
+                callee: RCallee::Direct { link_name, .. },
+                semantic: CallSemantic::Ordinary,
+                ..
+            } = &op.kind
+            {
+                h.write(&[u8::from(callee_body_is_ordinary(
+                    *link_name,
+                    interns,
+                    Some(table),
+                ))]);
+            }
+        }
+    }
+    h.finish()
 }
 
 /// Computes the fail-closed non-React literal-blind structural equivalence digest for one function.
@@ -11428,7 +11631,7 @@ fn compute_non_react_equiv_hash_inner(
     let static_ptr_taint = (scalar_mode == ScalarEquivMode::DsoStaticAware)
         .then(|| compute_static_ptr_taint(func, interns));
 
-    let is_pure_0arg = is_pure_const_0arg_candidate(func);
+    let is_pure_0arg = is_pure_const_0arg_candidate(func, interns);
     let is_all_float_val = |v: ValueId| -> bool {
         func.values
             .get(v)
@@ -11486,6 +11689,25 @@ fn compute_non_react_equiv_hash_inner(
                             RCallee::Direct { link_name, .. }
                                 if callee_body_is_ordinary(*link_name, interns, table)
                         );
+                    let callee_is_raw_alloc_shim = matches!(
+                        callee,
+                        RCallee::Direct { link_name, .. }
+                            if interns
+                                .str(*link_name)
+                                .is_some_and(crate::analysis::ptr_world::is_raw_alloc_shim_name)
+                    );
+                    let call_has_unsafe_arg = args.iter().any(|&a| {
+                        !(is_prim_val(a) || is_all_float_val(a) || is_safe_ord_ref_val(a))
+                    });
+                    let call_returns_non_scalar = op.result.is_some_and(|r| {
+                        func.values.get(r).is_none_or(|vd| {
+                            let is_zst = interns
+                                .types
+                                .get(interns.types.peeled(vd.ty))
+                                .is_some_and(|d| d.layout.is_zst());
+                            !is_zst && !is_prim_val(r) && !is_all_float_val(r)
+                        })
+                    });
                     let safe_vec_idx =
                         !static_call_tainted && is_safe_vec_index_call(func, interns, op);
                     for (arg_idx, &a) in args.iter().enumerate() {
@@ -11495,8 +11717,20 @@ fn compute_non_react_equiv_hash_inner(
                             // Safe `Vec::index` / `Vec::index_mut` `usize` index into non-byte/
                             // non-u16/non-i64 element type is never read as a scalar constant by
                             // any of the 11 Post-O B1 analyses.
-                        } else if is_rt_or_foreign || !plain_ordinary_direct {
+                        } else if is_rt_or_foreign
+                            || !plain_ordinary_direct
+                            || callee_is_raw_alloc_shim
+                            || call_has_unsafe_arg
+                        {
                             if !(is_all_float_val(a) || is_immut_float_ref_val(a)) {
+                                marks.mark_scalar_and_ptr(a);
+                            }
+                        } else if call_returns_non_scalar {
+                            if is_prim_val(a) {
+                                marks.mark_scalar_and_ptr(a);
+                            } else if is_safe_ord_ref_val(a) {
+                                marks.mark_scalar(a);
+                            } else if !is_all_float_val(a) {
                                 marks.mark_scalar_and_ptr(a);
                             }
                         } else if !(is_prim_val(a) || is_all_float_val(a) || is_safe_ord_ref_val(a))
@@ -11809,7 +12043,7 @@ fn compute_non_react_equiv_hash_inner(
                     marks.mark_scalar(*v);
                 }
                 if !is_prim_val(*v) && !is_all_float_val(*v) {
-                    marks.mark_ptr(*v);
+                    marks.mark_scalar_and_ptr(*v);
                 }
             }
             RTerm::Throw(Some(v)) => {
@@ -11841,9 +12075,9 @@ fn compute_non_react_equiv_hash_inner(
 
     let mut hasher = Hasher128::new();
     match scalar_mode {
-        ScalarEquivMode::Standard => hasher.write(b"mires.post_o_cache.fn_equiv.v3\0"),
-        ScalarEquivMode::DsoStaticAware => hasher.write(b"mires.post_o_cache.fn_equiv_dso.v2\0"),
-        ScalarEquivMode::PreserveAll => hasher.write(b"mires.post_o_cache.fn_equiv_str_only.v2\0"),
+        ScalarEquivMode::Standard => hasher.write(b"mires.post_o_cache.fn_equiv.v4\0"),
+        ScalarEquivMode::DsoStaticAware => hasher.write(b"mires.post_o_cache.fn_equiv_dso.v3\0"),
+        ScalarEquivMode::PreserveAll => hasher.write(b"mires.post_o_cache.fn_equiv_str_only.v3\0"),
     }
     hasher.write(&exe_fingerprint().to_bytes());
     hasher.write(&type_table_digest.to_bytes());
@@ -11868,11 +12102,12 @@ fn compute_non_react_equiv_hash_inner(
 /// Computes the fail-closed React display-text structural equivalence digest for one function.
 ///
 /// Strictly preserves EVERY scalar integer/float/bool/char constant, every empty string, every
-/// marker/reserved key string (`""`, `"type"`, `"key"`, `"ref"`, `"props"`, `"length"`, `__*`,
-/// `mires*`, `react*`, `$$*`), and every string flowing into `ObjLit` even-indexed keys,
-/// `PropGet`/`PropSet`/`PropDel` keys, `HostPayload::Extern`/`Block`/`Map`, `OpKind::Host`,
-/// `OpKind::Intrinsic`, `OpKind::NativeMap`, `RCallee::Runtime`/`Foreign`, `Assert`, or `Switch`.
-/// Only erases pure display-text string literals (preserving `is_ascii()`).
+/// marker/reserved key string (`""`, `"type"`, `"key"`, `"ref"`, `"props"`, `"length"`,
+/// `"displayName"`, `__*`, `mires*`, `react*`, `$$*`, `*__miresRefreshRegister*`), and every
+/// string flowing into `ObjLit` even-indexed keys, `PropGet`/`PropSet`/`PropDel` keys,
+/// `HostPayload::Extern`/`Block`/`Map`, `OpKind::Host`, `OpKind::Intrinsic`, `OpKind::NativeMap`,
+/// `RCallee::Runtime`/`Foreign`, `Assert`, or `Switch`. Only erases pure display-text string
+/// literals (preserving `is_ascii()`).
 pub(crate) fn compute_react_equiv_hash(
     name: &JsName,
     item: &LinkItem,
@@ -14653,8 +14888,11 @@ mod tests {
         let raw1 = Hash128::of(b"raw1");
         let raw2 = Hash128::of(b"raw2");
 
-        // 1. `dead_static_once`: hits on exact & equiv when modified fn's local_raw matches;
-        //    misses fail-closed when modified fn's local_raw shifts.
+        let bind1 = Hash128::of(b"bind1");
+        let bind2 = Hash128::of(b"bind2");
+
+        // 1. `dead_static_once`: hits on exact & equiv when modified fn's local_raw and output
+        //    binding match; misses fail-closed when either shifts.
         cache.insert_dead_static_once(
             env,
             Arc::new(exact1.clone()),
@@ -14662,19 +14900,32 @@ mod tests {
             CachedDeadStaticOnceResult {
                 modified_funcs: BTreeMap::from([(n_mod.clone(), Arc::new(vf.clone()))]),
                 touched_input_local_raw_hashes: BTreeMap::from([(n_mod.clone(), lraw1)]),
+                touched_output_binding_hashes: BTreeMap::from([(n_mod.clone(), bind1)]),
             },
         );
         assert!(cache
-            .probe_dead_static_once(env, &exact1, |_| Some(lraw1), |_| None)
+            .probe_dead_static_once(env, &exact1, |_| Some(lraw1), |_, _| Some(bind1), |_| None)
             .is_some());
         assert!(cache
-            .probe_dead_static_once(env, &exact2, |_| Some(lraw1), |_| Some(equiv[&n_edit]))
+            .probe_dead_static_once(
+                env,
+                &exact2,
+                |_| Some(lraw1),
+                |_, _| Some(bind1),
+                |_| Some(equiv[&n_edit]),
+            )
             .is_some());
         assert!(
             cache
-                .probe_dead_static_once(env, &exact1, |_| Some(lraw2), |_| None)
+                .probe_dead_static_once(env, &exact1, |_| Some(lraw2), |_, _| Some(bind1), |_| None)
                 .is_none(),
             "dead_static_once snapshot must fail closed on local_raw shift"
+        );
+        assert!(
+            cache
+                .probe_dead_static_once(env, &exact1, |_| Some(lraw1), |_, _| Some(bind2), |_| None)
+                .is_none(),
+            "dead_static_once snapshot must fail closed on output interns binding shift"
         );
 
         // 2. `promote_symbol_once`: hits when validator accepts; misses fail-closed when rejected.
@@ -15727,7 +15978,7 @@ mod tests {
                 t_ref_str,
                 OriginId(0),
             );
-            let boxed = b.op(
+            let _boxed = b.op(
                 FuncBuilder::ENTRY,
                 OpKind::Call {
                     callee: RCallee::Direct {
@@ -15741,7 +15992,7 @@ mod tests {
                 t_ref_str,
                 OriginId(0),
             );
-            b.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(boxed)));
+            b.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(ext_ptr)));
             b.finish()
         };
         assert_eq!(
@@ -17540,6 +17791,7 @@ mod tests {
             CachedDeadStaticOnceResult {
                 modified_funcs: BTreeMap::new(),
                 touched_input_local_raw_hashes: BTreeMap::new(),
+                touched_output_binding_hashes: BTreeMap::new(),
             },
         );
         cache.insert_promote_symbol_once(
@@ -17612,6 +17864,12 @@ mod tests {
                 env_live_r2,
                 &d2.exact,
                 |n| d2.local_raw_of(n),
+                |n, f| {
+                    let item = table_r2.get(n)?;
+                    let ins = item.jir.interns()?;
+                    let ex = d2.exact_of(n)?;
+                    Some(compute_func_interns_binding_hash(n, f, item, ins, ex))
+                },
                 |n| d2.equiv_for_fn_dso(n, &table_r2, &funcs_r2),
             )
             .is_some());
@@ -18975,19 +19233,39 @@ mod tests {
             (fname.clone(), mk_item(fname.as_str(), Arc::clone(&interns))),
             (
                 JsName::new("slice_into_iter".to_owned()),
-                mk_item("slice_into_iter", Arc::clone(&interns)),
+                mk_item_with_semantic(
+                    "slice_into_iter",
+                    Arc::clone(&interns),
+                    BodySemantic::Ordinary,
+                    t_usize,
+                ),
             ),
             (
                 JsName::new("complex_norm".to_owned()),
-                mk_item("complex_norm", Arc::clone(&interns)),
+                mk_item_with_semantic(
+                    "complex_norm",
+                    Arc::clone(&interns),
+                    BodySemantic::Ordinary,
+                    t_usize,
+                ),
             ),
             (
                 JsName::new("fnv1a_i32".to_owned()),
-                mk_item("fnv1a_i32", Arc::clone(&interns)),
+                mk_item_with_semantic(
+                    "fnv1a_i32",
+                    Arc::clone(&interns),
+                    BodySemantic::Ordinary,
+                    t_usize,
+                ),
             ),
             (
                 JsName::new("black_box_sizes".to_owned()),
-                mk_item("black_box_sizes", Arc::clone(&interns)),
+                mk_item_with_semantic(
+                    "black_box_sizes",
+                    Arc::clone(&interns),
+                    BodySemantic::Ordinary,
+                    t_usize,
+                ),
             ),
         ]);
         let eq = |f: &Func| {
@@ -20699,7 +20977,12 @@ mod tests {
             (fname.clone(), mk_item(fname.as_str(), Arc::clone(&interns))),
             (
                 JsName::new("black_box_sizes".to_owned()),
-                mk_item("black_box_sizes", Arc::clone(&interns)),
+                mk_item_with_semantic(
+                    "black_box_sizes",
+                    Arc::clone(&interns),
+                    BodySemantic::Ordinary,
+                    t_usize,
+                ),
             ),
         ]);
         let eq = |f: &Func| {
@@ -21223,5 +21506,1073 @@ mod tests {
             b.finish()
         };
         assert_ne!(eq(&build_u8_raw_view(31)), eq(&build_u8_raw_view(37)));
+    }
+
+    #[test]
+    fn dead_static_once_probe_fails_closed_when_post_rewrite_marker_str_id_shifts_or_vanishes() {
+        let (mut ins1, t_u32, _t_f64, _t_str, _t_ref_str) = mk_basic_interns();
+        let s_existing = ins1.intern_str("existing_callee");
+        let _s_pad = ins1.intern_str("unrelated_cgu_pad");
+        let s_undef = ins1.intern_str("mires.host.undefined");
+        let ins1 = Arc::new(ins1);
+
+        // Pre-rewrite function only references `s_existing` (never `s_undef`).
+        let item_id = ItemId {
+            definition: DefinitionId {
+                crate_id: 1,
+                local_hash: 991,
+            },
+            instantiation: 0,
+        };
+        let sig = Signature {
+            arguments: vec![],
+            result: t_u32,
+            abi: AbiSignature::default(),
+        };
+        let pre_func = {
+            let mut b = FuncBuilder::new(item_id, sig.clone());
+            let r = b.op(
+                FuncBuilder::ENTRY,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: item_id,
+                        link_name: s_existing,
+                    },
+                    args: vec![],
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Ordinary,
+                },
+                t_u32,
+                OriginId(0),
+            );
+            b.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(r)));
+            b.finish()
+        };
+        // Post-rewrite `dead_static_once` mints `HostPayload::Marker { section: s_undef }`
+        // without mutating CGU `Interns`.
+        let post_vf = {
+            let mut b = FuncBuilder::new(item_id, sig);
+            let r = b.op(
+                FuncBuilder::ENTRY,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: item_id,
+                        link_name: s_existing,
+                    },
+                    args: vec![],
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Host(HostPayload::Marker {
+                        section: s_undef,
+                        def: DefinitionId {
+                            crate_id: 0,
+                            local_hash: 0,
+                        },
+                        helpers: Vec::new(),
+                    }),
+                },
+                t_u32,
+                OriginId(0),
+            );
+            b.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(r)));
+            b.finish()
+                .into_verified::<PreAbi>(&ins1.types)
+                .expect("post_vf verifies")
+        };
+
+        let fname = JsName::new("once_user".to_owned());
+        let item1 = mk_item(fname.as_str(), Arc::clone(&ins1));
+        let table1 = BTreeMap::from([(fname.clone(), item1.clone())]);
+        let funcs1: BTreeMap<JsName, Result<Func, Decline>> =
+            BTreeMap::from([(fname.clone(), Ok(pre_func))]);
+        let d1 = StageFnDigests::compute(&table1, &funcs1, None);
+        let ex1 = d1.exact_of(&fname).expect("exact1");
+        let lraw1 = d1.local_raw_of(&fname).expect("lraw1");
+        let bind1 =
+            compute_func_interns_binding_hash(&fname, post_vf.as_func(), &item1, &ins1, ex1);
+
+        let cache = PostOB1MemCache::new();
+        let env = test_hash(b"dso_p0_2_env");
+        let eq1 = d1.exact.clone();
+        cache.insert_dead_static_once(
+            env,
+            Arc::clone(&d1.exact),
+            eq1,
+            CachedDeadStaticOnceResult {
+                modified_funcs: BTreeMap::from([(fname.clone(), Arc::new(post_vf))]),
+                touched_input_local_raw_hashes: BTreeMap::from([(fname.clone(), lraw1)]),
+                touched_output_binding_hashes: BTreeMap::from([(fname.clone(), bind1)]),
+            },
+        );
+
+        let probe_against = |table: &BTreeMap<JsName, LinkItem>, d: &StageFnDigests| {
+            cache.probe_dead_static_once(
+                env,
+                &d.exact,
+                |n| d.local_raw_of(n),
+                |n, f| {
+                    let it = table.get(n)?;
+                    let ins = it.jir.interns()?;
+                    let ex = d.exact_of(n)?;
+                    Some(compute_func_interns_binding_hash(n, f, it, ins, ex))
+                },
+                |_| None,
+            )
+        };
+
+        // Control: identical `Interns` hits.
+        assert!(probe_against(&table1, &d1).is_some());
+
+        // Shifted CGU string: insert an unrelated string before `mires.host.undefined` so
+        // `s_existing` keeps the same StrId (pre-rewrite `local_raw` stays identical!), while
+        // `s_undef` now resolves to `"unrelated_cgu_pad"`.
+        let (mut ins2, _, _, _, _) = mk_basic_interns();
+        assert_eq!(ins2.intern_str("existing_callee"), s_existing);
+        let _ = ins2.intern_str("inserted_before_pad");
+        let _ = ins2.intern_str("unrelated_cgu_pad");
+        let _ = ins2.intern_str("mires.host.undefined");
+        let ins2 = Arc::new(ins2);
+        let table2 = BTreeMap::from([(fname.clone(), mk_item(fname.as_str(), Arc::clone(&ins2)))]);
+        let d2 = StageFnDigests::compute(&table2, &funcs1, None);
+        assert_eq!(
+            d2.local_raw_of(&fname),
+            Some(lraw1),
+            "pre-rewrite local_raw stays identical when only an unreferenced CGU string shifts"
+        );
+        assert!(
+            probe_against(&table2, &d2).is_none(),
+            "probe_dead_static_once must fail closed when post-rewrite Marker StrId shifts"
+        );
+
+        // Removed CGU string: `s_undef` is now out-of-bounds (dangling StrId!).
+        let (mut ins3, _, _, _, _) = mk_basic_interns();
+        assert_eq!(ins3.intern_str("existing_callee"), s_existing);
+        let ins3 = Arc::new(ins3);
+        let table3 = BTreeMap::from([(fname.clone(), mk_item(fname.as_str(), Arc::clone(&ins3)))]);
+        let d3 = StageFnDigests::compute(&table3, &funcs1, None);
+        assert_eq!(d3.local_raw_of(&fname), Some(lraw1));
+        assert!(
+            probe_against(&table3, &d3).is_none(),
+            "probe_dead_static_once must fail closed when post-rewrite Marker StrId vanishes"
+        );
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "pins P0-3 copy_nonoverlapping/write_bytes count and raw alloc align/return non-collision"
+    )]
+    fn non_react_equiv_preserves_scalar_args_for_copy_nonoverlapping_write_bytes_and_raw_alloc() {
+        use std::num::NonZeroU64;
+
+        let (mut interns, t_usize, _t_f64, _t_str, _t_ref_str) = mk_basic_interns();
+        let align1 = NonZeroU64::new(1).expect("align 1");
+        let align4 = NonZeroU64::new(4).expect("align 4");
+        let t_unit = TypeId(700);
+        let t_u8 = TypeId(701);
+        let t_const_u8 = TypeId(702);
+        let t_mut_u8 = TypeId(703);
+        for d in [
+            TypeDescriptor {
+                id: t_unit,
+                name: None,
+                kind: TypeKind::Tuple(Vec::new()),
+                layout: LayoutFacts::sized(0, align1),
+                js: JsFacts::plain(t_unit),
+            },
+            TypeDescriptor {
+                id: t_u8,
+                name: None,
+                kind: TypeKind::Integer {
+                    signed: false,
+                    width: IntWidth::W8,
+                },
+                layout: LayoutFacts::sized(1, align1),
+                js: JsFacts::plain(t_u8),
+            },
+            TypeDescriptor {
+                id: t_const_u8,
+                name: None,
+                kind: TypeKind::RawPointer {
+                    pointee: t_u8,
+                    mutable: false,
+                },
+                layout: LayoutFacts::sized(4, align4),
+                js: JsFacts::plain(t_const_u8),
+            },
+            TypeDescriptor {
+                id: t_mut_u8,
+                name: None,
+                kind: TypeKind::RawPointer {
+                    pointee: t_u8,
+                    mutable: true,
+                },
+                layout: LayoutFacts::sized(4, align4),
+                js: JsFacts::plain(t_mut_u8),
+            },
+        ] {
+            interns.types.insert(d);
+        }
+        let s_copy_fn = interns.intern_str("core_ptr_copy_nonoverlapping");
+        let s_write_bytes_fn = interns.intern_str("core_ptr_write_bytes");
+        let s_alloc_fn = interns.intern_str("__rust_alloc");
+        let s_custom_ptr_fn = interns.intern_str("make_custom_ptr_ordinary");
+        let interns = Arc::new(interns);
+        let tt = hash_single_interns(&interns, false).0;
+        let caller_item = mk_item("p0_3_caller", Arc::clone(&interns));
+        let table = BTreeMap::from([
+            (caller_item.name.clone(), caller_item.clone()),
+            (
+                JsName::new("core_ptr_copy_nonoverlapping".to_owned()),
+                mk_item_with_semantic(
+                    "core_ptr_copy_nonoverlapping",
+                    Arc::clone(&interns),
+                    BodySemantic::Ordinary,
+                    t_usize,
+                ),
+            ),
+            (
+                JsName::new("core_ptr_write_bytes".to_owned()),
+                mk_item_with_semantic(
+                    "core_ptr_write_bytes",
+                    Arc::clone(&interns),
+                    BodySemantic::Ordinary,
+                    t_usize,
+                ),
+            ),
+            (
+                JsName::new("__rust_alloc".to_owned()),
+                mk_item_with_semantic(
+                    "__rust_alloc",
+                    Arc::clone(&interns),
+                    BodySemantic::Ordinary,
+                    t_usize,
+                ),
+            ),
+            (
+                JsName::new("make_custom_ptr_ordinary".to_owned()),
+                mk_item_with_semantic(
+                    "make_custom_ptr_ordinary",
+                    Arc::clone(&interns),
+                    BodySemantic::Ordinary,
+                    t_usize,
+                ),
+            ),
+        ]);
+        let eq = |f: &Func| {
+            compute_non_react_equiv_hash_with_table(
+                &caller_item.name,
+                &caller_item,
+                f,
+                &interns,
+                tt,
+                Some(&table),
+            )
+        };
+        let item_id = ItemId {
+            definition: DefinitionId {
+                crate_id: 1,
+                local_hash: 992,
+            },
+            instantiation: 0,
+        };
+
+        // Repro 1a: `copy_nonoverlapping(src, dst, (x & 0xFFFF_FFF0) + 15)` vs `+ 16` returning `()`.
+        let build_copy_count = |addend: u128| {
+            let mut b = FuncBuilder::new(
+                item_id,
+                Signature {
+                    arguments: vec![t_const_u8, t_mut_u8, t_usize],
+                    result: t_unit,
+                    abi: AbiSignature {
+                        parameters: 3,
+                        ..AbiSignature::default()
+                    },
+                },
+            );
+            let src = b.param(t_const_u8, OriginId(0));
+            let dst = b.param(t_mut_u8, OriginId(0));
+            let x = b.param(t_usize, OriginId(0));
+            let mask = b.op(
+                FuncBuilder::ENTRY,
+                OpKind::Const(ConstTree::Scalar {
+                    bits: 0xFFFF_FFF0,
+                    width: IntWidth::W32,
+                }),
+                t_usize,
+                OriginId(0),
+            );
+            let masked = b.op(
+                FuncBuilder::ENTRY,
+                OpKind::Binary {
+                    op: BinaryOp::BitAnd,
+                    l: x,
+                    r: mask,
+                    ty: t_usize,
+                },
+                t_usize,
+                OriginId(0),
+            );
+            let c = b.op(
+                FuncBuilder::ENTRY,
+                OpKind::Const(ConstTree::Scalar {
+                    bits: addend,
+                    width: IntWidth::W32,
+                }),
+                t_usize,
+                OriginId(0),
+            );
+            let count = b.op(
+                FuncBuilder::ENTRY,
+                OpKind::Binary {
+                    op: BinaryOp::Add,
+                    l: masked,
+                    r: c,
+                    ty: t_usize,
+                },
+                t_usize,
+                OriginId(0),
+            );
+            b.effect(
+                FuncBuilder::ENTRY,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: item_id,
+                        link_name: s_copy_fn,
+                    },
+                    args: vec![src, dst, count],
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Ordinary,
+                },
+                OriginId(0),
+            );
+            b.terminate(FuncBuilder::ENTRY, RTerm::Return(None));
+            b.finish()
+        };
+        assert_ne!(
+            eq(&build_copy_count(15)),
+            eq(&build_copy_count(16)),
+            "copy_nonoverlapping count (x & 0xFFFF_FFF0) + 15 vs + 16 must NOT collide"
+        );
+
+        // Repro 1b: `write_bytes(dst, 0u8, (x & 0xFFFF_FFF0) + 15)` vs `+ 16` returning `()`.
+        let build_write_bytes_count = |addend: u128| {
+            let mut b = FuncBuilder::new(
+                item_id,
+                Signature {
+                    arguments: vec![t_mut_u8, t_usize],
+                    result: t_unit,
+                    abi: AbiSignature {
+                        parameters: 2,
+                        ..AbiSignature::default()
+                    },
+                },
+            );
+            let dst = b.param(t_mut_u8, OriginId(0));
+            let x = b.param(t_usize, OriginId(0));
+            let val = b.op(
+                FuncBuilder::ENTRY,
+                OpKind::Const(ConstTree::Scalar {
+                    bits: 0,
+                    width: IntWidth::W8,
+                }),
+                t_u8,
+                OriginId(0),
+            );
+            let mask = b.op(
+                FuncBuilder::ENTRY,
+                OpKind::Const(ConstTree::Scalar {
+                    bits: 0xFFFF_FFF0,
+                    width: IntWidth::W32,
+                }),
+                t_usize,
+                OriginId(0),
+            );
+            let masked = b.op(
+                FuncBuilder::ENTRY,
+                OpKind::Binary {
+                    op: BinaryOp::BitAnd,
+                    l: x,
+                    r: mask,
+                    ty: t_usize,
+                },
+                t_usize,
+                OriginId(0),
+            );
+            let c = b.op(
+                FuncBuilder::ENTRY,
+                OpKind::Const(ConstTree::Scalar {
+                    bits: addend,
+                    width: IntWidth::W32,
+                }),
+                t_usize,
+                OriginId(0),
+            );
+            let count = b.op(
+                FuncBuilder::ENTRY,
+                OpKind::Binary {
+                    op: BinaryOp::Add,
+                    l: masked,
+                    r: c,
+                    ty: t_usize,
+                },
+                t_usize,
+                OriginId(0),
+            );
+            b.effect(
+                FuncBuilder::ENTRY,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: item_id,
+                        link_name: s_write_bytes_fn,
+                    },
+                    args: vec![dst, val, count],
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Ordinary,
+                },
+                OriginId(0),
+            );
+            b.terminate(FuncBuilder::ENTRY, RTerm::Return(None));
+            b.finish()
+        };
+        assert_ne!(
+            eq(&build_write_bytes_count(15)),
+            eq(&build_write_bytes_count(16)),
+            "write_bytes count (x & 0xFFFF_FFF0) + 15 vs + 16 must NOT collide"
+        );
+
+        // Repro 2a & 2b & 2c: `alloc(n, 16)` vs `alloc(n, 32)` (both returning `*mut u8` and `()`,
+        // and also via a non-raw-alloc ordinary pointer-returning callee).
+        let build_alloc_align = |callee_sym: StrId, align: u128, return_ptr: bool| {
+            let mut b = FuncBuilder::new(
+                item_id,
+                Signature {
+                    arguments: vec![t_usize],
+                    result: if return_ptr { t_mut_u8 } else { t_unit },
+                    abi: AbiSignature {
+                        parameters: 1,
+                        ..AbiSignature::default()
+                    },
+                },
+            );
+            let n = b.param(t_usize, OriginId(0));
+            let a = b.op(
+                FuncBuilder::ENTRY,
+                OpKind::Const(ConstTree::Scalar {
+                    bits: align,
+                    width: IntWidth::W32,
+                }),
+                t_usize,
+                OriginId(0),
+            );
+            let p = b.op(
+                FuncBuilder::ENTRY,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: item_id,
+                        link_name: callee_sym,
+                    },
+                    args: vec![n, a],
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Ordinary,
+                },
+                t_mut_u8,
+                OriginId(0),
+            );
+            b.terminate(
+                FuncBuilder::ENTRY,
+                if return_ptr {
+                    RTerm::Return(Some(p))
+                } else {
+                    RTerm::Return(None)
+                },
+            );
+            b.finish()
+        };
+        assert_ne!(
+            eq(&build_alloc_align(s_alloc_fn, 16, true)),
+            eq(&build_alloc_align(s_alloc_fn, 32, true)),
+            "make_buf returning alloc(n, 16) vs alloc(n, 32) must NOT collide"
+        );
+        assert_ne!(
+            eq(&build_alloc_align(s_alloc_fn, 16, false)),
+            eq(&build_alloc_align(s_alloc_fn, 32, false)),
+            "void caller of alloc(n, 16) vs alloc(n, 32) must NOT collide"
+        );
+        assert_ne!(
+            eq(&build_alloc_align(s_custom_ptr_fn, 16, true)),
+            eq(&build_alloc_align(s_custom_ptr_fn, 32, true)),
+            "ordinary pointer-returning call arg 16 vs 32 must NOT collide"
+        );
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "pins all 4 P0-4 pointer-escape paths in both non-React and React equiv hashing"
+    )]
+    fn propagate_back_str_fails_closed_across_phi_offset_intrinsic_field_and_safe_std_escape() {
+        let (mut interns, t_u32, _t_f64, _t_str, t_ref_str) = mk_basic_interns();
+        let s_alloc = interns.intern_str("__rust_alloc");
+        let s_opaque = interns.intern_str("opaque_escape_fn");
+        let s_offset = interns.intern_str("offset");
+        let s_arith_offset = interns.intern_str("arith_offset");
+        let s_vec_from = interns.intern_str("alloc::vec::mires_vec_from_raw");
+        let s_box_new = interns.intern_str("mires.host.boxnew");
+        let s_r2 = interns.intern_str("display text r2");
+        let s_r3 = interns.intern_str("display text r3");
+        let ext_bytes = interns.intern_bytes(b"console.log");
+        let interns = Arc::new(interns);
+        let tt = hash_single_interns(&interns, false).0;
+        let item = mk_item("p0_4_escape_fn", Arc::clone(&interns));
+        let item_id = ItemId {
+            definition: DefinitionId {
+                crate_id: 1,
+                local_hash: 993,
+            },
+            instantiation: 0,
+        };
+        let mk_box_new = CallSemantic::Host(HostPayload::Marker {
+            section: s_box_new,
+            def: DefinitionId {
+                crate_id: 1,
+                local_hash: 994,
+            },
+            helpers: Vec::new(),
+        });
+
+        #[derive(Clone, Copy)]
+        enum EscapeKind {
+            BlockParamPhiCell,
+            BlockParamPhiAlloc,
+            OffsetIntrinsic(StrId),
+            FieldFromSafeStd,
+            SafeStdCallEscape,
+            BoxNewReturnEscape,
+        }
+
+        let build = |title_sid: StrId, kind: EscapeKind| {
+            let mut b = FuncBuilder::new(
+                item_id,
+                Signature {
+                    arguments: vec![t_ref_str],
+                    result: t_ref_str,
+                    abi: AbiSignature {
+                        parameters: 1,
+                        ..AbiSignature::default()
+                    },
+                },
+            );
+            let ext_ptr = b.param(t_ref_str, OriginId(0));
+            let size = b.op(
+                FuncBuilder::ENTRY,
+                OpKind::Const(ConstTree::Scalar {
+                    bits: 16,
+                    width: IntWidth::W32,
+                }),
+                t_u32,
+                OriginId(0),
+            );
+            let lit = b.op(
+                FuncBuilder::ENTRY,
+                OpKind::Const(ConstTree::Str(title_sid)),
+                t_ref_str,
+                OriginId(0),
+            );
+            let derefed = b.op(
+                FuncBuilder::ENTRY,
+                OpKind::Deref(ext_ptr),
+                t_ref_str,
+                OriginId(0),
+            );
+            let _ext = b.op(
+                FuncBuilder::ENTRY,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: item_id,
+                        link_name: s_opaque,
+                    },
+                    args: vec![derefed],
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Host(HostPayload::Extern(ext_bytes)),
+                },
+                t_ref_str,
+                OriginId(0),
+            );
+            let mk_base = |b: &mut FuncBuilder, use_cell: bool| {
+                if use_cell {
+                    let c = b.cell(t_ref_str, false, OriginId(0));
+                    let p = b.op(
+                        FuncBuilder::ENTRY,
+                        OpKind::RawView {
+                            root: Root::Cell(c),
+                            path: Vec::new(),
+                            mutable: true,
+                        },
+                        t_ref_str,
+                        OriginId(0),
+                    );
+                    b.effect(
+                        FuncBuilder::ENTRY,
+                        OpKind::StoreThrough { ptr: p, v: lit },
+                        OriginId(0),
+                    );
+                    p
+                } else {
+                    let a = b.op(
+                        FuncBuilder::ENTRY,
+                        OpKind::Call {
+                            callee: RCallee::Direct {
+                                item: item_id,
+                                link_name: s_alloc,
+                            },
+                            args: vec![size],
+                            track_caller: CallerLocation::None,
+                            semantic: CallSemantic::GlobalAllocator,
+                        },
+                        t_ref_str,
+                        OriginId(0),
+                    );
+                    b.effect(
+                        FuncBuilder::ENTRY,
+                        OpKind::StoreThrough { ptr: a, v: lit },
+                        OriginId(0),
+                    );
+                    a
+                }
+            };
+            match kind {
+                EscapeKind::BlockParamPhiCell | EscapeKind::BlockParamPhiAlloc => {
+                    let p = mk_base(&mut b, matches!(kind, EscapeKind::BlockParamPhiCell));
+                    let bb1 = b.block();
+                    let p_phi = b.block_param(bb1, t_ref_str, OriginId(0));
+                    b.terminate(
+                        FuncBuilder::ENTRY,
+                        RTerm::Goto(BlockTarget::new(bb1, vec![p])),
+                    );
+                    b.effect(
+                        bb1,
+                        OpKind::Call {
+                            callee: RCallee::Direct {
+                                item: item_id,
+                                link_name: s_opaque,
+                            },
+                            args: vec![p_phi],
+                            track_caller: CallerLocation::None,
+                            semantic: CallSemantic::Ordinary,
+                        },
+                        OriginId(0),
+                    );
+                    b.terminate(bb1, RTerm::Return(Some(ext_ptr)));
+                }
+                EscapeKind::OffsetIntrinsic(intr_sym) => {
+                    let p = mk_base(&mut b, false);
+                    let idx = b.op(
+                        FuncBuilder::ENTRY,
+                        OpKind::Const(ConstTree::Scalar {
+                            bits: 0,
+                            width: IntWidth::W32,
+                        }),
+                        t_u32,
+                        OriginId(0),
+                    );
+                    let p_off = b.op(
+                        FuncBuilder::ENTRY,
+                        OpKind::Intrinsic {
+                            name: intr_sym,
+                            types: Vec::new(),
+                            fallback: None,
+                            args: vec![p, idx],
+                            track_caller: CallerLocation::None,
+                        },
+                        t_ref_str,
+                        OriginId(0),
+                    );
+                    b.effect(
+                        FuncBuilder::ENTRY,
+                        OpKind::Call {
+                            callee: RCallee::Direct {
+                                item: item_id,
+                                link_name: s_opaque,
+                            },
+                            args: vec![p_off],
+                            track_caller: CallerLocation::None,
+                            semantic: CallSemantic::Ordinary,
+                        },
+                        OriginId(0),
+                    );
+                    b.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(ext_ptr)));
+                }
+                EscapeKind::FieldFromSafeStd => {
+                    let p = mk_base(&mut b, false);
+                    let wrapped = b.op(
+                        FuncBuilder::ENTRY,
+                        OpKind::Call {
+                            callee: RCallee::Direct {
+                                item: item_id,
+                                link_name: s_vec_from,
+                            },
+                            args: vec![p],
+                            track_caller: CallerLocation::None,
+                            semantic: CallSemantic::Standard(StandardOperation::NativeVecFromArray),
+                        },
+                        t_ref_str,
+                        OriginId(0),
+                    );
+                    let field_ptr = b.op(
+                        FuncBuilder::ENTRY,
+                        OpKind::Field {
+                            base: wrapped,
+                            variant: None,
+                            field: 0,
+                        },
+                        t_ref_str,
+                        OriginId(0),
+                    );
+                    b.effect(
+                        FuncBuilder::ENTRY,
+                        OpKind::Call {
+                            callee: RCallee::Direct {
+                                item: item_id,
+                                link_name: s_opaque,
+                            },
+                            args: vec![field_ptr],
+                            track_caller: CallerLocation::None,
+                            semantic: CallSemantic::Ordinary,
+                        },
+                        OriginId(0),
+                    );
+                    b.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(ext_ptr)));
+                }
+                EscapeKind::SafeStdCallEscape => {
+                    let p = mk_base(&mut b, false);
+                    let wrapped = b.op(
+                        FuncBuilder::ENTRY,
+                        OpKind::Call {
+                            callee: RCallee::Direct {
+                                item: item_id,
+                                link_name: s_vec_from,
+                            },
+                            args: vec![p],
+                            track_caller: CallerLocation::None,
+                            semantic: CallSemantic::Standard(StandardOperation::NativeVecFromArray),
+                        },
+                        t_ref_str,
+                        OriginId(0),
+                    );
+                    b.effect(
+                        FuncBuilder::ENTRY,
+                        OpKind::Call {
+                            callee: RCallee::Direct {
+                                item: item_id,
+                                link_name: s_opaque,
+                            },
+                            args: vec![wrapped],
+                            track_caller: CallerLocation::None,
+                            semantic: CallSemantic::Ordinary,
+                        },
+                        OriginId(0),
+                    );
+                    b.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(ext_ptr)));
+                }
+                EscapeKind::BoxNewReturnEscape => {
+                    let p = mk_base(&mut b, false);
+                    let boxed = b.op(
+                        FuncBuilder::ENTRY,
+                        OpKind::Call {
+                            callee: RCallee::Direct {
+                                item: item_id,
+                                link_name: s_box_new,
+                            },
+                            args: vec![p],
+                            track_caller: CallerLocation::None,
+                            semantic: mk_box_new.clone(),
+                        },
+                        t_ref_str,
+                        OriginId(0),
+                    );
+                    b.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(boxed)));
+                }
+            }
+            b.finish()
+        };
+
+        for (label, kind) in [
+            ("phi(cell)", EscapeKind::BlockParamPhiCell),
+            ("phi(alloc)", EscapeKind::BlockParamPhiAlloc),
+            ("intrinsic(offset)", EscapeKind::OffsetIntrinsic(s_offset)),
+            (
+                "intrinsic(arith_offset)",
+                EscapeKind::OffsetIntrinsic(s_arith_offset),
+            ),
+            ("Field(safe_std)", EscapeKind::FieldFromSafeStd),
+            ("safe_std -> opaque", EscapeKind::SafeStdCallEscape),
+            ("BoxNew -> Return", EscapeKind::BoxNewReturnEscape),
+        ] {
+            let f2 = build(s_r2, kind);
+            let f3 = build(s_r3, kind);
+            assert_ne!(
+                compute_non_react_equiv_hash(&item.name, &item, &f2, &interns, tt),
+                compute_non_react_equiv_hash(&item.name, &item, &f3, &interns, tt),
+                "non-react equiv must fail closed on {label}"
+            );
+            assert_ne!(
+                compute_react_equiv_hash(&item.name, &item, &f2, &interns, tt),
+                compute_react_equiv_hash(&item.name, &item, &f3, &interns, tt),
+                "react equiv must fail closed on {label}"
+            );
+        }
+    }
+
+    #[test]
+    fn p1_8_callee_semantic_cache_key_and_unreachable_0arg_const_candidate() {
+        let (mut interns, t_u32, _t_f64, _t_str, t_ref_str) = mk_basic_interns();
+        let s_callee = interns.intern_str("helper_callee");
+        let s_display_name = interns.intern_str("displayName");
+        let s_refresh = interns.intern_str("window.__miresRefreshRegister(C)");
+        let s_plain = interns.intern_str("Normal Display Text");
+        let interns = Arc::new(interns);
+        let tt = hash_single_interns(&interns, false).0;
+        let item_id = ItemId {
+            definition: DefinitionId {
+                crate_id: 1,
+                local_hash: 995,
+            },
+            instantiation: 0,
+        };
+        let caller_name = JsName::new("p1_8_caller".to_owned());
+        let caller_item = mk_item(caller_name.as_str(), Arc::clone(&interns));
+
+        let build_call_arg = |lit: u128| {
+            let mut b = FuncBuilder::new(
+                item_id,
+                Signature {
+                    arguments: vec![],
+                    result: t_u32,
+                    abi: AbiSignature::default(),
+                },
+            );
+            let c = b.op(
+                FuncBuilder::ENTRY,
+                OpKind::Const(ConstTree::Scalar {
+                    bits: lit,
+                    width: IntWidth::W32,
+                }),
+                t_u32,
+                OriginId(0),
+            );
+            let r = b.op(
+                FuncBuilder::ENTRY,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: item_id,
+                        link_name: s_callee,
+                    },
+                    args: vec![c],
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Ordinary,
+                },
+                t_u32,
+                OriginId(0),
+            );
+            b.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(r)));
+            b.finish()
+        };
+
+        // 1. `callee_body_is_ordinary`: undecoded `SummaryOnly` (`semantic() == None`) MUST fail closed.
+        let summary_only_table = BTreeMap::from([
+            (caller_name.clone(), caller_item.clone()),
+            (
+                JsName::new("helper_callee".to_owned()),
+                mk_item("helper_callee", Arc::clone(&interns)),
+            ),
+        ]);
+        assert_ne!(
+            compute_non_react_equiv_hash_with_table(
+                &caller_name,
+                &caller_item,
+                &build_call_arg(17),
+                &interns,
+                tt,
+                Some(&summary_only_table),
+            ),
+            compute_non_react_equiv_hash_with_table(
+                &caller_name,
+                &caller_item,
+                &build_call_arg(19),
+                &interns,
+                tt,
+                Some(&summary_only_table),
+            ),
+            "undecoded SummaryOnly callee (semantic == None) must fail closed"
+        );
+
+        // 2. `fn_equiv_by_exact` cache isolation: mutating callee semantic from `Ordinary` to
+        //    `JsExportOut` while caller `exact` is unchanged MUST NOT return a stale cached equiv!
+        let ram_cache = PostOB1MemCache::new();
+        let ord_table = BTreeMap::from([
+            (caller_name.clone(), caller_item.clone()),
+            (
+                JsName::new("helper_callee".to_owned()),
+                mk_item_with_semantic(
+                    "helper_callee",
+                    Arc::clone(&interns),
+                    BodySemantic::Ordinary,
+                    t_u32,
+                ),
+            ),
+        ]);
+        let export_table = BTreeMap::from([
+            (caller_name.clone(), caller_item.clone()),
+            (
+                JsName::new("helper_callee".to_owned()),
+                mk_item_with_semantic(
+                    "helper_callee",
+                    Arc::clone(&interns),
+                    BodySemantic::JsExportOut,
+                    t_u32,
+                ),
+            ),
+        ]);
+        let funcs_17: BTreeMap<JsName, Result<Func, Decline>> =
+            BTreeMap::from([(caller_name.clone(), Ok(build_call_arg(17)))]);
+        let funcs_19: BTreeMap<JsName, Result<Func, Decline>> =
+            BTreeMap::from([(caller_name.clone(), Ok(build_call_arg(19)))]);
+
+        let mut d_ord_17 = StageFnDigests::compute(&ord_table, &funcs_17, None);
+        let mut d_ord_19 = StageFnDigests::compute(&ord_table, &funcs_19, None);
+        let eq_ord_17 =
+            d_ord_17.get_or_compute_all_equiv_cached(&ord_table, &funcs_17, Some(&ram_cache));
+        let eq_ord_19 =
+            d_ord_19.get_or_compute_all_equiv_cached(&ord_table, &funcs_19, Some(&ram_cache));
+        assert_eq!(eq_ord_17[&caller_name], eq_ord_19[&caller_name]);
+
+        // Now reuse the SAME `ram_cache` with `export_table`: caller's `exact` is identical, yet
+        // `helper_callee` is no longer `BodySemantic::Ordinary`!
+        let mut d_exp_17 = StageFnDigests::compute(&export_table, &funcs_17, None);
+        let mut d_exp_19 = StageFnDigests::compute(&export_table, &funcs_19, None);
+        assert_eq!(
+            d_exp_17.exact_of(&caller_name),
+            d_ord_17.exact_of(&caller_name)
+        );
+        let eq_exp_17 =
+            d_exp_17.get_or_compute_all_equiv_cached(&export_table, &funcs_17, Some(&ram_cache));
+        let eq_exp_19 =
+            d_exp_19.get_or_compute_all_equiv_cached(&export_table, &funcs_19, Some(&ram_cache));
+        assert_ne!(
+            eq_exp_17[&caller_name], eq_exp_19[&caller_name],
+            "fn_equiv_by_exact must NOT return stale table-dependent equiv when callee semantic changes"
+        );
+
+        // 3. `is_pure_const_0arg_candidate`: 0-arg const fn with an unreachable dead block
+        //    containing `Binary::Add` must still be recognized as a 0-arg pure const candidate!
+        let build_0arg_with_dead_block = |lit: u128| {
+            let mut b = FuncBuilder::new(
+                item_id,
+                Signature {
+                    arguments: vec![],
+                    result: t_u32,
+                    abi: AbiSignature::default(),
+                },
+            );
+            let c = b.op(
+                FuncBuilder::ENTRY,
+                OpKind::Const(ConstTree::Scalar {
+                    bits: lit,
+                    width: IntWidth::W32,
+                }),
+                t_u32,
+                OriginId(0),
+            );
+            b.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(c)));
+            let dead = b.block();
+            let d1 = b.op(
+                dead,
+                OpKind::Const(ConstTree::Scalar {
+                    bits: 1,
+                    width: IntWidth::W32,
+                }),
+                t_u32,
+                OriginId(0),
+            );
+            let sum = b.op(
+                dead,
+                OpKind::Binary {
+                    op: BinaryOp::Add,
+                    l: d1,
+                    r: d1,
+                    ty: t_u32,
+                },
+                t_u32,
+                OriginId(0),
+            );
+            b.terminate(dead, RTerm::Return(Some(sum)));
+            b.finish()
+        };
+        assert_ne!(
+            compute_non_react_equiv_hash(
+                &caller_name,
+                &caller_item,
+                &build_0arg_with_dead_block(17),
+                &interns,
+                tt,
+            ),
+            compute_non_react_equiv_hash(
+                &caller_name,
+                &caller_item,
+                &build_0arg_with_dead_block(19),
+                &interns,
+                tt,
+            ),
+            "0-arg const fn with unreachable dead block must not erase returned constant"
+        );
+
+        // 4. P2-6: React equiv must preserve `"displayName"` and `*__miresRefreshRegister*`.
+        let build_str_ret = |sid: StrId| {
+            let mut b = FuncBuilder::new(
+                item_id,
+                Signature {
+                    arguments: vec![],
+                    result: t_ref_str,
+                    abi: AbiSignature::default(),
+                },
+            );
+            let s = b.op(
+                FuncBuilder::ENTRY,
+                OpKind::Const(ConstTree::Str(sid)),
+                t_ref_str,
+                OriginId(0),
+            );
+            b.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(s)));
+            b.finish()
+        };
+        let h_plain = compute_react_equiv_hash(
+            &caller_name,
+            &caller_item,
+            &build_str_ret(s_plain),
+            &interns,
+            tt,
+        );
+        assert_ne!(
+            h_plain,
+            compute_react_equiv_hash(
+                &caller_name,
+                &caller_item,
+                &build_str_ret(s_display_name),
+                &interns,
+                tt,
+            ),
+            "displayName must be treated as a React reserved key string"
+        );
+        assert_ne!(
+            h_plain,
+            compute_react_equiv_hash(
+                &caller_name,
+                &caller_item,
+                &build_str_ret(s_refresh),
+                &interns,
+                tt,
+            ),
+            "strings containing __miresRefreshRegister must be preserved in React equiv"
+        );
     }
 }

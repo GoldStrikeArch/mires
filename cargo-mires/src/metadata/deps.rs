@@ -44,6 +44,21 @@ struct CargoDepNode {
     id: String,
     #[serde(default)]
     dependencies: Vec<String>,
+    #[serde(default)]
+    deps: Vec<CargoDepEdge>,
+}
+
+#[derive(Debug, Deserialize)]
+struct CargoDepEdge {
+    pkg: String,
+    #[serde(default)]
+    dep_kinds: Vec<CargoDepKind>,
+}
+
+#[derive(Debug, Deserialize)]
+struct CargoDepKind {
+    #[serde(default)]
+    kind: Option<String>,
 }
 
 /// Collect transitive local path/workspace dependency files via cached `cargo metadata`
@@ -96,14 +111,31 @@ pub fn collect_dep_files_from_metadata_json(
         .iter()
         .map(|pkg| (pkg.id.as_str(), pkg))
         .collect();
-    let deps_by_id: BTreeMap<&str, &[String]> = meta
+    let deps_by_id: BTreeMap<&str, Vec<&str>> = meta
         .resolve
         .as_ref()
         .map(|resolve| {
             resolve
                 .nodes
                 .iter()
-                .map(|node| (node.id.as_str(), node.dependencies.as_slice()))
+                .map(|node| {
+                    let edges: Vec<&str> = if !node.deps.is_empty() {
+                        node.deps
+                            .iter()
+                            .filter(|edge| {
+                                edge.dep_kinds.is_empty()
+                                    || edge
+                                        .dep_kinds
+                                        .iter()
+                                        .any(|dk| dk.kind.as_deref() != Some("dev"))
+                            })
+                            .map(|edge| edge.pkg.as_str())
+                            .collect()
+                    } else {
+                        node.dependencies.iter().map(String::as_str).collect()
+                    };
+                    (node.id.as_str(), edges)
+                })
                 .collect()
         })
         .unwrap_or_default();
@@ -126,9 +158,9 @@ pub fn collect_dep_files_from_metadata_json(
             }
         }
         if let Some(deps) = deps_by_id.get(id) {
-            for dep in *deps {
-                if visited.insert(dep.as_str()) {
-                    queue.push_back(dep.as_str());
+            for &dep in deps {
+                if visited.insert(dep) {
+                    queue.push_back(dep);
                 }
             }
         }
@@ -174,7 +206,7 @@ fn collect_source_tree(dir: &Path, out: &mut BTreeSet<PathBuf>) {
             if name != "target" && !name.starts_with('.') {
                 collect_source_tree(&path, out);
             }
-        } else if path.extension().is_some_and(|ext| ext == "rs") {
+        } else if !name.starts_with('.') && path.is_file() {
             out.insert(path);
         }
     }

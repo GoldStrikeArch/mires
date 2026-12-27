@@ -8078,28 +8078,39 @@ fn verify_dirty_closure_post_budget(
             let r_budget = round_budget_for(r);
             for ir in 0..3 {
                 if round_outcomes[r][ir].is_none() {
-                    if let Some(wt) = work_cap.inline_round_traces[r][ir].as_ref() {
-                        if wt.hit_program_budget {
-                            crate::daemon::record_daemon_profile_hit(
-                                "daemon.phase_o_bail.work_budget",
-                            );
-                            return None;
-                        }
-                        let prev_keep_g =
-                            prev.inline_round_traces[r][ir].as_ref().map_or(0, |pt| {
-                                let pw: i64 = plan
-                                    .replay_work_set
-                                    .iter()
-                                    .filter_map(|w| pt.item_growth_delta.get(w).copied())
-                                    .sum();
-                                pt.final_growth.saturating_sub(pw)
-                            });
-                        if prev_keep_g.saturating_add(wt.final_growth.max(0)) >= r_budget as i64 {
+                    let wt = work_cap.inline_round_traces[r][ir].as_ref();
+                    let pt = prev.inline_round_traces[r][ir].as_ref();
+                    if wt.is_none() && pt.is_none() {
+                        continue;
+                    }
+                    if wt.is_some_and(|wt| wt.hit_program_budget) {
+                        crate::daemon::record_daemon_profile_hit("daemon.phase_o_bail.work_budget");
+                        return None;
+                    }
+                    // Fail closed even when `wt == None` (e.g. `work_set` converged early or did
+                    // not execute round `(r, ir)`): a shrunk `r_budget` below `prev_keep_g` or a
+                    // changed budget crossing `pt`'s recorded accept/reject window invalidates
+                    // reusing `keep_set`'s cached round result.
+                    if let Some(pt) = pt {
+                        if pt.hit_program_budget && !pt.allows_budget(r_budget) {
                             crate::daemon::record_daemon_profile_hit(
                                 "daemon.phase_o_bail.post_budget",
                             );
                             return None;
                         }
+                    }
+                    let prev_keep_g = pt.map_or(0, |pt| {
+                        let pw: i64 = plan
+                            .replay_work_set
+                            .iter()
+                            .filter_map(|w| pt.item_growth_delta.get(w).copied())
+                            .sum();
+                        pt.final_growth.saturating_sub(pw)
+                    });
+                    let work_g = wt.map_or(0, |wt| wt.final_growth.max(0));
+                    if prev_keep_g.saturating_add(work_g) >= r_budget as i64 {
+                        crate::daemon::record_daemon_profile_hit("daemon.phase_o_bail.post_budget");
+                        return None;
                     }
                 }
             }
@@ -13037,6 +13048,61 @@ mod tests {
                 ),
                 Some(45),
                 "r1 combined growth 620 < r1_budget 886 must succeed even when >= r0_budget 384"
+            );
+
+            // Case 3 (P1-10): `budget_replay_mode = true` with `round_outcomes[1][0] == None` and
+            // `work_cap.inline_round_traces[1][0] == None`: if `r1_budget` shrank to `<= prev_keep_g`
+            // (575), `verify_dirty_closure_post_budget` MUST fail closed (`None`) instead of skipping
+            // the check because `wt` is `None`.
+            let mut replay_plan = plan;
+            replay_plan.budget_replay_mode = true;
+            let empty_cap = InlineCapture::default();
+            let zero_stats = InlineStats::default();
+            assert_eq!(
+                verify_dirty_closure_post_budget(
+                    &replay_plan,
+                    &prev_shrink,
+                    &round_outcomes,
+                    [Some(1_276), Some(575)],
+                    &empty_cap,
+                    &zero_stats,
+                ),
+                None,
+                "budget_replay_mode must fail closed when wt == None and prev_keep_g (575) >= r1_budget (575)"
+            );
+            assert_eq!(
+                verify_dirty_closure_post_budget(
+                    &replay_plan,
+                    &prev_shrink,
+                    &round_outcomes,
+                    [Some(1_276), Some(576)],
+                    &empty_cap,
+                    &zero_stats,
+                ),
+                Some(0),
+                "budget_replay_mode succeeds when wt == None, !pt.hit_program_budget, and prev_keep_g (575) < r1_budget (576)"
+            );
+            // Also verify `pt.hit_program_budget = true` bails when `r1_budget` crosses
+            // `pt.min_rejected_budget_after` even with `wt == None`.
+            let mut prev_hit = prev_shrink;
+            prev_hit.inline_round_traces[1][0] = Some(InlineBudgetTrace {
+                hit_program_budget: true,
+                final_growth: 575,
+                max_accepted_budget_after: 575,
+                min_rejected_budget_after: 620,
+                ..InlineBudgetTrace::default()
+            });
+            assert_eq!(
+                verify_dirty_closure_post_budget(
+                    &replay_plan,
+                    &prev_hit,
+                    &round_outcomes,
+                    [Some(1_276), Some(620)],
+                    &empty_cap,
+                    &zero_stats,
+                ),
+                None,
+                "budget_replay_mode must fail closed when wt == None and r1_budget (620) crosses min_rejected (620)"
             );
         }
 

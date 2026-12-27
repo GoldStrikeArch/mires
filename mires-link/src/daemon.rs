@@ -675,6 +675,10 @@ impl<K: Ord + Clone, V> BoundedLru<K, V> {
         self.entries.len()
     }
 
+    pub(crate) fn max_weight(&self) -> usize {
+        self.max_weight
+    }
+
     #[cfg(test)]
     pub(crate) fn is_empty(&self) -> bool {
         self.entries.is_empty()
@@ -2274,8 +2278,7 @@ struct CachedAbiTypeClosures {
 struct PartitionAbiMemInner {
     max_entries: usize,
     entries: BoundedLru<PartitionAbiKey, Arc<AbiPlan>>,
-    latest_by_pid: BTreeMap<PartitionId, Arc<CachedPartitionAbiSnapshot>>,
-    latest_bytes: usize,
+    latest_by_pid: BoundedLru<PartitionId, Arc<CachedPartitionAbiSnapshot>>,
     incremental_hits: u64,
     fast_hits: u64,
     ty_closures: Vec<CachedAbiTypeClosures>,
@@ -2304,8 +2307,7 @@ impl PartitionAbiMemCache {
             inner: Mutex::new(PartitionAbiMemInner {
                 max_entries,
                 entries: BoundedLru::new(max_bytes),
-                latest_by_pid: BTreeMap::new(),
-                latest_bytes: 0,
+                latest_by_pid: BoundedLru::new(max_bytes),
                 incremental_hits: 0,
                 fast_hits: 0,
                 ty_closures: Vec::new(),
@@ -2449,9 +2451,8 @@ impl PartitionAbiMemCache {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if guard.max_entries == 0 {
-            let _ = guard.entries.remove(&key);
+            drop(guard.entries.remove(&key));
             guard.latest_by_pid.clear();
-            guard.latest_bytes = 0;
             return;
         }
         if guard.entries.touch_peek(&key).is_none() {
@@ -2464,26 +2465,37 @@ impl PartitionAbiMemCache {
         guard
             .entries
             .insert(key, Arc::clone(&snapshot.plan), plan_bytes);
-        if let Some(old) = guard.latest_by_pid.remove(&pid) {
-            guard.latest_bytes = guard
-                .latest_bytes
-                .saturating_sub(estimate_abi_snapshot_bytes(&old));
-        }
-        let max_snap_bytes = DEFAULT_MAX_PART_ABI_MEM_BYTES;
+        let max_snap_bytes = guard.latest_by_pid.max_weight();
         if snap_bytes <= max_snap_bytes {
-            while guard.latest_by_pid.len() >= guard.max_entries
-                || guard.latest_bytes.saturating_add(snap_bytes) > max_snap_bytes
-            {
-                let Some((_, evicted)) = guard.latest_by_pid.pop_first() else {
-                    break;
-                };
-                guard.latest_bytes = guard
-                    .latest_bytes
-                    .saturating_sub(estimate_abi_snapshot_bytes(&evicted));
+            if guard.latest_by_pid.touch_peek(&pid).is_none() {
+                while guard.latest_by_pid.len() >= guard.max_entries {
+                    if guard.latest_by_pid.evict_oldest().is_none() {
+                        break;
+                    }
+                }
             }
-            guard.latest_bytes = guard.latest_bytes.saturating_add(snap_bytes);
-            guard.latest_by_pid.insert(pid, snapshot);
+            guard.latest_by_pid.insert(pid, snapshot, snap_bytes);
+        } else {
+            drop(guard.latest_by_pid.remove(&pid));
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn latest_snapshot_len(&self) -> usize {
+        self.inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .latest_by_pid
+            .len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn latest_snapshot_bytes(&self) -> usize {
+        self.inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .latest_by_pid
+            .total_weight()
     }
 
     #[cfg(test)]
@@ -2536,7 +2548,6 @@ impl PartitionAbiMemCache {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         guard.entries.clear();
         guard.latest_by_pid.clear();
-        guard.latest_bytes = 0;
         guard.ty_closures.clear();
     }
 }
@@ -4042,9 +4053,10 @@ impl DaemonProcessor {
 mod transport {
     use std::fs;
     use std::io;
-    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
     use std::os::unix::net::{UnixListener, UnixStream};
     use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::Arc;
     use std::time::Duration;
 
@@ -4054,6 +4066,7 @@ mod transport {
     };
 
     const CONTROL_IO_TIMEOUT: Duration = Duration::from_secs(2);
+    const DEFAULT_CLIENT_IO_TIMEOUT: Duration = Duration::from_secs(30);
 
     fn socket_dev_ino(path: &Path) -> Option<(u64, u64)> {
         let meta = fs::symlink_metadata(path).ok()?;
@@ -4080,6 +4093,48 @@ mod transport {
         }
     }
 
+    /// Spawns a background thread watching `reader` for EOF (typically parent stdin) and cleanly
+    /// signalling the already-bound daemon at `sock` to shut down.
+    pub(crate) fn spawn_eof_watcher<R: io::Read + Send + 'static>(
+        mut reader: R,
+        sock: PathBuf,
+        shutdown_flag: Arc<AtomicBool>,
+    ) -> io::Result<std::thread::JoinHandle<()>> {
+        std::thread::Builder::new()
+            .name("mires-daemon-stdin-watch".to_owned())
+            .spawn(move || {
+                let mut buf = [0u8; 32];
+                loop {
+                    match reader.read(&mut buf) {
+                        Ok(0) => break,
+                        Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                        Err(err) => {
+                            eprintln!(
+                                "warning: mires-link daemon stdin watcher read failed: {err}"
+                            );
+                            break;
+                        }
+                        Ok(_) => {}
+                    }
+                }
+                shutdown_flag.store(true, Ordering::Release);
+                if let Err(err) = send_control_request(&sock, &DaemonRequest::Shutdown) {
+                    if !matches!(
+                        err.kind(),
+                        io::ErrorKind::NotFound
+                            | io::ErrorKind::ConnectionRefused
+                            | io::ErrorKind::ConnectionReset
+                            | io::ErrorKind::BrokenPipe
+                            | io::ErrorKind::UnexpectedEof
+                    ) {
+                        eprintln!(
+                            "warning: mires-link daemon stdin watcher shutdown notify failed: {err}"
+                        );
+                    }
+                }
+            })
+    }
+
     /// Bound Unix domain socket daemon server ready to accept client requests.
     pub(crate) struct BoundDaemonServer {
         listener: UnixListener,
@@ -4092,12 +4147,49 @@ mod transport {
             if let Some(parent) = socket_path.parent().filter(|p| !p.as_os_str().is_empty()) {
                 fs::create_dir_all(parent)?;
             }
-            if socket_path.exists() {
-                match send_request_with_timeout(
-                    socket_path,
-                    &DaemonRequest::Ping,
-                    Some(Duration::from_millis(250)),
-                ) {
+            let listener = match UnixListener::bind(socket_path) {
+                Ok(listener) => listener,
+                Err(err) if err.kind() != io::ErrorKind::AddrInUse => return Err(err),
+                Err(_) => Self::recover_stale_socket_and_bind(socket_path)?,
+            };
+            if fs::set_permissions(socket_path, fs::Permissions::from_mode(0o600)).is_err() {
+                // Best-effort owner-only permissions on Unix sockets.
+            }
+            let dev_ino = socket_dev_ino(socket_path);
+            Ok(Self {
+                listener,
+                processor: DaemonProcessor::new(caches),
+                _socket_guard: SocketFileGuard {
+                    path: socket_path.to_path_buf(),
+                    dev_ino,
+                },
+            })
+        }
+
+        fn recover_stale_socket_and_bind(socket_path: &Path) -> io::Result<UnixListener> {
+            let meta = match fs::symlink_metadata(socket_path) {
+                Ok(meta) => meta,
+                Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                    return UnixListener::bind(socket_path);
+                }
+                Err(err) => return Err(err),
+            };
+            if !meta.file_type().is_socket() {
+                return Err(io::Error::new(
+                    io::ErrorKind::AddrInUse,
+                    format!(
+                        "daemon socket path `{}` already exists and is not a Unix socket",
+                        socket_path.display()
+                    ),
+                ));
+            }
+            let before_dev_ino = (meta.dev(), meta.ino());
+
+            // Only unlink an existing Unix socket after verifying `connect` returns
+            // `ConnectionRefused` twice on the exact same `(dev, ino)` so we never unlink a
+            // live or concurrently-bound daemon's socket.
+            for probe in 0..2 {
+                match UnixStream::connect(socket_path) {
                     Ok(_) => {
                         return Err(io::Error::new(
                             io::ErrorKind::AddrInUse,
@@ -4106,6 +4198,28 @@ mod transport {
                                 socket_path.display()
                             ),
                         ));
+                    }
+                    Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                        return UnixListener::bind(socket_path);
+                    }
+                    Err(err) if err.kind() == io::ErrorKind::ConnectionRefused => {
+                        if socket_dev_ino(socket_path) != Some(before_dev_ino) {
+                            return Err(io::Error::new(
+                                io::ErrorKind::AddrInUse,
+                                format!(
+                                    "daemon socket `{}` was replaced by another process",
+                                    socket_path.display()
+                                ),
+                            ));
+                        }
+                        if probe == 1 {
+                            if let Err(rm_err) = fs::remove_file(socket_path) {
+                                if rm_err.kind() != io::ErrorKind::NotFound {
+                                    return Err(rm_err);
+                                }
+                            }
+                            return UnixListener::bind(socket_path);
+                        }
                     }
                     Err(err)
                         if matches!(
@@ -4121,30 +4235,10 @@ mod transport {
                             ),
                         ));
                     }
-                    Err(err) if err.kind() == io::ErrorKind::NotFound => {}
-                    Err(_) => {
-                        if let Err(rm_err) = fs::remove_file(socket_path) {
-                            if rm_err.kind() != io::ErrorKind::NotFound {
-                                return Err(rm_err);
-                            }
-                        }
-                    }
+                    Err(err) => return Err(err),
                 }
             }
-
-            let listener = UnixListener::bind(socket_path)?;
-            if fs::set_permissions(socket_path, fs::Permissions::from_mode(0o600)).is_err() {
-                // Best-effort owner-only permissions on Unix sockets.
-            }
-            let dev_ino = socket_dev_ino(socket_path);
-            Ok(Self {
-                listener,
-                processor: DaemonProcessor::new(caches),
-                _socket_guard: SocketFileGuard {
-                    path: socket_path.to_path_buf(),
-                    dev_ino,
-                },
-            })
+            UnixListener::bind(socket_path)
         }
 
         #[cfg(test)]
@@ -4152,15 +4246,31 @@ mod transport {
             self.serve_with_idle_timeout(None)
         }
 
+        #[cfg(test)]
         pub(crate) fn serve_with_idle_timeout(
             self,
             idle_timeout: Option<Duration>,
+        ) -> io::Result<()> {
+            self.serve_with_options(idle_timeout, DEFAULT_CLIENT_IO_TIMEOUT, None)
+        }
+
+        pub(crate) fn serve_with_options(
+            self,
+            idle_timeout: Option<Duration>,
+            client_io_timeout: Duration,
+            shutdown_flag: Option<Arc<AtomicBool>>,
         ) -> io::Result<()> {
             if idle_timeout.is_some() {
                 self.listener.set_nonblocking(true)?;
             }
             let mut last_activity = std::time::Instant::now();
             loop {
+                if shutdown_flag
+                    .as_ref()
+                    .is_some_and(|flag| flag.load(Ordering::Acquire))
+                {
+                    break;
+                }
                 let mut stream = match self.listener.accept() {
                     Ok((stream, _)) => {
                         // On macOS/BSD, accepted streams inherit `O_NONBLOCK` from a non-blocking
@@ -4184,6 +4294,16 @@ mod transport {
                     Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
                     Err(err) => return Err(err),
                 };
+                if let Err(err) = stream
+                    .set_read_timeout(Some(client_io_timeout))
+                    .and_then(|()| stream.set_write_timeout(Some(client_io_timeout)))
+                {
+                    eprintln!(
+                        "warning: mires-link daemon failed to configure client socket timeout: {err}"
+                    );
+                    last_activity = std::time::Instant::now();
+                    continue;
+                }
                 let frame = match read_frame(&mut stream) {
                     Ok(frame) => frame,
                     Err(_) => {
@@ -4255,9 +4375,20 @@ mod transport {
     pub(super) fn serve_daemon(
         socket_path: &Path,
         idle_timeout: Option<Duration>,
+        watch_parent_stdin: bool,
     ) -> io::Result<()> {
+        // Bind the listening socket BEFORE spawning the parent-stdin watcher so early parent exit
+        // cannot race before bind and leave an orphaned daemon.
         let server = BoundDaemonServer::bind(socket_path, Arc::new(LinkCaches::new()))?;
-        server.serve_with_idle_timeout(idle_timeout)
+        let shutdown_flag = if watch_parent_stdin {
+            let flag = Arc::new(AtomicBool::new(false));
+            let _watcher =
+                spawn_eof_watcher(io::stdin(), socket_path.to_path_buf(), Arc::clone(&flag))?;
+            Some(flag)
+        } else {
+            None
+        };
+        server.serve_with_options(idle_timeout, DEFAULT_CLIENT_IO_TIMEOUT, shutdown_flag)
     }
 }
 
@@ -4293,6 +4424,7 @@ mod transport {
     pub(super) fn serve_daemon(
         _socket_path: &Path,
         _idle_timeout: Option<Duration>,
+        _watch_parent_stdin: bool,
     ) -> io::Result<()> {
         Err(unsupported())
     }
@@ -4310,28 +4442,10 @@ pub fn run_daemon_server(socket_path: &Path) -> ExitCode {
 /// Runs `mires-link --daemon` with optional parent-stdin EOF shutdown monitoring and idle timeout
 /// so Ctrl-C, `SIGTERM`, `SIGKILL`, or idle periods never leave orphaned daemons or sockets.
 pub fn run_daemon_server_with_config(config: &DaemonCliConfig) -> ExitCode {
-    if config.watch_parent_stdin {
-        let sock = config.socket_path.clone();
-        let _ = std::thread::Builder::new()
-            .name("mires-daemon-stdin-watch".to_owned())
-            .spawn(move || {
-                use std::io::Read as _;
-                let mut stdin = std::io::stdin();
-                let mut buf = [0u8; 32];
-                loop {
-                    match stdin.read(&mut buf) {
-                        Ok(0) | Err(_) => {
-                            let _ = shutdown(&sock);
-                            break;
-                        }
-                        Ok(_) => {}
-                    }
-                }
-            });
-    }
     match transport::serve_daemon(
         &config.socket_path,
         config.idle_timeout_secs.map(Duration::from_secs),
+        config.watch_parent_stdin,
     ) {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
@@ -4992,11 +5106,30 @@ mod tests {
             DaemonAttempt::Fallback
         );
 
-        // Stale non-listening socket file at `sock` must be cleaned up automatically on bind.
-        fs::write(&sock, b"stale").expect("create stale socket placeholder");
+        // Non-socket regular file at `sock` must fail closed without being unlinked.
+        fs::write(&sock, b"not-a-socket").expect("create regular file placeholder");
+        let regular_bind = transport::BoundDaemonServer::bind(&sock, Arc::new(LinkCaches::new()));
+        assert!(
+            regular_bind
+                .as_ref()
+                .is_err_and(|e| e.kind() == io::ErrorKind::AddrInUse),
+            "regular file at socket path must fail closed with AddrInUse"
+        );
+        assert!(
+            sock.is_file(),
+            "regular non-socket file must never be unlinked on bind"
+        );
+        fs::remove_file(&sock).expect("remove regular placeholder");
+
+        // Stale non-listening Unix socket file at `sock` must be cleaned up automatically on bind.
+        {
+            let _dead_listener =
+                std::os::unix::net::UnixListener::bind(&sock).expect("create stale test socket");
+        }
+        assert!(sock.exists(), "dropping UnixListener leaves stale socket");
 
         let server = transport::BoundDaemonServer::bind(&sock, Arc::new(LinkCaches::new()))
-            .expect("bind daemon socket over stale file");
+            .expect("bind daemon socket over stale Unix socket");
         let handle = std::thread::spawn(move || server.serve());
 
         // Binding a second daemon onto a live socket must fail closed with AddrInUse.
@@ -6041,5 +6174,166 @@ mod tests {
         assert!(all.stage1_facts.get_ecast(ek).is_none());
         assert_eq!(all.item_heap_facts.len(), 0);
         assert_eq!(all.str_prov_snapshots.len(), 0);
+    }
+
+    #[test]
+    fn partition_abi_mem_cache_respects_custom_byte_budget_and_evicts_snapshots_by_lru() {
+        let mk_snapshot = |tag: &[u8], extra_items: usize| -> Arc<CachedPartitionAbiSnapshot> {
+            let mut item_hashes = BTreeMap::new();
+            for i in 0..extra_items {
+                item_hashes.insert(
+                    JsName::new(format!("fn_{i}")),
+                    Hash128::of(&i.to_le_bytes()),
+                );
+            }
+            Arc::new(CachedPartitionAbiSnapshot {
+                env_key: Hash128::of(tag),
+                plan: Arc::new(AbiPlan::default()),
+                candidate: Arc::new(AbiPlan::default()),
+                item_hashes,
+                item_facts: BTreeMap::new(),
+                planned_or_candidate_names: Arc::new(BTreeSet::new()),
+                planned_or_candidate_item_ids: Arc::new(BTreeSet::new()),
+                caller_check: Arc::new(crate::plan::abi_flat::PartitionAbiCallerCheck::default()),
+                fast_interns_pool: Vec::new(),
+                fast_key: None,
+            })
+        };
+
+        let snap_small = mk_snapshot(b"s", 1);
+        let snap_bytes = estimate_abi_snapshot_bytes(&snap_small);
+
+        // 1. True LRU eviction (not lexicographic `BTreeMap::pop_first()`):
+        //    insert `aaa`, then `bbb`; read `aaa` to refresh its recency; insert `ccc`.
+        //    With budget for 2 snapshots, `bbb` (LRU) must be evicted while `aaa` and `ccc` stay!
+        let pid_a = PartitionId {
+            crate_name: "aaa".to_owned(),
+            bucket: 0,
+        };
+        let pid_b = PartitionId {
+            crate_name: "bbb".to_owned(),
+            bucket: 0,
+        };
+        let pid_c = PartitionId {
+            crate_name: "ccc".to_owned(),
+            bucket: 0,
+        };
+        let ka = PartitionAbiKey::from_hash(Hash128::of(b"ka"));
+        let kb = PartitionAbiKey::from_hash(Hash128::of(b"kb"));
+        let kc = PartitionAbiKey::from_hash(Hash128::of(b"kc"));
+
+        let cache = PartitionAbiMemCache::with_limits(8, snap_bytes * 2);
+        cache.insert_with_snapshot(pid_a.clone(), ka, Arc::clone(&snap_small));
+        cache.insert_with_snapshot(pid_b.clone(), kb, Arc::clone(&snap_small));
+        assert_eq!(cache.latest_snapshot_len(), 2);
+        assert_eq!(cache.latest_snapshot_bytes(), snap_bytes * 2);
+
+        // Refresh `aaa` so `bbb` becomes the least-recently-used snapshot.
+        assert!(cache.get_latest_for_partition(&pid_a).is_some());
+
+        cache.insert_with_snapshot(pid_c.clone(), kc, Arc::clone(&snap_small));
+        assert_eq!(cache.latest_snapshot_len(), 2);
+        assert!(
+            cache.get_latest_for_partition(&pid_a).is_some(),
+            "recently accessed `aaa` must survive LRU eviction"
+        );
+        assert!(
+            cache.get_latest_for_partition(&pid_b).is_none(),
+            "least-recently-used `bbb` must be evicted before `aaa`"
+        );
+        assert!(cache.get_latest_for_partition(&pid_c).is_some());
+
+        // 2. Oversized snapshot exceeding custom `max_bytes` (far below 256 MiB default!) is
+        //    rejected without evicting existing snapshots, while clearing any stale entry for its
+        //    own `PartitionId`.
+        let oversized = mk_snapshot(b"big", 32);
+        let oversized_bytes = estimate_abi_snapshot_bytes(&oversized);
+        assert!(oversized_bytes > snap_bytes * 2);
+        let kd = PartitionAbiKey::from_hash(Hash128::of(b"kd"));
+        cache.insert_with_snapshot(pid_a.clone(), kd, oversized);
+        assert!(
+            cache.get_latest_for_partition(&pid_a).is_none(),
+            "oversized snapshot exceeding configured max_bytes must not be cached"
+        );
+        assert!(
+            cache.get_latest_for_partition(&pid_c).is_some(),
+            "rejecting an oversized snapshot must not evict unrelated partitions"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn daemon_client_read_timeout_prevents_stalled_client_dos_and_eof_watcher_shuts_down() {
+        use std::io::Write as _;
+        use std::os::unix::net::UnixStream;
+        use std::sync::atomic::AtomicBool;
+
+        let _lock = SERVER_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+
+        // 1. Stalled client that connects and writes 1 byte without finishing a frame must time
+        //    out quickly rather than permanently wedging the single-threaded accept loop.
+        let sock = short_socket_path("dos-timeout");
+        if sock.exists() {
+            fs::remove_file(&sock).expect("remove stale test socket");
+        }
+        let server = transport::BoundDaemonServer::bind(&sock, Arc::new(LinkCaches::new()))
+            .expect("bind timeout test daemon");
+        let handle = std::thread::spawn(move || {
+            server.serve_with_options(None, Duration::from_millis(150), None)
+        });
+
+        let mut stalled = UnixStream::connect(&sock).expect("connect stalled client");
+        stalled.write_all(&[0x10]).expect("write partial frame len");
+        stalled.flush().expect("flush partial byte");
+
+        let started = std::time::Instant::now();
+        let pong =
+            ping(&sock).expect("healthy client must be served after stalled client times out");
+        assert!(matches!(pong, DaemonResponse::Pong { .. }));
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "server should recover from stalled client in ~150ms, took {:?}",
+            started.elapsed()
+        );
+        drop(stalled);
+        assert_eq!(
+            shutdown(&sock).expect("shutdown timeout daemon"),
+            DaemonResponse::ShuttingDown
+        );
+        handle
+            .join()
+            .expect("daemon thread panicked")
+            .expect("daemon serve clean exit");
+        assert!(!sock.exists());
+
+        // 2. Bind-before-stdin-watch invariant: once `BoundDaemonServer::bind` succeeds, an
+        //    immediately-EOF parent stdin cleanly shuts down the server without racing or hanging.
+        let sock_eof = short_socket_path("eof-watch");
+        if sock_eof.exists() {
+            fs::remove_file(&sock_eof).expect("remove stale test socket");
+        }
+        let server_eof = transport::BoundDaemonServer::bind(&sock_eof, Arc::new(LinkCaches::new()))
+            .expect("bind eof test daemon");
+        let shutdown_flag = Arc::new(AtomicBool::new(false));
+        let watcher = transport::spawn_eof_watcher(
+            Cursor::new(Vec::<u8>::new()),
+            sock_eof.clone(),
+            Arc::clone(&shutdown_flag),
+        )
+        .expect("spawn eof watcher");
+        server_eof
+            .serve_with_options(
+                Some(Duration::from_secs(5)),
+                Duration::from_secs(2),
+                Some(Arc::clone(&shutdown_flag)),
+            )
+            .expect("eof-watched daemon exits cleanly");
+        watcher.join().expect("eof watcher thread joined cleanly");
+        assert!(
+            !sock_eof.exists(),
+            "socket must be cleaned up after stdin-EOF shutdown"
+        );
     }
 }

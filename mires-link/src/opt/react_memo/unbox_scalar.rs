@@ -1315,9 +1315,16 @@ pub(super) fn run_with_count_cached(
                     .iter()
                     .map(|&fname| {
                         let local_raw = ds.local_raw_of(fname)?;
+                        let policy = funcs
+                            .get(fname)
+                            .and_then(|r| r.as_ref().ok())
+                            .map(VerifiedFunc::carrier_policy)?;
                         let mut kh = Hasher128::new();
-                        kh.write(b"mires.react.unbox_fn.v2\0");
+                        kh.write(b"mires.react.unbox_fn.v3\0");
                         kh.write(&local_raw.to_bytes());
+                        crate::link::thin_lto::stage2::post_o_cache::hash_carrier_policy(
+                            &mut kh, policy,
+                        );
                         hash_unboxable_scalar(&mut kh, scalar);
                         kh.write(&ctx.items_digest.to_bytes());
                         kh.write(&ctx.program_react_equiv.to_bytes());
