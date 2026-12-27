@@ -910,6 +910,29 @@ impl<'a> EmitContext<'a> {
                 canonicalize_param_sig(&probe_params, probe_ret.as_ref(), &fn_tp_set, is_variadic);
             let (req_count, opt_count) = split_trailing_optional_params(&analysis.primary_params);
 
+            let entry = LoweredMethod {
+                doc: spec.doc,
+                primary_tps: analysis.primary_tps,
+                primary_params: analysis.primary_params,
+                primary_ret: analysis.primary_ret,
+                probe_params,
+                req_count,
+                opt_count,
+            };
+            let dedup_slot = if let Some(&slot) = dedup_map.get(&canon) {
+                let prev_doc = deduped[slot].doc;
+                deduped[slot] = LoweredMethod {
+                    doc: entry.doc.or(prev_doc),
+                    ..entry
+                };
+                slot
+            } else {
+                let slot = deduped.len();
+                dedup_map.insert(canon, slot);
+                deduped.push(entry);
+                slot
+            };
+
             if let Some((t_tps, t_params, t_ret)) = analysis.full_typed_companion {
                 let mut t_active = owner_base_set.clone();
                 t_active.extend(t_tps.iter().cloned());
@@ -929,43 +952,24 @@ impl<'a> EmitContext<'a> {
                 let t_canon = canonicalize_param_sig(&t_probe, t_ret_probe.as_ref(), &t_set, t_var);
                 if let Some(&slot) = typed_dedup.get(&t_canon) {
                     let prev_doc = typed_companions[slot].doc;
-                    typed_companions[slot] = TypedCompanion {
-                        doc: spec.doc.or(prev_doc),
-                        tps: t_tps,
-                        params: t_params,
-                        ret: t_ret,
-                    };
+                    typed_companions[slot].doc = spec.doc.or(prev_doc);
+                    typed_companions[slot].tps = t_tps;
+                    typed_companions[slot].params = t_params;
+                    typed_companions[slot].ret = t_ret;
+                    typed_companions[slot].owner_slots.insert(dedup_slot);
                 } else {
                     let slot = typed_companions.len();
                     typed_dedup.insert(t_canon, slot);
+                    let mut owner_slots = BTreeSet::new();
+                    owner_slots.insert(dedup_slot);
                     typed_companions.push(TypedCompanion {
                         doc: spec.doc,
                         tps: t_tps,
                         params: t_params,
                         ret: t_ret,
+                        owner_slots,
                     });
                 }
-            }
-
-            let entry = LoweredMethod {
-                doc: spec.doc,
-                primary_tps: analysis.primary_tps,
-                primary_params: analysis.primary_params,
-                primary_ret: analysis.primary_ret,
-                probe_params,
-                req_count,
-                opt_count,
-            };
-            if let Some(&slot) = dedup_map.get(&canon) {
-                let prev_doc = deduped[slot].doc;
-                deduped[slot] = LoweredMethod {
-                    doc: entry.doc.or(prev_doc),
-                    ..entry
-                };
-            } else {
-                let slot = deduped.len();
-                dedup_map.insert(canon, slot);
-                deduped.push(entry);
             }
         }
 
@@ -1108,17 +1112,30 @@ impl<'a> EmitContext<'a> {
             }
         }
 
-        for TypedCompanion {
-            doc,
-            tps: t_tps,
-            params: t_params,
-            ret: t_ret,
-        } in typed_companions
-        {
+        let mut typed_order: Vec<usize> = Vec::with_capacity(typed_companions.len());
+        for (idx, tc) in typed_companions.iter().enumerate() {
+            if tc.owner_slots.contains(&primary_idx) {
+                typed_order.push(idx);
+            }
+        }
+        for (idx, tc) in typed_companions.iter().enumerate() {
+            if !tc.owner_slots.contains(&primary_idx) {
+                typed_order.push(idx);
+            }
+        }
+
+        for tc_idx in typed_order {
+            let TypedCompanion {
+                doc,
+                tps: t_tps,
+                params: t_params,
+                ret: t_ret,
+                ..
+            } = &typed_companions[tc_idx];
             let mut t_active = owner_base_set.clone();
             t_active.extend(t_tps.iter().cloned());
             let (t_probe, _) =
-                self.probe_fn_params(&t_params, first.scope_id, &t_active, Some(first.owner_name));
+                self.probe_fn_params(t_params, first.scope_id, &t_active, Some(first.owner_name));
             let t_ret_mapped = t_ret.as_ref().map(|r| {
                 self.program.map_type(
                     r,
@@ -1151,12 +1168,12 @@ impl<'a> EmitContext<'a> {
             );
             self.emit_one_class_method(
                 out,
-                doc,
+                *doc,
                 &typed_fn,
                 first,
                 &owner_base_set,
                 &kept_tps,
-                &t_params,
+                t_params,
                 t_ret.as_ref(),
             );
         }

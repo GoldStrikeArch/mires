@@ -467,7 +467,7 @@ fn non_event_on_attrs_closures_custom_html_tags_and_keywords() {
         r#""as" , :: mires_react :: __private :: prop_val ("b")"#,
         r#""loop" , :: mires_react :: __private :: prop_val (true)"#,
         r#""match" , :: mires_react :: __private :: prop_val (m)"#,
-        r#""html_for" , :: mires_react :: __private :: prop_val ("f")"#,
+        r#""htmlFor" , :: mires_react :: __private :: prop_val ("f")"#,
     ] {
         assert!(out.contains(pair), "missing `{pair}` in:\n{out}");
     }
@@ -1062,60 +1062,70 @@ fn rsx_validation_extended_html_svg_mathml_and_namespaced_prefixes() {
 }
 
 #[test]
-fn rsx_spread_composes_explicit_event_handlers_in_both_orders_without_non_spread_overhead() {
-    // Order A: `{...rest} on_click={btn_handler}` composes explicit handler after spread.
+fn rsx_spread_uses_standard_jsx_last_one_wins_event_order() {
+    // Order A: `{...rest} on_click={btn_handler}` assigns spread first, then overwrites `onClick`.
     let spread_then_event = expand_ok(r#"<button {...rest} on_click={btn_handler}>"Go"</button>"#);
+    let assign_pos = spread_then_event
+        .find("props_assign (& __mires_props , rest)")
+        .expect("spread emits props_assign");
+    let set_pos = spread_then_event
+        .find(r#"prop_set (& __mires_props , "onClick""#)
+        .expect("event emits prop_set");
     assert!(
-        spread_then_event.contains("props_assign (& __mires_props , rest)"),
-        "{spread_then_event}"
+        assign_pos < set_pos,
+        "spread must run before later on_click for last-one-wins:\n{spread_then_event}"
     );
     assert!(
-        spread_then_event.contains(r#"prop_set_event_composed (& __mires_props , "onClick""#),
-        "{spread_then_event}"
-    );
-    assert!(
-        !spread_then_event.contains("props_assign_compose_events"),
+        !spread_then_event.contains("prop_set_event_composed")
+            && !spread_then_event.contains("props_assign_compose_events"),
         "{spread_then_event}"
     );
 
-    // Order B: `on_click={btn_handler} {...rest}` composes spread handler after explicit handler.
+    // Order B: `on_click={btn_handler} {...rest}` assigns `onClick` first, then spread overwrites it.
     let event_then_spread = expand_ok(r#"<button on_click={btn_handler} {...rest}>"Go"</button>"#);
+    let set_pos = event_then_spread
+        .find(r#"prop_set (& __mires_props , "onClick""#)
+        .expect("event emits prop_set");
+    let assign_pos = event_then_spread
+        .find("props_assign (& __mires_props , rest)")
+        .expect("spread emits props_assign");
     assert!(
-        event_then_spread.contains(r#"prop_set (& __mires_props , "onClick""#),
-        "{event_then_spread}"
+        set_pos < assign_pos,
+        "earlier on_click must run before later spread for last-one-wins:\n{event_then_spread}"
     );
     assert!(
-        event_then_spread.contains("props_assign_compose_events (& __mires_props , rest ,)"),
-        "{event_then_spread}"
-    );
-    assert!(
-        !event_then_spread.contains("prop_set_event_composed"),
+        !event_then_spread.contains("prop_set_event_composed")
+            && !event_then_spread.contains("props_assign_compose_events"),
         "{event_then_spread}"
     );
 
-    // Both orders combined: `{...a} on_click={btn_handler} {...b}` composes all three.
+    // Order C: `{...a} on_click={btn_handler} {...b}` preserves exact source order.
     let sandwiched = expand_ok(r#"<button {...a} on_click={btn_handler} {...b} />"#);
+    let a_pos = sandwiched
+        .find("props_assign (& __mires_props , a)")
+        .expect("first spread");
+    let ev_pos = sandwiched
+        .find(r#"prop_set (& __mires_props , "onClick""#)
+        .expect("middle event");
+    let b_pos = sandwiched
+        .find("props_assign (& __mires_props , b)")
+        .expect("second spread");
     assert!(
-        sandwiched.contains("props_assign (& __mires_props , a)")
-            && sandwiched.contains(r#"prop_set_event_composed (& __mires_props , "onClick""#)
-            && sandwiched.contains("props_assign_compose_events (& __mires_props , b ,)"),
+        a_pos < ev_pos && ev_pos < b_pos,
+        "sandwiched spread/event order must match source order:\n{sandwiched}"
+    );
+    assert!(
+        !sandwiched.contains("prop_set_event_composed")
+            && !sandwiched.contains("props_assign_compose_events"),
         "{sandwiched}"
     );
 
-    // Zero extra helper when there is NO spread.
+    // Non-spread elements never emit spread/composition helpers.
     let plain_event = expand_ok(r#"<button on_click={btn_handler}>"Go"</button>"#);
     assert!(
         !plain_event.contains("prop_set_event_composed")
             && !plain_event.contains("props_assign_compose_events"),
-        "non-spread element must not emit event composition helpers:\n{plain_event}"
-    );
-
-    // Zero extra helper when there is a spread with NO explicit `on_*` events.
-    let spread_only = expand_ok(r#"<button class="btn" {...rest} disabled>"Go"</button>"#);
-    assert!(
-        !spread_only.contains("prop_set_event_composed")
-            && !spread_only.contains("props_assign_compose_events"),
-        "spread without explicit events must not emit event composition helpers:\n{spread_only}"
+        "{plain_event}"
     );
 }
 
@@ -1224,14 +1234,50 @@ fn rsx_validator_rdfa_selectedcontent_escape_hatch_events_hints_and_custom_eleme
         "valid SVG kebab-case typo should still suggest kebab-case:\n{svg_kebab_typo}"
     );
 
-    // 6. Custom elements preserve raw attribute names (mapping ONLY `ref` / `node_ref` -> `ref`).
-    let custom_el = expand_ok(r#"<my-widget font_size="14" class="raw" />"#);
+    // 6. Custom elements preserve 0.2.2's standard global React HTML prop mappings
+    //    (`tab_index -> tabIndex`, `read_only -> readOnly`, `class -> className`,
+    //    `html_for -> htmlFor`, `auto_focus -> autoFocus`, `auto_complete -> autoComplete`,
+    //    `content_editable -> contentEditable`, `spell_check -> spellCheck`,
+    //    `input_mode -> inputMode`, `enter_key_hint -> enterKeyHint`, `ref`/`node_ref -> ref`)
+    //    while keeping SVG/tag-specific attributes like `font_size` verbatim (`"font_size"`).
+    let custom_el = expand_ok(
+        r#"<my-widget
+            tab_index="0"
+            read_only={true}
+            class="box"
+            html_for="field"
+            auto_focus
+            auto_complete="off"
+            content_editable={true}
+            spell_check={false}
+            input_mode="numeric"
+            enter_key_hint="done"
+            font_size="14"
+            attr:class="raw"
+        />"#,
+    );
+    for expected in [
+        r#""tabIndex" , :: mires_react :: __private :: prop_val ("0")"#,
+        r#""readOnly" , :: mires_react :: __private :: prop_val (true)"#,
+        r#""className" , :: mires_react :: __private :: prop_val ("box")"#,
+        r#""htmlFor" , :: mires_react :: __private :: prop_val ("field")"#,
+        r#""autoFocus" , :: mires_react :: __private :: prop_val (true)"#,
+        r#""autoComplete" , :: mires_react :: __private :: prop_val ("off")"#,
+        r#""contentEditable" , :: mires_react :: __private :: prop_val (true)"#,
+        r#""spellCheck" , :: mires_react :: __private :: prop_val (false)"#,
+        r#""inputMode" , :: mires_react :: __private :: prop_val ("numeric")"#,
+        r#""enterKeyHint" , :: mires_react :: __private :: prop_val ("done")"#,
+        r#""font_size" , :: mires_react :: __private :: prop_val ("14")"#,
+        r#""class" , :: mires_react :: __private :: prop_val ("raw")"#,
+    ] {
+        assert!(
+            custom_el.contains(expected),
+            "missing `{expected}` in custom element expansion:\n{custom_el}"
+        );
+    }
     assert!(
-        custom_el.contains(r#""font_size" , :: mires_react :: __private :: prop_val ("14")"#)
-            && !custom_el.contains(r#""fontSize""#)
-            && custom_el.contains(r#""class" , :: mires_react :: __private :: prop_val ("raw")"#)
-            && !custom_el.contains(r#""className""#),
-        "custom element must preserve raw attr names:\n{custom_el}"
+        !custom_el.contains(r#""fontSize""#),
+        "custom element must keep SVG-style attr `font_size` unmapped:\n{custom_el}"
     );
     let custom_el_ref = expand_ok(r#"<my-widget font_size="14" node_ref={el_ref} />"#);
     assert!(

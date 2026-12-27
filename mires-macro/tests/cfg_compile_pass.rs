@@ -83,6 +83,7 @@ mod mock_rt {
         pub trait HostValue: HostSealed + Copy {
             fn accepts(value: JsValue) -> bool;
         }
+        pub trait JsInterfaceExt: HostValue {}
 
         impl HostSealed for i32 {}
         impl HostValue for i32 {

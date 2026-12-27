@@ -1295,8 +1295,49 @@ fn parses_build_verify_and_pack_subcommand() {
         pack_full.build.emit.out_dir,
         Some(PathBuf::from("dist/pkg"))
     );
-    assert_eq!(pack_full.build.emit.use_client, Some(true));
+    assert_eq!(pack_full.build.emit.use_client, Some(UseClientMode::Always));
     assert_eq!(pack_full.build.cargo.package.as_deref(), Some("ui-kit"));
+
+    // `--use-client` supports 3-state modes (`auto`, `always`/`true`, `off`/`false`) via `=`
+    // without swallowing subsequent flags or positional arguments.
+    let Command::Build(b_auto) =
+        parse_args(["cargo-mires", "build", "--use-client=auto", "-p", "web-app"]).unwrap()
+    else {
+        panic!("expected Build command");
+    };
+    assert_eq!(b_auto.emit.use_client, Some(UseClientMode::Auto));
+    assert_eq!(b_auto.cargo.package.as_deref(), Some("web-app"));
+
+    let Command::Build(b_always) =
+        parse_args(["cargo-mires", "build", "--use-client=always"]).unwrap()
+    else {
+        panic!("expected Build command");
+    };
+    assert_eq!(b_always.emit.use_client, Some(UseClientMode::Always));
+
+    let Command::Build(b_true) = parse_args(["cargo-mires", "build", "--use-client=true"]).unwrap()
+    else {
+        panic!("expected Build command");
+    };
+    assert_eq!(b_true.emit.use_client, Some(UseClientMode::Always));
+
+    let Command::Build(b_false) =
+        parse_args(["cargo-mires", "build", "--use-client=false"]).unwrap()
+    else {
+        panic!("expected Build command");
+    };
+    assert_eq!(b_false.emit.use_client, Some(UseClientMode::Off));
+
+    let Command::Build(b_no) = parse_args(["cargo-mires", "build", "--no-use-client"]).unwrap()
+    else {
+        panic!("expected Build command");
+    };
+    assert_eq!(b_no.emit.use_client, Some(UseClientMode::Off));
+
+    assert!(parse_args(["cargo-mires", "build", "--use-client=invalid"]).is_err());
+    assert!(parse_args(["cargo-mires", "build", "--no-use-client=true"]).is_err());
+    // Bare `--use-client` must NOT swallow a following unrecognized token as its value.
+    assert!(parse_args(["cargo-mires", "build", "--use-client", "auto"]).is_err());
 
     // `--no-npm` is rejected on `pack`.
     let no_npm_err = parse_args(["cargo-mires", "pack", "--no-npm"])

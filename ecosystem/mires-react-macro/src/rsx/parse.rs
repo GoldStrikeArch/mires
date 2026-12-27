@@ -431,10 +431,7 @@ fn classify_html_attr(
     }
 
     let js_name = if ns == TagNamespace::CustomElement {
-        match raw_name.as_str() {
-            "ref" | "node_ref" => String::from("ref"),
-            _ => raw_name.clone(),
-        }
+        map_custom_element_attr_name(&raw_name)
     } else {
         map_html_attr_name(&raw_name)
     };
@@ -1075,6 +1072,25 @@ fn parse_rsx_for(input: ParseStream<'_>) -> syn::Result<RsxFor> {
     let iter = Expr::parse_without_eager_brace(input)?;
     let body = parse_braced_children(input)?;
     Ok(RsxFor { pat, iter, body })
+}
+
+/// Maps standard global React HTML prop names on hyphenated custom elements (`<my-widget>`) while
+/// preserving SVG/tag-specific and custom attribute names (such as `font_size`) verbatim.
+fn map_custom_element_attr_name(name: &str) -> String {
+    match name {
+        "class" => String::from("className"),
+        "for" | "html_for" => String::from("htmlFor"),
+        "tab_index" => String::from("tabIndex"),
+        "read_only" => String::from("readOnly"),
+        "auto_focus" => String::from("autoFocus"),
+        "auto_complete" => String::from("autoComplete"),
+        "content_editable" => String::from("contentEditable"),
+        "spell_check" => String::from("spellCheck"),
+        "input_mode" => String::from("inputMode"),
+        "enter_key_hint" => String::from("enterKeyHint"),
+        "ref" | "node_ref" => String::from("ref"),
+        other => other.to_owned(),
+    }
 }
 
 /// Maps an HTML/SVG attribute name (with any `r#` prefix already stripped) to its React 19 prop

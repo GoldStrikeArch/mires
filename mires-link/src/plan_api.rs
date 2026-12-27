@@ -214,7 +214,19 @@ pub fn link_plan(plan: &LinkPlan) -> LinkResult {
         None
     };
 
-    let mut rsc_client_specifiers = crate::env::rsc_client_specifiers();
+    let mut rsc_client_specifiers = match crate::env::rsc_client_specifiers() {
+        Ok(specs) => specs,
+        Err(err) => {
+            let dcx = crate::diag::Sink::new();
+            dcx.err(err);
+            return LinkResult {
+                errors: dcx.errors(),
+                output: plan.output.clone(),
+                manifest_path: None,
+                test_main_symbol,
+            };
+        }
+    };
     rsc_client_specifiers.extend(
         plan.rsc_client_specifiers
             .iter()

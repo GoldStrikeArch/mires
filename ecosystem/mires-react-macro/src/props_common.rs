@@ -79,9 +79,13 @@ pub(crate) fn is_react_node_type(ty: &Type) -> bool {
     }
 }
 
-/// If `ty` names `Callback` or `Callback<T>` (bare or qualified via `mires_react`/`crate`/
-/// `events`/`prelude`/`__private`), returns the callback payload type (`()` for bare `Callback`,
-/// or `T` for `Callback<T>`).
+/// If `ty` names `Callback<T>` (bare or qualified via `mires_react`/`crate`/`events`/`prelude`/
+/// `__private`) or qualified `mires_react::Callback` / `mires_react::events::Callback` /
+/// `mires_react::prelude::Callback` / `mires_react::__private::Callback` (including `crate::...`),
+/// returns the callback payload type (`T`, or `()` for qualified bare `mires_react::Callback`).
+///
+/// Bare unqualified `Callback` without type arguments is intentionally NOT matched so a user's
+/// own non-generic `struct Callback` is never hijacked as `mires_react::Callback<()>`.
 pub(crate) fn callback_payload_type(ty: &Type) -> Option<Type> {
     let Type::Path(type_path) = unwrap_type_group(ty) else {
         return None;
@@ -90,13 +94,9 @@ pub(crate) fn callback_payload_type(ty: &Type) -> Option<Type> {
         return None;
     }
     let segments: Vec<&syn::PathSegment> = type_path.path.segments.iter().collect();
-    let matches_path = match segments.as_slice() {
-        [seg] => seg.ident == "Callback",
+    let is_qualified_mires_react = match segments.as_slice() {
         [a, b] => {
-            matches!(
-                a.ident.to_string().as_str(),
-                "mires_react" | "crate" | "events" | "prelude"
-            ) && b.ident == "Callback"
+            matches!(a.ident.to_string().as_str(), "mires_react" | "crate") && b.ident == "Callback"
         }
         [a, b, c] => {
             matches!(a.ident.to_string().as_str(), "mires_react" | "crate")
@@ -108,12 +108,19 @@ pub(crate) fn callback_payload_type(ty: &Type) -> Option<Type> {
         }
         _ => false,
     };
-    if !matches_path {
+    let is_unqualified_or_short = match segments.as_slice() {
+        [seg] => seg.ident == "Callback",
+        [a, b] => {
+            matches!(a.ident.to_string().as_str(), "events" | "prelude") && b.ident == "Callback"
+        }
+        _ => false,
+    };
+    if !is_qualified_mires_react && !is_unqualified_or_short {
         return None;
     }
     let last = segments.last()?;
     match &last.arguments {
-        PathArguments::None => Some(syn::parse_quote!(())),
+        PathArguments::None if is_qualified_mires_react => Some(syn::parse_quote!(())),
         PathArguments::AngleBracketed(args) if args.args.len() == 1 => match args.args.first() {
             Some(GenericArgument::Type(inner)) => Some(inner.clone()),
             _ => None,
@@ -745,5 +752,39 @@ mod tests {
         assert_eq!(slots[0].extern_storage_field().to_string(), "__mires_r0");
         assert_eq!(slots[1].extern_storage_field().to_string(), "__mires_o0");
         assert_eq!(slots[2].extern_storage_field().to_string(), "__mires_o1");
+    }
+
+    #[test]
+    fn callback_payload_type_ignores_bare_unqualified_callback() {
+        let bare: Type = syn::parse_quote!(Callback);
+        assert!(callback_payload_type(&bare).is_none());
+
+        let short_events: Type = syn::parse_quote!(events::Callback);
+        assert!(callback_payload_type(&short_events).is_none());
+
+        let short_prelude: Type = syn::parse_quote!(prelude::Callback);
+        assert!(callback_payload_type(&short_prelude).is_none());
+
+        let unit_generic: Type = syn::parse_quote!(Callback<()>);
+        let payload = callback_payload_type(&unit_generic).expect("Callback<()>");
+        assert_eq!(quote!(#payload).to_string(), "()");
+
+        let typed_generic: Type = syn::parse_quote!(Callback<i32>);
+        let payload = callback_payload_type(&typed_generic).expect("Callback<i32>");
+        assert_eq!(quote!(#payload).to_string(), "i32");
+
+        for qualified in [
+            syn::parse_quote!(mires_react::Callback),
+            syn::parse_quote!(mires_react::events::Callback),
+            syn::parse_quote!(mires_react::prelude::Callback),
+            syn::parse_quote!(crate::Callback),
+        ] {
+            let payload = callback_payload_type(&qualified).expect("qualified Callback");
+            assert_eq!(quote!(#payload).to_string(), "()");
+        }
+
+        let qualified_generic: Type = syn::parse_quote!(mires_react::Callback<String>);
+        let payload = callback_payload_type(&qualified_generic).expect("qualified Callback<T>");
+        assert_eq!(quote!(#payload).to_string(), "String");
     }
 }

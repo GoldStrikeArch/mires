@@ -1105,20 +1105,29 @@ fn parse_exported_var_bindings<'a>(cursor: &mut JsTokenCursor<'a>, summary: &mut
             return;
         };
         parse_binding_pattern(first, cursor, summary);
-        // Advance through optional `= <init>` until top-level `,` or `;` (or statement end).
+        // Advance through optional `= <init>` until top-level `,` or `;` (or the next
+        // semicolon-free top-level statement).
         let mut nest = 0usize;
-        let mut saw_equals = false;
-        while let Some(tok) = cursor.next_token() {
+        let mut prev_is_dot = false;
+        loop {
+            let tok_pos = cursor.pos;
+            let tok_regex = cursor.prev_allows_regex;
+            let Some(tok) = cursor.next_token() else {
+                return;
+            };
             match tok {
-                JsToken::Punct(b'(' | b'[' | b'{') => nest += 1,
+                JsToken::Punct(b'(' | b'[' | b'{') => {
+                    nest += 1;
+                    prev_is_dot = false;
+                }
                 JsToken::Punct(b')' | b']' | b'}') => {
                     if nest == 0 {
+                        cursor.pos = tok_pos;
+                        cursor.prev_allows_regex = tok_regex;
                         return;
                     }
                     nest -= 1;
-                }
-                JsToken::Punct(b'=') if nest == 0 => {
-                    saw_equals = true;
+                    prev_is_dot = false;
                 }
                 JsToken::Punct(b',') if nest == 0 => {
                     break;
@@ -1126,13 +1135,25 @@ fn parse_exported_var_bindings<'a>(cursor: &mut JsTokenCursor<'a>, summary: &mut
                 JsToken::Punct(b';') if nest == 0 => {
                     return;
                 }
-                JsToken::Ident("export" | "import") if nest == 0 && !saw_equals => {
+                JsToken::Ident("export" | "const" | "let" | "var") if nest == 0 && !prev_is_dot => {
+                    cursor.pos = tok_pos;
+                    cursor.prev_allows_regex = tok_regex;
                     return;
                 }
-                _ => {}
+                JsToken::Ident("import") if nest == 0 && !prev_is_dot => {
+                    let mut peek = cursor.clone();
+                    if !matches!(peek.next_token(), Some(JsToken::Punct(b'(' | b'.'))) {
+                        cursor.pos = tok_pos;
+                        cursor.prev_allows_regex = tok_regex;
+                        return;
+                    }
+                    prev_is_dot = false;
+                }
+                _ => {
+                    prev_is_dot = matches!(tok, JsToken::Punct(b'.'));
+                }
             }
         }
-        // Only continue another declarator if the loop broke on `,`.
         if cursor.pos >= cursor.bytes.len() {
             return;
         }
@@ -1389,35 +1410,132 @@ struct TsConfigData {
     references: Vec<String>,
 }
 
+fn is_node_modules_or_dts_target(target: &str) -> bool {
+    let norm = target.replace('\\', "/");
+    let lower = norm.to_ascii_lowercase();
+    if lower.ends_with(".d.ts") || lower.ends_with(".d.mts") || lower.ends_with(".d.cts") {
+        return true;
+    }
+    norm.split('/').any(|seg| seg == "node_modules")
+}
+
+fn is_path_in_node_modules_or_dts(path: &Path) -> bool {
+    if path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|name| {
+            let lower = name.to_ascii_lowercase();
+            lower.ends_with(".d.ts") || lower.ends_with(".d.mts") || lower.ends_with(".d.cts")
+        })
+    {
+        return true;
+    }
+    path.components()
+        .any(|c| c.as_os_str() == std::ffi::OsStr::new("node_modules"))
+}
+
+fn is_resolvable_npm_package_in_roots(
+    spec: &str,
+    base_dir: &Path,
+    allowed_roots: &[PathBuf],
+) -> bool {
+    let Some(pkg_name) = crate::npm::npm_package_from_specifier(spec) else {
+        return false;
+    };
+    let mut dirs_to_check: Vec<&Path> = Vec::with_capacity(allowed_roots.len() + 1);
+    dirs_to_check.push(base_dir);
+    for root in allowed_roots {
+        if !dirs_to_check.contains(&root.as_path()) {
+            dirs_to_check.push(root.as_path());
+        }
+    }
+    let mut visited_ancestors: BTreeSet<PathBuf> = BTreeSet::new();
+    for start in dirs_to_check {
+        let mut cur = Some(start);
+        while let Some(dir) = cur {
+            if !visited_ancestors.insert(dir.to_path_buf()) {
+                break;
+            }
+            let mut candidate = dir.join("node_modules");
+            for seg in pkg_name.split('/') {
+                candidate.push(seg);
+            }
+            if candidate.is_dir() || candidate.is_file() {
+                return true;
+            }
+            cur = dir.parent();
+        }
+    }
+    false
+}
+
 impl TsConfigData {
     fn has_path_options(&self) -> bool {
         !self.paths.is_empty() || self.base_url.is_some()
     }
 
     fn resolve_alias(&self, spec: &str, allowed_roots: &[PathBuf]) -> Option<Result<PathBuf>> {
+        struct TsPathMatch<'a> {
+            tier: u8,
+            static_len: usize,
+            pattern: &'a str,
+            wildcard: Option<&'a str>,
+            targets: &'a [String],
+        }
+        // Order matching patterns by TypeScript specificity: exact matches first, then
+        // non-catch-all wildcards (longest static prefix+suffix first), then catch-all `*` last.
+        let mut matches: Vec<TsPathMatch<'_>> = Vec::new();
         for (pattern, targets) in &self.paths {
-            let matched_wildcard = if let Some((prefix, suffix)) = pattern.split_once('*') {
+            if let Some((prefix, suffix)) = pattern.split_once('*') {
                 if spec.len() < prefix.len() + suffix.len()
                     || !spec.starts_with(prefix)
                     || !spec.ends_with(suffix)
                 {
                     continue;
                 }
-                Some(&spec[prefix.len()..spec.len() - suffix.len()])
-            } else {
-                if spec != pattern {
+                let wild = &spec[prefix.len()..spec.len() - suffix.len()];
+                let tier = if pattern == "*" { 2 } else { 1 };
+                let static_len = prefix.len() + suffix.len();
+                matches.push(TsPathMatch {
+                    tier,
+                    static_len,
+                    pattern: pattern.as_str(),
+                    wildcard: Some(wild),
+                    targets: targets.as_slice(),
+                });
+            } else if spec == pattern {
+                matches.push(TsPathMatch {
+                    tier: 0,
+                    static_len: pattern.len(),
+                    pattern: pattern.as_str(),
+                    wildcard: None,
+                    targets: targets.as_slice(),
+                });
+            }
+        }
+        matches.sort_by(|a, b| {
+            a.tier
+                .cmp(&b.tier)
+                .then_with(|| b.static_len.cmp(&a.static_len))
+                .then_with(|| a.pattern.cmp(b.pattern))
+        });
+
+        for m in matches {
+            let mut saw_local_target = false;
+            for target in m.targets {
+                if is_node_modules_or_dts_target(target) {
                     continue;
                 }
-                None
-            };
-
-            for target in targets {
-                let replaced = match matched_wildcard {
+                saw_local_target = true;
+                let replaced = match m.wildcard {
                     Some(wild) => target.replace('*', wild),
                     None => target.clone(),
                 };
                 let candidate = join_posix_relative(&self.paths_base, &replaced);
                 if let Some(found) = resolve_file_with_extensions(&candidate) {
+                    if is_path_in_node_modules_or_dts(&found) {
+                        continue;
+                    }
                     return Some(validate_within_roots(
                         &found,
                         allowed_roots,
@@ -1425,8 +1543,19 @@ impl TsConfigData {
                     ));
                 }
             }
+            // Catch-all `"*"` and type-only / `node_modules` path mappings (e.g.
+            // `"react": ["./node_modules/@types/react"]`) are fallback/type overrides, not
+            // exclusive local bundle aliases; likewise, if `spec` resolves to a real npm package
+            // in `node_modules`, keep it as a bare external package rather than rejecting it.
+            if m.pattern == "*" || !saw_local_target {
+                continue;
+            }
+            if is_resolvable_npm_package_in_roots(spec, &self.dir, allowed_roots) {
+                return None;
+            }
             return Some(Err(MiresError::Build(format!(
-                "path alias `{spec}` matched `{pattern}` in `{}` but no target file exists",
+                "path alias `{spec}` matched `{}` in `{}` but no target file exists",
+                m.pattern,
                 self.config_path.display()
             ))));
         }
@@ -1436,7 +1565,13 @@ impl TsConfigData {
     fn reverse_aliases_for_file(&self, canon_file: &Path) -> BTreeSet<String> {
         let mut out = BTreeSet::new();
         for (pattern, targets) in &self.paths {
+            if pattern == "*" {
+                continue;
+            }
             for target in targets {
+                if is_node_modules_or_dts_target(target) {
+                    continue;
+                }
                 if let Some((pat_prefix, pat_suffix)) = pattern.split_once('*') {
                     let Some((tgt_prefix, tgt_suffix)) = target.split_once('*') else {
                         continue;
@@ -1526,6 +1661,7 @@ const USE_CLIENT_SCAN_SKIP_DIRS: &[&str] = &[
 ];
 
 const MAX_USE_CLIENT_SCAN_FILES: usize = 4096;
+const MAX_USE_CLIENT_SCAN_DEPTH: usize = 64;
 
 /// Scan crate-local (and optional `js_dir`) JS/TS/TSX/JSX modules for a leading `"use client"`
 /// directive, returning:
@@ -1538,7 +1674,7 @@ pub(super) fn discover_local_use_client_specifiers(
     workspace_root: &Path,
     out_dir: &Path,
 ) -> (BTreeSet<String>, Vec<PathBuf>) {
-    let (_allowed_roots, search_bases, tsconfig_dirs) =
+    let (allowed_roots, search_bases, tsconfig_dirs) =
         compute_allowed_roots_and_bases(manifest_dir, js_dir, workspace_root);
     let tsconfig = discover_tsconfig(&tsconfig_dirs);
     let canon_out = canonicalize_clean(out_dir);
@@ -1554,11 +1690,18 @@ pub(super) fn discover_local_use_client_specifiers(
 
     let mut client_files: BTreeSet<PathBuf> = BTreeSet::new();
     let mut visited_files = 0usize;
-    let mut stack: Vec<PathBuf> = scan_roots;
+    let mut visited_dirs: BTreeSet<PathBuf> = BTreeSet::new();
+    let mut stack: Vec<(PathBuf, usize)> = Vec::new();
+    for root in scan_roots {
+        let canon_root = canonicalize_clean(&root);
+        if canon_root != canon_out && visited_dirs.insert(canon_root) {
+            stack.push((root, 0));
+        }
+    }
 
-    while let Some(dir) = stack.pop() {
-        if visited_files >= MAX_USE_CLIENT_SCAN_FILES {
-            break;
+    while let Some((dir, depth)) = stack.pop() {
+        if visited_files >= MAX_USE_CLIENT_SCAN_FILES || depth > MAX_USE_CLIENT_SCAN_DEPTH {
+            continue;
         }
         let Ok(entries) = fs::read_dir(&dir) else {
             continue;
@@ -1577,10 +1720,12 @@ pub(super) fn discover_local_use_client_specifiers(
                     continue;
                 }
                 let canon_dir = canonicalize_clean(&path);
-                if canon_dir == canon_out {
+                if canon_dir == canon_out || !visited_dirs.insert(canon_dir) {
                     continue;
                 }
-                stack.push(path);
+                if depth < MAX_USE_CLIENT_SCAN_DEPTH {
+                    stack.push((path, depth + 1));
+                }
                 continue;
             }
             if !path.is_file() {
@@ -1624,10 +1769,20 @@ pub(super) fn discover_local_use_client_specifiers(
                 continue;
             };
             for variant in module_specifier_variants(&rel) {
-                if variant.starts_with("../") {
-                    specifiers.insert(variant);
+                let candidate_spec = if variant.starts_with("../") {
+                    variant
                 } else {
-                    specifiers.insert(format!("./{variant}"));
+                    format!("./{variant}")
+                };
+                // Emit `candidate_spec` only when resolving it across `search_bases` actually
+                // hits `canon_file`, avoiding basename/relative collisions with same-named
+                // server-safe modules in higher-priority search directories.
+                let resolves_to_self = matches!(
+                    resolve_relative_entry(&candidate_spec, &search_bases, &allowed_roots),
+                    RelativeResolution::Found { source_path, .. } if source_path == *canon_file
+                );
+                if resolves_to_self {
+                    specifiers.insert(candidate_spec);
                 }
             }
         }
@@ -3501,6 +3656,134 @@ export * as \"quoted-ns\" from './quoted-ns.mjs';\n\
         assert!(!has_any_js_export(no_exports));
         assert_eq!(summary_no_exp.specifiers.len(), 1);
         assert_eq!(summary_no_exp.specifiers[0].specifier, "./only-import.mjs");
+    }
+
+    #[test]
+    fn extract_esm_exports_handles_semicolon_free_declarations_and_dynamic_imports() {
+        let js = "\
+export const a = 1
+export const b = () => 2
+export let c = \"hi\"
+const internal = 10, helper = 20
+export const d = import(\"./lazy.mjs\")
+export const e = import.meta.url
+export const f = obj.export
+import { something } from \"./other.mjs\"
+export const g = 3, h = { export: 1, import: 2 }
+export var i = () => {
+  const inner = 1
+  return inner
+}
+export default 42
+export function fnAfterDefault() {}
+";
+        let summary = extract_esm_exports(js);
+        assert!(summary.has_default);
+        let expected: BTreeSet<String> = [
+            "a",
+            "b",
+            "c",
+            "d",
+            "e",
+            "f",
+            "g",
+            "h",
+            "i",
+            "fnAfterDefault",
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+        assert_eq!(summary.names, expected);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn discover_local_use_client_specifiers_terminates_on_symlink_cycle() {
+        use std::os::unix::fs::symlink;
+
+        let dir = TempDirGuard::create_unique(&std::env::temp_dir(), "cargo-mires-symlink-cycle")
+            .unwrap();
+        let crate_dir = dir.path();
+        let src_dir = crate_dir.join("src");
+        let nested_dir = src_dir.join("nested");
+        let out_dir = crate_dir.join("dist");
+        fs::create_dir_all(&nested_dir).unwrap();
+        fs::create_dir_all(&out_dir).unwrap();
+
+        fs::write(
+            src_dir.join("client_box.tsx"),
+            "\"use client\";\nexport const Box = () => null;\n",
+        )
+        .unwrap();
+        // Self-cycle and ancestor-cycle symlinks with empty dirs inside.
+        symlink(crate_dir, nested_dir.join("loop_to_root")).unwrap();
+        symlink(&nested_dir, nested_dir.join("loop_to_self")).unwrap();
+
+        let (specifiers, _dirs) =
+            discover_local_use_client_specifiers(crate_dir, None, crate_dir, &out_dir);
+        assert!(
+            specifiers.contains("./client_box.tsx"),
+            "must discover client_box.tsx without hanging on symlink cycles: {specifiers:?}"
+        );
+        assert!(specifiers.contains("./client_box"));
+    }
+
+    #[test]
+    fn tsconfig_paths_catchall_and_types_mapping_allow_real_bare_npm_packages() {
+        let dir =
+            TempDirGuard::create_unique(&std::env::temp_dir(), "cargo-mires-tsconfig-real-pkg")
+                .unwrap();
+        let src = dir.path().join("src");
+        let types_react = dir.path().join("node_modules").join("@types").join("react");
+        let real_pkg = dir.path().join("node_modules").join("my-real-pkg");
+        fs::create_dir_all(&src).unwrap();
+        fs::create_dir_all(&types_react).unwrap();
+        fs::create_dir_all(&real_pkg).unwrap();
+
+        fs::write(src.join("local.ts"), "export const ok = true;\n").unwrap();
+        fs::write(
+            types_react.join("index.d.ts"),
+            "export declare const x: number;\n",
+        )
+        .unwrap();
+        fs::write(real_pkg.join("index.js"), "export const real = 1;\n").unwrap();
+        fs::write(
+            dir.path().join("tsconfig.json"),
+            r#"{
+              "compilerOptions": {
+                "baseUrl": ".",
+                "paths": {
+                  "*": ["./src/types/*"],
+                  "react": ["./node_modules/@types/react"],
+                  "my-real-pkg": ["./types/missing-shim"],
+                  "@/*": ["./src/*"]
+                }
+              }
+            }"#,
+        )
+        .unwrap();
+
+        let ts = discover_tsconfig(&[dir.path().to_path_buf()]).expect("load tsconfig");
+        let allowed = vec![canonicalize_clean(dir.path())];
+
+        // Catch-all `*` must not reject bare npm imports like `clsx`.
+        assert!(ts.resolve_alias("clsx", &allowed).is_none());
+        // `"react": ["./node_modules/@types/react"]` must not reject or bundle `react`.
+        assert!(ts.resolve_alias("react", &allowed).is_none());
+        // Installed npm package in `node_modules` must not be rejected as a missing path alias.
+        assert!(ts.resolve_alias("my-real-pkg", &allowed).is_none());
+        // Genuine local alias `@/local` still resolves.
+        let resolved = ts
+            .resolve_alias("@/local", &allowed)
+            .expect("alias matches")
+            .expect("target exists");
+        assert_eq!(resolved, canonicalize_clean(&src.join("local.ts")));
+        // Missing explicit alias `@/missing` still fails closed.
+        assert!(ts
+            .resolve_alias("@/missing", &allowed)
+            .expect("alias matches")
+            .is_err());
     }
 
     #[test]

@@ -1872,14 +1872,14 @@ impl Parser {
         if self.is_ident("unique") && self.peek_is_ident(1, "symbol") {
             self.bump();
             self.bump();
-            return Ok(TsType::Primitive(TsPrimitive::Symbol));
+            return Ok(TsType::Primitive(TsPrimitive::UniqueSymbol));
         }
         if self.is_ident("keyof") {
             self.bump();
             let inner = self.parse_prefix_type()?;
             return Ok(TsType::KeyOf(Box::new(inner)));
         }
-        if self.is_ident("infer") {
+        if self.is_ident("infer") && matches!(self.peek(1).kind, TokenKind::Ident(_)) {
             let span = self.current().span;
             self.bump();
             let name = self.expect_ident().unwrap_or_else(|_| "R".to_owned());

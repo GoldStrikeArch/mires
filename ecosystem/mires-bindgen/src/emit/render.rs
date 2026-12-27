@@ -139,6 +139,7 @@ pub(super) struct TypedCompanion<'a> {
     pub(super) tps: Vec<String>,
     pub(super) params: Vec<TsParam>,
     pub(super) ret: Option<TsType>,
+    pub(super) owner_slots: BTreeSet<usize>,
 }
 
 /// Result of analyzing function/method generic parameters for linked-default unification,
@@ -1647,6 +1648,12 @@ impl<'a> EmitContext<'a> {
             &type_param_set,
             Some(&mut self.sink),
         );
+        let promise_extends = self.program.extract_promise_extends(
+            &renamed_extends,
+            scope_id,
+            &type_param_set,
+            Some(&mut self.sink),
+        );
 
         // Value-level hybrid callable handle (`Fn & { methods/props }`, e.g. `UseBoundStore<S>`):
         // emit as an opaque `js_bindings! { pub type ...; impl ... }` handle (safe for `typeof === "function"`)
@@ -1707,7 +1714,7 @@ impl<'a> EmitContext<'a> {
                             .program
                             .extract_callable_property_signatures(ty, scope_id)
                         {
-                            if should_promote_interface_callable_property(&sigs) {
+                            if should_promote_interface_callable_property(ty, &sigs) {
                                 if seen_js_keys.insert(name.clone()) {
                                     for (sig_idx, sig) in sigs.into_iter().enumerate() {
                                         methods.push(TsInterfaceMember::Method {
@@ -1809,6 +1816,101 @@ impl<'a> EmitContext<'a> {
             }
         }
 
+        if let Some(promise_ext) = &promise_extends {
+            let existing_methods: BTreeSet<String> = methods
+                .iter()
+                .filter_map(|m| match m {
+                    TsInterfaceMember::Method { name, .. } => Some(name.clone()),
+                    _ => None,
+                })
+                .collect();
+            let promise_any_ret = TsType::Reference(TsTypeRef {
+                path: vec!["Promise".to_owned()],
+                type_args: vec![TsType::Primitive(TsPrimitive::Any)],
+            });
+            let reject_cb = TsType::Function {
+                type_params: Vec::new(),
+                params: vec![TsParam {
+                    name: "reason".to_owned(),
+                    ty: TsType::Primitive(TsPrimitive::Any),
+                    kind: ParamKind::Required,
+                }],
+                return_type: Box::new(TsType::Primitive(TsPrimitive::Any)),
+            };
+            if !seen_js_keys.contains("then") && !existing_methods.contains("then") {
+                let fulfilled_params = if promise_ext.rust_inner.is_unit() {
+                    Vec::new()
+                } else {
+                    vec![TsParam {
+                        name: "value".to_owned(),
+                        ty: promise_ext.raw_inner.clone(),
+                        kind: ParamKind::Required,
+                    }]
+                };
+                methods.push(TsInterfaceMember::Method {
+                    doc: None,
+                    name: "then".to_owned(),
+                    type_params: Vec::new(),
+                    params: vec![
+                        TsParam {
+                            name: "onfulfilled".to_owned(),
+                            ty: TsType::Function {
+                                type_params: Vec::new(),
+                                params: fulfilled_params,
+                                return_type: Box::new(TsType::Primitive(TsPrimitive::Any)),
+                            },
+                            kind: ParamKind::Required,
+                        },
+                        TsParam {
+                            name: "onrejected".to_owned(),
+                            ty: reject_cb.clone(),
+                            kind: ParamKind::Optional,
+                        },
+                    ],
+                    return_type: Some(promise_any_ret.clone()),
+                    optional: false,
+                });
+            }
+            if promise_ext.is_full_promise {
+                if !seen_js_keys.contains("catch") && !existing_methods.contains("catch") {
+                    methods.push(TsInterfaceMember::Method {
+                        doc: None,
+                        name: "catch".to_owned(),
+                        type_params: Vec::new(),
+                        params: vec![TsParam {
+                            name: "onrejected".to_owned(),
+                            ty: reject_cb,
+                            kind: ParamKind::Required,
+                        }],
+                        return_type: Some(promise_any_ret),
+                        optional: false,
+                    });
+                }
+                if !seen_js_keys.contains("finally") && !existing_methods.contains("finally") {
+                    let finally_ret = TsType::Reference(TsTypeRef {
+                        path: vec!["Promise".to_owned()],
+                        type_args: vec![promise_ext.raw_inner.clone()],
+                    });
+                    methods.push(TsInterfaceMember::Method {
+                        doc: None,
+                        name: "finally".to_owned(),
+                        type_params: Vec::new(),
+                        params: vec![TsParam {
+                            name: "onfinally".to_owned(),
+                            ty: TsType::Function {
+                                type_params: Vec::new(),
+                                params: Vec::new(),
+                                return_type: Box::new(TsType::Primitive(TsPrimitive::Void)),
+                            },
+                            kind: ParamKind::Required,
+                        }],
+                        return_type: Some(finally_ret),
+                        optional: false,
+                    });
+                }
+            }
+        }
+
         // Determine whether `rename_all = "camelCase"` makes the interface cleaner.
         let use_camel_case = fields.iter().any(|f| {
             let raw = strip_raw_prefix(&f.rust_ident);
@@ -1872,17 +1974,109 @@ impl<'a> EmitContext<'a> {
             let _ = writeln!(out, "{pad}}}\n");
         }
 
-        let (in_bindings, after_bindings) = self.emit_interface_impl_block(&InterfaceImplSpec {
-            struct_name: &struct_name,
-            generics_decl: &generics_decl,
-            type_param_list: &type_param_list,
-            type_param_set: &type_param_set,
-            fields: &fields,
-            methods: &methods,
-            indexers: &indexers,
-            scope_id,
-            indent,
-        });
+        let (in_bindings, mut after_bindings) =
+            self.emit_interface_impl_block(&InterfaceImplSpec {
+                struct_name: &struct_name,
+                generics_decl: &generics_decl,
+                type_param_list: &type_param_list,
+                type_param_set: &type_param_set,
+                fields: &fields,
+                methods: &methods,
+                indexers: &indexers,
+                scope_id,
+                indent,
+            });
+
+        if let Some(promise_ext) = &promise_extends {
+            let inner_rendered = self.program.render_type(scope_id, &promise_ext.rust_inner);
+            let typed_promise = format!("::mires::TypedPromise<{inner_rendered}>");
+            let has_as_promise = fields
+                .iter()
+                .any(|f| strip_raw_prefix(&f.rust_ident) == "as_promise")
+                || methods.iter().any(|m| {
+                    matches!(m, TsInterfaceMember::Method { name, .. } if strip_raw_prefix(&sanitize_snake_ident(name)) == "as_promise")
+                });
+            let promise_from_val =
+                "::mires::TypedPromise::from_promise(self.as_value().read::<::mires::Promise>())";
+            if !has_as_promise {
+                let _ = writeln!(
+                    out,
+                    "{pad}impl{generics_decl} {struct_name}{generics_decl} {{"
+                );
+                let _ = writeln!(out, "{pad}    #[inline]");
+                let _ = writeln!(out, "{pad}    #[must_use]");
+                let _ = writeln!(
+                    out,
+                    "{pad}    pub fn as_promise(self) -> {typed_promise} {{"
+                );
+                let _ = writeln!(out, "{pad}        {promise_from_val}");
+                let _ = writeln!(out, "{pad}    }}");
+                let _ = writeln!(out, "{pad}}}\n");
+            }
+            let after_buf = after_bindings.get_or_insert_with(String::new);
+            let _ = writeln!(
+                after_buf,
+                "{pad}impl{generics_decl} ::core::convert::From<{struct_name}{generics_decl}> for {typed_promise} {{"
+            );
+            let _ = writeln!(after_buf, "{pad}    #[inline]");
+            let _ = writeln!(
+                after_buf,
+                "{pad}    fn from(value: {struct_name}{generics_decl}) -> Self {{"
+            );
+            let _ = writeln!(
+                after_buf,
+                "{pad}        ::mires::TypedPromise::from_promise(value.as_value().read::<::mires::Promise>())"
+            );
+            let _ = writeln!(after_buf, "{pad}    }}");
+            let _ = writeln!(after_buf, "{pad}}}\n");
+            let _ = writeln!(
+                after_buf,
+                "{pad}impl{generics_decl} ::core::convert::From<{struct_name}{generics_decl}> for ::mires::Promise {{"
+            );
+            let _ = writeln!(after_buf, "{pad}    #[inline]");
+            let _ = writeln!(
+                after_buf,
+                "{pad}    fn from(value: {struct_name}{generics_decl}) -> Self {{"
+            );
+            let _ = writeln!(
+                after_buf,
+                "{pad}        value.as_value().read::<::mires::Promise>()"
+            );
+            let _ = writeln!(after_buf, "{pad}    }}");
+            let _ = writeln!(after_buf, "{pad}}}\n");
+
+            let inner_mentions_tp = type_param_list
+                .iter()
+                .any(|tp| promise_ext.rust_inner.mentions_param(tp));
+            let where_clause = if inner_mentions_tp {
+                format!("\n{pad}where\n{pad}    {inner_rendered}: ::mires::HostCallReturn,")
+            } else {
+                String::new()
+            };
+            let _ = writeln!(
+                after_buf,
+                "{pad}impl{generics_decl} ::core::future::IntoFuture for {struct_name}{generics_decl}{where_clause} {{"
+            );
+            let _ = writeln!(
+                after_buf,
+                "{pad}    type Output = ::core::result::Result<{inner_rendered}, ::mires::JsValue>;"
+            );
+            let _ = writeln!(
+                after_buf,
+                "{pad}    type IntoFuture = ::mires::TypedPromiseFuture<{inner_rendered}>;"
+            );
+            let _ = writeln!(after_buf, "{pad}    #[inline]");
+            let _ = writeln!(
+                after_buf,
+                "{pad}    fn into_future(self) -> Self::IntoFuture {{"
+            );
+            let _ = writeln!(
+                after_buf,
+                "{pad}        ::core::future::IntoFuture::into_future(::mires::TypedPromise::<{inner_rendered}>::from_promise(self.as_value().read::<::mires::Promise>()))"
+            );
+            let _ = writeln!(after_buf, "{pad}    }}");
+            let _ = writeln!(after_buf, "{pad}}}\n");
+        }
 
         TypeEmitPieces {
             before_bindings: out,
@@ -2225,9 +2419,16 @@ impl<'a> EmitContext<'a> {
             opt_count: usize,
         }
 
+        struct HybridTypedCompanion {
+            tps: Vec<String>,
+            params: Vec<TsParam>,
+            ret: Option<TsType>,
+            owner_slots: BTreeSet<usize>,
+        }
+
         let mut deduped: Vec<LoweredCall> = Vec::new();
         let mut dedup_map: BTreeMap<CanonicalParamSig, usize> = BTreeMap::new();
-        let mut typed_companions: Vec<(Vec<String>, Vec<TsParam>, Option<TsType>)> = Vec::new();
+        let mut typed_companions: Vec<HybridTypedCompanion> = Vec::new();
         let mut typed_dedup: BTreeMap<CanonicalParamSig, usize> = BTreeMap::new();
 
         for sig in call_sigs {
@@ -2278,6 +2479,24 @@ impl<'a> EmitContext<'a> {
                 canonicalize_param_sig(&probe_params, probe_ret.as_ref(), &fn_tp_set, is_variadic);
             let (req_count, opt_count) = split_trailing_optional_params(&analysis.primary_params);
 
+            let item = LoweredCall {
+                primary_tps: analysis.primary_tps,
+                primary_params: analysis.primary_params,
+                primary_ret: analysis.primary_ret,
+                probe_params,
+                req_count,
+                opt_count,
+            };
+            let dedup_slot = if let Some(&slot) = dedup_map.get(&canon) {
+                deduped[slot] = item;
+                slot
+            } else {
+                let slot = deduped.len();
+                dedup_map.insert(canon, slot);
+                deduped.push(item);
+                slot
+            };
+
             if let Some((t_tps, t_params, t_ret)) = analysis.full_typed_companion {
                 let mut t_active = owner_base_set.clone();
                 t_active.extend(t_tps.iter().cloned());
@@ -2288,28 +2507,22 @@ impl<'a> EmitContext<'a> {
                 let t_set: BTreeSet<String> = t_tps.iter().cloned().collect();
                 let t_canon = canonicalize_param_sig(&t_probe, t_ret_probe.as_ref(), &t_set, t_var);
                 if let Some(&slot) = typed_dedup.get(&t_canon) {
-                    typed_companions[slot] = (t_tps, t_params, t_ret);
+                    typed_companions[slot].tps = t_tps;
+                    typed_companions[slot].params = t_params;
+                    typed_companions[slot].ret = t_ret;
+                    typed_companions[slot].owner_slots.insert(dedup_slot);
                 } else {
                     let slot = typed_companions.len();
                     typed_dedup.insert(t_canon, slot);
-                    typed_companions.push((t_tps, t_params, t_ret));
+                    let mut owner_slots = BTreeSet::new();
+                    owner_slots.insert(dedup_slot);
+                    typed_companions.push(HybridTypedCompanion {
+                        tps: t_tps,
+                        params: t_params,
+                        ret: t_ret,
+                        owner_slots,
+                    });
                 }
-            }
-
-            let item = LoweredCall {
-                primary_tps: analysis.primary_tps,
-                primary_params: analysis.primary_params,
-                primary_ret: analysis.primary_ret,
-                probe_params,
-                req_count,
-                opt_count,
-            };
-            if let Some(&slot) = dedup_map.get(&canon) {
-                deduped[slot] = item;
-            } else {
-                let slot = deduped.len();
-                dedup_map.insert(canon, slot);
-                deduped.push(item);
             }
         }
 
@@ -2453,11 +2666,29 @@ impl<'a> EmitContext<'a> {
             }
         }
 
-        for (t_tps, t_params, t_ret) in typed_companions {
+        let mut typed_order: Vec<usize> = Vec::with_capacity(typed_companions.len());
+        for (idx, tc) in typed_companions.iter().enumerate() {
+            if tc.owner_slots.contains(&primary_idx) {
+                typed_order.push(idx);
+            }
+        }
+        for (idx, tc) in typed_companions.iter().enumerate() {
+            if !tc.owner_slots.contains(&primary_idx) {
+                typed_order.push(idx);
+            }
+        }
+
+        for tc_idx in typed_order {
+            let HybridTypedCompanion {
+                tps: t_tps,
+                params: t_params,
+                ret: t_ret,
+                ..
+            } = &typed_companions[tc_idx];
             let mut active = owner_base_set.clone();
             active.extend(t_tps.iter().cloned());
             let (prepared, is_variadic) =
-                self.prepare_fn_params(&t_params, scope_id, &active, Some(owner_name));
+                self.prepare_fn_params(t_params, scope_id, &active, Some(owner_name));
             let ret_ty = self.map_return_type(t_ret.as_ref(), scope_id, &active, Some(owner_name));
             let kept_tps: Vec<String> = t_tps
                 .iter()
@@ -2784,8 +3015,20 @@ impl<'a> EmitContext<'a> {
             }
         }
         if !subst.is_empty() {
-            for (_, param_ty) in prepared_params.iter_mut() {
-                *param_ty = param_ty.substitute_params(&subst);
+            // Only apply callback-return-only erasure when doing so leaves no other live
+            // function/method-level type parameters, because `IntoJsFn` ergonomic wrappers only
+            // activate when `kept_tps.is_empty()`. Otherwise erasing `B -> JsValue` while `A`
+            // stays generic would drop the callback's generic return type without enabling
+            // closure conversion.
+            let leaves_other_kept_tp = candidate_tps.iter().any(|tp| {
+                !subst.contains_key(tp)
+                    && (ret_ty.is_some_and(|r| r.mentions_param(tp))
+                        || prepared_params.iter().any(|(_, ty)| ty.mentions_param(tp)))
+            });
+            if !leaves_other_kept_tp {
+                for (_, param_ty) in prepared_params.iter_mut() {
+                    *param_ty = param_ty.substitute_params(&subst);
+                }
             }
         }
     }
@@ -4192,33 +4435,6 @@ impl<'a> EmitContext<'a> {
                 canonicalize_param_sig(&probe_params, probe_ret.as_ref(), &tp_set, is_variadic);
             let (req_count, opt_count) = split_trailing_optional_params(&analysis.primary_params);
 
-            if let Some((t_tps, t_params, t_ret)) = analysis.full_typed_companion {
-                let t_set: BTreeSet<String> = t_tps.iter().cloned().collect();
-                let (t_probe, t_var) =
-                    self.probe_fn_params(&t_params, scope.scope_id, &t_set, None);
-                let t_ret_probe =
-                    self.probe_return_type(t_ret.as_ref(), scope.scope_id, &t_set, None);
-                let t_canon = canonicalize_param_sig(&t_probe, t_ret_probe.as_ref(), &t_set, t_var);
-                if let Some(&slot) = typed_dedup.get(&t_canon) {
-                    let prev_doc = typed_companions[slot].doc;
-                    typed_companions[slot] = TypedCompanion {
-                        doc: f.doc.as_deref().or(prev_doc),
-                        tps: t_tps,
-                        params: t_params,
-                        ret: t_ret,
-                    };
-                } else {
-                    let slot = typed_companions.len();
-                    typed_dedup.insert(t_canon, slot);
-                    typed_companions.push(TypedCompanion {
-                        doc: f.doc.as_deref(),
-                        tps: t_tps,
-                        params: t_params,
-                        ret: t_ret,
-                    });
-                }
-            }
-
             let entry = LoweredFn {
                 doc: f.doc.as_deref(),
                 primary_tps: analysis.primary_tps,
@@ -4228,16 +4444,47 @@ impl<'a> EmitContext<'a> {
                 req_count,
                 opt_count,
             };
-            if let Some(&slot) = dedup_map.get(&canon) {
+            let dedup_slot = if let Some(&slot) = dedup_map.get(&canon) {
                 let prev_doc = deduped[slot].doc;
                 deduped[slot] = LoweredFn {
                     doc: entry.doc.or(prev_doc),
                     ..entry
                 };
+                slot
             } else {
                 let slot = deduped.len();
                 dedup_map.insert(canon, slot);
                 deduped.push(entry);
+                slot
+            };
+
+            if let Some((t_tps, t_params, t_ret)) = analysis.full_typed_companion {
+                let t_set: BTreeSet<String> = t_tps.iter().cloned().collect();
+                let (t_probe, t_var) =
+                    self.probe_fn_params(&t_params, scope.scope_id, &t_set, None);
+                let t_ret_probe =
+                    self.probe_return_type(t_ret.as_ref(), scope.scope_id, &t_set, None);
+                let t_canon = canonicalize_param_sig(&t_probe, t_ret_probe.as_ref(), &t_set, t_var);
+                if let Some(&slot) = typed_dedup.get(&t_canon) {
+                    let prev_doc = typed_companions[slot].doc;
+                    typed_companions[slot].doc = f.doc.as_deref().or(prev_doc);
+                    typed_companions[slot].tps = t_tps;
+                    typed_companions[slot].params = t_params;
+                    typed_companions[slot].ret = t_ret;
+                    typed_companions[slot].owner_slots.insert(dedup_slot);
+                } else {
+                    let slot = typed_companions.len();
+                    typed_dedup.insert(t_canon, slot);
+                    let mut owner_slots = BTreeSet::new();
+                    owner_slots.insert(dedup_slot);
+                    typed_companions.push(TypedCompanion {
+                        doc: f.doc.as_deref(),
+                        tps: t_tps,
+                        params: t_params,
+                        ret: t_ret,
+                        owner_slots,
+                    });
+                }
             }
         }
 
@@ -4365,15 +4612,30 @@ impl<'a> EmitContext<'a> {
             }
         }
 
-        for TypedCompanion {
-            doc,
-            tps: t_tps,
-            params: t_params,
-            ret: t_ret,
-        } in typed_companions
-        {
+        // Emit the typed companion corresponding to `primary_idx` first so bare `*_typed` always
+        // binds the chosen primary overload (e.g. `use_query_typed` -> `UseQueryOptions`).
+        let mut typed_order: Vec<usize> = Vec::with_capacity(typed_companions.len());
+        for (idx, tc) in typed_companions.iter().enumerate() {
+            if tc.owner_slots.contains(&primary_idx) {
+                typed_order.push(idx);
+            }
+        }
+        for (idx, tc) in typed_companions.iter().enumerate() {
+            if !tc.owner_slots.contains(&primary_idx) {
+                typed_order.push(idx);
+            }
+        }
+
+        for tc_idx in typed_order {
+            let TypedCompanion {
+                doc,
+                tps: t_tps,
+                params: t_params,
+                ret: t_ret,
+                ..
+            } = &typed_companions[tc_idx];
             let t_set: BTreeSet<String> = t_tps.iter().cloned().collect();
-            let (t_probe, _) = self.probe_fn_params(&t_params, scope.scope_id, &t_set, None);
+            let (t_probe, _) = self.probe_fn_params(t_params, scope.scope_id, &t_set, None);
             let t_ret_mapped = t_ret.as_ref().map(|r| {
                 self.program
                     .map_type(r, TypePos::Return, scope.scope_id, &t_set, None, None)
@@ -4400,11 +4662,11 @@ impl<'a> EmitContext<'a> {
             );
             self.emit_one_function_binding(
                 out,
-                doc,
+                *doc,
                 &typed_fn,
                 &js_path,
                 &kept_tps,
-                &t_params,
+                t_params,
                 t_ret.as_ref(),
                 scope,
             );

@@ -64,7 +64,7 @@ fn metadata_overrides_defaults_and_cli_overrides_metadata() {
         dts: Some(true),
         source_map: Some(false),
         boundary_checks: Some(false),
-        use_client: Some(true),
+        use_client: Some(crate::cli::UseClientMode::Always),
         profile: Some(Profile::ReleaseSize),
         ecma_target: Some(EcmaTarget::Es2020),
         out_dir: Some("dist".to_owned()),
@@ -1246,4 +1246,46 @@ fn parses_and_resolves_js_dir_metadata_kebab_and_snake_case() {
     )
     .unwrap();
     assert_eq!(ctx.js_dir, Some(PathBuf::from("/ws").join("shop ui")));
+}
+
+#[test]
+fn parses_three_state_use_client_metadata() {
+    use crate::cli::UseClientMode;
+
+    let m_true = parse_mires_metadata(&serde_json::json!({
+        "mires": { "use-client": true }
+    }))
+    .unwrap();
+    assert_eq!(m_true.use_client, Some(UseClientMode::Always));
+
+    let m_false = parse_mires_metadata(&serde_json::json!({
+        "mires": { "use-client": false }
+    }))
+    .unwrap();
+    assert_eq!(m_false.use_client, Some(UseClientMode::Off));
+
+    let m_auto = parse_mires_metadata(&serde_json::json!({
+        "mires": { "use-client": "auto" }
+    }))
+    .unwrap();
+    assert_eq!(m_auto.use_client, Some(UseClientMode::Auto));
+
+    let m_always = parse_mires_metadata(&serde_json::json!({
+        "mires": { "use_client": "always" }
+    }))
+    .unwrap();
+    assert_eq!(m_always.use_client, Some(UseClientMode::Always));
+
+    let m_off = parse_mires_metadata(&serde_json::json!({
+        "mires": { "use-client": "off" }
+    }))
+    .unwrap();
+    assert_eq!(m_off.use_client, Some(UseClientMode::Off));
+
+    let err = parse_mires_metadata(&serde_json::json!({
+        "mires": { "use-client": "sometimes" }
+    }))
+    .unwrap_err()
+    .to_string();
+    assert!(err.contains("use-client"), "{err}");
 }

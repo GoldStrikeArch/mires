@@ -1159,7 +1159,9 @@ function buildLoaderCargoArgs(opts, crateDir, profile) {
   } else if (opts.boundaryChecks === false) {
     args.push("--no-boundary-checks");
   }
-  if (opts.useClient === true || opts.useClient === "auto") {
+  if (opts.useClient === "auto") {
+    args.push("--use-client=auto");
+  } else if (opts.useClient === true) {
     args.push("--use-client");
   } else if (opts.useClient === false) {
     args.push("--no-use-client");

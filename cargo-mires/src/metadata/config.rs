@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::cli::{
     normalize_reexport_crate, CfgSpec, ChunkSpec, DiscoverChunks, EcmaTarget, MessageFormat,
-    OutputFormat, PanicFmt, PanicMode, Profile, RuntimeDelivery, RuntimeMode,
+    OutputFormat, PanicFmt, PanicMode, Profile, RuntimeDelivery, RuntimeMode, UseClientMode,
 };
 use crate::error::{MiresError, Result};
 
@@ -287,10 +287,6 @@ pub struct ResolvedCheckConfig {
 }
 
 /// Fully merged build configuration after applying `CLI > [package.metadata.mires] > defaults`.
-#[expect(
-    clippy::struct_excessive_bools,
-    reason = "resolved build config with orthogonal emit sidecar, boundary-check, and directive flags"
-)]
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ResolvedBuildConfig {
     pub mode: BuildMode,
@@ -300,7 +296,7 @@ pub struct ResolvedBuildConfig {
     pub dts: bool,
     pub source_map: bool,
     pub boundary_checks: bool,
-    pub use_client: bool,
+    pub use_client: UseClientMode,
     pub npm: Option<ResolvedNpmConfig>,
     pub panic: PanicMode,
     pub panic_fmt: PanicFmt,
@@ -357,7 +353,7 @@ pub struct MiresMetadata {
     pub dts: Option<bool>,
     pub source_map: Option<bool>,
     pub boundary_checks: Option<bool>,
-    pub use_client: Option<bool>,
+    pub use_client: Option<UseClientMode>,
     pub profile: Option<Profile>,
     pub ecma_target: Option<EcmaTarget>,
     pub out_dir: Option<String>,
@@ -388,7 +384,7 @@ struct RawMiresMetadata {
     #[serde(alias = "boundary_checks")]
     boundary_checks: Option<bool>,
     #[serde(alias = "use_client")]
-    use_client: Option<bool>,
+    use_client: Option<RawUseClientMetadata>,
     profile: Option<String>,
     #[serde(alias = "ecma_target")]
     ecma_target: Option<String>,
@@ -412,6 +408,17 @@ struct RawMiresMetadata {
     reexport: Vec<String>,
     #[serde(default)]
     bindgen: BTreeMap<String, BindgenEntryMetadata>,
+}
+
+/// Flexible `use-client` specification in `[package.metadata.mires]`.
+///
+/// Accepts either a boolean (`use-client = true` / `false`) or a mode string
+/// (`use-client = "auto"` / `"always"` / `"off"`).
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
+#[serde(untagged)]
+enum RawUseClientMetadata {
+    Bool(bool),
+    Mode(String),
 }
 
 /// Flexible npm packaging specification in `[package.metadata.mires]`.
@@ -588,6 +595,21 @@ impl RawMiresMetadata {
             }
         }
 
+        let use_client = match self.use_client {
+            None => None,
+            Some(RawUseClientMetadata::Bool(true)) => Some(UseClientMode::Always),
+            Some(RawUseClientMetadata::Bool(false)) => Some(UseClientMode::Off),
+            Some(RawUseClientMetadata::Mode(raw)) => {
+                let parsed = UseClientMode::parse(&raw).ok_or_else(|| {
+                    MiresError::Config(format!(
+                        "invalid `[package.metadata.mires].use-client` value `{raw}` \
+                         (expected `true`, `false`, `\"auto\"`, `\"always\"`, or `\"off\"`)"
+                    ))
+                })?;
+                Some(parsed)
+            }
+        };
+
         Ok(MiresMetadata {
             format,
             dev_esm: self.dev_esm,
@@ -595,7 +617,7 @@ impl RawMiresMetadata {
             dts: self.dts,
             source_map: self.source_map,
             boundary_checks: self.boundary_checks,
-            use_client: self.use_client,
+            use_client,
             profile,
             ecma_target,
             out_dir: self.out_dir,

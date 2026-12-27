@@ -471,12 +471,16 @@ impl TryFrom<JsValue> for JsArray<JsValue> {
     }
 }
 
-/// Extension methods for decoding any [`HostValue`] (including `#[js_interface]` views and
-/// `#[js_opaque]` handles) into owned Rust types or encoding a Rust value into a host handle.
+/// Extension methods for decoding JavaScript host handles (including `#[js_interface]` views,
+/// `#[js_opaque]` handles, and built-in handle types such as [`JsValue`],
+/// [`JsObject`](crate::JsObject), and [`JsString`]) into owned Rust types or encoding a Rust value
+/// into a host handle.
 ///
-/// Provided via a blanket-implemented trait rather than inherent methods on `#[js_interface]`
-/// structs so user inherent `impl` blocks and `js_bindings!` methods named `decode`,
-/// `decode_or_default`, or `from_rust` take priority without `E0592` collisions.
+/// Provided via a trait rather than inherent methods on `#[js_interface]` structs so user inherent
+/// `impl` blocks and `js_bindings!` methods named `decode`, `decode_or_default`, or `from_rust`
+/// take priority without `E0592` collisions. Implemented only for host-handle types (not Rust
+/// primitives such as `u32`, `i32`, `f64`, `bool`, or `&str`) so user extension traits defining
+/// `decode` on primitives never hit `E0034` ambiguity with `use mires::prelude::*`.
 pub trait JsInterfaceExt: HostValue {
     /// Decodes this JavaScript host value into any Rust type via compiler-driven marshaling
     /// ([`JsValue::decode`]), without requiring `#[derive(FromJs)]` or `serde`.
@@ -519,7 +523,15 @@ pub trait JsInterfaceExt: HostValue {
     }
 }
 
-impl<H: HostValue> JsInterfaceExt for H {}
+impl JsInterfaceExt for HostHandle {}
+impl JsInterfaceExt for JsValue {}
+impl JsInterfaceExt for crate::JsObject {}
+impl JsInterfaceExt for JsString {}
+impl JsInterfaceExt for JsArray<JsValue> {}
+impl JsInterfaceExt for crate::Promise {}
+impl<T> JsInterfaceExt for crate::TypedPromise<T> {}
+impl<Args, Ret> JsInterfaceExt for crate::JsFn<Args, Ret> {}
+impl JsInterfaceExt for crate::JsUint8Array {}
 
 js_bindings! {
     #[js(call = "String")]

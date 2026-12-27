@@ -1,7 +1,7 @@
 "use strict";
 
+const crypto = require("crypto");
 const fs = require("fs");
-const os = require("os");
 const path = require("path");
 const Module = require("module");
 const { pathToFileURL } = require("url");
@@ -63,9 +63,81 @@ function isValidJsIdentifier(name) {
   );
 }
 
-function isCjsFilePath(filePath) {
+function stripJsCommentsAndStrings(src) {
+  let out = "";
+  let i = 0;
+  const len = src.length;
+  while (i < len) {
+    const ch = src[i];
+    if (ch === "/" && i + 1 < len && src[i + 1] === "/") {
+      i += 2;
+      while (i < len && src[i] !== "\n") i += 1;
+      continue;
+    }
+    if (ch === "/" && i + 1 < len && src[i + 1] === "*") {
+      i += 2;
+      while (i + 1 < len && !(src[i] === "*" && src[i + 1] === "/")) {
+        if (src[i] === "\n") out += "\n";
+        i += 1;
+      }
+      i += 2;
+      continue;
+    }
+    if (ch === '"' || ch === "'" || ch === "`") {
+      const quote = ch;
+      out += " ";
+      i += 1;
+      while (i < len) {
+        const c = src[i];
+        if (c === "\\" && i + 1 < len) {
+          i += 2;
+          continue;
+        }
+        if (c === quote) {
+          i += 1;
+          break;
+        }
+        if (c === "\n") out += "\n";
+        i += 1;
+      }
+      continue;
+    }
+    out += ch;
+    i += 1;
+  }
+  return out;
+}
+
+function needsCjsFacade(filePath) {
   const lower = String(filePath || "").toLowerCase();
-  return lower.endsWith(".cjs") || lower.endsWith(".cts");
+  if (lower.endsWith(".cjs")) {
+    return true;
+  }
+  if (!lower.endsWith(".cts")) {
+    return false;
+  }
+  let raw;
+  try {
+    raw = fs.readFileSync(filePath, "utf8");
+  } catch {
+    return true;
+  }
+  const stripped = stripJsCommentsAndStrings(raw);
+  // TypeScript CJS syntax (`export = ...`) or explicit CommonJS assignments require a CJS facade.
+  if (
+    /(?:^|[\s;{}])export\s*=/.test(stripped) ||
+    /\bmodule\.exports\b/.test(stripped) ||
+    /(?:^|[^\w$.])exports\s*\.\s*[A-Za-z_$]/.test(stripped)
+  ) {
+    return true;
+  }
+  // `.cts` files authored with runtime ESM `export` declarations can be bundled directly by
+  // esbuild/Rolldown without wrapping in a default-import CommonJS facade.
+  const hasRuntimeEsmExport =
+    /(?:^|[\s;])export\s+(?:default\b|async\s+function\b|function\b|class\b|const\b|let\b|var\b|enum\b|abstract\s+class\b|\*|\{)/.test(
+      stripped
+    );
+  return !hasRuntimeEsmExport;
 }
 
 function extractStaticCjsExportNames(filePath) {
@@ -123,8 +195,8 @@ function extractStaticCjsExportNames(filePath) {
   return Array.from(names).sort();
 }
 
-function prepareCjsFacades(entries) {
-  let tmpDir = null;
+function prepareCjsFacades(entries, absOutDir) {
+  let facadeDir = null;
   const facadeRealPaths = new Set();
   const facadeToOrigReal = new Map();
   const preparedEntries = [];
@@ -133,7 +205,7 @@ function prepareCjsFacades(entries) {
     const requested = Array.isArray(entry.namedExports) ? entry.namedExports : [];
     const namespaceImport = Boolean(entry.namespaceImport);
 
-    if (!isCjsFilePath(entry.inputPath)) {
+    if (!needsCjsFacade(entry.inputPath)) {
       preparedEntries.push({
         ...entry,
         effectiveInputPath: entry.inputPath,
@@ -167,14 +239,27 @@ function prepareCjsFacades(entries) {
       continue;
     }
 
-    if (!tmpDir) {
-      tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "mires-cjs-facade-"));
+    if (!facadeDir) {
+      facadeDir = path.join(absOutDir, ".mires-cjs-facades");
+      fs.mkdirSync(facadeDir, { recursive: true });
     }
     const sortedNames = Array.from(exportNames).sort();
     const safeName = String(entry.name || "entry").replace(/[^A-Za-z0-9_-]/g, "_");
-    const facadePath = path.join(tmpDir, `${safeName}.facade.mjs`);
+    const relFromOut = toPosix(path.relative(absOutDir, origRealPath));
+    const digest = crypto
+      .createHash("sha256")
+      .update(`${safeName}\0${relFromOut}\0${sortedNames.join(",")}`)
+      .digest("hex")
+      .slice(0, 12);
+    const facadePath = path.join(facadeDir, `${safeName}-${digest}.facade.mjs`);
+    let importSpec = toPosix(path.relative(facadeDir, origRealPath));
+    if (!path.isAbsolute(importSpec) && !importSpec.startsWith("./") && !importSpec.startsWith("../")) {
+      importSpec = `./${importSpec}`;
+    } else if (path.isAbsolute(importSpec)) {
+      importSpec = origRealPath;
+    }
     const facadeSource = [
-      `import __mires_cjs from ${JSON.stringify(origRealPath)};`,
+      `import __mires_cjs from ${JSON.stringify(importSpec)};`,
       "export default __mires_cjs;",
       `export const { ${sortedNames.join(", ")} } = __mires_cjs;`,
       "",
@@ -196,8 +281,8 @@ function prepareCjsFacades(entries) {
     facadeRealPaths,
     facadeToOrigReal,
     cleanup() {
-      if (tmpDir) {
-        fs.rmSync(tmpDir, { recursive: true, force: true });
+      if (facadeDir) {
+        fs.rmSync(facadeDir, { recursive: true, force: true });
       }
     },
   };
@@ -525,36 +610,31 @@ function resolveFileWithExtensions(candidatePath) {
   return null;
 }
 
-function matchesTsConfigPathPattern(specifier, tsConfig) {
-  if (!tsConfig || !tsConfig.paths) return null;
-  for (const pattern of Object.keys(tsConfig.paths)) {
-    const starIdx = pattern.indexOf("*");
-    if (starIdx === -1) {
-      if (specifier === pattern) return pattern;
-    } else {
-      const prefix = pattern.slice(0, starIdx);
-      const suffix = pattern.slice(starIdx + 1);
-      if (
-        specifier.length >= prefix.length + suffix.length &&
-        specifier.startsWith(prefix) &&
-        specifier.endsWith(suffix)
-      ) {
-        return pattern;
-      }
-    }
+function isNodeModulesOrDtsTarget(target) {
+  if (typeof target !== "string") return true;
+  const norm = toPosix(target);
+  const lower = norm.toLowerCase();
+  if (lower.endsWith(".d.ts") || lower.endsWith(".d.mts") || lower.endsWith(".d.cts")) {
+    return true;
   }
-  return null;
+  return norm.split("/").includes("node_modules");
 }
 
-function matchTsConfigPath(specifier, tsConfig) {
-  if (!tsConfig || !tsConfig.paths) return null;
-  const baseDir = tsConfig.pathsBaseDir || tsConfig.baseUrl || tsConfig.dir;
+function getOrderedMatchingTsConfigEntries(specifier, tsConfig) {
+  if (!tsConfig || !tsConfig.paths) return [];
+  const matches = [];
   for (const [pattern, targets] of Object.entries(tsConfig.paths)) {
     if (!Array.isArray(targets)) continue;
     const starIdx = pattern.indexOf("*");
-    let wildcard = null;
     if (starIdx === -1) {
       if (specifier !== pattern) continue;
+      matches.push({
+        tier: 0,
+        staticLen: pattern.length,
+        pattern,
+        wildcard: null,
+        targets,
+      });
     } else {
       const prefix = pattern.slice(0, starIdx);
       const suffix = pattern.slice(starIdx + 1);
@@ -565,15 +645,49 @@ function matchTsConfigPath(specifier, tsConfig) {
       ) {
         continue;
       }
-      wildcard = specifier.slice(prefix.length, specifier.length - suffix.length);
+      matches.push({
+        tier: pattern === "*" ? 2 : 1,
+        staticLen: prefix.length + suffix.length,
+        pattern,
+        wildcard: specifier.slice(prefix.length, specifier.length - suffix.length),
+        targets,
+      });
     }
-    for (const target of targets) {
-      if (typeof target !== "string") continue;
+  }
+  matches.sort(
+    (a, b) =>
+      a.tier - b.tier ||
+      b.staticLen - a.staticLen ||
+      (a.pattern < b.pattern ? -1 : a.pattern > b.pattern ? 1 : 0)
+  );
+  return matches;
+}
+
+function matchesTsConfigPathPattern(specifier, tsConfig) {
+  for (const entry of getOrderedMatchingTsConfigEntries(specifier, tsConfig)) {
+    if (entry.pattern === "*") {
+      continue;
+    }
+    const hasLocalTarget = entry.targets.some((t) => !isNodeModulesOrDtsTarget(t));
+    if (!hasLocalTarget) {
+      continue;
+    }
+    return entry.pattern;
+  }
+  return null;
+}
+
+function matchTsConfigPath(specifier, tsConfig) {
+  if (!tsConfig || !tsConfig.paths) return null;
+  const baseDir = tsConfig.pathsBaseDir || tsConfig.baseUrl || tsConfig.dir;
+  for (const entry of getOrderedMatchingTsConfigEntries(specifier, tsConfig)) {
+    for (const target of entry.targets) {
+      if (isNodeModulesOrDtsTarget(target)) continue;
       const mapped =
-        wildcard !== null ? target.replace("*", wildcard) : target;
+        entry.wildcard !== null ? target.replace("*", entry.wildcard) : target;
       const full = path.resolve(baseDir, mapped);
       const found = resolveFileWithExtensions(full);
-      if (found) return found;
+      if (found && !isNodeModulesOrDtsTarget(found)) return found;
     }
   }
   return null;
@@ -772,10 +886,15 @@ function validateExternalSpecifiers({
   entryMap,
   adjacency,
   tsConfig,
+  searchDirs,
 }) {
   const errors = [];
   const reported = new Set();
   const tsconfigPath = tsConfig ? tsConfig.path : null;
+  const nodeModulesSearchDirs = [
+    ...(Array.isArray(searchDirs) ? searchDirs : []),
+    ...(tsConfig && tsConfig.dir ? [tsConfig.dir] : []),
+  ];
 
   for (const { specifier, importer } of externalEdges) {
     if (specifier.startsWith("./") || specifier.startsWith("../")) {
@@ -802,11 +921,17 @@ function validateExternalSpecifiers({
 
     const matchedPattern = matchesTsConfigPathPattern(specifier, tsConfig);
     if (matchedPattern) {
-      reported.add(key);
-      errors.push(
-        `unresolved tsconfig path alias \`${specifier}\` (matched \`${matchedPattern}\` in \`${tsconfigPath}\`, import chain: ${chainStr}): no target file exists.`
-      );
-      continue;
+      const pkgName = extractNpmPackageName(specifier);
+      if (
+        !pkgName ||
+        !isResolvableInNodeModules(specifier, pkgName, nodeModulesSearchDirs)
+      ) {
+        reported.add(key);
+        errors.push(
+          `unresolved tsconfig path alias \`${specifier}\` (matched \`${matchedPattern}\` in \`${tsconfigPath}\`, import chain: ${chainStr}): no target file exists.`
+        );
+        continue;
+      }
     }
 
     if (isExplicitAliasOrNonPortable(specifier)) {
@@ -1005,6 +1130,7 @@ async function bundleWithEsbuild(esbuild, config, tsConfig, facadeState) {
     entryMap,
     adjacency,
     tsConfig,
+    searchDirs: config.searchDirs,
   });
 
   emittedFiles.sort();
@@ -1139,7 +1265,16 @@ async function bundleWithRolldown(rolldownApi, config, tsConfig, facadeState) {
     inputFiles.add(entry.origRealPath);
   }
 
-  for (const item of (generated && generated.output) || []) {
+  const outputItems = (generated && generated.output) || [];
+  const emittedFileNames = new Set(
+    outputItems
+      .map((item) =>
+        item && typeof item.fileName === "string" ? toPosix(item.fileName) : ""
+      )
+      .filter(Boolean)
+  );
+
+  for (const item of outputItems) {
     const relOut = toPosix(path.posix.join(outSubDirRel, toPosix(item.fileName)));
     emittedFiles.push(relOut);
     if (relOut.endsWith(".css")) {
@@ -1168,7 +1303,15 @@ async function bundleWithRolldown(rolldownApi, config, tsConfig, facadeState) {
         ...(item.dynamicImports || []),
       ];
       for (const imp of allImports) {
-        if (imp.startsWith("./") || imp.startsWith("../")) continue;
+        const normalizedImp = toPosix(imp);
+        if (
+          normalizedImp.startsWith("./") ||
+          normalizedImp.startsWith("../") ||
+          emittedFileNames.has(normalizedImp) ||
+          emittedFileNames.has(normalizedImp.replace(/^\.\//, ""))
+        ) {
+          continue;
+        }
         externalImports.add(imp);
         runtimeExternalEdges.push({ specifier: imp, importer: relOut });
       }
@@ -1188,6 +1331,7 @@ async function bundleWithRolldown(rolldownApi, config, tsConfig, facadeState) {
     entryMap,
     adjacency,
     tsConfig,
+    searchDirs: config.searchDirs,
   });
 
   emittedFiles.sort();
@@ -1227,7 +1371,7 @@ async function main() {
     config.tsconfigPath || null
   );
 
-  const facadeState = prepareCjsFacades(config.entries);
+  const facadeState = prepareCjsFacades(config.entries, config.outDir);
   try {
     const esbuild = await resolvePackageApi(
       "esbuild",

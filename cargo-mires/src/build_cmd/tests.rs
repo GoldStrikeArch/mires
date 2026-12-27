@@ -267,7 +267,7 @@ fn sample_context(out_dir: PathBuf) -> PackageContext {
             dts: true,
             source_map: true,
             boundary_checks: true,
-            use_client: false,
+            use_client: crate::cli::UseClientMode::Off,
             npm: None,
             panic: PanicMode::Unwind,
             panic_fmt: crate::cli::PanicFmt::Full,
@@ -1602,7 +1602,7 @@ fn publishes_per_chunk_use_client_and_rewritten_npm_source_maps() {
 
     let mut ctx = sample_context(out_dir.clone());
     ctx.workspace_root = root.clone();
-    ctx.config.use_client = true;
+    ctx.config.use_client = crate::cli::UseClientMode::Always;
     ctx.config.source_map = true;
     ctx.config.npm = Some(metadata::ResolvedNpmConfig::default());
     let toolchain = sample_toolchain("dylib-1", "mires-link-1");
@@ -2333,7 +2333,7 @@ exports.build = async function build(opts) {
     ctx.workspace_root = root.to_path_buf();
     ctx.package.name = "vite-host".to_owned();
     ctx.package.manifest_dir = crate_dir;
-    ctx.config.use_client = true;
+    ctx.config.use_client = crate::cli::UseClientMode::Always;
     ctx.config.source_map = true;
     ctx.config.dts = true;
     ctx.config.npm = Some(metadata::ResolvedNpmConfig::default());
@@ -2707,7 +2707,7 @@ fn publish_primary_js_is_react_aware_for_pure_and_dev_esm_crates() {
 
         let mut ctx = sample_context(out_dir.clone());
         ctx.workspace_root = root.to_path_buf();
-        ctx.config.use_client = true;
+        ctx.config.use_client = crate::cli::UseClientMode::Always;
         ctx.config.source_map = true;
         ctx.config.dts = false;
 
@@ -2751,7 +2751,7 @@ fn publish_primary_js_is_react_aware_for_pure_and_dev_esm_crates() {
 
         let mut ctx = sample_context(out_dir.clone());
         ctx.workspace_root = root.to_path_buf();
-        ctx.config.use_client = true;
+        ctx.config.use_client = crate::cli::UseClientMode::Always;
         ctx.config.source_map = false;
         ctx.config.dts = false;
         ctx.config.mode = BuildMode::Dev {
@@ -2789,7 +2789,7 @@ fn publish_primary_js_is_react_aware_for_pure_and_dev_esm_crates() {
 
         let mut ctx = sample_context(out_dir.clone());
         ctx.workspace_root = root.to_path_buf();
-        ctx.config.use_client = true;
+        ctx.config.use_client = crate::cli::UseClientMode::Always;
         ctx.config.source_map = false;
         ctx.config.dts = false;
         ctx.config.mode = BuildMode::Dev {
@@ -2938,7 +2938,7 @@ fn publish_mixed_rsc_barrel_preserves_client_boundary_and_npm_verification() {
         let mut ctx = sample_context(out_dir.clone());
         ctx.workspace_root = root.to_path_buf();
         ctx.package.name = "mixed-demo".to_owned();
-        ctx.config.use_client = true;
+        ctx.config.use_client = crate::cli::UseClientMode::Always;
         ctx.config.source_map = true;
         ctx.config.dts = true;
         ctx.config.npm = Some(metadata::ResolvedNpmConfig::default());
@@ -2988,13 +2988,19 @@ fn publish_mixed_rsc_barrel_preserves_client_boundary_and_npm_verification() {
         let fp_off = compute_link_fp(
             &toolchain,
             &link_args,
-            &super::compile::effective_link_env_overrides(false),
+            &super::compile::effective_link_env_overrides(crate::cli::UseClientMode::Off),
+        );
+        let fp_auto = compute_link_fp(
+            &toolchain,
+            &link_args,
+            &super::compile::effective_link_env_overrides(crate::cli::UseClientMode::Auto),
         );
         let fp_on = compute_link_fp(
             &toolchain,
             &link_args,
-            &super::compile::effective_link_env_overrides(true),
+            &super::compile::effective_link_env_overrides(crate::cli::UseClientMode::Always),
         );
+        assert_ne!(fp_off, fp_auto);
         assert_ne!(fp_off, fp_on);
         let build_fp = compute_build_fp(
             &toolchain,
@@ -3170,7 +3176,7 @@ fn publish_use_client_never_tags_shared_or_shared_react_chunks() {
 
     let mut ctx = sample_context(out_dir.clone());
     ctx.workspace_root = root.to_path_buf();
-    ctx.config.use_client = true;
+    ctx.config.use_client = crate::cli::UseClientMode::Always;
     ctx.config.source_map = true;
     ctx.config.dts = false;
     let toolchain = sample_toolchain("dylib-1", "mires-link-1");
@@ -3760,7 +3766,7 @@ fn publish_use_client_keeps_pure_server_primary_untagged_when_manual_client_chun
 
     let mut ctx = sample_context(out_dir.clone());
     ctx.workspace_root = root.to_path_buf();
-    ctx.config.use_client = true;
+    ctx.config.use_client = crate::cli::UseClientMode::Always;
     ctx.config.source_map = false;
     ctx.config.dts = false;
     let toolchain = sample_toolchain("dylib-1", "mires-link-1");
@@ -3774,4 +3780,494 @@ fn publish_use_client_keeps_pure_server_primary_untagged_when_manual_client_chun
     );
     let emitted_widget = fs::read_to_string(out_dir.join("widget.mjs")).unwrap();
     assert!(emitted_widget.starts_with("\"use client\";\n"));
+}
+
+#[test]
+fn publish_use_client_auto_keeps_pure_rust_server_component_untagged_while_always_tags_single_entry(
+) {
+    use crate::cli::UseClientMode;
+
+    let dir = crate::util::TempDirGuard::create_unique(
+        &env::temp_dir(),
+        "cargo-mires-use-client-auto-vs-always",
+    )
+    .unwrap();
+    let root = dir.path();
+    let toolchain = sample_toolchain("dylib-1", "mires-link-1");
+
+    // 1. Pure-Rust crate (`word_count()`) with zero React/client imports under `UseClientMode::Auto`:
+    //    MUST stay a Server Component (NO `"use client";` directive).
+    {
+        let deps = root.join("pure_auto_deps");
+        let out_dir = root.join("pure_auto_out");
+        fs::create_dir_all(&deps).unwrap();
+        let js = "export function word_count(s) { return s.trim().split(/\\s+/).length; }\n";
+        let raw_artifact = deps.join("word_count-1111");
+        let uplifted = root.join("word_count.wasm");
+        fs::write(&raw_artifact, js).unwrap();
+        fs::write(&uplifted, js).unwrap();
+
+        let mut ctx = sample_context(out_dir.clone());
+        ctx.workspace_root = root.to_path_buf();
+        ctx.config.use_client = UseClientMode::Auto;
+        ctx.config.source_map = false;
+        ctx.config.dts = false;
+
+        publish_artifacts(&ctx, &toolchain, &uplifted, Some(&raw_artifact)).unwrap();
+        let emitted = fs::read_to_string(out_dir.join("word_count.mjs")).unwrap();
+        assert!(
+            !emitted.contains("use client"),
+            "UseClientMode::Auto must leave pure-Rust word_count() without use client:\n{emitted}"
+        );
+    }
+
+    // 2. React-importing crate under `UseClientMode::Auto`: MUST receive `"use client";\n`.
+    {
+        let deps = root.join("react_auto_deps");
+        let out_dir = root.join("react_auto_out");
+        fs::create_dir_all(&deps).unwrap();
+        let js = "import { useState } from \"react\";\nexport function Counter() { return useState(0); }\n";
+        let raw_artifact = deps.join("counter-2222");
+        let uplifted = root.join("counter.wasm");
+        fs::write(&raw_artifact, js).unwrap();
+        fs::write(&uplifted, js).unwrap();
+
+        let mut ctx = sample_context(out_dir.clone());
+        ctx.workspace_root = root.to_path_buf();
+        ctx.config.use_client = UseClientMode::Auto;
+        ctx.config.source_map = false;
+        ctx.config.dts = false;
+
+        publish_artifacts(&ctx, &toolchain, &uplifted, Some(&raw_artifact)).unwrap();
+        let emitted = fs::read_to_string(out_dir.join("counter.mjs")).unwrap();
+        assert!(
+            emitted.starts_with("\"use client\";\n"),
+            "UseClientMode::Auto must tag React-importing client crate:\n{emitted}"
+        );
+    }
+
+    // 3. Single-entry third-party-hook crate (`@tanstack/react-query`) under `UseClientMode::Always`:
+    //    MUST still receive `"use client";\n`.
+    {
+        let deps = root.join("third_party_always_deps");
+        let out_dir = root.join("third_party_always_out");
+        fs::create_dir_all(&deps).unwrap();
+        let js = "import { useQuery } from \"@tanstack/react-query\";\nexport function useData() { return useQuery({}); }\n";
+        let raw_artifact = deps.join("query-3333");
+        let uplifted = root.join("query.wasm");
+        fs::write(&raw_artifact, js).unwrap();
+        fs::write(&uplifted, js).unwrap();
+
+        let mut ctx = sample_context(out_dir.clone());
+        ctx.workspace_root = root.to_path_buf();
+        ctx.config.use_client = UseClientMode::Always;
+        ctx.config.source_map = false;
+        ctx.config.dts = false;
+
+        publish_artifacts(&ctx, &toolchain, &uplifted, Some(&raw_artifact)).unwrap();
+        let emitted = fs::read_to_string(out_dir.join("query.mjs")).unwrap();
+        assert!(
+            emitted.starts_with("\"use client\";\n"),
+            "UseClientMode::Always must still tag single-entry third-party-hook crate:\n{emitted}"
+        );
+    }
+}
+
+#[test]
+fn npm_build_rolldown_shared_chunk_never_leaks_into_peer_dependencies() {
+    let dir = crate::util::TempDirGuard::create_unique(
+        &env::temp_dir(),
+        "cargo-mires-rolldown-shared-chunk-peer",
+    )
+    .unwrap();
+    let root = dir.path();
+    let crate_dir = root.join("crate");
+    let src_dir = crate_dir.join("src");
+    let deps = root.join("deps");
+    let mock_rolldown = crate_dir.join("node_modules").join("rolldown");
+    fs::create_dir_all(&src_dir).unwrap();
+    fs::create_dir_all(&deps).unwrap();
+    fs::create_dir_all(&mock_rolldown).unwrap();
+
+    fs::write(
+        src_dir.join("shared.ts"),
+        "import { clsx } from \"clsx\";\nexport const joinCls = (a: string, b: string) => clsx(a, b);\n",
+    )
+    .unwrap();
+    fs::write(
+        src_dir.join("alpha.tsx"),
+        "import { joinCls } from \"./shared\";\nexport function Alpha() { return joinCls('a', '1'); }\n",
+    )
+    .unwrap();
+    fs::write(
+        src_dir.join("beta.tsx"),
+        "import { joinCls } from \"./shared\";\nexport function Beta() { return joinCls('b', '2'); }\n",
+    )
+    .unwrap();
+
+    // Faithful Rolldown mock: emits two entry chunks importing a shared chunk whose bare
+    // `fileName` (`"chunk-shared-deadbeef.mjs"`, without `./`) appears in `item.imports`,
+    // exactly as real Rolldown reports shared chunk dependencies!
+    fs::write(
+        mock_rolldown.join("package.json"),
+        r#"{"name": "rolldown", "main": "index.js"}"#,
+    )
+    .unwrap();
+    fs::write(
+        mock_rolldown.join("index.js"),
+        r#"
+const fs = require("fs");
+const path = require("path");
+exports.rolldown = async function rolldown(opts) {
+  return {
+    async write(outOpts) {
+      fs.mkdirSync(outOpts.dir, { recursive: true });
+      const sharedName = "chunk-shared-deadbeef.mjs";
+      fs.writeFileSync(
+        path.join(outOpts.dir, sharedName),
+        'import { clsx } from "clsx";\nexport const joinCls = (a, b) => clsx(a, b);\n',
+        "utf8"
+      );
+      const output = [
+        {
+          type: "chunk",
+          isEntry: false,
+          fileName: sharedName,
+          imports: ["clsx"],
+          dynamicImports: [],
+          modules: {},
+        },
+      ];
+      for (const [name, inputPath] of Object.entries(opts.input)) {
+        const exportName = inputPath.includes("alpha") ? "Alpha" : "Beta";
+        const fileName = `${name}.mjs`;
+        fs.writeFileSync(
+          path.join(outOpts.dir, fileName),
+          `import { joinCls } from "./${sharedName}";\nexport function ${exportName}() { return joinCls("x", "y"); }\n`,
+          "utf8"
+        );
+        output.push({
+          type: "chunk",
+          isEntry: true,
+          name,
+          facadeModuleId: inputPath,
+          fileName,
+          imports: [sharedName],
+          dynamicImports: [],
+          modules: { [inputPath]: {} },
+        });
+      }
+      return { output };
+    },
+    async close() {},
+  };
+};
+"#,
+    )
+    .unwrap();
+
+    let primary_js = concat!(
+        "import { Alpha } from \"./alpha.tsx\";\n",
+        "import { Beta } from \"./beta.tsx\";\n",
+        "export { Alpha, Beta };\n",
+    );
+    let raw_artifact = deps.join("app-9999");
+    let uplifted = root.join("app.wasm");
+    fs::write(&raw_artifact, primary_js).unwrap();
+    fs::write(&uplifted, primary_js).unwrap();
+
+    let mut primary_art = test_artifact(ArtifactKind::Program, primary_js.len() as u64, zero_sha());
+    primary_art.imports = BTreeMap::from([
+        ("./alpha.tsx".to_owned(), None),
+        ("./beta.tsx".to_owned(), None),
+    ]);
+    let manifest = test_manifest(
+        BTreeMap::from([("app".to_owned(), test_entry(EntryKind::Entry, "app-9999"))]),
+        BTreeMap::from([("app-9999".to_owned(), primary_art)]),
+    );
+    fs::write(
+        deps.join("app-9999.artifacts.json"),
+        serde_json::to_vec_pretty(&manifest).unwrap(),
+    )
+    .unwrap();
+
+    let out_dir = root.join("dist");
+    let mut ctx = sample_context(out_dir.clone());
+    ctx.workspace_root = root.to_path_buf();
+    ctx.package.name = "app".to_owned();
+    ctx.package.manifest_dir = crate_dir;
+    ctx.config.source_map = false;
+    ctx.config.dts = false;
+    ctx.config.npm = Some(metadata::ResolvedNpmConfig::default());
+    let toolchain = sample_toolchain("dylib-1", "mires-link-1");
+
+    let published = publish_artifacts(&ctx, &toolchain, &uplifted, Some(&raw_artifact))
+        .expect("rolldown multi-entry build with shared chunk must succeed");
+    let pkg: serde_json::Value = serde_json::from_str(
+        &fs::read_to_string(published.package_json.as_ref().unwrap()).unwrap(),
+    )
+    .unwrap();
+    let peers = pkg["peerDependencies"]
+        .as_object()
+        .expect("clsx peer dependency");
+    assert!(peers.contains_key("clsx"), "expected clsx in peers: {pkg}");
+    for key in peers.keys() {
+        assert!(
+            !key.starts_with("chunk-") && !key.ends_with(".mjs"),
+            "shared chunk `{key}` leaked into peerDependencies:\n{pkg}"
+        );
+    }
+
+    super::verify::verify_npm_package_full(&out_dir, true)
+        .expect("rolldown package with shared chunk must pass full verification");
+}
+
+#[test]
+fn rsc_client_specifiers_uses_file_backed_env_for_large_lists_without_e2big() {
+    use super::compile::{
+        effective_link_env_overrides_with_specs, prepare_rsc_client_specifiers_delivery,
+        RscClientSpecifiersDelivery,
+    };
+    use crate::cli::UseClientMode;
+
+    let dir = crate::util::TempDirGuard::create_unique(
+        &env::temp_dir(),
+        "cargo-mires-rsc-specifiers-file",
+    )
+    .unwrap();
+    let target_dir = dir.path().join("target");
+
+    // Small list stays inline.
+    let small: BTreeSet<String> = ["./ui/button.tsx".to_owned(), "@/ui/button".to_owned()].into();
+    let small_delivery =
+        prepare_rsc_client_specifiers_delivery(&small, &target_dir).expect("small delivery");
+    assert_eq!(
+        small_delivery,
+        RscClientSpecifiersDelivery::Inline("./ui/button.tsx\n@/ui/button".to_owned())
+    );
+
+    // 500 specifiers exceed inline threshold -> written to a deterministic file under target_dir.
+    let large: BTreeSet<String> = (0..500)
+        .map(|i| format!("./components/feature_{i:03}/panel_{i:03}.tsx"))
+        .collect();
+    let delivery_a =
+        prepare_rsc_client_specifiers_delivery(&large, &target_dir).expect("large delivery a");
+    let delivery_b =
+        prepare_rsc_client_specifiers_delivery(&large, &target_dir).expect("large delivery b");
+    assert_eq!(delivery_a, delivery_b, "file path must be deterministic");
+
+    let RscClientSpecifiersDelivery::File(spec_file) = delivery_a else {
+        panic!("expected File delivery for 500 specifiers, got {delivery_a:?}");
+    };
+    assert!(spec_file.starts_with(&target_dir));
+    let roundtrip: BTreeSet<String> = fs::read_to_string(&spec_file)
+        .unwrap()
+        .lines()
+        .map(str::to_owned)
+        .collect();
+    assert_eq!(roundtrip, large);
+
+    // Fingerprint changes when the 500-specifier list changes.
+    let toolchain = sample_toolchain("dylib-1", "mires-link-1");
+    let mut large_modified = large.clone();
+    large_modified.insert("./components/extra/modal.tsx".to_owned());
+    let fp1 = compute_link_fp(
+        &toolchain,
+        &[],
+        &effective_link_env_overrides_with_specs(UseClientMode::Auto, &large),
+    );
+    let fp2 = compute_link_fp(
+        &toolchain,
+        &[],
+        &effective_link_env_overrides_with_specs(UseClientMode::Auto, &large_modified),
+    );
+    assert_ne!(fp1, fp2);
+}
+
+#[test]
+fn local_bundle_cjs_deterministic_facade_esm_cts_and_tsconfig_real_packages() {
+    let dir =
+        crate::util::TempDirGuard::create_unique(&env::temp_dir(), "cargo-mires-local-bundle-r3c")
+            .unwrap();
+    let root = dir.path();
+    let src_dir = root.join("src");
+    let mock_rolldown = root.join("node_modules").join("rolldown");
+    let types_react = root.join("node_modules").join("@types").join("react");
+    fs::create_dir_all(&src_dir).unwrap();
+    fs::create_dir_all(&mock_rolldown).unwrap();
+    fs::create_dir_all(&types_react).unwrap();
+
+    fs::write(types_react.join("index.d.ts"), "export {};\n").unwrap();
+    fs::write(
+        root.join("tsconfig.json"),
+        r#"{
+          "compilerOptions": {
+            "baseUrl": ".",
+            "paths": {
+              "*": ["./src/types/*"],
+              "react": ["./node_modules/@types/react"]
+            }
+          }
+        }"#,
+    )
+    .unwrap();
+    fs::write(
+        src_dir.join("legacy.cjs"),
+        "module.exports = { greet(n) { return 'hi ' + n; } };\n",
+    )
+    .unwrap();
+    fs::write(
+        src_dir.join("esm_helper.cts"),
+        "import { useState } from \"react\";\nexport const makeHook = (): unknown => useState;\n",
+    )
+    .unwrap();
+
+    // Mock rolldown captures exact effective input paths and validates:
+    // 1. `.cjs` facade lives deterministically inside `outDir/.mires-cjs-facades/` (NOT os.tmpdir())
+    // 2. ESM-authored `.cts` is NOT wrapped in a CJS facade (passed directly as inputPath!)
+    // 3. `react` external import passes despite `tsconfig` `paths` containing `*` and `react -> @types/react`!
+    fs::write(
+        mock_rolldown.join("package.json"),
+        r#"{"name": "rolldown", "main": "index.js"}"#,
+    )
+    .unwrap();
+    fs::write(
+        mock_rolldown.join("index.js"),
+        r#"
+const fs = require("fs");
+const path = require("path");
+exports.rolldown = async function rolldown(opts) {
+  return {
+    async write(outOpts) {
+      fs.mkdirSync(outOpts.dir, { recursive: true });
+      const captured = {};
+      const output = [];
+      for (const [name, inputPath] of Object.entries(opts.input)) {
+        captured[name] = {
+          inputPath,
+          source: fs.readFileSync(inputPath, "utf8"),
+        };
+        const fileName = `${name}.mjs`;
+        fs.writeFileSync(path.join(outOpts.dir, fileName), "export const ok = 1;\n", "utf8");
+        output.push({
+          type: "chunk",
+          isEntry: true,
+          name,
+          facadeModuleId: inputPath,
+          fileName,
+          imports: name === "esm_helper" ? ["react"] : [],
+          dynamicImports: [],
+          modules: { [inputPath]: {} },
+        });
+      }
+      fs.writeFileSync(
+        path.join(outOpts.dir, "..", "captured.json"),
+        JSON.stringify(captured, null, 2),
+        "utf8"
+      );
+      return { output };
+    },
+    async close() {},
+  };
+};
+"#,
+    )
+    .unwrap();
+
+    let bundle_script = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("src")
+        .join("build_cmd")
+        .join("local_bundle.cjs");
+
+    let run_once_bundle = |run_dir: &std::path::Path| -> (serde_json::Value, serde_json::Value) {
+        let out_dir = run_dir.join("_mires_local");
+        fs::create_dir_all(run_dir).unwrap();
+        let cfg_path = run_dir.join("cfg.json");
+        fs::write(
+            &cfg_path,
+            serde_json::to_string_pretty(&serde_json::json!({
+                "outDir": out_dir,
+                "searchDirs": [root],
+                "allowedRoots": [root],
+                "tsconfigDirs": [root],
+                "entries": [
+                    {
+                        "name": "legacy",
+                        "inputPath": src_dir.join("legacy.cjs"),
+                        "specifiers": ["./legacy.cjs"],
+                        "namedExports": ["greet"],
+                        "namespaceImport": false
+                    },
+                    {
+                        "name": "esm_helper",
+                        "inputPath": src_dir.join("esm_helper.cts"),
+                        "specifiers": ["./esm_helper.cts"],
+                        "namedExports": ["makeHook"],
+                        "namespaceImport": false
+                    }
+                ]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let out = std::process::Command::new("node")
+            .arg(&bundle_script)
+            .arg(&cfg_path)
+            .output()
+            .expect("run local_bundle.cjs");
+        assert!(
+            out.status.success(),
+            "local_bundle.cjs failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(
+            !out_dir.join(".mires-cjs-facades").exists(),
+            "facade staging dir must be cleaned up after bundling"
+        );
+        let stdout_json: serde_json::Value =
+            serde_json::from_slice(&out.stdout).expect("parse bundle stdout JSON");
+        let captured: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(run_dir.join("captured.json")).unwrap())
+                .expect("parse captured JSON");
+        (stdout_json, captured)
+    };
+
+    let (out_a, cap_a) = run_once_bundle(&root.join("run_a"));
+    let (out_b, cap_b) = run_once_bundle(&root.join("run_b"));
+
+    // 1. `.cjs` facade filename + source are deterministic (no random mkdtemp, no tmpdir leak).
+    let facade_a = cap_a["legacy"]["inputPath"].as_str().unwrap();
+    let facade_b = cap_b["legacy"]["inputPath"].as_str().unwrap();
+    assert!(
+        facade_a.contains(".mires-cjs-facades") && facade_a.ends_with(".facade.mjs"),
+        "expected deterministic facade in .mires-cjs-facades: {facade_a}"
+    );
+    assert_eq!(
+        std::path::Path::new(facade_a).file_name(),
+        std::path::Path::new(facade_b).file_name(),
+        "facade filenames must be deterministic across repeated runs: {facade_a} vs {facade_b}"
+    );
+    assert_eq!(
+        cap_a["legacy"]["source"].as_str(),
+        cap_b["legacy"]["source"].as_str(),
+        "facade source must be byte-for-byte deterministic"
+    );
+    assert!(
+        !cap_a["legacy"]["source"]
+            .as_str()
+            .unwrap()
+            .contains("mires-cjs-facade-"),
+        "facade must not reference random mkdtemp path"
+    );
+
+    // 2. ESM-authored `.cts` is NOT wrapped in a CJS facade.
+    let cts_input = cap_a["esm_helper"]["inputPath"].as_str().unwrap();
+    assert!(
+        cts_input.ends_with("esm_helper.cts"),
+        "ESM .cts must be bundled directly without a CJS facade: {cts_input}"
+    );
+
+    // 3. `react` survives cleanly as an external import despite `tsconfig` `paths` `*` & `@types/react`.
+    assert_eq!(out_a["externalImports"], serde_json::json!(["react"]));
+    assert_eq!(out_b["externalImports"], serde_json::json!(["react"]));
 }

@@ -164,8 +164,57 @@ impl WatchState {
         }
     }
 
-    fn set_local_assets(&mut self, assets: impl IntoIterator<Item = PathBuf>) {
-        self.local_assets = assets.into_iter().collect();
+    fn tracks_outside_local_assets(&self, path: &Path) -> bool {
+        if self.bindgen_inputs.contains(path) || self.tsconfig_files.contains(path) {
+            return true;
+        }
+        if !is_watched_file(path) {
+            return false;
+        }
+        let canon = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        self.roots
+            .iter()
+            .any(|(root, canon_root)| path.starts_with(root) || canon.starts_with(canon_root))
+    }
+
+    /// Updates the tracked `local_assets` set after a build and merges ONLY newly discovered
+    /// external local-asset paths (not already present in `snapshot`) into `snapshot`.
+    ///
+    /// Existing entries in `snapshot` are intentionally preserved at their pre-build stamps so
+    /// edits saved to `.rs`/`.ts`/`.tsx` files while `run_once` was compiling still diff on the
+    /// next poll tick and trigger a fresh rebuild.
+    fn update_local_assets_and_merge_snapshot(
+        &mut self,
+        assets: impl IntoIterator<Item = PathBuf>,
+        snapshot: &mut Snapshot,
+    ) {
+        let prev_assets = std::mem::take(&mut self.local_assets);
+        let next_assets: BTreeSet<PathBuf> = assets.into_iter().collect();
+
+        for removed in prev_assets.difference(&next_assets) {
+            if !self.tracks_outside_local_assets(removed) {
+                snapshot.remove(removed);
+            }
+        }
+
+        for path in &next_assets {
+            if snapshot.contains_key(path) {
+                continue;
+            }
+            if let Ok(meta) = fs::metadata(path) {
+                if meta.is_file() {
+                    snapshot.insert(
+                        path.clone(),
+                        FileStamp {
+                            len: meta.len(),
+                            modified: meta.modified().ok(),
+                        },
+                    );
+                }
+            }
+        }
+
+        self.local_assets = next_assets;
     }
 
     fn snapshot(&self) -> Snapshot {
@@ -213,8 +262,7 @@ pub fn run(opts: &BuildCliOptions) -> Result<()> {
 
     let mut last_snapshot = watch_state.snapshot();
     if let Some(local_assets) = run_once(opts) {
-        watch_state.set_local_assets(local_assets);
-        last_snapshot = watch_state.snapshot();
+        watch_state.update_local_assets_and_merge_snapshot(local_assets, &mut last_snapshot);
     }
     if watch_state.bindgen_inputs.is_empty() {
         eprintln!(
@@ -302,8 +350,7 @@ pub fn run(opts: &BuildCliOptions) -> Result<()> {
             guard.restart_if_exited(opts.compile.verbose);
         }
         if let Some(local_assets) = run_once(opts) {
-            watch_state.set_local_assets(local_assets);
-            last_snapshot = watch_state.snapshot();
+            watch_state.update_local_assets_and_merge_snapshot(local_assets, &mut last_snapshot);
         }
     }
 }
@@ -1123,9 +1170,8 @@ package = "dep-lib"
             BTreeSet::new(),
             tsconfig_files,
         );
-        state.set_local_assets(vec![external_helper.clone()]);
-
-        let snap1 = state.snapshot();
+        let mut snap1 = state.snapshot();
+        state.update_local_assets_and_merge_snapshot(vec![external_helper.clone()], &mut snap1);
         for tracked in [
             &f_ts,
             &f_tsx,
@@ -1159,6 +1205,72 @@ package = "dep-lib"
         assert!(changed.contains(&f_tsx), "{changed:?}");
         assert!(changed.contains(&web_tsconfig_app), "{changed:?}");
         assert!(changed.contains(&external_helper), "{changed:?}");
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn watch_preserves_mid_build_edits_when_merging_local_assets() {
+        let root = unique_temp_dir("mid-build-edit");
+        let crate_dir = root.join("crate");
+        let src_dir = crate_dir.join("src");
+        let web_dir = root.join("web");
+        fs::create_dir_all(&src_dir).expect("mkdir src");
+        fs::create_dir_all(&web_dir).expect("mkdir web");
+
+        let lib_rs = src_dir.join("lib.rs");
+        let helper_ts = src_dir.join("helper.ts");
+        let external_tsx = web_dir.join("Widget.tsx");
+        fs::write(&lib_rs, "pub fn count() -> i32 { 1 }\n").unwrap();
+        fs::write(&helper_ts, "export const x = 1;\n").unwrap();
+        fs::write(&external_tsx, "export const Widget = () => null;\n").unwrap();
+
+        let mut state = WatchState::new(
+            crate_dir.clone(),
+            crate_dir.join("Cargo.toml"),
+            std::slice::from_ref(&crate_dir),
+            &[],
+            BTreeSet::new(),
+        );
+
+        // Snapshot taken BEFORE `run_once` starts compiling.
+        let mut last_snapshot = state.snapshot();
+
+        // Simulate user saving edits to `src/lib.rs` and `src/helper.ts` WHILE `run_once` compiles.
+        fs::write(&lib_rs, "pub fn count() -> i32 { 42 }\n").unwrap();
+        fs::write(&helper_ts, "export const x = 222;\n").unwrap();
+
+        // `run_once` finishes and reports both an in-crate asset and a newly discovered external asset.
+        state.update_local_assets_and_merge_snapshot(
+            vec![helper_ts.clone(), external_tsx.clone()],
+            &mut last_snapshot,
+        );
+
+        // On the very next poll tick, `current` MUST differ from `last_snapshot` on the mid-build
+        // edits (`lib.rs`, `helper.ts`) while NOT spuriously firing for newly merged `external_tsx`.
+        let current = state.snapshot();
+        let changed = diff_snapshots(&last_snapshot, &current);
+        assert!(
+            changed.contains(&lib_rs),
+            "mid-build edit to lib.rs must trigger rebuild: {changed:?}"
+        );
+        assert!(
+            changed.contains(&helper_ts),
+            "mid-build edit to helper.ts must trigger rebuild: {changed:?}"
+        );
+        assert!(
+            !changed.contains(&external_tsx),
+            "newly discovered external local asset must be baselined without spurious diff: {changed:?}"
+        );
+
+        // Subsequent edit to the newly tracked `external_tsx` MUST trigger a rebuild.
+        fs::write(&external_tsx, "export const Widget = () => 'v2';\n").unwrap();
+        let after_ext = state.snapshot();
+        let changed_ext = diff_snapshots(&current, &after_ext);
+        assert!(
+            changed_ext.contains(&external_tsx),
+            "edit to external local asset must trigger rebuild: {changed_ext:?}"
+        );
 
         let _ = fs::remove_dir_all(&root);
     }

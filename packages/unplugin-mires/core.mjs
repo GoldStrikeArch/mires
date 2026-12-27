@@ -788,6 +788,13 @@ export function canResolveBareInCrate(source, importer, crateDir) {
   if (pkgName) {
     let cur = path.dirname(cleanImporter);
     while (true) {
+      const canonicalCur = canonicalizePathPrefix(cur);
+      if (
+        canonicalCur !== canonicalCrateDir &&
+        !isPathInsideDir(canonicalCur, canonicalCrateDir)
+      ) {
+        break;
+      }
       const nmPkg = path.join(cur, "node_modules", ...pkgName.split("/"));
       if (
         isExistingDirectory(nmPkg) ||
@@ -798,7 +805,7 @@ export function canResolveBareInCrate(source, importer, crateDir) {
       ) {
         return true;
       }
-      if (canonicalizePathPrefix(cur) === canonicalCrateDir) {
+      if (canonicalCur === canonicalCrateDir) {
         break;
       }
       const parent = path.dirname(cur);
@@ -1143,7 +1150,9 @@ export function buildCargoMiresArgs(options, profile) {
   } else if (options.boundaryChecks === false) {
     args.push("--no-boundary-checks");
   }
-  if (options.useClient === true || options.useClient === "auto") {
+  if (options.useClient === "auto") {
+    args.push("--use-client=auto");
+  } else if (options.useClient === true) {
     args.push("--use-client");
   } else if (options.useClient === false) {
     args.push("--no-use-client");

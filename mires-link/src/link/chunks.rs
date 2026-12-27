@@ -246,12 +246,27 @@ impl<'a> LinkTarget<'a> {
     }
 }
 
+/// State retained from pre-optimization RSC setup so [`ResolvedLinkConfig::reconcile_rsc_after_opt`]
+/// can re-classify exports against the post-optimization item graph before chunk planning.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct RscReconcileConfig {
+    pub(crate) crate_name: String,
+    pub(crate) has_user_chunks: bool,
+    pub(crate) ctx: RscSplitContext,
+    /// Primary client item names detected pre-opt (retained monotonically across post-opt
+    /// reconciliation so newly devirtualized/inlined hook calls are added without dropping
+    /// pre-opt detections).
+    pub(crate) pre_opt_client_items: BTreeSet<JsName>,
+}
+
 /// Upfront-validated effective options and single-vs-split target for one link run.
 pub(crate) struct ResolvedLinkConfig<'a> {
     /// Effective options with attribute-discovered chunks and roles merged.
     pub(crate) opts: Opts,
     /// Validated output layout (`Single` or `Split`, with output path guaranteed in split mode).
     pub(crate) target: LinkTarget<'a>,
+    /// Present when `--rsc-split` is active and `test_main` is `None`.
+    pub(crate) rsc_reconcile: Option<RscReconcileConfig>,
 }
 
 impl<'a> ResolvedLinkConfig<'a> {
@@ -321,6 +336,7 @@ impl<'a> ResolvedLinkConfig<'a> {
                     output,
                     use_client: false,
                 },
+                rsc_reconcile: None,
             });
         }
 
@@ -413,6 +429,7 @@ impl<'a> ResolvedLinkConfig<'a> {
 
         let has_user_chunks = !chunks.is_empty();
         let mut split_rsc_mode = SplitRscMode::Off;
+        let mut rsc_reconcile: Option<RscReconcileConfig> = None;
         if rsc_split {
             let resolved_client_specs = resolve_local_client_specifiers(
                 table,
@@ -424,18 +441,37 @@ impl<'a> ResolvedLinkConfig<'a> {
                 client_specifiers: resolved_client_specs,
             };
             split_rsc_mode = SplitRscMode::ActivePlainPrimary(ctx.clone());
+            let mut pre_opt_client_items = BTreeSet::new();
             if let Some(out_path) = output {
-                match plan_rsc_client_split(
+                let analysis = plan_rsc_client_split_with_hints(
                     dcx,
                     table,
                     &chunks,
                     crate_name,
                     out_path,
                     &ctx.client_specifiers,
-                ) {
-                    PrimaryRscPlan::NoClientDirective => {}
+                    &BTreeSet::new(),
+                    false,
+                );
+                pre_opt_client_items = analysis.client_items;
+                match analysis.plan {
+                    PrimaryRscPlan::NoClientDirective => {
+                        // When multiple primary exports exist and client-tainted code exists in
+                        // the table (e.g. a hook-using trait impl behind dynamic dispatch), keep
+                        // optimization passes chunk-safe so post-opt devirtualization/inlining can
+                        // promote `Single` -> `Split` without leaking single-unit sentinels or ABI.
+                        if chunks.is_empty()
+                            && analysis.primary_export_count > 1
+                            && analysis.has_any_client_taint
+                            && opts.optimization_report().is_none()
+                        {
+                            let marker_name =
+                                alloc_internal_rsc_chunk_name(esm.shared_chunk(), &unique_chunks);
+                            unique_chunks.push((marker_name, "$mires_rsc_pending".to_owned()));
+                        }
+                    }
                     PrimaryRscPlan::AllClient => {
-                        split_rsc_mode = SplitRscMode::ActiveClientPrimary(ctx);
+                        split_rsc_mode = SplitRscMode::ActiveClientPrimary(ctx.clone());
                     }
                     PrimaryRscPlan::MixedSplit {
                         split,
@@ -454,10 +490,19 @@ impl<'a> ResolvedLinkConfig<'a> {
                                 entries: client_entries,
                             },
                         );
-                        split_rsc_mode = SplitRscMode::ActiveMixedBarrel { split, ctx };
+                        split_rsc_mode = SplitRscMode::ActiveMixedBarrel {
+                            split,
+                            ctx: ctx.clone(),
+                        };
                     }
                 }
             }
+            rsc_reconcile = Some(RscReconcileConfig {
+                crate_name: crate_name.to_owned(),
+                has_user_chunks,
+                ctx,
+                pre_opt_client_items,
+            });
         }
 
         let effective = opts
@@ -472,6 +517,7 @@ impl<'a> ResolvedLinkConfig<'a> {
                     output,
                     use_client: split_rsc_mode.primary_use_client(),
                 },
+                rsc_reconcile,
             });
         }
 
@@ -518,7 +564,121 @@ impl<'a> ResolvedLinkConfig<'a> {
                 chunks,
                 rsc_mode: split_rsc_mode,
             },
+            rsc_reconcile,
         })
+    }
+
+    /// Re-runs RSC export classification against the post-optimization `table` right before chunk
+    /// planning / single-unit finalization so devirtualization or inlining that pulls a React
+    /// client hook/element into an export moves that export into the client boundary cleanly.
+    pub(crate) fn reconcile_rsc_after_opt(
+        &mut self,
+        dcx: &Sink,
+        table: &BTreeMap<JsName, LinkItem>,
+        emit_warnings: bool,
+    ) {
+        let Some(reconcile) = self.rsc_reconcile.as_mut() else {
+            return;
+        };
+        let Some(out_path) = (match &self.target {
+            LinkTarget::Single { output, .. } => *output,
+            LinkTarget::Split { output, .. } => Some(*output),
+        }) else {
+            return;
+        };
+
+        let mut base_chunks = match &self.target {
+            LinkTarget::Single { .. } => BTreeMap::new(),
+            LinkTarget::Split {
+                chunks, rsc_mode, ..
+            } => {
+                let mut cloned = chunks.clone();
+                if let Some(prev_split) = rsc_mode.rsc_client() {
+                    cloned.remove(&prev_split.chunk_label);
+                }
+                cloned
+            }
+        };
+
+        let analysis = plan_rsc_client_split_with_hints(
+            dcx,
+            table,
+            &base_chunks,
+            &reconcile.crate_name,
+            out_path,
+            &reconcile.ctx.client_specifiers,
+            &reconcile.pre_opt_client_items,
+            emit_warnings,
+        );
+        reconcile.pre_opt_client_items.extend(analysis.client_items);
+
+        let ctx = reconcile.ctx.clone();
+        match analysis.plan {
+            PrimaryRscPlan::NoClientDirective => match &mut self.target {
+                LinkTarget::Single { use_client, .. } => {
+                    *use_client = false;
+                }
+                LinkTarget::Split {
+                    chunks, rsc_mode, ..
+                } => {
+                    *chunks = base_chunks;
+                    *rsc_mode = SplitRscMode::ActivePlainPrimary(ctx);
+                }
+            },
+            PrimaryRscPlan::AllClient => match &mut self.target {
+                LinkTarget::Single { use_client, .. } => {
+                    *use_client = true;
+                }
+                LinkTarget::Split {
+                    chunks, rsc_mode, ..
+                } => {
+                    *chunks = base_chunks;
+                    *rsc_mode = SplitRscMode::ActiveClientPrimary(ctx);
+                }
+            },
+            PrimaryRscPlan::MixedSplit {
+                split,
+                client_entries,
+            } => {
+                base_chunks.insert(
+                    split.chunk_label.clone(),
+                    ChunkSpec {
+                        entries: client_entries,
+                    },
+                );
+                let shared_name =
+                    if !reconcile.has_user_chunks && self.opts.shared_chunk() == "shared" {
+                        rsc_shared_chunk_label(&reconcile.crate_name, out_path)
+                    } else {
+                        self.opts.shared_chunk().as_str().to_owned()
+                    };
+                let file_name = out_path.file_name().and_then(|name| name.to_str());
+                let chunk_ext = self.opts.chunk_ext().js_ext();
+                let collides = base_chunks.keys().any(|chunk| {
+                    file_name == Some(format!("{chunk}.js").as_str())
+                        || file_name == Some(format!("{chunk}.{chunk_ext}").as_str())
+                }) || file_name == Some(format!("{shared_name}.js").as_str())
+                    || file_name == Some(format!("{shared_name}.{chunk_ext}").as_str());
+                if collides {
+                    dcx.err(
+                        "the unsplit output path collides with an emitted chunk; choose a different output name",
+                    );
+                    return;
+                }
+                if self.opts.optimization_report().is_some() {
+                    dcx.err(
+                        "`js-opt-report` cannot be combined with `js-chunk` until reports account for each \
+                         emitted chunk",
+                    );
+                }
+                self.target = LinkTarget::Split {
+                    output: out_path,
+                    shared_name,
+                    chunks: base_chunks,
+                    rsc_mode: SplitRscMode::ActiveMixedBarrel { split, ctx },
+                };
+            }
+        }
     }
 
     #[cfg(test)]
@@ -1691,11 +1851,52 @@ fn is_node_builtin_specifier(spec: &str) -> bool {
     spec.starts_with("node:")
 }
 
+/// Normalizes a relative POSIX module specifier (`./...` or `../...`) by collapsing `.` and
+/// interior `dir/..` segments without ever matching bare filenames or non-relative packages.
+fn normalize_relative_specifier(spec: &str) -> Option<String> {
+    if !(spec.starts_with("./") || spec.starts_with("../"))
+        || spec.contains('\\')
+        || spec.contains('\0')
+    {
+        return None;
+    }
+    let mut parts: Vec<&str> = Vec::new();
+    for seg in spec.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                if parts.last().is_some_and(|&last| last != "..") {
+                    parts.pop();
+                } else {
+                    parts.push("..");
+                }
+            }
+            normal => parts.push(normal),
+        }
+    }
+    if parts.is_empty() {
+        return None;
+    }
+    if parts[0] == ".." {
+        Some(parts.join("/"))
+    } else {
+        Some(format!("./{}", parts.join("/")))
+    }
+}
+
+fn matches_client_specifier(spec: &str, client_specifiers: &BTreeSet<String>) -> bool {
+    if client_specifiers.contains(spec) {
+        return true;
+    }
+    normalize_relative_specifier(spec)
+        .is_some_and(|normalized| client_specifiers.contains(&normalized))
+}
+
 fn is_non_react_external_specifier(spec: &str, client_specifiers: &BTreeSet<String>) -> bool {
     !spec.is_empty()
         && !is_react_server_specifier(spec)
         && !is_react_client_specifier(spec)
-        && !client_specifiers.contains(spec)
+        && !matches_client_specifier(spec, client_specifiers)
         && !is_node_builtin_specifier(spec)
 }
 
@@ -1844,17 +2045,28 @@ fn resolve_local_client_specifiers(
     explicit_client_specifiers: &BTreeSet<String>,
     local_dirs: &[PathBuf],
 ) -> BTreeSet<String> {
-    let mut resolved = explicit_client_specifiers.clone();
+    let mut resolved = BTreeSet::new();
+    for spec in explicit_client_specifiers {
+        resolved.insert(spec.clone());
+        if let Some(normalized) = normalize_relative_specifier(spec) {
+            resolved.insert(normalized);
+        }
+    }
+
+    // Prefer explicit local project directories (`crate/src`, `crate`, `js_dir`) ahead of the
+    // linker output directory (`target/.../deps`) so source files are resolved consistently.
     let mut search_dirs: Vec<&Path> = Vec::with_capacity(local_dirs.len() + 1);
+    for dir in local_dirs {
+        if !search_dirs.contains(&dir.as_path()) {
+            search_dirs.push(dir.as_path());
+        }
+    }
     if let Some(parent) = output
         .and_then(Path::parent)
         .filter(|p| !p.as_os_str().is_empty())
     {
-        search_dirs.push(parent);
-    }
-    for dir in local_dirs {
-        if !search_dirs.contains(&dir.as_path()) {
-            search_dirs.push(dir.as_path());
+        if !search_dirs.contains(&parent) {
+            search_dirs.push(parent);
         }
     }
     if search_dirs.is_empty() {
@@ -1865,19 +2077,20 @@ fn resolve_local_client_specifiers(
         let Some(spec) = import_module_specifier(item) else {
             continue;
         };
-        if resolved.contains(spec.as_ref())
+        if matches_client_specifier(&spec, &resolved)
             || is_react_client_specifier(&spec)
             || is_react_server_specifier(&spec)
         {
             continue;
         }
-        if !(spec.starts_with("./") || spec.starts_with("../")) {
+        let Some(normalized) = normalize_relative_specifier(&spec) else {
             continue;
-        }
+        };
         for &base in &search_dirs {
-            if let Some(file_path) = resolve_local_module_file(base, &spec) {
+            if let Some(file_path) = resolve_local_module_file(base, &normalized) {
                 if file_has_leading_use_client(&file_path) {
                     resolved.insert(spec.into_owned());
+                    resolved.insert(normalized);
                 }
                 break;
             }
@@ -1911,7 +2124,7 @@ impl<'a> RscTaintAnalysis<'a> {
                 if is_react_server_specifier(&spec) {
                     server_seeds.push(name_str);
                 } else if is_react_client_specifier(&spec)
-                    || client_specifiers.contains(spec.as_ref())
+                    || matches_client_specifier(&spec, client_specifiers)
                 {
                     import_client_seeds.push(name_str);
                 } else if track_non_react_ext
@@ -2096,6 +2309,35 @@ fn alloc_internal_rsc_chunk_name(
     }
 }
 
+struct PrimaryRscAnalysis {
+    plan: PrimaryRscPlan,
+    client_items: BTreeSet<JsName>,
+    primary_export_count: usize,
+    has_any_client_taint: bool,
+}
+
+#[cfg(test)]
+fn plan_rsc_client_split(
+    dcx: &Sink,
+    table: &BTreeMap<JsName, LinkItem>,
+    existing_chunks: &BTreeMap<String, ChunkSpec>,
+    crate_name: &str,
+    output: &Path,
+    client_specifiers: &BTreeSet<String>,
+) -> PrimaryRscPlan {
+    plan_rsc_client_split_with_hints(
+        dcx,
+        table,
+        existing_chunks,
+        crate_name,
+        output,
+        client_specifiers,
+        &BTreeSet::new(),
+        true,
+    )
+    .plan
+}
+
 /// Classifies all primary (un-chunked) exports in linear $O(V + E)$ time by their transitive
 /// external JS imports, direct React element/fragment symbol usage, explicit `#[js_export(client)]`
 /// pins, and local `"use client"` modules.
@@ -2107,14 +2349,20 @@ fn alloc_internal_rsc_chunk_name(
 ///   emits `"use client";\n`.
 /// - Zero primary exports, all Server/Universal, or conflicting default exports return
 ///   [`PrimaryRscPlan::NoClientDirective`].
-fn plan_rsc_client_split(
+#[expect(
+    clippy::too_many_arguments,
+    reason = "RSC export classifier takes table, user chunks, output metadata, specifier set, pre-opt client hints, and warning toggle"
+)]
+fn plan_rsc_client_split_with_hints(
     dcx: &Sink,
     table: &BTreeMap<JsName, LinkItem>,
     existing_chunks: &BTreeMap<String, ChunkSpec>,
     crate_name: &str,
     output: &Path,
     client_specifiers: &BTreeSet<String>,
-) -> PrimaryRscPlan {
+    pre_opt_client_items: &BTreeSet<JsName>,
+    emit_warnings: bool,
+) -> PrimaryRscAnalysis {
     let claimed: BTreeSet<&JsName> = existing_chunks
         .values()
         .flat_map(|spec| &spec.entries)
@@ -2150,22 +2398,62 @@ fn plan_rsc_client_split(
         grouped.entry(logical).or_default().push(name.clone());
     }
 
-    // Fail closed if duplicate default exports exist so `export_clause` reports the conflict cleanly.
-    if default_identities.len() > 1 {
-        return PrimaryRscPlan::NoClientDirective;
+    let primary_export_count = grouped.len();
+    let taint = RscTaintAnalysis::compute(table, client_specifiers, true);
+    let has_any_client_taint = !taint.client_tainted.is_empty();
+
+    if emit_warnings {
+        let mut conflicting_client_pins: BTreeSet<String> = BTreeSet::new();
+        for (name, item) in table {
+            if item.linkage.is_exported()
+                && decode_linkage_chunk_meta(item.linkage.chunk()).is_client
+                && taint.server_tainted.contains(name.as_str())
+            {
+                conflicting_client_pins.insert(export_name_of_link(item).to_owned());
+            }
+        }
+        if !conflicting_client_pins.is_empty() {
+            let formatted: Vec<String> = conflicting_client_pins
+                .iter()
+                .map(|e| format!("`{e}`"))
+                .collect();
+            dcx.warn(format!(
+                "mires: `#[js_export(client)]` export(s) ({}) also reach `react-dom/server`; \
+                 keeping them on the server side because server-only React APIs cannot run in a \
+                 client bundle",
+                formatted.join(", "),
+            ));
+        }
     }
 
-    let taint = RscTaintAnalysis::compute(table, client_specifiers, true);
+    // Fail closed if duplicate default exports exist so `export_clause` reports the conflict cleanly.
+    if default_identities.len() > 1 {
+        return PrimaryRscAnalysis {
+            plan: PrimaryRscPlan::NoClientDirective,
+            client_items: BTreeSet::new(),
+            primary_export_count,
+            has_any_client_taint,
+        };
+    }
 
     let mut has_non_client = false;
     let mut reexported_names = BTreeSet::new();
     let mut reexports_default = false;
     let mut client_entries: BTreeSet<String> = BTreeSet::new();
+    let mut client_items: BTreeSet<JsName> = BTreeSet::new();
     let mut flagged_universal_exports: BTreeSet<String> = BTreeSet::new();
     let mut flagged_universal_roots: Vec<JsName> = Vec::new();
 
     for (logical, items) in grouped {
-        match taint.classify_names(&items) {
+        let raw_kind = taint.classify_names(&items);
+        let kind = if raw_kind == RscExportKind::Universal
+            && items.iter().any(|name| pre_opt_client_items.contains(name))
+        {
+            RscExportKind::Client
+        } else {
+            raw_kind
+        };
+        match kind {
             RscExportKind::Client => {
                 match logical {
                     LogicalPrimaryExport::Named(name) => {
@@ -2176,6 +2464,7 @@ fn plan_rsc_client_split(
                     }
                 }
                 for item_name in items {
+                    client_items.insert(item_name.clone());
                     client_entries.insert(item_name.into_string());
                 }
             }
@@ -2200,13 +2489,23 @@ fn plan_rsc_client_split(
     }
 
     if client_entries.is_empty() {
-        return PrimaryRscPlan::NoClientDirective;
+        return PrimaryRscAnalysis {
+            plan: PrimaryRscPlan::NoClientDirective,
+            client_items,
+            primary_export_count,
+            has_any_client_taint,
+        };
     }
     if !has_non_client {
-        return PrimaryRscPlan::AllClient;
+        return PrimaryRscAnalysis {
+            plan: PrimaryRscPlan::AllClient,
+            client_items,
+            primary_export_count,
+            has_any_client_taint,
+        };
     }
 
-    if !flagged_universal_exports.is_empty() {
+    if emit_warnings && !flagged_universal_exports.is_empty() {
         let (reached, _) = reach_from(table, &flagged_universal_roots);
         let mut ext_specs: BTreeSet<String> = BTreeSet::new();
         for name in &reached {
@@ -2235,13 +2534,18 @@ fn plan_rsc_client_split(
     }
 
     let chunk_label = rsc_client_chunk_label(crate_name, output);
-    PrimaryRscPlan::MixedSplit {
-        split: RscClientSplit {
-            chunk_label,
-            reexported_names,
-            reexports_default,
+    PrimaryRscAnalysis {
+        plan: PrimaryRscPlan::MixedSplit {
+            split: RscClientSplit {
+                chunk_label,
+                reexported_names,
+                reexports_default,
+            },
+            client_entries: client_entries.into_iter().collect(),
         },
-        client_entries: client_entries.into_iter().collect(),
+        client_items,
+        primary_export_count,
+        has_any_client_taint,
     }
 }
 

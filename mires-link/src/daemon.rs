@@ -1220,6 +1220,17 @@ pub fn collect_forwarded_env() -> BTreeMap<String, String> {
     if let Some(val) = crate::env::read_rsc_client_specifiers_raw() {
         env.insert(crate::env::ENV_RSC_CLIENT_SPECIFIERS.to_owned(), val);
     }
+    if let Some(mut val) = crate::env::read_rsc_client_specifiers_file_raw() {
+        if !val.trim().is_empty() {
+            let p = PathBuf::from(&val);
+            if p.is_relative() {
+                if let Some(dir) = cwd.as_deref() {
+                    val = dir.join(p).to_string_lossy().into_owned();
+                }
+            }
+        }
+        env.insert(crate::env::ENV_RSC_CLIENT_SPECIFIERS_FILE.to_owned(), val);
+    }
     if let Some(val) = crate::env::read_rsc_local_dirs_raw() {
         env.insert(crate::env::ENV_RSC_LOCAL_DIRS.to_owned(), val);
     }
@@ -1456,10 +1467,22 @@ impl DaemonProcessor {
         let rsc_split = env
             .get(crate::env::ENV_RSC_SPLIT)
             .is_some_and(|raw| crate::env::parse_env_bool(raw) == Some(true));
-        let rsc_client_specifiers = env
-            .get(crate::env::ENV_RSC_CLIENT_SPECIFIERS)
-            .map(|raw| crate::env::parse_rsc_client_specifiers(raw))
-            .unwrap_or_default();
+        let rsc_client_specifiers = match crate::env::resolve_rsc_client_specifiers(
+            env.get(crate::env::ENV_RSC_CLIENT_SPECIFIERS)
+                .map(String::as_str),
+            env.get(crate::env::ENV_RSC_CLIENT_SPECIFIERS_FILE)
+                .map(String::as_str),
+            cwd.as_deref(),
+        ) {
+            Ok(specs) => specs,
+            Err(err) => {
+                return DaemonResponse::LinkResult {
+                    exit_code: 1,
+                    stderr: format!("error: {err}\n"),
+                    stdout: String::new(),
+                };
+            }
+        };
         let rsc_local_dirs = env
             .get(crate::env::ENV_RSC_LOCAL_DIRS)
             .map(|raw| crate::env::parse_rsc_local_dirs(raw))
@@ -2654,6 +2677,38 @@ mod tests {
             "expected use client directive on client chunk:\n{client}"
         );
 
-        let _ = fs::remove_dir_all(&dir);
+        // Also verify file-backed `MIRES_RSC_CLIENT_SPECIFIERS_FILE` with 500 entries works via daemon.
+        let spec_file = dir.join("rsc-specifiers-500.txt");
+        let mut lines: Vec<String> = (0..500)
+            .map(|i| format!("./components/c_{i:03}.tsx"))
+            .collect();
+        lines.push("./local/store.tsx".to_owned());
+        fs::write(&spec_file, lines.join("\n")).expect("write spec file");
+
+        let mut env_file = processor.startup_sticky_env.clone();
+        env_file.insert(crate::env::ENV_RSC_SPLIT.to_owned(), "1".to_owned());
+        env_file.insert(
+            crate::env::ENV_RSC_CLIENT_SPECIFIERS_FILE.to_owned(),
+            spec_file.to_string_lossy().into_owned(),
+        );
+        let (resp2, _) = processor.handle(DaemonRequest::RunManifest {
+            manifest_path: dir.join("mixed.manifest"),
+            cwd: Some(dir.clone()),
+            test_main: None,
+            assert_zero_witness_failures: None,
+            env: env_file,
+        });
+        assert_eq!(
+            resp2,
+            DaemonResponse::LinkResult {
+                exit_code: 0,
+                stderr: String::new(),
+                stdout: String::new(),
+            }
+        );
+
+        if fs::remove_dir_all(&dir).is_err() {
+            // Best-effort cleanup.
+        }
     }
 }

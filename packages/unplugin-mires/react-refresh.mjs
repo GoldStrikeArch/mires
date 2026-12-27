@@ -1385,8 +1385,11 @@ function isCompilerLocationFileExpr(tokens, fromIdx, toIdx) {
 
 /**
  * Matches a compiler-emitted Rust `core::panic::Location` object literal at `openBraceIdx`,
- * e.g. `{ file: "src/lib.rs", line: 12, col: 5 }` or
+ * e.g. `{ filename: "src/lib.rs", line: 12, col: 5 }` or
  * `{ filename: __rt.bstr_bytes("src/lib.rs"), line: 12, col: 5 }`.
+ *
+ * Strictly requires `filename` (never `file`) so user objects like `{ file, line, col }` are
+ * never falsely normalized.
  */
 function matchCallerLocationObject(tokens, openBraceIdx, code) {
   const openTok = tokens[openBraceIdx];
@@ -1447,7 +1450,7 @@ function matchCallerLocationObject(tokens, openBraceIdx, code) {
     return null;
   }
   const [fileEntry, lineEntry, colEntry] = entries;
-  if (fileEntry.key !== "file" && fileEntry.key !== "filename") {
+  if (fileEntry.key !== "filename") {
     return null;
   }
   if (lineEntry.key !== "line" || lineEntry.valStart !== lineEntry.valEnd) {

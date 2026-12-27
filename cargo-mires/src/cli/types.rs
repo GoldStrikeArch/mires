@@ -326,6 +326,39 @@ pub struct CheckCliOptions {
     pub compile: SharedCompileOptions,
 }
 
+/// Controls automatic `"use client";` directive emission and RSC client/server splitting.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum UseClientMode {
+    /// Disabled (`--no-use-client`, `--use-client=false`, `use-client = false`).
+    #[default]
+    Off,
+    /// Auto-detect client boundaries (`--use-client=auto`, `use-client = "auto"`):
+    /// runs `MIRES_RSC_SPLIT=1` and tags only modules with client boundaries or React client
+    /// imports, keeping pure-Rust crates as Server Components.
+    Auto,
+    /// Always tag single-entry builds (`--use-client`, `--use-client=always`, `--use-client=true`,
+    /// `use-client = true`): runs `MIRES_RSC_SPLIT=1` and unconditionally emits `"use client";`
+    /// on single-entry builds (unless importing `react-dom/server` or already split).
+    Always,
+}
+
+impl UseClientMode {
+    #[must_use]
+    pub const fn is_enabled(self) -> bool {
+        !matches!(self, Self::Off)
+    }
+
+    #[must_use]
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "always" | "true" | "on" | "1" => Some(Self::Always),
+            "auto" => Some(Self::Auto),
+            "off" | "false" | "0" => Some(Self::Off),
+            _ => None,
+        }
+    }
+}
+
 /// Raw CLI overrides specific to JavaScript emission and artifact publication (`build`, `watch`).
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct BuildOverrides {
@@ -339,7 +372,7 @@ pub struct BuildOverrides {
     pub dts: Option<bool>,
     pub source_map: Option<bool>,
     pub boundary_checks: Option<bool>,
-    pub use_client: Option<bool>,
+    pub use_client: Option<UseClientMode>,
     pub npm: Option<bool>,
     pub reexport: Vec<String>,
     pub chunks: Vec<ChunkSpec>,

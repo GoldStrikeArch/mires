@@ -2084,4 +2084,40 @@ fn component_callbacks_and_lit_builder_emit_clean_setters_without_lit_prefix() {
     assert!(generic.contains("where T : 'static"), "{generic}");
     assert!(!generic.contains("where () : 'static"), "{generic}");
     assert!(!generic.contains("__mires_lit_"), "{generic}");
+
+    // Bare non-generic `Callback` must not be hijacked as `mires_react::Callback<()>` in either
+    // regular or exported components so user-defined `struct Callback` works as an ordinary prop.
+    let user_cb = expand_ok(
+        "",
+        r#"pub fn UserComp(cb: Callback, opt: Option<Callback>) -> Element {
+            let _ = (cb, opt);
+            rsx! { <div /> }
+        }"#,
+    );
+    assert!(
+        !user_cb.contains("IntoCallback") && !user_cb.contains("IntoOptionalCallback"),
+        "bare Callback must not be treated as mires_react::Callback:\n{user_cb}"
+    );
+    let user_cb_export = expand_ok(
+        "export",
+        r#"pub fn UserExportComp(cb: Callback) -> Element {
+            let _ = cb;
+            rsx! { <div /> }
+        }"#,
+    );
+    assert!(
+        !user_cb_export.contains("JsCallback"),
+        "bare Callback in #[component(export)] must not lower to JsCallback:\n{user_cb_export}"
+    );
+    let qualified_cb = expand_ok(
+        "",
+        r#"pub fn QualifiedComp(cb: mires_react::Callback) -> Element {
+            let _ = cb;
+            rsx! { <div /> }
+        }"#,
+    );
+    assert!(
+        qualified_cb.contains("IntoCallback < mires_react :: Callback , __MiresM >"),
+        "qualified mires_react::Callback must remain supported:\n{qualified_cb}"
+    );
 }

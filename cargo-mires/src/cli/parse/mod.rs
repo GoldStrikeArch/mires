@@ -16,6 +16,7 @@ use crate::error::{MiresError, Result};
 use super::types::{
     normalize_reexport_crate, parse_cfg_spec, parse_chunk_spec, BuildOverrides, CargoSelection,
     Command, MessageFormat, ProfileSelection, ScaffoldMode, SharedCompileOptions, TargetSelection,
+    UseClientMode,
 };
 use build::{
     parse_build_or_watch, parse_check, parse_compile, parse_link, parse_pack, parse_sysroot,
@@ -461,7 +462,8 @@ pub(super) enum EmitFlag {
     Dts(bool),
     SourceMap(bool),
     BoundaryChecks(bool),
-    UseClient(bool),
+    UseClient,
+    NoUseClient,
     Npm(bool),
     Reexport,
     Chunk,
@@ -489,8 +491,8 @@ impl EmitFlag {
             "--no-source-map" => Some(Self::SourceMap(false)),
             "--boundary-checks" => Some(Self::BoundaryChecks(true)),
             "--no-boundary-checks" => Some(Self::BoundaryChecks(false)),
-            "--use-client" => Some(Self::UseClient(true)),
-            "--no-use-client" => Some(Self::UseClient(false)),
+            "--use-client" => Some(Self::UseClient),
+            "--no-use-client" => Some(Self::NoUseClient),
             "--npm" => Some(Self::Npm(true)),
             "--no-npm" => Some(Self::Npm(false)),
             "--reexport" => Some(Self::Reexport),
@@ -563,9 +565,20 @@ impl EmitFlag {
                 reject_value(flag, inline_value)?;
                 emit.boundary_checks = Some(on);
             }
-            Self::UseClient(on) => {
+            Self::UseClient => {
+                let mode = match inline_value {
+                    None => UseClientMode::Always,
+                    Some(raw) => UseClientMode::parse(raw).ok_or_else(|| {
+                        MiresError::Cli(format!(
+                            "invalid value `{raw}` for `{flag}` (expected `auto`, `always`, `true`, `false`, or `off`)"
+                        ))
+                    })?,
+                };
+                emit.use_client = Some(mode);
+            }
+            Self::NoUseClient => {
                 reject_value(flag, inline_value)?;
-                emit.use_client = Some(on);
+                emit.use_client = Some(UseClientMode::Off);
             }
             Self::Npm(on) => {
                 reject_value(flag, inline_value)?;

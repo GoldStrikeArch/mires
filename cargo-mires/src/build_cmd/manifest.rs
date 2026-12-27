@@ -725,17 +725,25 @@ pub(super) fn manifest_has_separate_client_entry_chunks(
     false
 }
 
-/// Returns `true` if a primary JS module should receive `"use client";\n` when `use-client = true`:
+/// Returns `true` if a primary JS module should receive `"use client";\n` for `use_client_mode`:
+/// - Returns `false` when `use_client_mode` is `UseClientMode::Off`.
 /// - Never double-emits when `"use client"` or `"use server"` is already present.
 /// - Never tags an automatic mixed server+client barrel (which re-exports from `./<crate>.client.<ext>`).
 /// - Never tags modules that import `react-dom/server` (directly or through `.parts/*.mjs`).
-/// - When separate manual client entry chunks exist (`has_separate_client_chunks`), only tags the
-///   primary module if it imports React client APIs itself — preserving pure-server primary modules
-///   when client exports live in `chunk = "..."`.
-/// - Otherwise emits `"use client";\n` unconditionally on single-entry builds, preserving v0.2.2
-///   semantics for crates using third-party hooks (`@tanstack/react-query`, `zustand`, `swr`),
-///   local client context modules, or browser APIs without direct `react` imports.
+/// - Under `UseClientMode::Auto` (or when separate manual client entry chunks exist), only tags
+///   the primary module if it imports React client APIs itself — preserving pure-Rust Server
+///   Components (`word_count()`) while honoring any `"use client";` directive already emitted by
+///   `mires-link` for direct React elements, `#[js_export(client)]`, or local `"use client"` imports.
+/// - Under `UseClientMode::Always` on single-entry builds without separate client chunks, emits
+///   `"use client";\n` unconditionally, preserving v0.2.2 semantics for crates using third-party
+///   hooks (`@tanstack/react-query`, `zustand`, `swr`), local client context modules, or browser
+///   APIs without direct `react` imports.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "primary use-client predicate combines directive mode, scanned specifiers, parts dir, and split-chunk state"
+)]
 pub(super) fn primary_should_emit_use_client_from_specifiers(
+    use_client_mode: crate::cli::UseClientMode,
     js_text: &str,
     direct_specifiers: &[EsmSpecifierSpan],
     rewrite_parts: Option<(&str, &str)>,
@@ -744,7 +752,8 @@ pub(super) fn primary_should_emit_use_client_from_specifiers(
     has_mixed_rsc_split: bool,
     has_separate_client_chunks: bool,
 ) -> bool {
-    if has_leading_directive(js_text, "use client")
+    if !use_client_mode.is_enabled()
+        || has_leading_directive(js_text, "use client")
         || has_leading_directive(js_text, "use server")
         || has_mixed_rsc_split
         || reexports_synthesized_rsc_client_chunk(direct_specifiers)
@@ -771,6 +780,7 @@ pub(super) fn primary_should_emit_use_client_from_specifiers(
         })
         .collect();
     primary_should_emit_use_client_with_direct(
+        use_client_mode,
         &direct,
         src_parts_dir,
         out_parts_name,
@@ -779,6 +789,7 @@ pub(super) fn primary_should_emit_use_client_from_specifiers(
 }
 
 fn primary_should_emit_use_client_with_direct(
+    use_client_mode: crate::cli::UseClientMode,
     direct: &[String],
     src_parts_dir: Option<&Path>,
     out_parts_name: &str,
@@ -820,10 +831,19 @@ fn primary_should_emit_use_client_with_direct(
     if all_specs.iter().any(|spec| is_react_server_specifier(spec)) {
         return false;
     }
-    if has_separate_client_chunks {
-        return all_specs.iter().any(|spec| is_react_client_specifier(spec));
+    match use_client_mode {
+        crate::cli::UseClientMode::Off => false,
+        crate::cli::UseClientMode::Auto => {
+            all_specs.iter().any(|spec| is_react_client_specifier(spec))
+        }
+        crate::cli::UseClientMode::Always => {
+            if has_separate_client_chunks {
+                all_specs.iter().any(|spec| is_react_client_specifier(spec))
+            } else {
+                true
+            }
+        }
     }
-    true
 }
 
 /// Returns `true` if a code-split chunk should receive a `"use client";` directive when

@@ -151,18 +151,18 @@ export function miresBunPlugin(options = {}) {
         ) {
           return undefined;
         }
-        const cleanImporter =
-          typeof args.importer === "string" && args.importer.length > 0
-            ? path.resolve(stripQuery(args.importer))
-            : null;
-        if (cleanImporter) {
-          const nativeResolved = resolveFromDirSync(args.path, path.dirname(cleanImporter));
-          if (nativeResolved) {
-            return { path: nativeResolved, namespace: "file" };
+        if (session.canResolveBareInCrate(args.path, args.importer)) {
+          const cleanImporter =
+            typeof args.importer === "string" && args.importer.length > 0
+              ? path.resolve(stripQuery(args.importer))
+              : null;
+          if (cleanImporter) {
+            const nativeResolved = resolveFromDirSync(args.path, path.dirname(cleanImporter));
+            if (nativeResolved) {
+              return { path: nativeResolved, namespace: "file" };
+            }
           }
-          if (session.canResolveBareInCrate(args.path, args.importer)) {
-            return undefined;
-          }
+          return undefined;
         }
         const resolved = resolveFromDirSync(args.path, projectRoot);
         return resolved ? { path: resolved, namespace: "file" } : undefined;

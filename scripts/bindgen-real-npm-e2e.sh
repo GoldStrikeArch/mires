@@ -1,10 +1,11 @@
 #!/usr/bin/env bash
-# Real-world npm package bindgen compile-check suite for Mires.
+# Real-world npm package bindgen compile-check and live runtime smoke suite for Mires.
 #
-# Generates Rust bindings from ~18 real popular npm packages installed in
-# `oracle/bindgen-real-npm/` plus realistic local TSX / `.d.ts` fixtures using
-# `target/release/cargo-mires bindgen`, then compiles ALL generated modules
-# together in one `#![forbid(unsafe_code)]` Rust crate via `cargo check`.
+# Generates Rust bindings from ~19 real popular npm packages installed in
+# `oracle/bindgen-real-npm/` plus targeted `--include` slices and local TSX / `.d.ts` fixtures
+# using `target/release/cargo-mires bindgen`, compiles ALL generated modules together in one
+# `#![forbid(unsafe_code)]` Rust crate via `cargo check`, and runs a live `cargo-mires` + Node
+# runtime smoke check against `dayjs` and `lodash-es`.
 #
 # Usage:
 #   bash scripts/bindgen-real-npm-e2e.sh
@@ -121,7 +122,7 @@ generate_binding() {
 	modules+=("$mod_name")
 }
 
-echo "==> [bindgen-real-npm] Generating bindings for 18 real npm packages + 2 local fixtures"
+echo "==> [bindgen-real-npm] Generating bindings for 19 real npm packages, targeted --include slices, + 2 local fixtures"
 
 # Full-package generation
 generate_binding zod zod
@@ -137,6 +138,11 @@ generate_binding clsx clsx
 generate_binding class_variance_authority class-variance-authority
 generate_binding dayjs dayjs
 generate_binding lodash_es lodash-es
+
+# Targeted `--include` hook & default-component slices
+generate_binding react_hook_form_use_form react-hook-form --react --include useForm
+generate_binding tanstack_use_mutation @tanstack/react-query --react --include useMutation
+generate_binding react_select react-select --react --include default
 
 # Realistic component/hook selections for large icon & UI libraries
 generate_binding radix_dialog @radix-ui/react-dialog --react \
@@ -155,7 +161,42 @@ generate_binding fixture_button fixtures/button.tsx --react --strict
 generate_binding fixture_web_events fixtures/web-events.d.ts \
 	--module "./fixtures/web-events.js" --use-mires-web --strict
 
-echo "==> [bindgen-real-npm] Verifying strict fixture shape assertions"
+echo "==> [bindgen-real-npm] Verifying strict fixture and targeted --include shape assertions"
+rhf_use_form_rs="$crate_dir/src/react_hook_form_use_form.rs"
+for pattern in 'pub fn register' 'pub fn handle_submit' 'pub fn watch'; do
+	if ! grep -Fq -- "$pattern" "$rhf_use_form_rs"; then
+		echo "bindgen-real-npm-e2e.sh: missing typed '$pattern' in $rhf_use_form_rs" >&2
+		exit 1
+	fi
+done
+use_form_struct=$(awk '/^pub struct UseFormReturn\b/,/^}/' "$rhf_use_form_rs")
+for degraded in 'pub register: JsValue' 'pub handle_submit: JsValue' 'pub watch: JsValue'; do
+	if printf '%s\n' "$use_form_struct" | grep -Fq -- "$degraded"; then
+		echo "bindgen-real-npm-e2e.sh: unexpected bare JsValue field '$degraded' on UseFormReturn in $rhf_use_form_rs" >&2
+		exit 1
+	fi
+done
+
+rq_use_mutation_rs="$crate_dir/src/tanstack_use_mutation.rs"
+for pattern in 'pub fn mutate(' 'pub fn mutate_async('; do
+	if ! grep -Fq -- "$pattern" "$rq_use_mutation_rs"; then
+		echo "bindgen-real-npm-e2e.sh: missing typed '$pattern' in $rq_use_mutation_rs" >&2
+		exit 1
+	fi
+done
+for degraded in 'pub mutate: JsValue' 'pub mutate_async: JsValue'; do
+	if grep -Fq -- "$degraded" "$rq_use_mutation_rs"; then
+		echo "bindgen-real-npm-e2e.sh: unexpected bare JsValue field '$degraded' in $rq_use_mutation_rs" >&2
+		exit 1
+	fi
+done
+
+react_select_rs="$crate_dir/src/react_select.rs"
+if ! grep -Eq 'pub fn (StateManagedSelect|Select|Default)\b|extern_components!' "$react_select_rs"; then
+	echo "bindgen-real-npm-e2e.sh: expected default component binding in $react_select_rs" >&2
+	head -n 80 "$react_select_rs" >&2
+	exit 1
+fi
 button_rs="$crate_dir/src/fixture_button.rs"
 for pattern in \
 	'#[props(html = "button")]' \
@@ -275,9 +316,19 @@ pub fn verify_real_npm_dx_ergonomics(
     // sonner: plain string literal into optional JsValue param
     let _ = crate::sonner::toast::success("Saved!");
 
-    // react-hook-form: plain closure directly into handle_submit
+    // react-hook-form: plain closure directly into handle_submit and `<form on_submit={...}>`
     let form = crate::react_hook_form::use_form();
     let _submit = form.handle_submit(|_data| {});
+
+    // react-hook-form `--include useForm`: typed register/watch/handle_submit + rsx! form on_submit
+    let inc_form = crate::react_hook_form_use_form::use_form();
+    let _reg = inc_form.register(JsString::new("email"));
+    let _watched = inc_form.watch();
+    let _form_el: mires_react::Element = mires_react::rsx! {
+        <form on_submit={inc_form.handle_submit(|_data| {})}>
+            <button type="submit">"Submit"</button>
+        </form>
+    };
 
     // @tanstack/react-query: bare use_query selects general UseQueryOptions overload
     let _res = crate::tanstack_react_query::use_query(query_opts);
@@ -297,4 +348,78 @@ EOF
 echo "==> [bindgen-real-npm] Running cargo check across all ${#modules[@]} generated modules"
 (cd -- "$root" && cargo check --manifest-path "$crate_dir/Cargo.toml" --target-dir "$target_dir")
 
-echo "=== REAL-NPM BINDGEN E2E PASSED (${#modules[@]} modules) ==="
+echo "==> [bindgen-real-npm] Running live cargo-mires + Node runtime smoke check (dayjs + lodash-es)"
+smoke_crate="$tmp/bindgen-runtime-smoke"
+smoke_out="$tmp/bindgen-runtime-smoke-out"
+smoke_target_dir="$target_dir/runtime-smoke"
+mkdir -p "$smoke_crate/src" "$smoke_out" "$smoke_target_dir"
+
+cp "$crate_dir/src/dayjs.rs" "$smoke_crate/src/dayjs.rs"
+cp "$crate_dir/src/lodash_es.rs" "$smoke_crate/src/lodash_es.rs"
+cp "$root/Cargo.lock" "$smoke_crate/Cargo.lock"
+
+cat >"$smoke_crate/Cargo.toml" <<EOF
+[workspace]
+
+[package]
+name = "bindgen-runtime-smoke"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+mires = { path = "$root/mires" }
+EOF
+
+cat >"$smoke_crate/src/lib.rs" <<'EOF'
+#![forbid(unsafe_code)]
+
+pub mod dayjs;
+pub mod lodash_es;
+
+use mires::prelude::*;
+
+#[mires::js_export]
+pub fn smoke_dayjs_year() -> f64 {
+    crate::dayjs::dayjs_with("2026-06-15T00:00:00Z").year()
+}
+
+#[mires::js_export]
+pub fn smoke_lodash_chunk(nums: JsArray<f64>) -> JsArray<JsArray<f64>> {
+    crate::lodash_es::chunk_with(Some(nums.as_value()), 2.0)
+}
+
+#[mires::js_export]
+pub fn smoke_lodash_uniq(nums: JsArray<f64>) -> JsArray<f64> {
+    crate::lodash_es::uniq(Some(nums.as_value()))
+}
+EOF
+
+(
+	cd -- "$smoke_crate"
+	"$cargo_mires" build \
+		--manifest-path "$smoke_crate/Cargo.toml" \
+		--target-dir "$smoke_target_dir" \
+		--out-dir "$smoke_out" \
+		--profile dev \
+		--mires-root "$root"
+)
+
+ln -s "$oracle_dir/node_modules" "$smoke_out/node_modules"
+(
+	cd -- "$smoke_out"
+	node --input-type=module -e '
+import assert from "node:assert/strict";
+import { smokeDayjsYear, smokeLodashChunk, smokeLodashUniq } from "./bindgen_runtime_smoke.mjs";
+
+assert.equal(smokeDayjsYear(), 2026);
+assert.deepEqual(smokeLodashChunk([1, 2, 3, 4, 5]), [[1, 2], [3, 4], [5]]);
+assert.deepEqual(smokeLodashUniq([3, 1, 2, 1, 3]), [3, 1, 2]);
+console.log("  live Node runtime smoke OK: dayjs_with(...).year() === 2026, lodash-es chunk & uniq verified");
+'
+)
+
+echo "=== REAL-NPM BINDGEN E2E PASSED (${#modules[@]} modules + live Node runtime smoke) ==="

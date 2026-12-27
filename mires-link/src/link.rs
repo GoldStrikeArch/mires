@@ -88,7 +88,14 @@ pub fn run_with_rsc_config(
     rsc_split: Option<bool>,
     extra_client_specifiers: &[String],
 ) -> u32 {
-    let mut rsc_client_specifiers = crate::env::rsc_client_specifiers();
+    let mut rsc_client_specifiers = match crate::env::rsc_client_specifiers() {
+        Ok(specs) => specs,
+        Err(err) => {
+            let dcx = Sink::new();
+            dcx.err(err);
+            return dcx.errors();
+        }
+    };
     rsc_client_specifiers.extend(
         extra_client_specifiers
             .iter()
@@ -1763,7 +1770,12 @@ impl<'a> LoweredProgram<'a> {
             (self.reachable, self.parent_idx) = reach_indexed(dcx, &self.table, &self.config.opts);
         }
 
-        let opts = self.config.opts;
+        // Reconcile RSC client/server export classification against the post-optimization,
+        // post-facade item graph so devirtualized/inlined hook calls move into the client chunk
+        // cleanly before single-vs-split layout and chunk planning.
+        self.config.reconcile_rsc_after_opt(dcx, &self.table, true);
+
+        let opts = self.config.opts.clone();
         let is_single = matches!(self.config.target, LinkTarget::Single { .. });
         let unit_test_main = if is_single {
             self.test_main.filter(|sym| self.table.contains_key(*sym))
@@ -1822,6 +1834,7 @@ impl<'a> LoweredProgram<'a> {
             let _prof = crate::profile::scope("link.finalize.rereach");
             (self.reachable, self.parent_idx) = reach_indexed(dcx, &self.table, &opts);
             dedup.retain_reachable(&self.reachable);
+            self.config.reconcile_rsc_after_opt(dcx, &self.table, false);
         }
         if opts.needs_lane_telemetry() {
             self.lane_run.retain_reachable(&self.reachable);
@@ -8753,6 +8766,271 @@ assert.strictEqual(get_drops(), 2);
                     && w.contains("#[js_export(client)]")
             }),
             "expected actionable warning for untagged external export in server barrel, got: {warnings:?}"
+        );
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn rsc_reconcile_after_opt_moves_post_opt_hook_edge_into_client_chunk_and_checks_local_paths() {
+        let dir = rsc_test_temp_dir("post_opt_reconcile");
+        let base_opts = rsc_test_base_opts();
+        let out_path = dir.join("dyn_app.mjs");
+
+        // 1. Simulate a trait-object / devirtualization scenario: pre-opt, `renderDyn` has NO
+        //    direct ref edge to `concreteHookImpl` (`useState`), so pre-opt `resolve_with_rsc`
+        //    initially sees zero client primary exports (`Single`) while keeping `is_chunked`
+        //    active because client-tainted `concreteHookImpl` exists in `table`.
+        //    Post-opt, devirtualization adds `renderDyn -> concreteHookImpl -> $__ext_useState`.
+        //    `reconcile_rsc_after_opt` must promote `Single` -> `Split` and move `renderDyn` into
+        //    `dyn_app.client.mjs` while keeping `serverHelper` free of React hooks!
+        let mut imp_use_state = duplicate(
+            "$__ext_useState",
+            "import { useState as $__ext_useState } from \"react\";\n",
+            Some(200),
+            Some(200),
+        );
+        imp_use_state.kind = ItemKind::Import;
+        imp_use_state.linkage = Linkage::internal();
+        imp_use_state.debug_path = "react".to_owned();
+
+        let mut concrete_hook_impl = duplicate(
+            "concreteHookImpl",
+            "function concreteHookImpl() { return $__ext_useState(0); }\n",
+            Some(201),
+            Some(201),
+        );
+        concrete_hook_impl
+            .refs
+            .insert(JsName::new("$__ext_useState".to_owned()));
+        concrete_hook_impl.linkage = Linkage::internal();
+
+        let mut server_helper = duplicate(
+            "serverHelper",
+            "function serverHelper(x) { return x + 1; }\n",
+            Some(202),
+            Some(202),
+        );
+        server_helper.linkage = Linkage::exported("serverHelper".into());
+
+        let mut render_dyn = duplicate(
+            "renderDyn",
+            "function renderDyn() { return 0; }\n",
+            Some(203),
+            Some(203),
+        );
+        render_dyn.linkage = Linkage::exported("renderDyn".into());
+
+        let mut table = BTreeMap::new();
+        for item in [imp_use_state, concrete_hook_impl, server_helper, render_dyn] {
+            table.insert(item.name.clone(), item);
+        }
+
+        let dcx = Sink::new();
+        let empty_specs = BTreeSet::new();
+        let mut cfg = ResolvedLinkConfig::resolve_with_rsc(
+            &dcx,
+            &base_opts,
+            &table,
+            Some(&out_path),
+            None,
+            true,
+            "dyn_app",
+            &empty_specs,
+            &[],
+        )
+        .expect("pre-opt resolve_with_rsc must succeed");
+
+        assert!(
+            matches!(
+                cfg.target,
+                LinkTarget::Single {
+                    use_client: false,
+                    ..
+                }
+            ),
+            "pre-opt target should start Single before devirtualization edge is added"
+        );
+        assert!(
+            is_chunked(&cfg.opts, &table),
+            "pre-opt opts must stay chunk-safe when client-tainted impls exist alongside multiple primary exports"
+        );
+
+        // Post-opt devirtualization rewrites `renderDyn` to call `concreteHookImpl` directly.
+        {
+            let rd = table.get_mut("renderDyn").unwrap();
+            rd.js = "function renderDyn() { return concreteHookImpl(); }\n".to_owned();
+            rd.refs.insert(JsName::new("concreteHookImpl".to_owned()));
+        }
+
+        cfg.reconcile_rsc_after_opt(&dcx, &table, true);
+        let LinkTarget::Split {
+            output,
+            shared_name,
+            chunks,
+            rsc_mode,
+        } = &cfg.target
+        else {
+            panic!(
+                "post-opt reconcile must promote Single -> Split when one export gains useState"
+            );
+        };
+
+        let cgu_map = partition::CguPartitionMap::default();
+        let planned = chunks::plan_chunks(
+            &dcx,
+            &cfg.opts,
+            &table,
+            &cgu_map,
+            shared_name,
+            chunks,
+            rsc_mode,
+            "dyn_app",
+        )
+        .expect("plan_chunks must succeed");
+        let emitted = convert_table_to_emitted(table, &cgu_map);
+        let lane = compile::LaneRun::default();
+        let (printed, _) = write_chunks(WriteChunksInput {
+            dcx: &dcx,
+            opts: &cfg.opts,
+            sources: &BTreeMap::new(),
+            table: &emitted,
+            output,
+            shared_name,
+            planned: &planned,
+            label: "dyn_app",
+            lane: &lane,
+        })
+        .expect("write_chunks must succeed");
+        assert_eq!(dcx.errors(), 0);
+        assert!(
+            !printed.text.contains("from \"react\"") && !printed.text.starts_with("\"use client\""),
+            "server barrel must stay free of React hooks:\n{}",
+            printed.text
+        );
+        assert!(
+            printed
+                .text
+                .contains("export { renderDyn } from \"./dyn_app.client.mjs\";"),
+            "server barrel must re-export renderDyn from client chunk:\n{}",
+            printed.text
+        );
+        let client_js = fs::read_to_string(dir.join("dyn_app.client.mjs")).unwrap();
+        assert!(client_js.starts_with("\"use client\";\n"), "{client_js}");
+        assert!(client_js.contains("renderDyn"), "{client_js}");
+        assert!(!client_js.contains("serverHelper"), "{client_js}");
+
+        // 2. Normalized relative local specifier matching avoids bare-basename collisions AND
+        //    `#[js_export(client)]` + `react-dom/server` emits a diagnostic warning.
+        let out_path_2 = dir.join("spec_app.mjs");
+        let mut imp_client_norm = duplicate(
+            "$__ext_clientBtn",
+            "import { Btn as $__ext_clientBtn } from \"./ui/sub/../button.tsx\";\n",
+            Some(210),
+            Some(210),
+        );
+        imp_client_norm.kind = ItemKind::Import;
+        imp_client_norm.linkage = Linkage::internal();
+        imp_client_norm.debug_path = "./ui/sub/../button.tsx".to_owned();
+
+        let mut imp_other_btn = duplicate(
+            "$__ext_otherBtn",
+            "import { Btn as $__ext_otherBtn } from \"./server/button.tsx\";\n",
+            Some(211),
+            Some(211),
+        );
+        imp_other_btn.kind = ItemKind::Import;
+        imp_other_btn.linkage = Linkage::internal();
+        imp_other_btn.debug_path = "./server/button.tsx".to_owned();
+
+        let mut imp_ssr = duplicate(
+            "$__ext_renderToString",
+            "import { renderToString as $__ext_renderToString } from \"react-dom/server\";\n",
+            Some(212),
+            Some(212),
+        );
+        imp_ssr.kind = ItemKind::Import;
+        imp_ssr.linkage = Linkage::internal();
+        imp_ssr.debug_path = "react-dom/server".to_owned();
+
+        let mut use_client_btn = duplicate(
+            "useClientBtn",
+            "function useClientBtn() { return $__ext_clientBtn(); }\n",
+            Some(213),
+            Some(213),
+        );
+        use_client_btn
+            .refs
+            .insert(JsName::new("$__ext_clientBtn".to_owned()));
+        use_client_btn.linkage = Linkage::exported("useClientBtn".into());
+
+        let mut use_other_btn = duplicate(
+            "useOtherBtn",
+            "function useOtherBtn() { return $__ext_otherBtn(); }\n",
+            Some(214),
+            Some(214),
+        );
+        use_other_btn
+            .refs
+            .insert(JsName::new("$__ext_otherBtn".to_owned()));
+        use_other_btn.linkage = Linkage::exported("useOtherBtn".into());
+
+        let mut conflicting_ssr_client = duplicate(
+            "badClientSsr",
+            "function badClientSsr(el) { return $__ext_renderToString(el); }\n",
+            Some(215),
+            Some(215),
+        );
+        conflicting_ssr_client
+            .refs
+            .insert(JsName::new("$__ext_renderToString".to_owned()));
+        conflicting_ssr_client.linkage = Linkage::exported("badClientSsr".into())
+            .with_chunk(mires_marker_abi::export::LINKAGE_CLIENT_MARKER.to_owned());
+
+        let dcx2 = Sink::new();
+        let explicit_specs = BTreeSet::from(["./ui/button.tsx".to_owned()]);
+        let barrel2 = resolve_with_rsc_split_and_specs(
+            &dcx2,
+            &base_opts,
+            &BTreeMap::new(),
+            vec![
+                imp_client_norm,
+                imp_other_btn,
+                imp_ssr,
+                use_client_btn,
+                use_other_btn,
+                conflicting_ssr_client,
+            ],
+            "spec_app",
+            Some(&out_path_2),
+            true,
+            &explicit_specs,
+            &[],
+        );
+        assert_eq!(dcx2.errors(), 0);
+        // `./ui/sub/../button.tsx` matches `./ui/button.tsx` -> client chunk.
+        // `./server/button.tsx` has the same basename `button.tsx` but different relative path -> stays server!
+        // `badClientSsr` reaches `react-dom/server` despite `#[js_export(client)]` -> stays server + warns!
+        assert!(
+            barrel2.contains("export { useClientBtn } from \"./spec_app.client.mjs\";"),
+            "normalized ./ui/sub/../button.tsx must match ./ui/button.tsx:\n{barrel2}"
+        );
+        assert!(
+            !barrel2.contains("useOtherBtn } from \"./spec_app.client.mjs\""),
+            "same-basename ./server/button.tsx must NOT collide with ./ui/button.tsx:\n{barrel2}"
+        );
+        assert!(
+            !barrel2.contains("badClientSsr } from \"./spec_app.client.mjs\""),
+            "react-dom/server export must stay on server side:\n{barrel2}"
+        );
+        let warnings2 = dcx2.warning_messages();
+        assert!(
+            warnings2.iter().any(|w| {
+                w.contains("badClientSsr")
+                    && w.contains("#[js_export(client)]")
+                    && w.contains("react-dom/server")
+            }),
+            "expected warning for #[js_export(client)] reaching react-dom/server, got: {warnings2:?}"
         );
 
         fs::remove_dir_all(&dir).unwrap();

@@ -137,23 +137,25 @@ export function miresEsbuildPlugin(options = {}) {
                 : { miresReanchored: true };
             const extraWith =
               args.with && Object.keys(args.with).length > 0 ? { with: args.with } : {};
-            const nativeResolveDir =
-              typeof args.resolveDir === "string" && args.resolveDir.length > 0
-                ? args.resolveDir
-                : typeof args.importer === "string" && args.importer.length > 0
-                  ? path.dirname(args.importer)
-                  : null;
-            if (nativeResolveDir && path.resolve(nativeResolveDir) !== path.resolve(projectRoot)) {
-              const nativeResolved = await build.resolve(source, {
-                kind: args.kind,
-                resolveDir: nativeResolveDir,
-                importer: args.importer,
-                pluginData: sentPluginData,
-                ...extraWith,
-              });
-              const formattedNative = formatEsbuildResolveResult(nativeResolved, args.pluginData);
-              if (formattedNative) {
-                return formattedNative;
+            if (session.canResolveBareInCrate(source, args.importer)) {
+              const nativeResolveDir =
+                typeof args.resolveDir === "string" && args.resolveDir.length > 0
+                  ? args.resolveDir
+                  : typeof args.importer === "string" && args.importer.length > 0
+                    ? path.dirname(args.importer)
+                    : null;
+              if (nativeResolveDir && path.resolve(nativeResolveDir) !== path.resolve(projectRoot)) {
+                const nativeResolved = await build.resolve(source, {
+                  kind: args.kind,
+                  resolveDir: nativeResolveDir,
+                  importer: args.importer,
+                  pluginData: sentPluginData,
+                  ...extraWith,
+                });
+                const formattedNative = formatEsbuildResolveResult(nativeResolved, args.pluginData);
+                if (formattedNative) {
+                  return formattedNative;
+                }
               }
             }
             const reanchored = await build.resolve(source, {

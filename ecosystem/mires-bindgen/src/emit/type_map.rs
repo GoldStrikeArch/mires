@@ -23,6 +23,12 @@ use super::ts_ops::{
     StringLiteralUnion,
 };
 
+pub(super) struct PromiseExtendsInfo {
+    pub(super) is_full_promise: bool,
+    pub(super) raw_inner: TsType,
+    pub(super) rust_inner: RustType,
+}
+
 #[derive(Clone, Copy)]
 struct InlineAliasSite<'a> {
     owner_scope: Option<&'a str>,
@@ -268,6 +274,7 @@ impl IndexedProgram {
             | TsPrimitive::Unknown
             | TsPrimitive::Object
             | TsPrimitive::Symbol
+            | TsPrimitive::UniqueSymbol
             | TsPrimitive::Null => RustType::js_value(),
         }
     }
@@ -325,11 +332,11 @@ impl IndexedProgram {
                 TypePredicate::Asserts(_) => Self::map_primitive_ty(TsPrimitive::Void, pos),
             },
             TsType::Function {
+                type_params,
                 params,
                 return_type,
-                ..
             } => {
-                if pos == TypePos::ReactProp {
+                if pos == TypePos::ReactProp && type_params.is_empty() {
                     if let Some(cb_ty) = self.try_map_react_callback(
                         params,
                         return_type,
@@ -339,11 +346,22 @@ impl IndexedProgram {
                         return cb_ty;
                     }
                 }
-                self.map_function_type(params, return_type, next_ctx, sink)
+                self.map_function_type(type_params, params, return_type, next_ctx, sink)
             }
             TsType::Constructor { .. } => RustType::js_value(),
             TsType::Union(members) => self.map_union_type(members, pos, next_ctx, sink),
-            TsType::Intersection(_) => {
+            TsType::Intersection(parts) => {
+                // In TypeScript 4.8+, `T & {}` is the canonical `NonNullable<T>` identity
+                // (produced e.g. by `WithRequired<Opts, 'queryKey'>`). Unwrap empty `{}`
+                // arms so `TQueryKey & {}` preserves `TQueryKey` instead of degrading to `JsValue`.
+                let non_empty: Vec<&TsType> = parts
+                    .iter()
+                    .filter(|p| !matches!(unwrap_parens(p), TsType::Object(m) if m.is_empty()))
+                    .collect();
+                if non_empty.len() == 1 && non_empty.len() < parts.len() {
+                    let stripped = strip_nullish(non_empty[0]);
+                    return self.map_type_ctx(&stripped, pos, next_ctx, sink);
+                }
                 if let Some(sink) = sink {
                     sink.degraded_types += 1;
                 }
@@ -458,11 +476,21 @@ impl IndexedProgram {
 
     fn map_function_type(
         &self,
+        type_params: &[TsTypeParam],
         params: &[TsParam],
         return_type: &TsType,
         ctx: TypeMapCtx<'_>,
         mut sink: Option<&mut EmitSink>,
     ) -> RustType {
+        if !type_params.is_empty() {
+            if let Some(sink) = sink {
+                sink.degraded_types += 1;
+                sink.warnings.push(
+                    "generic function type degraded to `JsValue` (`JsFn` cannot carry higher-rank type parameters)".to_owned(),
+                );
+            }
+            return RustType::js_value();
+        }
         if params.len() > 4 || params.iter().any(|p| p.kind.is_rest()) {
             if let Some(sink) = sink {
                 sink.degraded_types += 1;
@@ -488,6 +516,45 @@ impl IndexedProgram {
         }
     }
 
+    fn is_unique_symbol_sentinel_arm(
+        &self,
+        ty: &TsType,
+        scope_id: ScopeId<'_>,
+        visited: &mut BTreeSet<String>,
+        depth: usize,
+    ) -> bool {
+        if depth > 8 {
+            return false;
+        }
+        match unwrap_parens(ty) {
+            TsType::Primitive(TsPrimitive::UniqueSymbol) => true,
+            TsType::TypeQuery(_) => {
+                let Some(evaluated) = self.eval_ts_type(ty, scope_id, visited, 8) else {
+                    return false;
+                };
+                self.is_unique_symbol_sentinel_arm(&evaluated, scope_id, visited, depth + 1)
+            }
+            TsType::Reference(r) => {
+                let Some((key_name, LocalTypeDef::TypeAlias(alias))) =
+                    self.lookup_interface_or_alias(scope_id, &r.path)
+                else {
+                    return false;
+                };
+                let Some(mut guard) = VisitedGuard::enter(visited, key_name) else {
+                    return false;
+                };
+                let subst = build_type_param_subst_lenient(&alias.type_params, &r.type_args);
+                let inst = if subst.is_empty() {
+                    alias.ty
+                } else {
+                    substitute_type(&alias.ty, &subst)
+                };
+                self.is_unique_symbol_sentinel_arm(&inst, scope_id, guard.set_mut(), depth + 1)
+            }
+            _ => false,
+        }
+    }
+
     fn map_union_type(
         &self,
         members: &[TsType],
@@ -501,16 +568,57 @@ impl IndexedProgram {
         let mut has_nullish = false;
         let mut non_null = Vec::new();
         for m in flat {
-            match m {
+            match unwrap_parens(m) {
                 TsType::Primitive(TsPrimitive::Null | TsPrimitive::Undefined) => {
                     has_nullish = true;
                 }
+                TsType::Primitive(TsPrimitive::Never) => {}
                 other => non_null.push(other),
             }
         }
 
         if non_null.is_empty() {
             return RustType::js_value();
+        }
+
+        // If a union combines a single callable type with one or more `unique symbol` sentinel
+        // tokens (e.g. `QueryFunction<T> | typeof skipToken`), preserve the typed `JsFn<...>`
+        // callback so option builders accept ergonomic closures via `IntoJsFn` / `IntoOptionalJsFn`.
+        if non_null.len() > 1 {
+            let non_sentinel: Vec<&TsType> = non_null
+                .iter()
+                .copied()
+                .filter(|arm| {
+                    !self.is_unique_symbol_sentinel_arm(arm, ctx.scope_id, &mut BTreeSet::new(), 0)
+                })
+                .collect();
+            if non_sentinel.len() == 1 && non_sentinel.len() < non_null.len() {
+                let probed = self.map_type_ctx(non_sentinel[0], pos, ctx, None);
+                if matches!(probed, RustType::JsFn { .. }) {
+                    let mapped = if sink.is_some() {
+                        self.map_type_ctx(non_sentinel[0], pos, ctx, sink)
+                    } else {
+                        probed
+                    };
+                    return if has_nullish
+                        && matches!(
+                            pos,
+                            TypePos::Param
+                                | TypePos::Return
+                                | TypePos::Field
+                                | TypePos::GenericArg
+                                | TypePos::ReactProp
+                        )
+                        && !mapped.is_unit()
+                    {
+                        mapped.option_wrap()
+                    } else if has_nullish && matches!(pos, TypePos::FnArg | TypePos::FnReturn) {
+                        RustType::js_value()
+                    } else {
+                        mapped
+                    };
+                }
+            }
         }
 
         let allow_option = matches!(
@@ -1375,11 +1483,16 @@ impl IndexedProgram {
                                     },
                                     ..next_ctx
                                 };
-                                self.map_type_ctx(
+                                let raw_mapped = self.map_type_ctx(
                                     resolved_def,
                                     TypePos::GenericArg,
                                     def_ctx,
                                     sink.as_deref_mut(),
+                                );
+                                self.rebase_rust_type_scope(
+                                    raw_mapped,
+                                    def_ctx.scope_id,
+                                    ctx.scope_id,
                                 )
                             } else {
                                 RustType::js_value()
@@ -1402,6 +1515,53 @@ impl IndexedProgram {
             path: rust_path.to_owned(),
             args,
         }
+    }
+
+    /// Extracts `Promise<T>` / `PromiseLike<T>` heritage from an interface's `extends` list so
+    /// the emitter can keep it awaitable (`IntoFuture` + `TypedPromise<T>`) and `.then`-able.
+    pub(super) fn extract_promise_extends(
+        &self,
+        refs: &[TsTypeRef],
+        scope_id: ScopeId<'_>,
+        type_params: &BTreeSet<String>,
+        sink: Option<&mut EmitSink>,
+    ) -> Option<PromiseExtendsInfo> {
+        let ctx = TypeMapCtx::new(scope_id, type_params, None);
+        for type_ref in refs {
+            let [name] = type_ref.path.as_slice() else {
+                continue;
+            };
+            if name != "Promise" && name != "PromiseLike" {
+                continue;
+            }
+            if self.lookup_visible_symbol(scope_id, name).is_some() {
+                continue;
+            }
+            let is_full_promise = name == "Promise";
+            let (raw_inner, rust_inner) = match type_ref.type_args.first().map(unwrap_parens) {
+                None => (TsType::Primitive(TsPrimitive::Any), RustType::js_value()),
+                Some(TsType::Primitive(TsPrimitive::Void | TsPrimitive::Undefined)) => {
+                    (TsType::Primitive(TsPrimitive::Void), RustType::Unit)
+                }
+                Some(TsType::Primitive(TsPrimitive::Any | TsPrimitive::Unknown)) => {
+                    (TsType::Primitive(TsPrimitive::Any), RustType::js_value())
+                }
+                Some(inner) => {
+                    let mapped = self.map_type_ctx(inner, TypePos::GenericArg, ctx, sink);
+                    if mapped.is_option() {
+                        (TsType::Primitive(TsPrimitive::Any), RustType::js_value())
+                    } else {
+                        (inner.clone(), mapped)
+                    }
+                }
+            };
+            return Some(PromiseExtendsInfo {
+                is_full_promise,
+                raw_inner,
+                rust_inner,
+            });
+        }
+        None
     }
 
     /// Resolves `extends` type references into structured [`RustType`] values (shared by
@@ -3171,6 +3331,7 @@ fn is_concrete_non_literal_value(ty: &TsType) -> bool {
                 | TsPrimitive::Undefined
                 | TsPrimitive::Null
                 | TsPrimitive::Symbol
+                | TsPrimitive::UniqueSymbol
                 | TsPrimitive::Object,
         ) | TsType::Object(_)
             | TsType::Array(_)

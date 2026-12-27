@@ -192,26 +192,14 @@ fn expand_html<E: NodeExpander>(el: &HtmlElement, expander: &mut E) -> TokenStre
 
     if has_spread {
         let props_ident = Ident::new("__mires_props", Span::mixed_site());
-        let mut seen_spread = false;
-        let mut seen_event = false;
         let attr_stmts: Vec<TokenStream> = el
             .attrs
             .iter()
             .map(|attr| match attr {
                 HtmlAttr::Spread(expr) => {
                     let spread_tokens = expander.expand_expr(expr);
-                    seen_spread = true;
-                    if seen_event {
-                        quote! {
-                            ::mires_react::__private::props_assign_compose_events(
-                                &#props_ident,
-                                #spread_tokens,
-                            );
-                        }
-                    } else {
-                        quote! {
-                            ::mires_react::__private::props_assign(&#props_ident, #spread_tokens);
-                        }
+                    quote! {
+                        ::mires_react::__private::props_assign(&#props_ident, #spread_tokens);
                     }
                 }
                 HtmlAttr::Prop { js_name, value } => {
@@ -226,19 +214,8 @@ fn expand_html<E: NodeExpander>(el: &HtmlElement, expander: &mut E) -> TokenStre
                     handler,
                 } => {
                     let v = expand_html_event_value(*event_kind, handler, expander);
-                    seen_event = true;
-                    if seen_spread {
-                        quote! {
-                            ::mires_react::__private::prop_set_event_composed(
-                                &#props_ident,
-                                #js_name,
-                                #v,
-                            );
-                        }
-                    } else {
-                        quote! {
-                            ::mires_react::__private::prop_set(&#props_ident, #js_name, #v);
-                        }
+                    quote! {
+                        ::mires_react::__private::prop_set(&#props_ident, #js_name, #v);
                     }
                 }
             })

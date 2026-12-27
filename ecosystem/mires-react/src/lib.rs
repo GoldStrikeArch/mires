@@ -47,7 +47,7 @@ pub use element::{
 };
 pub use events::{
     Callback, ChangeEvent, FocusEvent, FormEvent, IntoEventHandler, KeyboardEvent, MouseEvent,
-    SelectChangeEvent, SyntheticEvent, TextAreaChangeEvent,
+    ReactEvent, SelectChangeEvent, SyntheticEvent, TextAreaChangeEvent,
 };
 pub use hooks::{
     create_context, create_js_context, try_use_js_context, use_callback, use_context,
@@ -2756,6 +2756,10 @@ mod tests {
         let _ep = crate::__private::extract_rest_props(stub, &["__p"]);
         let _e1 = crate::__private::extract_rest_props(stub, &["variant"]);
         let _e2 = crate::__private::extract_rest_props(stub, &["variant", "size"]);
+        let _keys = _empty.keys();
+        _empty.set("id", "mutated");
+        let _ = _empty.delete("id");
+        _empty.assign(stub);
         let cloned = RestProps::new().with("id", "btn").without("id");
         let _ = cloned;
 
@@ -2767,14 +2771,23 @@ mod tests {
         }
 
         #[component]
-        fn ButtonSpreadFirst(
-            on_click: Option<Callback<MouseEvent>>,
+        fn ButtonSpreadLastOneWins(
+            loading: bool,
+            pay: Callback<MouseEvent>,
             #[props(html = "button")] rest: RestProps,
         ) -> Element {
             let rest_ref: &RestProps = &rest;
             use_effect(|| {}, rest);
             use_effect(|| {}, rest_ref);
-            rsx! { <button {...rest} on_click={on_click}>"SpreadFirst"</button> }
+            let composed = rest.compose_event("onClick", move |ev: MouseEvent| {
+                ev.prevent_default();
+            });
+            let _ = composed;
+            rsx! {
+                <button {...rest} on_click={if loading { None } else { Some(pay) }}>
+                    "Pay"
+                </button>
+            }
         }
 
         #[component]
@@ -2792,7 +2805,7 @@ mod tests {
             rsx! {
                 <>
                     <RadixSlot as_child on_click={slot_click}>
-                        <ButtonSpreadFirst on_click={btn_click} />
+                        <ButtonSpreadLastOneWins loading={false} pay={btn_click} />
                     </RadixSlot>
                     <RadixSlot as_child on_click={slot_click}>
                         <ButtonEventFirst on_click={btn_click} />
@@ -2833,7 +2846,7 @@ mod tests {
         }
 
         #[component]
-        fn UnitButton(on_click: Callback<()>, on_bare: Callback) -> Element {
+        fn UnitButton(on_click: Callback<()>, on_bare: crate::Callback) -> Element {
             let _ = (on_click, on_bare);
             rsx! { <button /> }
         }
@@ -3073,5 +3086,93 @@ mod tests {
             use crate::__private::SsrHtml;
             let _ssr: CallersFn<SsrHtml> = __mires_ssr_AllCallbackCallers;
         }
+    }
+
+    #[test]
+    fn user_non_generic_callback_struct_is_not_hijacked_by_component_macro() {
+        #[derive(Clone, Debug, PartialEq, Eq)]
+        struct Callback(i32);
+
+        #[component]
+        fn UserCallbackComp(cb: Callback, opt: Option<Callback>) -> Element {
+            let total = cb.0 + opt.map_or(0, |c| c.0);
+            rsx! { <span>{total}</span> }
+        }
+
+        let props = UserCallbackComp::__mires_props_builder()
+            .cb(Callback(40))
+            .opt(Callback(2))
+            .build();
+        assert_eq!(props.cb, Callback(40));
+        assert_eq!(props.opt, Some(Callback(2)));
+
+        fn render_user_cb() -> Element {
+            rsx! { <UserCallbackComp cb={Callback(7)} opt={Callback(3)} /> }
+        }
+        let _keep: fn() -> Element = render_user_cb;
+    }
+
+    #[test]
+    fn js_fn_handlers_with_js_value_and_promise_return_work_on_html_and_extern_forms() {
+        fn assert_into_event<E, H: IntoEventHandler<E>>() {}
+
+        assert_into_event::<FormEvent, JsFn<(JsValue,), mires::Promise>>();
+        assert_into_event::<FormEvent, Option<JsFn<(JsValue,), mires::Promise>>>();
+        assert_into_event::<FormEvent, JsFn<(JsValue,), mires::TypedPromise<()>>>();
+        assert_into_event::<FormEvent, JsFn<(FormEvent,), mires::Promise>>();
+        assert_into_event::<FormEvent, JsFn<(), mires::Promise>>();
+        assert_into_event::<MouseEvent, JsFn<(JsValue,), mires::Promise>>();
+        assert_into_event::<MouseEvent, JsFn<(MouseEvent,), mires::Promise>>();
+        assert_into_event::<MouseEvent, Option<JsFn<(MouseEvent,), mires::Promise>>>();
+        assert_into_event::<JsValue, JsFn<(JsValue,), mires::Promise>>();
+
+        crate::extern_components! {
+            module = "ui";
+
+            #[props(html = "form")]
+            pub fn ExternForm();
+
+            pub fn ExplicitForm(on_submit: Option<crate::Callback<FormEvent>>);
+        }
+
+        #[component]
+        fn WrapForm(#[props(html = "form")] rest: RestProps) -> Element {
+            rsx! { <form {...rest} /> }
+        }
+
+        struct FormHandlers {
+            submit_fn: JsFn<(JsValue,), mires::Promise>,
+            typed_submit_fn: JsFn<(JsValue,), mires::TypedPromise<()>>,
+            unit_submit_fn: JsFn<(), ()>,
+            click_fn: JsFn<(JsValue,), mires::Promise>,
+            typed_click_fn: JsFn<(MouseEvent,), mires::Promise>,
+            opt_submit_fn: Option<JsFn<(JsValue,), mires::Promise>>,
+            rest: RestProps,
+        }
+
+        fn check_handlers(h: FormHandlers) -> Element {
+            let _composed = h
+                .rest
+                .compose_event::<FormEvent, _>("onSubmit", h.submit_fn);
+            rsx! {
+                <div>
+                    <form on_submit={h.submit_fn} />
+                    <form on_submit={h.typed_submit_fn} />
+                    <form on_submit={h.unit_submit_fn} />
+                    <form on_submit={h.opt_submit_fn} />
+                    <button on_click={h.click_fn} />
+                    <button on_click={h.typed_click_fn} />
+                    <ExternForm on_submit={h.submit_fn} />
+                    <ExternForm on_submit={h.typed_submit_fn} />
+                    <ExternForm on_submit={h.unit_submit_fn} />
+                    <ExternForm on_submit={None} />
+                    <ExplicitForm on_submit={h.submit_fn} />
+                    <ExplicitForm on_submit={None} />
+                    <WrapForm on_submit={h.submit_fn} />
+                </div>
+            }
+        }
+
+        let _keep: fn(FormHandlers) -> Element = check_handlers;
     }
 }

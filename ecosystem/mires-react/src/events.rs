@@ -110,9 +110,23 @@ pub struct KeyboardEvent(HostHandle);
 #[derive(Clone, Copy)]
 pub struct FocusEvent(HostHandle);
 
+mod sealed {
+    pub trait Sealed {}
+}
+
+/// Sealed marker trait implemented by all React synthetic event handles in `mires-react`.
+///
+/// Allows [`IntoEventHandler`] and [`IntoCallback`] to accept untyped JavaScript event callbacks
+/// such as `JsFn<(JsValue,), Ret>` (for example `react-hook-form`'s `form.handle_submit(...)`)
+/// for any typed React event without overlapping `E = JsValue`.
+pub trait ReactEvent: sealed::Sealed + HostValue + Copy + 'static {}
+
 macro_rules! impl_synthetic_event_methods {
     ($($ty:ty),* $(,)?) => {
         $(
+            impl sealed::Sealed for $ty {}
+            impl ReactEvent for $ty {}
+
             impl $ty {
                 /// Calls `event.preventDefault()`.
                 pub fn prevent_default(&self) {
@@ -430,6 +444,35 @@ impl<T: 'static> Callback<T> {
     pub(crate) fn from_raw_value(raw: JsValue) -> Self {
         Self(HostHandle::from_value(raw), PhantomData)
     }
+
+    fn from_raw_js_fn_1(raw_fn: JsValue) -> Self
+    where
+        T: HostValue + Copy + 'static,
+    {
+        let cb = Self::new(move |value: T| {
+            let _ = mires::invoke(raw_fn, JsValue::undefined(), &[JsValue::erase(value)]);
+        });
+        #[cfg(mires)]
+        {
+            let box_raw = cb.0.as_value();
+            mires::js_prop_set(box_raw, "__js", raw_fn);
+            mires::js_prop_set(box_raw, "__ev", raw_fn);
+        }
+        cb
+    }
+
+    fn from_raw_js_fn_0(raw_fn: JsValue) -> Self {
+        let cb = Self::new(move |_: T| {
+            let _ = mires::invoke(raw_fn, JsValue::undefined(), &[]);
+        });
+        #[cfg(mires)]
+        {
+            let box_raw = cb.0.as_value();
+            mires::js_prop_set(box_raw, "__js", raw_fn);
+            mires::js_prop_set(box_raw, "__ev", raw_fn);
+        }
+        cb
+    }
 }
 
 impl Callback<()> {
@@ -513,10 +556,21 @@ pub struct CbInto;
 #[doc(hidden)]
 pub struct CbFn0;
 
-/// Converts a closure, [`Callback<T>`], or [`JsCallback`] into a [`Callback<T>`] prop.
+#[doc(hidden)]
+pub struct CbJsFn;
+
+#[doc(hidden)]
+pub struct CbJsFnAny;
+
+#[doc(hidden)]
+pub struct CbJsFn0;
+
+/// Converts a closure, [`Callback<T>`], [`JsCallback`], or [`JsFn`] into a [`Callback<T>`] prop.
 ///
 /// For `Callback<()>`, both 0-argument closures (`move || ...`) and 1-argument closures
-/// (`move |_| ...`) are accepted.
+/// (`move |_| ...`) are accepted. For typed [`ReactEvent`] callbacks (such as
+/// `Callback<FormEvent>`), `JsFn<(JsValue,), Ret>`, `JsFn<(E,), Ret>`, and `JsFn<(), Ret>`
+/// forward the underlying JS function directly without adding a JS wrapper.
 #[diagnostic::on_unimplemented(
     message = "`{Self}` cannot be passed as a `{Cb}` prop",
     label = "expected a closure or `{Cb}`",
@@ -538,6 +592,27 @@ impl<F: Fn() + 'static> IntoCallback<Callback<()>, CbFn0> for F {
     #[inline(always)]
     fn into_callback(self) -> Callback<()> {
         Callback::new(move |()| self())
+    }
+}
+
+impl<T: HostValue + Copy + 'static, Ret> IntoCallback<Callback<T>, CbJsFn> for JsFn<(T,), Ret> {
+    #[inline(always)]
+    fn into_callback(self) -> Callback<T> {
+        Callback::from_raw_js_fn_1(self.as_value())
+    }
+}
+
+impl<E: ReactEvent, Ret> IntoCallback<Callback<E>, CbJsFnAny> for JsFn<(JsValue,), Ret> {
+    #[inline(always)]
+    fn into_callback(self) -> Callback<E> {
+        Callback::from_raw_js_fn_1(self.as_value())
+    }
+}
+
+impl<T: 'static, Ret> IntoCallback<Callback<T>, CbJsFn0> for JsFn<(), Ret> {
+    #[inline(always)]
+    fn into_callback(self) -> Callback<T> {
+        Callback::from_raw_js_fn_0(self.as_value())
     }
 }
 
@@ -579,7 +654,7 @@ impl<T> IntoOptionalCallback<Callback<T>, OptCbOption> for Option<Callback<T>> {
 /// handler prop value.
 #[diagnostic::on_unimplemented(
     message = "`{Self}` is not a valid React event handler for `{E}`",
-    label = "expected a closure `move |ev: {E}| ...`, `Callback<{E}>`, `Option<Callback<{E}>>`, or `JsFn<({E},), ()>`",
+    label = "expected a closure `move |ev: {E}| ...`, `Callback<{E}>`, `Option<Callback<{E}>>`, or `JsFn<({E},), Ret>` / `JsFn<(JsValue,), Ret>`",
     note = "captured `State<T>`, `Ref<T>`, `Memo<T>`, and `Callback<T>` handles are `Copy`; clone owned values before moving them into the closure"
 )]
 pub trait IntoEventHandler<E> {
@@ -641,17 +716,52 @@ impl<E: HostValue + Copy + 'static> IntoEventHandler<E> for Option<&Callback<E>>
     }
 }
 
-impl<E: HostValue + Copy + 'static> IntoEventHandler<E> for JsFn<(E,), ()> {
+impl<E: HostValue + Copy + 'static, Ret> IntoEventHandler<E> for JsFn<(E,), Ret> {
+    #[inline(always)]
     fn into_event_handler(self) -> JsValue {
-        self.into()
+        self.as_value()
     }
 }
 
-impl<E: HostValue + Copy + 'static> IntoEventHandler<E> for Option<JsFn<(E,), ()>> {
+impl<E: HostValue + Copy + 'static, Ret> IntoEventHandler<E> for Option<JsFn<(E,), Ret>> {
     #[inline(always)]
     fn into_event_handler(self) -> JsValue {
         match self {
-            Some(f) => f.into_event_handler(),
+            Some(f) => f.as_value(),
+            None => JsValue::undefined(),
+        }
+    }
+}
+
+impl<E: ReactEvent, Ret> IntoEventHandler<E> for JsFn<(JsValue,), Ret> {
+    #[inline(always)]
+    fn into_event_handler(self) -> JsValue {
+        self.as_value()
+    }
+}
+
+impl<E: ReactEvent, Ret> IntoEventHandler<E> for Option<JsFn<(JsValue,), Ret>> {
+    #[inline(always)]
+    fn into_event_handler(self) -> JsValue {
+        match self {
+            Some(f) => f.as_value(),
+            None => JsValue::undefined(),
+        }
+    }
+}
+
+impl<E: HostValue + Copy + 'static, Ret> IntoEventHandler<E> for JsFn<(), Ret> {
+    #[inline(always)]
+    fn into_event_handler(self) -> JsValue {
+        self.as_value()
+    }
+}
+
+impl<E: HostValue + Copy + 'static, Ret> IntoEventHandler<E> for Option<JsFn<(), Ret>> {
+    #[inline(always)]
+    fn into_event_handler(self) -> JsValue {
+        match self {
+            Some(f) => f.as_value(),
             None => JsValue::undefined(),
         }
     }

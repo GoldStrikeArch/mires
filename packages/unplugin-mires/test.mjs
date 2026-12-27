@@ -4614,11 +4614,9 @@ test("sibling crate bare-specifier re-anchoring works across Rollup, Webpack, es
       kind: "import-statement",
     });
     assert.deepEqual(esbuildHit, { path: pkgEntry, namespace: "file" });
-    assert.equal(esbuildResolveCalls.length, 2);
-    assert.equal(esbuildResolveCalls[0].opts.resolveDir, path.dirname(bridgePath));
+    assert.equal(esbuildResolveCalls.length, 1);
+    assert.equal(esbuildResolveCalls[0].opts.resolveDir, webDir);
     assert.equal(esbuildResolveCalls[0].opts.pluginData.miresReanchored, true);
-    assert.equal(esbuildResolveCalls[1].opts.resolveDir, webDir);
-    assert.equal(esbuildResolveCalls[1].opts.pluginData.miresReanchored, true);
     // Recursion guard stops re-entry when `pluginData.miresReanchored` is set.
     assert.equal(
       await esbuildResolvers[0].cb({
@@ -4630,7 +4628,7 @@ test("sibling crate bare-specifier re-anchoring works across Rollup, Webpack, es
       }),
       null
     );
-    assert.equal(esbuildResolveCalls.length, 2);
+    assert.equal(esbuildResolveCalls.length, 1);
 
     // 4. Bun adapter resolves bare imports from out-of-root emitted artifacts and crate sources against `projectRoot`.
     const bunResolvers = [];
@@ -4916,15 +4914,20 @@ test("mixed RSC barrel keeps use client off barrel, preserves client chunk bound
     const loadedClient = await session.loadModule(clientPath);
     assert.equal(loadedClient.code.match(/"use client"/g)?.length, 1);
 
-    // 3. `buildCargoMiresArgs` forwards `--use-client` for `useClient: "auto"` / `true`,
-    //    `--no-use-client` for `false`, and omits both when `undefined`.
-    assert.ok(buildCargoMiresArgs({ crateDir: tmp.dir, useClient: "auto" }, "dev").includes("--use-client"));
+    // 3. `buildCargoMiresArgs` forwards `--use-client=auto` for `useClient: "auto"`,
+    //    `--use-client` for `true`, `--no-use-client` for `false`, and omits all when `undefined`.
+    assert.ok(buildCargoMiresArgs({ crateDir: tmp.dir, useClient: "auto" }, "dev").includes("--use-client=auto"));
+    assert.ok(!buildCargoMiresArgs({ crateDir: tmp.dir, useClient: "auto" }, "dev").includes("--use-client"));
     assert.ok(buildCargoMiresArgs({ crateDir: tmp.dir, useClient: true }, "dev").includes("--use-client"));
     assert.ok(buildCargoMiresArgs({ crateDir: tmp.dir, useClient: false }, "dev").includes("--no-use-client"));
     const defaultArgs = buildCargoMiresArgs({ crateDir: tmp.dir }, "dev");
-    assert.ok(!defaultArgs.includes("--use-client") && !defaultArgs.includes("--no-use-client"));
+    assert.ok(
+      !defaultArgs.includes("--use-client") &&
+        !defaultArgs.includes("--use-client=auto") &&
+        !defaultArgs.includes("--no-use-client")
+    );
 
-    // 4. `getMiresTurbopackConfig` + `turbopack-loader.cjs`: passes `--use-client`, omits bogus
+    // 4. `getMiresTurbopackConfig` + `turbopack-loader.cjs`: passes `--use-client=auto`, omits bogus
     //    `virtual:mires/demo.client` alias, resolves `./demo.client.mjs` relative to sentinel (and
     //    rewrites cleanly when sentinel lives in a different dir), and rebuilds `demo.client.mjs`
     //    on Rust source edits!
@@ -4956,7 +4959,10 @@ test("mixed RSC barrel keeps use client off barrel, preserves client chunk bound
       cargoMiresBin: [process.execPath, mockBin],
     });
     const startupArgs = JSON.parse(fs.readFileSync(argsLogFile, "utf8"));
-    assert.ok(startupArgs.includes("--use-client"), `expected --use-client in ${JSON.stringify(startupArgs)}`);
+    assert.ok(
+      startupArgs.includes("--use-client=auto"),
+      `expected --use-client=auto in ${JSON.stringify(startupArgs)}`
+    );
     assert.equal(turboCfg.resolveAlias["virtual:mires/demo.client"], undefined);
 
     const entrySentinelAbs = path.resolve(tmp.dir, turboCfg.resolveAlias["virtual:mires"]);
@@ -5734,13 +5740,13 @@ test("resolveCrateDir preserves cwd fallback when Vite root differs and build re
   }
 });
 
-test("computeNonComponentExportFingerprints normalizes Rust Location line/col literals while preserving real code changes", () => {
-  // 1. Inline `{ file: "...", line: N, col: M }` and `{ filename: __rt.bstr_bytes("..."), line: N, col: M }`.
+test("computeNonComponentExportFingerprints normalizes Rust Location filename/line/col literals while preserving user { file, line, col } objects", () => {
+  // 1. Inline `{ filename: "...", line: N, col: M }` and `{ filename: __rt.bstr_bytes("..."), line: N, col: M }`.
   const inlineA = [
     'import { jsx } from "react/jsx-runtime";',
     'function check(x) {',
-    '  if (x < 0) __rt.panic({ file: "src/app.rs", line: 12, col: 5 });',
-    '  if (x > 99) __rt.panic({ filename: __rt.bstr_bytes("src/app.rs"), line: 14, col: 11 });',
+    '  if (x < 0) __rt.panic({ filename: "src/app.rs", line: 12, col: 5 });',
+    '  if (x > 99) __rt.panic({ filename: __rt.bstr_bytes("src/lib.rs"), line: 1, col: 2 });',
     '  return x + 1;',
     '}',
     'export function loader() { return check(10); }',
@@ -5750,8 +5756,8 @@ test("computeNonComponentExportFingerprints normalizes Rust Location line/col li
   const inlineShifted = [
     'import { jsx } from "react/jsx-runtime";',
     'function check(x) {',
-    '  if (x < 0) __rt.panic({ file: "src/app.rs", line: 42, col: 9 });',
-    '  if (x > 99) __rt.panic({ filename: __rt.bstr_bytes("src/app.rs"), line: 44, col: 15 });',
+    '  if (x < 0) __rt.panic({ filename: "src/app.rs", line: 42, col: 9 });',
+    '  if (x > 99) __rt.panic({ filename: __rt.bstr_bytes("src/lib.rs"), line: 44, col: 15 });',
     '  return x + 1;',
     '}',
     'export function loader() { return check(10); }',
@@ -5811,20 +5817,37 @@ test("computeNonComponentExportFingerprints normalizes Rust Location line/col li
     "shifting line/col in hoisted $hc_h* Location consts must keep fingerprint identical"
   );
 
-  // 3. Non-Location user objects (missing file/filename or extra keys) must NOT be normalized.
+  // 3. Non-Location user objects (including `{ file, line, col }`, missing filename, or extra keys) must NOT be normalized.
+  const userFileObjA = [
+    'export const loc = { file: "a.txt", line: 1, col: 2 };',
+    'export function Page() { return null; }',
+  ].join("\n");
+  const userFileObjB = [
+    'export const loc = { file: "a.txt", line: 2, col: 2 };',
+    'export function Page() { return null; }',
+  ].join("\n");
+  assert.equal(
+    nonComponentFingerprintsEqual(
+      computeNonComponentExportFingerprints(userFileObjA),
+      computeNonComponentExportFingerprints(userFileObjB)
+    ),
+    false,
+    "user `{ file, line, col }` object must NOT be normalized as a Rust Location"
+  );
+
   const userObjA = [
     'export const pos = { line: 10, col: 5 };',
-    'export const meta = { file: "a", line: 10, col: 5, extra: 1 };',
+    'export const meta = { filename: "a", line: 10, col: 5, extra: 1 };',
     'export function Page() { return null; }',
   ].join("\n");
   const userObjB = [
     'export const pos = { line: 20, col: 5 };',
-    'export const meta = { file: "a", line: 10, col: 5, extra: 1 };',
+    'export const meta = { filename: "a", line: 10, col: 5, extra: 1 };',
     'export function Page() { return null; }',
   ].join("\n");
   const userObjC = [
     'export const pos = { line: 10, col: 5 };',
-    'export const meta = { file: "a", line: 20, col: 5, extra: 1 };',
+    'export const meta = { filename: "a", line: 20, col: 5, extra: 1 };',
     'export function Page() { return null; }',
   ].join("\n");
   assert.equal(
@@ -6069,6 +6092,349 @@ test("Next.js Turbopack config forwards resolved local CLI and turbopack-loader.
       assert.equal(fromAlias.outErr, null);
       assert.equal(fs.readFileSync(aliasHitFile, "utf8"), "alias");
     }
+  } finally {
+    tmp.cleanup();
+  }
+});
+
+test("withMires default (useClient: auto) leaves plain Rust word_count() without use client while explicit useClient: true tags single-entry third-party hooks", async () => {
+  const tmp = makeTempWorkspace("unplugin-next-use-client-auto-");
+  try {
+    const outDir = path.join(tmp.dir, "target", "mires");
+    fs.mkdirSync(outDir, { recursive: true });
+    const purePath = path.join(outDir, "word_count.mjs");
+    const hookPath = path.join(outDir, "query_hooks.mjs");
+    const rsFile = path.join(tmp.dir, "src", "lib.rs");
+    fs.mkdirSync(path.dirname(rsFile), { recursive: true });
+    fs.writeFileSync(rsFile, "pub fn word_count() {}\n", "utf8");
+    fs.writeFileSync(
+      purePath,
+      "export function word_count(s) { return s.trim().split(/\\s+/).length; }\n",
+      "utf8"
+    );
+    fs.writeFileSync(
+      hookPath,
+      'import { useQuery } from "@tanstack/react-query";\nexport function useItems() { return useQuery({ queryKey: ["items"] }); }\n',
+      "utf8"
+    );
+
+    const pureReport = {
+      schema_version: 1,
+      package: "word_count",
+      target: "word_count",
+      profile: "dev",
+      format: "esm",
+      out_dir: outDir,
+      program: purePath,
+      source_map: null,
+      dts: null,
+      runtime_file: null,
+      package_json: null,
+      manifest_path: null,
+      manifest: null,
+      chunks: [],
+      external_imports: [],
+      dep_files: [rsFile],
+      elapsed_secs: 0.01,
+    };
+    const hookReport = {
+      ...pureReport,
+      package: "query_hooks",
+      target: "query_hooks",
+      program: hookPath,
+      external_imports: ["@tanstack/react-query"],
+    };
+
+    // 1. Default `withMires({}, { crateDir })` -> `useClient: "auto"`, passes `--use-client=auto`,
+    //    and leaves pure-Rust `word_count()` WITHOUT `"use client";`.
+    const defaultNextCfg = withMires(
+      {},
+      {
+        crateDir: tmp.dir,
+        projectRoot: tmp.dir,
+        execBuild: async () => pureReport,
+      }
+    );
+    const wpCfg = defaultNextCfg.webpack({ plugins: [] }, { dev: true, isServer: true, dir: tmp.dir });
+    const wpPlugin = wpCfg.plugins[0];
+    await wpPlugin.session.ensureBuilt();
+    const loadedPure = await wpPlugin.session.loadModule(purePath);
+    assert.ok(
+      !loadedPure.code.includes('"use client"'),
+      `default withMires() must leave word_count() as Server Component:\n${loadedPure.code}`
+    );
+
+    // 2. Turbopack loader with default `useClient: "auto"` passes `--use-client=auto` and leaves
+    //    `word_count()` WITHOUT `"use client";`.
+    const autoArgsLog = path.join(tmp.dir, "auto-args.json");
+    const mockAutoBin = path.join(tmp.dir, "mock-auto.cjs");
+    fs.writeFileSync(
+      mockAutoBin,
+      [
+        'const fs = require("node:fs");',
+        `fs.writeFileSync(${JSON.stringify(autoArgsLog)}, JSON.stringify(process.argv.slice(2)), "utf8");`,
+        `process.stdout.write(${JSON.stringify(JSON.stringify(pureReport))});`,
+      ].join("\n"),
+      "utf8"
+    );
+    const turboAuto = getMiresTurbopackConfig({
+      projectRoot: tmp.dir,
+      crateDir: tmp.dir,
+      cargoMiresBin: [process.execPath, mockAutoBin],
+    });
+    const autoArgs = JSON.parse(fs.readFileSync(autoArgsLog, "utf8"));
+    assert.ok(autoArgs.includes("--use-client=auto"), JSON.stringify(autoArgs));
+    const autoRule = turboAuto.rules["*.mires-entry.mjs"].loaders[0];
+    const autoLoader = require(
+      path.isAbsolute(autoRule.loader) ? autoRule.loader : path.resolve(tmp.dir, autoRule.loader)
+    );
+    let turboPureCode = null;
+    autoLoader.call(
+      {
+        resourcePath: path.resolve(tmp.dir, turboAuto.resolveAlias["virtual:mires"]),
+        getOptions: () => autoRule.options,
+        addDependency: () => {},
+        addContextDependency: () => {},
+        callback: (err, code) => {
+          if (err) throw err;
+          turboPureCode = code;
+        },
+      },
+      '// mires-turbopack-sentinel:{"chunk":null}\n'
+    );
+    assert.ok(
+      !turboPureCode.includes('"use client"'),
+      `default Turbopack loader must leave word_count() without use client:\n${turboPureCode}`
+    );
+
+    // 3. Explicit `useClient: true` passes bare `--use-client` and tags a single-entry
+    //    third-party-hook crate (`@tanstack/react-query`) with `"use client";`.
+    const alwaysArgsLog = path.join(tmp.dir, "always-args.json");
+    const mockAlwaysBin = path.join(tmp.dir, "mock-always.cjs");
+    fs.writeFileSync(
+      mockAlwaysBin,
+      [
+        'const fs = require("node:fs");',
+        `fs.writeFileSync(${JSON.stringify(alwaysArgsLog)}, JSON.stringify(process.argv.slice(2)), "utf8");`,
+        `process.stdout.write(${JSON.stringify(JSON.stringify(hookReport))});`,
+      ].join("\n"),
+      "utf8"
+    );
+    const turboAlways = getMiresTurbopackConfig({
+      projectRoot: tmp.dir,
+      crateDir: tmp.dir,
+      useClient: true,
+      cargoMiresBin: [process.execPath, mockAlwaysBin],
+    });
+    const alwaysArgs = JSON.parse(fs.readFileSync(alwaysArgsLog, "utf8"));
+    assert.ok(alwaysArgs.includes("--use-client"), JSON.stringify(alwaysArgs));
+    assert.ok(!alwaysArgs.includes("--use-client=auto"), JSON.stringify(alwaysArgs));
+    const alwaysRule = turboAlways.rules["*.mires-entry.mjs"].loaders[0];
+    let turboHookCode = null;
+    autoLoader.call(
+      {
+        resourcePath: path.resolve(tmp.dir, turboAlways.resolveAlias["virtual:mires"]),
+        getOptions: () => alwaysRule.options,
+        addDependency: () => {},
+        addContextDependency: () => {},
+        callback: (err, code) => {
+          if (err) throw err;
+          turboHookCode = code;
+        },
+      },
+      '// mires-turbopack-sentinel:{"chunk":null}\n'
+    );
+    assert.ok(
+      turboHookCode.startsWith('"use client";\n'),
+      `explicit useClient: true must tag single-entry third-party hook crate:\n${turboHookCode}`
+    );
+  } finally {
+    tmp.cleanup();
+  }
+});
+
+test("monorepo root react@18 never shadows app react@19 across Vite, Rollup, Webpack, esbuild, and Bun while crate-local node_modules still wins", async () => {
+  const tmp = makeTempWorkspace("unplugin-monorepo-react-shadow-");
+  try {
+    const monoRoot = tmp.dir;
+    const appDir = path.join(monoRoot, "app");
+    const rustDir = path.join(monoRoot, "rust");
+    const rootReactDir = path.join(monoRoot, "node_modules", "react");
+    const appReactDir = path.join(appDir, "node_modules", "react");
+    const rustLocalPkgDir = path.join(rustDir, "node_modules", "crate-local-pkg");
+    for (const d of [rootReactDir, appReactDir, rustLocalPkgDir]) {
+      fs.mkdirSync(d, { recursive: true });
+    }
+
+    const rootReactEntry = path.join(rootReactDir, "index.js");
+    const appReactEntry = path.join(appReactDir, "index.js");
+    const rustLocalPkgEntry = path.join(rustLocalPkgDir, "index.js");
+
+    fs.writeFileSync(
+      path.join(rootReactDir, "package.json"),
+      JSON.stringify({ name: "react", version: "18.3.1", main: "index.js" }),
+      "utf8"
+    );
+    fs.writeFileSync(rootReactEntry, 'module.exports = { version: "18.3.1" };\n', "utf8");
+
+    fs.writeFileSync(
+      path.join(appReactDir, "package.json"),
+      JSON.stringify({ name: "react", version: "19.1.0", main: "index.js" }),
+      "utf8"
+    );
+    fs.writeFileSync(appReactEntry, 'module.exports = { version: "19.1.0" };\n', "utf8");
+
+    fs.writeFileSync(
+      path.join(rustLocalPkgDir, "package.json"),
+      JSON.stringify({ name: "crate-local-pkg", version: "1.0.0", main: "index.js" }),
+      "utf8"
+    );
+    fs.writeFileSync(rustLocalPkgEntry, 'module.exports = { local: true };\n', "utf8");
+
+    const fx = writeFixtureArtifacts(rustDir, { withReactImport: true });
+    const emittedImporter = fx.programPath;
+
+    // Helper simulating Node's ancestor node_modules lookup from a given directory/importer.
+    const resolveFromAncestors = (specifier, fromDir) => {
+      let cur = path.resolve(fromDir);
+      while (true) {
+        const candidate = path.join(cur, "node_modules", specifier, "index.js");
+        if (fs.existsSync(candidate)) {
+          return fs.realpathSync(candidate);
+        }
+        const parent = path.dirname(cur);
+        if (parent === cur) return null;
+        cur = parent;
+      }
+    };
+
+    const expectedAppReact = fs.realpathSync(appReactEntry);
+    const expectedCrateLocal = fs.realpathSync(rustLocalPkgEntry);
+
+    // Sanity check: naive ancestor resolution from `rustDir` WOULD hit stale root `react@18`!
+    assert.equal(
+      resolveFromAncestors("react", path.dirname(emittedImporter)),
+      fs.realpathSync(rootReactEntry)
+    );
+
+    const commonOpts = {
+      crateDir: rustDir,
+      projectRoot: appDir,
+      daemon: false,
+      execBuild: async () => fx.report,
+      execBuildSync: () => fx.report,
+    };
+
+    // 1. Vite
+    const vite = miresVitePlugin(commonOpts);
+    vite.configResolved({ command: "build", root: appDir, plugins: [] });
+    await vite.buildStart();
+    const viteCtx = {
+      async resolve(spec, importer) {
+        const hit = resolveFromAncestors(spec, path.dirname(importer));
+        return hit ? { id: hit } : null;
+      },
+    };
+    const viteReact = await vite.resolveId.call(viteCtx, "react", emittedImporter);
+    const viteLocal = await vite.resolveId.call(viteCtx, "crate-local-pkg", emittedImporter);
+    assert.equal(viteReact?.id, expectedAppReact, "Vite must resolve app react@19");
+    assert.equal(viteLocal?.id, expectedCrateLocal, "Vite must preserve crate-local pkg");
+
+    // 2. Rollup
+    const rollup = miresRollupPlugin(commonOpts);
+    await rollup.buildStart.call({});
+    const rollupReact = await rollup.resolveId.call(viteCtx, "react", emittedImporter);
+    const rollupLocal = await rollup.resolveId.call(viteCtx, "crate-local-pkg", emittedImporter);
+    assert.equal(rollupReact?.id, expectedAppReact, "Rollup must resolve app react@19");
+    assert.equal(rollupLocal?.id, expectedCrateLocal, "Rollup must preserve crate-local pkg");
+
+    // 3. Webpack
+    const wp = new MiresWebpackPlugin(commonOpts);
+    let beforeResolveTap = null;
+    const nmf = {
+      hooks: {
+        beforeResolve: { tapPromise: (_n, fn) => { beforeResolveTap = fn; } },
+        afterResolve: { tap: () => {} },
+      },
+    };
+    wp.apply({
+      context: appDir,
+      options: { mode: "production" },
+      hooks: {
+        beforeCompile: { tapPromise: async (_n, fn) => { await fn(); } },
+        normalModuleFactory: { tap: (_n, fn) => fn(nmf) },
+      },
+    });
+    await wp.session.ensureBuilt();
+    const wpReactData = { request: "react", context: path.dirname(emittedImporter), contextInfo: { issuer: emittedImporter } };
+    await beforeResolveTap(wpReactData);
+    assert.equal(
+      resolveFromAncestors("react", wpReactData.context),
+      expectedAppReact,
+      "Webpack must re-anchor react to appDir (react@19)"
+    );
+    const wpLocalData = { request: "crate-local-pkg", context: path.dirname(emittedImporter), contextInfo: { issuer: emittedImporter } };
+    await beforeResolveTap(wpLocalData);
+    assert.equal(
+      resolveFromAncestors("crate-local-pkg", wpLocalData.context),
+      expectedCrateLocal,
+      "Webpack must preserve crate-local pkg"
+    );
+
+    // 4. esbuild
+    const esbuild = miresEsbuildPlugin(commonOpts);
+    let esbuildStart = null;
+    let esbuildResolve = null;
+    esbuild.setup({
+      initialOptions: { absWorkingDir: appDir },
+      onStart: (fn) => { esbuildStart = fn; },
+      onResolve: (_filter, fn) => { esbuildResolve = fn; },
+      onLoad: () => {},
+      async resolve(spec, opts) {
+        const hit = resolveFromAncestors(spec, opts.resolveDir);
+        return hit ? { path: hit } : { errors: [{ text: "not found" }] };
+      },
+    });
+    await esbuildStart();
+    const esbuildReact = await esbuildResolve({
+      path: "react",
+      importer: emittedImporter,
+      resolveDir: path.dirname(emittedImporter),
+      kind: "import-statement",
+    });
+    const esbuildLocal = await esbuildResolve({
+      path: "crate-local-pkg",
+      importer: emittedImporter,
+      resolveDir: path.dirname(emittedImporter),
+      kind: "import-statement",
+    });
+    assert.equal(esbuildReact?.path, expectedAppReact, "esbuild must resolve app react@19 (not root react@18)");
+    assert.equal(esbuildLocal?.path, expectedCrateLocal, "esbuild must preserve crate-local pkg");
+
+    // 5. Bun
+    const bun = miresBunPlugin(commonOpts);
+    let bunStart = null;
+    const bunResolvers = [];
+    bun.setup({
+      config: { root: appDir },
+      onStart: (fn) => { bunStart = fn; },
+      onResolve: (opts, fn) => { bunResolvers.push({ opts, fn }); },
+      onLoad: () => {},
+    });
+    await bunStart();
+    const bareResolver = bunResolvers.find((r) => r.opts.filter.test("react") && !r.opts.filter.test("./x"));
+    const bunReact = bareResolver.fn({ path: "react", importer: emittedImporter });
+    const bunLocal = bareResolver.fn({ path: "crate-local-pkg", importer: emittedImporter });
+    assert.equal(
+      bunReact ? fs.realpathSync(bunReact.path) : null,
+      expectedAppReact,
+      "Bun must resolve app react@19 (not root react@18)"
+    );
+    assert.equal(
+      bunLocal ? fs.realpathSync(bunLocal.path) : null,
+      expectedCrateLocal,
+      "Bun must preserve crate-local pkg"
+    );
   } finally {
     tmp.cleanup();
   }

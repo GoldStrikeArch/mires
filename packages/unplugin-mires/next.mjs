@@ -1199,6 +1199,7 @@ export function getMiresTurbopackAliases(miresOptions = {}) {
   const session = createMiresBuildSession(
     {
       ...normalized,
+      useClient: normalized.useClient ?? "auto",
       crateDir: resolvedCrateDir,
       projectRoot,
       ...(effectiveOutDir !== undefined ? { outDir: effectiveOutDir } : {}),

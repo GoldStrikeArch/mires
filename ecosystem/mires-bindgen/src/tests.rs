@@ -8641,3 +8641,1072 @@ fn callback_return_only_generic_erased_enables_closure_in_handle_submit() {
         CargoCheckDeps::default(),
     );
 }
+
+#[test]
+fn round3b_item1_include_retains_exported_callable_support_types() {
+    let root = make_temp_test_dir("round3b_include_support");
+    let entry = root.join("index.d.ts");
+    std::fs::write(
+        &entry,
+        r#"
+            export interface RegisterOptions {
+                required?: boolean;
+            }
+            export interface UseFormRegisterReturn {
+                name: string;
+            }
+            export type UseFormRegister<TValues> = <TField extends string = string>(
+                name: TField,
+                options?: RegisterOptions,
+            ) => UseFormRegisterReturn;
+            export type SubmitHandler<TValues, TResult = unknown> = (data: TValues) => TResult;
+            export type UseFormHandleSubmit<TValues> = <TResult = unknown>(
+                onValid: SubmitHandler<TValues, TResult>,
+                onInvalid?: (errors: Record<string, unknown>) => void,
+            ) => () => Promise<void>;
+            export interface UseFormWatch<TValues> {
+                (): TValues;
+                (name: string): unknown;
+            }
+            export interface UseFormReturn<TValues = Record<string, unknown>> {
+                register: UseFormRegister<TValues>;
+                handleSubmit: UseFormHandleSubmit<TValues>;
+                watch: UseFormWatch<TValues>;
+            }
+            export declare function useForm<TValues = Record<string, unknown>>(): UseFormReturn<TValues>;
+
+            export interface MutateOptions {
+                onSuccess?: () => void;
+            }
+            export type UseMutateFunction<TData, TVariables> = (
+                variables: TVariables,
+                options?: MutateOptions,
+            ) => void;
+            export type UseMutateAsyncFunction<TData, TVariables> = (
+                variables: TVariables,
+                options?: MutateOptions,
+            ) => Promise<TData>;
+            export interface UseMutationResult<TData = unknown, TVariables = unknown> {
+                mutate: UseMutateFunction<TData, TVariables>;
+                mutateAsync: UseMutateAsyncFunction<TData, TVariables>;
+                isPending: boolean;
+            }
+            export declare function useMutation<TData = unknown, TVariables = unknown>(): UseMutationResult<TData, TVariables>;
+            export declare function unrelatedBrokenExport(x: number): string;
+        "#,
+    )
+    .expect("write fixture");
+
+    let form_out = generate_from_file(
+        &entry,
+        &BindgenOptions {
+            module: Some("form-kit".to_owned()),
+            include: vec!["useForm".to_owned()],
+            emit_header: true,
+            ts_resolve: true,
+            ..BindgenOptions::default()
+        },
+    )
+    .expect("useForm include bindgen succeeds");
+    assert_valid_generated_rust(&form_out.code);
+    for expected in [
+        r#"#[js(method = "register")]"#,
+        r#"#[js(method = "handleSubmit")]"#,
+        r#"#[js(method = "watch")]"#,
+        "UseFormRegisterReturn",
+    ] {
+        assert!(
+            form_out.code.contains(expected),
+            "useForm --include output missing `{expected}`:\n{}",
+            form_out.code
+        );
+    }
+    assert!(
+        !form_out.code.contains("pub register: JsValue")
+            && !form_out.code.contains("pub handle_submit: JsValue")
+            && !form_out.code.contains("pub watch: JsValue"),
+        "callable properties degraded to JsValue under --include:\n{}",
+        form_out.code
+    );
+    assert!(
+        !form_out.code.contains("unrelated_broken_export"),
+        "unrelated export leaked into --include useForm:\n{}",
+        form_out.code
+    );
+
+    assert_cargo_check_passes(
+        "round3b_item1_use_form",
+        &form_out.code,
+        r#"
+        #[allow(dead_code)]
+        fn smoke() {
+            let form = generated::use_form();
+            let reg: generated::UseFormRegisterReturn = form.register("email");
+            let _ = reg.name();
+            let _ = form.handle_submit(|_data| {});
+            let _ = form.watch();
+        }
+        "#,
+        CargoCheckDeps::default(),
+    );
+
+    let mut_out = generate_from_file(
+        &entry,
+        &BindgenOptions {
+            module: Some("mut-kit".to_owned()),
+            include: vec!["useMutation".to_owned()],
+            emit_header: true,
+            ts_resolve: true,
+            ..BindgenOptions::default()
+        },
+    )
+    .expect("useMutation include bindgen succeeds");
+    let _ = std::fs::remove_dir_all(&root);
+    assert_valid_generated_rust(&mut_out.code);
+    for expected in [
+        r#"#[js(method = "mutate")]"#,
+        r#"#[js(method = "mutateAsync")]"#,
+    ] {
+        assert!(
+            mut_out.code.contains(expected),
+            "useMutation --include output missing `{expected}`:\n{}",
+            mut_out.code
+        );
+    }
+    assert!(
+        !mut_out.code.contains("pub mutate: JsValue")
+            && !mut_out.code.contains("pub mutate_async: JsValue"),
+        "mutate/mutateAsync degraded to JsValue under --include:\n{}",
+        mut_out.code
+    );
+
+    assert_cargo_check_passes(
+        "round3b_item1_use_mutation",
+        &mut_out.code,
+        r#"
+        #[allow(dead_code)]
+        fn smoke() {
+            let m = generated::use_mutation();
+            m.mutate("payload".into());
+            let _p = m.mutate_async("payload".into());
+        }
+        "#,
+        CargoCheckDeps::default(),
+    );
+}
+
+#[test]
+fn round3b_live_oracle_form_and_swr_include_verification() {
+    let workspace_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .and_then(Path::parent)
+        .expect("repository root");
+    let oracle_root = workspace_root.join("oracle").join("bindgen-real-npm");
+    if !oracle_root.join("node_modules").is_dir() {
+        return;
+    }
+
+    // 1. Live react-hook-form --include useForm: register, handle_submit, watch are typed methods.
+    let rhf_entry = oracle_root
+        .join("node_modules")
+        .join("react-hook-form")
+        .join("dist")
+        .join("index.d.ts");
+    if rhf_entry.is_file() {
+        let rhf_out = generate_from_file(
+            &rhf_entry,
+            &BindgenOptions {
+                module: Some("react-hook-form".to_owned()),
+                use_mires_react: true,
+                include: vec!["useForm".to_owned()],
+                emit_header: true,
+                ts_resolve: true,
+                js_root: Some(oracle_root.clone()),
+                ..BindgenOptions::default()
+            },
+        )
+        .expect("live react-hook-form --include useForm succeeds");
+        assert_valid_generated_rust(&rhf_out.code);
+        for expected in [
+            r#"#[js(method = "register")]"#,
+            r#"#[js(method = "handleSubmit")]"#,
+            r#"#[js(method = "watch")]"#,
+        ] {
+            assert!(
+                rhf_out.code.contains(expected),
+                "live react-hook-form missing `{expected}`:\n{}",
+                &rhf_out.code[..rhf_out.code.len().min(4000)]
+            );
+        }
+        let use_form_return_block = rhf_out
+            .code
+            .split("pub struct UseFormReturn<")
+            .nth(1)
+            .expect("UseFormReturn struct")
+            .split("\n}\n")
+            .next()
+            .expect("UseFormReturn body");
+        assert!(
+            !use_form_return_block.contains("pub register: JsValue")
+                && !use_form_return_block.contains("pub handle_submit: JsValue")
+                && !use_form_return_block.contains("pub watch: JsValue"),
+            "live react-hook-form degraded UseFormReturn register/handle_submit/watch to JsValue:\n{use_form_return_block}"
+        );
+        assert_cargo_check_passes(
+            "round3b_live_rhf_use_form",
+            &rhf_out.code,
+            r#"
+            #[allow(dead_code)]
+            fn smoke() {
+                let form = generated::use_form();
+                let _ = form.register("email");
+                let _ = form.handle_submit(|_data| {});
+                let _ = form.watch();
+            }
+            "#,
+            CargoCheckDeps {
+                mires_react: true,
+                ..CargoCheckDeps::default()
+            },
+        );
+    }
+
+    // 2. Live swr --include default: SWRResponse, SWRConfiguration, KeyedMutator retained.
+    let swr_entry = oracle_root
+        .join("node_modules")
+        .join("swr")
+        .join("dist")
+        .join("index")
+        .join("index.d.ts");
+    if swr_entry.is_file() {
+        let swr_out = generate_from_file(
+            &swr_entry,
+            &BindgenOptions {
+                module: Some("swr".to_owned()),
+                use_mires_react: true,
+                include: vec!["default".to_owned()],
+                emit_header: true,
+                ts_resolve: true,
+                js_root: Some(oracle_root),
+                ..BindgenOptions::default()
+            },
+        )
+        .expect("live swr --include default succeeds");
+        assert_valid_generated_rust(&swr_out.code);
+        assert!(
+            swr_out.code.contains("pub struct SWRResponse<")
+                && swr_out.code.contains(r#"method = "mutate""#),
+            "live swr --include default missing SWRResponse or typed mutate:\n{}",
+            &swr_out.code[..swr_out.code.len().min(4000)]
+        );
+        assert_cargo_check_passes(
+            "round3b_live_swr_default",
+            &swr_out.code,
+            "",
+            CargoCheckDeps::default(),
+        );
+    }
+}
+
+#[test]
+fn round3b_live_oracle_query_and_framer_motion_verification() {
+    let workspace_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .and_then(Path::parent)
+        .expect("repository root");
+    let oracle_root = workspace_root.join("oracle").join("bindgen-real-npm");
+    if !oracle_root.join("node_modules").is_dir() {
+        return;
+    }
+
+    // 1. Live @tanstack/react-query --include useMutation & --include useQuery.
+    let rq_entry = oracle_root
+        .join("node_modules")
+        .join("@tanstack")
+        .join("react-query")
+        .join("build")
+        .join("modern")
+        .join("index.d.ts");
+    if rq_entry.is_file() {
+        let mut_out = generate_from_file(
+            &rq_entry,
+            &BindgenOptions {
+                module: Some("@tanstack/react-query".to_owned()),
+                use_mires_react: true,
+                include: vec!["useMutation".to_owned()],
+                emit_header: true,
+                ts_resolve: true,
+                js_root: Some(oracle_root.clone()),
+                ..BindgenOptions::default()
+            },
+        )
+        .expect("live react-query --include useMutation succeeds");
+        assert_valid_generated_rust(&mut_out.code);
+        assert!(
+            mut_out.code.contains(r#"method = "mutate""#)
+                && mut_out.code.contains(r#"method = "mutateAsync""#),
+            "live react-query --include useMutation missing typed mutate/mutateAsync methods:\n{}",
+            &mut_out.code[..mut_out.code.len().min(4000)]
+        );
+        let umr_block = mut_out
+            .code
+            .split("pub struct UseMutationResult<")
+            .nth(1)
+            .expect("UseMutationResult struct")
+            .split("\n}\n")
+            .next()
+            .expect("UseMutationResult body");
+        assert!(
+            !umr_block.contains("pub mutate: JsValue")
+                && !umr_block.contains("pub mutate_async: JsValue"),
+            "live react-query degraded UseMutationResult mutate/mutateAsync to JsValue:\n{umr_block}"
+        );
+        assert_cargo_check_passes(
+            "round3b_live_rq_use_mutation",
+            &mut_out.code,
+            r#"
+            use mires::prelude::*;
+            #[allow(dead_code)]
+            fn smoke(opts: generated::UseMutationOptions) {
+                let m = generated::use_mutation(opts);
+                m.mutate(&[JsValue::from("payload")]);
+                let _p = m.mutate_async(&[JsValue::from("payload")]);
+            }
+            "#,
+            CargoCheckDeps {
+                mires_react: true,
+                ..CargoCheckDeps::default()
+            },
+        );
+
+        let query_out = generate_from_file(
+            &rq_entry,
+            &BindgenOptions {
+                module: Some("@tanstack/react-query".to_owned()),
+                use_mires_react: true,
+                include: vec!["useQuery".to_owned()],
+                emit_header: true,
+                ts_resolve: true,
+                js_root: Some(oracle_root.clone()),
+                ..BindgenOptions::default()
+            },
+        )
+        .expect("live react-query --include useQuery succeeds");
+        assert_valid_generated_rust(&query_out.code);
+        // `use_query_typed` must bind `UseQueryOptions`, NOT `DefinedInitialDataOptions`.
+        let typed_fn_line = query_out
+            .code
+            .lines()
+            .find(|l| l.contains("pub fn use_query_typed<"))
+            .expect("use_query_typed function");
+        assert!(
+            typed_fn_line.contains("UseQueryOptions<"),
+            "use_query_typed must bind primary UseQueryOptions overload, got:\n{typed_fn_line}"
+        );
+        // `UseQueryOptions.query_fn` must be `Option<JsFn<...>>` so builder accepts closures.
+        let uqo_block = query_out
+            .code
+            .split("pub struct UseQueryOptions<")
+            .nth(1)
+            .expect("UseQueryOptions struct")
+            .split("\n}\n")
+            .next()
+            .expect("UseQueryOptions body");
+        assert!(
+            uqo_block.contains("pub query_fn: Option<JsFn<"),
+            "UseQueryOptions.query_fn must be Option<JsFn<...>>, got:\n{uqo_block}"
+        );
+        assert_cargo_check_passes(
+            "round3b_live_rq_use_query",
+            &query_out.code,
+            r#"
+            use mires::prelude::*;
+            #[allow(dead_code)]
+            fn smoke(key: JsArray<JsValue>) {
+                let opts = generated::UseQueryOptions::<JsString>::builder()
+                    .query_key(key)
+                    .query_fn(move || Promise::resolve(JsValue::undefined()))
+                    .build();
+                let res: generated::UseQueryResult<JsString> = generated::use_query(opts);
+                let _: Option<JsString> = res.data();
+
+                let typed_opts =
+                    generated::UseQueryOptions::<JsString, JsValue, JsString, JsArray<JsValue>>::builder()
+                        .query_key(key)
+                        .query_fn(move |_ctx: generated::QueryFunctionContext<JsArray<JsValue>>| {
+                            JsString::new("ok")
+                        })
+                        .build();
+                let typed_res = generated::use_query_typed::<
+                    JsString,
+                    JsValue,
+                    JsString,
+                    JsArray<JsValue>,
+                >(typed_opts, None);
+                let _: Option<JsString> = typed_res.data();
+            }
+            "#,
+            CargoCheckDeps::default(),
+        );
+    }
+
+    // 2. Live framer-motion: RenderTarget / StyleSubject no longer copy 300+ DOM properties.
+    let fm_entry = oracle_root
+        .join("node_modules")
+        .join("framer-motion")
+        .join("dist")
+        .join("index.d.ts");
+    if fm_entry.is_file() {
+        let fm_out = generate_from_file(
+            &fm_entry,
+            &BindgenOptions {
+                module: Some("framer-motion".to_owned()),
+                use_mires_react: true,
+                include: vec![
+                    "AnimatePresence".to_owned(),
+                    "MotionConfig".to_owned(),
+                    "LazyMotion".to_owned(),
+                    "useAnimation".to_owned(),
+                    "useScroll".to_owned(),
+                    "useSpring".to_owned(),
+                    "RenderTarget".to_owned(),
+                ],
+                emit_header: true,
+                ts_resolve: true,
+                js_root: Some(oracle_root),
+                ..BindgenOptions::default()
+            },
+        )
+        .expect("live framer-motion bindgen succeeds");
+        assert_valid_generated_rust(&fm_out.code);
+        assert!(
+            !fm_out.code.contains("aria_active_descendant_element")
+                && !fm_out.code.contains("pub inner_width:"),
+            "framer-motion leaked giant DOM prototype properties"
+        );
+        assert!(
+            fm_out.code.len() < 150_000,
+            "framer-motion selected output unexpectedly bloated: {} bytes",
+            fm_out.code.len()
+        );
+    }
+}
+
+#[test]
+fn round3b_item2_default_export_merged_with_type_succeeds_under_include_default() {
+    let root = make_temp_test_dir("round3b_react_select_default");
+    let react_dir = root.join("node_modules").join("@types").join("react");
+    std::fs::create_dir_all(&react_dir).expect("mkdir @types/react");
+    std::fs::write(
+        react_dir.join("index.d.ts"),
+        r#"
+            export namespace JSX {
+                export interface Element {}
+            }
+            export interface ReactElement {}
+            export type FC<P = {}> = (props: P) => ReactElement | null;
+        "#,
+    )
+    .expect("write minimal react types");
+    let entry = root.join("index.d.ts");
+    std::fs::write(
+        &entry,
+        r#"
+            import * as React from "react";
+            export interface SelectOption {
+                value: string;
+                label: string;
+            }
+            export interface StateManagerProps<Option = SelectOption> {
+                options?: Option[];
+                isMulti?: boolean;
+                placeholder?: string;
+            }
+            type StateManagedSelect = <Option = SelectOption>(
+                props: StateManagerProps<Option>,
+            ) => React.ReactElement;
+            declare const StateManagedSelect: StateManagedSelect;
+            export default StateManagedSelect;
+        "#,
+    )
+    .expect("write react-select fixture");
+
+    let flattened = ts_resolve::resolve_with_tsc(&entry, true, &["default".to_owned()])
+        .expect("ts_resolve --include default succeeds");
+    assert!(
+        flattened.contains("export default StateManagedSelect;"),
+        "ts_resolve dropped `export default StateManagedSelect;`:\n{flattened}"
+    );
+
+    let out = generate_from_file(
+        &entry,
+        &BindgenOptions {
+            module: Some("react-select".to_owned()),
+            use_mires_react: true,
+            include: vec!["default".to_owned()],
+            emit_header: true,
+            ts_resolve: true,
+            ..BindgenOptions::default()
+        },
+    )
+    .expect("react-select --include default bindgen succeeds");
+    let _ = std::fs::remove_dir_all(&root);
+
+    assert_valid_generated_rust(&out.code);
+    assert!(
+        out.code.contains("pub fn StateManagedSelect("),
+        "expected StateManagedSelect component:\n{}",
+        out.code
+    );
+    assert_cargo_check_passes(
+        "round3b_item2_react_select_default",
+        &out.code,
+        r#"
+        use mires_react::prelude::*;
+        #[allow(dead_code)]
+        fn smoke() -> Element {
+            rsx! {
+                <generated::StateManagedSelect is_multi={true} placeholder="Pick one" />
+            }
+        }
+        "#,
+        CargoCheckDeps {
+            mires_react: true,
+            ..CargoCheckDeps::default()
+        },
+    );
+}
+
+#[test]
+fn round3b_item3_required_inline_callback_fields_keep_builder_setters() {
+    let strict_dts = r#"
+        export interface StrictOpts {
+            onChange: (value: string, event?: number) => void;
+        }
+        export declare function initStrict(opts: StrictOpts): void;
+    "#;
+    let strict_out = generate_from_dts(
+        strict_dts,
+        &BindgenOptions {
+            module: Some("cb-strict".to_owned()),
+            emit_header: true,
+            ..BindgenOptions::default()
+        },
+    )
+    .expect("strict optional-param inline callback succeeds");
+    assert_valid_generated_rust(&strict_out.code);
+    assert!(
+        strict_out.warnings.is_empty(),
+        "expected --strict zero warnings for optional-param inline callback, got {:?}",
+        strict_out.warnings
+    );
+    assert_eq!(
+        strict_out.stats.degraded_types, 0,
+        "expected --strict zero degraded types for optional-param inline callback:\n{}",
+        strict_out.code
+    );
+    assert!(
+        strict_out
+            .code
+            .contains("pub on_change: JsFn<(JsString, JsValue), ()>,"),
+        "expected JsFn<(JsString, JsValue), ()> field:\n{}",
+        strict_out.code
+    );
+
+    let full_dts = r#"
+        export interface Opts {
+            onChange: (value: string, event?: number) => void;
+            onRest: (...args: string[]) => void;
+            onGen: <T>(x: T) => T;
+        }
+        export declare function configure(opts: Opts): void;
+    "#;
+    let out = generate_from_dts(
+        full_dts,
+        &BindgenOptions {
+            module: Some("cb-opts".to_owned()),
+            emit_header: true,
+            ..BindgenOptions::default()
+        },
+    )
+    .expect("inline callback opts bindgen succeeds");
+    assert_valid_generated_rust(&out.code);
+    let opts_block = out
+        .code
+        .split("pub struct Opts {")
+        .nth(1)
+        .expect("Opts struct")
+        .split("\n}\n")
+        .next()
+        .expect("Opts body");
+    for expected in [
+        "pub on_change: JsFn<(JsString, JsValue), ()>,",
+        "pub on_rest: JsValue,",
+        "pub on_gen: JsValue,",
+    ] {
+        assert!(
+            opts_block.contains(expected),
+            "Opts struct missing `{expected}`:\n{opts_block}"
+        );
+    }
+    assert!(
+        !out.warnings.iter().any(|w| w.contains("unresolved type")),
+        "generic inline callback must not emit fake unresolved type warnings: {:?}",
+        out.warnings
+    );
+    assert_cargo_check_passes(
+        "round3b_item3_inline_callbacks",
+        &out.code,
+        r#"
+        use mires::prelude::*;
+        #[allow(dead_code)]
+        fn smoke(raw_cb: JsValue) {
+            let opts = generated::Opts::builder()
+                .on_change(|_value: JsString, _ev: JsValue| {})
+                .on_rest(raw_cb)
+                .on_gen(raw_cb)
+                .build();
+            generated::configure(opts);
+        }
+        "#,
+        CargoCheckDeps::default(),
+    );
+}
+
+#[test]
+fn round3b_item4_discriminated_union_prop_preserves_arrow_return_union() {
+    let root = make_temp_test_dir("round3b_union_arrow");
+    let react_dir = root.join("node_modules").join("@types").join("react");
+    std::fs::create_dir_all(&react_dir).expect("mkdir @types/react");
+    std::fs::write(
+        react_dir.join("index.d.ts"),
+        r#"
+            export namespace JSX {
+                export interface Element {}
+            }
+            export type FC<P = {}> = (props: P) => JSX.Element | null;
+        "#,
+    )
+    .expect("write minimal react types");
+    let entry = root.join("index.d.ts");
+    std::fs::write(
+        &entry,
+        r#"
+            import * as React from "react";
+            type Props =
+                | { mode: "a"; onDone?: () => void | Promise<void> }
+                | { mode: "b"; onDone?: () => void | Promise<void> };
+            export declare const ActionBar: React.FC<Props>;
+        "#,
+    )
+    .expect("write union arrow fixture");
+
+    let flattened =
+        ts_resolve::resolve_with_tsc(&entry, true, &[]).expect("ts_resolve union arrow succeeds");
+    assert!(
+        !flattened.contains("(() => void) | Promise<void>"),
+        "splitTopLevelUnion broke `() => void | Promise<void>`:\n{flattened}"
+    );
+    assert!(
+        flattened.contains("() => void | Promise<void>"),
+        "expected preserved `() => void | Promise<void>`:\n{flattened}"
+    );
+
+    let out = generate_from_file(
+        &entry,
+        &BindgenOptions {
+            module: Some("action-bar".to_owned()),
+            use_mires_react: true,
+            emit_header: true,
+            ts_resolve: true,
+            ..BindgenOptions::default()
+        },
+    )
+    .expect("union arrow bindgen succeeds");
+    let _ = std::fs::remove_dir_all(&root);
+    assert_valid_generated_rust(&out.code);
+    assert!(
+        out.code.contains("on_done: Option<JsFn<(), JsValue>>,"),
+        "expected typed Option<JsFn<(), JsValue>> prop on ActionBar:\n{}",
+        out.code
+    );
+    assert_cargo_check_passes(
+        "round3b_item4_union_arrow",
+        &out.code,
+        r#"
+        use mires_react::prelude::*;
+        #[allow(dead_code)]
+        fn smoke() -> Element {
+            rsx! {
+                <generated::ActionBar mode="a" />
+            }
+        }
+        "#,
+        CargoCheckDeps {
+            mires_react: true,
+            ..CargoCheckDeps::default()
+        },
+    );
+}
+
+#[test]
+fn round3b_item5_typed_companion_follows_primary_overload_and_query_fn_accepts_closures() {
+    let dts = r#"
+        export declare const skipToken: unique symbol;
+        export interface QueryFunctionContext {
+            signal: unknown;
+        }
+        export type QueryFunction<T = unknown> = (context: QueryFunctionContext) => T | Promise<T>;
+        export interface DefinedInitialDataOptions<T = unknown> {
+            queryKey: string[];
+            initialData: T;
+            queryFn?: QueryFunction<T> | typeof skipToken;
+        }
+        export interface UndefinedInitialDataOptions<T = unknown> {
+            queryKey: string[];
+            initialData?: undefined;
+            queryFn?: QueryFunction<T> | typeof skipToken;
+        }
+        export interface UseQueryOptions<T = unknown> {
+            queryKey: string[];
+            enabled?: boolean;
+            queryFn?: QueryFunction<T> | typeof skipToken;
+        }
+        export interface DefinedUseQueryResult<T = unknown> {
+            data: T;
+        }
+        export interface UseQueryResult<T = unknown> {
+            data?: T;
+        }
+        export declare function useQuery<T = unknown>(
+            options: DefinedInitialDataOptions<T>,
+        ): DefinedUseQueryResult<T>;
+        export declare function useQuery<T = unknown>(
+            options: UndefinedInitialDataOptions<T>,
+        ): UseQueryResult<T>;
+        export declare function useQuery<T = unknown>(
+            options: UseQueryOptions<T>,
+        ): UseQueryResult<T>;
+
+        export declare class QueryClient {
+            fetchQuery<T = unknown>(options: DefinedInitialDataOptions<T>): Promise<T>;
+            fetchQuery<T = unknown>(options: UseQueryOptions<T>): Promise<T>;
+        }
+    "#;
+    let out = generate_from_dts(
+        dts,
+        &BindgenOptions {
+            module: Some("rq-dx".to_owned()),
+            emit_header: true,
+            ..BindgenOptions::default()
+        },
+    )
+    .expect("rq-dx bindgen succeeds");
+    assert_valid_generated_rust(&out.code);
+
+    let typed_fn_line = out
+        .code
+        .lines()
+        .find(|l| l.contains("pub fn use_query_typed<"))
+        .expect("use_query_typed line");
+    assert!(
+        typed_fn_line.contains("options: UseQueryOptions"),
+        "use_query_typed must bind primary UseQueryOptions overload:\n{typed_fn_line}"
+    );
+    let typed_method_line = out
+        .code
+        .lines()
+        .find(|l| l.contains("pub fn fetch_query_typed<"))
+        .expect("fetch_query_typed line");
+    assert!(
+        typed_method_line.contains("options: UseQueryOptions"),
+        "fetch_query_typed must bind primary UseQueryOptions overload:\n{typed_method_line}"
+    );
+
+    let uqo_block = out
+        .code
+        .split("pub struct UseQueryOptions")
+        .nth(1)
+        .expect("UseQueryOptions")
+        .split("\n}\n")
+        .next()
+        .expect("UseQueryOptions body");
+    assert!(
+        uqo_block.contains("pub query_fn: Option<JsFn<(QueryFunctionContext,), JsValue>>,"),
+        "UseQueryOptions.query_fn must unwrap unique-symbol skipToken sentinel:\n{uqo_block}"
+    );
+
+    assert_cargo_check_passes(
+        "round3b_item5_query_dx",
+        &out.code,
+        r#"
+        use mires::prelude::*;
+        #[allow(dead_code)]
+        fn smoke(keys: JsArray<JsString>) {
+            let opts = generated::UseQueryOptions::builder()
+                .query_key(keys)
+                .query_fn(move || Promise::resolve(JsValue::undefined()))
+                .build();
+            let _res = generated::use_query(opts);
+
+            let typed_opts = generated::UseQueryOptions::builder()
+                .query_key(keys)
+                .query_fn(move |_ctx: generated::QueryFunctionContext| JsString::new("ok"))
+                .build();
+            let typed_res: generated::UseQueryResult<JsString> =
+                generated::use_query_typed::<JsString>(typed_opts);
+            let _: Option<JsString> = typed_res.data();
+        }
+        "#,
+        CargoCheckDeps::default(),
+    );
+}
+
+#[test]
+fn round3b_item6_extends_mouse_event_promise_and_giant_dom_elision() {
+    let root = make_temp_test_dir("round3b_dom_and_promise");
+    let entry = root.join("index.d.ts");
+    std::fs::write(
+        &entry,
+        r#"
+            export interface MyMouseEvent extends MouseEvent {
+                customTag: string;
+            }
+            export interface MyPromise extends Promise<string> {
+                cancel(): void;
+            }
+            export interface Cancelable<T> extends Promise<T> {
+                cancel(): void;
+            }
+            export type WindowWrapper = Window & { appId: string };
+            export type RenderTarget = HTMLElement | SVGElement;
+            export declare function startTask(): MyPromise;
+            export declare function startGeneric<T>(val: T): Cancelable<T>;
+        "#,
+    )
+    .expect("write dom & promise fixture");
+
+    let out = generate_from_file(
+        &entry,
+        &BindgenOptions {
+            module: Some("dom-promise".to_owned()),
+            emit_header: true,
+            ts_resolve: true,
+            ..BindgenOptions::default()
+        },
+    )
+    .expect("dom & promise bindgen succeeds");
+    let _ = std::fs::remove_dir_all(&root);
+    assert_valid_generated_rust(&out.code);
+
+    // 1. MouseEvent preserves concrete pointer coordinates & Event methods without mires-web.
+    let mouse_block = out
+        .code
+        .split("pub struct MyMouseEvent {")
+        .nth(1)
+        .expect("MyMouseEvent")
+        .split("\n}\n")
+        .next()
+        .expect("MyMouseEvent body");
+    for expected in [
+        "pub custom_tag: JsString,",
+        "pub client_x: f64,",
+        "pub client_y: f64,",
+        "pub button: f64,",
+    ] {
+        assert!(
+            mouse_block.contains(expected),
+            "MyMouseEvent missing `{expected}`:\n{mouse_block}"
+        );
+    }
+    assert!(
+        out.code.contains("pub fn prevent_default(&self);"),
+        "MyMouseEvent missing prevent_default():\n{}",
+        out.code
+    );
+
+    // 2. Promise<string> / Promise<T> stays awaitable (IntoFuture + TypedPromise) and .then-able.
+    assert!(
+        out.code
+            .contains("impl ::core::future::IntoFuture for MyPromise")
+            && out
+                .code
+                .contains("pub fn as_promise(self) -> ::mires::TypedPromise<JsString>")
+            && out.code.contains(r#"#[js(method = "then")]"#),
+        "MyPromise missing IntoFuture / TypedPromise / then:\n{}",
+        out.code
+    );
+    assert!(
+        out.code
+            .contains("impl<T> ::core::future::IntoFuture for Cancelable<T>"),
+        "generic Cancelable<T> missing IntoFuture:\n{}",
+        out.code
+    );
+
+    // 3. Giant DOM globals (Window, HTMLElement, SVGElement) do NOT bloat user types.
+    assert!(
+        !out.code.contains("pub inner_width:")
+            && !out.code.contains("aria_active_descendant_element"),
+        "Window / HTMLElement bloated output with giant DOM prototype members:\n{}",
+        out.code
+    );
+
+    assert_cargo_check_passes(
+        "round3b_item6_mouse_and_promise",
+        &out.code,
+        r#"
+        use mires::prelude::*;
+        #[allow(dead_code)]
+        async fn smoke(ev: generated::MyMouseEvent) {
+            let _x: f64 = ev.client_x();
+            ev.prevent_default();
+
+            let p = generated::start_task();
+            p.cancel();
+            let _chained = p.then(|s: JsString| s);
+            let _tp: TypedPromise<JsString> = p.into();
+            let _awaited: Result<JsString, JsValue> = p.await;
+
+            let gp: generated::Cancelable<f64> = generated::start_generic(1.0);
+            gp.cancel();
+            let _g_awaited: Result<f64, JsValue> = gp.await;
+        }
+        "#,
+        CargoCheckDeps::default(),
+    );
+}
+
+#[test]
+fn round3b_item7_cwd_independent_mires_web_partial_generic_cb_and_iface_namespace_merge() {
+    // 7a: --use-mires-web stays resilient when @types/react/global.d.ts augments global `Event`
+    // and regardless of process CWD.
+    let root = make_temp_test_dir("round3b_item7_web_and_merge");
+    let react_dir = root.join("node_modules").join("@types").join("react");
+    std::fs::create_dir_all(&react_dir).expect("mkdir @types/react");
+    std::fs::write(
+        react_dir.join("global.d.ts"),
+        "interface Event { __reactGlobalAugment?: boolean; }\n",
+    )
+    .expect("write react global augmentation");
+    let web_entry = root.join("events.d.ts");
+    std::fs::write(
+        &web_entry,
+        r#"
+            export interface AppEvent extends Event {
+                source: string;
+            }
+            export interface MergedBox {
+                value: number;
+            }
+            export namespace MergedBox {
+                export function create(v: number): MergedBox;
+            }
+        "#,
+    )
+    .expect("write events & merged interface fixture");
+
+    let flattened = ts_resolve::resolve_with_tsc_web(&web_entry, false, true, &[])
+        .expect("ts_resolve --use-mires-web succeeds");
+    assert!(
+        flattened.contains("export interface AppEvent extends Event"),
+        "global Event augmentation broke --use-mires-web heritage:\n{flattened}"
+    );
+    assert!(
+        !flattened.contains(r#"import * as React from "react""#),
+        "non-React file spuriously imported React due to Event augmentation:\n{flattened}"
+    );
+    assert!(
+        flattened.contains("export interface MergedBox")
+            && flattened.contains("export declare namespace MergedBox"),
+        "interface merged with namespace dropped namespace:\n{flattened}"
+    );
+
+    let web_out = generate_from_file(
+        &web_entry,
+        &BindgenOptions {
+            module: Some("ev-kit".to_owned()),
+            use_mires_web: true,
+            emit_header: true,
+            ts_resolve: true,
+            ..BindgenOptions::default()
+        },
+    )
+    .expect("web + merged interface bindgen succeeds");
+    let _ = std::fs::remove_dir_all(&root);
+    assert_valid_generated_rust(&web_out.code);
+    assert!(
+        web_out
+            .code
+            .contains("#[js_interface(extends = mires_web::Event)]\npub struct AppEvent"),
+        "expected mires_web::Event extends:\n{}",
+        web_out.code
+    );
+    assert!(
+        web_out.code.contains("pub struct MergedBox {")
+            && web_out.code.contains("pub mod merged_box {"),
+        "expected both MergedBox struct and merged_box module:\n{}",
+        web_out.code
+    );
+    assert_cargo_check_passes(
+        "round3b_item7_web_and_merge",
+        &web_out.code,
+        r#"
+        #[allow(dead_code)]
+        fn smoke(ev: generated::AppEvent) {
+            let _: mires_web::Event = ev.into();
+            let b: generated::MergedBox = generated::merged_box::create(42.0);
+            let _: f64 = b.value();
+        }
+        "#,
+        CargoCheckDeps {
+            mires_react: false,
+            mires_web: true,
+        },
+    );
+
+    // 7b: Callback-return-only generic `B` is NOT erased to `JsValue` when another generic `A`
+    // remains live (because `IntoJsFn` ergonomic wrapping only activates when `kept_tps.is_empty()`).
+    let cb_dts = r#"
+        export declare function apply<A, B>(x: A, cb: (v: A) => B): A;
+        export declare class Runner {
+            run<A, B>(x: A, cb: (v: A) => B): A;
+        }
+    "#;
+    let cb_out = generate_from_dts(
+        cb_dts,
+        &BindgenOptions {
+            module: Some("cb-generic".to_owned()),
+            emit_header: true,
+            ..BindgenOptions::default()
+        },
+    )
+    .expect("partial generic callback bindgen succeeds");
+    assert_valid_generated_rust(&cb_out.code);
+    assert!(
+        cb_out
+            .code
+            .contains("pub fn apply<A, B>(x: A, cb: JsFn<(A,), B>) -> A;"),
+        "apply<A, B> erroneously erased B while A stayed generic:\n{}",
+        cb_out.code
+    );
+    assert!(
+        cb_out
+            .code
+            .contains("pub fn run<A, B>(&self, x: A, cb: JsFn<(A,), B>) -> A;"),
+        "Runner::run<A, B> erroneously erased B while A stayed generic:\n{}",
+        cb_out.code
+    );
+    assert_cargo_check_passes(
+        "round3b_item7_partial_generic_cb",
+        &cb_out.code,
+        r#"
+        use mires::prelude::*;
+        #[allow(dead_code)]
+        fn smoke(runner: generated::Runner, cb: JsFn<(f64,), JsString>) {
+            let _: f64 = generated::apply(1.0, cb);
+            let _: f64 = runner.run(2.0, cb);
+        }
+        "#,
+        CargoCheckDeps::default(),
+    );
+}

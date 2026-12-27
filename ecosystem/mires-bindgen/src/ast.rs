@@ -476,6 +476,7 @@ pub enum TsPrimitive {
     Unknown,
     Object,
     Symbol,
+    UniqueSymbol,
 }
 
 /// A literal singleton type (`"bar"`, `42`, `true`).

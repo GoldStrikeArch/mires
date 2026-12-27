@@ -141,13 +141,19 @@ pub(super) fn callable_interface_fn_type(iface: &TsInterface) -> Option<TsType> 
     })
 }
 
-/// Returns `true` when a non-optional callable property on a `#[js_interface]` cannot be
-/// represented faithfully as a typed `JsFn<...>` struct field (multi-overload, method-level
-/// generics, optional parameters, rest parameters, or arity > 4), so promoting it to a
-/// `#[js(method = "...")]` avoids losing overloads / optional-param ergonomics or degrading to
-/// `JsValue`. Plain 0..=4-arg required-param callbacks stay `#[js_interface]` struct fields so
-/// builders expose typed setters.
-pub(super) fn should_promote_interface_callable_property(sigs: &[TsCallSig]) -> bool {
+/// Returns `true` when a non-optional callable property on a `#[js_interface]` should be
+/// promoted to an attached `#[js(method = "...")]` instead of a struct field.
+///
+/// Direct inline `TsType::Function` properties (e.g. `onChange: (v: string, ev?: number) => void`,
+/// `onRest: (...args: string[]) => void`, `onGen: <T>(x: T) => T`) NEVER promote so options
+/// interfaces always preserve builder fields. Only named callable type references (e.g.
+/// `UseFormRegister<T>`, `UseFormWatch<T>`, `UseFormHandleSubmit<T>`, `UseMutateFunction<...>`)
+/// and multi-overload callable object literals (`{ (...): ...; (...): ... }`) promote when they
+/// carry overloads, method-level generics, optional/rest params, or arity > 4.
+pub(super) fn should_promote_interface_callable_property(ty: &TsType, sigs: &[TsCallSig]) -> bool {
+    if matches!(unwrap_parens(ty), TsType::Function { .. }) {
+        return false;
+    }
     if sigs.is_empty() {
         return false;
     }
@@ -1518,6 +1524,11 @@ impl IndexedProgram {
         ) {
             Self::mark_live_params_in_rust_ty(&ext_ty, &type_param_list, &mut live);
         }
+        if let Some(promise_ext) =
+            self.extract_promise_extends(&renamed_extends, scope_id, &type_param_set, None)
+        {
+            Self::mark_live_params_in_rust_ty(&promise_ext.rust_inner, &type_param_list, &mut live);
+        }
 
         let raw_members: Vec<TsInterfaceMember> = if param_renames.is_empty() {
             iface.members.clone()
@@ -1542,7 +1553,7 @@ impl IndexedProgram {
                     if !*optional && is_js_ident(name) {
                         if let Some(sigs) = self.extract_callable_property_signatures(ty, scope_id)
                         {
-                            if should_promote_interface_callable_property(&sigs) {
+                            if should_promote_interface_callable_property(ty, &sigs) {
                                 for sig in &sigs {
                                     self.mark_live_params_in_callable(
                                         &sig.type_params,
@@ -1911,6 +1922,142 @@ impl IndexedProgram {
             parts.push(seg.as_str());
         }
         parts.push(item_rust_name);
+        parts.join("::")
+    }
+
+    /// Rebases any relative `RustType::Named` paths (produced while evaluating a generic type
+    /// parameter default in `from_scope`) so they resolve cleanly from `to_scope`.
+    pub(super) fn rebase_rust_type_scope(
+        &self,
+        ty: RustType,
+        from_scope: ScopeId<'_>,
+        to_scope: ScopeId<'_>,
+    ) -> RustType {
+        if from_scope == to_scope {
+            return ty;
+        }
+        match ty {
+            RustType::Option(inner) => RustType::Option(Box::new(
+                self.rebase_rust_type_scope(*inner, from_scope, to_scope),
+            )),
+            RustType::JsArray(inner) => RustType::JsArray(Box::new(
+                self.rebase_rust_type_scope(*inner, from_scope, to_scope),
+            )),
+            RustType::TypedPromise(inner) => RustType::TypedPromise(Box::new(
+                self.rebase_rust_type_scope(*inner, from_scope, to_scope),
+            )),
+            RustType::SliceRef(inner) => RustType::SliceRef(Box::new(
+                self.rebase_rust_type_scope(*inner, from_scope, to_scope),
+            )),
+            RustType::JsFn { args, ret } => RustType::JsFn {
+                args: args
+                    .into_iter()
+                    .map(|a| self.rebase_rust_type_scope(a, from_scope, to_scope))
+                    .collect(),
+                ret: Box::new(self.rebase_rust_type_scope(*ret, from_scope, to_scope)),
+            },
+            RustType::Named { path, args } => {
+                let rebased_args = args
+                    .into_iter()
+                    .map(|a| self.rebase_rust_type_scope(a, from_scope, to_scope))
+                    .collect();
+                let rebased_path = self.rebase_named_path(&path, from_scope, to_scope);
+                RustType::Named {
+                    path: rebased_path,
+                    args: rebased_args,
+                }
+            }
+            other => other,
+        }
+    }
+
+    fn rebase_named_path(
+        &self,
+        path: &str,
+        from_scope: ScopeId<'_>,
+        to_scope: ScopeId<'_>,
+    ) -> String {
+        if path.starts_with("::") {
+            return path.to_owned();
+        }
+        let segs: Vec<&str> = path.split("::").collect();
+        let Some(&first) = segs.first() else {
+            return path.to_owned();
+        };
+        if matches!(
+            first,
+            "mires" | "mires_react" | "mires_web" | "core" | "std" | "alloc" | "crate"
+        ) {
+            return path.to_owned();
+        }
+        let from_segs: &[String] = match from_scope {
+            ScopeId::Root => &[],
+            ScopeId::Namespace(cur) => self
+                .ns_rust_paths
+                .get(cur)
+                .map(Vec::as_slice)
+                .unwrap_or(&[]),
+        };
+        let to_segs: &[String] = match to_scope {
+            ScopeId::Root => &[],
+            ScopeId::Namespace(cur) => self
+                .ns_rust_paths
+                .get(cur)
+                .map(Vec::as_slice)
+                .unwrap_or(&[]),
+        };
+        let mut canonical: Vec<String> = Vec::new();
+        if first == "super" {
+            let mut ups = 0usize;
+            while segs.get(ups) == Some(&"super") {
+                ups += 1;
+            }
+            if ups > from_segs.len() {
+                return path.to_owned();
+            }
+            canonical.extend(from_segs[..from_segs.len() - ups].iter().cloned());
+            canonical.extend(segs[ups..].iter().map(|s| (*s).to_owned()));
+        } else if segs.len() == 1 {
+            // Single unqualified ident: defined in `from_scope` or imported via `use super::` from
+            // an ancestor scope.
+            let defined_in_from = match from_scope {
+                ScopeId::Root => true,
+                ScopeId::Namespace(ns) => self
+                    .ns_defined_type_idents
+                    .get(ns)
+                    .is_some_and(|set| set.contains(first)),
+            };
+            if defined_in_from {
+                canonical.extend(from_segs.iter().cloned());
+                canonical.push(first.to_owned());
+            } else {
+                // Imported from root / ancestor via `use super::`: leave unqualified if `to_scope`
+                // also imports root types, or resolve against root.
+                return path.to_owned();
+            }
+        } else {
+            // Multi-segment relative path without `super::` (child namespace inside `from_scope`).
+            canonical.extend(from_segs.iter().cloned());
+            canonical.extend(segs.iter().map(|s| (*s).to_owned()));
+        }
+        let (target_mod_segs, item_name) = match canonical.split_last() {
+            Some((last, prefix)) => (prefix, last.as_str()),
+            None => return path.to_owned(),
+        };
+        let mut lcp = 0usize;
+        while lcp < to_segs.len()
+            && lcp < target_mod_segs.len()
+            && to_segs[lcp] == target_mod_segs[lcp]
+        {
+            lcp += 1;
+        }
+        let ups = to_segs.len() - lcp;
+        let mut parts: Vec<&str> = Vec::with_capacity(ups + (target_mod_segs.len() - lcp) + 1);
+        parts.resize(ups, "super");
+        for seg in &target_mod_segs[lcp..] {
+            parts.push(seg.as_str());
+        }
+        parts.push(item_name);
         parts.join("::")
     }
 

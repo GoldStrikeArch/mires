@@ -1567,6 +1567,9 @@ fn emit_clone_copy_and_host_impls(
                     value.is_object()
                 }
             }
+
+            #(#cfg_attrs)*
+            impl #impl_generics #rt::JsInterfaceExt for #ident #ty_generics #where_clause {}
         };
         return CloneCopyAndHostTokens {
             derive_attr,
@@ -1637,6 +1640,9 @@ fn emit_clone_copy_and_host_impls(
                     value.is_object()
                 }
             }
+
+            #(#cfg_attrs)*
+            impl #impl_generics #rt::JsInterfaceExt for #ident #ty_generics #hv_where {}
         }
     } else {
         quote! {
@@ -1650,6 +1656,9 @@ fn emit_clone_copy_and_host_impls(
                     value.is_object()
                 }
             }
+
+            #(#cfg_attrs)*
+            impl #impl_generics #rt::JsInterfaceExt for #ident #ty_generics #where_clause {}
         }
     };
 
@@ -2271,6 +2280,10 @@ mod tests {
         );
         assert!(
             expanded.contains("impl :: mires :: __export :: HostValue for CounterProps"),
+            "{expanded}"
+        );
+        assert!(
+            expanded.contains("impl :: mires :: __export :: JsInterfaceExt for CounterProps"),
             "{expanded}"
         );
         assert!(expanded.contains("value . is_object ()"), "{expanded}");

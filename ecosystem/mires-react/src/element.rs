@@ -904,13 +904,26 @@ impl RestProps {
         }
     }
 
-    /// Assigns property `key` to `value` on a caller-owned mutable props object created via
-    /// [`RestProps::new`] or [`RestProps::from_object`].
+    /// Returns an array of own enumerable string property names (`Object.keys`).
+    #[inline(always)]
+    #[must_use]
+    pub fn keys(&self) -> JsArray<JsValue> {
+        #[cfg(mires)]
+        {
+            self.as_object().keys()
+        }
+        #[cfg(not(mires))]
+        {
+            JsArray::from_value_unchecked(HostHandle::__host_stub(0).as_value())
+        }
+    }
+
+    /// Assigns property `key` to `value` in place on this props object.
     ///
-    /// Component-extracted `RestProps` bags are frozen to preserve stable JS identity across
-    /// renders; use non-mutating builders such as [`with`](Self::with),
+    /// Prefer non-mutating copy-on-write helpers such as [`with`](Self::with),
     /// [`merge_class`](Self::merge_class), [`merge_style`](Self::merge_style), or
-    /// [`compose_event`](Self::compose_event) on props received by a component.
+    /// [`compose_event`](Self::compose_event) when deriving a modified copy without altering the
+    /// cached props bag.
     #[inline(always)]
     pub fn set(&self, key: &str, value: impl Into<JsValue>) {
         #[cfg(mires)]
@@ -924,7 +937,7 @@ impl RestProps {
     }
 
     /// Returns a new [`RestProps`] with typed React prop `key` set to `value`, without mutating
-    /// `self` (safe to call on frozen component-extracted `RestProps`).
+    /// `self`.
     #[inline(always)]
     #[must_use]
     pub fn with(self, key: &str, value: impl IntoPropValue) -> Self {
@@ -956,11 +969,10 @@ impl RestProps {
         }
     }
 
-    /// Deletes property `key` from a caller-owned mutable props object, returning whether deletion
+    /// Deletes property `key` in place from this props object, returning whether deletion
     /// succeeded.
     ///
-    /// Component-extracted `RestProps` bags are frozen; prefer [`without`](Self::without) for
-    /// copy-on-write removal.
+    /// Prefer [`without`](Self::without) for non-mutating copy-on-write removal.
     #[inline(always)]
     pub fn delete(&self, key: &str) -> bool {
         #[cfg(mires)]
@@ -974,8 +986,7 @@ impl RestProps {
         }
     }
 
-    /// Returns a new [`RestProps`] with property `key` omitted, without mutating `self` (safe to
-    /// call on frozen component-extracted `RestProps`).
+    /// Returns a new [`RestProps`] with property `key` omitted, without mutating `self`.
     #[inline]
     #[must_use]
     pub fn without(&self, key: &str) -> Self {
@@ -992,8 +1003,8 @@ impl RestProps {
         }
     }
 
-    /// Shallow-merges all own enumerable properties of `source` onto a caller-owned mutable props
-    /// object, skipping `"__proto__"` to prevent prototype mutation.
+    /// Shallow-merges all own enumerable properties of `source` in place onto this props object,
+    /// skipping `"__proto__"` to prevent prototype mutation.
     #[inline(always)]
     pub fn assign(&self, source: impl Into<JsValue>) {
         #[cfg(mires)]

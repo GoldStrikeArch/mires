@@ -1064,6 +1064,9 @@ fn expand_binding_type(
                 true
             }
         }
+
+        #(#cfg_attrs)*
+        impl #impl_generics #rt::JsInterfaceExt for #ident #ty_generics #hv_where {}
     };
 
     if is_generic {

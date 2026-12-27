@@ -634,7 +634,10 @@ pub fn merge_build_config(
         .boundary_checks
         .or(meta.boundary_checks)
         .unwrap_or(true);
-    let use_client = emit.use_client.or(meta.use_client).unwrap_or(false);
+    let use_client = emit
+        .use_client
+        .or(meta.use_client)
+        .unwrap_or(crate::cli::UseClientMode::Off);
     let discover_chunks = emit
         .discover_chunks
         .or(meta.discover_chunks)

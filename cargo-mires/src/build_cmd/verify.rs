@@ -60,6 +60,7 @@ struct ParsedPackageManifest {
     export_targets: Vec<(String, String)>,
     dts_targets: Vec<(String, String)>,
     declared_deps: BTreeSet<String>,
+    declared_dep_entries: Vec<(String, String)>,
 }
 
 fn parse_package_manifest(pkg_dir: &Path) -> Result<ParsedPackageManifest> {
@@ -112,10 +113,12 @@ fn parse_package_manifest(pkg_dir: &Path) -> Result<ParsedPackageManifest> {
     }
 
     let mut declared_deps = BTreeSet::new();
+    let mut declared_dep_entries = Vec::new();
     for section in ["dependencies", "peerDependencies", "optionalDependencies"] {
         if let Some(map) = doc.get(section).and_then(serde_json::Value::as_object) {
             for dep in map.keys() {
                 declared_deps.insert(dep.clone());
+                declared_dep_entries.push((section.to_owned(), dep.clone()));
             }
         }
     }
@@ -126,6 +129,7 @@ fn parse_package_manifest(pkg_dir: &Path) -> Result<ParsedPackageManifest> {
         export_targets,
         dts_targets,
         declared_deps,
+        declared_dep_entries,
     })
 }
 
@@ -258,6 +262,62 @@ fn module_provides_named_export(
     false
 }
 
+fn is_valid_npm_package_segment(seg: &str) -> bool {
+    if seg.is_empty() || seg.starts_with('.') || seg.starts_with('_') {
+        return false;
+    }
+    seg.bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+}
+
+fn validate_declared_npm_dep_name(
+    section: &str,
+    dep: &str,
+    covered_files: &BTreeSet<String>,
+) -> Option<String> {
+    if dep.is_empty() || dep.len() > 214 || dep.trim() != dep {
+        return Some(format!(
+            "`package.json` `{section}` contains invalid npm package name `{dep}`"
+        ));
+    }
+    let lower = dep.to_ascii_lowercase();
+    if [
+        ".mjs", ".cjs", ".mts", ".cts", ".ts", ".tsx", ".jsx", ".css", ".map", ".wasm",
+    ]
+    .iter()
+    .any(|ext| lower.ends_with(ext))
+    {
+        return Some(format!(
+            "`package.json` `{section}` contains bogus chunk/file entry `{dep}` (not a valid npm package name)"
+        ));
+    }
+    let matches_emitted_file = covered_files
+        .iter()
+        .any(|f| f == dep || f.rsplit('/').next() == Some(dep));
+    if matches_emitted_file {
+        return Some(format!(
+            "`package.json` `{section}` contains emitted local file `{dep}` instead of an external npm package"
+        ));
+    }
+    let valid_name = if let Some(rest) = dep.strip_prefix('@') {
+        let mut parts = rest.split('/');
+        match (parts.next(), parts.next(), parts.next()) {
+            (Some(scope), Some(pkg), None) => {
+                is_valid_npm_package_segment(scope) && is_valid_npm_package_segment(pkg)
+            }
+            _ => false,
+        }
+    } else {
+        !dep.contains('/') && is_valid_npm_package_segment(dep)
+    };
+    if !valid_name {
+        return Some(format!(
+            "`package.json` `{section}` contains invalid npm package name `{dep}`"
+        ));
+    }
+    None
+}
+
 /// Static npm package graph verification (runs automatically on `--npm` publish, fail closed).
 ///
 /// Verifies:
@@ -317,6 +377,14 @@ pub(crate) fn verify_npm_package_static(
             violations.push(format!(
                 "published package directory contains raw TypeScript/JSX source `{rel}`"
             ));
+        }
+    }
+
+    // Check every declared dependency/peerDependency key is a valid npm package name (and never
+    // a leaked bundler chunk filename like `chunk-shared-XXXX.mjs`).
+    for (section, dep) in &manifest.declared_dep_entries {
+        if let Some(err) = validate_declared_npm_dep_name(section, dep, &covered_files) {
+            violations.push(err);
         }
     }
 
@@ -960,6 +1028,73 @@ mod tests {
             .to_string();
         assert!(err.contains("missingFn"), "{err}");
         assert!(!err.contains("presentFn"), "{err}");
+
+        // 1b. Semicolon-free local helper exports (`export const a = 1\nexport const b = () => 2`)
+        //     must pass both static and full verification.
+        let dir_no_semi =
+            TempDirGuard::create_unique(&std::env::temp_dir(), "cargo-mires-verify-no-semi")
+                .unwrap();
+        fs::write(
+            dir_no_semi.path().join("entry.mjs"),
+            "import { a, b, c } from \"./helper.mjs\"\nexport { a, b, c }\n",
+        )
+        .unwrap();
+        fs::write(
+            dir_no_semi.path().join("helper.mjs"),
+            "export const a = 1\nexport const b = () => 2\nexport let c = \"hi\"\n",
+        )
+        .unwrap();
+        fs::write(
+            dir_no_semi.path().join("package.json"),
+            serde_json::to_string_pretty(&serde_json::json!({
+                "name": "demo",
+                "version": "0.1.0",
+                "type": "module",
+                "main": "./entry.mjs",
+                "files": ["entry.mjs", "helper.mjs"]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        verify_npm_package_full(dir_no_semi.path(), true)
+            .expect("semicolon-free helper exports must pass full verification");
+
+        // 1c. Bogus leaked bundler chunk names in `peerDependencies` must be caught by verification,
+        //     while legitimate `.js`-suffixed npm packages like `highlight.js` remain valid.
+        let dir_bogus_peer =
+            TempDirGuard::create_unique(&std::env::temp_dir(), "cargo-mires-verify-bogus-peer")
+                .unwrap();
+        fs::write(
+            dir_bogus_peer.path().join("entry.mjs"),
+            "import hljs from \"highlight.js\";\nimport { x } from \"./chunk-shared-abcd.mjs\";\nexport { hljs, x };\n",
+        )
+        .unwrap();
+        fs::write(
+            dir_bogus_peer.path().join("chunk-shared-abcd.mjs"),
+            "export const x = 1;\n",
+        )
+        .unwrap();
+        fs::write(
+            dir_bogus_peer.path().join("package.json"),
+            serde_json::to_string_pretty(&serde_json::json!({
+                "name": "demo",
+                "version": "0.1.0",
+                "type": "module",
+                "main": "./entry.mjs",
+                "files": ["entry.mjs", "chunk-shared-abcd.mjs"],
+                "peerDependencies": {
+                    "highlight.js": "^11.0.0",
+                    "chunk-shared-abcd.mjs": "*"
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let peer_err = verify_npm_package_static(dir_bogus_peer.path(), true)
+            .expect_err("leaked chunk filename in peerDependencies must fail verification")
+            .to_string();
+        assert!(peer_err.contains("chunk-shared-abcd.mjs"), "{peer_err}");
+        assert!(!peer_err.contains("highlight.js"), "{peer_err}");
 
         // 2. `optionalDependencies` counts as declared, and `require_declared_deps = false`
         //    permits undeclared bare imports while still rejecting non-portable specifiers.

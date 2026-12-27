@@ -379,120 +379,6 @@ pub fn props_assign(target: &mires::JsObject, source: impl Into<mires::JsValue>)
     }
 }
 
-#[cfg(mires)]
-#[inline(always)]
-fn set_event_composed_fn() -> mires::JsValue {
-    mires::js_once(|| {
-        mires::js!(
-            r#"(() => {
-  const hasOwn = Object.prototype.hasOwnProperty;
-  return (target, name, ours) => {
-    const existing = hasOwn.call(target, name) ? target[name] : undefined;
-    if (typeof ours === "function") {
-      if (typeof existing === "function") {
-        target[name] = function(...args) {
-          const ev = args[0];
-          ours.apply(this, args);
-          if (!(ev && ev.defaultPrevented)) {
-            return existing.apply(this, args);
-          }
-        };
-      } else {
-        target[name] = ours;
-      }
-    } else if (typeof existing !== "function") {
-      target[name] = ours;
-    }
-  };
-})()"#
-        )
-    })
-}
-
-#[cfg(mires)]
-#[inline(always)]
-fn assign_compose_events_fn() -> mires::JsValue {
-    mires::js_once(|| {
-        mires::js!(
-            r#"(() => {
-  const hasOwn = Object.prototype.hasOwnProperty;
-  return (target, source) => {
-    for (const k in source) {
-      if (!hasOwn.call(source, k) || k === "__proto__") continue;
-      const next = source[k];
-      if (
-        k.length >= 3 &&
-        k.charCodeAt(0) === 111 &&
-        k.charCodeAt(1) === 110 &&
-        hasOwn.call(target, k) &&
-        typeof target[k] === "function"
-      ) {
-        if (typeof next === "function") {
-          const first = target[k];
-          target[k] = function(...args) {
-            const ev = args[0];
-            first.apply(this, args);
-            if (!(ev && ev.defaultPrevented)) {
-              return next.apply(this, args);
-            }
-          };
-        }
-        continue;
-      }
-      target[k] = next;
-    }
-  };
-})()"#
-        )
-    })
-}
-
-/// Assigns an explicit RSX `on_*` event handler onto `props` after one or more `{...spread}`
-/// attributes, composing `handler` BEFORE any existing function handler from the spread (e.g.
-/// Radix `Slot` `onClick`) unless `event.defaultPrevented` is set, and preserving the spread's
-/// handler when `handler` is `undefined` (such as `Option::<Callback<_>>::None`).
-#[inline(always)]
-pub fn prop_set_event_composed(props: &mires::JsObject, name: &str, handler: mires::JsValue) {
-    #[cfg(mires)]
-    {
-        js_call3_str_val(
-            set_event_composed_fn(),
-            mires::JsValue::undefined(),
-            props.as_value(),
-            name,
-            handler,
-        );
-    }
-    #[cfg(not(mires))]
-    {
-        let _ = (props, name, handler);
-    }
-}
-
-/// Merges all own enumerable properties of `source` onto `target` when one or more explicit `on_*`
-/// handlers were already assigned onto `target`, composing any colliding `"on*"` function handler
-/// so `target`'s explicit handler runs first and `source`'s spread/slot handler runs second unless
-/// `event.defaultPrevented` is set.
-#[inline(always)]
-pub fn props_assign_compose_events(target: &mires::JsObject, source: impl Into<mires::JsValue>) {
-    #[cfg(mires)]
-    {
-        let src = source.into();
-        if !src.is_null() && !src.is_undefined() && src.is_object() {
-            js_call2_val(
-                assign_compose_events_fn(),
-                mires::JsValue::undefined(),
-                target.as_value(),
-                src,
-            );
-        }
-    }
-    #[cfg(not(mires))]
-    {
-        let _ = (target, source.into());
-    }
-}
-
 /// Converts a [`Callback<T>`] into a JavaScript function value for `extern_components!` props.
 #[inline(always)]
 #[must_use]
@@ -660,9 +546,6 @@ mires::js_bindings! {
     #[js(call = "Array.isArray", global)]
     fn js_is_array(value: mires::JsValue) -> bool;
 
-    #[js(call = "Object.freeze", global)]
-    fn js_object_freeze(value: mires::JsValue) -> mires::JsValue;
-
     #[js(new = "TypeError", global)]
     fn js_new_type_error(msg: &str) -> mires::JsValue;
 
@@ -721,15 +604,6 @@ mires::js_bindings! {
         this_arg: mires::JsValue,
         a0: mires::JsValue,
         a1: mires::JsValue,
-        a2: mires::JsValue,
-    );
-
-    #[js(method = "call")]
-    fn js_call3_str_val(
-        func: mires::JsValue,
-        this_arg: mires::JsValue,
-        a0: mires::JsValue,
-        a1: &str,
         a2: mires::JsValue,
     );
 }
@@ -797,34 +671,25 @@ pub(crate) fn copy_own_props_safe(target: &mires::JsObject, source: mires::JsVal
 
 #[cfg(mires)]
 #[inline(always)]
-fn empty_rest_obj() -> mires::JsValue {
-    mires::js_once(|| mires::js!("Object.freeze({})"))
-}
-
-#[cfg(mires)]
-#[inline(always)]
 fn extract_rest_skip_p_fn() -> mires::JsValue {
     mires::js_once(|| {
-        let empty = empty_rest_obj();
         mires::js!(
-            r#"((EMPTY) => {
+            r#"(() => {
   const hasOwn = Object.prototype.hasOwnProperty;
   const cache = new WeakMap();
   return (raw) => {
     const cached = cache.get(raw);
     if (cached !== undefined) return cached;
-    let out = null;
+    const out = {};
     for (const k in raw) {
       if (hasOwn.call(raw, k) && k !== "__proto__" && k !== "__p") {
-        if (out === null) out = {};
         out[k] = raw[k];
       }
     }
-    const res = out === null ? EMPTY : Object.freeze(out);
-    cache.set(raw, res);
-    return res;
+    cache.set(raw, out);
+    return out;
   };
-})(#{empty})"#
+})()"#
         )
     })
 }
@@ -833,26 +698,23 @@ fn extract_rest_skip_p_fn() -> mires::JsValue {
 #[inline(always)]
 fn extract_rest_skip0_fn() -> mires::JsValue {
     mires::js_once(|| {
-        let empty = empty_rest_obj();
         mires::js!(
-            r#"((EMPTY) => {
+            r#"(() => {
   const hasOwn = Object.prototype.hasOwnProperty;
   const cache = new WeakMap();
   return (raw) => {
     const cached = cache.get(raw);
     if (cached !== undefined) return cached;
-    let out = null;
+    const out = {};
     for (const k in raw) {
       if (hasOwn.call(raw, k) && k !== "__proto__") {
-        if (out === null) out = {};
         out[k] = raw[k];
       }
     }
-    const res = out === null ? EMPTY : Object.freeze(out);
-    cache.set(raw, res);
-    return res;
+    cache.set(raw, out);
+    return out;
   };
-})(#{empty})"#
+})()"#
         )
     })
 }
@@ -861,9 +723,8 @@ fn extract_rest_skip0_fn() -> mires::JsValue {
 #[inline(always)]
 fn extract_rest_skip1_fn() -> mires::JsValue {
     mires::js_once(|| {
-        let empty = empty_rest_obj();
         mires::js!(
-            r#"((EMPTY) => {
+            r#"(() => {
   const hasOwn = Object.prototype.hasOwnProperty;
   const cache = new WeakMap();
   return (raw, ex) => {
@@ -876,27 +737,25 @@ fn extract_rest_skip1_fn() -> mires::JsValue {
         return entry.v;
       }
     }
-    let out = null;
+    const out = {};
     for (const k in raw) {
       if (hasOwn.call(raw, k) && k !== "__proto__" && k !== ex) {
-        if (out === null) out = {};
         out[k] = raw[k];
       }
     }
-    const res = out === null ? EMPTY : Object.freeze(out);
     if (entry === undefined) {
-      cache.set(raw, { k: ex, v: res });
+      cache.set(raw, { k: ex, v: out });
     } else if (entry instanceof Map) {
-      entry.set(ex, res);
+      entry.set(ex, out);
     } else {
       const m = new Map();
       m.set(entry.k, entry.v);
-      m.set(ex, res);
+      m.set(ex, out);
       cache.set(raw, m);
     }
-    return res;
+    return out;
   };
-})(#{empty})"#
+})()"#
         )
     })
 }
@@ -936,36 +795,32 @@ fn rest_custom_cache_ops() -> mires::JsValue {
     })
 }
 
-/// Returns a shared frozen empty [`RestProps`] with stable JS object identity across renders.
+/// Returns a fresh empty unfrozen [`RestProps`] (`{}`).
 #[inline(always)]
 #[must_use]
 pub fn empty_rest_props() -> RestProps {
-    #[cfg(mires)]
-    {
-        RestProps::from_value_unchecked(empty_rest_obj())
-    }
-    #[cfg(not(mires))]
-    {
-        RestProps::new()
-    }
+    RestProps::new()
 }
 
 /// Extracts all own enumerable string properties from `raw` except those listed in `excluded`
-/// (and `"__proto__"`) into a frozen [`RestProps`] object cached by `raw` identity in a JS
-/// `WeakMap`.
+/// (and `"__proto__"`) into a per-`raw` unfrozen [`RestProps`] object cached by `raw` identity in
+/// a JS `WeakMap`.
 ///
 /// Repeated calls with the same `raw` JS object reference (such as self-re-renders in React)
 /// return the exact same JS reference (`Object.is`-equal), preventing infinite `use_effect` loops
-/// and preserving downstream memoization. Returns a shared frozen empty object when `raw` is
-/// `null`, `undefined`, not an object, or has zero remaining keys. Kept `#[inline(never)]` so the
-/// enclosing React component body stays straight-line for SSA memoization.
+/// and preserving downstream memoization. When `raw` has zero remaining keys, a fresh per-`raw`
+/// unfrozen `{}` is cached so in-place mutations (`set`/`delete`/`assign`, `render_with_children`,
+/// and React dev keyed creators) succeed without `TypeError` or cross-instance leakage. Returns a
+/// fresh empty unfrozen `{}` when `raw` is `null`, `undefined`, or not an object. Kept
+/// `#[inline(never)]` so the enclosing React component body stays straight-line for SSA
+/// memoization.
 #[inline(never)]
 #[must_use]
 pub fn extract_rest_props(raw: mires::JsValue, excluded: &[&str]) -> RestProps {
     #[cfg(mires)]
     {
         if raw.is_null() || raw.is_undefined() || !raw.is_object() {
-            return RestProps::from_value_unchecked(empty_rest_obj());
+            return empty_rest_props();
         }
         if excluded.is_empty() {
             return RestProps::from_value_unchecked(js_call1_val_ret(
@@ -1004,7 +859,8 @@ pub fn extract_rest_props(raw: mires::JsValue, excluded: &[&str]) -> RestProps {
 
         let keys = mires::JsObject::from_value_unchecked(raw).keys();
         let len = keys.len();
-        let mut out: Option<mires::JsObject> = None;
+        let out = mires::js_obj0();
+        let out_val = out.as_value();
         let proto_key = mires::JsValue::erase("__proto__");
         let mut i = 0;
         while i < len {
@@ -1018,27 +874,15 @@ pub fn extract_rest_props(raw: mires::JsValue, excluded: &[&str]) -> RestProps {
                     }
                 }
                 if !skip {
-                    let obj = match out {
-                        Some(existing) => existing,
-                        None => {
-                            let fresh = mires::js_obj0();
-                            out = Some(fresh);
-                            fresh
-                        }
-                    };
                     let val = js_reflect_get_val(raw, key);
-                    js_reflect_set_val(obj.as_value(), key, val);
+                    js_reflect_set_val(out_val, key, val);
                 }
             }
             i += 1;
         }
-        let res = match out {
-            Some(obj) => js_object_freeze(obj.as_value()),
-            None => empty_rest_obj(),
-        };
         let set_fn = mires::js_prop_get(ops, "set");
-        js_call3_val(set_fn, ops, raw, cache_key, res);
-        RestProps::from_value_unchecked(res)
+        js_call3_val(set_fn, ops, raw, cache_key, out_val);
+        RestProps::from_value_unchecked(out_val)
     }
     #[cfg(not(mires))]
     {

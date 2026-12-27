@@ -28,27 +28,33 @@ fn callback_arg_type(ty: &Type) -> Option<CallbackArg<'_>> {
         return None;
     }
     let segments: Vec<&syn::PathSegment> = type_path.path.segments.iter().collect();
-    let matches_path = match segments.as_slice() {
-        [seg] => seg.ident == "Callback",
+    let is_qualified_mires_react = match segments.as_slice() {
         [a, b] => {
-            matches!(
-                a.ident.to_string().as_str(),
-                "mires_react" | "events" | "prelude"
-            ) && b.ident == "Callback"
+            matches!(a.ident.to_string().as_str(), "mires_react" | "crate") && b.ident == "Callback"
         }
         [a, b, c] => {
-            a.ident == "mires_react"
-                && matches!(b.ident.to_string().as_str(), "events" | "prelude")
+            matches!(a.ident.to_string().as_str(), "mires_react" | "crate")
+                && matches!(
+                    b.ident.to_string().as_str(),
+                    "events" | "prelude" | "__private"
+                )
                 && c.ident == "Callback"
         }
         _ => false,
     };
-    if !matches_path {
+    let is_unqualified_or_short = match segments.as_slice() {
+        [seg] => seg.ident == "Callback",
+        [a, b] => {
+            matches!(a.ident.to_string().as_str(), "events" | "prelude") && b.ident == "Callback"
+        }
+        _ => false,
+    };
+    if !is_qualified_mires_react && !is_unqualified_or_short {
         return None;
     }
     let last = segments.last()?;
     match &last.arguments {
-        PathArguments::None => Some(CallbackArg::Unit),
+        PathArguments::None if is_qualified_mires_react => Some(CallbackArg::Unit),
         PathArguments::AngleBracketed(args) if args.args.len() == 1 => match args.args.first() {
             Some(GenericArgument::Type(inner)) => match unwrap_type_group(inner) {
                 Type::Tuple(t) if t.elems.is_empty() => Some(CallbackArg::Unit),

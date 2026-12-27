@@ -325,8 +325,8 @@ Options:
                               Emit source map .map files (default: on)
       --boundary-checks / --no-boundary-checks
                               Validate JS arguments at exported boundaries (default: on)
-      --use-client / --no-use-client
-                              Prepend `\"use client\";` to emitted client React modules (default: off)
+      --use-client[=MODE] / --no-use-client
+                              Emit `\"use client\";` for React client boundaries: auto|always|off (bare `--use-client` = always; default: off)
       --npm / --no-npm        Emit package.json in --out-dir
       --verify                Verify published npm package graph, `node --check`, and `.d.mts` references (requires `--npm`)
       --panic <MODE>          Panic strategy: abort|unwind (default: abort)
@@ -360,8 +360,8 @@ Options:
       --manifest-path <PATH>  Path to Cargo.toml
       --profile <PROFILE>     Profile: release|release-fast|release-speed|release-size|dev (default: release-speed)
       --out-dir <DIR>         Output directory for package and `.tgz` (default: <target_dir>/mires)
-      --use-client / --no-use-client
-                              Prepend `\"use client\";` to emitted client React modules
+      --use-client[=MODE] / --no-use-client
+                              Emit `\"use client\";` for React client boundaries: auto|always|off (bare `--use-client` = always)
       --dts / --no-dts        Emit TypeScript `.d.mts` declarations (default: on)
       --source-map / --no-source-map
                               Emit source map `.map` files (default: on)

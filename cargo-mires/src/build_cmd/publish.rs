@@ -319,7 +319,7 @@ impl<'a> ArtifactPublisher<'a> {
         let mut active_parts_dir: Option<PathBuf> = None;
         let mut applied_rewrite_parts_from: Option<String> = None;
         let final_js_bytes = if self.ctx.config.source_map
-            || self.ctx.config.use_client
+            || self.ctx.config.use_client.is_enabled()
             || src_parts_dir.is_some()
         {
             let mut js_text = String::from_utf8(js_bytes).map_err(|err| {
@@ -328,7 +328,8 @@ impl<'a> ArtifactPublisher<'a> {
                     artifact_path.display()
                 ))
             })?;
-            let primary_scan = if src_parts_dir.is_some() || self.ctx.config.use_client {
+            let primary_scan = if src_parts_dir.is_some() || self.ctx.config.use_client.is_enabled()
+            {
                 let scan = scan_esm_module(&js_text);
                 has_any_export = Some(scan.has_any_export);
                 Some(scan)
@@ -352,7 +353,7 @@ impl<'a> ArtifactPublisher<'a> {
                     active_parts_dir = Some(src_parts);
                 }
             }
-            if self.ctx.config.use_client {
+            if self.ctx.config.use_client.is_enabled() {
                 let raw_manifest_doc = find_artifact_manifest(&raw_artifact, artifact_path)
                     .and_then(|path| fs::read(&path).ok())
                     .and_then(|bytes| serde_json::from_slice::<ArtifactManifest>(&bytes).ok());
@@ -369,6 +370,7 @@ impl<'a> ArtifactPublisher<'a> {
                     .as_ref()
                     .map_or(&[][..], |scan| scan.specifiers.as_slice());
                 if primary_should_emit_use_client_from_specifiers(
+                    self.ctx.config.use_client,
                     &js_text,
                     specs,
                     applied_rewrite_parts_from
@@ -797,7 +799,7 @@ impl<'a> ArtifactPublisher<'a> {
             .map_err(|err| io_err(format!("failed to read `{}`", src.display()), err))?;
 
         let mut prepended = false;
-        let final_bytes = if self.ctx.config.use_client {
+        let final_bytes = if self.ctx.config.use_client.is_enabled() {
             if let Ok(mut text) = String::from_utf8(raw_bytes.clone()) {
                 if chunk_should_emit_use_client(chunk_name, entry_kind, artifact_doc, &text) {
                     text = format!("\"use client\";\n{text}");
