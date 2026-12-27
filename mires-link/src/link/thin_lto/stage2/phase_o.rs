@@ -2210,10 +2210,13 @@ impl PartitionPhaseOState {
                             }
                         }
                         if !closure_vec_glues.is_empty() {
-                            // Inspect `keep_set` items mutated in `[post_inline_boundary..PrePostPass)`
-                            // at exact `p6c_boundary` so references exposed during R0/R1 inlining or
-                            // Pass 6a/6b and later removed before `item_post_inline_refs` are never
-                            // missed.
+                            // Inspect every `keep_set` item mutated anywhere in Phase O
+                            // (`modified_items` or `[p6a_boundary..=PrePostPass]`) at exact
+                            // `p6c_boundary` across ALL blocks via `func_may_reference_any`. Any
+                            // `keep_set` item omitted from `p6c_changed_keep` is guaranteed
+                            // identical at `p6c_boundary` to pre-O `built_funcs`, whose all blocks
+                            // were already scanned into `prev.item_vec_drop_callees` (even blocks
+                            // skipped by `ConstReachability` in `item_post_inline_refs`).
                             let need_boundary_check: LookupSet<&str> = closure_vec_glues
                                 .iter()
                                 .filter(|g| {
@@ -2225,7 +2228,15 @@ impl PartitionPhaseOState {
                             let mut p6c_boundary_keep_glues: BTreeSet<&JsName> = BTreeSet::new();
                             if !need_boundary_check.is_empty() {
                                 let mut p6c_changed_keep: BTreeSet<&JsName> = BTreeSet::new();
-                                for b in p6a_boundary.index()..PhaseOBoundary::PrePostPass.index() {
+                                for name in &ctx.prev.modified_items {
+                                    if ctx.keep_set.contains(name)
+                                        && !mutated_dropped_glues.contains(name)
+                                    {
+                                        p6c_changed_keep.insert(name);
+                                    }
+                                }
+                                for b in p6a_boundary.index()..=PhaseOBoundary::PrePostPass.index()
+                                {
                                     for name in ctx.prev.boundary_snapshots[b].keys() {
                                         if ctx.keep_set.contains(name)
                                             && !mutated_dropped_glues.contains(name)
