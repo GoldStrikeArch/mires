@@ -52,7 +52,7 @@ use mires_runtime::rt_helper::ShimHelper;
 
 use self::audit::{
     audit_const_tree, func_calls_zeroed_alloc, ActivePlanView, AuditDisqualifications, CallEffects,
-    CellVtableIndex, RcCellAuditCx, RcCellAuditor, RcCellTypeMemo, ReachabilityCx,
+    CellFnPtrIndex, CellVtableIndex, RcCellAuditCx, RcCellAuditor, RcCellTypeMemo, ReachabilityCx,
 };
 use self::discover::{
     discover_candidates, dyn_ty_is_noop_drop, payload_is_drop_free_with_dyn,
@@ -1382,6 +1382,7 @@ fn screen_drop_freeness(
                     default_allocator,
                     heap,
                     &discovery.local_noop_drop_dyn,
+                    &discovery.local_count_observed_rc,
                 )
         };
         match tier {
@@ -1442,6 +1443,7 @@ fn screen_drop_freeness(
                 default_allocator,
                 heap,
                 &discovery.local_noop_drop_dyn,
+                &discovery.local_count_observed_rc,
             ) {
                 cell_drop_is_noop.insert(cell_ty);
                 continue;
@@ -2125,6 +2127,10 @@ pub(crate) fn is_rc_cell_committed_ty(
 
 /// Runs the joint `cell_form` + `rcfree` whole-type planner and commits surviving `Rc`/`Arc` and
 /// `RefCell`/`Mutex`/`RwLock` replacements directly into `outcome`.
+#[expect(
+    clippy::too_many_lines,
+    reason = "joint rcfree/rc_counted/cell_form monotone fixpoint orchestration and commitment"
+)]
 pub(crate) fn plan_and_commit<F: Borrow<Func>>(
     table: &BTreeMap<JsName, LinkItem>,
     funcs: &BTreeMap<JsName, Result<F, Decline>>,
@@ -2206,6 +2212,7 @@ pub(crate) fn plan_and_commit<F: Borrow<Func>>(
             &outcome.committed_native_types,
             default_allocator,
             cx.heap,
+            &discovery.local_count_observed_rc,
         );
 
         // 1. Coinductive payload drop-free check for active `Rc`/`Arc` and cell drop elision.
@@ -2234,6 +2241,9 @@ pub(crate) fn plan_and_commit<F: Borrow<Func>>(
                 funcs,
                 live,
                 cx,
+                default_allocator,
+                active_rcfree: &active_rcfree,
+                committed_native_types: &outcome.committed_native_types,
                 existing_bodies: &outcome.bodies,
                 existing_ssa_bodies: &outcome.ssa_bodies,
                 item_id_to_name: &item_id_to_name,
@@ -2276,6 +2286,9 @@ pub(crate) fn plan_and_commit<F: Borrow<Func>>(
             funcs,
             live,
             cx,
+            default_allocator,
+            active_rcfree: &active_rcfree,
+            committed_native_types: &outcome.committed_native_types,
             existing_bodies: &outcome.bodies,
             existing_ssa_bodies: &outcome.ssa_bodies,
             item_id_to_name: &item_id_to_name,
@@ -2284,23 +2297,29 @@ pub(crate) fn plan_and_commit<F: Borrow<Func>>(
             cell_drop_is_noop: &cell_drop_is_noop,
         };
 
-        // 3. Closed-world vtable index + interprocedural call-effect summary (only needed when at
-        //    least one cell is active).
+        // 3. Closed-world vtable + fn-ptr indices and interprocedural call-effect summary (only
+        //    needed when at least one cell is active).
         let has_custom_panic_hook = reach_cx.program_has_custom_panic_hook(&reachable);
         let has_unwinding_panic =
             !active_cell.is_empty() && reach_cx.program_has_unwinding_panic(has_custom_panic_hook);
-        let (vtable_idx, effects) = if active_cell.is_empty() {
-            (CellVtableIndex::default(), CallEffects::default())
+        let (vtable_idx, fn_ptr_idx, effects) = if active_cell.is_empty() {
+            (
+                CellVtableIndex::default(),
+                CellFnPtrIndex::default(),
+                CallEffects::default(),
+            )
         } else {
             let vtable_idx = reach_cx.build_vtable_index(&reachable);
+            let fn_ptr_idx = reach_cx.build_fn_ptr_index(&reachable, has_custom_panic_hook);
             let effects = reach_cx.compute_call_effects(
                 &reachable,
                 default_allocator,
                 &vtable_idx,
+                &fn_ptr_idx,
                 has_custom_panic_hook,
                 has_unwinding_panic,
             );
-            (vtable_idx, effects)
+            (vtable_idx, fn_ptr_idx, effects)
         };
 
         // 4. Collect the set of reachable items whose SSA body will be audited in this iteration
@@ -2337,6 +2356,8 @@ pub(crate) fn plan_and_commit<F: Borrow<Func>>(
             table,
             reachable: &reachable,
             audited_ssa_fns: &audited_ssa_fns,
+            active_rcfree: &active_rcfree,
+            committed_native_types: &outcome.committed_native_types,
             committed_map_bodies: &outcome.bodies,
             committed_map_proofs: &outcome.committed_map_proofs,
             heap: cx.heap,
@@ -2347,6 +2368,7 @@ pub(crate) fn plan_and_commit<F: Borrow<Func>>(
             rc_counted_drop_is_noop: &rc_counted_drop_is_noop,
             effects: &effects,
             vtable_idx: &vtable_idx,
+            fn_ptr_idx: &fn_ptr_idx,
             explain: crate::env::knob_enabled(crate::env::EnvKnob::ExplainRepr),
         };
         let disq = audit_reachable_iteration(&audit_cx, funcs, outcome);

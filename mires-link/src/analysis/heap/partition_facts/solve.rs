@@ -44,9 +44,10 @@ use crate::analysis::heap::containers::{
     VtableDropDeps,
 };
 use crate::analysis::heap::native_rc::{
-    close_disqualified_rcs_from_entries, close_native_rc_plan_from_entries, native_rc_env_enabled,
-    std_op_needs_rc_raw_map, std_op_observes_rc_count, NativeRcAuditAcc, NativeRcPlan,
-    RcFamilyEntry,
+    close_disqualified_rcs_from_entries, close_intrusive_native_rc_from_entries,
+    close_native_rc_plan_from_entries, native_rc_env_enabled, std_op_disqualifies_intrusive_rc,
+    std_op_needs_rc_raw_map, std_op_observes_rc_count, std_op_produces_rc_raw_ptr,
+    NativeRcAuditAcc, NativeRcPlan, RcFamilyEntry,
 };
 use crate::analysis::heap::{
     debug_enabled, AddrFreeRefParams, HeapAnalysis, HeapPlan, HeapPlanExt, HeapPlanFlags,
@@ -603,17 +604,25 @@ fn finalize_partition_heap_solve(
     // Compute `rc_retype_reachable` strictly from genuine `retype_rc` hits BEFORE merging
     // per-type disqualified `NativeRc`/`NativeWeak` handles into `ext.rc_retyped` (their key
     // spaces are disjoint: handles vs `RcInner`/slice tails), matching monolithic `finalize_plan`.
-    let native_rc_plan = if next_native_rc {
-        solve_native_rc_plan_dense(
-            facts,
-            index,
-            &scratch.reachable_jir_list,
-            &scratch.fallback_items_list,
-            has_fallback_fn,
-        )
-    } else {
-        NativeRcPlan::conservative()
-    };
+    let (native_rc_plan, intrusive_native_rc_types, intrusive_native_rc_pointees) =
+        if next_native_rc {
+            solve_native_rc_plan_and_intrusive_dense(
+                facts,
+                index,
+                &scratch.reachable_jir_list,
+                &scratch.fallback_items_list,
+                &native_rc_disqualified,
+                fat_str,
+                has_fallback_fn,
+                byte_views.raw_byte_derefs(),
+            )
+        } else {
+            (
+                NativeRcPlan::conservative(),
+                BTreeSet::new(),
+                BTreeSet::new(),
+            )
+        };
     let rc_retype_reachable = reach.has(HeapReachFlags::RC_RETYPE_REACHABLE) || has_fallback_fn;
     if next_native_rc {
         rc_retyped.merge(native_rc_disqualified);
@@ -696,6 +705,8 @@ fn finalize_partition_heap_solve(
         vec_internally_accessed,
         rc_retyped,
         native_rc_plan,
+        intrusive_native_rc_types,
+        intrusive_native_rc_pointees,
         noop_drop_dyn_principals,
         noop_drop_dyn_tys,
         isolated_raw_alloc_needs_byte_slice_ref,
@@ -735,6 +746,8 @@ struct FinalHeapPlanParts {
     vec_internally_accessed: TrackedSet<TypeId>,
     rc_retyped: TrackedSet<TypeId>,
     native_rc_plan: NativeRcPlan,
+    intrusive_native_rc_types: BTreeSet<TypeId>,
+    intrusive_native_rc_pointees: BTreeSet<TypeId>,
     noop_drop_dyn_principals: BTreeSet<DefinitionId>,
     noop_drop_dyn_tys: BTreeSet<TypeId>,
     isolated_raw_alloc_needs_byte_slice_ref: bool,
@@ -806,6 +819,8 @@ fn build_final_heap_plan(parts: FinalHeapPlanParts) -> HeapPlan {
         isolated_raw_alloc_needs_byte_slice_ref: parts.isolated_raw_alloc_needs_byte_slice_ref,
         ptr_world: Some(parts.ptr_world),
         native_rc: parts.native_rc_plan,
+        intrusive_native_rc_types: parts.intrusive_native_rc_types,
+        intrusive_native_rc_pointees: parts.intrusive_native_rc_pointees,
         noop_drop_dyn_principals: parts.noop_drop_dyn_principals,
         noop_drop_dyn_tys: parts.noop_drop_dyn_tys,
     });
@@ -1137,17 +1152,39 @@ fn merge_part_native_rc_plan_audit(acc: &mut NativeRcAuditAcc, audit: &super::Pa
     }
     acc.count_observed_pointees
         .extend(audit.count_obs_pointees.iter().copied());
+    acc.intrusive_disq_all |= audit.intrusive_disq_all;
+    acc.intrusive_disq_handles
+        .extend(audit.intrusive_disq_handles.iter().copied());
+    acc.intrusive_disq_pointees
+        .extend(audit.intrusive_disq_pointees.iter().copied());
+    acc.intrusive_raw_ptr_pointees
+        .extend(audit.intrusive_raw_ptr_pointees.iter().copied());
+    acc.whole_struct_mutated_pointees
+        .extend(audit.whole_struct_mutated_pointees.iter().copied());
+    acc.non_zst_raw_ptr_cast_pointees
+        .extend(audit.non_zst_raw_ptr_cast_pointees.iter().copied());
 }
 
-fn solve_native_rc_plan_dense(
+#[expect(
+    clippy::too_many_arguments,
+    reason = "dense NativeRc plan and intrusive solver consumes reachability lists, disqualified set, and mode flags"
+)]
+fn solve_native_rc_plan_and_intrusive_dense(
     facts: &[&PartitionHeapFacts],
     index: &DenseHeapIndex<'_>,
     reachable_jir_list: &[u32],
     fallback_items_list: &[u32],
+    disqualified_rcs: &TrackedSet<TypeId>,
+    fat_str: bool,
     has_fallback_fn: bool,
-) -> NativeRcPlan {
+    raw_byte_derefs: bool,
+) -> (NativeRcPlan, BTreeSet<TypeId>, BTreeSet<TypeId>) {
     if has_fallback_fn {
-        return NativeRcPlan::conservative();
+        return (
+            NativeRcPlan::conservative(),
+            BTreeSet::new(),
+            BTreeSet::new(),
+        );
     }
     let mut acc = NativeRcAuditAcc::default();
     let mut active_tables: BTreeSet<(u32, u32)> = BTreeSet::new();
@@ -1159,7 +1196,11 @@ fn solve_native_rc_plan_dense(
             active_tables.insert((item.part_idx, tbl_idx));
         }
         if item.fact.has_flag(FLAG_FB_SATURATE_NATIVE_RC) {
-            return NativeRcPlan::conservative();
+            return (
+                NativeRcPlan::conservative(),
+                BTreeSet::new(),
+                BTreeSet::new(),
+            );
         }
         if let Some(audit) = part.native_rc_audit.get(&item.local_idx) {
             merge_part_native_rc_plan_audit(&mut acc, audit);
@@ -1175,79 +1216,129 @@ fn solve_native_rc_plan_dense(
         if let Some(audit) = part.native_rc_audit.get(&item.local_idx) {
             merge_part_native_rc_plan_audit(&mut acc, audit);
         }
-        // Catch cross-partition direct or address-taken references to `NativeRc*`/`NativeWeak*`
-        // hook items recorded in `bv_direct_refs` (reachable blocks only).
-        let str_map = &index.part_str_maps[item.part_idx as usize];
-        for &r_str in &item.fact.bv_direct_refs {
-            let target = str_map[r_str as usize] & TARGET_IDX_MASK;
-            if target == TARGET_NONE {
-                continue;
-            }
-            let t_item = &index.items[target as usize];
-            let Some(op) = t_item.fact.std_op else {
-                continue;
-            };
-            let needs_raw = std_op_needs_rc_raw_map(op);
-            let obs_count = std_op_observes_rc_count(op);
-            if !needs_raw && !obs_count {
-                continue;
-            }
-            if let Some(hook) = facts[t_item.part_idx as usize]
-                .item_rc_hooks
-                .get(&t_item.local_idx)
-            {
-                match hook.target {
-                    PartRcHookTarget::Handle(h) => {
-                        if needs_raw {
-                            if hook.is_dyn_pointee {
-                                acc.raw_map_handles.mark_all();
-                            } else {
-                                acc.raw_map_handles.insert(h);
-                            }
-                        }
-                        if obs_count {
-                            acc.count_observed_handles.insert(h);
-                        }
-                    }
-                    PartRcHookTarget::Pointee {
-                        pointee_ty,
-                        peeled_pointee_ty,
-                        ..
-                    } => {
-                        if needs_raw {
-                            if hook.is_dyn_pointee {
-                                acc.raw_map_handles.mark_all();
-                            } else {
-                                acc.raw_map_pointees.insert(pointee_ty);
-                                acc.raw_map_pointees.insert(peeled_pointee_ty);
-                            }
-                        }
-                        if obs_count {
-                            acc.count_observed_pointees.insert(pointee_ty);
-                            acc.count_observed_pointees.insert(peeled_pointee_ty);
-                        }
-                    }
-                }
-            } else if op.is_native_rc_or_weak() {
-                if needs_raw {
-                    acc.raw_map_handles.mark_all();
-                }
-                if obs_count {
-                    acc.count_observed_handles.mark_all();
-                }
-            }
-        }
     }
 
-    let entries = active_tables
+    let entries: Vec<RcFamilyEntry> = active_tables
         .into_iter()
         .flat_map(|(part_idx, tbl_idx)| {
             facts[part_idx as usize].rc_tables[tbl_idx as usize]
                 .iter()
                 .copied()
         })
-        .collect::<Vec<RcFamilyEntry>>();
-    close_native_rc_plan_from_entries(&acc, entries, has_fallback_fn)
+        .collect();
+    let mut entry_by_handle: BTreeMap<TypeId, RcFamilyEntry> = BTreeMap::new();
+    for &entry in &entries {
+        entry_by_handle.insert(entry.handle_ty, entry);
+    }
+
+    // Catch cross-partition direct or address-taken references to `NativeRc*`/`NativeWeak*`
+    // hook items recorded in `bv_direct_refs` (reachable JIR blocks) or `item_refs` (fallback
+    // statics/vtables).
+    let mut record_ref_hook = |part_idx: u32, r_str: u32| {
+        let str_map = &index.part_str_maps[part_idx as usize];
+        let target = str_map[r_str as usize] & TARGET_IDX_MASK;
+        if target == TARGET_NONE {
+            return;
+        }
+        let t_item = &index.items[target as usize];
+        let Some(op) = t_item.fact.std_op else {
+            return;
+        };
+        let needs_raw = std_op_needs_rc_raw_map(op);
+        let obs_count = std_op_observes_rc_count(op);
+        let disq_intrusive = std_op_disqualifies_intrusive_rc(op);
+        let prod_raw = std_op_produces_rc_raw_ptr(op);
+        if !needs_raw && !obs_count && !disq_intrusive && !prod_raw {
+            return;
+        }
+        if let Some(hook) = facts[t_item.part_idx as usize]
+            .item_rc_hooks
+            .get(&t_item.local_idx)
+        {
+            match hook.target {
+                PartRcHookTarget::Handle(h) => {
+                    if needs_raw {
+                        if hook.is_dyn_pointee {
+                            acc.raw_map_handles.mark_all();
+                        } else {
+                            acc.raw_map_handles.insert(h);
+                        }
+                    }
+                    if obs_count {
+                        acc.count_observed_handles.insert(h);
+                    }
+                    if disq_intrusive {
+                        acc.intrusive_disq_handles.insert(h);
+                    }
+                    if prod_raw {
+                        if let Some(e) = entry_by_handle.get(&h) {
+                            acc.intrusive_raw_ptr_pointees.insert(e.peeled_pointee_ty);
+                        } else {
+                            acc.intrusive_disq_handles.insert(h);
+                        }
+                    }
+                }
+                PartRcHookTarget::Pointee {
+                    pointee_ty,
+                    peeled_pointee_ty,
+                    ..
+                } => {
+                    if needs_raw {
+                        if hook.is_dyn_pointee {
+                            acc.raw_map_handles.mark_all();
+                        } else {
+                            acc.raw_map_pointees.insert(pointee_ty);
+                            acc.raw_map_pointees.insert(peeled_pointee_ty);
+                        }
+                    }
+                    if obs_count {
+                        acc.count_observed_pointees.insert(pointee_ty);
+                        acc.count_observed_pointees.insert(peeled_pointee_ty);
+                    }
+                    if disq_intrusive {
+                        acc.intrusive_disq_pointees.insert(peeled_pointee_ty);
+                    }
+                    if prod_raw {
+                        acc.intrusive_raw_ptr_pointees.insert(peeled_pointee_ty);
+                    }
+                }
+            }
+        } else if op.is_native_rc_or_weak() {
+            if needs_raw {
+                acc.raw_map_handles.mark_all();
+            }
+            if obs_count {
+                acc.count_observed_handles.mark_all();
+            }
+            if disq_intrusive || prod_raw {
+                acc.intrusive_disq_all = true;
+            }
+        }
+    };
+
+    for &idx in reachable_jir_list {
+        let item = &index.items[idx as usize];
+        for &r_str in &item.fact.bv_direct_refs {
+            record_ref_hook(item.part_idx, r_str);
+        }
+    }
+    for &idx in fallback_items_list {
+        let item = &index.items[idx as usize];
+        for &r_str in &item.fact.item_refs {
+            record_ref_hook(item.part_idx, r_str);
+        }
+    }
+
+    let plan = close_native_rc_plan_from_entries(&acc, entries.iter().copied(), has_fallback_fn);
+    let (intrusive_handles, intrusive_pointees) = close_intrusive_native_rc_from_entries(
+        &acc,
+        &entries,
+        disqualified_rcs,
+        &plan,
+        fat_str,
+        has_fallback_fn || raw_byte_derefs,
+    );
+    (plan, intrusive_handles, intrusive_pointees)
 }
 
 #[cfg(test)]
@@ -1276,13 +1367,17 @@ pub(super) fn solve_native_rc_plan_from_partition_facts(
         &empty_set,
         &mut scratch,
     );
-    solve_native_rc_plan_dense(
+    solve_native_rc_plan_and_intrusive_dense(
         facts,
         &index,
         &scratch.reachable_jir_list,
         &scratch.fallback_items_list,
+        &TrackedSet::empty(),
+        fat_str,
         reach.has(HeapReachFlags::HAS_FALLBACK_FN),
+        false,
     )
+    .0
 }
 
 #[derive(Default)]

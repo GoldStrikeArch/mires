@@ -1215,11 +1215,18 @@ impl<'a> JsCx<'a> {
             return fallback_args(raw);
         }
         let identity_free = if let Some(seeds) = seed_vals {
-            !seeds.is_empty() && self.array_ref_values_identity_free(seeds)
-        } else if let Some(inferred) = self.infer_raw_array_ref_seeds(pointee, &raw) {
+            !seeds.is_empty()
+                && (self.array_ref_values_identity_free(seeds)
+                    || self.local_array_ref_values_are_identity_free(seeds))
+        } else if let Some(inferred) = self
+            .infer_raw_array_ref_seeds(pointee, &raw)
+            .or_else(|| self.infer_wrapped_raw_array_ref_seeds(pointee, &raw))
+        {
             self.array_ref_values_identity_free(&inferred)
+                || self.local_array_ref_values_are_identity_free(&inferred)
         } else {
             self.all_array_refs_identity_free(pointee)
+                || self.all_local_array_refs_are_identity_free(pointee)
         };
         if !identity_free {
             return fallback_args(raw);
@@ -1389,6 +1396,346 @@ impl<'a> JsCx<'a> {
         );
         let fb = fallback_args(p);
         sequenced(p_setup, jsast::cond(cond, sub, fb))
+    }
+
+    /// Infers the raw-array-ref SSA seed(s) for expression-fused wrapper shapes around a single
+    /// slice/pointer local (`__rt.pod_window_slot(T[, w])`, `__rt.unwindow(T[, w])`,
+    /// `__rt.unref(T)`, `__rt.box(T)`, or `{ $b: w.$b, $o: w.$o, $w: N }`), isolating clean local
+    /// array references from unrelated escaping `&[E; N]` references of the same type elsewhere
+    /// in the function.
+    fn infer_wrapped_raw_array_ref_seeds(
+        &mut self,
+        arr_ty: TypeId,
+        raw: &Expr,
+    ) -> Option<Vec<ValueId>> {
+        use mires_jir_ssa::repr::{OpKind, Root};
+        use mires_object::jir::semantic::CastKind;
+
+        let (_, tail) = super::super::peel_seq(raw.clone());
+        let src_ident = match &tail {
+            Expr::Call(callee, args)
+                if matches!(
+                    super::super::super::match_shim_member(callee),
+                    Some(
+                        ShimHelper::PodWindowSlot
+                            | ShimHelper::Unwindow
+                            | ShimHelper::Unref
+                            | ShimHelper::Box
+                    )
+                ) =>
+            {
+                match args.first().and_then(|a| a.as_value()) {
+                    Some(Expr::Ident(name)) => Some(name.as_str()),
+                    _ => None,
+                }
+            }
+            Expr::Object(entries) => {
+                let mut buf_base: Option<&str> = None;
+                let mut off_base: Option<&str> = None;
+                let mut has_w = false;
+                for (k, v) in entries {
+                    if k == ptr::BUF {
+                        if let Expr::Member(obj, p) = v {
+                            if p == ptr::BUF {
+                                if let Expr::Ident(id) = obj.as_ref() {
+                                    buf_base = Some(id.as_str());
+                                }
+                            }
+                        }
+                    } else if k == ptr::OFF {
+                        if let Expr::Member(obj, p) = v {
+                            if p == ptr::OFF {
+                                if let Expr::Ident(id) = obj.as_ref() {
+                                    off_base = Some(id.as_str());
+                                }
+                            }
+                        }
+                    } else if k == ptr::WINDOW {
+                        has_w = true;
+                    }
+                }
+                match (buf_base, off_base, has_w) {
+                    (Some(b), Some(o), true) if b == o => Some(b),
+                    _ => None,
+                }
+            }
+            _ => None,
+        }?;
+
+        let src_val = self.unique_ssa_ident_value(src_ident)?;
+        let target_arr = self.table.peeled(arr_ty);
+        let env = &self.env;
+        let idx = self.state.ptr_use_index(env.func, env.table, env.interns);
+        let seeds = idx.raw_array_refs.get(&target_arr)?;
+        let peels_to = |mut cur: ValueId| -> bool {
+            for _ in 0..8 {
+                if cur == src_val {
+                    return true;
+                }
+                let Some(op) = env.def_of(cur) else {
+                    break;
+                };
+                match &op.kind {
+                    OpKind::Copy(u) | OpKind::Move(u) => cur = *u,
+                    OpKind::Cast {
+                        kind:
+                            CastKind::PointerCoercion
+                            | CastKind::PtrToPtr
+                            | CastKind::Transmute
+                            | CastKind::Subtype,
+                        v,
+                        ..
+                    } => cur = *v,
+                    OpKind::RawView {
+                        root: Root::Value(v),
+                        ..
+                    }
+                    | OpKind::BorrowView {
+                        root: Root::Value(v),
+                        ..
+                    } => cur = *v,
+                    _ => break,
+                }
+            }
+            cur == src_val
+        };
+        let matched: Vec<ValueId> = seeds
+            .iter()
+            .copied()
+            .filter(|&seed| {
+                env.def_of(seed).is_some_and(|op| match &op.kind {
+                    OpKind::BorrowView {
+                        root: Root::Value(v),
+                        ..
+                    } => peels_to(*v),
+                    OpKind::Cast { v, .. } => peels_to(*v),
+                    OpKind::Intrinsic { args, .. } => args.first().copied().is_some_and(peels_to),
+                    _ => false,
+                })
+            })
+            .collect();
+        (!matched.is_empty()).then_some(matched)
+    }
+
+    /// Fallback for `raw_array_to_ref_for` when neither `seed_vals` nor `raw` pinpoints a single
+    /// seed: checks all raw-array-ref seeds of `pointee` in `self.func` with the local read-only
+    /// identity-freedom verifier.
+    fn all_local_array_refs_are_identity_free(&mut self, arr_ty: TypeId) -> bool {
+        let target_arr = self.table.peeled(arr_ty);
+        let seeds: Vec<ValueId> = {
+            let env = &self.env;
+            let idx = self.state.ptr_use_index(env.func, env.table, env.interns);
+            let Some(seeds) = idx.raw_array_refs.get(&target_arr) else {
+                return false;
+            };
+            seeds.clone()
+        };
+        self.local_array_ref_values_are_identity_free(&seeds)
+    }
+
+    /// Fast, strictly fail-closed single-function identity-freedom verifier for immutable
+    /// `&[E; N]` array references whose elements are only read locally (even when `E` is a
+    /// non-scalar enum/struct containing `&str` or `Rc<T>`, where dereferencing `&E` produces an
+    /// element value rather than exposing the outer array's object identity).
+    ///
+    /// Rejects any mutable array reference, `Call`/`Invoke` (except `NativeRcDeref` on an
+    /// element-derived `&Rc<T>`), `Return`, `StoreThrough`, `SetField`, `CellStore`, `Aggregate`,
+    /// `RawView`, mutable `BorrowView`, pointer comparison, raw-pointer `Cast`, or worklist
+    /// overflow.
+    fn local_array_ref_values_are_identity_free(&mut self, seeds: &[ValueId]) -> bool {
+        use super::super::use_index::PtrUseSite;
+        use mires_jir_ssa::repr::{OpKind, Proj, Root};
+        use mires_object::jir::semantic::{
+            CallSemantic, CastKind, DropGlue, StandardOperation, UnaryOp,
+        };
+
+        #[derive(Clone, Copy, Eq, Ord, PartialEq, PartialOrd)]
+        enum LocalRefKind {
+            ArrayRef,
+            ElemRef,
+        }
+
+        const MAX_WORKLIST_STEPS: usize = 256;
+
+        if seeds.is_empty() {
+            return false;
+        }
+        let env = &self.env;
+        let func = env.func;
+        let table = env.table;
+        let interns = env.interns;
+        for &seed in seeds {
+            let Some(TypeKind::Reference { mutable: false, .. }) =
+                value::kind(table, table.peeled(func.values[seed].ty))
+            else {
+                return false;
+            };
+        }
+
+        let idx = self.state.ptr_use_index(func, table, interns);
+        let mut seen: BTreeSet<(ValueId, LocalRefKind)> = BTreeSet::new();
+        let mut queue: Vec<(ValueId, LocalRefKind)> = seeds
+            .iter()
+            .copied()
+            .map(|s| (s, LocalRefKind::ArrayRef))
+            .collect();
+        let mut steps = 0usize;
+
+        while let Some((v, kind)) = queue.pop() {
+            if !seen.insert((v, kind)) {
+                continue;
+            }
+            steps += 1;
+            if steps > MAX_WORKLIST_STEPS {
+                return false;
+            }
+            for site in idx.uses_of(func, v) {
+                match site {
+                    PtrUseSite::Escape => return false,
+                    PtrUseSite::EdgeArg(param) => queue.push((param, kind)),
+                    PtrUseSite::Op(op) => match &op.kind {
+                        OpKind::Copy(s) | OpKind::Move(s) if *s == v => {
+                            let Some(r) = op.result else { return false };
+                            queue.push((r, kind));
+                        }
+                        OpKind::Cast {
+                            kind: CastKind::Subtype,
+                            v: s,
+                            ..
+                        } if *s == v => {
+                            let Some(r) = op.result else { return false };
+                            queue.push((r, kind));
+                        }
+                        OpKind::Drop {
+                            glue: DropGlue::None,
+                            ..
+                        } => {}
+                        _ => match kind {
+                            LocalRefKind::ArrayRef => match &op.kind {
+                                OpKind::Cast {
+                                    kind: CastKind::PointerCoercion,
+                                    v: s,
+                                    to,
+                                    ..
+                                } if *s == v
+                                    && matches!(
+                                        value::kind(table, table.peeled(*to)),
+                                        Some(TypeKind::Reference { mutable: false, .. })
+                                    ) =>
+                                {
+                                    let Some(r) = op.result else { return false };
+                                    queue.push((r, LocalRefKind::ArrayRef));
+                                }
+                                OpKind::SliceView { ptr, len }
+                                    if *ptr == v
+                                        && *len != v
+                                        && op.result.is_some_and(|r| {
+                                            matches!(
+                                                value::kind(table, table.peeled(func.values[r].ty)),
+                                                Some(TypeKind::Reference { mutable: false, .. })
+                                            )
+                                        }) =>
+                                {
+                                    let Some(r) = op.result else { return false };
+                                    queue.push((r, LocalRefKind::ArrayRef));
+                                }
+                                OpKind::Unary {
+                                    op: UnaryOp::PtrMetadata,
+                                    ..
+                                } => {}
+                                OpKind::Intrinsic { name, .. }
+                                    if interns.str(*name) == Some("ptr_metadata") => {}
+                                OpKind::Intrinsic { name, args, .. }
+                                    if interns.str(*name) == Some("slice_get_unchecked")
+                                        && args.len() == 2
+                                        && args[0] == v
+                                        && args[1] != v =>
+                                {
+                                    let Some(res) = op.result else { return false };
+                                    queue.push((res, LocalRefKind::ElemRef));
+                                }
+                                OpKind::BorrowView {
+                                    root: Root::Value(r),
+                                    path,
+                                    mutable: false,
+                                } if *r == v
+                                    && !path
+                                        .iter()
+                                        .any(|p| matches!(p, Proj::Index(iv) if *iv == v)) =>
+                                {
+                                    let Some(res) = op.result else { return false };
+                                    if matches!(
+                                        path.as_slice(),
+                                        [Proj::Deref] | [Proj::Deref, Proj::Subslice { .. }]
+                                    ) {
+                                        queue.push((res, LocalRefKind::ArrayRef));
+                                    } else if matches!(path.first(), Some(Proj::Deref))
+                                        && matches!(
+                                            path.get(1),
+                                            Some(Proj::Index(_) | Proj::ConstantIndex { .. })
+                                        )
+                                        && path[2..].iter().all(|p| {
+                                            matches!(
+                                                p,
+                                                Proj::Field { .. }
+                                                    | Proj::Downcast { .. }
+                                                    | Proj::Index(_)
+                                                    | Proj::ConstantIndex { .. }
+                                            )
+                                        })
+                                    {
+                                        queue.push((res, LocalRefKind::ElemRef));
+                                    } else {
+                                        return false;
+                                    }
+                                }
+                                _ => return false,
+                            },
+                            LocalRefKind::ElemRef => match &op.kind {
+                                OpKind::BorrowView {
+                                    root: Root::Value(r),
+                                    path,
+                                    mutable: false,
+                                } if *r == v
+                                    && !path
+                                        .iter()
+                                        .any(|p| matches!(p, Proj::Index(iv) if *iv == v))
+                                    && path.iter().all(|p| {
+                                        matches!(
+                                            p,
+                                            Proj::Deref
+                                                | Proj::Field { .. }
+                                                | Proj::Downcast { .. }
+                                                | Proj::Index(_)
+                                                | Proj::ConstantIndex { .. }
+                                        )
+                                    }) =>
+                                {
+                                    let Some(res) = op.result else { return false };
+                                    queue.push((res, LocalRefKind::ElemRef));
+                                }
+                                OpKind::Deref(p) if *p == v => {}
+                                OpKind::Discriminant(base) if *base == v => {}
+                                OpKind::Intrinsic { name, args, .. }
+                                    if interns.str(*name) == Some("discriminant_value")
+                                        && args.as_slice() == [v] => {}
+                                OpKind::Call {
+                                    semantic:
+                                        CallSemantic::Standard(
+                                            StandardOperation::NativeRcDeref
+                                            | StandardOperation::RcDeref,
+                                        ),
+                                    args,
+                                    ..
+                                } if args.as_slice() == [v] => {}
+                                _ => return false,
+                            },
+                        },
+                    },
+                }
+            }
+        }
+        true
     }
 
     /// Identity-free, non-byte-view fast path for plain JS `Array` `[E; N]` references (where `E`
@@ -2603,18 +2950,22 @@ mod tests {
     use super::*;
     use crate::lower::plan::Plan;
     use mires_jir_ssa::repr::{
-        Func, Op, OpKind, Proj, RBlock, RBlockId, RTerm, Root, ValueDef, ValueId,
+        Func, Op, OpKind, Proj, RBlock, RBlockId, RCallee, RTerm, Root, ValueDef, ValueId,
     };
     use mires_object::index_vec::IndexVec;
     use mires_object::item::JsName;
     use mires_object::jir::interns::Interns;
     use mires_object::jir::origin::OriginId;
-    use mires_object::jir::semantic::{AbiSignature, DefinitionId, ItemId, Signature};
+    use mires_object::jir::semantic::{
+        AbiSignature, CallSemantic, CastKind, DefinitionId, ItemId, Signature,
+    };
     use mires_object::jir::summary::ItemSummary;
     use mires_object::jir::types::{
-        AdtKind, FieldDescriptor, FieldKey, IntWidth, JsFacts, LayoutFacts, NominalAbi,
-        PinnedBoundary, StructMeta, TypeDescriptor, TypeKind,
+        AdtKind, EnumMeta, EnumTagLayout, FieldDescriptor, FieldKey, IntWidth, JsFacts,
+        LayoutFacts, NominalAbi, PinnedBoundary, StructMeta, TypeDescriptor, TypeKind,
+        VariantDescriptor,
     };
+    use mires_object::jir::CallerLocation;
     use mires_object::opts::Opts;
     use std::num::NonZeroU64;
 
@@ -2932,6 +3283,558 @@ mod tests {
             jsast::expr_to_string(&bv_expr),
             "__rt.array_ref(q, 1, 12)",
             "raw_byte_derefs active MUST fail closed to __rt.array_ref"
+        );
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "verifies local non-escaping read-only plain-Array fast path on non-scalar enum elements (use_memo shape) and fail-closed negatives"
+    )]
+    fn raw_array_to_ref_local_readonly_elides_for_non_scalar_elem_and_fails_closed() {
+        let mut interns = Interns::default();
+        let t_unit = TypeId(1);
+        let t_i32 = TypeId(2);
+        let t_usize = TypeId(3);
+        let t_str = TypeId(4);
+        let t_ref_str = TypeId(5);
+        let t_dep = TypeId(6);
+        let t_ref_dep = TypeId(7);
+        let t_mut_dep = TypeId(8);
+        let t_arr1 = TypeId(9);
+        let t_slice_dep = TypeId(10);
+        let t_ref_slice_dep = TypeId(11);
+        let t_raw_arr1 = TypeId(12);
+        let t_ref_arr1 = TypeId(13);
+        let t_mut_arr1 = TypeId(14);
+        let t_raw_dep = TypeId(15);
+
+        let s_dep = interns.intern_str("Dep");
+        let s_int = interns.intern_str("Int");
+        let s_txt = interns.intern_str("Txt");
+        let s_sink = interns.intern_str("opaque_sink");
+        let s_sgu = interns.intern_str("slice_get_unchecked");
+
+        let mk_plain = |id: TypeId, kind: TypeKind, size: u64| TypeDescriptor {
+            id,
+            name: None,
+            kind,
+            layout: LayoutFacts::sized(size, NonZeroU64::new(size.max(1)).unwrap()),
+            js: JsFacts::plain(id),
+        };
+        interns.intern_type(mk_plain(t_unit, TypeKind::Tuple(Vec::new()), 0));
+        interns.intern_type(mk_plain(
+            t_i32,
+            TypeKind::Integer {
+                signed: true,
+                width: IntWidth::W32,
+            },
+            4,
+        ));
+        interns.intern_type(mk_plain(
+            t_usize,
+            TypeKind::Integer {
+                signed: false,
+                width: IntWidth::W32,
+            },
+            4,
+        ));
+        interns.intern_type(TypeDescriptor {
+            id: t_str,
+            name: None,
+            kind: TypeKind::Str,
+            layout: LayoutFacts::unsized_layout(0, NonZeroU64::new(1).unwrap()),
+            js: JsFacts::plain(t_str),
+        });
+        interns.intern_type(mk_plain(
+            t_ref_str,
+            TypeKind::Reference {
+                mutable: false,
+                pointee: t_str,
+            },
+            8,
+        ));
+        // `Dep = Int(i32) | Txt(&str)`: non-scalar indirect enum containing `&str` (so
+        // `is_pure_value_ty` is `false` — exercises our local read-only verifier!).
+        interns.intern_type(TypeDescriptor {
+            id: t_dep,
+            name: Some(s_dep),
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 20,
+                },
+                args: Vec::new(),
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Enum {
+                    variants: IndexVec::from(vec![
+                        VariantDescriptor {
+                            name: s_int,
+                            logical_discr: 0,
+                            fields: IndexVec::from(vec![FieldDescriptor {
+                                key: FieldKey::Index(0),
+                                ty: t_i32,
+                                offset: 4,
+                            }]),
+                        },
+                        VariantDescriptor {
+                            name: s_txt,
+                            logical_discr: 1,
+                            fields: IndexVec::from(vec![FieldDescriptor {
+                                key: FieldKey::Index(0),
+                                ty: t_ref_str,
+                                offset: 4,
+                            }]),
+                        },
+                    ]),
+                    tag_layout: EnumTagLayout::Direct(IntWidth::W8),
+                    result_ok_variant: None,
+                    tag_key: None,
+                    meta: EnumMeta::default(),
+                },
+            },
+            layout: LayoutFacts::sized(12, NonZeroU64::new(4).unwrap()),
+            js: JsFacts {
+                is_indirect: true,
+                ..JsFacts::plain(t_dep)
+            },
+        });
+        interns.intern_type(mk_plain(
+            t_ref_dep,
+            TypeKind::Reference {
+                mutable: false,
+                pointee: t_dep,
+            },
+            4,
+        ));
+        interns.intern_type(mk_plain(
+            t_mut_dep,
+            TypeKind::Reference {
+                mutable: true,
+                pointee: t_dep,
+            },
+            4,
+        ));
+        interns.intern_type(TypeDescriptor {
+            id: t_arr1,
+            name: None,
+            kind: TypeKind::Array {
+                element: t_dep,
+                length: 1,
+            },
+            layout: LayoutFacts::sized(12, NonZeroU64::new(4).unwrap()),
+            js: JsFacts {
+                is_indirect: true,
+                ..JsFacts::plain(t_arr1)
+            },
+        });
+        interns.intern_type(TypeDescriptor {
+            id: t_slice_dep,
+            name: None,
+            kind: TypeKind::Slice(t_dep),
+            layout: LayoutFacts::unsized_layout(0, NonZeroU64::new(4).unwrap()),
+            js: JsFacts {
+                is_indirect: true,
+                ..JsFacts::plain(t_slice_dep)
+            },
+        });
+        interns.intern_type(mk_plain(
+            t_ref_slice_dep,
+            TypeKind::Reference {
+                mutable: false,
+                pointee: t_slice_dep,
+            },
+            8,
+        ));
+        interns.intern_type(mk_plain(
+            t_raw_arr1,
+            TypeKind::RawPointer {
+                mutable: false,
+                pointee: t_arr1,
+            },
+            4,
+        ));
+        interns.intern_type(mk_plain(
+            t_ref_arr1,
+            TypeKind::Reference {
+                mutable: false,
+                pointee: t_arr1,
+            },
+            4,
+        ));
+        interns.intern_type(mk_plain(
+            t_mut_arr1,
+            TypeKind::Reference {
+                mutable: true,
+                pointee: t_arr1,
+            },
+            4,
+        ));
+        interns.intern_type(mk_plain(
+            t_raw_dep,
+            TypeKind::RawPointer {
+                mutable: false,
+                pointee: t_dep,
+            },
+            4,
+        ));
+
+        let item = ItemId {
+            definition: DefinitionId {
+                crate_id: 1,
+                local_hash: 200,
+            },
+            instantiation: 1,
+        };
+        let sink_item = ItemId {
+            definition: DefinitionId {
+                crate_id: 1,
+                local_hash: 201,
+            },
+            instantiation: 1,
+        };
+        let vdef = |ty| ValueDef {
+            ty,
+            origin: OriginId(0),
+            carrier: mires_jir_ssa::repr::Carrier::Baseline,
+        };
+        let mk_op = |result: Option<u32>, kind: OpKind| Op {
+            result: result.map(ValueId),
+            kind,
+            origin: OriginId(0),
+        };
+        let table = interns.types.clone();
+        let plan = Plan::default();
+        let opts = Opts::default().with_optimized();
+        let summary = ItemSummary::synthetic_available(JsName::from("test_local_dep"), None);
+        let clean_plans = crate::lower::WholeProgramPlans {
+            byte_views: crate::analysis::byte_views::ByteViewPlan::DirectInline,
+            ..crate::lower::WholeProgramPlans::default()
+        };
+        let clean_cfg = crate::lower::js::TestLowerConfig {
+            plans: &clean_plans,
+            ..crate::lower::js::TestLowerConfig::default()
+        };
+
+        // 1. Positive: `v0: &[Dep]` -> `v1: *const [Dep; 1]` -> `v2: &[Dep; 1]` read locally via
+        //    `BorrowView([Deref, Index(idx)], mut: false)` + `Deref` -> `Field` (`&str`) passed
+        //    to a `Call` on the *loaded element value* (which `window.rs` rejects, while our local
+        //    read-only verifier proves `v2` itself never exposes array identity!).
+        let func_local_dep = Func {
+            item,
+            sig: Signature {
+                arguments: vec![t_ref_slice_dep, t_usize],
+                result: t_unit,
+                abi: AbiSignature::default(),
+            },
+            values: IndexVec::from(vec![
+                vdef(t_ref_slice_dep), // v0: T
+                vdef(t_usize),         // v1: idx
+                vdef(t_raw_arr1),      // v2: *const [Dep; 1]
+                vdef(t_ref_arr1),      // v3: &[Dep; 1] (seed!)
+                vdef(t_ref_dep),       // v4: &Dep (ElemRef)
+                vdef(t_dep),           // v5: Dep (loaded value)
+                vdef(t_ref_str),       // v6: &str (inside Dep::Txt)
+                vdef(t_unit),          // v7: ()
+            ]),
+            cells: IndexVec::new(),
+            blocks: IndexVec::from(vec![RBlock {
+                params: vec![ValueId(0), ValueId(1)],
+                plain_ops: vec![
+                    mk_op(
+                        Some(2),
+                        OpKind::Cast {
+                            kind: CastKind::PtrToPtr,
+                            v: ValueId(0),
+                            from: t_ref_slice_dep,
+                            to: t_raw_arr1,
+                        },
+                    ),
+                    mk_op(
+                        Some(3),
+                        OpKind::BorrowView {
+                            root: Root::Value(ValueId(2)),
+                            path: vec![Proj::Deref],
+                            mutable: false,
+                        },
+                    ),
+                    mk_op(
+                        Some(4),
+                        OpKind::BorrowView {
+                            root: Root::Value(ValueId(3)),
+                            path: vec![Proj::Deref, Proj::Index(ValueId(1))],
+                            mutable: false,
+                        },
+                    ),
+                    mk_op(Some(5), OpKind::Deref(ValueId(4))),
+                    mk_op(
+                        Some(6),
+                        OpKind::Field {
+                            base: ValueId(5),
+                            variant: Some(1),
+                            field: 0,
+                        },
+                    ),
+                    mk_op(
+                        Some(7),
+                        OpKind::Call {
+                            callee: RCallee::Direct {
+                                item: sink_item,
+                                link_name: s_sink,
+                            },
+                            args: vec![ValueId(6)],
+                            track_caller: CallerLocation::None,
+                            semantic: CallSemantic::Ordinary,
+                        },
+                    ),
+                ],
+                term: RTerm::Return(None),
+            }]),
+        };
+        let mut cx = JsCx::for_test(
+            &func_local_dep,
+            &plan,
+            &table,
+            &interns,
+            &opts,
+            &summary,
+            clean_cfg,
+        );
+        // Confirm `window.rs`'s existing check returns false on `v3`, proving our new local check
+        // is what fires here!
+        assert!(
+            !cx.array_ref_values_identity_free(&[ValueId(3)]),
+            "baseline array_ref_values_identity_free must reject Deref(Dep)->Field(&str)->Call"
+        );
+        let pws_expr = cx.raw_array_to_ref_for(
+            t_arr1,
+            t_dep,
+            1,
+            shim_call(ShimHelper::PodWindowSlot, vec![jsast::id("T")]),
+            Some(&[ValueId(3)]),
+        );
+        let pws_js = jsast::expr_to_string(&pws_expr);
+        assert!(
+            pws_js.contains("Array.isArray(T.$b) && T.$b.length === 1")
+                && pws_js.contains("? T.$b :"),
+            "local read-only &[Dep; 1] must fast-path T.$b for pod_window_slot:\n{pws_js}"
+        );
+
+        // 2. Positive: `Cast(&[Dep; 1] -> &[Dep])` + `slice_get_unchecked` + `Deref`
+        let func_sgu = Func {
+            item,
+            sig: Signature {
+                arguments: vec![t_ref_slice_dep, t_usize],
+                result: t_unit,
+                abi: AbiSignature::default(),
+            },
+            values: IndexVec::from(vec![
+                vdef(t_ref_slice_dep), // v0
+                vdef(t_usize),         // v1
+                vdef(t_raw_arr1),      // v2
+                vdef(t_ref_arr1),      // v3
+                vdef(t_ref_slice_dep), // v4: coerced &[Dep]
+                vdef(t_ref_dep),       // v5: slice_get_unchecked
+                vdef(t_dep),           // v6: Deref
+                vdef(t_unit),          // v7
+            ]),
+            cells: IndexVec::new(),
+            blocks: IndexVec::from(vec![RBlock {
+                params: vec![ValueId(0), ValueId(1)],
+                plain_ops: vec![
+                    mk_op(
+                        Some(2),
+                        OpKind::Cast {
+                            kind: CastKind::PtrToPtr,
+                            v: ValueId(0),
+                            from: t_ref_slice_dep,
+                            to: t_raw_arr1,
+                        },
+                    ),
+                    mk_op(
+                        Some(3),
+                        OpKind::BorrowView {
+                            root: Root::Value(ValueId(2)),
+                            path: vec![Proj::Deref],
+                            mutable: false,
+                        },
+                    ),
+                    mk_op(
+                        Some(4),
+                        OpKind::Cast {
+                            kind: CastKind::PointerCoercion,
+                            v: ValueId(3),
+                            from: t_ref_arr1,
+                            to: t_ref_slice_dep,
+                        },
+                    ),
+                    mk_op(
+                        Some(5),
+                        OpKind::Intrinsic {
+                            name: s_sgu,
+                            types: vec![t_dep],
+                            fallback: None,
+                            args: vec![ValueId(4), ValueId(1)],
+                            track_caller: CallerLocation::None,
+                        },
+                    ),
+                    mk_op(Some(6), OpKind::Deref(ValueId(5))),
+                ],
+                term: RTerm::Return(None),
+            }]),
+        };
+        let mut cx_sgu = JsCx::for_test(
+            &func_sgu, &plan, &table, &interns, &opts, &summary, clean_cfg,
+        );
+        let sgu_expr = cx_sgu.raw_array_to_ref_for(
+            t_arr1,
+            t_dep,
+            1,
+            ptr::window_slot(
+                ptr::slot_buf(jsast::id("w")),
+                ptr::slot_off(jsast::id("w")),
+                1,
+            ),
+            Some(&[ValueId(3)]),
+        );
+        let sgu_js = jsast::expr_to_string(&sgu_expr);
+        assert!(
+            sgu_js.contains("= w.$b")
+                && sgu_js.contains("= w.$o")
+                && sgu_js.contains("Array.isArray($t0) && $t0.length === 1")
+                && sgu_js.contains("? $t0 :"),
+            "slice_get_unchecked read-only &[Dep; 1] must fast-path w.$b via single-eval temps:\n{sgu_js}"
+        );
+
+        // 3. Negative: escaping `&Dep` element ref passed directly to `Call(sink, [&q[c]])`
+        //    MUST fail closed!
+        let mut func_elem_esc = func_local_dep.clone();
+        func_elem_esc.blocks[RBlockId(0)].plain_ops[5] = mk_op(
+            Some(7),
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: sink_item,
+                    link_name: s_sink,
+                },
+                args: vec![ValueId(4)],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Ordinary,
+            },
+        );
+        let mut cx_elem_esc = JsCx::for_test(
+            &func_elem_esc,
+            &plan,
+            &table,
+            &interns,
+            &opts,
+            &summary,
+            clean_cfg,
+        );
+        let elem_esc_expr = cx_elem_esc.raw_array_to_ref_for(
+            t_arr1,
+            t_dep,
+            1,
+            shim_call(ShimHelper::PodWindowSlot, vec![jsast::id("T")]),
+            Some(&[ValueId(3)]),
+        );
+        assert_eq!(
+            jsast::expr_to_string(&elem_esc_expr),
+            "__rt.array_ref(__rt.pod_window_slot(T), 1, 12)",
+            "escaping &Dep element reference passed to Call MUST fail closed"
+        );
+
+        // 4. Negative: mutable `BorrowView(q, [Deref, Index(idx)], mutable: true)` MUST fail closed!
+        let mut func_mut_elem = func_local_dep.clone();
+        func_mut_elem.values[ValueId(4)] = vdef(t_mut_dep);
+        func_mut_elem.blocks[RBlockId(0)].plain_ops[2] = mk_op(
+            Some(4),
+            OpKind::BorrowView {
+                root: Root::Value(ValueId(3)),
+                path: vec![Proj::Deref, Proj::Index(ValueId(1))],
+                mutable: true,
+            },
+        );
+        let mut cx_mut_elem = JsCx::for_test(
+            &func_mut_elem,
+            &plan,
+            &table,
+            &interns,
+            &opts,
+            &summary,
+            clean_cfg,
+        );
+        let mut_elem_expr = cx_mut_elem.raw_array_to_ref_for(
+            t_arr1,
+            t_dep,
+            1,
+            shim_call(ShimHelper::PodWindowSlot, vec![jsast::id("T")]),
+            Some(&[ValueId(3)]),
+        );
+        assert_eq!(
+            jsast::expr_to_string(&mut_elem_expr),
+            "__rt.array_ref(__rt.pod_window_slot(T), 1, 12)",
+            "mutable element BorrowView MUST fail closed"
+        );
+
+        // 5. Negative: `RawView(q, [Deref])` MUST fail closed!
+        let mut func_raw = func_local_dep.clone();
+        func_raw.values[ValueId(4)] = vdef(t_raw_dep);
+        func_raw.blocks[RBlockId(0)].plain_ops[2] = mk_op(
+            Some(4),
+            OpKind::RawView {
+                root: Root::Value(ValueId(3)),
+                path: vec![Proj::Deref, Proj::Index(ValueId(1))],
+                mutable: false,
+            },
+        );
+        let mut cx_raw = JsCx::for_test(
+            &func_raw, &plan, &table, &interns, &opts, &summary, clean_cfg,
+        );
+        let raw_expr = cx_raw.raw_array_to_ref_for(
+            t_arr1,
+            t_dep,
+            1,
+            shim_call(ShimHelper::PodWindowSlot, vec![jsast::id("T")]),
+            Some(&[ValueId(3)]),
+        );
+        assert_eq!(
+            jsast::expr_to_string(&raw_expr),
+            "__rt.array_ref(__rt.pod_window_slot(T), 1, 12)",
+            "RawView on &[Dep; 1] MUST fail closed"
+        );
+
+        // 6. Negative: mutable `&mut [Dep; 1]` seed MUST fail closed in local verifier!
+        let mut func_mut_seed = func_local_dep;
+        func_mut_seed.values[ValueId(3)] = vdef(t_mut_arr1);
+        func_mut_seed.blocks[RBlockId(0)].plain_ops[1] = mk_op(
+            Some(3),
+            OpKind::BorrowView {
+                root: Root::Value(ValueId(2)),
+                path: vec![Proj::Deref],
+                mutable: true,
+            },
+        );
+        let mut cx_mut_seed = JsCx::for_test(
+            &func_mut_seed,
+            &plan,
+            &table,
+            &interns,
+            &opts,
+            &summary,
+            clean_cfg,
+        );
+        let mut_seed_expr = cx_mut_seed.raw_array_to_ref_for(
+            t_arr1,
+            t_dep,
+            1,
+            shim_call(ShimHelper::PodWindowSlot, vec![jsast::id("T")]),
+            Some(&[ValueId(3)]),
+        );
+        assert_eq!(
+            jsast::expr_to_string(&mut_seed_expr),
+            "__rt.array_ref(__rt.pod_window_slot(T), 1, 12)",
+            "mutable &[Dep; 1] seed with Call on element must fail closed"
         );
     }
 }

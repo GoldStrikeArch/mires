@@ -218,17 +218,38 @@ fn collect_partition_rel_rc_tys(facts: &PartitionHeapFacts) -> BTreeSet<TypeId> 
     for entries in &facts.rc_tables {
         for e in entries {
             rel_rc_tys.insert(e.handle_ty);
+            rel_rc_tys.insert(e.peeled_pointee_ty);
         }
     }
     for hook in facts.item_rc_hooks.values() {
-        if let PartRcHookTarget::Handle(h) = hook.target {
-            rel_rc_tys.insert(h);
+        match hook.target {
+            PartRcHookTarget::Handle(h) => {
+                rel_rc_tys.insert(h);
+            }
+            PartRcHookTarget::Pointee {
+                pointee_ty,
+                peeled_pointee_ty,
+                ..
+            } => {
+                rel_rc_tys.insert(pointee_ty);
+                rel_rc_tys.insert(peeled_pointee_ty);
+            }
         }
     }
     for edges in facts.item_rc_call_edges.values() {
         for edge in edges {
-            if let PartRcHookTarget::Handle(h) = edge.target {
-                rel_rc_tys.insert(h);
+            match edge.target {
+                PartRcHookTarget::Handle(h) => {
+                    rel_rc_tys.insert(h);
+                }
+                PartRcHookTarget::Pointee {
+                    pointee_ty,
+                    peeled_pointee_ty,
+                    ..
+                } => {
+                    rel_rc_tys.insert(pointee_ty);
+                    rel_rc_tys.insert(peeled_pointee_ty);
+                }
             }
         }
     }
@@ -238,6 +259,8 @@ fn collect_partition_rel_rc_tys(facts: &PartitionHeapFacts) -> BTreeSet<TypeId> 
         rel_rc_tys.extend(audit.from_string_deps.iter().copied());
         rel_rc_tys.extend(audit.raw_map_handles.iter().copied());
         rel_rc_tys.extend(audit.count_obs_handles.iter().copied());
+        rel_rc_tys.extend(audit.intrusive_disq_handles.iter().copied());
+        rel_rc_tys.extend(audit.intrusive_disq_pointees.iter().copied());
     }
     rel_rc_tys
 }
@@ -619,6 +642,31 @@ pub(crate) fn hash_partition_heap_slice(
                 if ext.noop_drop_dyn_tys.contains(&ty) {
                     hasher.write(&[2]);
                     hasher.write(&ty.0.to_le_bytes());
+                }
+            }
+        }
+    }
+
+    // Section 17: Partition-referenced intrusive `NativeRc` handle and payload pointee sets.
+    hasher.write(&[17]);
+    if flags.has(HeapPlanFlags::NATIVE_RC) {
+        if let Some(ext) = ext.as_deref() {
+            if !ext.intrusive_native_rc_types.is_empty()
+                || !ext.intrusive_native_rc_pointees.is_empty()
+            {
+                let rel_rc_tys = collect_partition_rel_rc_tys(facts);
+                for &ty in &rel_rc_tys {
+                    if ext.intrusive_native_rc_types.contains(&ty) {
+                        hasher.write(&[1]);
+                        hasher.write(&ty.0.to_le_bytes());
+                    }
+                }
+                hasher.write(&[0]);
+                for &ty in &rel_rc_tys {
+                    if ext.intrusive_native_rc_pointees.contains(&ty) {
+                        hasher.write(&[2]);
+                        hasher.write(&ty.0.to_le_bytes());
+                    }
                 }
             }
         }

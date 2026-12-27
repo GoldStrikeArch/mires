@@ -195,6 +195,7 @@ impl JsCx<'_> {
         let [h_v, s_v, e_v, n_v] = args else {
             return Ok(None);
         };
+        let mut host_utf8_haystack = false;
         if self.is_host_utf16() {
             let Some(kind) = classify_host_bstr_find_char(self.func, self.interns, args, result)
             else {
@@ -286,9 +287,21 @@ impl JsCx<'_> {
                         return Ok(Some(Lowered::Value(prelude, expr)));
                     }
                 }
+                HostBstrFindCharKind::InternalUtf8Search => {
+                    // Convert the UTF-16 haystack to its exact UTF-8 byte-string via
+                    // `__rt.bstr_in` (fast identity on ASCII; exact UTF-8 on BMP/astral) so the
+                    // bounded search returns exact UTF-8 byte offsets for inlined `Split`/
+                    // `CharSearcher` loops without forcing the enclosing function into `Bytes`.
+                    host_utf8_haystack = true;
+                }
             }
         }
-        let h = self.expr_of(*h_v)?;
+        let raw_h = self.expr_of(*h_v)?;
+        let h = if host_utf8_haystack {
+            shim_call(ShimHelper::BstrIn, vec![raw_h])
+        } else {
+            raw_h
+        };
         let s = self.expr_of(*s_v)?;
         let e = self.expr_of(*e_v)?;
         let encoded_str = if matches!(

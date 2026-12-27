@@ -796,8 +796,9 @@ fn is_importable_independent_host_fn(
         return false;
     }
     let compact_host_wrapper = callee_thin.inline_hint().is_always()
-        || (callee_thin.as_fn().is_some_and(|f| f.block_count <= 4)
-            && u64::from(callee_thin.est_bytes) <= 256);
+        || callee_thin.inline_hint().is_hint()
+        || (callee_thin.as_fn().is_some_and(|f| f.block_count <= 8)
+            && u64::from(callee_thin.est_bytes) <= 512);
     if !compact_host_wrapper {
         return false;
     }
@@ -1419,6 +1420,71 @@ mod tests {
             );
         }
 
+        // Positive 3: `#[inline]` (`InlineHint::Hint`) independent host wrapper with >4 blocks
+        // (e.g. DOM getter decoding `null` -> `None` / `Some(read(...))`).
+        {
+            let mut interns = Interns::new();
+            let section = interns.intern_str("mires.host.read");
+            let callee = make_direct_callee(&mut interns, 22, "marker_read");
+            let fb = mk_fn_body(
+                22,
+                BodySemantic::Ordinary,
+                callee,
+                CallSemantic::Host(HostPayload::Marker {
+                    section,
+                    def: DefinitionId {
+                        crate_id: 2,
+                        local_hash: 22,
+                    },
+                    helpers: Vec::new(),
+                }),
+            );
+            insert_b(
+                "host_marker_hint",
+                mk_host_item(
+                    "host_marker_hint",
+                    "crate_b",
+                    "crate_b::host::get_attribute",
+                    mk_thin(ThinFlags::HAS_HOST_OR_ZOMBIE, 380, InlineHint::Hint, 6),
+                    Some((fb, interns)),
+                    Vec::new(),
+                    &[],
+                ),
+            );
+        }
+
+        // Fail-closed 9: large non-hinted host wrapper (> 8 blocks, > 512 B).
+        {
+            let mut interns = Interns::new();
+            let section = interns.intern_str("mires.host.read");
+            let callee = make_direct_callee(&mut interns, 23, "marker_read_big");
+            let fb = mk_fn_body(
+                23,
+                BodySemantic::Ordinary,
+                callee,
+                CallSemantic::Host(HostPayload::Marker {
+                    section,
+                    def: DefinitionId {
+                        crate_id: 2,
+                        local_hash: 23,
+                    },
+                    helpers: Vec::new(),
+                }),
+            );
+            insert_b(
+                "host_marker_oversized",
+                mk_host_item(
+                    "host_marker_oversized",
+                    "crate_b",
+                    "crate_b::host::big_wrapper",
+                    mk_thin(ThinFlags::HAS_HOST_OR_ZOMBIE, 600, InlineHint::None, 10),
+                    Some((fb, interns)),
+                    Vec::new(),
+                    &[],
+                ),
+            );
+        }
+
         // Fail-closed 0: unrecognized HostPayload::Marker section name.
         {
             let mut interns = Interns::new();
@@ -1704,10 +1770,11 @@ mod tests {
             None,
             StrProvenanceMode::Auto,
         );
-        let expected: BTreeSet<JsName> = ["host_extern_always", "host_marker_tiny"]
-            .into_iter()
-            .map(|s| JsName::new(s.to_owned()))
-            .collect();
+        let expected: BTreeSet<JsName> =
+            ["host_extern_always", "host_marker_tiny", "host_marker_hint"]
+                .into_iter()
+                .map(|s| JsName::new(s.to_owned()))
+                .collect();
         assert_eq!(speed_plan.slices[&pid_a].inline_imports, expected);
 
         // Determinism: identical inputs produce identical slice full_key.

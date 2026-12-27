@@ -1219,25 +1219,30 @@ fn plan_and_commit_with_locked<F: std::borrow::Borrow<Func>>(
     let empty_excluded = BTreeMap::new();
     let empty_rcfree = BTreeSet::new();
     let initial_rcfree = locked_state.map_or(&empty_rcfree, |s| s.committed_rcfree);
-    let (outcome1, rc_only_bodies1, has_declined_maps1) = run_plan_and_commit_once(
-        table,
-        funcs,
-        live,
-        cx,
-        locked_state,
-        &empty_excluded,
-        initial_rcfree,
-    );
+    let (outcome1, rc_only_bodies1, has_declined_maps1, has_rcfree_cell_refinement1) =
+        run_plan_and_commit_once(
+            table,
+            funcs,
+            live,
+            cx,
+            locked_state,
+            &empty_excluded,
+            initial_rcfree,
+        );
 
     // Joint `rc_cell` + `native_types` pass-2 refinement:
     // 1. When `rc_cell` replaced `Rc::drop`/`Weak::drop`/`RefCell` bodies in pass 1 and at least
     //    one candidate map was declined, re-run treating those replaced bodies as opaque native
-    //    bodies to admit newly unblocked maps.
+    //    bodies to admit newly unblocked maps (and any `RefCell`s unlocked once those maps commit).
     // 2. On initial planning (`locked_state.is_none()`), when `rc_cell` committed `Rc<str>` /
     //    `Arc<str>` to `rcfree`, re-run with `assumed_rcfree = outcome1.committed_rcfree_types` so
     //    `HashMap<Rc<str>, V>` / `HashSet<Rc<str>>` drops `preserve_key`/`key_drop_glue`, gains
     //    `AdaptiveStrMap` + typed SSA `OpKind::NativeMap` lifting, and upgrades `Rc<str>` keys
     //    to zero-overhead plain JS strings.
+    // 3. When `refine_drops_after_rcfree` eliminated drop glues on committed collection bodies in
+    //    pass 1 while at least one `cell_form` candidate was declined, re-run with
+    //    `assumed_rcfree = outcome1.committed_rcfree_types` so pass 2's `rc_cell` planner sees the
+    //    drop-free collection `NativeBody`s directly.
     // Fail closed back to pass 1 unless every assumed `rcfree` type and replaced body still
     // commits (or becomes provably unreachable) in pass 2 without losing any committed collection.
     let has_rcfree_str_upgrade = locked_state.is_none()
@@ -1256,13 +1261,17 @@ fn plan_and_commit_with_locked<F: std::borrow::Borrow<Func>>(
                     })
                 })
         });
-    if (has_declined_maps1 && !rc_only_bodies1.is_empty()) || has_rcfree_str_upgrade {
+    let has_rcfree_cell_upgrade = locked_state.is_none() && has_rcfree_cell_refinement1;
+    if (has_declined_maps1 && !rc_only_bodies1.is_empty())
+        || has_rcfree_str_upgrade
+        || has_rcfree_cell_upgrade
+    {
         let assumed_rcfree = if locked_state.is_none() {
             &outcome1.committed_rcfree_types
         } else {
             initial_rcfree
         };
-        let (outcome2, rc_only_bodies2, _) = run_plan_and_commit_once(
+        let (outcome2, rc_only_bodies2, _, _) = run_plan_and_commit_once(
             table,
             funcs,
             live,
@@ -1314,7 +1323,10 @@ fn plan_and_commit_with_locked<F: std::borrow::Borrow<Func>>(
                         .values()
                         .filter(|(_, cfg)| cfg.preserve_key)
                         .count());
-        if bodies_verified && rcfree_verified && (more_maps || rc_str_improved) {
+        let more_rc_cell = maps_compatible
+            && outcome2.committed_collections.len() >= outcome1.committed_collections.len()
+            && outcome2.committed_rc_cell_types.len() > outcome1.committed_rc_cell_types.len();
+        if bodies_verified && rcfree_verified && (more_maps || rc_str_improved || more_rc_cell) {
             return outcome2;
         }
     }
@@ -1334,7 +1346,7 @@ fn run_plan_and_commit_once<F: std::borrow::Borrow<Func>>(
     locked_state: Option<LockedMapState<'_>>,
     excluded_replaced_bodies: &BTreeMap<JsName, NativeBody>,
     assumed_rcfree: &BTreeSet<TypeId>,
-) -> (ReprOutcome, BTreeMap<JsName, NativeBody>, bool) {
+) -> (ReprOutcome, BTreeMap<JsName, NativeBody>, bool, bool) {
     let allocator_provider = table
         .values()
         .fold(AllocatorProvider::Unknown, |acc, item| {
@@ -1841,7 +1853,7 @@ fn run_plan_and_commit_once<F: std::borrow::Borrow<Func>>(
 
     // 5b. Refine committed collection `Drop` / `Clear` / `IterDrop` bodies whose element drop
     //     glue became a no-op once `Rc`/`Arc` payloads committed to `rcfree`.
-    refine_drops_after_rcfree(
+    let refined_after_rcfree = refine_drops_after_rcfree(
         table,
         &index,
         &final_map_items,
@@ -1869,7 +1881,17 @@ fn run_plan_and_commit_once<F: std::borrow::Borrow<Func>>(
 
     outcome.block.applied = outcome.block.committed;
     let has_declined_maps = index.maps.values().any(|entry| !entry.is_active());
-    (outcome, rc_only_bodies, has_declined_maps)
+    let has_declined_cells = outcome
+        .block
+        .decisions
+        .iter()
+        .any(|d| d.family == "cell_form" && !d.choice.is_native());
+    (
+        outcome,
+        rc_only_bodies,
+        has_declined_maps,
+        refined_after_rcfree && has_declined_cells,
+    )
 }
 
 #[expect(
@@ -12394,7 +12416,7 @@ fn refine_drops_after_rcfree(
     cx: &ReprCx<'_>,
     core_crate_id: Option<u64>,
     outcome: &mut ReprOutcome,
-) {
+) -> bool {
     let default_proofs = MapProofs::default();
     let maps = &index.maps;
     let iter_to_maps = &index.iter_to_maps;
@@ -12402,7 +12424,7 @@ fn refine_drops_after_rcfree(
     if (outcome.committed_rcfree_types.is_empty() && outcome.rc_cell_ops.is_empty())
         || committed_map_configs.is_empty()
     {
-        return;
+        return false;
     }
     let committed_rcfree = outcome.committed_rcfree_types.clone();
     let mut refined_items: BTreeSet<JsName> = BTreeSet::new();
@@ -12775,6 +12797,7 @@ fn refine_drops_after_rcfree(
             }
         }
     }
+    !refined_items.is_empty()
 }
 
 /// Builds a pure zero-initialized `ConstTree` for a scalar/ZST-only struct such as `RandomState`.

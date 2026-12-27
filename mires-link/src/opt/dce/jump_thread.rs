@@ -1,19 +1,24 @@
 //! CFG and merge-shape optimizations over JIR-R: discriminant jump-threading, payload merge
 //! splitting, and unreachable-block pruning.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use mires_object::index_vec::IndexVec;
 
+use crate::jir::interns::Interns;
 use crate::jir::repr::{
     BlockTarget, Carrier, Func, FuncMut, Op, OpKind, RBlock, RBlockId, RTerm, ValueId,
 };
 use crate::jir::semantic::{CastKind, ConstTree, DropGlue};
-use crate::jir::types::TypeKind;
+use crate::jir::types::{AdtKind, EnumRepr, TypeKind, WireEnumRepr};
 use crate::jir::TypeTable;
 
 use super::super::cfg::mask;
 use super::super::witness::{ClosedWitness, IntBytes};
+use super::const_fold::{
+    compute_discr_aliases, find_discr_load_loc, is_safe_payload_read_enum_repr, is_tag_enum_repr,
+    op_may_clobber_discr, resolve_discr_place, uninhabited, DiscrPlace, DiscrRoot,
+};
 use super::{CfgCache, CfgMutation, OpPresence, RoundCache};
 
 /// Discriminant jump-threading: a block that immediately switches on the discriminant of its own
@@ -386,6 +391,619 @@ pub(super) fn thread_one_merge(
             };
             witnesses.push(ClosedWitness::BranchFold {
                 scrut: discr as u128,
+                bytes: width,
+                cases: cases
+                    .iter()
+                    .map(|case| (case.value, case.target.block))
+                    .collect(),
+                default: default.block,
+                taken,
+            });
+            retargets.push((pred, edge, taken, mapped));
+        }
+        if retargets.is_empty() {
+            cache.record_ops(true, OpPresence::NON_ENTRY_PARAMS);
+            continue;
+        }
+        for (pred, edge, target, args) in retargets {
+            let mut args = Some(args);
+            let mut idx = 0usize;
+            func.term_mut(pred).edges_mut(|t, a| {
+                if idx == edge {
+                    *t = target;
+                    if let Some(new_args) = args.take() {
+                        *a = new_args;
+                    }
+                }
+                idx += 1;
+            });
+        }
+        cache.record_ops(true, OpPresence::NON_ENTRY_PARAMS);
+        return cfg.record(CfgMutation::CfgChanged);
+    }
+    false
+}
+
+/// Contracts empty single-predecessor `Goto` trampoline chains from a merge block into a
+/// single-predecessor `[Discriminant(base)] + Switch` block (where `base` is an outer SSA value,
+/// not a parameter of `merge`), moving the `Discriminant` and `Switch` into `merge` so
+/// [`thread_dominating_discr_switches`] can retarget edges past the merge.
+fn contract_outer_discr_switch_trampolines(func: &mut FuncMut<'_>, cfg: &mut CfgCache) -> bool {
+    let n_blocks = func.blocks.len();
+    if n_blocks <= 2 {
+        return false;
+    }
+    let mut total_in_edges: IndexVec<RBlockId, u32> = IndexVec::from_elem(0, n_blocks);
+    for block in &func.blocks {
+        block.term.for_each_target(|t| {
+            total_in_edges[t.block] = total_in_edges[t.block].saturating_add(1);
+        });
+    }
+    let is_noop_drop = |op: &Op| {
+        matches!(
+            op.kind,
+            OpKind::Drop {
+                glue: DropGlue::None,
+                ..
+            }
+        )
+    };
+    let mut plans: Vec<(RBlockId, RBlockId, Vec<RBlockId>)> = Vec::new();
+    let mut claimed: IndexVec<RBlockId, bool> = IndexVec::from_elem(false, n_blocks);
+    for merge_idx in 1..n_blocks {
+        let merge_id = RBlockId(merge_idx as u32);
+        if claimed[merge_id] || total_in_edges[merge_id] < 2 {
+            continue;
+        }
+        let merge = &func.blocks[merge_id];
+        if !merge.plain_ops.iter().all(is_noop_drop) {
+            continue;
+        }
+        let RTerm::Goto(target) = &merge.term else {
+            continue;
+        };
+        if !target.args.is_empty() || target.block == merge_id || target.block == RBlockId(0) {
+            continue;
+        }
+        let mut cur = target.block;
+        let mut chain = Vec::new();
+        let mut found_sw = None;
+        for _ in 0..4 {
+            if claimed[cur] || total_in_edges[cur] != 1 {
+                break;
+            }
+            let blk = &func.blocks[cur];
+            if !blk.params.is_empty() {
+                break;
+            }
+            if blk.plain_ops.iter().all(is_noop_drop) {
+                if let RTerm::Goto(next) = &blk.term {
+                    if next.args.is_empty()
+                        && next.block != merge_id
+                        && next.block != RBlockId(0)
+                        && !chain.contains(&next.block)
+                    {
+                        chain.push(cur);
+                        cur = next.block;
+                        continue;
+                    }
+                }
+                break;
+            }
+            let mut discr_op: Option<(ValueId, ValueId)> = None;
+            let mut ok = true;
+            for op in &blk.plain_ops {
+                match &op.kind {
+                    OpKind::Discriminant(base) => {
+                        if discr_op.is_some() {
+                            ok = false;
+                            break;
+                        }
+                        if let Some(res) = op.result {
+                            discr_op = Some((res, *base));
+                        } else {
+                            ok = false;
+                            break;
+                        }
+                    }
+                    OpKind::Drop {
+                        glue: DropGlue::None,
+                        ..
+                    } => {}
+                    _ => {
+                        ok = false;
+                        break;
+                    }
+                }
+            }
+            if ok {
+                if let Some((discr, base)) = discr_op {
+                    if !merge.params.contains(&base) {
+                        if let RTerm::Switch { scrut, .. } = &blk.term {
+                            if *scrut == discr {
+                                found_sw = Some(cur);
+                            }
+                        }
+                    }
+                }
+            }
+            break;
+        }
+        if let Some(sw_id) = found_sw {
+            claimed[merge_id] = true;
+            for &b in &chain {
+                claimed[b] = true;
+            }
+            claimed[sw_id] = true;
+            plans.push((merge_id, sw_id, chain));
+        }
+    }
+    if plans.is_empty() {
+        return false;
+    }
+    let raw = func.raw_mut();
+    for (merge_id, sw_id, chain) in plans {
+        let mut ops = std::mem::take(&mut raw.blocks[sw_id].plain_ops);
+        ops.retain(|op| !is_noop_drop(op));
+        let term = std::mem::replace(&mut raw.blocks[sw_id].term, RTerm::Unreachable);
+        for mid in chain {
+            raw.blocks[mid].plain_ops.clear();
+            raw.blocks[mid].term = RTerm::Unreachable;
+        }
+        raw.blocks[merge_id].plain_ops = ops;
+        raw.blocks[merge_id].term = term;
+    }
+    cfg.record(CfgMutation::CfgChanged)
+}
+
+/// Dominating-discriminant jump-threading: when a merge block immediately executes
+/// `d = Discriminant(base); Switch(d)` on an outer (non-parameter) enum place and a reachable
+/// non-`Invoke` incoming predecessor is dominated by a single-entry switch arm of an earlier
+/// `Switch(Discriminant(outer_base))` over the exact same unmutated place, retargets that incoming
+/// edge straight to its taken arm with a [`ClosedWitness::BranchFold`].
+///
+/// This eliminates post-match drop-flag merges such as:
+/// `match e { None => f = None, Some(Hook::Memo(rc)) => f = Some(rc), _ => panic!() }; drop(e);`
+/// where `bb_merge` re-tests `Discriminant(e)` (known `None` on one incoming edge and `Some` on
+/// the other), exposing `Some`'s inner drop guard to `fold_dominating_discriminants`.
+pub(super) fn thread_dominating_discr_switches(
+    func: &mut FuncMut<'_>,
+    table: &TypeTable,
+    interns: Option<&Interns>,
+    witnesses: &mut Vec<ClosedWitness>,
+    cfg: &mut CfgCache,
+    cache: &mut RoundCache,
+) -> bool {
+    if func.blocks.len() < 3 {
+        return false;
+    }
+    let mut changed = false;
+    for _ in 0..8 {
+        if contract_outer_discr_switch_trampolines(func, cfg) {
+            cache.record_ops(true, OpPresence::NON_ENTRY_PARAMS | OpPresence::DISCR);
+            changed = true;
+        }
+        if !thread_one_dominating_discr_merge(func, table, interns, witnesses, cfg, cache) {
+            break;
+        }
+        changed = true;
+    }
+    changed
+}
+
+fn outer_discr_merge_candidate(
+    func: &Func,
+    table: &TypeTable,
+    block: RBlockId,
+) -> Option<(ValueId, ValueId, IntBytes)> {
+    let merge = &func.blocks[block];
+    let mut discr_op: Option<(ValueId, ValueId)> = None;
+    for op in &merge.plain_ops {
+        match &op.kind {
+            OpKind::Discriminant(base) => {
+                if discr_op.is_some() {
+                    return None;
+                }
+                discr_op = Some((op.result?, *base));
+            }
+            OpKind::Drop {
+                glue: DropGlue::None,
+                ..
+            } => {}
+            _ => return None,
+        }
+    }
+    let (discr, base) = discr_op?;
+    if merge.params.contains(&base) {
+        return None;
+    }
+    let RTerm::Switch {
+        scrut, scrut_ty, ..
+    } = &merge.term
+    else {
+        return None;
+    };
+    if *scrut != discr {
+        return None;
+    }
+    let width = table
+        .int_info(*scrut_ty)
+        .and_then(|(_, bits)| IntBytes::from_bits(bits))?;
+    Some((discr, base, width))
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "matches dominating switch arms against outer discriminant merges with exact alias/clobber verification and BranchFold witness emission"
+)]
+fn thread_one_dominating_discr_merge(
+    func: &mut FuncMut<'_>,
+    table: &TypeTable,
+    interns: Option<&Interns>,
+    witnesses: &mut Vec<ClosedWitness>,
+    cfg: &mut CfgCache,
+    cache: &mut RoundCache,
+) -> bool {
+    let n_blocks = func.blocks.len();
+    let mut candidates: Vec<(RBlockId, ValueId, ValueId, IntBytes)> = Vec::new();
+    for merge_idx in 1..n_blocks {
+        let merge_id = RBlockId(merge_idx as u32);
+        if let Some((discr, base, width)) = outer_discr_merge_candidate(func, table, merge_id) {
+            candidates.push((merge_id, discr, base, width));
+        }
+    }
+    if candidates.is_empty() {
+        return false;
+    }
+
+    let mut def_op: IndexVec<ValueId, Option<(RBlockId, usize)>> =
+        IndexVec::from_elem(None, func.values.len());
+    let mut copy_src: IndexVec<ValueId, Option<ValueId>> =
+        IndexVec::from_elem(None, func.values.len());
+    for (bid, block) in func.blocks.iter_enumerated() {
+        for (oi, op) in block.plain_ops.iter().enumerate() {
+            if let Some(res) = op.result {
+                def_op[res] = Some((bid, oi));
+                match &op.kind {
+                    OpKind::Copy(src)
+                    | OpKind::Move(src)
+                    | OpKind::Cast {
+                        kind: CastKind::Subtype,
+                        v: src,
+                        ..
+                    } => copy_src[res] = Some(*src),
+                    _ => {}
+                }
+            }
+        }
+    }
+    let peel_copy = |mut v: ValueId| -> ValueId {
+        for _ in 0..8 {
+            if let Some(src) = copy_src[v] {
+                v = src;
+            } else {
+                break;
+            }
+        }
+        v
+    };
+    let entry_params: BTreeSet<ValueId> = func.blocks[RBlockId(0)].params.iter().copied().collect();
+
+    // Index every reachable single-entry switch arm `arm_bb -> (sw_bb, outer_base, outer_load_oi,
+    // place, target_discr, scrut_bytes)`.
+    struct ArmFact {
+        sw_bb: RBlockId,
+        outer_base: ValueId,
+        outer_load_oi: usize,
+        place: DiscrPlace,
+        peeled_enum: crate::jir::semantic::TypeId,
+        known_discr: u128,
+        scrut_bytes: u8,
+    }
+
+    let mut arm_facts: BTreeMap<RBlockId, ArmFact> = BTreeMap::new();
+    let mut incoming: IndexVec<RBlockId, Vec<(RBlockId, usize)>> =
+        IndexVec::from_elem(Vec::new(), n_blocks);
+    {
+        let cfg_ref = cfg.get(func.as_func());
+        let doms = &cfg_ref.doms;
+        let mut is_cand: IndexVec<RBlockId, bool> = IndexVec::from_elem(false, n_blocks);
+        for &(mid, _, _, _) in &candidates {
+            if doms.is_reachable(mid) {
+                is_cand[mid] = true;
+            }
+        }
+        for (pred_id, pred) in func.blocks.iter_enumerated() {
+            if !doms.is_reachable(pred_id) || matches!(pred.term, RTerm::Invoke { .. }) {
+                continue;
+            }
+            let mut edge = 0usize;
+            pred.term.for_each_target(|target| {
+                if is_cand[target.block] {
+                    incoming[target.block].push((pred_id, edge));
+                }
+                edge += 1;
+            });
+        }
+        for (sw_bb, sw_block) in func.blocks.iter_enumerated() {
+            if !doms.is_reachable(sw_bb) {
+                continue;
+            }
+            let RTerm::Switch {
+                scrut,
+                scrut_ty,
+                cases,
+                default,
+            } = &sw_block.term
+            else {
+                continue;
+            };
+            let Some((_, scrut_bits)) = table.int_info(*scrut_ty) else {
+                continue;
+            };
+            let Some(scrut_bytes) = IntBytes::from_bits(scrut_bits).map(IntBytes::as_u8) else {
+                continue;
+            };
+            let discr_val = peel_copy(*scrut);
+            let Some((discr_bb, discr_oi)) = def_op[discr_val] else {
+                continue;
+            };
+            if discr_bb != sw_bb {
+                continue;
+            }
+            let OpKind::Discriminant(outer_base) = sw_block.plain_ops[discr_oi].kind else {
+                continue;
+            };
+            let Some(place) = resolve_discr_place(
+                func.as_func(),
+                table,
+                interns,
+                &def_op,
+                &entry_params,
+                outer_base,
+            ) else {
+                continue;
+            };
+            let outer_load_oi = match place.root {
+                DiscrRoot::DerefParam(_) | DiscrRoot::Cell(_) => {
+                    let Some((load_bb, load_oi)) =
+                        find_discr_load_loc(func.as_func(), &def_op, outer_base)
+                    else {
+                        continue;
+                    };
+                    if load_bb != sw_bb || load_oi >= discr_oi {
+                        continue;
+                    }
+                    load_oi
+                }
+                DiscrRoot::Value(_) => discr_oi,
+            };
+            let peeled_enum = table.peeled(func.values[outer_base].ty);
+            let mut target_arm_count: BTreeMap<RBlockId, usize> = BTreeMap::new();
+            for c in cases {
+                *target_arm_count.entry(c.target.block).or_insert(0) += 1;
+            }
+            *target_arm_count.entry(default.block).or_insert(0) += 1;
+
+            let mut arms: Vec<(RBlockId, u128)> = cases
+                .iter()
+                .map(|c| (c.target.block, mask(c.value, scrut_bytes)))
+                .collect();
+            let enum_repr = table.enum_repr(peeled_enum);
+            if !matches!(enum_repr, Some(EnumRepr::Wire(WireEnumRepr::State))) {
+                if let Some(TypeKind::Adt {
+                    kind: AdtKind::Enum { variants, .. },
+                    ..
+                }) = table.get(peeled_enum).map(|d| &d.kind)
+                {
+                    if table
+                        .transparent_field(func.values[outer_base].ty)
+                        .is_none()
+                    {
+                        let case_discrs: BTreeSet<u128> =
+                            cases.iter().map(|c| mask(c.value, scrut_bytes)).collect();
+                        let mut remaining: Vec<u128> = Vec::new();
+                        for v in variants {
+                            if v.fields.iter().any(|f| uninhabited(table, f.ty)) {
+                                continue;
+                            }
+                            let d = mask(v.logical_discr as u128, scrut_bytes);
+                            if !case_discrs.contains(&d) {
+                                remaining.push(d);
+                            }
+                        }
+                        if remaining.len() == 1 {
+                            arms.push((default.block, remaining[0]));
+                        }
+                    }
+                }
+            }
+            for (arm_bb, known_discr) in arms {
+                if arm_bb == sw_bb
+                    || arm_bb == RBlockId(0)
+                    || target_arm_count.get(&arm_bb).copied().unwrap_or(0) != 1
+                    || !doms.is_reachable(arm_bb)
+                    || !cfg_ref
+                        .reachable_preds(arm_bb)
+                        .all(|p| p == sw_bb || doms.dominates(arm_bb, p))
+                {
+                    continue;
+                }
+                arm_facts.insert(
+                    arm_bb,
+                    ArmFact {
+                        sw_bb,
+                        outer_base,
+                        outer_load_oi,
+                        place: place.clone(),
+                        peeled_enum,
+                        known_discr,
+                        scrut_bytes,
+                    },
+                );
+            }
+        }
+    }
+    if arm_facts.is_empty() {
+        return false;
+    }
+
+    for (merge_id, _discr, base, width) in candidates {
+        if incoming[merge_id].is_empty() {
+            continue;
+        }
+        let Some(merge_place) =
+            resolve_discr_place(func.as_func(), table, interns, &def_op, &entry_params, base)
+        else {
+            continue;
+        };
+        let peeled_enum = table.peeled(func.values[base].ty);
+        let tag_enum_repr = is_tag_enum_repr(table, peeled_enum);
+        let safe_payload_read_repr = is_safe_payload_read_enum_repr(table, peeled_enum);
+        let Some(alias) = compute_discr_aliases(
+            func.as_func(),
+            table,
+            &merge_place,
+            tag_enum_repr,
+            safe_payload_read_repr,
+        ) else {
+            continue;
+        };
+        let any_clobber_anywhere = func.blocks.iter().any(|b| {
+            b.all_ops().any(|op| {
+                op_may_clobber_discr(
+                    op,
+                    func.as_func(),
+                    table,
+                    &merge_place,
+                    &alias,
+                    tag_enum_repr,
+                )
+            })
+        });
+
+        let mut threadable: Vec<(RBlockId, usize, u128)> = Vec::new();
+        {
+            let cfg_ref = cfg.get(func.as_func());
+            let doms = &cfg_ref.doms;
+            let mut clean_arm_cache: BTreeMap<RBlockId, bool> = BTreeMap::new();
+            for &(pred_id, edge) in &incoming[merge_id] {
+                let mut cur = pred_id;
+                let mut found = None;
+                for _ in 0..64 {
+                    if let Some(fact) = arm_facts.get(&cur) {
+                        if fact.sw_bb != merge_id
+                            && fact.peeled_enum == peeled_enum
+                            && fact.scrut_bytes == width.as_u8()
+                            && fact.place == merge_place
+                            && (!any_clobber_anywhere || fact.outer_base == base)
+                        {
+                            let arm_bb = cur;
+                            let is_clean = *clean_arm_cache.entry(arm_bb).or_insert_with(|| {
+                                let sw_block = &func.blocks[fact.sw_bb];
+                                if sw_block.plain_ops[fact.outer_load_oi + 1..]
+                                    .iter()
+                                    .any(|op| {
+                                        op_may_clobber_discr(
+                                            op,
+                                            func.as_func(),
+                                            table,
+                                            &merge_place,
+                                            &alias,
+                                            tag_enum_repr,
+                                        )
+                                    })
+                                {
+                                    return false;
+                                }
+                                let mut visited = BTreeSet::new();
+                                let mut wl = vec![arm_bb];
+                                while let Some(bb) = wl.pop() {
+                                    if !visited.insert(bb) {
+                                        continue;
+                                    }
+                                    if func.blocks[bb].all_ops().any(|op| {
+                                        op_may_clobber_discr(
+                                            op,
+                                            func.as_func(),
+                                            table,
+                                            &merge_place,
+                                            &alias,
+                                            tag_enum_repr,
+                                        )
+                                    }) {
+                                        return false;
+                                    }
+                                    for (nb, _) in func.blocks[bb].term.edges() {
+                                        if nb != merge_id
+                                            && doms.dominates(arm_bb, nb)
+                                            && !visited.contains(&nb)
+                                        {
+                                            wl.push(nb);
+                                        }
+                                    }
+                                }
+                                true
+                            });
+                            if is_clean {
+                                found = Some(fact.known_discr);
+                                break;
+                            }
+                        }
+                    }
+                    match doms.idom.get(cur).copied().flatten() {
+                        Some(up) if up != cur => cur = up,
+                        _ => break,
+                    }
+                }
+                if let Some(known_discr) = found {
+                    threadable.push((pred_id, edge, known_discr));
+                }
+            }
+        }
+        if threadable.is_empty() {
+            continue;
+        }
+        if !localize_merge_values(func, merge_id, cfg, true) {
+            continue;
+        }
+
+        let mut retargets: Vec<(RBlockId, usize, RBlockId, Vec<ValueId>)> = Vec::new();
+        for (pred, edge, known_discr) in threadable {
+            let Some(args) = term_edge_args(&func.blocks[pred].term, edge).map(<[ValueId]>::to_vec)
+            else {
+                continue;
+            };
+            let merge = &func.blocks[merge_id];
+            let RTerm::Switch { cases, default, .. } = &merge.term else {
+                break;
+            };
+            let value = mask(known_discr, width.as_u8());
+            let (taken, taken_args) = cases
+                .iter()
+                .find(|case| mask(case.value, width.as_u8()) == value)
+                .map(|case| (case.target.block, &case.target.args))
+                .unwrap_or((default.block, &default.args));
+            if taken == merge_id {
+                continue;
+            }
+            let merge_discr = merge.plain_ops.iter().find_map(|op| {
+                matches!(op.kind, OpKind::Discriminant(_))
+                    .then_some(op.result)
+                    .flatten()
+            });
+            let mapped: Option<Vec<ValueId>> = taken_args
+                .iter()
+                .map(|v| match merge.params.iter().position(|param| param == v) {
+                    Some(at) => args.get(at).copied(),
+                    None => (Some(*v) != merge_discr).then_some(*v),
+                })
+                .collect();
+            let Some(mapped) = mapped else {
+                continue;
+            };
+            witnesses.push(ClosedWitness::BranchFold {
+                scrut: value,
                 bytes: width,
                 cases: cases
                     .iter()
@@ -878,34 +1496,102 @@ fn localize_merge_values(
     }
 
     // Reuse the cached dominators and predecessor/successor adjacency lists to hold arms to
-    // "only the merge" and locate each use block's nearest covering arm.
-    let doms = cfg.doms(func);
-    let mut is_arm_target: IndexVec<RBlockId, bool> = IndexVec::from_elem(false, n_blocks);
-    for &target in &doms.succs[merge_id] {
-        if target != merge_id && doms.preds[target].as_slice() == [merge_id] {
-            is_arm_target[target] = true;
+    // "only the merge" and locate each use block's nearest covering arm. Also allow a direct
+    // post-guard join arm `join_arm` (such as `bb_merge -> bb_after` alongside `bb_merge ->
+    // bb_drop -> bb_after`) whenever every other reachable predecessor of `join_arm` is dominated
+    // by a single-predecessor arm of `merge_id`.
+    let (covering, join_rewrites) = {
+        let mut all_preds: IndexVec<RBlockId, Vec<RBlockId>> =
+            IndexVec::from_elem(Vec::new(), n_blocks);
+        for (pid, blk) in func.blocks.iter_enumerated() {
+            blk.term.for_each_target(|t| {
+                if !all_preds[t.block].contains(&pid) {
+                    all_preds[t.block].push(pid);
+                }
+            });
         }
-    }
-
-    let mut covering: Vec<RBlockId> = Vec::with_capacity(use_blocks.len());
-    for &(use_block, _) in &use_blocks {
-        let mut at = use_block;
-        let arm = loop {
-            if is_arm_target[at] {
-                break Some(at);
+        let cfg_ref = cfg.get(func.as_func());
+        let doms = &cfg_ref.doms;
+        let mut is_arm_target: IndexVec<RBlockId, bool> = IndexVec::from_elem(false, n_blocks);
+        let mut direct_join_targets: BTreeMap<RBlockId, Vec<(RBlockId, RBlockId)>> =
+            BTreeMap::new();
+        for &target in &doms.succs[merge_id] {
+            if target == merge_id {
+                continue;
             }
-            match doms.idom.get(at).copied().flatten() {
-                Some(up) if up != at => at = up,
-                _ => break None,
+            if doms.preds[target].as_slice() == [merge_id]
+                && all_preds[target].as_slice() == [merge_id]
+            {
+                is_arm_target[target] = true;
             }
-        };
-        let Some(arm) = arm else {
-            return false;
-        };
-        covering.push(arm);
-    }
+        }
+        for &target in &doms.succs[merge_id] {
+            if target == merge_id || is_arm_target[target] || !doms.dominates(merge_id, target) {
+                continue;
+            }
+            let mut other_pred_arms: BTreeMap<RBlockId, RBlockId> = BTreeMap::new();
+            let mut all_covered = true;
+            for &pred in &all_preds[target] {
+                if pred == merge_id {
+                    continue;
+                }
+                if !doms.is_reachable(pred) {
+                    all_covered = false;
+                    break;
+                }
+                let mut at = pred;
+                let arm = loop {
+                    if is_arm_target[at] {
+                        break Some(at);
+                    }
+                    match doms.idom.get(at).copied().flatten() {
+                        Some(up) if up != at => at = up,
+                        _ => break None,
+                    }
+                };
+                if let Some(a) = arm {
+                    other_pred_arms.insert(pred, a);
+                } else {
+                    all_covered = false;
+                    break;
+                }
+            }
+            if all_covered && !other_pred_arms.is_empty() {
+                direct_join_targets.insert(target, other_pred_arms.into_iter().collect());
+            }
+        }
 
-    // One fresh parameter per (arm, value) pair, in deterministic order.
+        let mut covering: Vec<RBlockId> = Vec::with_capacity(use_blocks.len());
+        let mut used_joins: BTreeSet<RBlockId> = BTreeSet::new();
+        for &(use_block, _) in &use_blocks {
+            let mut at = use_block;
+            let arm = loop {
+                if is_arm_target[at] || direct_join_targets.contains_key(&at) {
+                    break Some(at);
+                }
+                match doms.idom.get(at).copied().flatten() {
+                    Some(up) if up != at => at = up,
+                    _ => break None,
+                }
+            };
+            let Some(arm) = arm else {
+                return false;
+            };
+            if direct_join_targets.contains_key(&arm) {
+                used_joins.insert(arm);
+            }
+            covering.push(arm);
+        }
+        let join_rewrites: BTreeMap<RBlockId, Vec<(RBlockId, RBlockId)>> = direct_join_targets
+            .into_iter()
+            .filter(|(k, _)| used_joins.contains(k))
+            .collect();
+        (covering, join_rewrites)
+    };
+
+    // One fresh parameter per (arm, value) pair, in deterministic order. For a direct join arm
+    // `J` fed by both `merge_id` and single-pred arm(s) `A`, also allocate a forwarding parameter
+    // on each `A` so every edge `pred -> J` (under `A`) passes `A`'s parameter.
     let func = func.raw_mut();
     let mut needed: BTreeMap<(RBlockId, ValueId), ValueId> = BTreeMap::new();
     for ((_, used), &arm) in use_blocks.iter().zip(&covering) {
@@ -914,6 +1600,14 @@ fn localize_merge_values(
                 let def = func.values[v];
                 func.push_value(def.ty, def.carrier, def.origin)
             });
+            if let Some(pred_arms) = join_rewrites.get(&arm) {
+                for &(_, pred_arm) in pred_arms {
+                    needed.entry((pred_arm, v)).or_insert_with(|| {
+                        let def = func.values[v];
+                        func.push_value(def.ty, def.carrier, def.origin)
+                    });
+                }
+            }
         }
     }
     for (&(arm, v), &fresh) in &needed {
@@ -923,6 +1617,16 @@ fn localize_merge_values(
                 args.push(v);
             }
         });
+        if let Some(pred_arms) = join_rewrites.get(&arm) {
+            for &(pred, pred_arm) in pred_arms {
+                let fwd = needed[&(pred_arm, v)];
+                func.blocks[pred].term.edges_mut(|target, args| {
+                    if *target == arm {
+                        args.push(fwd);
+                    }
+                });
+            }
+        }
     }
     for ((use_block, used), arm) in use_blocks.into_iter().zip(covering) {
         let pairs: Vec<(ValueId, ValueId)> =

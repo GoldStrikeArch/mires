@@ -4191,7 +4191,13 @@ fn transparent_wrapper_const_ref_projection_and_discriminant_stay_sound() {
     );
     assert!(
         FuncMut::track(&mut func, |fm| {
-            const_fold::fold_constant_discriminants(fm, &types, None, &mut RoundCache::new())
+            const_fold::fold_constant_discriminants(
+                fm,
+                &types,
+                None,
+                &mut CfgCache::new(),
+                &mut RoundCache::new(),
+            )
         })
         .0
     );
@@ -10912,4 +10918,1034 @@ fn wave7_const_discriminant_folds_freeze_agg_with_shared_borrow_and_fails_closed
             "SOUNDNESS: {label} MUST NOT fold constant discriminant switch:\n{f_bad:#?}"
         );
     }
+}
+
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "covers positive and fail-closed negative cases for shared-borrow CFG joins, variant-payload drop borrows, and single-store Freeze cells"
+)]
+fn wave7b_const_discr_folds_shared_borrow_across_cfg_join_drop_borrow_and_cell() {
+    use crate::jir::types::{FieldDescriptor, FieldKey, VariantDescriptor, WireEnumRepr};
+    use std::num::NonZeroU64;
+
+    const T_U8: TypeId = TypeId(10);
+    const T_BOOL: TypeId = TypeId(11);
+    const T_I32: TypeId = TypeId(12);
+    const T_VAL: TypeId = TypeId(13);
+    const T_REF_VAL: TypeId = TypeId(14);
+    const T_MUT_VAL: TypeId = TypeId(15);
+    const T_MUT_I32: TypeId = TypeId(16);
+    const T_RAW_I32: TypeId = TypeId(17);
+
+    let mut interns = crate::jir::interns::Interns::new();
+    let s_v0 = interns.intern_str("V0");
+    let s_v1 = interns.intern_str("V1");
+    let s_val = interns.intern_str("test::Val");
+    let s_sink = interns.intern_str("test::sink");
+    let desc = |id: TypeId, kind: TypeKind, layout: LayoutFacts, js: JsFacts| TypeDescriptor {
+        id,
+        name: None,
+        kind,
+        layout,
+        js,
+    };
+    let mk_item = |h: u64| ItemId {
+        definition: DefinitionId {
+            crate_id: 1,
+            local_hash: h,
+        },
+        instantiation: 0,
+    };
+
+    let mk_int = |id: TypeId, signed: bool, width: IntWidth| {
+        desc(
+            id,
+            TypeKind::Integer { signed, width },
+            LayoutFacts::sized(
+                u64::from(width.bytes()),
+                NonZeroU64::new(u64::from(width.bytes())).unwrap(),
+            ),
+            JsFacts {
+                shape: JsShape::Int(IntFacts { signed, width }),
+                ..JsFacts::plain(id)
+            },
+        )
+    };
+    interns.types.insert(mk_int(T_U8, false, IntWidth::W8));
+    interns.types.insert(desc(
+        T_BOOL,
+        TypeKind::Bool,
+        LayoutFacts::sized(1, NonZeroU64::new(1).unwrap()),
+        JsFacts::plain(T_BOOL),
+    ));
+    interns.types.insert(mk_int(T_I32, true, IntWidth::W32));
+
+    let mut jf = JsFacts::plain(T_VAL);
+    jf.is_indirect = true;
+    jf.shape = JsShape::Enum(WireEnumRepr::Tag { fieldless: false });
+    let mut val_desc = desc(
+        T_VAL,
+        TypeKind::Adt {
+            def: DefinitionId {
+                crate_id: 0,
+                local_hash: 811,
+            },
+            args: Vec::new(),
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
+            kind: AdtKind::Enum {
+                variants: IndexVec::from(vec![
+                    VariantDescriptor {
+                        name: s_v0,
+                        fields: IndexVec::from(vec![FieldDescriptor {
+                            key: FieldKey::Index(0),
+                            ty: T_I32,
+                            offset: 4,
+                        }]),
+                        logical_discr: 0,
+                    },
+                    VariantDescriptor {
+                        name: s_v1,
+                        fields: IndexVec::from(vec![FieldDescriptor {
+                            key: FieldKey::Index(0),
+                            ty: T_I32,
+                            offset: 4,
+                        }]),
+                        logical_discr: 1,
+                    },
+                ]),
+                tag_layout: EnumTagLayout::Direct(IntWidth::W8),
+                result_ok_variant: None,
+                tag_key: None,
+                meta: EnumMeta::default(),
+            },
+        },
+        LayoutFacts::sized(8, NonZeroU64::new(4).unwrap()),
+        jf,
+    );
+    val_desc.name = Some(s_val);
+    interns.types.insert(val_desc);
+    interns.types.insert(desc(
+        T_REF_VAL,
+        TypeKind::Reference {
+            pointee: T_VAL,
+            mutable: false,
+        },
+        LayoutFacts::sized(4, NonZeroU64::new(4).unwrap()),
+        JsFacts::plain(T_REF_VAL),
+    ));
+    interns.types.insert(desc(
+        T_MUT_VAL,
+        TypeKind::Reference {
+            pointee: T_VAL,
+            mutable: true,
+        },
+        LayoutFacts::sized(4, NonZeroU64::new(4).unwrap()),
+        JsFacts::plain(T_MUT_VAL),
+    ));
+    interns.types.insert(desc(
+        T_MUT_I32,
+        TypeKind::Reference {
+            pointee: T_I32,
+            mutable: true,
+        },
+        LayoutFacts::sized(4, NonZeroU64::new(4).unwrap()),
+        JsFacts::plain(T_MUT_I32),
+    ));
+    interns.types.insert(desc(
+        T_RAW_I32,
+        TypeKind::RawPointer {
+            pointee: T_I32,
+            mutable: true,
+        },
+        LayoutFacts::sized(4, NonZeroU64::new(4).unwrap()),
+        JsFacts::plain(T_RAW_I32),
+    ));
+    let tbl = interns.types.clone();
+
+    let run_checked = |f: &mut Func| {
+        f.verify(&tbl).expect("pre verify");
+        let mut witnesses = Vec::new();
+        let _ = run_with_interns(f, &tbl, &interns, &Options::default(), &mut witnesses);
+        f.verify(&tbl).expect("post verify");
+        for w in &witnesses {
+            w.check(&tbl).expect("witness must check");
+        }
+    };
+
+    // 1. Positive A: shared borrow of Freeze enum across CFG block-parameter join folds Discriminant.
+    {
+        let mut b = FuncBuilder::new(
+            mk_item(9971),
+            Signature {
+                arguments: vec![T_BOOL, T_I32, T_REF_VAL],
+                result: T_I32,
+                abi: AbiSignature {
+                    parameters: 3,
+                    ..AbiSignature::default()
+                },
+            },
+        );
+        let e = FuncBuilder::ENTRY;
+        let cond = b.param(T_BOOL, NO_ORIGIN);
+        let x = b.param(T_I32, NO_ORIGIN);
+        let other_ref = b.param(T_REF_VAL, NO_ORIGIN);
+        let bb_t = b.block();
+        let bb_f = b.block();
+        let bb_join = b.block();
+        let l_param = b.block_param(bb_join, T_REF_VAL, NO_ORIGIN);
+        let arm1 = b.block();
+        let arm_dead = b.block();
+
+        let g = b.op(
+            e,
+            OpKind::Aggregate {
+                ty: T_VAL,
+                variant: 1,
+                active_field: None,
+                fields: vec![x],
+            },
+            T_VAL,
+            NO_ORIGIN,
+        );
+        b.terminate(
+            e,
+            RTerm::Switch {
+                scrut: cond,
+                scrut_ty: T_BOOL,
+                cases: vec![SwitchCase::bare(1, bb_t)],
+                default: BlockTarget::bare(bb_f),
+            },
+        );
+        let r_g = b.op(
+            bb_t,
+            OpKind::BorrowView {
+                root: Root::Value(g),
+                path: Vec::new(),
+                mutable: false,
+            },
+            T_REF_VAL,
+            NO_ORIGIN,
+        );
+        b.terminate(bb_t, RTerm::Goto(BlockTarget::new(bb_join, vec![r_g])));
+        b.terminate(
+            bb_f,
+            RTerm::Goto(BlockTarget::new(bb_join, vec![other_ref])),
+        );
+        b.effect(
+            bb_join,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: mk_item(9995),
+                    link_name: s_sink,
+                },
+                args: vec![l_param],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Ordinary,
+            },
+            NO_ORIGIN,
+        );
+        let d = b.op(bb_join, OpKind::Discriminant(g), T_U8, NO_ORIGIN);
+        b.terminate(
+            bb_join,
+            RTerm::Switch {
+                scrut: d,
+                scrut_ty: T_U8,
+                cases: vec![SwitchCase::bare(1, arm1)],
+                default: BlockTarget::bare(arm_dead),
+            },
+        );
+        let c1 = b.op(arm1, constant(1), T_I32, NO_ORIGIN);
+        b.terminate(arm1, RTerm::Return(Some(c1)));
+        let c9 = b.op(arm_dead, constant(9), T_I32, NO_ORIGIN);
+        b.terminate(arm_dead, RTerm::Return(Some(c9)));
+
+        let mut f = b.finish();
+        run_checked(&mut f);
+        assert!(
+            f.blocks
+                .iter()
+                .filter(|blk| matches!(blk.term, RTerm::Switch { .. }))
+                .count()
+                == 1,
+            "shared borrow across CFG join must fold trailing Discriminant switch (leaving only cond switch):\n{f:#?}"
+        );
+        assert!(
+            !f.blocks.iter().any(|blk| {
+                blk.plain_ops
+                    .iter()
+                    .any(|op| matches!(op.kind, OpKind::Const(ConstTree::Scalar { bits: 9, .. })))
+            }),
+            "folded switch must remove dead arm returning 9:\n{f:#?}"
+        );
+    }
+
+    // 2. Positive B: mutable borrow of variant payload field (`[Downcast(1), Field(0)]`) on Tag enum
+    //    does NOT change discriminant, so trailing Discriminant(m) still folds to 1.
+    //    Negative B: casting that payload borrow to a raw pointer MUST fail closed!
+    for (hash, cast_raw) in [(9972u64, false), (9973u64, true)] {
+        let mut b = FuncBuilder::new(
+            mk_item(hash),
+            Signature {
+                arguments: vec![T_I32],
+                result: T_I32,
+                abi: AbiSignature {
+                    parameters: 1,
+                    ..AbiSignature::default()
+                },
+            },
+        );
+        let e = FuncBuilder::ENTRY;
+        let x = b.param(T_I32, NO_ORIGIN);
+        let arm1 = b.block();
+        let arm_dead = b.block();
+
+        let m = b.op(
+            e,
+            OpKind::Aggregate {
+                ty: T_VAL,
+                variant: 1,
+                active_field: None,
+                fields: vec![x],
+            },
+            T_VAL,
+            NO_ORIGIN,
+        );
+        let payload_mut = b.op(
+            e,
+            OpKind::BorrowView {
+                root: Root::Value(m),
+                path: vec![
+                    Proj::Downcast { variant: 1 },
+                    Proj::Field {
+                        field: 0,
+                        ty: T_I32,
+                    },
+                ],
+                mutable: true,
+            },
+            T_MUT_I32,
+            NO_ORIGIN,
+        );
+        let arg = if cast_raw {
+            b.op(
+                e,
+                OpKind::Cast {
+                    kind: CastKind::PtrToPtr,
+                    v: payload_mut,
+                    from: T_MUT_I32,
+                    to: T_RAW_I32,
+                },
+                T_RAW_I32,
+                NO_ORIGIN,
+            )
+        } else {
+            payload_mut
+        };
+        b.effect(
+            e,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: mk_item(9996),
+                    link_name: s_sink,
+                },
+                args: vec![arg],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Ordinary,
+            },
+            NO_ORIGIN,
+        );
+        let d = b.op(e, OpKind::Discriminant(m), T_U8, NO_ORIGIN);
+        b.terminate(
+            e,
+            RTerm::Switch {
+                scrut: d,
+                scrut_ty: T_U8,
+                cases: vec![SwitchCase::bare(1, arm1)],
+                default: BlockTarget::bare(arm_dead),
+            },
+        );
+        let c1 = b.op(arm1, constant(1), T_I32, NO_ORIGIN);
+        b.terminate(arm1, RTerm::Return(Some(c1)));
+        let c9 = b.op(arm_dead, constant(9), T_I32, NO_ORIGIN);
+        b.terminate(arm_dead, RTerm::Return(Some(c9)));
+
+        let mut f = b.finish();
+        run_checked(&mut f);
+        let has_switch = f
+            .blocks
+            .iter()
+            .any(|blk| matches!(blk.term, RTerm::Switch { .. }));
+        if !cast_raw {
+            assert!(
+                !has_switch,
+                "variant-payload mutable borrow on Tag enum must still fold Discriminant:\n{f:#?}"
+            );
+        } else {
+            assert!(
+                has_switch,
+                "SOUNDNESS: raw-pointer cast of variant-payload borrow MUST NOT fold Discriminant:\n{f:#?}"
+            );
+        }
+    }
+
+    // 3. Positive C: single-store Freeze Cell preserves discriminant across value load + call.
+    //    Negative C1: mutably borrowed Cell MUST fail closed.
+    //    Negative C2: multi-store Cell MUST fail closed.
+    #[derive(Clone, Copy)]
+    enum CellMode {
+        SingleStoreClean,
+        MutBorrowed,
+        TwoStores,
+    }
+    for (hash, label, mode) in [
+        (
+            9974u64,
+            "single-store clean cell",
+            CellMode::SingleStoreClean,
+        ),
+        (9975u64, "mutably borrowed cell", CellMode::MutBorrowed),
+        (9976u64, "two-store cell", CellMode::TwoStores),
+    ] {
+        let mut b = FuncBuilder::new(
+            mk_item(hash),
+            Signature {
+                arguments: vec![T_BOOL, T_I32],
+                result: T_I32,
+                abi: AbiSignature {
+                    parameters: 2,
+                    ..AbiSignature::default()
+                },
+            },
+        );
+        let e = FuncBuilder::ENTRY;
+        let cond = b.param(T_BOOL, NO_ORIGIN);
+        let x = b.param(T_I32, NO_ORIGIN);
+        let cell = b.cell(T_VAL, false, NO_ORIGIN);
+        let bb_after = b.block();
+        let arm1 = b.block();
+        let arm_dead = b.block();
+
+        b.effect(e, OpKind::CellAlloc(cell), NO_ORIGIN);
+        let agg1 = b.op(
+            e,
+            OpKind::Aggregate {
+                ty: T_VAL,
+                variant: 1,
+                active_field: None,
+                fields: vec![x],
+            },
+            T_VAL,
+            NO_ORIGIN,
+        );
+        b.effect(e, OpKind::CellStore { cell, v: agg1 }, NO_ORIGIN);
+        match mode {
+            CellMode::SingleStoreClean => {
+                let loaded_arg = b.op(e, OpKind::CellLoad(cell), T_VAL, NO_ORIGIN);
+                b.effect(
+                    e,
+                    OpKind::Call {
+                        callee: RCallee::Direct {
+                            item: mk_item(9997),
+                            link_name: s_sink,
+                        },
+                        args: vec![loaded_arg],
+                        track_caller: CallerLocation::None,
+                        semantic: CallSemantic::Ordinary,
+                    },
+                    NO_ORIGIN,
+                );
+                b.terminate(e, RTerm::Goto(BlockTarget::bare(bb_after)));
+            }
+            CellMode::MutBorrowed => {
+                let r_mut = b.op(
+                    e,
+                    OpKind::BorrowView {
+                        root: Root::Cell(cell),
+                        path: Vec::new(),
+                        mutable: true,
+                    },
+                    T_MUT_VAL,
+                    NO_ORIGIN,
+                );
+                b.effect(
+                    e,
+                    OpKind::Call {
+                        callee: RCallee::Direct {
+                            item: mk_item(9997),
+                            link_name: s_sink,
+                        },
+                        args: vec![r_mut],
+                        track_caller: CallerLocation::None,
+                        semantic: CallSemantic::Ordinary,
+                    },
+                    NO_ORIGIN,
+                );
+                b.terminate(e, RTerm::Goto(BlockTarget::bare(bb_after)));
+            }
+            CellMode::TwoStores => {
+                let bb_ov = b.block();
+                b.terminate(
+                    e,
+                    RTerm::Switch {
+                        scrut: cond,
+                        scrut_ty: T_BOOL,
+                        cases: vec![SwitchCase::bare(1, bb_ov)],
+                        default: BlockTarget::bare(bb_after),
+                    },
+                );
+                let agg0 = b.op(
+                    bb_ov,
+                    OpKind::Aggregate {
+                        ty: T_VAL,
+                        variant: 0,
+                        active_field: None,
+                        fields: vec![x],
+                    },
+                    T_VAL,
+                    NO_ORIGIN,
+                );
+                b.effect(bb_ov, OpKind::CellStore { cell, v: agg0 }, NO_ORIGIN);
+                b.terminate(bb_ov, RTerm::Goto(BlockTarget::bare(bb_after)));
+            }
+        }
+        let loaded_after = b.op(bb_after, OpKind::CellLoad(cell), T_VAL, NO_ORIGIN);
+        let d = b.op(
+            bb_after,
+            OpKind::Discriminant(loaded_after),
+            T_U8,
+            NO_ORIGIN,
+        );
+        b.terminate(
+            bb_after,
+            RTerm::Switch {
+                scrut: d,
+                scrut_ty: T_U8,
+                cases: vec![SwitchCase::bare(1, arm1)],
+                default: BlockTarget::bare(arm_dead),
+            },
+        );
+        let c1 = b.op(arm1, constant(1), T_I32, NO_ORIGIN);
+        b.terminate(arm1, RTerm::Return(Some(c1)));
+        let c9 = b.op(arm_dead, constant(9), T_I32, NO_ORIGIN);
+        b.terminate(arm_dead, RTerm::Return(Some(c9)));
+
+        let mut f = b.finish();
+        run_checked(&mut f);
+        let has_dead9 = f.blocks.iter().any(|blk| {
+            blk.plain_ops
+                .iter()
+                .any(|op| matches!(op.kind, OpKind::Const(ConstTree::Scalar { bits: 9, .. })))
+        });
+        if matches!(mode, CellMode::SingleStoreClean) {
+            assert!(
+                !has_dead9,
+                "{label} must fold Discriminant(CellLoad(cell)) to 1 and eliminate dead arm:\n{f:#?}"
+            );
+        } else {
+            assert!(
+                has_dead9,
+                "SOUNDNESS: {label} MUST NOT fold Discriminant(CellLoad(cell)):\n{f:#?}"
+            );
+        }
+    }
+
+    // 4. Negative D: mutable borrow across CFG block-parameter join MUST fail closed!
+    {
+        let mut b = FuncBuilder::new(
+            mk_item(9977),
+            Signature {
+                arguments: vec![T_BOOL, T_I32, T_MUT_VAL],
+                result: T_I32,
+                abi: AbiSignature {
+                    parameters: 3,
+                    ..AbiSignature::default()
+                },
+            },
+        );
+        let e = FuncBuilder::ENTRY;
+        let cond = b.param(T_BOOL, NO_ORIGIN);
+        let x = b.param(T_I32, NO_ORIGIN);
+        let other_mut = b.param(T_MUT_VAL, NO_ORIGIN);
+        let bb_t = b.block();
+        let bb_f = b.block();
+        let bb_join = b.block();
+        let l_param = b.block_param(bb_join, T_MUT_VAL, NO_ORIGIN);
+        let arm1 = b.block();
+        let arm_dead = b.block();
+
+        let g = b.op(
+            e,
+            OpKind::Aggregate {
+                ty: T_VAL,
+                variant: 1,
+                active_field: None,
+                fields: vec![x],
+            },
+            T_VAL,
+            NO_ORIGIN,
+        );
+        b.terminate(
+            e,
+            RTerm::Switch {
+                scrut: cond,
+                scrut_ty: T_BOOL,
+                cases: vec![SwitchCase::bare(1, bb_t)],
+                default: BlockTarget::bare(bb_f),
+            },
+        );
+        let r_g = b.op(
+            bb_t,
+            OpKind::BorrowView {
+                root: Root::Value(g),
+                path: Vec::new(),
+                mutable: true,
+            },
+            T_MUT_VAL,
+            NO_ORIGIN,
+        );
+        b.terminate(bb_t, RTerm::Goto(BlockTarget::new(bb_join, vec![r_g])));
+        b.terminate(
+            bb_f,
+            RTerm::Goto(BlockTarget::new(bb_join, vec![other_mut])),
+        );
+        b.effect(
+            bb_join,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: mk_item(9998),
+                    link_name: s_sink,
+                },
+                args: vec![l_param],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Ordinary,
+            },
+            NO_ORIGIN,
+        );
+        let d = b.op(bb_join, OpKind::Discriminant(g), T_U8, NO_ORIGIN);
+        b.terminate(
+            bb_join,
+            RTerm::Switch {
+                scrut: d,
+                scrut_ty: T_U8,
+                cases: vec![SwitchCase::bare(1, arm1)],
+                default: BlockTarget::bare(arm_dead),
+            },
+        );
+        let c1 = b.op(arm1, constant(1), T_I32, NO_ORIGIN);
+        b.terminate(arm1, RTerm::Return(Some(c1)));
+        let c9 = b.op(arm_dead, constant(9), T_I32, NO_ORIGIN);
+        b.terminate(arm_dead, RTerm::Return(Some(c9)));
+
+        let mut f = b.finish();
+        run_checked(&mut f);
+        assert!(
+            f.blocks.iter().any(|blk| {
+                blk.plain_ops
+                    .iter()
+                    .any(|op| matches!(op.kind, OpKind::Const(ConstTree::Scalar { bits: 9, .. })))
+            }),
+            "SOUNDNESS: mutable borrow across CFG join MUST NOT fold Discriminant:\n{f:#?}"
+        );
+    }
+}
+
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "self-contained Option<Hook> NullNiche + Tag fixture testing post-match drop merge threading and fail-closed soundness"
+)]
+fn wave7b_dominating_discr_threads_post_match_drop_merge_and_folds_inner_tag() {
+    use crate::jir::types::{
+        FieldDescriptor, FieldKey, SpecializedEnumRepr, VariantDescriptor, WireEnumRepr,
+    };
+    use std::num::NonZeroU64;
+
+    const T_U8: TypeId = TypeId(20);
+    const T_I32: TypeId = TypeId(21);
+    const T_HOOK: TypeId = TypeId(22);
+    const T_OPT_HOOK: TypeId = TypeId(23);
+
+    let mut interns = crate::jir::interns::Interns::new();
+    let s_h0 = interns.intern_str("State");
+    let s_h1 = interns.intern_str("Effect");
+    let s_h2 = interns.intern_str("Memo");
+    let s_none = interns.intern_str("None");
+    let s_some = interns.intern_str("Some");
+    let s_hook = interns.intern_str("test::Hook");
+    let s_opt = interns.intern_str("test::OptionHook");
+    let s_eff_a = interns.intern_str("test::eff_a");
+    let s_eff_b = interns.intern_str("test::eff_b");
+    let s_drop_memo = interns.intern_str("test::drop_memo");
+    let s_drop_other = interns.intern_str("test::drop_other");
+    let desc = |id: TypeId, kind: TypeKind, layout: LayoutFacts, js: JsFacts| TypeDescriptor {
+        id,
+        name: None,
+        kind,
+        layout,
+        js,
+    };
+
+    let mk_item = |h: u64| ItemId {
+        definition: DefinitionId {
+            crate_id: 1,
+            local_hash: h,
+        },
+        instantiation: 0,
+    };
+
+    let mk_int = |id: TypeId, signed: bool, width: IntWidth| {
+        desc(
+            id,
+            TypeKind::Integer { signed, width },
+            LayoutFacts::sized(
+                u64::from(width.bytes()),
+                NonZeroU64::new(u64::from(width.bytes())).unwrap(),
+            ),
+            JsFacts {
+                shape: JsShape::Int(IntFacts { signed, width }),
+                ..JsFacts::plain(id)
+            },
+        )
+    };
+    interns.types.insert(mk_int(T_U8, false, IntWidth::W8));
+    interns.types.insert(mk_int(T_I32, true, IntWidth::W32));
+
+    // Hook: 3-variant Tag enum (0=State, 1=Effect, 2=Memo).
+    let mut jf_hook = JsFacts::plain(T_HOOK);
+    jf_hook.is_indirect = true;
+    jf_hook.shape = JsShape::Enum(WireEnumRepr::Tag { fieldless: false });
+    let mut hook_desc = desc(
+        T_HOOK,
+        TypeKind::Adt {
+            def: DefinitionId {
+                crate_id: 0,
+                local_hash: 821,
+            },
+            args: Vec::new(),
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
+            kind: AdtKind::Enum {
+                variants: IndexVec::from(vec![
+                    VariantDescriptor {
+                        name: s_h0,
+                        fields: IndexVec::from(vec![FieldDescriptor {
+                            key: FieldKey::Index(0),
+                            ty: T_I32,
+                            offset: 4,
+                        }]),
+                        logical_discr: 0,
+                    },
+                    VariantDescriptor {
+                        name: s_h1,
+                        fields: IndexVec::from(vec![FieldDescriptor {
+                            key: FieldKey::Index(0),
+                            ty: T_I32,
+                            offset: 4,
+                        }]),
+                        logical_discr: 1,
+                    },
+                    VariantDescriptor {
+                        name: s_h2,
+                        fields: IndexVec::from(vec![FieldDescriptor {
+                            key: FieldKey::Index(0),
+                            ty: T_I32,
+                            offset: 4,
+                        }]),
+                        logical_discr: 2,
+                    },
+                ]),
+                tag_layout: EnumTagLayout::Direct(IntWidth::W8),
+                result_ok_variant: None,
+                tag_key: None,
+                meta: EnumMeta::default(),
+            },
+        },
+        LayoutFacts::sized(8, NonZeroU64::new(4).unwrap()),
+        jf_hook,
+    );
+    hook_desc.name = Some(s_hook);
+    interns.types.insert(hook_desc);
+
+    // Option<Hook>: 2-variant NullNiche enum (0=None, 1=Some(Hook)).
+    let mut jf_opt = JsFacts::plain(T_OPT_HOOK);
+    jf_opt.shape = JsShape::Enum(WireEnumRepr::Tag { fieldless: false });
+    let mut opt_desc = desc(
+        T_OPT_HOOK,
+        TypeKind::Adt {
+            def: DefinitionId {
+                crate_id: 0,
+                local_hash: 822,
+            },
+            args: Vec::new(),
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
+            kind: AdtKind::Enum {
+                variants: IndexVec::from(vec![
+                    VariantDescriptor {
+                        name: s_none,
+                        fields: IndexVec::new(),
+                        logical_discr: 0,
+                    },
+                    VariantDescriptor {
+                        name: s_some,
+                        fields: IndexVec::from(vec![FieldDescriptor {
+                            key: FieldKey::Index(0),
+                            ty: T_HOOK,
+                            offset: 0,
+                        }]),
+                        logical_discr: 1,
+                    },
+                ]),
+                tag_layout: EnumTagLayout::Direct(IntWidth::W8),
+                result_ok_variant: None,
+                tag_key: None,
+                meta: EnumMeta::default(),
+            },
+        },
+        LayoutFacts::sized(8, NonZeroU64::new(4).unwrap()),
+        jf_opt,
+    );
+    opt_desc.name = Some(s_opt);
+    interns.types.insert(opt_desc);
+    let mut tbl = interns.types.clone();
+    tbl.set_specialized_enum_repr(
+        T_OPT_HOOK,
+        SpecializedEnumRepr::NullNiche {
+            none_variant: VariantIdx(0),
+            some_variant: VariantIdx(1),
+        },
+    );
+
+    let build_post_match_drop = |hash: u64, other_hook_also_merges: bool| {
+        let mut b = FuncBuilder::new(
+            mk_item(hash),
+            Signature {
+                arguments: vec![T_OPT_HOOK],
+                result: T_I32,
+                abi: AbiSignature {
+                    parameters: 1,
+                    ..AbiSignature::default()
+                },
+            },
+        );
+        let e_blk = FuncBuilder::ENTRY;
+        let opt_val = b.param(T_OPT_HOOK, NO_ORIGIN);
+        let bb_none = b.block();
+        let bb_some = b.block();
+        let bb_memo = b.block();
+        let bb_other_hook = b.block();
+        let bb_merge = b.block();
+        let bb_drop_some = b.block();
+        let bb_drop_memo = b.block();
+        let bb_drop_other = b.block();
+        let bb_after = b.block();
+
+        let d_opt = b.op(e_blk, OpKind::Discriminant(opt_val), T_U8, NO_ORIGIN);
+        b.terminate(
+            e_blk,
+            RTerm::Switch {
+                scrut: d_opt,
+                scrut_ty: T_U8,
+                cases: vec![SwitchCase::bare(0, bb_none), SwitchCase::bare(1, bb_some)],
+                default: BlockTarget::bare(bb_none),
+            },
+        );
+
+        // None arm: calls eff_a(), jumps to bb_merge.
+        b.effect(
+            bb_none,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: mk_item(9981),
+                    link_name: s_eff_a,
+                },
+                args: Vec::new(),
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Ordinary,
+            },
+            NO_ORIGIN,
+        );
+        b.terminate(bb_none, RTerm::Goto(BlockTarget::bare(bb_merge)));
+
+        // Some arm: extracts Hook payload and switches on Hook's discriminant.
+        let hook1 = b.op(
+            bb_some,
+            OpKind::Field {
+                base: opt_val,
+                variant: Some(1),
+                field: 0,
+            },
+            T_HOOK,
+            NO_ORIGIN,
+        );
+        let d_hook1 = b.op(bb_some, OpKind::Discriminant(hook1), T_U8, NO_ORIGIN);
+        b.terminate(
+            bb_some,
+            RTerm::Switch {
+                scrut: d_hook1,
+                scrut_ty: T_U8,
+                cases: vec![SwitchCase::bare(2, bb_memo)],
+                default: BlockTarget::bare(bb_other_hook),
+            },
+        );
+
+        // Memo arm: calls eff_b(), jumps to bb_merge.
+        b.effect(
+            bb_memo,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: mk_item(9982),
+                    link_name: s_eff_b,
+                },
+                args: Vec::new(),
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Ordinary,
+            },
+            NO_ORIGIN,
+        );
+        b.terminate(bb_memo, RTerm::Goto(BlockTarget::bare(bb_merge)));
+
+        // Other Hook variant arm: either exits early (positive) or also jumps to bb_merge (negative).
+        if other_hook_also_merges {
+            b.terminate(bb_other_hook, RTerm::Goto(BlockTarget::bare(bb_merge)));
+        } else {
+            let c99 = b.op(bb_other_hook, constant(99), T_I32, NO_ORIGIN);
+            b.terminate(bb_other_hook, RTerm::Return(Some(c99)));
+        }
+
+        // Post-match drop merge block: checks Option discriminant again, then Hook discriminant.
+        let d_opt_drop = b.op(bb_merge, OpKind::Discriminant(opt_val), T_U8, NO_ORIGIN);
+        b.terminate(
+            bb_merge,
+            RTerm::Switch {
+                scrut: d_opt_drop,
+                scrut_ty: T_U8,
+                cases: vec![
+                    SwitchCase::bare(0, bb_after),
+                    SwitchCase::bare(1, bb_drop_some),
+                ],
+                default: BlockTarget::bare(bb_after),
+            },
+        );
+
+        let hook2 = b.op(
+            bb_drop_some,
+            OpKind::Field {
+                base: opt_val,
+                variant: Some(1),
+                field: 0,
+            },
+            T_HOOK,
+            NO_ORIGIN,
+        );
+        let d_hook2 = b.op(bb_drop_some, OpKind::Discriminant(hook2), T_U8, NO_ORIGIN);
+        b.terminate(
+            bb_drop_some,
+            RTerm::Switch {
+                scrut: d_hook2,
+                scrut_ty: T_U8,
+                cases: vec![SwitchCase::bare(2, bb_drop_memo)],
+                default: BlockTarget::bare(bb_drop_other),
+            },
+        );
+
+        b.effect(
+            bb_drop_memo,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: mk_item(9983),
+                    link_name: s_drop_memo,
+                },
+                args: Vec::new(),
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Ordinary,
+            },
+            NO_ORIGIN,
+        );
+        b.terminate(bb_drop_memo, RTerm::Goto(BlockTarget::bare(bb_after)));
+
+        b.effect(
+            bb_drop_other,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: mk_item(9984),
+                    link_name: s_drop_other,
+                },
+                args: Vec::new(),
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Ordinary,
+            },
+            NO_ORIGIN,
+        );
+        b.terminate(bb_drop_other, RTerm::Goto(BlockTarget::bare(bb_after)));
+
+        let c0 = b.op(bb_after, constant(0), T_I32, NO_ORIGIN);
+        b.terminate(bb_after, RTerm::Return(Some(c0)));
+        b.finish()
+    };
+
+    let calls_link_name = |f: &Func, name: StrId| {
+        f.blocks.iter().any(|blk| {
+            blk.plain_ops.iter().any(|op| {
+                matches!(
+                    op.kind,
+                    OpKind::Call {
+                        callee: RCallee::Direct { link_name, .. },
+                        ..
+                    } if link_name == name
+                )
+            })
+        })
+    };
+
+    // 1. Positive: only None and Some(Memo) reach bb_merge -> bb_merge threads and inner drop switch folds!
+    let mut f_pos = build_post_match_drop(9988, false);
+    f_pos.verify(&tbl).expect("pre pos verify");
+    let mut witnesses = Vec::new();
+    assert!(run_with_interns(
+        &mut f_pos,
+        &tbl,
+        &interns,
+        &Options::default(),
+        &mut witnesses
+    ));
+    f_pos.verify(&tbl).expect("post pos verify");
+    for w in &witnesses {
+        w.check(&tbl).expect("all witnesses must verify");
+    }
+    assert!(
+        !calls_link_name(&f_pos, s_drop_other),
+        "dead drop_other arm must be completely eliminated after threading + dominating inner tag fold:\n{f_pos:#?}"
+    );
+    assert!(
+        calls_link_name(&f_pos, s_eff_a)
+            && calls_link_name(&f_pos, s_eff_b)
+            && calls_link_name(&f_pos, s_drop_memo),
+        "live paths eff_a, eff_b, and drop_memo must be preserved:\n{f_pos:#?}"
+    );
+    assert_eq!(
+        f_pos
+            .blocks
+            .iter()
+            .filter(|blk| matches!(blk.term, RTerm::Switch { .. }))
+            .count(),
+        2,
+        "only the 2 original entry switches (Option + Hook) should remain; both drop switches must vanish:\n{f_pos:#?}"
+    );
+
+    // 2. Negative: when non-Memo Hook variants also reach bb_merge, drop_other MUST remain reachable!
+    let mut f_neg = build_post_match_drop(9989, true);
+    f_neg.verify(&tbl).expect("pre neg verify");
+    let mut w_neg = Vec::new();
+    let _ = run_with_interns(&mut f_neg, &tbl, &interns, &Options::default(), &mut w_neg);
+    f_neg.verify(&tbl).expect("post neg verify");
+    for w in &w_neg {
+        w.check(&tbl).expect("neg witnesses must verify");
+    }
+    assert!(
+        calls_link_name(&f_neg, s_drop_other),
+        "SOUNDNESS: drop_other MUST remain reachable when non-Memo Hook variants reach bb_merge:\n{f_neg:#?}"
+    );
 }

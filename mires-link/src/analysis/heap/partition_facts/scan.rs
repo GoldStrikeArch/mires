@@ -242,7 +242,7 @@ impl<'a, F: Borrow<Func>> PartitionFactsScanner<'a, F> {
             let std_crate_ids = self.std_crate_ids;
             let rc_tables = &mut self.rc_tables;
             self.rc_table_by_key.entry(tkey).or_insert_with(|| {
-                let entries = collect_rc_family_entries(&interns.types, std_crate_ids);
+                let entries = collect_rc_family_entries(&interns.types, interns, std_crate_ids);
                 if entries.is_empty() {
                     None
                 } else {

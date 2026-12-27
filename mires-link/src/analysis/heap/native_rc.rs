@@ -8,11 +8,13 @@ use std::sync::OnceLock;
 use mires_jir_ssa::repr::{CellId, Func, OpKind, RCallee, Root, ValueId};
 use mires_object::jir::interns::Interns;
 use mires_object::jir::semantic::{
-    BodySemantic, CallSemantic, CastKind, ConstTree, DropGlue, Signature, StandardOperation,
+    BodySemantic, CallSemantic, CastKind, ConstTree, DropGlue, HostPayload, Signature,
+    StandardOperation,
 };
 use mires_object::jir::types::{
-    AdtKind, AllocatorIdentity, BoundaryKind, EnumTagLayout, IntWidth, NominalAbi, PinnedBoundary,
-    RepresentationCandidate, TypeId, TypeKind, TypeTable, VariantIdx,
+    AdtKind, AllocatorIdentity, BoundaryKind, EnumTagLayout, FieldKey, IntWidth, IteratorIdentity,
+    NominalAbi, PinnedBoundary, RepresentationCandidate, StructBoundaryKind, StructCandidate,
+    TypeId, TypeKind, TypeTable, VariantIdx,
 };
 use mires_object::object::ItemKind;
 
@@ -85,6 +87,10 @@ fn log_native_rc_disq(
 /// handle discovered in a `TypeTable`, used identically by monolithic and ThinLTO partition
 /// closure solving without needing to decode sibling `TypeTable`s.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "compact wire-matched per-handle catalog flags for monolithic and ThinLTO NativeRc closure"
+)]
 pub(super) struct RcFamilyEntry {
     pub(super) handle_ty: TypeId,
     pub(super) pointee_ty: TypeId,
@@ -93,6 +99,10 @@ pub(super) struct RcFamilyEntry {
     pub(super) elig_non_fat: bool,
     pub(super) elig_fat: bool,
     pub(super) is_dyn_pointee: bool,
+    /// Structural eligibility of `pointee_ty` for intrusive `NativeRc { $rc, $wc, ...fields }`.
+    pub(super) intrusive_payload_elig: bool,
+    /// Whether `pointee_ty` (or its peeled target) declares custom `impl Drop` (`has_own_drop`).
+    pub(super) pointee_has_own_drop: bool,
 }
 
 impl RcFamilyEntry {
@@ -188,9 +198,197 @@ impl HeapPlan {
     }
 }
 
+/// Property names reserved by mires runtime carriers, pointers, enums, or JS prototypes that
+/// must never collide with an intrusive `NativeRc` payload struct field.
+const RESERVED_INTRUSIVE_RC_KEYS: &[&str] = &[
+    "$rc",
+    "$wc",
+    "$v",
+    "$b",
+    "$o",
+    "$l",
+    "$w",
+    "$s",
+    "$p",
+    "$m",
+    "$f",
+    "$bo",
+    "$es",
+    "$pr",
+    "$ps",
+    "$rp",
+    "$r",
+    "TAG",
+    "__proto__",
+];
+
+#[inline]
+fn is_reserved_intrusive_rc_key(key: &str) -> bool {
+    RESERVED_INTRUSIVE_RC_KEYS.contains(&key)
+}
+
+/// Returns `true` when `peeled` (or any nested field) could structurally qualify for
+/// `PodFlatPlan` (>=4-byte pure `u8`/`i8` non-drop struct lowered to `Uint8Array`/`Int8Array`
+/// rather than a plain JS object).
+fn is_potential_pod_flat_struct(table: &TypeTable, peeled: TypeId) -> bool {
+    let Some(desc) = table.get(peeled) else {
+        return true;
+    };
+    if desc.layout.needs_drop()
+        || desc.layout.has_own_drop()
+        || !desc.layout.size().is_some_and(|sz| sz >= 4)
+    {
+        return false;
+    }
+    let mut stack = vec![peeled];
+    let mut seen = BTreeSet::new();
+    let mut has_byte_leaf = false;
+    while let Some(cur) = stack.pop() {
+        let cur_peeled = table.peeled(cur);
+        if !seen.insert(cur_peeled) {
+            continue;
+        }
+        let Some(d) = table.get(cur_peeled) else {
+            return true;
+        };
+        if d.layout.is_zst() {
+            continue;
+        }
+        if !d.layout.is_sized() || d.layout.needs_drop() || d.layout.has_own_drop() {
+            return false;
+        }
+        match &d.kind {
+            TypeKind::Integer {
+                width: IntWidth::W8,
+                ..
+            } => {
+                has_byte_leaf = true;
+            }
+            TypeKind::Array { element, length } => {
+                if *length == 0 {
+                    return false;
+                }
+                let el = table.peeled(*element);
+                if matches!(
+                    table.get(el).map(|ed| &ed.kind),
+                    Some(TypeKind::Integer {
+                        width: IntWidth::W8,
+                        ..
+                    })
+                ) {
+                    has_byte_leaf = true;
+                } else {
+                    return false;
+                }
+            }
+            TypeKind::Adt {
+                kind: AdtKind::Struct { fields, .. },
+                ..
+            } => {
+                for f in fields {
+                    stack.push(f.ty);
+                }
+            }
+            TypeKind::Tuple(elems) => {
+                for &e in elems {
+                    stack.push(e);
+                }
+            }
+            _ => return false,
+        }
+    }
+    has_byte_leaf
+}
+
+/// Single-source-of-truth structural eligibility & JS property key extraction for intrusive
+/// `NativeRc { $rc, $wc, ...fields }` payloads.
+///
+/// Returns `Some(field_keys)` in exact declaration order (honoring
+/// [`crate::lower::js::value::can_omit_zst_struct_fields`]) iff `pointee_ty` is a non-transparent,
+/// sized, non-ZST, indirect, plain Rust-ABI `AdtKind::Struct` with no special representation,
+/// boundary, iterator, `UnsafeCell`, `export_schemas`, `PodFlat`, or reserved-key collision, and
+/// at least one non-ZST field.
+pub(crate) fn extract_intrusive_struct_field_keys(
+    table: &TypeTable,
+    interns: &Interns,
+    pointee_ty: TypeId,
+) -> Option<Vec<String>> {
+    if table.peeled(pointee_ty) != pointee_ty {
+        return None;
+    }
+    let desc = table.get(pointee_ty)?;
+    if desc.js.peeled != desc.id
+        || desc.js.transparent.is_some()
+        || desc.js.crosses_transparent_union
+        || desc.js.unsized_tail().is_some()
+        || !desc.js.is_indirect
+        || !desc.layout.is_sized()
+        || desc.layout.is_zst()
+        || desc.candidate() != RepresentationCandidate::None
+        || desc.boundary() != PinnedBoundary::None
+        || desc.boundary_kind() != BoundaryKind::None
+        || desc.iterator() != IteratorIdentity::None
+        || desc.abi() != NominalAbi::Rust
+        || super::is_unsafe_cell_descriptor(desc, interns)
+        || interns.export_schemas.contains_key(&pointee_ty)
+    {
+        return None;
+    }
+    let TypeKind::Adt {
+        abi: NominalAbi::Rust,
+        boundary: PinnedBoundary::None,
+        kind: AdtKind::Struct { fields, meta, .. },
+        ..
+    } = &desc.kind
+    else {
+        return None;
+    };
+    if meta.candidate != StructCandidate::None
+        || meta.boundary_kind != StructBoundaryKind::None
+        || meta.iterator != IteratorIdentity::None
+        || is_potential_pod_flat_struct(table, pointee_ty)
+    {
+        return None;
+    }
+    let omit_zst = crate::lower::js::value::can_omit_zst_struct_fields(table, interns, pointee_ty);
+    let mut keys = Vec::with_capacity(fields.len());
+    let mut seen = BTreeSet::new();
+    let mut non_zst_count = 0usize;
+    for field in fields {
+        let is_zst = table.is_zst(field.ty);
+        if !is_zst {
+            non_zst_count += 1;
+        }
+        if omit_zst && is_zst {
+            continue;
+        }
+        let key = match field.key {
+            FieldKey::Name(id) => interns.str(id)?.to_owned(),
+            FieldKey::Index(i) => i.to_string(),
+            FieldKey::Transparent => return None,
+        };
+        if key.is_empty() || is_reserved_intrusive_rc_key(&key) || !seen.insert(key.clone()) {
+            return None;
+        }
+        keys.push(key);
+    }
+    (non_zst_count > 0 && !keys.is_empty()).then_some(keys)
+}
+
+/// Whether `pointee_ty` structurally qualifies for intrusive `NativeRc { $rc, $wc, ...fields }`.
+#[inline]
+pub(crate) fn is_intrusive_payload_struct_eligible(
+    table: &TypeTable,
+    interns: &Interns,
+    pointee_ty: TypeId,
+) -> bool {
+    extract_intrusive_struct_field_keys(table, interns, pointee_ty).is_some()
+}
+
 /// Collects every global `Rc`/`Arc`/`Weak` family record in `table` in deterministic `TypeId` order.
 pub(super) fn collect_rc_family_entries(
     table: &TypeTable,
+    interns: &Interns,
     std_crate_ids: &BTreeSet<u64>,
 ) -> Vec<RcFamilyEntry> {
     let mut entries = Vec::new();
@@ -205,6 +403,14 @@ pub(super) fn collect_rc_family_entries(
             table.get(peeled_pointee_ty).map(|d| &d.kind),
             Some(TypeKind::Dynamic { .. })
         );
+        let intrusive_payload_elig =
+            is_intrusive_payload_struct_eligible(table, interns, pointee_ty);
+        let pointee_has_own_drop = table
+            .get(pointee_ty)
+            .is_some_and(|d| d.layout.has_own_drop())
+            || table
+                .get(peeled_pointee_ty)
+                .is_some_and(|d| d.layout.has_own_drop());
         entries.push(RcFamilyEntry {
             handle_ty: desc.id,
             pointee_ty,
@@ -213,6 +419,8 @@ pub(super) fn collect_rc_family_entries(
             elig_non_fat: pointee_is_native_rc_eligible(table, pointee_ty, false, false),
             elig_fat: pointee_is_native_rc_eligible(table, pointee_ty, true, false),
             is_dyn_pointee,
+            intrusive_payload_elig,
+            pointee_has_own_drop,
         });
     }
     entries.sort_unstable();
@@ -735,6 +943,34 @@ pub(crate) const fn std_op_needs_rc_raw_map(op: StandardOperation) -> bool {
     )
 }
 
+/// Whether `op` exposes `&mut T`, detaches `Weak` cells in-place, or downcasts from `dyn Trait`
+/// and therefore disqualifies its target `Rc`/`Arc` family from intrusive
+/// `{ $rc, $wc, ...fields }` layout (preventing `__rt.overwrite` from stripping `$rc`/`$wc` or
+/// colliding with non-intrusive `Rc<dyn Trait>` cells).
+#[inline]
+pub(crate) const fn std_op_disqualifies_intrusive_rc(op: StandardOperation) -> bool {
+    matches!(
+        op,
+        StandardOperation::NativeRcGetMutUnchecked
+            | StandardOperation::NativeRcDetachWeak
+            | StandardOperation::NativeRcDowncastUnchecked
+            | StandardOperation::RcGetMut
+            | StandardOperation::RcMakeMut
+    )
+}
+
+/// Whether `op` produces a raw `*const T` pointer directly from a `NativeRc`/`NativeWeak` cell.
+#[inline]
+pub(crate) const fn std_op_produces_rc_raw_ptr(op: StandardOperation) -> bool {
+    matches!(
+        op,
+        StandardOperation::NativeRcAsPtr
+            | StandardOperation::NativeRcIntoRaw
+            | StandardOperation::NativeWeakAsPtr
+            | StandardOperation::NativeWeakIntoRaw
+    )
+}
+
 /// Whether `op` observes strong/weak refcounts, `Weak` liveness, or raw refcount manipulation on
 /// a `NativeRc`/`NativeWeak` family.
 #[inline]
@@ -819,8 +1055,8 @@ fn classify_rc_plan_item_target(
 }
 
 /// Accumulated per-function `NativeRc` layout-escape disqualifications, coercion equivalence
-/// edges, container-mode conversion dependencies, and raw-map / count-observation facts collected
-/// during heap analysis.
+/// edges, container-mode conversion dependencies, raw-map / count-observation facts, and
+/// intrusive-`NativeRc` eligibility disqualifiers collected during heap analysis.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(super) struct NativeRcAuditAcc {
     pub(super) disqualified_handles: TrackedSet<TypeId>,
@@ -847,6 +1083,23 @@ pub(super) struct NativeRcAuditAcc {
     pub(super) count_observed_handles: TrackedSet<TypeId>,
     /// Pointee types (unpeeled + peeled) targeted by count-observing pointee-only ops.
     pub(super) count_observed_pointees: BTreeSet<TypeId>,
+    /// Globally disables intrusive `NativeRc` (unknown-target mutable RC op or fallback item).
+    pub(super) intrusive_disq_all: bool,
+    /// Global `Rc`/`Arc`/`Weak` handle `TypeId`s disqualified from intrusive `NativeRc`
+    /// (`PointerCoercion`/`DynUpcast`, `get_mut*`, `make_mut`, `detach_weak`, `downcast`).
+    pub(super) intrusive_disq_handles: BTreeSet<TypeId>,
+    /// Peeled indirect struct `TypeId`s disqualified from intrusive `NativeRc` (JS export,
+    /// foreign, non-opaque host boundary, raw-byte intrinsics, non-preserving transmutes).
+    pub(super) intrusive_disq_pointees: BTreeSet<TypeId>,
+    /// Peeled indirect struct `TypeId`s from which a raw pointer can be produced (`RawView`,
+    /// `PtrToPtr` to struct ptr, `NativeRcAsPtr`/`IntoRaw`, `NativeWeakAsPtr`/`IntoRaw`).
+    pub(super) intrusive_raw_ptr_pointees: BTreeSet<TypeId>,
+    /// Peeled indirect struct `TypeId`s that undergo whole-struct overwrite (`StoreThrough`,
+    /// `copy*`, `swap*`, `write_via_move`, `volatile_store`).
+    pub(super) whole_struct_mutated_pointees: BTreeSet<TypeId>,
+    /// Peeled pointee `TypeId`s involved in a raw pointer cast/transmute between two distinct
+    /// non-ZST pointee types (guards intrusive raw-pointer recovery).
+    pub(super) non_zst_raw_ptr_cast_pointees: BTreeSet<TypeId>,
 }
 
 impl NativeRcAuditAcc {
@@ -862,6 +1115,12 @@ impl NativeRcAuditAcc {
             && self.raw_int_to_ptr_pointees.is_empty()
             && self.count_observed_handles.is_empty()
             && self.count_observed_pointees.is_empty()
+            && !self.intrusive_disq_all
+            && self.intrusive_disq_handles.is_empty()
+            && self.intrusive_disq_pointees.is_empty()
+            && self.intrusive_raw_ptr_pointees.is_empty()
+            && self.whole_struct_mutated_pointees.is_empty()
+            && self.non_zst_raw_ptr_cast_pointees.is_empty()
     }
 
     pub(super) fn merge(&mut self, other: Self) {
@@ -879,12 +1138,72 @@ impl NativeRcAuditAcc {
             .merge(other.count_observed_handles);
         self.count_observed_pointees
             .extend(other.count_observed_pointees);
+        self.intrusive_disq_all |= other.intrusive_disq_all;
+        self.intrusive_disq_handles
+            .extend(other.intrusive_disq_handles);
+        self.intrusive_disq_pointees
+            .extend(other.intrusive_disq_pointees);
+        self.intrusive_raw_ptr_pointees
+            .extend(other.intrusive_raw_ptr_pointees);
+        self.whole_struct_mutated_pointees
+            .extend(other.whole_struct_mutated_pointees);
+        self.non_zst_raw_ptr_cast_pointees
+            .extend(other.non_zst_raw_ptr_cast_pointees);
     }
 
     pub(super) fn mark_all(&mut self) {
         self.disqualified_handles.mark_all();
         self.raw_map_handles.mark_all();
         self.count_observed_handles.mark_all();
+        self.intrusive_disq_all = true;
+    }
+
+    pub(super) fn record_intrusive_rc_op_target(
+        &mut self,
+        table: Option<&TypeTable>,
+        std_crate_ids: &BTreeSet<u64>,
+        op: StandardOperation,
+        target: Option<NativeRcHookTarget>,
+    ) {
+        if std_op_disqualifies_intrusive_rc(op) {
+            match target {
+                Some(NativeRcHookTarget::Handle(h)) => {
+                    self.intrusive_disq_handles.insert(h);
+                }
+                Some(NativeRcHookTarget::Pointee(pt)) => {
+                    self.intrusive_disq_pointees
+                        .insert(table.map_or(pt, |t| t.peeled(pt)));
+                }
+                None => {
+                    self.intrusive_disq_all = true;
+                }
+            }
+        }
+        if std_op_produces_rc_raw_ptr(op) {
+            match (target, table) {
+                (Some(NativeRcHookTarget::Handle(h)), Some(t)) => {
+                    if let Some((pt, _)) = global_rc_or_weak_pointee_and_inner(t, h, std_crate_ids)
+                    {
+                        let peeled = t.peeled(pt);
+                        if is_indirect_struct_ty(t, peeled) {
+                            self.intrusive_raw_ptr_pointees.insert(peeled);
+                        }
+                    } else {
+                        self.intrusive_disq_handles.insert(h);
+                    }
+                }
+                (Some(NativeRcHookTarget::Handle(h)), None) => {
+                    self.intrusive_disq_handles.insert(h);
+                }
+                (Some(NativeRcHookTarget::Pointee(pt)), t_opt) => {
+                    let peeled = t_opt.map_or(pt, |t| t.peeled(pt));
+                    self.intrusive_raw_ptr_pointees.insert(peeled);
+                }
+                (None, _) => {
+                    self.intrusive_disq_all = true;
+                }
+            }
+        }
     }
 
     pub(super) fn record_rc_op_target(
@@ -1231,6 +1550,166 @@ struct DisqCtx<'a> {
     std_crate_ids: &'a BTreeSet<u64>,
     item_name: &'a str,
     interns: Option<&'a Interns>,
+}
+
+/// Whether `peeled` is a sized, non-ZST, indirect `AdtKind::Struct` (potential intrusive
+/// `NativeRc` payload).
+#[inline]
+fn is_indirect_struct_ty(table: &TypeTable, peeled: TypeId) -> bool {
+    table.get(peeled).is_some_and(|d| {
+        d.js.is_indirect
+            && d.layout.is_sized()
+            && !d.layout.is_zst()
+            && matches!(
+                d.kind,
+                TypeKind::Adt {
+                    kind: AdtKind::Struct { .. },
+                    ..
+                }
+            )
+    })
+}
+
+/// Whether `payload` is an internal host marker that treats Rust values opaquely (callbacks,
+/// `HostBox`, tasks, `mires.map.*`) without reflecting on JS object property keys (`Object.keys`,
+/// `for..in`, `JSON.stringify`, `rawtojs`, `opaquetojs`, `#[js_extern]`, or `js!{}` blocks).
+fn is_intrusive_safe_host_payload(interns: &Interns, payload: &HostPayload) -> bool {
+    match payload {
+        HostPayload::Map { .. } => true,
+        HostPayload::Marker { section, .. } => matches!(
+            interns.str(*section),
+            Some(
+                "mires.host.callback0"
+                    | "mires.host.callback1"
+                    | "mires.host.callback2"
+                    | "mires.host.callback3"
+                    | "mires.host.callback4"
+                    | "mires.host.callbackmut"
+                    | "mires.host.callbackonce"
+                    | "mires.host.callbackdisposable"
+                    | "mires.host.callbackscoped"
+                    | "mires.host.callbackscopedmut"
+                    | "mires.host.callbackscopedonce"
+                    | "mires.host.task"
+                    | "mires.host.try"
+                    | "mires.host.once"
+                    | "mires.host.init"
+                    | "mires.host.boxnew"
+                    | "mires.host.boxref"
+                    | "mires.host.boxmut"
+                    | "mires.host.boxval"
+                    | "mires.host.boxtake"
+                    | "mires.host.boxdrop"
+                    | "mires.host.boxalive"
+            )
+        ),
+        HostPayload::Extern(_) | HostPayload::Block(_) => false,
+    }
+}
+
+/// Iteratively collects any sized indirect struct reachable inside `root_ty` and disqualifies it
+/// from intrusive `NativeRc { $rc, $wc, ...fields }` (protecting JS export, foreign, host,
+/// raw-byte intrinsic, and non-preserving transmute boundaries against observing `$rc`/`$wc`).
+fn disqualify_intrusive_mentioned_structs(
+    ctx: DisqCtx<'_>,
+    root_ty: TypeId,
+    opaque_boundary: bool,
+    reason: &str,
+    acc: &mut NativeRcAuditAcc,
+) {
+    let DisqCtx {
+        table,
+        std_crate_ids,
+        item_name,
+        interns,
+    } = ctx;
+    if acc.intrusive_disq_all || acc.disqualified_handles.is_all() {
+        return;
+    }
+    let mut visited = BTreeSet::new();
+    let mut stack = vec![root_ty];
+    while let Some(ty) = stack.pop() {
+        if !visited.insert(ty) {
+            continue;
+        }
+        let peeled = table.peeled(ty);
+        if global_rc_or_weak_pointee_and_inner(table, ty, std_crate_ids).is_none()
+            && is_indirect_struct_ty(table, peeled)
+            && acc.intrusive_disq_pointees.insert(peeled)
+        {
+            log_native_rc_disq(item_name, reason, peeled, table, interns);
+        }
+        let Some(desc) = table.get(ty) else {
+            continue;
+        };
+        if opaque_boundary
+            && matches!(
+                desc.boundary_kind(),
+                BoundaryKind::HostBox
+                    | BoundaryKind::JsFn
+                    | BoundaryKind::JsCallback
+                    | BoundaryKind::DisposableCallback
+                    | BoundaryKind::Opaque
+            )
+        {
+            continue;
+        }
+        if let Some(inner) = desc.js.transparent {
+            stack.push(inner.ty);
+        }
+        match &desc.kind {
+            TypeKind::Reference { pointee, .. }
+            | TypeKind::RawPointer { pointee, .. }
+            | TypeKind::Array {
+                element: pointee, ..
+            }
+            | TypeKind::Slice(pointee)
+            | TypeKind::Pattern(pointee) => stack.push(*pointee),
+            TypeKind::Tuple(elems) => stack.extend(elems.iter().copied()),
+            TypeKind::Adt { args, kind, .. } => {
+                let walk_args = !opaque_boundary
+                    || matches!(kind, AdtKind::Opaque)
+                    || desc.candidate() != RepresentationCandidate::None
+                    || global_rc_or_weak_pointee_and_inner(table, ty, std_crate_ids).is_some()
+                    || matches!(
+                        desc.boundary_kind(),
+                        BoundaryKind::StdHashMap
+                            | BoundaryKind::StdHashSet
+                            | BoundaryKind::HostHashMap
+                    );
+                if walk_args {
+                    stack.extend(args.iter().copied());
+                }
+                match kind {
+                    AdtKind::Struct { fields, .. } | AdtKind::Union { fields, .. } => {
+                        for f in fields {
+                            if !opaque_boundary || !table.is_zst(f.ty) {
+                                stack.push(f.ty);
+                            }
+                        }
+                    }
+                    AdtKind::Enum { variants, .. } => {
+                        for v in variants {
+                            for f in &v.fields {
+                                if !opaque_boundary || !table.is_zst(f.ty) {
+                                    stack.push(f.ty);
+                                }
+                            }
+                        }
+                    }
+                    AdtKind::Opaque => {}
+                }
+            }
+            TypeKind::Closure { upvars, .. } | TypeKind::CoroutineClosure { upvars, .. } => {
+                stack.extend(upvars.iter().copied());
+            }
+            TypeKind::Coroutine(coro) => {
+                stack.extend(coro.upvars.iter().copied());
+                stack.extend(coro.saved_locals.iter().map(|s| s.ty));
+            }
+            _ => {}
+        }
+    }
 }
 
 /// Iteratively collects any global `Rc`/`Arc`/`Weak` handle or `RcInner`/`ArcInner` reachable
@@ -1756,6 +2235,8 @@ fn check_transmute_pair(
     );
     disqualify_mentioned_rc_types_inner(ctx, from, false, "transmute_from", acc);
     disqualify_mentioned_rc_types_inner(ctx, to, false, "transmute_to", acc);
+    disqualify_intrusive_mentioned_structs(ctx, from, false, "intrusive_transmute_from", acc);
+    disqualify_intrusive_mentioned_structs(ctx, to, false, "intrusive_transmute_to", acc);
     if native_rc_debug_enabled()
         && (
             acc.disqualified_handles.exact_len(),
@@ -1827,6 +2308,10 @@ fn record_raw_ptr_cast_edge(
         let b = table.peeled(to_pt);
         if a != b {
             acc.raw_ptr_cast_edges.insert((a, b));
+            if !table.is_zst(from_pt) && !table.is_zst(to_pt) {
+                acc.non_zst_raw_ptr_cast_pointees.insert(a);
+                acc.non_zst_raw_ptr_cast_pointees.insert(b);
+            }
         }
     }
 }
@@ -1861,11 +2346,23 @@ fn scan_cast_for_native_rc(
                 if let Some(sym) = interns.and_then(|i| i.str(inst.link_name)) {
                     if let Some((op, target)) = classify_rc_plan_item_target(link_table.get(sym)) {
                         acc.record_rc_op_target(Some(table), op, Some(target));
+                        acc.record_intrusive_rc_op_target(
+                            Some(table),
+                            std_crate_ids,
+                            op,
+                            Some(target),
+                        );
                     }
                 }
             }
             let from_rc = global_rc_or_weak_pointee_and_inner(table, from, std_crate_ids).is_some();
             let to_rc = global_rc_or_weak_pointee_and_inner(table, to, std_crate_ids).is_some();
+            if from_rc {
+                acc.intrusive_disq_handles.insert(from);
+            }
+            if to_rc {
+                acc.intrusive_disq_handles.insert(to);
+            }
             if from_rc && to_rc {
                 acc.equiv_edges.insert((from, to));
             } else if from_rc {
@@ -1880,6 +2377,12 @@ fn scan_cast_for_native_rc(
         }
         CastKind::PtrToPtr => {
             record_raw_ptr_cast_edge(table, std_crate_ids, from, to, acc);
+            if let Some(to_pt) = extract_ptr_pointee_stop_at_rc(table, to, std_crate_ids) {
+                let peeled_to = table.peeled(to_pt);
+                if is_indirect_struct_ty(table, peeled_to) {
+                    acc.intrusive_raw_ptr_pointees.insert(peeled_to);
+                }
+            }
             let from_pt = peel_ptr_pointee(table, from);
             let to_pt = peel_ptr_pointee(table, to);
             let from_inner = from_pt.filter(|&p| is_rc_or_arc_inner_ty(table, p, std_crate_ids));
@@ -1908,6 +2411,10 @@ fn scan_cast_for_native_rc(
                 let b = table.peeled(to_pt);
                 if a != b {
                     acc.raw_ptr_cast_edges.insert((a, b));
+                    if !table.is_zst(from_pt) && !table.is_zst(to_pt) {
+                        acc.non_zst_raw_ptr_cast_pointees.insert(a);
+                        acc.non_zst_raw_ptr_cast_pointees.insert(b);
+                    }
                 }
             } else if let Some(to_pt) = extract_ptr_pointee_stop_at_rc(table, to, std_crate_ids) {
                 if !is_small_const_addr_simple(func, table, v) {
@@ -2481,6 +2988,10 @@ fn scan_call_for_native_rc(
             let target = classify_rc_op_target_for_plan(func, table, op.result, std_op, args);
             acc.record_rc_op_target(Some(table), std_op, target);
         }
+        if std_op_disqualifies_intrusive_rc(std_op) || std_op_produces_rc_raw_ptr(std_op) {
+            let target = classify_rc_op_target_for_plan(func, table, op.result, std_op, args);
+            acc.record_intrusive_rc_op_target(Some(table), ctx.std_crate_ids, std_op, target);
+        }
         if std_op == StandardOperation::NativeRcFromVec {
             if let Some(res_ty) = op.result.and_then(|r| func.ty(r)) {
                 let arg0_peeled = args
@@ -2512,6 +3023,8 @@ fn scan_call_for_native_rc(
                 args.first().and_then(|&a| func.ty(a)),
                 op.result.and_then(|r| func.ty(r)),
             ) {
+                acc.intrusive_disq_handles.insert(src_ty);
+                acc.intrusive_disq_handles.insert(res_ty);
                 if global_rc_or_weak_pointee_and_inner(table, src_ty, ctx.std_crate_ids).is_some()
                     && global_rc_or_weak_pointee_and_inner(table, res_ty, ctx.std_crate_ids)
                         .is_some()
@@ -2543,10 +3056,41 @@ fn scan_call_for_native_rc(
                 }
             }
         }
+    } else if let CallSemantic::Host(payload) = semantic {
+        if let Some(interns) = interns {
+            if !is_intrusive_safe_host_payload(interns, payload) {
+                for &arg in args {
+                    if let Some(aty) = func.ty(arg) {
+                        disqualify_intrusive_mentioned_structs(
+                            ctx,
+                            aty,
+                            true,
+                            "intrusive_host_call_arg",
+                            acc,
+                        );
+                    }
+                }
+                if let Some(rty) = op.result.and_then(|r| func.ty(r)) {
+                    disqualify_intrusive_mentioned_structs(
+                        ctx,
+                        rty,
+                        true,
+                        "intrusive_host_call_ret",
+                        acc,
+                    );
+                }
+            }
+        }
     } else if let RCallee::Direct { link_name, .. } = callee {
         if let Some(sym) = interns.and_then(|i| i.str(*link_name)) {
             if let Some((std_op, target)) = classify_rc_plan_item_target(link_table.get(sym)) {
                 acc.record_rc_op_target(Some(table), std_op, Some(target));
+                acc.record_intrusive_rc_op_target(
+                    Some(table),
+                    ctx.std_crate_ids,
+                    std_op,
+                    Some(target),
+                );
             }
         }
     }
@@ -2558,10 +3102,107 @@ fn scan_call_for_native_rc(
             for &arg in args {
                 if let Some(aty) = func.ty(arg) {
                     disqualify_mentioned_rc_types_inner(ctx, aty, true, "foreign_arg", acc);
+                    disqualify_intrusive_mentioned_structs(
+                        ctx,
+                        aty,
+                        true,
+                        "intrusive_foreign_arg",
+                        acc,
+                    );
                 }
             }
             if let Some(rty) = op.result.and_then(|r| func.ty(r)) {
                 disqualify_mentioned_rc_types_inner(ctx, rty, true, "foreign_ret", acc);
+                disqualify_intrusive_mentioned_structs(
+                    ctx,
+                    rty,
+                    true,
+                    "intrusive_foreign_ret",
+                    acc,
+                );
+            }
+        }
+    }
+}
+
+fn scan_intrinsic_for_native_rc(
+    ctx: DisqCtx<'_>,
+    func: &Func,
+    interns: &Interns,
+    op: &mires_jir_ssa::repr::Op,
+    acc: &mut NativeRcAuditAcc,
+) {
+    let OpKind::Intrinsic {
+        name,
+        types: itypes,
+        args,
+        ..
+    } = &op.kind
+    else {
+        return;
+    };
+    let table = ctx.table;
+    let std_crate_ids = ctx.std_crate_ids;
+    let iname = interns.str(*name).unwrap_or("");
+    if matches!(iname, "transmute" | "transmute_unchecked") && itypes.len() >= 2 {
+        if let (Some(from_pt), Some(to_pt)) = (
+            extract_ptr_pointee_stop_at_rc(table, itypes[0], std_crate_ids),
+            extract_ptr_pointee_stop_at_rc(table, itypes[1], std_crate_ids),
+        ) {
+            let a = table.peeled(from_pt);
+            let b = table.peeled(to_pt);
+            if a != b {
+                acc.raw_ptr_cast_edges.insert((a, b));
+                if !table.is_zst(from_pt) && !table.is_zst(to_pt) {
+                    acc.non_zst_raw_ptr_cast_pointees.insert(a);
+                    acc.non_zst_raw_ptr_cast_pointees.insert(b);
+                }
+            }
+        } else if let Some(to_pt) = extract_ptr_pointee_stop_at_rc(table, itypes[1], std_crate_ids)
+        {
+            if !args
+                .first()
+                .is_some_and(|&a| is_small_const_addr_simple(func, table, a))
+            {
+                acc.raw_int_to_ptr_pointees.insert(table.peeled(to_pt));
+            }
+        }
+        check_transmute_pair(ctx, Some(func), op.result, itypes[0], itypes[1], acc);
+    } else if iname.contains("exposed_provenance") {
+        if let Some(res_ty) = op.result.and_then(|r| func.ty(r)) {
+            if let Some(to_pt) = extract_ptr_pointee_stop_at_rc(table, res_ty, std_crate_ids) {
+                if !args
+                    .first()
+                    .is_some_and(|&a| is_small_const_addr_simple(func, table, a))
+                {
+                    acc.raw_int_to_ptr_pointees.insert(table.peeled(to_pt));
+                }
+            }
+        }
+    } else if matches!(
+        iname,
+        "write_bytes" | "volatile_set_memory" | "zeroed" | "compare_bytes" | "raw_eq"
+    ) {
+        for &ity in itypes {
+            disqualify_mentioned_rc_types_inner(ctx, ity, false, iname, acc);
+            disqualify_intrusive_mentioned_structs(ctx, ity, false, iname, acc);
+        }
+    } else if matches!(
+        iname,
+        "copy"
+            | "copy_nonoverlapping"
+            | "swap_nonoverlapping"
+            | "typed_swap_nonoverlapping"
+            | "volatile_copy_memory"
+            | "volatile_copy_nonoverlapping_memory"
+            | "write_via_move"
+            | "volatile_store"
+            | "unaligned_volatile_store"
+    ) {
+        for &ity in itypes {
+            let peeled = table.peeled(ity);
+            if is_indirect_struct_ty(table, peeled) {
+                acc.whole_struct_mutated_pointees.insert(peeled);
             }
         }
     }
@@ -2610,8 +3251,22 @@ pub(super) fn scan_func_for_native_rc_core(
     if item.linkage.is_exported() {
         for &arg_ty in &func.sig.arguments {
             disqualify_mentioned_rc_types_inner(ctx, arg_ty, true, "exported_arg", acc);
+            disqualify_intrusive_mentioned_structs(
+                ctx,
+                arg_ty,
+                true,
+                "intrusive_exported_arg",
+                acc,
+            );
         }
         disqualify_mentioned_rc_types_inner(ctx, func.sig.result, true, "exported_ret", acc);
+        disqualify_intrusive_mentioned_structs(
+            ctx,
+            func.sig.result,
+            true,
+            "intrusive_exported_ret",
+            acc,
+        );
     }
 
     let ephemeral_ptr_eq = find_ephemeral_ptr_eq_weak_ops(func, table);
@@ -2717,65 +3372,49 @@ pub(super) fn scan_func_for_native_rc_core(
                                 );
                                 acc.disqualified_inners.insert(peeled);
                             }
+                            if is_indirect_struct_ty(table, peeled) {
+                                acc.intrusive_raw_ptr_pointees.insert(peeled);
+                            }
+                        }
+                    }
+                }
+                OpKind::StoreThrough { v, .. } => {
+                    if let Some(vty) = func.ty(*v) {
+                        let peeled = table.peeled(vty);
+                        if is_indirect_struct_ty(table, peeled) {
+                            acc.whole_struct_mutated_pointees.insert(peeled);
+                        }
+                    }
+                }
+                OpKind::Host { payload, args } => {
+                    if !is_intrusive_safe_host_payload(interns, payload) {
+                        for &arg in args {
+                            if let Some(aty) = func.ty(arg) {
+                                disqualify_intrusive_mentioned_structs(
+                                    ctx,
+                                    aty,
+                                    true,
+                                    "intrusive_host_op_arg",
+                                    acc,
+                                );
+                            }
+                        }
+                        if let Some(rty) = op.result.and_then(|r| func.ty(r)) {
+                            disqualify_intrusive_mentioned_structs(
+                                ctx,
+                                rty,
+                                true,
+                                "intrusive_host_op_ret",
+                                acc,
+                            );
                         }
                     }
                 }
                 OpKind::Cast { .. } => {
                     scan_cast_for_native_rc(ctx, func, link_table, op, acc);
                 }
-                OpKind::Intrinsic {
-                    name,
-                    types: itypes,
-                    args,
-                    ..
-                } => {
-                    let iname = interns.str(*name).unwrap_or("");
-                    if matches!(iname, "transmute" | "transmute_unchecked") && itypes.len() >= 2 {
-                        if let (Some(from_pt), Some(to_pt)) = (
-                            extract_ptr_pointee_stop_at_rc(table, itypes[0], std_crate_ids),
-                            extract_ptr_pointee_stop_at_rc(table, itypes[1], std_crate_ids),
-                        ) {
-                            let a = table.peeled(from_pt);
-                            let b = table.peeled(to_pt);
-                            if a != b {
-                                acc.raw_ptr_cast_edges.insert((a, b));
-                            }
-                        } else if let Some(to_pt) =
-                            extract_ptr_pointee_stop_at_rc(table, itypes[1], std_crate_ids)
-                        {
-                            if !args
-                                .first()
-                                .is_some_and(|&a| is_small_const_addr_simple(func, table, a))
-                            {
-                                acc.raw_int_to_ptr_pointees.insert(table.peeled(to_pt));
-                            }
-                        }
-                        check_transmute_pair(ctx, Some(func), op.result, itypes[0], itypes[1], acc);
-                    } else if iname.contains("exposed_provenance") {
-                        if let Some(res_ty) = op.result.and_then(|r| func.ty(r)) {
-                            if let Some(to_pt) =
-                                extract_ptr_pointee_stop_at_rc(table, res_ty, std_crate_ids)
-                            {
-                                if !args
-                                    .first()
-                                    .is_some_and(|&a| is_small_const_addr_simple(func, table, a))
-                                {
-                                    acc.raw_int_to_ptr_pointees.insert(table.peeled(to_pt));
-                                }
-                            }
-                        }
-                    } else if matches!(
-                        iname,
-                        "write_bytes"
-                            | "volatile_set_memory"
-                            | "zeroed"
-                            | "compare_bytes"
-                            | "raw_eq"
-                    ) {
-                        for &ity in itypes {
-                            disqualify_mentioned_rc_types_inner(ctx, ity, false, iname, acc);
-                        }
-                    }
+                OpKind::Intrinsic { .. } => {
+                    scan_intrinsic_for_native_rc(ctx, func, interns, op, acc);
                 }
                 OpKind::Const(tree) => {
                     crate::analysis::std_index::visit_const_fn_names(tree, interns, &mut |sym| {
@@ -2783,6 +3422,12 @@ pub(super) fn scan_func_for_native_rc_core(
                             classify_rc_plan_item_target(link_table.get(sym))
                         {
                             acc.record_rc_op_target(Some(table), std_op, Some(target));
+                            acc.record_intrusive_rc_op_target(
+                                Some(table),
+                                std_crate_ids,
+                                std_op,
+                                Some(target),
+                            );
                         }
                     });
                     if let Some(res_ty) = op.result.and_then(|r| func.ty(r)) {
@@ -2966,6 +3611,8 @@ pub(super) fn close_disqualified_rcs(
                 elig_non_fat: eligible,
                 elig_fat: eligible,
                 is_dyn_pointee,
+                intrusive_payload_elig: false,
+                pointee_has_own_drop: false,
             });
         }
     }
@@ -3174,11 +3821,12 @@ pub(super) fn close_native_rc_plan_from_entries(
 
 /// Records any reachable address-taken `NativeRc*` / `NativeWeak*` hook items (including those
 /// referenced solely from `static` initializers or vtables) into `acc` before closing
-/// [`NativeRcPlan`] in monolithic mode.
+/// [`NativeRcPlan`] and intrusive `NativeRc` sets in monolithic mode.
 pub(super) fn record_addr_taken_rc_hooks(
     acc: &mut NativeRcAuditAcc,
     addr_taken: &BTreeSet<JsName>,
     table: &BTreeMap<JsName, LinkItem>,
+    std_crate_ids: &BTreeSet<u64>,
 ) {
     for name in addr_taken {
         let Some(item) = table.get(name) else {
@@ -3187,12 +3835,20 @@ pub(super) fn record_addr_taken_rc_hooks(
         let Some(op) = item_std_op(Some(item)) else {
             continue;
         };
-        if !std_op_needs_rc_raw_map(op) && !std_op_observes_rc_count(op) {
+        let needs_plan = std_op_needs_rc_raw_map(op) || std_op_observes_rc_count(op);
+        let affects_intrusive =
+            std_op_disqualifies_intrusive_rc(op) || std_op_produces_rc_raw_ptr(op);
+        if !needs_plan && !affects_intrusive {
             continue;
         }
         let target = classify_rc_plan_item_target(Some(item)).map(|(_, t)| t);
         let ty_table = item.jir.interns().map(|i| &i.types);
-        acc.record_rc_op_target(ty_table, op, target);
+        if needs_plan {
+            acc.record_rc_op_target(ty_table, op, target);
+        }
+        if affects_intrusive {
+            acc.record_intrusive_rc_op_target(ty_table, std_crate_ids, op, target);
+        }
     }
 }
 
@@ -3231,10 +3887,200 @@ pub(super) fn close_native_rc_plan(
                 elig_non_fat: eligible,
                 elig_fat: eligible,
                 is_dyn_pointee,
+                intrusive_payload_elig: false,
+                pointee_has_own_drop: false,
             });
         }
     }
     close_native_rc_plan_from_entries(acc, entries, saturate_all)
+}
+
+/// Solves `(intrusive_native_rc_types, intrusive_native_rc_pointees)` identically across
+/// monolithic and ThinLTO partition closure solving.
+///
+/// Groups all global `Rc<T>` / `Arc<T>` / `Weak<T>` entries by `peeled_pointee_ty` and admits a
+/// family ONLY when EVERY entry in that family passes structural intrusive eligibility and no
+/// handle, inner, coercion partner, boundary exposure, raw-ptr/custom-drop overwrite, or non-ZST
+/// raw-pointer cast disqualifies it.
+pub(super) fn close_intrusive_native_rc_from_entries(
+    acc: &NativeRcAuditAcc,
+    entries: &[RcFamilyEntry],
+    disqualified_rcs: &TrackedSet<TypeId>,
+    native_rc_plan: &NativeRcPlan,
+    fat_str: bool,
+    saturate_all: bool,
+) -> (BTreeSet<TypeId>, BTreeSet<TypeId>) {
+    if saturate_all
+        || acc.disqualified_handles.is_all()
+        || acc.intrusive_disq_all
+        || disqualified_rcs.is_all()
+        || entries.is_empty()
+    {
+        return (BTreeSet::new(), BTreeSet::new());
+    }
+
+    let mut by_peeled_pointee: BTreeMap<TypeId, Vec<RcFamilyEntry>> = BTreeMap::new();
+    let mut adj: BTreeMap<TypeId, BTreeSet<TypeId>> = BTreeMap::new();
+    for &entry in entries {
+        by_peeled_pointee
+            .entry(entry.peeled_pointee_ty)
+            .or_default()
+            .push(entry);
+        if let Some(inner_ty) = entry.inner_ty {
+            adj.entry(entry.handle_ty).or_default().insert(inner_ty);
+            adj.entry(inner_ty).or_default().insert(entry.handle_ty);
+        }
+    }
+    for &(a, b) in &acc.equiv_edges {
+        adj.entry(a).or_default().insert(b);
+        adj.entry(b).or_default().insert(a);
+    }
+
+    // Transitively close handle disqualifications across `(Rc<T>, Weak<T>)` inner links and
+    // coercion/downcast equivalence edges.
+    let mut closed_disq_handles: BTreeSet<TypeId> = BTreeSet::new();
+    let mut queue: VecDeque<TypeId> = VecDeque::new();
+    for &h in &acc.intrusive_disq_handles {
+        if closed_disq_handles.insert(h) {
+            queue.push_back(h);
+        }
+    }
+    if let Some(exact) = disqualified_rcs.exact() {
+        for &h in exact {
+            if closed_disq_handles.insert(h) {
+                queue.push_back(h);
+            }
+        }
+    }
+    while let Some(cur) = queue.pop_front() {
+        if let Some(neighbors) = adj.get(&cur) {
+            for &next in neighbors {
+                if closed_disq_handles.insert(next) {
+                    queue.push_back(next);
+                }
+            }
+        }
+    }
+
+    let mut intrusive_handles = BTreeSet::new();
+    let mut intrusive_pointees = BTreeSet::new();
+
+    for (peeled_pt, group) in by_peeled_pointee {
+        if group.is_empty() || acc.intrusive_disq_pointees.contains(&peeled_pt) {
+            continue;
+        }
+        let whole_mutated = acc.whole_struct_mutated_pointees.contains(&peeled_pt);
+        if whole_mutated && acc.intrusive_raw_ptr_pointees.contains(&peeled_pt) {
+            continue;
+        }
+        if whole_mutated && group.iter().any(|e| e.pointee_has_own_drop) {
+            continue;
+        }
+        if group.iter().any(|e| {
+            !e.intrusive_payload_elig
+                || !e.is_eligible(fat_str)
+                || closed_disq_handles.contains(&e.handle_ty)
+        }) {
+            continue;
+        }
+        let raw_recovery_possible = group
+            .iter()
+            .any(|e| native_rc_plan.needs_raw_map(e.handle_ty))
+            || acc.raw_map_pointees.contains(&peeled_pt);
+        if raw_recovery_possible
+            && (acc.non_zst_raw_ptr_cast_pointees.contains(&peeled_pt)
+                || acc.raw_int_to_ptr_pointees.contains(&peeled_pt))
+        {
+            continue;
+        }
+        intrusive_pointees.insert(peeled_pt);
+        for e in group {
+            intrusive_handles.insert(e.handle_ty);
+        }
+    }
+
+    if native_rc_debug_enabled() {
+        eprintln!(
+            "[native-rc.intrusive] handles={} pointees={} disq_handles={} disq_pointees={} raw_ptrs={} whole_mut={}",
+            intrusive_handles.len(),
+            intrusive_pointees.len(),
+            closed_disq_handles.len(),
+            acc.intrusive_disq_pointees.len(),
+            acc.intrusive_raw_ptr_pointees.len(),
+            acc.whole_struct_mutated_pointees.len(),
+        );
+    }
+    (intrusive_handles, intrusive_pointees)
+}
+
+/// Monolithic helper computing `(intrusive_native_rc_types, intrusive_native_rc_pointees)` across
+/// every unique reachable [`Interns`] universe.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "monolithic intrusive NativeRc solver mirrors close_intrusive_native_rc_from_entries parameters"
+)]
+pub(super) fn close_intrusive_native_rc(
+    acc: &NativeRcAuditAcc,
+    interns_list: &[&Interns],
+    disqualified_rcs: &TrackedSet<TypeId>,
+    native_rc_plan: &NativeRcPlan,
+    fat_str: bool,
+    utf16_str_enabled: bool,
+    std_crate_ids: &BTreeSet<u64>,
+    saturate_all: bool,
+) -> (BTreeSet<TypeId>, BTreeSet<TypeId>) {
+    if saturate_all
+        || acc.disqualified_handles.is_all()
+        || acc.intrusive_disq_all
+        || disqualified_rcs.is_all()
+    {
+        return (BTreeSet::new(), BTreeSet::new());
+    }
+    let mut entries = Vec::new();
+    for &interns in interns_list {
+        let table = &interns.types;
+        for desc in table.iter() {
+            let Some((pointee_ty, inner_ty)) =
+                global_rc_or_weak_pointee_and_inner(table, desc.id, std_crate_ids)
+            else {
+                continue;
+            };
+            let eligible =
+                pointee_is_native_rc_eligible(table, pointee_ty, fat_str, utf16_str_enabled);
+            let peeled_pointee_ty = table.peeled(pointee_ty);
+            let is_dyn_pointee = matches!(
+                table.get(peeled_pointee_ty).map(|d| &d.kind),
+                Some(TypeKind::Dynamic { .. })
+            );
+            let intrusive_payload_elig =
+                is_intrusive_payload_struct_eligible(table, interns, pointee_ty);
+            let pointee_has_own_drop = table
+                .get(pointee_ty)
+                .is_some_and(|d| d.layout.has_own_drop())
+                || table
+                    .get(peeled_pointee_ty)
+                    .is_some_and(|d| d.layout.has_own_drop());
+            entries.push(RcFamilyEntry {
+                handle_ty: desc.id,
+                pointee_ty,
+                peeled_pointee_ty,
+                inner_ty,
+                elig_non_fat: eligible,
+                elig_fat: eligible,
+                is_dyn_pointee,
+                intrusive_payload_elig,
+                pointee_has_own_drop,
+            });
+        }
+    }
+    close_intrusive_native_rc_from_entries(
+        acc,
+        &entries,
+        disqualified_rcs,
+        native_rc_plan,
+        fat_str,
+        saturate_all,
+    )
 }
 
 #[cfg(test)]
@@ -5034,5 +5880,870 @@ mod tests {
             "NativeWeakPtrEq mixing a real Weak param with an ephemeral Weak MUST NOT elide the PtrEq op"
         );
         assert!(plan_mix.is_count_observed(rc_dyn));
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "comprehensive structural and whole-program soundness matrix for intrusive NativeRc"
+    )]
+    fn intrusive_native_rc_structural_and_whole_program_soundness() {
+        use mires_object::jir::semantic::HostPayload;
+        use mires_object::jir::types::{EnumMeta, EnumTagLayout, ExportSchema, VariantDescriptor};
+
+        let mut interns = Interns::new();
+        let s_global = interns.intern_str("Global");
+        let s_inner = interns.intern_str("RcInner");
+        let s_rc = interns.intern_str("Rc");
+        let s_weak = interns.intern_str("Weak");
+        let s_strong = interns.intern_str("strong");
+        let s_weak_f = interns.intern_str("weak");
+        let s_val = interns.intern_str("value");
+        let s_ptr = interns.intern_str("ptr");
+        let s_alloc = interns.intern_str("alloc");
+        let s_kind = interns.intern_str("kind");
+        let s_dom = interns.intern_str("dom");
+        let s_marker = interns.intern_str("_marker");
+        let s_bad_rc = interns.intern_str("$rc");
+        let s_bad_wc = interns.intern_str("$wc");
+        let s_bytes = interns.intern_str("bytes");
+        let s_struct = interns.intern_str("Payload");
+        let s_rawtojs = interns.intern_str("mires.host.rawtojs");
+        let s_opaquetojs = interns.intern_str("mires.host.opaquetojs");
+        let s_cb0 = interns.intern_str("mires.host.callback0");
+        let s_get_mut = interns.intern_str("mires_rc_get_mut_unchecked");
+        let s_as_ptr = interns.intern_str("mires_rc_as_ptr");
+        let s_ext = interns.intern_str("js_extern_fn");
+
+        let mut next_id = 1u128;
+        let mut alloc_id = || {
+            let id = TypeId(next_id);
+            next_id += 1;
+            id
+        };
+
+        let unit_ty = alloc_id();
+        let u8_ty = alloc_id();
+        let u32_ty = alloc_id();
+        let arr4_u8 = alloc_id();
+        let global_ty = alloc_id();
+        let zst_ty = alloc_id();
+        let tuple_ty = alloc_id();
+        let enum_ty = alloc_id();
+        let slice_ty = alloc_id();
+        let dyn_ty = alloc_id();
+
+        interns.types.insert(TypeDescriptor {
+            id: unit_ty,
+            name: None,
+            kind: TypeKind::Tuple(Vec::new()),
+            layout: LayoutFacts::sized(0, nz(1)),
+            js: JsFacts::plain(unit_ty),
+        });
+        interns.types.insert(TypeDescriptor {
+            id: u8_ty,
+            name: None,
+            kind: TypeKind::Integer {
+                signed: false,
+                width: IntWidth::W8,
+            },
+            layout: LayoutFacts::sized(1, nz(1)),
+            js: JsFacts::plain(u8_ty),
+        });
+        interns.types.insert(TypeDescriptor {
+            id: u32_ty,
+            name: None,
+            kind: TypeKind::Integer {
+                signed: false,
+                width: IntWidth::W32,
+            },
+            layout: LayoutFacts::sized(4, nz(4)),
+            js: JsFacts::plain(u32_ty),
+        });
+        interns.types.insert(TypeDescriptor {
+            id: arr4_u8,
+            name: None,
+            kind: TypeKind::Array {
+                element: u8_ty,
+                length: 4,
+            },
+            layout: LayoutFacts::sized(4, nz(1)),
+            js: JsFacts {
+                is_indirect: true,
+                ..JsFacts::plain(arr4_u8)
+            },
+        });
+        interns.types.insert(TypeDescriptor {
+            id: global_ty,
+            name: Some(s_global),
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: ALLOC_CRATE,
+                    local_hash: 1,
+                },
+                args: Vec::new(),
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: s_global,
+                    fields: IndexVec::new(),
+                    meta: StructMeta::default(),
+                },
+            },
+            layout: LayoutFacts::sized(0, nz(1)),
+            js: JsFacts::plain(global_ty),
+        });
+        interns.types.insert(TypeDescriptor {
+            id: zst_ty,
+            name: None,
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: APP_CRATE,
+                    local_hash: 2,
+                },
+                args: Vec::new(),
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: s_struct,
+                    fields: IndexVec::new(),
+                    meta: StructMeta::default(),
+                },
+            },
+            layout: LayoutFacts::sized(0, nz(1)),
+            js: JsFacts {
+                is_indirect: true,
+                ..JsFacts::plain(zst_ty)
+            },
+        });
+        interns.types.insert(TypeDescriptor {
+            id: tuple_ty,
+            name: None,
+            kind: TypeKind::Tuple(vec![u32_ty, u32_ty]),
+            layout: LayoutFacts::sized(8, nz(4)),
+            js: JsFacts {
+                is_indirect: true,
+                ..JsFacts::plain(tuple_ty)
+            },
+        });
+        interns.types.insert(TypeDescriptor {
+            id: enum_ty,
+            name: None,
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: APP_CRATE,
+                    local_hash: 3,
+                },
+                args: Vec::new(),
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Enum {
+                    variants: IndexVec::from(vec![VariantDescriptor {
+                        name: s_kind,
+                        logical_discr: 0,
+                        fields: IndexVec::from(vec![FieldDescriptor {
+                            key: FieldKey::Index(0),
+                            ty: u32_ty,
+                            offset: 0,
+                        }]),
+                    }]),
+                    tag_layout: EnumTagLayout::None,
+                    result_ok_variant: None,
+                    tag_key: None,
+                    meta: EnumMeta::default(),
+                },
+            },
+            layout: LayoutFacts::sized(8, nz(4)),
+            js: JsFacts {
+                is_indirect: true,
+                ..JsFacts::plain(enum_ty)
+            },
+        });
+        interns.types.insert(TypeDescriptor {
+            id: slice_ty,
+            name: None,
+            kind: TypeKind::Slice(u32_ty),
+            layout: LayoutFacts::unsized_layout(0, nz(4)),
+            js: JsFacts::plain(slice_ty),
+        });
+        interns.types.insert(TypeDescriptor {
+            id: dyn_ty,
+            name: None,
+            kind: TypeKind::Dynamic {
+                principal: Some(DefinitionId {
+                    crate_id: APP_CRATE,
+                    local_hash: 4,
+                }),
+                auto: Vec::new(),
+            },
+            layout: LayoutFacts::unsized_layout(0, nz(1)),
+            js: JsFacts::plain(dyn_ty),
+        });
+
+        let mut add_struct = |hash: u64,
+                              fields: Vec<FieldDescriptor>,
+                              size: u64,
+                              drop: DropKind,
+                              boundary: PinnedBoundary|
+         -> TypeId {
+            let id = alloc_id();
+            interns.types.insert(TypeDescriptor {
+                id,
+                name: Some(s_struct),
+                kind: TypeKind::Adt {
+                    def: DefinitionId {
+                        crate_id: APP_CRATE,
+                        local_hash: hash,
+                    },
+                    args: Vec::new(),
+                    abi: NominalAbi::Rust,
+                    boundary,
+                    kind: AdtKind::Struct {
+                        name: s_struct,
+                        fields: IndexVec::from(fields),
+                        meta: StructMeta::default(),
+                    },
+                },
+                layout: LayoutFacts::sized(size, nz(4)).with_drop(drop),
+                js: JsFacts {
+                    is_indirect: true,
+                    needs_clone: true,
+                    ..JsFacts::plain(id)
+                },
+            });
+            id
+        };
+
+        let plain_fields = || {
+            vec![
+                FieldDescriptor {
+                    key: FieldKey::Name(s_kind),
+                    ty: u32_ty,
+                    offset: 0,
+                },
+                FieldDescriptor {
+                    key: FieldKey::Name(s_dom),
+                    ty: u32_ty,
+                    offset: 4,
+                },
+            ]
+        };
+
+        // Structs under test:
+        let s_good = add_struct(
+            100,
+            vec![
+                FieldDescriptor {
+                    key: FieldKey::Name(s_kind),
+                    ty: u32_ty,
+                    offset: 0,
+                },
+                FieldDescriptor {
+                    key: FieldKey::Name(s_dom),
+                    ty: u32_ty,
+                    offset: 4,
+                },
+                FieldDescriptor {
+                    key: FieldKey::Name(s_marker),
+                    ty: zst_ty,
+                    offset: 8,
+                },
+            ],
+            8,
+            DropKind::None,
+            PinnedBoundary::None,
+        );
+        let s_good_cb = add_struct(101, plain_fields(), 8, DropKind::None, PinnedBoundary::None);
+        let s_good_drop = add_struct(102, plain_fields(), 8, DropKind::Own, PinnedBoundary::None);
+        let s_bad_drop_mut =
+            add_struct(103, plain_fields(), 8, DropKind::Own, PinnedBoundary::None);
+        let s_bad_dyn = add_struct(104, plain_fields(), 8, DropKind::None, PinnedBoundary::None);
+        let s_bad_getmut = add_struct(105, plain_fields(), 8, DropKind::None, PinnedBoundary::None);
+        let s_bad_raw_mut =
+            add_struct(106, plain_fields(), 8, DropKind::None, PinnedBoundary::None);
+        let s_bad_exported_sig =
+            add_struct(107, plain_fields(), 8, DropKind::None, PinnedBoundary::None);
+        let s_bad_rawtojs =
+            add_struct(108, plain_fields(), 8, DropKind::None, PinnedBoundary::None);
+        let s_bad_opaquetojs =
+            add_struct(109, plain_fields(), 8, DropKind::None, PinnedBoundary::None);
+        let s_bad_extern = add_struct(110, plain_fields(), 8, DropKind::None, PinnedBoundary::None);
+        let s_bad_schema = add_struct(111, plain_fields(), 8, DropKind::None, PinnedBoundary::None);
+        interns
+            .export_schemas
+            .insert(s_bad_schema, ExportSchema::default());
+        let s_bad_rc_field = add_struct(
+            112,
+            vec![FieldDescriptor {
+                key: FieldKey::Name(s_bad_rc),
+                ty: u32_ty,
+                offset: 0,
+            }],
+            4,
+            DropKind::None,
+            PinnedBoundary::None,
+        );
+        let s_bad_wc_field = add_struct(
+            113,
+            vec![FieldDescriptor {
+                key: FieldKey::Name(s_bad_wc),
+                ty: u32_ty,
+                offset: 0,
+            }],
+            4,
+            DropKind::None,
+            PinnedBoundary::None,
+        );
+        let s_bad_pod_flat = add_struct(
+            114,
+            vec![FieldDescriptor {
+                key: FieldKey::Name(s_bytes),
+                ty: arr4_u8,
+                offset: 0,
+            }],
+            4,
+            DropKind::None,
+            PinnedBoundary::None,
+        );
+
+        // Structural checks directly via `extract_intrusive_struct_field_keys`.
+        assert_eq!(
+            extract_intrusive_struct_field_keys(&interns.types, &interns, s_good),
+            Some(vec!["kind".to_owned(), "dom".to_owned()]),
+            "plain struct with ZST field must omit ZST and expose declared keys in order"
+        );
+        for (label, bad_ty) in [
+            ("$rc field", s_bad_rc_field),
+            ("$wc field", s_bad_wc_field),
+            ("PodFlat byte struct", s_bad_pod_flat),
+            ("export_schemas struct", s_bad_schema),
+            ("0-field ZST struct", zst_ty),
+            ("Tuple", tuple_ty),
+            ("Enum", enum_ty),
+            ("Slice", slice_ty),
+            ("Dynamic", dyn_ty),
+        ] {
+            assert!(
+                !is_intrusive_payload_struct_eligible(&interns.types, &interns, bad_ty),
+                "SOUNDNESS: {label} MUST fail structural intrusive NativeRc eligibility"
+            );
+        }
+
+        let mut add_rc_family = |pointee: TypeId, base_hash: u64| -> (TypeId, TypeId) {
+            let inner = alloc_id();
+            let ptr_inner = alloc_id();
+            let rc = alloc_id();
+            let wk = alloc_id();
+            let sized = interns
+                .types
+                .get(pointee)
+                .is_some_and(|d| d.layout.is_sized());
+            interns.types.insert(TypeDescriptor {
+                id: inner,
+                name: Some(s_inner),
+                kind: TypeKind::Adt {
+                    def: DefinitionId {
+                        crate_id: ALLOC_CRATE,
+                        local_hash: base_hash,
+                    },
+                    args: vec![pointee],
+                    abi: NominalAbi::C,
+                    boundary: PinnedBoundary::None,
+                    kind: AdtKind::Struct {
+                        name: s_inner,
+                        fields: IndexVec::from(vec![
+                            FieldDescriptor {
+                                key: FieldKey::Name(s_strong),
+                                ty: u32_ty,
+                                offset: 0,
+                            },
+                            FieldDescriptor {
+                                key: FieldKey::Name(s_weak_f),
+                                ty: u32_ty,
+                                offset: 4,
+                            },
+                            FieldDescriptor {
+                                key: FieldKey::Name(s_val),
+                                ty: pointee,
+                                offset: 8,
+                            },
+                        ]),
+                        meta: StructMeta::default(),
+                    },
+                },
+                layout: if sized {
+                    LayoutFacts::sized(16, nz(4))
+                } else {
+                    LayoutFacts::unsized_layout(8, nz(4))
+                },
+                js: JsFacts::plain(inner),
+            });
+            interns.types.insert(TypeDescriptor {
+                id: ptr_inner,
+                name: None,
+                kind: TypeKind::RawPointer {
+                    pointee: inner,
+                    mutable: false,
+                },
+                layout: LayoutFacts::sized(if sized { 4 } else { 8 }, nz(4)),
+                js: JsFacts::plain(ptr_inner),
+            });
+            interns.types.insert(TypeDescriptor {
+                id: rc,
+                name: Some(s_rc),
+                kind: TypeKind::Adt {
+                    def: DefinitionId {
+                        crate_id: ALLOC_CRATE,
+                        local_hash: base_hash + 1,
+                    },
+                    args: vec![pointee, global_ty],
+                    abi: NominalAbi::Rust,
+                    boundary: PinnedBoundary::None,
+                    kind: AdtKind::Struct {
+                        name: s_rc,
+                        fields: IndexVec::from(vec![
+                            FieldDescriptor {
+                                key: FieldKey::Name(s_ptr),
+                                ty: ptr_inner,
+                                offset: 0,
+                            },
+                            FieldDescriptor {
+                                key: FieldKey::Name(s_alloc),
+                                ty: global_ty,
+                                offset: 4,
+                            },
+                        ]),
+                        meta: StructMeta {
+                            candidate: StructCandidate::Rc(HeapAllocator::Global),
+                            ..StructMeta::default()
+                        },
+                    },
+                },
+                layout: LayoutFacts::sized(if sized { 4 } else { 8 }, nz(4))
+                    .with_drop(DropKind::Own),
+                js: JsFacts::plain(rc),
+            });
+            interns.types.insert(TypeDescriptor {
+                id: wk,
+                name: Some(s_weak),
+                kind: TypeKind::Adt {
+                    def: DefinitionId {
+                        crate_id: ALLOC_CRATE,
+                        local_hash: base_hash + 2,
+                    },
+                    args: vec![pointee, global_ty],
+                    abi: NominalAbi::Rust,
+                    boundary: PinnedBoundary::None,
+                    kind: AdtKind::Struct {
+                        name: s_weak,
+                        fields: IndexVec::from(vec![
+                            FieldDescriptor {
+                                key: FieldKey::Name(s_ptr),
+                                ty: ptr_inner,
+                                offset: 0,
+                            },
+                            FieldDescriptor {
+                                key: FieldKey::Name(s_alloc),
+                                ty: global_ty,
+                                offset: 4,
+                            },
+                        ]),
+                        meta: StructMeta::default(),
+                    },
+                },
+                layout: LayoutFacts::sized(if sized { 4 } else { 8 }, nz(4))
+                    .with_drop(DropKind::Own),
+                js: JsFacts::plain(wk),
+            });
+            (rc, wk)
+        };
+
+        let (rc_good, wk_good) = add_rc_family(s_good, 200);
+        let (rc_good_cb, _) = add_rc_family(s_good_cb, 210);
+        let (rc_good_drop, _) = add_rc_family(s_good_drop, 220);
+        let (rc_bad_drop_mut, _) = add_rc_family(s_bad_drop_mut, 230);
+        let (rc_bad_dyn, wk_bad_dyn) = add_rc_family(s_bad_dyn, 240);
+        let (rc_dyn, _) = add_rc_family(dyn_ty, 250);
+        let (rc_bad_getmut, wk_bad_getmut) = add_rc_family(s_bad_getmut, 260);
+        let (rc_bad_raw_mut, _) = add_rc_family(s_bad_raw_mut, 270);
+        let (rc_bad_exported_sig, _) = add_rc_family(s_bad_exported_sig, 280);
+        let (rc_bad_rawtojs, _) = add_rc_family(s_bad_rawtojs, 290);
+        let (rc_bad_opaquetojs, _) = add_rc_family(s_bad_opaquetojs, 300);
+        let (rc_bad_extern, _) = add_rc_family(s_bad_extern, 310);
+        let (rc_bad_schema, _) = add_rc_family(s_bad_schema, 320);
+        let (rc_bad_rc_field, _) = add_rc_family(s_bad_rc_field, 330);
+        let (rc_bad_pod_flat, _) = add_rc_family(s_bad_pod_flat, 340);
+
+        let mut add_ptr = |pointee: TypeId, is_raw: bool, mutable: bool| -> TypeId {
+            let id = alloc_id();
+            interns.types.insert(TypeDescriptor {
+                id,
+                name: None,
+                kind: if is_raw {
+                    TypeKind::RawPointer { pointee, mutable }
+                } else {
+                    TypeKind::Reference { pointee, mutable }
+                },
+                layout: LayoutFacts::sized(4, nz(4)),
+                js: JsFacts::plain(id),
+            });
+            id
+        };
+
+        let mut_rc_getmut = add_ptr(rc_bad_getmut, false, true);
+        let ref_rc_raw_mut = add_ptr(rc_bad_raw_mut, false, false);
+        let ptr_raw_mut = add_ptr(s_bad_raw_mut, true, true);
+        let ptr_drop_mut = add_ptr(s_bad_drop_mut, true, true);
+        let ref_rawtojs = add_ptr(s_bad_rawtojs, false, false);
+        let ref_opaquetojs = add_ptr(s_bad_opaquetojs, false, false);
+        let ref_extern = add_ptr(s_bad_extern, false, false);
+        let ref_cb = add_ptr(s_good_cb, false, false);
+        let ext_bytes = interns.intern_bytes(b"extern");
+
+        let interns = Arc::new(interns);
+        let std_crates = BTreeSet::from([ALLOC_CRATE]);
+        let link_table = BTreeMap::new();
+
+        let mk_item = |name: &str, hash: u64, linkage: Linkage, sig: Signature| LinkItem {
+            name: JsName::from(name),
+            kind: ItemKind::Fn,
+            crate_name: "app".to_owned(),
+            debug_path: format!("app::{name}"),
+            js: String::new(),
+            refs: BTreeSet::new(),
+            zombies: Vec::new(),
+            linkage,
+            synthesized: None,
+            map: Default::default(),
+            dts: None,
+            optimization: Default::default(),
+            allocator_provider: AllocatorProvider::Default,
+            jir: LinkJir::from_decoded(
+                ItemSummary::synthetic_available(
+                    JsName::from(name),
+                    Some(ItemId {
+                        definition: DefinitionId {
+                            crate_id: APP_CRATE,
+                            local_hash: hash,
+                        },
+                        instantiation: 0,
+                    }),
+                ),
+                Body::Function(FnBody {
+                    item: ItemId {
+                        definition: DefinitionId {
+                            crate_id: APP_CRATE,
+                            local_hash: hash,
+                        },
+                        instantiation: 0,
+                    },
+                    locals: IndexVec::new(),
+                    blocks: IndexVec::new(),
+                    semantic: BodySemantic::Ordinary,
+                    signature: sig,
+                }),
+                OriginTable::empty(mires_object::jir::StrId(0)),
+                Arc::clone(&interns),
+            ),
+        };
+
+        // Function 1 (internal): exercises every whole-program disqualifier plus safe callback0.
+        let sig_main = Signature {
+            arguments: vec![
+                rc_bad_dyn,
+                mut_rc_getmut,
+                ref_rc_raw_mut,
+                s_bad_raw_mut,
+                ptr_drop_mut,
+                s_bad_drop_mut,
+                ref_rawtojs,
+                ref_opaquetojs,
+                ref_extern,
+                ref_cb,
+            ],
+            result: unit_ty,
+            abi: AbiSignature::default(),
+        };
+        let fn_main = {
+            let mut b = FuncBuilder::new(
+                ItemId {
+                    definition: DefinitionId {
+                        crate_id: APP_CRATE,
+                        local_hash: 500,
+                    },
+                    instantiation: 0,
+                },
+                sig_main.clone(),
+            );
+            let e = FuncBuilder::ENTRY;
+            let p_dyn = b.param(rc_bad_dyn, O);
+            let p_getmut = b.param(mut_rc_getmut, O);
+            let p_raw_rc = b.param(ref_rc_raw_mut, O);
+            let p_raw_val = b.param(s_bad_raw_mut, O);
+            let p_drop_ptr = b.param(ptr_drop_mut, O);
+            let p_drop_val = b.param(s_bad_drop_mut, O);
+            let p_rawtojs = b.param(ref_rawtojs, O);
+            let p_opaquetojs = b.param(ref_opaquetojs, O);
+            let p_extern = b.param(ref_extern, O);
+            let p_cb = b.param(ref_cb, O);
+
+            // 1. Rc<T> -> Rc<dyn Trait>
+            let _ = b.op(
+                e,
+                OpKind::Cast {
+                    kind: CastKind::PointerCoercion,
+                    v: p_dyn,
+                    from: rc_bad_dyn,
+                    to: rc_dyn,
+                },
+                rc_dyn,
+                O,
+            );
+            // 2. NativeRcGetMutUnchecked(&mut Rc<T>)
+            b.effect(
+                e,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: ItemId {
+                            definition: DefinitionId {
+                                crate_id: ALLOC_CRATE,
+                                local_hash: 501,
+                            },
+                            instantiation: 0,
+                        },
+                        link_name: s_get_mut,
+                    },
+                    args: vec![p_getmut],
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Standard(StandardOperation::NativeRcGetMutUnchecked),
+                },
+                O,
+            );
+            // 3. Coupled NativeRcAsPtr + StoreThrough on s_bad_raw_mut
+            let raw_p = b.op(
+                e,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: ItemId {
+                            definition: DefinitionId {
+                                crate_id: ALLOC_CRATE,
+                                local_hash: 502,
+                            },
+                            instantiation: 0,
+                        },
+                        link_name: s_as_ptr,
+                    },
+                    args: vec![p_raw_rc],
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Standard(StandardOperation::NativeRcAsPtr),
+                },
+                ptr_raw_mut,
+                O,
+            );
+            b.effect(
+                e,
+                OpKind::StoreThrough {
+                    ptr: raw_p,
+                    v: p_raw_val,
+                },
+                O,
+            );
+            // 4. Custom Drop struct + StoreThrough on s_bad_drop_mut
+            b.effect(
+                e,
+                OpKind::StoreThrough {
+                    ptr: p_drop_ptr,
+                    v: p_drop_val,
+                },
+                O,
+            );
+            // 5. Non-opaque host ops: rawtojs, opaquetojs, Extern
+            let marker_def = DefinitionId {
+                crate_id: 1,
+                local_hash: 99,
+            };
+            b.effect(
+                e,
+                OpKind::Host {
+                    payload: HostPayload::Marker {
+                        section: s_rawtojs,
+                        def: marker_def,
+                        helpers: Vec::new(),
+                    },
+                    args: vec![p_rawtojs],
+                },
+                O,
+            );
+            b.effect(
+                e,
+                OpKind::Host {
+                    payload: HostPayload::Marker {
+                        section: s_opaquetojs,
+                        def: marker_def,
+                        helpers: Vec::new(),
+                    },
+                    args: vec![p_opaquetojs],
+                },
+                O,
+            );
+            b.effect(
+                e,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: ItemId {
+                            definition: DefinitionId {
+                                crate_id: APP_CRATE,
+                                local_hash: 503,
+                            },
+                            instantiation: 0,
+                        },
+                        link_name: s_ext,
+                    },
+                    args: vec![p_extern],
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Host(HostPayload::Extern(ext_bytes)),
+                },
+                O,
+            );
+            // 6. Safe internal host callback0 does NOT disqualify s_good_cb
+            b.effect(
+                e,
+                OpKind::Host {
+                    payload: HostPayload::Marker {
+                        section: s_cb0,
+                        def: marker_def,
+                        helpers: Vec::new(),
+                    },
+                    args: vec![p_cb],
+                },
+                O,
+            );
+            b.terminate(e, RTerm::Return(None));
+            b.finish()
+        };
+
+        // Function 2 (exported): takes s_bad_exported_sig in its exported JS signature.
+        let sig_exp = Signature {
+            arguments: vec![s_bad_exported_sig],
+            result: unit_ty,
+            abi: AbiSignature::default(),
+        };
+        let fn_exp = {
+            let mut b = FuncBuilder::new(
+                ItemId {
+                    definition: DefinitionId {
+                        crate_id: APP_CRATE,
+                        local_hash: 510,
+                    },
+                    instantiation: 0,
+                },
+                sig_exp.clone(),
+            );
+            let _ = b.param(s_bad_exported_sig, O);
+            b.terminate(FuncBuilder::ENTRY, RTerm::Return(None));
+            b.finish()
+        };
+
+        let item_main = mk_item("main", 500, Linkage::internal(), sig_main);
+        let item_exp = mk_item(
+            "exported_entry",
+            510,
+            Linkage::exported(JsName::from("exported_entry")),
+            sig_exp,
+        );
+
+        let mut acc = NativeRcAuditAcc::default();
+        scan_func_for_native_rc_core(
+            &item_main,
+            &fn_main,
+            &interns,
+            &link_table,
+            &std_crates,
+            None,
+            &mut acc,
+        );
+        scan_func_for_native_rc_core(
+            &item_exp,
+            &fn_exp,
+            &interns,
+            &link_table,
+            &std_crates,
+            None,
+            &mut acc,
+        );
+
+        let disq = close_disqualified_rcs(&acc, &[&interns.types], false, false, &std_crates);
+        let plan = close_native_rc_plan(&acc, &[&interns.types], false, false, &std_crates, false);
+        let (intrusive_handles, intrusive_pointees) = close_intrusive_native_rc(
+            &acc,
+            &[interns.as_ref()],
+            &disq,
+            &plan,
+            false,
+            false,
+            &std_crates,
+            false,
+        );
+
+        // Positives:
+        assert!(intrusive_handles.contains(&rc_good));
+        assert!(intrusive_handles.contains(&wk_good));
+        assert!(intrusive_pointees.contains(&s_good));
+        assert!(
+            intrusive_handles.contains(&rc_good_cb),
+            "mires.host.callback0 must preserve intrusive NativeRc"
+        );
+        assert!(
+            intrusive_handles.contains(&rc_good_drop),
+            "custom Drop struct without StoreThrough must remain intrusive"
+        );
+
+        // Negatives (all MUST fail closed!):
+        for (label, h) in [
+            ("Rc<T> -> Rc<dyn Trait>", rc_bad_dyn),
+            ("Weak<T> sibling of Rc<dyn Trait>", wk_bad_dyn),
+            ("Rc<dyn Trait>", rc_dyn),
+            ("NativeRcGetMutUnchecked", rc_bad_getmut),
+            ("Weak<T> sibling of get_mut", wk_bad_getmut),
+            ("Rc::as_ptr + StoreThrough", rc_bad_raw_mut),
+            ("custom Drop + StoreThrough", rc_bad_drop_mut),
+            ("exported fn signature", rc_bad_exported_sig),
+            ("mires.host.rawtojs", rc_bad_rawtojs),
+            ("mires.host.opaquetojs", rc_bad_opaquetojs),
+            ("HostPayload::Extern", rc_bad_extern),
+            ("export_schemas struct", rc_bad_schema),
+            ("$rc colliding field", rc_bad_rc_field),
+            ("PodFlat byte struct", rc_bad_pod_flat),
+        ] {
+            assert!(
+                !intrusive_handles.contains(&h),
+                "SOUNDNESS: {label} MUST NOT enter intrusive_native_rc_types"
+            );
+        }
+
+        // Saturated / raw_byte_derefs fail closed globally.
+        let (sat_h, sat_p) = close_intrusive_native_rc(
+            &acc,
+            &[interns.as_ref()],
+            &disq,
+            &plan,
+            false,
+            false,
+            &std_crates,
+            true,
+        );
+        assert!(sat_h.is_empty() && sat_p.is_empty());
+
+        // `HeapPlan::is_intrusive_native_rc` fails closed when `split_i64_fields` targets `T`.
+        let mut hp = HeapPlan::test_unregistered()
+            .with_intrusive_native_rc(intrusive_handles, intrusive_pointees);
+        assert!(hp.is_intrusive_native_rc(&interns.types, rc_good));
+        assert!(hp.is_intrusive_native_rc(&interns.types, wk_good));
+        hp.set_split_i64_fields(BTreeSet::from([(s_good, 0)]));
+        assert!(
+            !hp.is_intrusive_native_rc(&interns.types, rc_good),
+            "SOUNDNESS: split_i64_fields on T must disable intrusive NativeRc"
+        );
+        assert!(!hp.is_intrusive_native_rc_pointee(&interns.types, s_good));
     }
 }

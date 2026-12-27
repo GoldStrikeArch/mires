@@ -1188,6 +1188,8 @@ impl PartitionHeapFacts {
                                         e.elig_non_fat,
                                         e.elig_fat,
                                         e.is_dyn_pointee,
+                                        e.intrusive_payload_elig,
+                                        e.pointee_has_own_drop,
                                     )
                                 })
                                 .collect::<Vec<_>>()
@@ -1287,6 +1289,29 @@ impl PartitionHeapFacts {
                                         .iter()
                                         .map(|&t| pools.intern_type(t))
                                         .collect::<Vec<_>>(),
+                                    (
+                                        a.intrusive_disq_all,
+                                        a.intrusive_disq_handles
+                                            .iter()
+                                            .map(|&t| pools.intern_type(t))
+                                            .collect::<Vec<_>>(),
+                                        a.intrusive_disq_pointees
+                                            .iter()
+                                            .map(|&t| pools.intern_type(t))
+                                            .collect::<Vec<_>>(),
+                                        a.intrusive_raw_ptr_pointees
+                                            .iter()
+                                            .map(|&t| pools.intern_type(t))
+                                            .collect::<Vec<_>>(),
+                                        a.whole_struct_mutated_pointees
+                                            .iter()
+                                            .map(|&t| pools.intern_type(t))
+                                            .collect::<Vec<_>>(),
+                                        a.non_zst_raw_ptr_cast_pointees
+                                            .iter()
+                                            .map(|&t| pools.intern_type(t))
+                                            .collect::<Vec<_>>(),
+                                    ),
                                 ),
                             )
                         })
@@ -1644,9 +1669,10 @@ impl PartitionHeapFacts {
 }
 
 type WireRcHookTarget = (u8, u32, u32, bool, bool);
-type WireRcTableRaw = Vec<Vec<(u32, u32, u32, Option<u32>, bool, bool, bool)>>;
+type WireRcTableRaw = Vec<Vec<(u32, u32, u32, Option<u32>, bool, bool, bool, bool, bool)>>;
 type WireRcHooksRaw = Vec<(u32, WireRcHookTarget, Vec<u32>, bool)>;
 type WireRcCallEdgesRaw = Vec<(u32, Vec<(u32, WireRcHookTarget, Vec<u32>)>)>;
+type WireIntrusiveRcAuditRaw = (bool, Vec<u32>, Vec<u32>, Vec<u32>, Vec<u32>, Vec<u32>);
 type WireNativeRcPlanAuditRaw = (
     bool,
     Vec<u32>,
@@ -1656,6 +1682,7 @@ type WireNativeRcPlanAuditRaw = (
     bool,
     Vec<u32>,
     Vec<u32>,
+    WireIntrusiveRcAuditRaw,
 );
 type WireNativeRcAuditRaw = Vec<(
     u32,
@@ -1751,7 +1778,17 @@ fn decode_native_rc_wire_extra(
     let rc_tables = try_map_vec(rc_tables_raw, |entries_raw| {
         try_map_vec(
             entries_raw,
-            |(h_idx, pt_idx, peeled_pt_idx, inner_opt, elig_non_fat, elig_fat, is_dyn_pointee)| {
+            |(
+                h_idx,
+                pt_idx,
+                peeled_pt_idx,
+                inner_opt,
+                elig_non_fat,
+                elig_fat,
+                is_dyn_pointee,
+                intrusive_payload_elig,
+                pointee_has_own_drop,
+            )| {
                 let inner_ty = match inner_opt {
                     Some(t) => Some(resolver.ty(t)?),
                     None => None,
@@ -1764,6 +1801,8 @@ fn decode_native_rc_wire_extra(
                     elig_non_fat,
                     elig_fat,
                     is_dyn_pointee,
+                    intrusive_payload_elig,
+                    pointee_has_own_drop,
                 })
             },
         )
@@ -1821,6 +1860,14 @@ fn decode_native_rc_wire_extra(
             count_obs_all,
             count_obs_handles_raw,
             count_obs_pointees_raw,
+            (
+                intrusive_disq_all,
+                intrusive_disq_handles_raw,
+                intrusive_disq_pointees_raw,
+                intrusive_raw_ptr_raw,
+                whole_struct_mut_raw,
+                non_zst_raw_cast_raw,
+            ),
         ),
     ) in native_rc_audit_raw
     {
@@ -1847,6 +1894,11 @@ fn decode_native_rc_wire_extra(
         let raw_int_to_ptr_pointees = try_map_vec(raw_int_to_ptr_raw, |t| resolver.ty(t))?;
         let count_obs_handles = try_map_vec(count_obs_handles_raw, |t| resolver.ty(t))?;
         let count_obs_pointees = try_map_vec(count_obs_pointees_raw, |t| resolver.ty(t))?;
+        let intrusive_disq_handles = try_map_vec(intrusive_disq_handles_raw, |t| resolver.ty(t))?;
+        let intrusive_disq_pointees = try_map_vec(intrusive_disq_pointees_raw, |t| resolver.ty(t))?;
+        let intrusive_raw_ptr_pointees = try_map_vec(intrusive_raw_ptr_raw, |t| resolver.ty(t))?;
+        let whole_struct_mutated_pointees = try_map_vec(whole_struct_mut_raw, |t| resolver.ty(t))?;
+        let non_zst_raw_ptr_cast_pointees = try_map_vec(non_zst_raw_cast_raw, |t| resolver.ty(t))?;
         native_rc_audit.insert(
             idx,
             PartNativeRcAudit {
@@ -1864,6 +1916,12 @@ fn decode_native_rc_wire_extra(
                 count_obs_all,
                 count_obs_handles,
                 count_obs_pointees,
+                intrusive_disq_all,
+                intrusive_disq_handles,
+                intrusive_disq_pointees,
+                intrusive_raw_ptr_pointees,
+                whole_struct_mutated_pointees,
+                non_zst_raw_ptr_cast_pointees,
             },
         );
     }

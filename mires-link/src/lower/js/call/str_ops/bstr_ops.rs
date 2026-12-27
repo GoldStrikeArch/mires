@@ -6,14 +6,18 @@ use mires_object::jir::semantic::{CastKind, ConstTree, ItemId, StandardOperation
 use mires_object::jir::types::{TypeId, TypeKind, TypeTable};
 use mires_runtime::rt_helper::ShimHelper;
 
-use crate::analysis::host_str_region::{classify_host_str_byte_at, HostStrByteAtKind};
+use crate::analysis::host_str_region::{
+    classify_host_str_byte_at, is_core_panic_fmt_link_name, match_host_div_panic_fmt_for_call,
+    HostStrByteAtKind,
+};
+use crate::jir::decline::OpClass;
 use crate::lower::js::byte_view::{
     is_byte_slice_array_eq_args, is_immutable_byte_array_ptr, is_immutable_byte_slice_pub,
     is_immutable_byte_slice_ref_ref, ByteViewMode,
 };
 use crate::lower::js::call::Lowered;
 use crate::lower::js::host::ItemIndex;
-use crate::lower::js::{shim_call, value, ByteView, JsCx, Res};
+use crate::lower::js::{decline, shim_call, value, ByteView, JsCx, Res};
 
 const INLINE_BYTE_CMP_MAX: usize = 12;
 
@@ -533,6 +537,13 @@ impl JsCx<'_> {
         args: &[ValueId],
         track_caller: CallerLocation,
     ) -> Res<Option<Lowered>> {
+        if self.is_host_utf16() {
+            if let Some(lowered) =
+                self.try_lower_host_div_panic_fmt(op, callee, args, track_caller)?
+            {
+                return Ok(Some(lowered));
+            }
+        }
         if track_caller.is_tracked() {
             return Ok(None);
         }
@@ -573,6 +584,75 @@ impl JsCx<'_> {
             return Ok(None);
         };
         Ok(Some(Lowered::Value(prelude, expr)))
+    }
+
+    /// Bridges strictly block-local boxed `&str` cells to UTF-8 byte-strings via `__rt.bstr_in`
+    /// immediately before invoking a diverging formatted `core::panicking::panic_fmt` under
+    /// `HostUtf16`, matching `host_str_region::match_host_div_panic_fmt_for_call`.
+    fn try_lower_host_div_panic_fmt(
+        &mut self,
+        op: &Op,
+        callee: &RCallee,
+        args: &[ValueId],
+        track_caller: CallerLocation,
+    ) -> Res<Option<Lowered>> {
+        let RCallee::Direct { item, link_name } = callee else {
+            return Ok(None);
+        };
+        if !self.plans.items.get(item).is_some_and(|e| e.is_core) {
+            return Ok(None);
+        }
+        if !self
+            .interns
+            .str(*link_name)
+            .is_some_and(is_core_panic_fmt_link_name)
+        {
+            return Ok(None);
+        }
+        let Some(str_cells) =
+            match_host_div_panic_fmt_for_call(self.func, self.interns, Some(self.plans.items), op)
+        else {
+            return Ok(None);
+        };
+        let mut prelude = Vec::with_capacity(str_cells.len());
+        for cell in str_cells {
+            if !self.cell_boxed(cell) {
+                return Err(decline(
+                    OpClass::Call,
+                    format!(
+                        "diverging formatted panic_fmt &str cell {} is not boxed",
+                        cell.0
+                    ),
+                ));
+            }
+            let target = self.cell_target(cell)?;
+            let cur = self.cell_expr(cell)?;
+            prelude.push(jsast::assign_stmt(
+                target,
+                shim_call(ShimHelper::BstrIn, vec![cur]),
+            ));
+        }
+        let physical = self.abi_plan().and_then(|abi| abi.call_signature(*item));
+        let (arguments, _) = self.lower_call_arguments(callee, args, track_caller, physical)?;
+        let lowered = self.emit_direct_call(op, *item, *link_name, args, arguments, physical)?;
+        Ok(Some(match lowered {
+            Lowered::Done(stmts) => {
+                prelude.extend(stmts);
+                Lowered::Done(prelude)
+            }
+            Lowered::Value(stmts, expr) => {
+                prelude.extend(stmts);
+                Lowered::Value(prelude, expr)
+            }
+            Lowered::Virtual(stmts, expr) => {
+                prelude.extend(stmts);
+                Lowered::Virtual(prelude, expr)
+            }
+            Lowered::Pair(stmts, pair) => {
+                prelude.extend(stmts);
+                Lowered::Pair(prelude, pair)
+            }
+        }))
     }
 
     /// Lowers authenticated `core::str::<impl str>::trim{,_start,_end}_matches(s, pred)` directly

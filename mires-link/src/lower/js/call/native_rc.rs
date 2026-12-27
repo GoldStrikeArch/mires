@@ -28,7 +28,9 @@ use mires_object::jir::types::{
 };
 use mires_runtime::rt_helper::ShimHelper;
 
-use crate::analysis::heap::native_rc::{is_global_weak_ty, EphemeralPtrEqWeakOps};
+use crate::analysis::heap::native_rc::{
+    extract_intrusive_struct_field_keys, is_global_weak_ty, EphemeralPtrEqWeakOps,
+};
 use crate::jir::decline::OpClass;
 use crate::lower::WholeProgramPlans;
 
@@ -656,12 +658,15 @@ pub(in super::super) const VTABLE_DIRECT_FLAG: &str = "$r";
 const DANGLING_PTR_NUM: f64 = 4_294_967_295.0;
 
 /// Pointee layout classification for a `NativeRc` / `NativeWeak` handle.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub(in super::super) enum NativeRcPointee {
     Sized {
         ty: TypeId,
         indirect: bool,
         zst: bool,
+        /// Exact JS property keys in declaration order when `ty` structurally qualifies for
+        /// intrusive `NativeRc { $rc, $wc, ...fields }`.
+        field_keys: Option<Vec<String>>,
     },
     Slice {
         elem_ty: TypeId,
@@ -676,9 +681,40 @@ pub(in super::super) enum NativeRcPointee {
 
 impl NativeRcPointee {
     #[inline]
-    pub(in super::super) const fn is_fat(self) -> bool {
+    pub(in super::super) const fn is_fat(&self) -> bool {
         !matches!(self, Self::Sized { .. })
     }
+}
+
+/// Authoritative lowering-time predicate for intrusive `NativeRc { $rc, $wc, ...fields }`.
+///
+/// Shared by `lower/js/call/native_rc.rs`, `lower/js/emit/ops.rs::try_emit_direct_native_rc_deref`,
+/// `build_native_rc_drop_stmts`, and `resolve_native_rc_drop_glue` so every lowering site agrees
+/// 100% and fails closed whenever a post-`HeapPlan` layout pass (`PodFlat`, `FlatFields`, `SoA`,
+/// `SplitI64Fields`, `raw_byte_derefs`, or committed `rc_cell`) applies to `pointee_ty`.
+pub(in super::super) fn is_intrusive_native_rc_pointee_in_plans(
+    table: &TypeTable,
+    plans: &WholeProgramPlans<'_>,
+    pointee_ty: TypeId,
+) -> bool {
+    if plans.byte_views.raw_byte_derefs()
+        || !plans.heap.is_intrusive_native_rc_pointee(table, pointee_ty)
+    {
+        return false;
+    }
+    let peeled = table.peeled(pointee_ty);
+    if peeled != pointee_ty {
+        return false;
+    }
+    !(plans
+        .pod_flat
+        .is_some_and(|p| p.get(table, peeled).is_some())
+        || plans
+            .flat_fields
+            .is_some_and(|p| p.get(table, peeled).is_some())
+        || plans.soa.is_some_and(|s| s.get(table, peeled).is_some())
+        || plans.heap.has_split_i64_field(peeled)
+        || is_rc_cell_committed_for_pointee(table, plans, pointee_ty))
 }
 
 /// Resolved drop-glue action for a `NativeRc` pointee or slice element.
@@ -702,10 +738,18 @@ pub(in super::super) fn classify_native_rc_pointee(
 ) -> Option<NativeRcPointee> {
     let desc = table.get(pointee_ty)?;
     if desc.layout.is_sized() {
+        let indirect = table.is_indirect(pointee_ty);
+        let zst = desc.layout.is_zst();
+        let field_keys = if indirect && !zst {
+            extract_intrusive_struct_field_keys(table, interns, pointee_ty)
+        } else {
+            None
+        };
         return Some(NativeRcPointee::Sized {
             ty: pointee_ty,
-            indirect: table.is_indirect(pointee_ty),
-            zst: desc.layout.is_zst(),
+            indirect,
+            zst,
+            field_keys,
         });
     }
     match value::kind(table, table.peeled(pointee_ty))? {
@@ -870,20 +914,32 @@ pub(in super::super) fn native_rc_cell_dec_weak(cell: Expr) -> Expr {
     )
 }
 
-/// `if (c.$wc > 0 && (c.$wc -= 1) === 0) { c.$v = undefined; }`
+/// `if (c.$wc > 0 && (c.$wc -= 1) === 0 && c.$v !== undefined) { c.$v = undefined; }`
+///
+/// Works uniformly for standard `{ $rc, $wc, $v }` cells (clearing `$v` when `$wc` reaches `0`)
+/// and intrusive `{ $rc, $wc, ...fields }` cells (where `$v` is absent so the hidden class is
+/// never mutated).
 pub(in super::super) fn emit_native_weak_drop_stmts(cell: Expr) -> Vec<Stmt> {
     vec![jsast::if_(
         jsast::binary(
             BinOp::And,
             jsast::binary(
-                BinOp::Gt,
-                jsast::member(cell.clone(), RC_WEAK),
-                jsast::num(0),
+                BinOp::And,
+                jsast::binary(
+                    BinOp::Gt,
+                    jsast::member(cell.clone(), RC_WEAK),
+                    jsast::num(0),
+                ),
+                jsast::binary(
+                    BinOp::StrictEq,
+                    native_rc_cell_dec_weak(cell.clone()),
+                    jsast::num(0),
+                ),
             ),
             jsast::binary(
-                BinOp::StrictEq,
-                native_rc_cell_dec_weak(cell.clone()),
-                jsast::num(0),
+                BinOp::StrictNe,
+                jsast::member(cell.clone(), RC_VAL),
+                jsast::undefined(),
             ),
         ),
         vec![jsast::assign_stmt(
@@ -891,6 +947,21 @@ pub(in super::super) fn emit_native_weak_drop_stmts(cell: Expr) -> Vec<Stmt> {
             jsast::undefined(),
         )],
     )]
+}
+
+fn emit_native_weak_drop_stmts_for(cell: Expr, is_intrusive: bool) -> Vec<Stmt> {
+    if is_intrusive {
+        vec![jsast::if_(
+            jsast::binary(
+                BinOp::Gt,
+                jsast::member(cell.clone(), RC_WEAK),
+                jsast::num(0),
+            ),
+            vec![jsast::expr_stmt(native_rc_cell_dec_weak(cell))],
+        )]
+    } else {
+        emit_native_weak_drop_stmts(cell)
+    }
 }
 
 fn committed_rcfree_types_from_plans(
@@ -986,7 +1057,23 @@ fn is_drop_preserving_transparent(table: &TypeTable, ty: TypeId, peeled: TypeId)
 
 /// Resolves whether dropping `ty` is a no-op, requires calling a live drop glue function, or is
 /// unavailable in `plans.drop_glue`.
+///
+/// Returns [`NativeRcDropGlue::Unavailable`] for intrusive `NativeRc` pointees so external inline
+/// element-drop fast paths (`native_vec.rs`) that assume `{ $rc, $wc, $v }` fall back cleanly to
+/// canonical `DropGlue(Rc<T>)` (which lowers via [`build_native_rc_drop_stmts`] with full
+/// intrusive support).
 pub(in super::super) fn resolve_native_rc_drop_glue(
+    table: &TypeTable,
+    plans: &WholeProgramPlans<'_>,
+    ty: TypeId,
+) -> NativeRcDropGlue {
+    if is_intrusive_native_rc_pointee_in_plans(table, plans, ty) {
+        return NativeRcDropGlue::Unavailable;
+    }
+    resolve_native_rc_drop_glue_inner(table, plans, ty)
+}
+
+fn resolve_native_rc_drop_glue_inner(
     table: &TypeTable,
     plans: &WholeProgramPlans<'_>,
     ty: TypeId,
@@ -1043,32 +1130,91 @@ fn cell_release_stmts(cell: &Expr) -> Vec<Stmt> {
     ]
 }
 
-fn wrap_drop_with_cell_release(
+/// `if ((c.$wc -= 1) > 0) { c.f0 = undefined; c.f1 = undefined; ... }`
+///
+/// When `$wc` hits `0`, no `Weak` handles survive and `c` is GC'd immediately without clearing
+/// fields. When `$wc > 0`, clearing payload fields to `undefined` prevents GC leaks while
+/// preserving the monomorphic V8 Hidden Class (`$rc, $wc, f0, f1, ...`).
+fn intrusive_cell_release_stmts(cell: &Expr, field_keys: &[String]) -> Vec<Stmt> {
+    let clear_stmts: Vec<Stmt> = field_keys
+        .iter()
+        .map(|k| jsast::assign_prop_stmt(cell.clone(), k.clone(), jsast::undefined()))
+        .collect();
+    vec![jsast::if_(
+        jsast::binary(
+            BinOp::Gt,
+            native_rc_cell_dec_weak(cell.clone()),
+            jsast::num(0),
+        ),
+        clear_stmts,
+    )]
+}
+
+fn release_stmts_for(cell: &Expr, intrusive_keys: Option<&[String]>) -> Vec<Stmt> {
+    match intrusive_keys {
+        Some(keys) => intrusive_cell_release_stmts(cell, keys),
+        None => cell_release_stmts(cell),
+    }
+}
+
+fn wrap_drop_with_release(
     cell: &Expr,
+    intrusive_keys: Option<&[String]>,
     drop_stmts: Vec<Stmt>,
     track_panic_unwind: bool,
     alloc_temp: &mut impl FnMut() -> String,
 ) -> Vec<Stmt> {
     if drop_stmts.is_empty() {
-        return cell_release_stmts(cell);
+        return release_stmts_for(cell, intrusive_keys);
     }
     let mut body = Vec::new();
     if track_panic_unwind {
         let err_name = alloc_temp();
         let err_id = jsast::id(err_name.clone());
-        let mut handler = cell_release_stmts(cell);
+        let mut handler = release_stmts_for(cell, intrusive_keys);
         handler.push(jsast::throw(err_id));
         body.push(Stmt::TryCatch {
             body: drop_stmts,
             binding: err_name,
             handler,
         });
-        body.extend(cell_release_stmts(cell));
+        body.extend(release_stmts_for(cell, intrusive_keys));
     } else {
         body.extend(drop_stmts);
-        body.extend(cell_release_stmts(cell));
+        body.extend(release_stmts_for(cell, intrusive_keys));
     }
     body
+}
+
+fn can_prepend_intrusive_native_rc(expr: &Expr, field_keys: &[String]) -> bool {
+    match expr {
+        Expr::Object(entries) => {
+            entries.len() == field_keys.len()
+                && entries
+                    .iter()
+                    .zip(field_keys)
+                    .all(|((k, _), expected)| k.as_str() == expected.as_str())
+        }
+        Expr::Cond(_, t, e) => {
+            can_prepend_intrusive_native_rc(t, field_keys)
+                && can_prepend_intrusive_native_rc(e, field_keys)
+        }
+        _ => false,
+    }
+}
+
+fn prepend_intrusive_native_rc_to_expr(expr: &mut Expr) {
+    match expr {
+        Expr::Object(entries) => {
+            entries.insert(0, (jsast::PropKey::from_raw(RC_WEAK), jsast::num(1)));
+            entries.insert(0, (jsast::PropKey::from_raw(RC_STRONG), jsast::num(1)));
+        }
+        Expr::Cond(_, t, e) => {
+            prepend_intrusive_native_rc_to_expr(t);
+            prepend_intrusive_native_rc_to_expr(e);
+        }
+        _ => unreachable!("guarded by can_prepend_intrusive_native_rc"),
+    }
 }
 
 /// Returns `true` when `ty` is an `Rc<dyn Trait>` / `Arc<dyn Trait>` (or `dyn Trait` pointee)
@@ -1119,18 +1265,34 @@ fn build_native_rc_drop_stmts_with_dyn_noop(
     let track_unwind = plans.track_panic_unwind;
     let zero_branch = match pointee {
         NativeRcPointee::Str => cell_release_stmts(cell),
-        NativeRcPointee::Sized { ty, indirect, .. } => {
-            match resolve_native_rc_drop_glue(table, plans, ty) {
-                NativeRcDropGlue::Noop => cell_release_stmts(cell),
+        NativeRcPointee::Sized {
+            ty,
+            indirect,
+            field_keys,
+            ..
+        } => {
+            let intrusive_keys = is_intrusive_native_rc_pointee_in_plans(table, plans, ty)
+                .then_some(field_keys.as_deref())
+                .flatten();
+            match resolve_native_rc_drop_glue_inner(table, plans, ty) {
+                NativeRcDropGlue::Noop => release_stmts_for(cell, intrusive_keys),
                 NativeRcDropGlue::Unavailable => return None,
                 NativeRcDropGlue::Call(glue) => {
-                    let arg = if indirect {
+                    let arg = if intrusive_keys.is_some() {
+                        cell.clone()
+                    } else if indirect {
                         jsast::member(cell.clone(), RC_VAL)
                     } else {
                         ptr::slot(cell.clone(), jsast::string(RC_VAL))
                     };
                     let drop_stmt = jsast::expr_stmt(jsast::call(jsast::id(glue), vec![arg]));
-                    wrap_drop_with_cell_release(cell, vec![drop_stmt], track_unwind, alloc_temp)
+                    wrap_drop_with_release(
+                        cell,
+                        intrusive_keys,
+                        vec![drop_stmt],
+                        track_unwind,
+                        alloc_temp,
+                    )
                 }
             }
         }
@@ -1139,7 +1301,7 @@ fn build_native_rc_drop_stmts_with_dyn_noop(
             elem_zst,
             elem_indirect,
             ..
-        } => match resolve_native_rc_drop_glue(table, plans, elem_ty) {
+        } => match resolve_native_rc_drop_glue_inner(table, plans, elem_ty) {
             NativeRcDropGlue::Noop => cell_release_stmts(cell),
             NativeRcDropGlue::Unavailable => return None,
             NativeRcDropGlue::Call(elem_glue) => build_native_rc_slice_drop_zero_branch(
@@ -1176,7 +1338,7 @@ fn build_native_rc_drop_stmts_with_dyn_noop(
                     vec![jsast::expr_stmt(jsast::call(d_id, vec![receiver]))],
                 ),
             ];
-            wrap_drop_with_cell_release(cell, call_drop, track_unwind, alloc_temp)
+            wrap_drop_with_release(cell, None, call_drop, track_unwind, alloc_temp)
         }
     };
     Some(vec![jsast::if_(
@@ -1398,6 +1560,18 @@ impl JsCx<'_> {
             let (stmt, carrier) = self.temp(jsast::member(whole.clone(), field));
             prelude.push(stmt);
             (carrier, whole)
+        }
+    }
+
+    fn intrusive_field_keys_for_sized<'a>(
+        &self,
+        ty: TypeId,
+        field_keys: &'a Option<Vec<String>>,
+    ) -> Option<&'a [String]> {
+        if is_intrusive_native_rc_pointee_in_plans(self.table, self.plans, ty) {
+            field_keys.as_deref()
+        } else {
+            None
         }
     }
 
@@ -1717,11 +1891,41 @@ impl JsCx<'_> {
             return Ok(None);
         };
         let rc_ty = self.ty_of(res_v)?;
-        let Some(NativeRcPointee::Sized { zst, .. }) = self.classify_rc_ty(rc_ty) else {
+        let Some(NativeRcPointee::Sized {
+            ty,
+            zst,
+            field_keys,
+            ..
+        }) = self.classify_rc_ty(rc_ty)
+        else {
             return Ok(None);
         };
         let mut prelude = Vec::new();
         let val_expr = self.expr_of(*val_v)?;
+        if let Some(keys) = self.intrusive_field_keys_for_sized(ty, &field_keys) {
+            let mut candidate = if matches!(val_expr, Expr::Object(_) | Expr::Cond(..)) {
+                value::strip_zst_struct_fields(self.table, self.interns, ty, val_expr)
+            } else {
+                val_expr
+            };
+            let cell = if can_prepend_intrusive_native_rc(&candidate, keys) {
+                prepend_intrusive_native_rc_to_expr(&mut candidate);
+                candidate
+            } else {
+                let v_id = self.bind_ident_or_temp(candidate, &mut prelude);
+                let mut props = Vec::with_capacity(keys.len() + 2);
+                props.push((RC_STRONG.to_owned(), jsast::num(1)));
+                props.push((RC_WEAK.to_owned(), jsast::num(1)));
+                for k in keys {
+                    props.push((k.clone(), jsast::member(v_id.clone(), k.clone())));
+                }
+                jsast::object(props)
+            };
+            return Ok(Some(Lowered::Value(
+                prelude,
+                self.wrap_native_rc_val(rc_ty, cell),
+            )));
+        }
         let stored = if zst {
             if !jsast::is_droppable(&val_expr) {
                 prelude.push(jsast::expr_stmt(val_expr));
@@ -1782,7 +1986,26 @@ impl JsCx<'_> {
         let mut prelude = Vec::new();
         let carrier = self.unwrap_native_rc_ref(rc_ty, r_expr, &mut prelude);
         let out = match pointee {
-            NativeRcPointee::Sized { indirect: true, .. } => jsast::member(carrier, RC_VAL),
+            NativeRcPointee::Sized {
+                ty,
+                indirect: true,
+                field_keys,
+                ..
+            } => {
+                if self
+                    .intrusive_field_keys_for_sized(ty, &field_keys)
+                    .is_some()
+                {
+                    if is_mut {
+                        // Analysis disqualifies intrusive NativeRc whenever get_mut/make_mut is
+                        // reachable; fail closed defensively if invoked in synthetic tests.
+                        return Ok(None);
+                    }
+                    carrier
+                } else {
+                    jsast::member(carrier, RC_VAL)
+                }
+            }
             NativeRcPointee::Sized {
                 indirect: false, ..
             } => ptr::slot(carrier, jsast::string(RC_VAL)),
@@ -2027,6 +2250,16 @@ impl JsCx<'_> {
         let Some(pointee) = self.classify_rc_ty(rc_ty) else {
             return Ok(None);
         };
+        if let NativeRcPointee::Sized { ty, field_keys, .. } = &pointee {
+            if self
+                .intrusive_field_keys_for_sized(*ty, field_keys)
+                .is_some()
+            {
+                // Analysis disqualifies intrusive NativeRc whenever detach_weak is reachable;
+                // fail closed defensively.
+                return Ok(None);
+            }
+        }
         let r_expr = self.expr_of(*recv)?;
         let mut stmts = Vec::new();
         let r_ref = self.bind_ident_or_temp(r_expr, &mut stmts);
@@ -2072,7 +2305,13 @@ impl JsCx<'_> {
         };
         let rc_ty = self.ty_of(*rc_arg)?;
         let res_ty = self.ty_of(res_v)?;
-        let Some(NativeRcPointee::Sized { zst, .. }) = self.classify_rc_ty(rc_ty) else {
+        let Some(NativeRcPointee::Sized {
+            ty,
+            zst,
+            field_keys,
+            ..
+        }) = self.classify_rc_ty(rc_ty)
+        else {
             return Ok(None);
         };
         let raw_rc = self.expr_of(*rc_arg)?;
@@ -2081,8 +2320,18 @@ impl JsCx<'_> {
         let out_name = self.alloc_temp();
         let out_id = jsast::id(out_name.clone());
 
+        let intrusive_keys = self.intrusive_field_keys_for_sized(ty, &field_keys);
         let mut ok_stmts = Vec::new();
-        let val_expr = if zst {
+        let val_expr = if let Some(keys) = intrusive_keys {
+            let unwrapped = jsast::object(
+                keys.iter()
+                    .map(|k| (k.clone(), jsast::member(c_id.clone(), k.clone())))
+                    .collect(),
+            );
+            let (b_v, v_id) = self.temp(unwrapped);
+            ok_stmts.push(b_v);
+            v_id
+        } else if zst {
             jsast::undefined()
         } else {
             let (b_v, v_id) = self.temp(jsast::member(c_id.clone(), RC_VAL));
@@ -2107,11 +2356,7 @@ impl JsCx<'_> {
             jsast::AssignTarget::member(c_id.clone(), RC_STRONG),
             jsast::num(0),
         ));
-        ok_stmts.push(jsast::assign_stmt(
-            jsast::AssignTarget::member(c_id.clone(), RC_VAL),
-            jsast::undefined(),
-        ));
-        ok_stmts.push(jsast::expr_stmt(native_rc_cell_dec_weak(c_id.clone())));
+        ok_stmts.extend(release_stmts_for(&c_id, intrusive_keys));
         ok_stmts.push(jsast::assign_stmt(
             jsast::AssignTarget::ident(out_name.clone()),
             ok_wrapped,
@@ -2393,7 +2638,18 @@ impl JsCx<'_> {
             NativeRcPointee::Sized {
                 indirect: false, ..
             } => Ok(ptr::slot(carrier, jsast::string(RC_VAL))),
-            NativeRcPointee::Sized { indirect: true, .. } => {
+            NativeRcPointee::Sized {
+                ty,
+                indirect: true,
+                field_keys,
+                ..
+            } => {
+                if self
+                    .intrusive_field_keys_for_sized(ty, &field_keys)
+                    .is_some()
+                {
+                    return Ok(carrier);
+                }
                 if !needs_raw_map {
                     return Ok(jsast::member(carrier, RC_VAL));
                 }
@@ -2528,7 +2784,33 @@ impl JsCx<'_> {
                 prelude.push(b_c);
                 (c_id.clone(), c_id)
             }
-            NativeRcPointee::Sized { indirect: true, .. } => {
+            NativeRcPointee::Sized {
+                ty,
+                indirect: true,
+                field_keys,
+                ..
+            } => {
+                if self
+                    .intrusive_field_keys_for_sized(ty, &field_keys)
+                    .is_some()
+                {
+                    prelude.push(jsast::if_(
+                        jsast::binary(
+                            BinOp::Or,
+                            jsast::not(p_id.clone()),
+                            jsast::binary(
+                                BinOp::StrictEq,
+                                jsast::member(p_id.clone(), RC_STRONG),
+                                jsast::undefined(),
+                            ),
+                        ),
+                        vec![jsast::expr_stmt(call_rt(
+                            ShimHelper::JsAbort,
+                            vec![jsast::string(abort_msg)],
+                        ))],
+                    ));
+                    return Ok((p_id.clone(), p_id));
+                }
                 let map_id = self.bind_rc_raw_map(prelude);
                 let (b_c, c_id) = self.temp(jsast::method_call(map_id, "get", vec![p_id]));
                 prelude.push(b_c);
@@ -2607,9 +2889,16 @@ impl JsCx<'_> {
         let Some(NativeRcPointee::Dyn) = self.classify_rc_ty(src_ty) else {
             return Ok(None);
         };
-        let Some(NativeRcPointee::Sized { .. }) = self.classify_rc_ty(res_ty) else {
+        let Some(NativeRcPointee::Sized { ty, field_keys, .. }) = self.classify_rc_ty(res_ty)
+        else {
             return Ok(None);
         };
+        if self
+            .intrusive_field_keys_for_sized(ty, &field_keys)
+            .is_some()
+        {
+            return Ok(None);
+        }
         let src_expr = self.expr_of(*rc_v)?;
         let mut prelude = Vec::new();
         let (carrier, _) = self.unwrap_native_rc_val(src_ty, src_expr, &mut prelude);
@@ -2693,7 +2982,7 @@ impl JsCx<'_> {
             "Rc::decrement_strong_count: invalid raw pointer"
         };
         let (c_id, carrier) =
-            self.recover_live_rc_from_raw(pointee, ptr_expr, abort_msg, &mut stmts)?;
+            self.recover_live_rc_from_raw(pointee.clone(), ptr_expr, abort_msg, &mut stmts)?;
         if inc {
             stmts.push(jsast::expr_stmt(native_rc_cell_inc_strong(c_id)));
             return Ok(Some(Lowered::Done(stmts)));
@@ -2739,13 +3028,24 @@ impl JsCx<'_> {
             return Ok(None);
         };
         let weak_ty = self.ty_of(res_v)?;
-        let Some(NativeRcPointee::Sized { .. }) = self.classify_weak_ty(weak_ty) else {
+        let Some(NativeRcPointee::Sized { ty, field_keys, .. }) = self.classify_weak_ty(weak_ty)
+        else {
             return Ok(None);
         };
         // Exact upstream accounting (`0028-native-rc.patch`): `strong = 0`, `weak = 1`.
         // If `data_fn` panics, `Weak::drop` decrements `$wc` from 1 to 0; on success,
         // `new_cyclic_init` converts this implicit weak ref into the strong-held weak count.
-        let cell = rc_cell_literal(0.0, 1.0, jsast::undefined());
+        let cell = if let Some(keys) = self.intrusive_field_keys_for_sized(ty, &field_keys) {
+            let mut props = Vec::with_capacity(keys.len() + 2);
+            props.push((RC_STRONG.to_owned(), jsast::num(0)));
+            props.push((RC_WEAK.to_owned(), jsast::num(1)));
+            for k in keys {
+                props.push((k.clone(), jsast::undefined()));
+            }
+            jsast::object(props)
+        } else {
+            rc_cell_literal(0.0, 1.0, jsast::undefined())
+        };
         Ok(Some(Lowered::value(self.wrap_native_rc_val(weak_ty, cell))))
     }
 
@@ -2765,13 +3065,76 @@ impl JsCx<'_> {
         if !self.heap().is_native_weak_ty(self.table, weak_ty) {
             return Ok(None);
         }
-        let Some(NativeRcPointee::Sized { zst, .. }) = self.classify_rc_ty(rc_ty) else {
+        let Some(NativeRcPointee::Sized {
+            ty,
+            zst,
+            field_keys,
+            ..
+        }) = self.classify_rc_ty(rc_ty)
+        else {
             return Ok(None);
         };
         let weak_expr = self.expr_of(*weak_v)?;
         let val_expr = self.expr_of(*val_v)?;
         let mut prelude = Vec::new();
         let (c_id, _) = self.unwrap_native_rc_val(weak_ty, weak_expr, &mut prelude);
+        if let Some(keys) = self.intrusive_field_keys_for_sized(ty, &field_keys) {
+            let candidate = if matches!(val_expr, Expr::Object(_)) {
+                value::strip_zst_struct_fields(self.table, self.interns, ty, val_expr)
+            } else {
+                val_expr
+            };
+            if let Expr::Object(entries) = candidate {
+                let matches_keys = entries.len() == keys.len()
+                    && entries
+                        .iter()
+                        .zip(keys)
+                        .all(|((k, _), expected)| k.as_str() == expected.as_str());
+                if matches_keys {
+                    let any_impure = entries.iter().any(|(_, e)| !jsast::is_droppable(e));
+                    let mut bound_vals: Vec<(String, Expr)> = Vec::with_capacity(entries.len());
+                    for (k, e) in entries {
+                        let val = if any_impure && !jsast::is_droppable(&e) {
+                            let (stmt, id) = self.temp(e);
+                            prelude.push(stmt);
+                            id
+                        } else {
+                            e
+                        };
+                        bound_vals.push((k.as_str().to_owned(), val));
+                    }
+                    for (k, val) in bound_vals {
+                        prelude.push(jsast::assign_prop_stmt(c_id.clone(), k, val));
+                    }
+                } else {
+                    let v_id = self.bind_ident_or_temp(Expr::Object(entries), &mut prelude);
+                    for k in keys {
+                        prelude.push(jsast::assign_prop_stmt(
+                            c_id.clone(),
+                            k.clone(),
+                            jsast::member(v_id.clone(), k.clone()),
+                        ));
+                    }
+                }
+            } else {
+                let v_id = self.bind_ident_or_temp(candidate, &mut prelude);
+                for k in keys {
+                    prelude.push(jsast::assign_prop_stmt(
+                        c_id.clone(),
+                        k.clone(),
+                        jsast::member(v_id.clone(), k.clone()),
+                    ));
+                }
+            }
+            prelude.push(jsast::assign_stmt(
+                jsast::AssignTarget::member(c_id.clone(), RC_STRONG),
+                jsast::num(1),
+            ));
+            return Ok(Some(Lowered::Value(
+                prelude,
+                self.wrap_native_rc_val(rc_ty, c_id),
+            )));
+        }
         let stored = if zst {
             if !jsast::is_droppable(&val_expr) {
                 prelude.push(jsast::expr_stmt(val_expr));
@@ -2880,8 +3243,13 @@ impl JsCx<'_> {
         } else {
             carrier
         };
+        let is_intrusive = matches!(
+            &pointee,
+            NativeRcPointee::Sized { ty, field_keys, .. }
+                if self.intrusive_field_keys_for_sized(*ty, field_keys).is_some()
+        );
         let c_id = self.bind_ident_or_temp(cell_expr, &mut stmts);
-        stmts.extend(emit_native_weak_drop_stmts(c_id));
+        stmts.extend(emit_native_weak_drop_stmts_for(c_id, is_intrusive));
         Ok(Some(Lowered::Done(stmts)))
     }
 
@@ -3079,8 +3447,27 @@ impl JsCx<'_> {
                     ptr::slot(c_id, jsast::string(RC_VAL)),
                 ))
             }
-            NativeRcPointee::Sized { indirect: true, .. } => {
+            NativeRcPointee::Sized {
+                ty,
+                indirect: true,
+                field_keys,
+                ..
+            } => {
                 let c_id = self.bind_ident_or_temp(carrier, prelude);
+                if self
+                    .intrusive_field_keys_for_sized(ty, &field_keys)
+                    .is_some()
+                {
+                    return Ok(jsast::cond(
+                        jsast::binary(
+                            BinOp::StrictEq,
+                            jsast::member(c_id.clone(), RC_WEAK),
+                            jsast::num(0),
+                        ),
+                        jsast::num(DANGLING_PTR_NUM),
+                        c_id,
+                    ));
+                }
                 let out_name = self.alloc_temp();
                 let out_id = jsast::id(out_name.clone());
                 let mut non_dangling = Vec::new();
@@ -3280,33 +3667,74 @@ impl JsCx<'_> {
                 ));
                 c_id
             }
-            NativeRcPointee::Sized { indirect: true, .. } => {
-                let mut non_dangling = Vec::new();
-                let map_id = self.bind_rc_raw_map(&mut non_dangling);
-                non_dangling.push(jsast::assign_stmt(
-                    jsast::AssignTarget::ident(c_name.clone()),
-                    jsast::method_call(map_id, "get", vec![p_id.clone()]),
-                ));
-                non_dangling.push(jsast::if_(
-                    jsast::not(c_id.clone()),
-                    vec![jsast::expr_stmt(call_rt(
-                        ShimHelper::JsAbort,
-                        vec![jsast::string("Weak::from_raw: invalid raw pointer")],
-                    ))],
-                ));
-                prelude.push(jsast::if_else(
-                    jsast::binary(
-                        BinOp::StrictEq,
-                        jsast::unary(UnOp::TypeOf, p_id),
-                        jsast::string("number"),
-                    ),
-                    vec![jsast::assign_stmt(
-                        jsast::AssignTarget::ident(c_name),
-                        rc_dead_cell_expr(),
-                    )],
-                    non_dangling,
-                ));
-                c_id
+            NativeRcPointee::Sized {
+                ty,
+                indirect: true,
+                field_keys,
+                ..
+            } => {
+                if self
+                    .intrusive_field_keys_for_sized(ty, &field_keys)
+                    .is_some()
+                {
+                    prelude.push(jsast::if_else(
+                        jsast::binary(
+                            BinOp::StrictEq,
+                            jsast::unary(UnOp::TypeOf, p_id.clone()),
+                            jsast::string("number"),
+                        ),
+                        vec![jsast::assign_stmt(
+                            jsast::AssignTarget::ident(c_name.clone()),
+                            rc_dead_cell_expr(),
+                        )],
+                        vec![
+                            jsast::if_(
+                                jsast::binary(
+                                    BinOp::Or,
+                                    jsast::not(p_id.clone()),
+                                    jsast::binary(
+                                        BinOp::StrictEq,
+                                        jsast::member(p_id.clone(), RC_STRONG),
+                                        jsast::undefined(),
+                                    ),
+                                ),
+                                vec![jsast::expr_stmt(call_rt(
+                                    ShimHelper::JsAbort,
+                                    vec![jsast::string("Weak::from_raw: invalid raw pointer")],
+                                ))],
+                            ),
+                            jsast::assign_stmt(jsast::AssignTarget::ident(c_name), p_id),
+                        ],
+                    ));
+                    c_id
+                } else {
+                    let mut non_dangling = Vec::new();
+                    let map_id = self.bind_rc_raw_map(&mut non_dangling);
+                    non_dangling.push(jsast::assign_stmt(
+                        jsast::AssignTarget::ident(c_name.clone()),
+                        jsast::method_call(map_id, "get", vec![p_id.clone()]),
+                    ));
+                    non_dangling.push(jsast::if_(
+                        jsast::not(c_id.clone()),
+                        vec![jsast::expr_stmt(call_rt(
+                            ShimHelper::JsAbort,
+                            vec![jsast::string("Weak::from_raw: invalid raw pointer")],
+                        ))],
+                    ));
+                    prelude.push(jsast::if_else(
+                        jsast::binary(
+                            BinOp::StrictEq,
+                            jsast::unary(UnOp::TypeOf, p_id),
+                            jsast::string("number"),
+                        ),
+                        vec![jsast::assign_stmt(
+                            jsast::AssignTarget::ident(c_name),
+                            rc_dead_cell_expr(),
+                        )],
+                        non_dangling,
+                    ));
+                    c_id
+                }
             }
             NativeRcPointee::Slice {
                 elem_utf16_str: true,
@@ -3474,8 +3902,13 @@ impl JsCx<'_> {
             } else {
                 carrier
             };
+            let is_intrusive = matches!(
+                &pointee,
+                NativeRcPointee::Sized { ty, field_keys, .. }
+                    if self.intrusive_field_keys_for_sized(*ty, field_keys).is_some()
+            );
             let c_id = self.bind_ident_or_temp(cell_expr, &mut inner_stmts);
-            inner_stmts.extend(emit_native_weak_drop_stmts(c_id));
+            inner_stmts.extend(emit_native_weak_drop_stmts_for(c_id, is_intrusive));
             if nullable {
                 stmts.push(jsast::if_(
                     jsast::binary(BinOp::StrictNe, val_id, jsast::null()),
@@ -3494,10 +3927,10 @@ impl JsCx<'_> {
             && dyn_pointee_is_noop_drop(self.table, self.plans.heap, target_ty);
         // Keep droppable slice loops out of inline drop sites to avoid duplicating loops;
         // their canonical `DropGlue(Rc<[U]>)` handles the element drop loop compactly.
-        match pointee {
+        match &pointee {
             NativeRcPointee::Slice { elem_ty, .. }
                 if !matches!(
-                    resolve_native_rc_drop_glue(self.table, self.plans, elem_ty),
+                    resolve_native_rc_drop_glue_inner(self.table, self.plans, *elem_ty),
                     NativeRcDropGlue::Noop
                 ) =>
             {
@@ -3505,7 +3938,7 @@ impl JsCx<'_> {
             }
             NativeRcPointee::Sized { ty, .. }
                 if matches!(
-                    resolve_native_rc_drop_glue(self.table, self.plans, ty),
+                    resolve_native_rc_drop_glue_inner(self.table, self.plans, *ty),
                     NativeRcDropGlue::Unavailable
                 ) =>
             {
@@ -3692,11 +4125,13 @@ mod tests {
             ty: TypeId(1),
             indirect: true,
             zst: false,
+            field_keys: None,
         };
         let dir_pt = NativeRcPointee::Sized {
             ty: TypeId(2),
             indirect: false,
             zst: false,
+            field_keys: None,
         };
         let slice_pt = NativeRcPointee::Slice {
             elem_ty: TypeId(2),
@@ -3708,9 +4143,9 @@ mod tests {
 
         let mut node_fns = String::new();
         for (name, weak, pt) in [
-            ("live_ind", false, ind_pt),
+            ("live_ind", false, ind_pt.clone()),
             ("live_dir", false, dir_pt),
-            ("live_slice", false, slice_pt),
+            ("live_slice", false, slice_pt.clone()),
             ("live_str", false, NativeRcPointee::Str),
             ("live_dyn", false, NativeRcPointee::Dyn),
             ("weak_ind", true, ind_pt),
@@ -3718,8 +4153,8 @@ mod tests {
             ("weak_str", true, NativeRcPointee::Str),
             ("weak_dyn", true, NativeRcPointee::Dyn),
         ] {
-            let elided = render(&mut cx, &format!("{name}_elided"), weak, pt, false);
-            let tracked = render(&mut cx, &format!("{name}_tracked"), weak, pt, true);
+            let elided = render(&mut cx, &format!("{name}_elided"), weak, pt.clone(), false);
+            let tracked = render(&mut cx, &format!("{name}_tracked"), weak, pt.clone(), true);
             assert!(
                 !elided.contains("rc_raw_map"),
                 "{name}_elided must NOT call rc_raw_map:\n{elided}"
@@ -5685,6 +6120,1302 @@ mod tests {
             out.status.success(),
             "NativeRc ephemeral ptr_eq Node test failed:\n{}",
             String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "comprehensive end-to-end Node.js lifecycle and fail-closed tests for intrusive NativeRc"
+    )]
+    fn node_exec_intrusive_native_rc_full_lifecycle() {
+        use crate::analysis::byte_views::ByteViewPlan;
+        use crate::analysis::heap::HeapPlan;
+        use crate::lower::js::host::{DropGlueIndex, ItemIndex};
+        use crate::lower::js::unsize::VtableIndex;
+        use crate::lower::{LowerInput, WholeProgramPlans};
+        use crate::plan::flat_fields::{
+            FlatFieldsEntry, FlatFieldsPlan, FlatLeafKind, FlatStructField, FlatStructLayout,
+        };
+        use crate::plan::pod_flat::{PodFlatElem, PodFlatFieldKind, PodFlatLayout, PodFlatPlan};
+        use mires_jir_ssa::repr::{FuncBuilder, OpKind, RCallee};
+        use mires_object::jir::origin::{CallerLocation, OriginId};
+        use mires_object::jir::semantic::{
+            Body, BodySemantic, CallSemantic, FnBody, StandardOperation,
+        };
+        use mires_object::jir::types::{
+            AdtKind, DropKind, EnumBoundaryKind, EnumMeta, EnumTagLayout, FieldDescriptor,
+            FieldKey, HeapAllocator, IntFacts, IntWidth, JsFacts, JsShape, LayoutFacts, NominalAbi,
+            PinnedBoundary, PointerForm, StructCandidate, StructMeta, TypeDescriptor, TypeKind,
+            VariantDescriptor, VariantIdx, WireEnumRepr,
+        };
+        use std::num::NonZeroU64;
+
+        let mut interns = Interns::new();
+        let nz1 = NonZeroU64::new(1).unwrap();
+        let nz4 = NonZeroU64::new(4).unwrap();
+        const O: OriginId = OriginId(0);
+
+        let unit_ty = TypeId(1);
+        let bool_ty = TypeId(2);
+        let u32_ty = TypeId(3);
+        let vnode_ty = TypeId(4);
+        let global_ty = TypeId(5);
+        let inner_ty = TypeId(6);
+        let ptr_inner_ty = TypeId(7);
+        let rc_ty = TypeId(8);
+        let weak_ty = TypeId(9);
+        let ref_rc_ty = TypeId(10);
+        let mut_rc_ty = TypeId(11);
+        let ref_vnode_ty = TypeId(12);
+        let ref_weak_ty = TypeId(13);
+        let mut_weak_ty = TypeId(14);
+        let opt_rc_ty = TypeId(15);
+        let res_unwrap_ty = TypeId(16);
+        let ptr_vnode_ty = TypeId(17);
+
+        let s_vnode = interns.intern_str("VNode");
+        let s_kind = interns.intern_str("kind");
+        let s_dom = interns.intern_str("dom");
+        let s_global = interns.intern_str("Global");
+        let s_inner = interns.intern_str("RcInner");
+        let s_rc = interns.intern_str("Rc");
+        let s_weak = interns.intern_str("Weak");
+        let s_strong = interns.intern_str("strong");
+        let s_weak_f = interns.intern_str("weak");
+        let s_val = interns.intern_str("value");
+        let s_ptr = interns.intern_str("ptr");
+        let s_alloc = interns.intern_str("alloc");
+        let s_opt = interns.intern_str("Option");
+        let s_none = interns.intern_str("None");
+        let s_some = interns.intern_str("Some");
+        let s_res = interns.intern_str("Result");
+        let s_ok = interns.intern_str("Ok");
+        let s_err = interns.intern_str("Err");
+        let s_hook = interns.intern_str("mires_rc_hook");
+
+        interns.types.insert(TypeDescriptor {
+            id: unit_ty,
+            name: None,
+            kind: TypeKind::Tuple(Vec::new()),
+            layout: LayoutFacts::zst(),
+            js: JsFacts::plain(unit_ty),
+        });
+        interns.types.insert(TypeDescriptor {
+            id: bool_ty,
+            name: None,
+            kind: TypeKind::Bool,
+            layout: LayoutFacts::sized(1, nz1),
+            js: JsFacts::plain(bool_ty),
+        });
+        interns.types.insert(TypeDescriptor {
+            id: u32_ty,
+            name: None,
+            kind: TypeKind::Integer {
+                signed: false,
+                width: IntWidth::W32,
+            },
+            layout: LayoutFacts::sized(4, nz4),
+            js: JsFacts {
+                shape: JsShape::Int(IntFacts {
+                    signed: false,
+                    width: IntWidth::W32,
+                }),
+                ..JsFacts::plain(u32_ty)
+            },
+        });
+        interns.types.insert(TypeDescriptor {
+            id: vnode_ty,
+            name: Some(s_vnode),
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 7,
+                    local_hash: 10,
+                },
+                args: Vec::new(),
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: s_vnode,
+                    fields: IndexVec::from(vec![
+                        FieldDescriptor {
+                            key: FieldKey::Name(s_kind),
+                            ty: u32_ty,
+                            offset: 0,
+                        },
+                        FieldDescriptor {
+                            key: FieldKey::Name(s_dom),
+                            ty: u32_ty,
+                            offset: 4,
+                        },
+                    ]),
+                    meta: StructMeta::default(),
+                },
+            },
+            layout: LayoutFacts::sized(8, nz4).with_drop(DropKind::Own),
+            js: JsFacts {
+                is_indirect: true,
+                needs_clone: true,
+                ..JsFacts::plain(vnode_ty)
+            },
+        });
+        interns.types.insert(TypeDescriptor {
+            id: global_ty,
+            name: Some(s_global),
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 2,
+                    local_hash: 1,
+                },
+                args: Vec::new(),
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: s_global,
+                    fields: IndexVec::new(),
+                    meta: StructMeta::default(),
+                },
+            },
+            layout: LayoutFacts::zst(),
+            js: JsFacts::plain(global_ty),
+        });
+        interns.types.insert(TypeDescriptor {
+            id: inner_ty,
+            name: Some(s_inner),
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 2,
+                    local_hash: 2,
+                },
+                args: vec![vnode_ty],
+                abi: NominalAbi::C,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: s_inner,
+                    fields: IndexVec::from(vec![
+                        FieldDescriptor {
+                            key: FieldKey::Name(s_strong),
+                            ty: u32_ty,
+                            offset: 0,
+                        },
+                        FieldDescriptor {
+                            key: FieldKey::Name(s_weak_f),
+                            ty: u32_ty,
+                            offset: 4,
+                        },
+                        FieldDescriptor {
+                            key: FieldKey::Name(s_val),
+                            ty: vnode_ty,
+                            offset: 8,
+                        },
+                    ]),
+                    meta: StructMeta::default(),
+                },
+            },
+            layout: LayoutFacts::sized(16, nz4),
+            js: JsFacts::plain(inner_ty),
+        });
+        interns.types.insert(TypeDescriptor {
+            id: ptr_inner_ty,
+            name: None,
+            kind: TypeKind::RawPointer {
+                pointee: inner_ty,
+                mutable: false,
+            },
+            layout: LayoutFacts::sized(4, nz4),
+            js: JsFacts::plain(ptr_inner_ty),
+        });
+        // Direct (newtype-erased) `Rc<VNode>` and `Weak<VNode>`, matching optimized release builds.
+        interns.types.insert(TypeDescriptor {
+            id: rc_ty,
+            name: Some(s_rc),
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 2,
+                    local_hash: 3,
+                },
+                args: vec![vnode_ty, global_ty],
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: s_rc,
+                    fields: IndexVec::from(vec![
+                        FieldDescriptor {
+                            key: FieldKey::Name(s_ptr),
+                            ty: ptr_inner_ty,
+                            offset: 0,
+                        },
+                        FieldDescriptor {
+                            key: FieldKey::Name(s_alloc),
+                            ty: global_ty,
+                            offset: 4,
+                        },
+                    ]),
+                    meta: StructMeta {
+                        candidate: StructCandidate::Rc(HeapAllocator::Global),
+                        ..StructMeta::default()
+                    },
+                },
+            },
+            layout: LayoutFacts::sized(4, nz4).with_drop(DropKind::Own),
+            js: JsFacts::plain(rc_ty),
+        });
+        interns.types.insert(TypeDescriptor {
+            id: weak_ty,
+            name: Some(s_weak),
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 2,
+                    local_hash: 4,
+                },
+                args: vec![vnode_ty, global_ty],
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: s_weak,
+                    fields: IndexVec::from(vec![
+                        FieldDescriptor {
+                            key: FieldKey::Name(s_ptr),
+                            ty: ptr_inner_ty,
+                            offset: 0,
+                        },
+                        FieldDescriptor {
+                            key: FieldKey::Name(s_alloc),
+                            ty: global_ty,
+                            offset: 4,
+                        },
+                    ]),
+                    meta: StructMeta::default(),
+                },
+            },
+            layout: LayoutFacts::sized(4, nz4).with_drop(DropKind::Own),
+            js: JsFacts::plain(weak_ty),
+        });
+        for (id, pointee, mutable, pf) in [
+            (ref_rc_ty, rc_ty, false, PointerForm::Slot),
+            (mut_rc_ty, rc_ty, true, PointerForm::Slot),
+            (ref_vnode_ty, vnode_ty, false, PointerForm::Thin),
+            (ref_weak_ty, weak_ty, false, PointerForm::Slot),
+            (mut_weak_ty, weak_ty, true, PointerForm::Slot),
+        ] {
+            interns.types.insert(TypeDescriptor {
+                id,
+                name: None,
+                kind: TypeKind::Reference { pointee, mutable },
+                layout: LayoutFacts::sized(4, nz4),
+                js: JsFacts {
+                    shape: JsShape::Pointer(pf),
+                    ..JsFacts::plain(id)
+                },
+            });
+        }
+        interns.types.insert(TypeDescriptor {
+            id: ptr_vnode_ty,
+            name: None,
+            kind: TypeKind::RawPointer {
+                pointee: vnode_ty,
+                mutable: false,
+            },
+            layout: LayoutFacts::sized(4, nz4),
+            js: JsFacts {
+                shape: JsShape::Pointer(PointerForm::Thin),
+                ..JsFacts::plain(ptr_vnode_ty)
+            },
+        });
+        interns.types.insert(TypeDescriptor {
+            id: opt_rc_ty,
+            name: Some(s_opt),
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 50,
+                },
+                args: vec![rc_ty],
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Enum {
+                    variants: IndexVec::from(vec![
+                        VariantDescriptor {
+                            name: s_none,
+                            logical_discr: 0,
+                            fields: IndexVec::new(),
+                        },
+                        VariantDescriptor {
+                            name: s_some,
+                            logical_discr: 1,
+                            fields: IndexVec::from(vec![FieldDescriptor {
+                                key: FieldKey::Index(0),
+                                ty: rc_ty,
+                                offset: 0,
+                            }]),
+                        },
+                    ]),
+                    tag_layout: EnumTagLayout::None,
+                    result_ok_variant: None,
+                    tag_key: None,
+                    meta: EnumMeta {
+                        boundary_kind: EnumBoundaryKind::Option,
+                        ..EnumMeta::default()
+                    },
+                },
+            },
+            layout: LayoutFacts::sized(4, nz4),
+            js: JsFacts {
+                shape: JsShape::Enum(WireEnumRepr::Tag { fieldless: false }),
+                ..JsFacts::plain(opt_rc_ty)
+            },
+        });
+        interns.types.set_specialized_enum_repr(
+            opt_rc_ty,
+            SpecializedEnumRepr::NullNiche {
+                none_variant: VariantIdx(0),
+                some_variant: VariantIdx(1),
+            },
+        );
+        interns.types.insert(TypeDescriptor {
+            id: res_unwrap_ty,
+            name: Some(s_res),
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 51,
+                },
+                args: vec![vnode_ty, rc_ty],
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Enum {
+                    variants: IndexVec::from(vec![
+                        VariantDescriptor {
+                            name: s_ok,
+                            logical_discr: 0,
+                            fields: IndexVec::from(vec![FieldDescriptor {
+                                key: FieldKey::Index(0),
+                                ty: vnode_ty,
+                                offset: 0,
+                            }]),
+                        },
+                        VariantDescriptor {
+                            name: s_err,
+                            logical_discr: 1,
+                            fields: IndexVec::from(vec![FieldDescriptor {
+                                key: FieldKey::Index(0),
+                                ty: rc_ty,
+                                offset: 0,
+                            }]),
+                        },
+                    ]),
+                    tag_layout: EnumTagLayout::None,
+                    result_ok_variant: Some(VariantIdx(0)),
+                    tag_key: None,
+                    meta: EnumMeta {
+                        boundary_kind: EnumBoundaryKind::Result,
+                        ..EnumMeta::default()
+                    },
+                },
+            },
+            layout: LayoutFacts::sized(12, nz4),
+            js: JsFacts {
+                is_indirect: true,
+                shape: JsShape::Enum(WireEnumRepr::Tag { fieldless: false }),
+                ..JsFacts::plain(res_unwrap_ty)
+            },
+        });
+        interns.types.set_specialized_enum_repr(
+            res_unwrap_ty,
+            SpecializedEnumRepr::IntTag { fieldless: false },
+        );
+
+        let mk_item = |h: u64| ItemId {
+            definition: DefinitionId {
+                crate_id: 7,
+                local_hash: h,
+            },
+            instantiation: 0,
+        };
+        let hook_callee = |h: u64| RCallee::Direct {
+            item: mk_item(h),
+            link_name: s_hook,
+        };
+
+        let heap_intrusive = HeapPlan::test_unregistered()
+            .with_intrusive_native_rc(BTreeSet::from([rc_ty, weak_ty]), BTreeSet::from([vnode_ty]));
+        let mut drop_glue = DropGlueIndex::new();
+        drop_glue.insert(vnode_ty, "vnode_drop_glue".to_owned());
+        let empty_items = ItemIndex::new();
+        let empty_vtables = VtableIndex::new();
+        let opts = crate::opts::Opts::default()
+            .with_optimizer(crate::opts::OptimizerConfig::on())
+            .with_profile(Some(Profile::ReleaseSpeed));
+
+        let plans_no_unwind = WholeProgramPlans {
+            items: &empty_items,
+            drop_glue: &drop_glue,
+            vtables: &empty_vtables,
+            byte_views: ByteViewPlan::ProxyFreeElideScalar,
+            heap: &heap_intrusive,
+            track_panic_unwind: false,
+            ..WholeProgramPlans::default()
+        };
+        let plans_unwind = WholeProgramPlans {
+            track_panic_unwind: true,
+            ..plans_no_unwind
+        };
+
+        // Guard checks: `resolve_native_rc_drop_glue` returns `Unavailable` for intrusive pointees
+        // (routing `native_vec.rs` cleanly to canonical `DropGlue`), and post-`HeapPlan` layout
+        // plans (`FlatFieldsPlan`, `PodFlatPlan`, `raw_byte_derefs`) fail closed.
+        assert_eq!(
+            resolve_native_rc_drop_glue(&interns.types, &plans_no_unwind, vnode_ty),
+            NativeRcDropGlue::Unavailable
+        );
+        assert!(is_intrusive_native_rc_pointee_in_plans(
+            &interns.types,
+            &plans_no_unwind,
+            vnode_ty
+        ));
+        let ff_plan = FlatFieldsPlan::from_entries(BTreeMap::from([(
+            vnode_ty,
+            FlatFieldsEntry::FlattenedStruct(FlatStructLayout {
+                fields: vec![
+                    FlatStructField::Direct {
+                        key: "kind".to_owned(),
+                        ty: u32_ty,
+                    },
+                    FlatStructField::FlatArray {
+                        prefix: "dom".to_owned(),
+                        array_ty: u32_ty,
+                        len: 2,
+                        elem_ty: u32_ty,
+                        elem_kind: FlatLeafKind::DirectScalar,
+                        keys: vec!["dom$0".to_owned(), "dom$1".to_owned()],
+                    },
+                ],
+                total_js_keys: 3,
+            }),
+        )]));
+        let plans_ff = WholeProgramPlans {
+            flat_fields: Some(&ff_plan),
+            ..plans_no_unwind
+        };
+        assert!(
+            !is_intrusive_native_rc_pointee_in_plans(&interns.types, &plans_ff, vnode_ty),
+            "SOUNDNESS: FlatFieldsPlan on T MUST fail closed"
+        );
+        let pod_plan = PodFlatPlan::from_layouts(BTreeMap::from([(
+            vnode_ty,
+            PodFlatLayout {
+                elem: PodFlatElem::U8,
+                len: 8,
+                depth: 1,
+                fields: vec![PodFlatFieldKind::ByteLeaf { offset: 0 }],
+                nested_pod_flat: Vec::new(),
+            },
+        )]));
+        let plans_pod = WholeProgramPlans {
+            pod_flat: Some(&pod_plan),
+            ..plans_no_unwind
+        };
+        assert!(
+            !is_intrusive_native_rc_pointee_in_plans(&interns.types, &plans_pod, vnode_ty),
+            "SOUNDNESS: PodFlatPlan on T MUST fail closed"
+        );
+        let plans_raw_bytes = WholeProgramPlans {
+            byte_views: ByteViewPlan::RawByteDerefs,
+            ..plans_no_unwind
+        };
+        assert!(
+            !is_intrusive_native_rc_pointee_in_plans(&interns.types, &plans_raw_bytes, vnode_ty),
+            "SOUNDNESS: raw_byte_derefs MUST fail closed"
+        );
+
+        let lower_one = |name: &str, func: Func, plans: &WholeProgramPlans<'_>| -> String {
+            let body = Body::Function(FnBody {
+                item: func.item,
+                locals: IndexVec::new(),
+                blocks: IndexVec::new(),
+                semantic: BodySemantic::Ordinary,
+                signature: func.sig.clone(),
+            });
+            let summary = ItemSummary::synthetic_available(JsName::from(name), None);
+            let js_name = JsName::new(name.to_owned());
+            let input = LowerInput {
+                name: &js_name,
+                summary: &summary,
+                body: crate::item::BodyRef::Decoded(&body),
+                origins: None,
+                interns: &interns,
+                table: &interns.types,
+                opts: &opts,
+                call_retargets: crate::lower::EMPTY_CALL_RETARGETS,
+                str_repr: crate::lower::StrWireRepr::Bytes,
+                origin_object: None,
+                plans,
+                ascii: None,
+            };
+            let verified = func
+                .into_verified::<crate::jir::repr::AnyStage>(input.table)
+                .expect("valid func");
+            let lowered = crate::lower::lower_func_probe(&input, &verified).expect("lower");
+            jsast::stmt_to_string(&lowered.decl)
+        };
+
+        // 1. Fused NativeRcNew(Aggregate(VNode { kind, dom }))
+        let f_new_fused = {
+            let mut b = FuncBuilder::new(
+                mk_item(100),
+                Signature {
+                    arguments: vec![u32_ty, u32_ty],
+                    result: rc_ty,
+                    abi: AbiSignature {
+                        parameters: 2,
+                        ..AbiSignature::default()
+                    },
+                },
+            );
+            let e = FuncBuilder::ENTRY;
+            let k = b.param(u32_ty, O);
+            let d = b.param(u32_ty, O);
+            let agg = b.op(
+                e,
+                OpKind::Aggregate {
+                    ty: vnode_ty,
+                    variant: 0,
+                    active_field: None,
+                    fields: vec![k, d],
+                },
+                vnode_ty,
+                O,
+            );
+            let rc = b.op(
+                e,
+                OpKind::Call {
+                    callee: hook_callee(200),
+                    args: vec![agg],
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Standard(StandardOperation::NativeRcNew),
+                },
+                rc_ty,
+                O,
+            );
+            b.terminate(e, RTerm::Return(Some(rc)));
+            b.finish()
+        };
+
+        // 2. Non-literal NativeRcNew(param: VNode)
+        let f_new_var = {
+            let mut b = FuncBuilder::new(
+                mk_item(101),
+                Signature {
+                    arguments: vec![vnode_ty],
+                    result: rc_ty,
+                    abi: AbiSignature {
+                        parameters: 1,
+                        ..AbiSignature::default()
+                    },
+                },
+            );
+            let e = FuncBuilder::ENTRY;
+            let v = b.param(vnode_ty, O);
+            let rc = b.op(
+                e,
+                OpKind::Call {
+                    callee: hook_callee(200),
+                    args: vec![v],
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Standard(StandardOperation::NativeRcNew),
+                },
+                rc_ty,
+                O,
+            );
+            b.terminate(e, RTerm::Return(Some(rc)));
+            b.finish()
+        };
+
+        // 3. NativeRcDeref(&rc) -> reads .kind
+        let f_deref_kind = {
+            let mut b = FuncBuilder::new(
+                mk_item(102),
+                Signature {
+                    arguments: vec![ref_rc_ty],
+                    result: u32_ty,
+                    abi: AbiSignature {
+                        parameters: 1,
+                        ..AbiSignature::default()
+                    },
+                },
+            );
+            let e = FuncBuilder::ENTRY;
+            let r = b.param(ref_rc_ty, O);
+            let vref = b.op(
+                e,
+                OpKind::Call {
+                    callee: hook_callee(201),
+                    args: vec![r],
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Standard(StandardOperation::NativeRcDeref),
+                },
+                ref_vnode_ty,
+                O,
+            );
+            let val = b.op(e, OpKind::Deref(vref), vnode_ty, O);
+            let k = b.op(
+                e,
+                OpKind::Field {
+                    base: val,
+                    variant: None,
+                    field: 0,
+                },
+                u32_ty,
+                O,
+            );
+            b.terminate(e, RTerm::Return(Some(k)));
+            b.finish()
+        };
+
+        // 4. NativeRcNewCyclicAlloc + NativeRcNewCyclicInit + NativeWeakUpgrade
+        let f_cyclic_alloc = {
+            let mut b = FuncBuilder::new(
+                mk_item(103),
+                Signature {
+                    arguments: Vec::new(),
+                    result: weak_ty,
+                    abi: AbiSignature::default(),
+                },
+            );
+            let e = FuncBuilder::ENTRY;
+            let w = b.op(
+                e,
+                OpKind::Call {
+                    callee: hook_callee(202),
+                    args: Vec::new(),
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Standard(StandardOperation::NativeRcNewCyclicAlloc),
+                },
+                weak_ty,
+                O,
+            );
+            b.terminate(e, RTerm::Return(Some(w)));
+            b.finish()
+        };
+        let f_cyclic_init = {
+            let mut b = FuncBuilder::new(
+                mk_item(104),
+                Signature {
+                    arguments: vec![weak_ty, u32_ty, u32_ty],
+                    result: rc_ty,
+                    abi: AbiSignature {
+                        parameters: 3,
+                        ..AbiSignature::default()
+                    },
+                },
+            );
+            let e = FuncBuilder::ENTRY;
+            let w = b.param(weak_ty, O);
+            let k = b.param(u32_ty, O);
+            let d = b.param(u32_ty, O);
+            let agg = b.op(
+                e,
+                OpKind::Aggregate {
+                    ty: vnode_ty,
+                    variant: 0,
+                    active_field: None,
+                    fields: vec![k, d],
+                },
+                vnode_ty,
+                O,
+            );
+            let rc = b.op(
+                e,
+                OpKind::Call {
+                    callee: hook_callee(203),
+                    args: vec![w, agg],
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Standard(StandardOperation::NativeRcNewCyclicInit),
+                },
+                rc_ty,
+                O,
+            );
+            b.terminate(e, RTerm::Return(Some(rc)));
+            b.finish()
+        };
+        let f_weak_upgrade = {
+            let mut b = FuncBuilder::new(
+                mk_item(105),
+                Signature {
+                    arguments: vec![ref_weak_ty],
+                    result: opt_rc_ty,
+                    abi: AbiSignature {
+                        parameters: 1,
+                        ..AbiSignature::default()
+                    },
+                },
+            );
+            let e = FuncBuilder::ENTRY;
+            let w = b.param(ref_weak_ty, O);
+            let opt = b.op(
+                e,
+                OpKind::Call {
+                    callee: hook_callee(204),
+                    args: vec![w],
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Standard(StandardOperation::NativeWeakUpgrade),
+                },
+                opt_rc_ty,
+                O,
+            );
+            b.terminate(e, RTerm::Return(Some(opt)));
+            b.finish()
+        };
+
+        // 5. NativeRcDrop (both normal and unwind-tracked) + NativeRcDowngrade + NativeWeakDrop
+        let build_drop_fn = |hash: u64| {
+            let mut b = FuncBuilder::new(
+                mk_item(hash),
+                Signature {
+                    arguments: vec![mut_rc_ty],
+                    result: unit_ty,
+                    abi: AbiSignature {
+                        parameters: 1,
+                        ..AbiSignature::default()
+                    },
+                },
+            );
+            let e = FuncBuilder::ENTRY;
+            let r = b.param(mut_rc_ty, O);
+            b.effect(
+                e,
+                OpKind::Call {
+                    callee: hook_callee(205),
+                    args: vec![r],
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Standard(StandardOperation::NativeRcDrop),
+                },
+                O,
+            );
+            b.terminate(e, RTerm::Return(None));
+            b.finish()
+        };
+        let f_downgrade = {
+            let mut b = FuncBuilder::new(
+                mk_item(107),
+                Signature {
+                    arguments: vec![ref_rc_ty],
+                    result: weak_ty,
+                    abi: AbiSignature {
+                        parameters: 1,
+                        ..AbiSignature::default()
+                    },
+                },
+            );
+            let e = FuncBuilder::ENTRY;
+            let r = b.param(ref_rc_ty, O);
+            let w = b.op(
+                e,
+                OpKind::Call {
+                    callee: hook_callee(206),
+                    args: vec![r],
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Standard(StandardOperation::NativeRcDowngrade),
+                },
+                weak_ty,
+                O,
+            );
+            b.terminate(e, RTerm::Return(Some(w)));
+            b.finish()
+        };
+        let f_weak_drop = {
+            let mut b = FuncBuilder::new(
+                mk_item(108),
+                Signature {
+                    arguments: vec![mut_weak_ty],
+                    result: unit_ty,
+                    abi: AbiSignature {
+                        parameters: 1,
+                        ..AbiSignature::default()
+                    },
+                },
+            );
+            let e = FuncBuilder::ENTRY;
+            let w = b.param(mut_weak_ty, O);
+            b.effect(
+                e,
+                OpKind::Call {
+                    callee: hook_callee(207),
+                    args: vec![w],
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Standard(StandardOperation::NativeWeakDrop),
+                },
+                O,
+            );
+            b.terminate(e, RTerm::Return(None));
+            b.finish()
+        };
+
+        // 6. NativeRcTryTake (try_unwrap)
+        let f_try_take = {
+            let mut b = FuncBuilder::new(
+                mk_item(109),
+                Signature {
+                    arguments: vec![rc_ty],
+                    result: res_unwrap_ty,
+                    abi: AbiSignature {
+                        parameters: 1,
+                        ..AbiSignature::default()
+                    },
+                },
+            );
+            let e = FuncBuilder::ENTRY;
+            let r = b.param(rc_ty, O);
+            let res = b.op(
+                e,
+                OpKind::Call {
+                    callee: hook_callee(208),
+                    args: vec![r],
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Standard(StandardOperation::NativeRcTryTake),
+                },
+                res_unwrap_ty,
+                O,
+            );
+            b.terminate(e, RTerm::Return(Some(res)));
+            b.finish()
+        };
+
+        // 7. Raw ptr round-trip (as_ptr, from_raw, weak_as_ptr, weak_from_raw, weak_new)
+        let f_as_ptr = {
+            let mut b = FuncBuilder::new(
+                mk_item(110),
+                Signature {
+                    arguments: vec![ref_rc_ty],
+                    result: ptr_vnode_ty,
+                    abi: AbiSignature {
+                        parameters: 1,
+                        ..AbiSignature::default()
+                    },
+                },
+            );
+            let e = FuncBuilder::ENTRY;
+            let r = b.param(ref_rc_ty, O);
+            let p = b.op(
+                e,
+                OpKind::Call {
+                    callee: hook_callee(209),
+                    args: vec![r],
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Standard(StandardOperation::NativeRcAsPtr),
+                },
+                ptr_vnode_ty,
+                O,
+            );
+            b.terminate(e, RTerm::Return(Some(p)));
+            b.finish()
+        };
+        let f_from_raw = {
+            let mut b = FuncBuilder::new(
+                mk_item(111),
+                Signature {
+                    arguments: vec![ptr_vnode_ty],
+                    result: rc_ty,
+                    abi: AbiSignature {
+                        parameters: 1,
+                        ..AbiSignature::default()
+                    },
+                },
+            );
+            let e = FuncBuilder::ENTRY;
+            let p = b.param(ptr_vnode_ty, O);
+            let r = b.op(
+                e,
+                OpKind::Call {
+                    callee: hook_callee(210),
+                    args: vec![p],
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Standard(StandardOperation::NativeRcFromRaw),
+                },
+                rc_ty,
+                O,
+            );
+            b.terminate(e, RTerm::Return(Some(r)));
+            b.finish()
+        };
+        let f_weak_as_ptr = {
+            let mut b = FuncBuilder::new(
+                mk_item(112),
+                Signature {
+                    arguments: vec![ref_weak_ty],
+                    result: ptr_vnode_ty,
+                    abi: AbiSignature {
+                        parameters: 1,
+                        ..AbiSignature::default()
+                    },
+                },
+            );
+            let e = FuncBuilder::ENTRY;
+            let w = b.param(ref_weak_ty, O);
+            let p = b.op(
+                e,
+                OpKind::Call {
+                    callee: hook_callee(211),
+                    args: vec![w],
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Standard(StandardOperation::NativeWeakAsPtr),
+                },
+                ptr_vnode_ty,
+                O,
+            );
+            b.terminate(e, RTerm::Return(Some(p)));
+            b.finish()
+        };
+        let f_weak_from_raw = {
+            let mut b = FuncBuilder::new(
+                mk_item(113),
+                Signature {
+                    arguments: vec![ptr_vnode_ty],
+                    result: weak_ty,
+                    abi: AbiSignature {
+                        parameters: 1,
+                        ..AbiSignature::default()
+                    },
+                },
+            );
+            let e = FuncBuilder::ENTRY;
+            let p = b.param(ptr_vnode_ty, O);
+            let w = b.op(
+                e,
+                OpKind::Call {
+                    callee: hook_callee(212),
+                    args: vec![p],
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Standard(StandardOperation::NativeWeakFromRaw),
+                },
+                weak_ty,
+                O,
+            );
+            b.terminate(e, RTerm::Return(Some(w)));
+            b.finish()
+        };
+
+        // 8. NativeRcClone, NativeRcStrongCount, NativeRcWeakCount, NativeRcIsUnique, RcPtrEq
+        let f_clone = {
+            let mut b = FuncBuilder::new(
+                mk_item(114),
+                Signature {
+                    arguments: vec![ref_rc_ty],
+                    result: rc_ty,
+                    abi: AbiSignature {
+                        parameters: 1,
+                        ..AbiSignature::default()
+                    },
+                },
+            );
+            let e = FuncBuilder::ENTRY;
+            let r = b.param(ref_rc_ty, O);
+            let c = b.op(
+                e,
+                OpKind::Call {
+                    callee: hook_callee(213),
+                    args: vec![r],
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Standard(StandardOperation::NativeRcClone),
+                },
+                rc_ty,
+                O,
+            );
+            b.terminate(e, RTerm::Return(Some(c)));
+            b.finish()
+        };
+        let f_strong_count = {
+            let mut b = FuncBuilder::new(
+                mk_item(115),
+                Signature {
+                    arguments: vec![ref_rc_ty],
+                    result: u32_ty,
+                    abi: AbiSignature {
+                        parameters: 1,
+                        ..AbiSignature::default()
+                    },
+                },
+            );
+            let e = FuncBuilder::ENTRY;
+            let r = b.param(ref_rc_ty, O);
+            let n = b.op(
+                e,
+                OpKind::Call {
+                    callee: hook_callee(214),
+                    args: vec![r],
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Standard(StandardOperation::NativeRcStrongCount),
+                },
+                u32_ty,
+                O,
+            );
+            b.terminate(e, RTerm::Return(Some(n)));
+            b.finish()
+        };
+        let f_weak_count = {
+            let mut b = FuncBuilder::new(
+                mk_item(117),
+                Signature {
+                    arguments: vec![ref_rc_ty],
+                    result: u32_ty,
+                    abi: AbiSignature {
+                        parameters: 1,
+                        ..AbiSignature::default()
+                    },
+                },
+            );
+            let e = FuncBuilder::ENTRY;
+            let r = b.param(ref_rc_ty, O);
+            let n = b.op(
+                e,
+                OpKind::Call {
+                    callee: hook_callee(215),
+                    args: vec![r],
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Standard(StandardOperation::NativeRcWeakCount),
+                },
+                u32_ty,
+                O,
+            );
+            b.terminate(e, RTerm::Return(Some(n)));
+            b.finish()
+        };
+        let f_is_unique = {
+            let mut b = FuncBuilder::new(
+                mk_item(118),
+                Signature {
+                    arguments: vec![ref_rc_ty],
+                    result: bool_ty,
+                    abi: AbiSignature {
+                        parameters: 1,
+                        ..AbiSignature::default()
+                    },
+                },
+            );
+            let e = FuncBuilder::ENTRY;
+            let r = b.param(ref_rc_ty, O);
+            let u = b.op(
+                e,
+                OpKind::Call {
+                    callee: hook_callee(216),
+                    args: vec![r],
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Standard(StandardOperation::NativeRcIsUnique),
+                },
+                bool_ty,
+                O,
+            );
+            b.terminate(e, RTerm::Return(Some(u)));
+            b.finish()
+        };
+        let f_ptr_eq = {
+            let mut b = FuncBuilder::new(
+                mk_item(119),
+                Signature {
+                    arguments: vec![ref_rc_ty, ref_rc_ty],
+                    result: bool_ty,
+                    abi: AbiSignature {
+                        parameters: 2,
+                        ..AbiSignature::default()
+                    },
+                },
+            );
+            let e = FuncBuilder::ENTRY;
+            let a = b.param(ref_rc_ty, O);
+            let c = b.param(ref_rc_ty, O);
+            let eq = b.op(
+                e,
+                OpKind::Call {
+                    callee: hook_callee(217),
+                    args: vec![a, c],
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Standard(StandardOperation::RcPtrEq),
+                },
+                bool_ty,
+                O,
+            );
+            b.terminate(e, RTerm::Return(Some(eq)));
+            b.finish()
+        };
+
+        let js_new_fused = lower_one("rc_new_fused", f_new_fused.clone(), &plans_no_unwind);
+        let js_new_var = lower_one("rc_new_var", f_new_var, &plans_no_unwind);
+        let js_deref = lower_one("rc_deref_kind", f_deref_kind, &plans_no_unwind);
+        let js_cyc_alloc = lower_one("rc_cyc_alloc", f_cyclic_alloc, &plans_no_unwind);
+        let js_cyc_init = lower_one("rc_cyc_init", f_cyclic_init, &plans_no_unwind);
+        let js_wk_upg = lower_one("wk_upgrade", f_weak_upgrade, &plans_no_unwind);
+        let js_drop = lower_one("rc_drop", build_drop_fn(106), &plans_no_unwind);
+        let js_drop_unwind = lower_one("rc_drop_unwind", build_drop_fn(116), &plans_unwind);
+        let js_downgrade = lower_one("rc_downgrade", f_downgrade, &plans_no_unwind);
+        let js_wk_drop = lower_one("wk_drop", f_weak_drop, &plans_no_unwind);
+        let js_try_take = lower_one("rc_try_take", f_try_take, &plans_no_unwind);
+        let js_as_ptr = lower_one("rc_as_ptr", f_as_ptr, &plans_no_unwind);
+        let js_from_raw = lower_one("rc_from_raw", f_from_raw, &plans_no_unwind);
+        let js_wk_as_ptr = lower_one("wk_as_ptr", f_weak_as_ptr, &plans_no_unwind);
+        let js_wk_from_raw = lower_one("wk_from_raw", f_weak_from_raw, &plans_no_unwind);
+        let js_clone = lower_one("rc_clone", f_clone, &plans_no_unwind);
+        let js_strong_cnt = lower_one("rc_strong_count", f_strong_count, &plans_no_unwind);
+        let js_weak_cnt = lower_one("rc_weak_count", f_weak_count, &plans_no_unwind);
+        let js_is_unique = lower_one("rc_is_unique", f_is_unique, &plans_no_unwind);
+        let js_ptr_eq = lower_one("rc_ptr_eq", f_ptr_eq, &plans_no_unwind);
+
+        // Fail-closed lowering check: under `FlatFieldsPlan`, `NativeRcNew` MUST emit `$v`.
+        let js_new_ff = lower_one("rc_new_ff", f_new_fused, &plans_ff);
+        assert!(
+            js_new_ff.contains("$v"),
+            "FlatFieldsPlan fallback must emit standard {{ $rc, $wc, $v }}:\n{js_new_ff}"
+        );
+
+        // Assert ZERO `.$v`, ZERO `$v:`, and ZERO `rc_raw_map` across ALL intrusive functions!
+        for (label, js) in [
+            ("rc_new_fused", &js_new_fused),
+            ("rc_new_var", &js_new_var),
+            ("rc_deref_kind", &js_deref),
+            ("rc_cyc_alloc", &js_cyc_alloc),
+            ("rc_cyc_init", &js_cyc_init),
+            ("wk_upgrade", &js_wk_upg),
+            ("rc_drop", &js_drop),
+            ("rc_drop_unwind", &js_drop_unwind),
+            ("rc_downgrade", &js_downgrade),
+            ("wk_drop", &js_wk_drop),
+            ("rc_try_take", &js_try_take),
+            ("rc_as_ptr", &js_as_ptr),
+            ("rc_from_raw", &js_from_raw),
+            ("wk_as_ptr", &js_wk_as_ptr),
+            ("wk_from_raw", &js_wk_from_raw),
+            ("rc_clone", &js_clone),
+            ("rc_strong_count", &js_strong_cnt),
+            ("rc_weak_count", &js_weak_cnt),
+            ("rc_is_unique", &js_is_unique),
+            ("rc_ptr_eq", &js_ptr_eq),
+        ] {
+            assert!(
+                !js.contains(".$v") && !js.contains("$v:") && !js.contains("rc_raw_map"),
+                "{label} must emit ZERO .$v, ZERO $v:, and ZERO rc_raw_map:\n{js}"
+            );
+        }
+
+        // Execute the complete intrusive lifecycle in Node.js!
+        let script = format!(
+            "'use strict';\n\
+             const assert = require('node:assert/strict');\n\
+             let _dead = null;\n\
+             const __rt = {{\n\
+               rc_dead_cell() {{ return _dead || (_dead = {{ $rc: 0, $wc: 0, $v: undefined }}); }},\n\
+               js_abort(msg) {{ throw new Error('ABORT: ' + msg); }},\n\
+             }};\n\
+             let dropEvents = [];\n\
+             let shouldThrowInDrop = false;\n\
+             function vnode_drop_glue(v) {{\n\
+               dropEvents.push({{ rc: v.$rc, wc: v.$wc, kind: v.kind, dom: v.dom, upg: wk_upgrade({{ $b: [v], $o: 0 }}) }});\n\
+               if (shouldThrowInDrop) throw new Error('drop-panic');\n\
+             }}\n\
+             {js_new_fused}\n{js_new_var}\n{js_deref}\n{js_cyc_alloc}\n{js_cyc_init}\n\
+             {js_wk_upg}\n{js_drop}\n{js_drop_unwind}\n{js_downgrade}\n{js_wk_drop}\n\
+             {js_try_take}\n{js_as_ptr}\n{js_from_raw}\n{js_wk_as_ptr}\n{js_wk_from_raw}\n\
+             {js_clone}\n{js_strong_cnt}\n{js_weak_cnt}\n{js_is_unique}\n{js_ptr_eq}\n\
+             const slot = (x) => ({{ $b: [x], $o: 0 }});\n\
+             // 1. NativeRcNew fused + non-literal + deref + clone + counts + ptr_eq\n\
+             const r1 = rc_new_fused(10, 20);\n\
+             assert.deepStrictEqual(Object.keys(r1), ['$rc', '$wc', 'kind', 'dom']);\n\
+             assert.strictEqual(r1.$rc, 1);\n\
+             assert.strictEqual(r1.$wc, 1);\n\
+             assert.strictEqual(rc_deref_kind(slot(r1)), 10);\n\
+             assert.strictEqual(rc_strong_count(slot(r1)), 1);\n\
+             assert.strictEqual(rc_weak_count(slot(r1)), 0);\n\
+             assert.strictEqual(rc_is_unique(slot(r1)), true);\n\
+             const r1c = rc_clone(slot(r1));\n\
+             assert.strictEqual(rc_ptr_eq(slot(r1), slot(r1c)), true);\n\
+             assert.strictEqual(rc_strong_count(slot(r1)), 2);\n\
+             assert.strictEqual(rc_is_unique(slot(r1)), false);\n\
+             const src = {{ kind: 30, dom: 40 }};\n\
+             const r2 = rc_new_var(src);\n\
+             assert.strictEqual(rc_ptr_eq(slot(r1), slot(r2)), false);\n\
+             assert.notStrictEqual(r2, src, 'non-literal NativeRcNew must allocate fresh intrusive cell');\n\
+             assert.deepStrictEqual(Object.keys(r2), ['$rc', '$wc', 'kind', 'dom']);\n\
+             assert.strictEqual(r2.kind, 30);\n\
+             assert.strictEqual(r2.dom, 40);\n\
+             // 2. Rc::new_cyclic + Weak::upgrade before & after init + identical Hidden Class keys\n\
+             const cycW = rc_cyc_alloc();\n\
+             assert.deepStrictEqual(Object.keys(cycW), ['$rc', '$wc', 'kind', 'dom']);\n\
+             assert.strictEqual(cycW.$rc, 0);\n\
+             assert.strictEqual(cycW.$wc, 1);\n\
+             assert.strictEqual(cycW.kind, undefined);\n\
+             assert.strictEqual(wk_upgrade(slot(cycW)), null);\n\
+             const cycR = rc_cyc_init(cycW, 77, 88);\n\
+             assert.strictEqual(cycR, cycW);\n\
+             assert.strictEqual(cycR.$rc, 1);\n\
+             assert.strictEqual(cycR.$wc, 1);\n\
+             assert.strictEqual(cycR.kind, 77);\n\
+             assert.strictEqual(cycR.dom, 88);\n\
+             const upg = wk_upgrade(slot(cycW));\n\
+             assert.strictEqual(upg, cycR);\n\
+             assert.strictEqual(cycR.$rc, 2);\n\
+             // 3. Rc::drop with live Weak: drop_glue sees live fields + $rc === 0, then clears fields!\n\
+             const rDrop = rc_new_fused(111, 222);\n\
+             const wDrop = rc_downgrade(slot(rDrop));\n\
+             assert.strictEqual(rDrop.$wc, 2);\n\
+             const pBefore = rc_as_ptr(slot(rDrop));\n\
+             assert.strictEqual(pBefore, rDrop);\n\
+             assert.strictEqual(wk_as_ptr(slot(wDrop)), pBefore);\n\
+             rc_drop(slot(rDrop));\n\
+             assert.strictEqual(dropEvents.length, 1);\n\
+             assert.deepStrictEqual(dropEvents[0], {{ rc: 0, wc: 2, kind: 111, dom: 222, upg: null }});\n\
+             assert.strictEqual(rDrop.$rc, 0);\n\
+             assert.strictEqual(rDrop.$wc, 1);\n\
+             assert.strictEqual(rDrop.kind, undefined, 'live Weak must not retain cleared payload fields');\n\
+             assert.strictEqual(rDrop.dom, undefined);\n\
+             assert.deepStrictEqual(Object.keys(rDrop), ['$rc', '$wc', 'kind', 'dom']);\n\
+             assert.strictEqual(wk_upgrade(slot(wDrop)), null);\n\
+             assert.strictEqual(wk_as_ptr(slot(wDrop)), pBefore, 'Weak::as_ptr keeps exact identity after Rc::drop');\n\
+             assert.strictEqual(wk_from_raw(wk_as_ptr(slot(wDrop))), wDrop);\n\
+             assert.strictEqual(wk_from_raw(4294967295), __rt.rc_dead_cell());\n\
+             wk_drop(slot(wDrop));\n\
+             assert.strictEqual(wDrop.$wc, 0);\n\
+             assert.strictEqual('$v' in wDrop, false, 'Weak::drop must never add $v onto intrusive cell');\n\
+             // 4. Rc::drop with panic unwind still decrements $wc and clears fields\n\
+             const rPan = rc_new_fused(5, 6);\n\
+             const wPan = rc_downgrade(slot(rPan));\n\
+             shouldThrowInDrop = true;\n\
+             assert.throws(() => rc_drop_unwind(slot(rPan)), /drop-panic/);\n\
+             shouldThrowInDrop = false;\n\
+             assert.strictEqual(rPan.$rc, 0);\n\
+             assert.strictEqual(rPan.$wc, 1);\n\
+             assert.strictEqual(rPan.kind, undefined);\n\
+             assert.strictEqual(rPan.dom, undefined);\n\
+             assert.strictEqual(wk_upgrade(slot(wPan)), null);\n\
+             // 5. Rc::try_unwrap: Ok has NO $rc/$wc keys; Err keeps rc intact; live Weak cleared\n\
+             const rUnwrap = rc_new_fused(90, 91);\n\
+             const wUnwrap = rc_downgrade(slot(rUnwrap));\n\
+             rUnwrap.$rc = 2;\n\
+             const errRes = rc_try_take(rUnwrap);\n\
+             assert.strictEqual(errRes.TAG, 1);\n\
+             assert.strictEqual(errRes[0], rUnwrap);\n\
+             assert.strictEqual(rUnwrap.$rc, 2);\n\
+             rUnwrap.$rc = 1;\n\
+             const okRes = rc_try_take(rUnwrap);\n\
+             assert.strictEqual(okRes.TAG, 0);\n\
+             assert.deepStrictEqual(Object.keys(okRes[0]), ['kind', 'dom']);\n\
+             assert.strictEqual('$rc' in okRes[0], false);\n\
+             assert.strictEqual('$wc' in okRes[0], false);\n\
+             assert.strictEqual(okRes[0].kind, 90);\n\
+             assert.strictEqual(okRes[0].dom, 91);\n\
+             assert.strictEqual(rUnwrap.$rc, 0);\n\
+             assert.strictEqual(rUnwrap.$wc, 1);\n\
+             assert.strictEqual(rUnwrap.kind, undefined);\n\
+             assert.strictEqual(rUnwrap.dom, undefined);\n\
+             assert.strictEqual(wk_upgrade(slot(wUnwrap)), null);\n\
+             // 6. Rc::from_raw succeeds on intrusive cell and aborts on non-cell object\n\
+             const rRaw = rc_new_fused(1, 2);\n\
+             assert.strictEqual(rc_from_raw(rc_as_ptr(slot(rRaw))), rRaw);\n\
+             assert.throws(() => rc_from_raw({{ kind: 1, dom: 2 }}), /ABORT:/);\n"
+        );
+        let out = test_node::run(test_node::Node::Stdin(&script)).expect("node");
+        assert!(
+            out.status.success(),
+            "Intrusive NativeRc Node lifecycle test failed:\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr),
         );
     }
 }

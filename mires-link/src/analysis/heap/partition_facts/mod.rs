@@ -224,7 +224,7 @@ fn try_map_vec<T, U>(src: Vec<T>, mut f: impl FnMut(T) -> Option<U>) -> Option<V
 }
 
 /// Wire schema version embedded in [`PartitionHeapFacts::to_wire_bytes`].
-pub const PARTITION_HEAP_FACTS_SCHEMA: u32 = 23;
+pub const PARTITION_HEAP_FACTS_SCHEMA: u32 = 24;
 
 // Bitflags packed into `ItemHeapFact::flags`.
 const FLAG_IS_ROOT: u64 = 1 << 0;
@@ -759,6 +759,10 @@ struct PartRcCallEdge {
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "four independent TrackedSet::All / saturation booleans mirroring NativeRcAuditAcc"
+)]
 struct PartNativeRcAudit {
     all: bool,
     handles: Vec<TypeId>,
@@ -774,6 +778,12 @@ struct PartNativeRcAudit {
     count_obs_all: bool,
     count_obs_handles: Vec<TypeId>,
     count_obs_pointees: Vec<TypeId>,
+    intrusive_disq_all: bool,
+    intrusive_disq_handles: Vec<TypeId>,
+    intrusive_disq_pointees: Vec<TypeId>,
+    intrusive_raw_ptr_pointees: Vec<TypeId>,
+    whole_struct_mutated_pointees: Vec<TypeId>,
+    non_zst_raw_ptr_cast_pointees: Vec<TypeId>,
 }
 
 impl PartNativeRcAudit {
@@ -808,6 +818,12 @@ impl PartNativeRcAudit {
             count_obs_all,
             count_obs_handles,
             count_obs_pointees: acc.count_observed_pointees.into_iter().collect(),
+            intrusive_disq_all: acc.intrusive_disq_all,
+            intrusive_disq_handles: acc.intrusive_disq_handles.into_iter().collect(),
+            intrusive_disq_pointees: acc.intrusive_disq_pointees.into_iter().collect(),
+            intrusive_raw_ptr_pointees: acc.intrusive_raw_ptr_pointees.into_iter().collect(),
+            whole_struct_mutated_pointees: acc.whole_struct_mutated_pointees.into_iter().collect(),
+            non_zst_raw_ptr_cast_pointees: acc.non_zst_raw_ptr_cast_pointees.into_iter().collect(),
         })
     }
 }

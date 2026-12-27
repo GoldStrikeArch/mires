@@ -1087,7 +1087,7 @@ fn run_pre_comparison_folds(
     }
     let p = cache.presence(func, table);
     if p.has(OpPresence::DISCR) {
-        let step = const_fold::fold_constant_discriminants(func, table, interns, cache);
+        let step = const_fold::fold_constant_discriminants(func, table, interns, cfg, cache);
         round |= cache.record_ops(step, OpPresence::SCALAR_CONST);
         if p.has(OpPresence::SWITCH) && func.blocks.len() > 1 {
             let dom_step = const_fold::fold_dominating_discriminants(func, table, interns, cfg);
@@ -1324,6 +1324,21 @@ fn run_dce_round_folds(
             let step = jump_thread::thread_variant_switches(
                 func,
                 table,
+                ctx.witnesses,
+                ctx.cfg,
+                ctx.cache,
+            );
+            if step {
+                cfg_mutated = true;
+            }
+            round |= ctx.cache.record_ops(step, OpPresence::NON_ENTRY_PARAMS);
+        }
+        let p = ctx.cache.presence(func, table);
+        if p.has(OpPresence::SWITCH) && p.has(OpPresence::DISCR) && func.blocks.len() > 2 {
+            let step = jump_thread::thread_dominating_discr_switches(
+                func,
+                table,
+                interns,
                 ctx.witnesses,
                 ctx.cfg,
                 ctx.cache,

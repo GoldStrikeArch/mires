@@ -22,9 +22,9 @@ use mires_jsast::jsast::{
 use mires_jsast::ptr;
 
 use super::super::super::ast_util::{
-    any_local_expr_in_stmts, expr_has_call, expr_has_side_effect, scan_local_rw_usage,
-    visit_local_blocks_mut, visit_local_writes_expr_with, visit_local_writes_stmts, LocalRwSummary,
-    LocalWrite, WriteScanMode,
+    any_local_expr_in_stmts, expr_has_call, expr_has_side_effect, expr_mentions_ident,
+    scan_local_rw_usage, visit_local_blocks_mut, visit_local_writes_expr_with,
+    visit_local_writes_stmts, LocalRwSummary, LocalWrite, WriteScanMode,
 };
 
 // =============================================================================================
@@ -2511,6 +2511,11 @@ fn fuse_local_slot_offset_derefs_in_block(
     self_loop: Option<SelfLoopInfo<'_>>,
 ) -> bool {
     let mut pass_changed = false;
+    // Eliminate dead ephemeral nullable `{ $b, $o }` slot allocations that only wrap an already-
+    // loaded element `t = buf[idx]` before an immediate `if (h !== null) { ... h.$b[h.$o] ... }`.
+    if elide_dead_nullable_elem_slot_in_block(block, ctx, frames, self_loop) {
+        return true;
+    }
     // First, fuse single-def slot offsets defined inside a `for (;;)` loop whose remaining
     // derefs occur inside the loop and immediately after the loop exits via `break`.
     if !ctx.has_try && fuse_post_loop_slot_offset_derefs_in_block(block, ctx) {
@@ -3995,6 +4000,482 @@ fn match_ident_null_cmp(expr: &Expr) -> Option<(&str, bool)> {
         (Expr::Ident(id), Expr::Null) | (Expr::Null, Expr::Ident(id)) => Some((id.as_str(), is_eq)),
         _ => None,
     }
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum NullishSentinel {
+    Null,
+    Undefined,
+}
+
+impl NullishSentinel {
+    fn matches_expr(self, expr: &Expr) -> bool {
+        match self {
+            Self::Null => matches!(expr, Expr::Null),
+            Self::Undefined => matches!(expr, Expr::Undefined),
+        }
+    }
+
+    fn to_expr(self) -> Expr {
+        match self {
+            Self::Null => Expr::Null,
+            Self::Undefined => Expr::Undefined,
+        }
+    }
+}
+
+fn match_ident_nullish_cmp(expr: &Expr) -> Option<(&str, NullishSentinel, bool)> {
+    let Expr::Binary(op @ (BinOp::StrictEq | BinOp::StrictNe), l, r) = expr else {
+        return None;
+    };
+    let is_eq = *op == BinOp::StrictEq;
+    match (l.as_ref(), r.as_ref()) {
+        (Expr::Ident(id), Expr::Null) | (Expr::Null, Expr::Ident(id)) => {
+            Some((id.as_str(), NullishSentinel::Null, is_eq))
+        }
+        (Expr::Ident(id), Expr::Undefined) | (Expr::Undefined, Expr::Ident(id)) => {
+            Some((id.as_str(), NullishSentinel::Undefined, is_eq))
+        }
+        _ => None,
+    }
+}
+
+fn stmts_mention_ident(stmts: &[Stmt], target: &str) -> bool {
+    struct MentionScan<'a> {
+        target: &'a str,
+        hit: bool,
+    }
+    impl Visit for MentionScan<'_> {
+        fn visit_stmt(&mut self, stmt: &Stmt) {
+            if self.hit {
+                return;
+            }
+            match stmt {
+                Stmt::Let(n, _) | Stmt::Const(n, _) if n == self.target => {
+                    self.hit = true;
+                    return;
+                }
+                Stmt::Lets(decls) if decls.iter().any(|(n, _)| n == self.target) => {
+                    self.hit = true;
+                    return;
+                }
+                Stmt::TryCatch { binding, .. } if binding == self.target => {
+                    self.hit = true;
+                    return;
+                }
+                Stmt::FunctionDecl { name, params, .. }
+                    if name == self.target || params.iter().any(|p| p == self.target) =>
+                {
+                    self.hit = true;
+                    return;
+                }
+                _ => {}
+            }
+            jsast::walk_stmt(self, stmt);
+        }
+
+        fn visit_assign_target(&mut self, target: &AssignTarget) {
+            if self.hit {
+                return;
+            }
+            if let AssignTarget::Ident(id) = target {
+                if id == self.target {
+                    self.hit = true;
+                    return;
+                }
+            }
+            jsast::walk_assign_target(self, target);
+        }
+
+        fn visit_expr(&mut self, expr: &Expr) {
+            if self.hit {
+                return;
+            }
+            if let Expr::Ident(id) = expr {
+                if id == self.target {
+                    self.hit = true;
+                    return;
+                }
+            }
+            jsast::walk_expr(self, expr);
+        }
+    }
+    let mut scan = MentionScan { target, hit: false };
+    scan.visit_stmts(stmts);
+    scan.hit
+}
+
+fn rewrite_slot_derefs_to_ident_target_stmts(stmts: &mut [Stmt], var: &str, repl: &str) -> usize {
+    struct Rewriter<'a> {
+        var: &'a str,
+        repl: &'a str,
+        rewrote: usize,
+    }
+    impl VisitMut for Rewriter<'_> {
+        fn visit_stmt_mut(&mut self, stmt: &mut Stmt) {
+            if !matches!(stmt, Stmt::FunctionDecl { .. }) {
+                jsast::walk_stmt_mut(self, stmt);
+            }
+        }
+        fn visit_expr_mut(&mut self, expr: &mut Expr) {
+            if matches!(expr, Expr::Arrow(..)) {
+                return;
+            }
+            if let Expr::Index(obj, idx) = expr {
+                if is_slot_deref_parts(obj, idx, self.var) {
+                    *expr = Expr::Ident(self.repl.to_owned());
+                    self.rewrote += 1;
+                    return;
+                }
+            }
+            jsast::walk_expr_mut(self, expr);
+        }
+    }
+    let mut rw = Rewriter {
+        var,
+        repl,
+        rewrote: 0,
+    };
+    for stmt in stmts {
+        rw.visit_stmt_mut(stmt);
+    }
+    rw.rewrote
+}
+
+fn match_single_ident_assign(stmts: &[Stmt]) -> Option<(&str, &Expr)> {
+    let [Stmt::ExprStmt(Expr::Assign(AssignTarget::Ident(lhs), rhs))] = stmts else {
+        return None;
+    };
+    Some((lhs.as_str(), rhs.as_ref()))
+}
+
+fn match_nullable_slot_assign<'a>(
+    stmt: &'a Stmt,
+    t: &str,
+) -> Option<(&'a str, NullishSentinel, &'a Expr)> {
+    match stmt {
+        Stmt::If(cond, then_b, Some(else_b)) => {
+            let (cmp_id, sentinel, is_eq) = match_ident_nullish_cmp(cond)?;
+            if cmp_id != t {
+                return None;
+            }
+            let (h1, r1) = match_single_ident_assign(then_b)?;
+            let (h2, r2) = match_single_ident_assign(else_b)?;
+            if h1 != h2 {
+                return None;
+            }
+            if is_eq {
+                sentinel.matches_expr(r1).then_some((h1, sentinel, r2))
+            } else {
+                sentinel.matches_expr(r2).then_some((h1, sentinel, r1))
+            }
+        }
+        Stmt::ExprStmt(Expr::Assign(AssignTarget::Ident(h), rhs)) => {
+            let Expr::Cond(cond, then_e, else_e) = rhs.as_ref() else {
+                return None;
+            };
+            let (cmp_id, sentinel, is_eq) = match_ident_nullish_cmp(cond)?;
+            if cmp_id != t {
+                return None;
+            }
+            if is_eq {
+                sentinel
+                    .matches_expr(then_e)
+                    .then_some((h.as_str(), sentinel, else_e.as_ref()))
+            } else {
+                sentinel
+                    .matches_expr(else_e)
+                    .then_some((h.as_str(), sentinel, then_e.as_ref()))
+            }
+        }
+        _ => None,
+    }
+}
+
+fn match_zero_cmp_expr(cond: &Expr) -> Option<(&Expr, bool)> {
+    let Expr::Binary(op @ (BinOp::StrictEq | BinOp::StrictNe), l, r) = cond else {
+        return None;
+    };
+    let is_eq = *op == BinOp::StrictEq;
+    if matches!(r.as_ref(), Expr::Num(n) if *n == 0.0) {
+        Some((l.as_ref(), is_eq))
+    } else if matches!(l.as_ref(), Expr::Num(n) if *n == 0.0) {
+        Some((r.as_ref(), is_eq))
+    } else {
+        None
+    }
+}
+
+fn slot_rhs_matches_elem_load(
+    slot_rhs: &Expr,
+    buf: &Expr,
+    idx_expr: &Expr,
+    prev_idx_def: Option<(&str, &Expr)>,
+    h: &str,
+    ctx: &SlotFuseCtx<'_>,
+) -> bool {
+    if expr_mentions_ident(slot_rhs, h) {
+        return false;
+    }
+    if let Some((b2, o2)) = match_plain_2field_slot(slot_rhs) {
+        return b2 == buf && o2 == idx_expr;
+    }
+    let Expr::Cond(cond, then_e, else_e) = slot_rhs else {
+        return false;
+    };
+    let Some((delta, is_eq)) = match_zero_cmp_expr(cond) else {
+        return false;
+    };
+    if expr_has_side_effect(delta) {
+        return false;
+    }
+    let (base, slot_obj) = if is_eq {
+        (then_e.as_ref(), else_e.as_ref())
+    } else {
+        (else_e.as_ref(), then_e.as_ref())
+    };
+    let Some((b2, o2)) = match_plain_2field_slot(slot_obj) else {
+        return false;
+    };
+    if b2 != buf || o2 != idx_expr {
+        return false;
+    }
+    let Expr::Ident(base_id) = base else {
+        return false;
+    };
+    if base_id == h || ctx.string_off_locals.contains(base_id) {
+        return false;
+    }
+    // Check `idx_expr` (or an immediately preceding pure temp `k = base.$o + delta`) equals
+    // `base.$o + delta` (or `delta` when `base` is proven zero-offset). Also require `base` to
+    // be provably non-null on the preceding `t = buf[idx_expr]` statement.
+    let eff_idx = match (idx_expr, prev_idx_def) {
+        (Expr::Ident(k), Some((prev_k, prev_rhs))) if k == prev_k => prev_rhs,
+        _ => idx_expr,
+    };
+    let buf_direct = matches!(b2, Expr::Member(o, p) if p == ptr::BUF && o.as_ref() == base);
+    if let Expr::Binary(BinOp::Add, add_l, add_r) = eff_idx {
+        let base_off = if add_r.as_ref() == delta {
+            add_l.as_ref()
+        } else if add_l.as_ref() == delta {
+            add_r.as_ref()
+        } else {
+            return false;
+        };
+        if matches!(base_off, Expr::Str(_)) {
+            return false;
+        }
+        let off_direct =
+            matches!(base_off, Expr::Member(o, p) if p == ptr::OFF && o.as_ref() == base);
+        let base_non_null = buf_direct || off_direct || ctx.immutable_slot_bases.contains(base_id);
+        return base_non_null && buf_off_match_base(b2, base_off, base, &ctx.hoisted_aliases);
+    }
+    if eff_idx == delta && ctx.zero_off_bases.contains(base_id) {
+        let buf_ok = buf_direct
+            || matches!(
+                b2,
+                Expr::Ident(alias)
+                    if ctx.hoisted_aliases
+                        .get(alias)
+                        .is_some_and(|(b, p)| b == base_id && *p == ptr::BUF)
+            );
+        let base_non_null = buf_direct || ctx.immutable_slot_bases.contains(base_id);
+        return buf_ok && base_non_null;
+    }
+    false
+}
+
+/// Eliminates dead ephemeral nullable `{ $b, $o }` slot allocations immediately wrapping an
+/// already-loaded element:
+/// ```js
+/// t = buf[idx];
+/// if (t === null) { h = null; } else { h = delta === 0 ? base : { $b: buf, $o: idx }; }
+/// if (h !== null) { ... h.$b[h.$o] ... }
+/// ```
+/// ->
+/// ```js
+/// t = buf[idx];
+/// if (t !== null) { ... t ... }
+/// ```
+/// Fails closed if `h` escapes, is mutated (`h.$b[h.$o] = ...`), is live after the `if`, or any
+/// heap effect / write to `t` precedes a `h.$b[h.$o]` read.
+fn elide_dead_nullable_elem_slot_in_block(
+    block: &mut Vec<Stmt>,
+    ctx: &SlotFuseCtx<'_>,
+    frames: &[ExitFrame<'_>],
+    self_loop: Option<SelfLoopInfo<'_>>,
+) -> bool {
+    if block.len() < 3 {
+        return false;
+    }
+    let mut changed = false;
+    let mut mutated_vars: HashSet<String> = HashSet::new();
+    let mut idx = 0usize;
+    while idx + 2 < block.len() {
+        let Some((t, buf, idx_expr)) = (match &block[idx] {
+            Stmt::ExprStmt(Expr::Assign(AssignTarget::Ident(t), rhs)) => {
+                if let Expr::Index(buf, idx_expr) = rhs.as_ref() {
+                    Some((t.as_str(), buf.as_ref(), idx_expr.as_ref()))
+                } else {
+                    None
+                }
+            }
+            Stmt::Let(t, Some(Expr::Index(buf, idx_expr)))
+            | Stmt::Const(t, Expr::Index(buf, idx_expr)) => {
+                Some((t.as_str(), buf.as_ref(), idx_expr.as_ref()))
+            }
+            _ => None,
+        }) else {
+            idx += 1;
+            continue;
+        };
+        if mutated_vars.contains(t)
+            || !ctx.local_names.contains(t)
+            || !ctx
+                .rw
+                .usage
+                .get(t)
+                .is_some_and(|u| !u.in_closure && !u.shadowed)
+            || expr_has_side_effect(buf)
+            || expr_has_side_effect(idx_expr)
+        {
+            idx += 1;
+            continue;
+        }
+        let Some((h, sentinel, slot_rhs)) = match_nullable_slot_assign(&block[idx + 1], t) else {
+            idx += 1;
+            continue;
+        };
+        if h == t
+            || mutated_vars.contains(h)
+            || !ctx.local_names.contains(h)
+            || !ctx
+                .rw
+                .usage
+                .get(h)
+                .is_some_and(|u| !u.in_closure && !u.shadowed)
+            || expr_mentions_ident(buf, h)
+            || expr_mentions_ident(idx_expr, h)
+        {
+            idx += 1;
+            continue;
+        }
+        let prev_idx_def = idx.checked_sub(1).and_then(|prev| match &block[prev] {
+            Stmt::ExprStmt(Expr::Assign(AssignTarget::Ident(k), rhs))
+                if !expr_has_side_effect(rhs) =>
+            {
+                Some((k.as_str(), rhs.as_ref()))
+            }
+            Stmt::Let(k, Some(rhs)) | Stmt::Const(k, rhs) if !expr_has_side_effect(rhs) => {
+                Some((k.as_str(), rhs))
+            }
+            _ => None,
+        });
+        if !slot_rhs_matches_elem_load(slot_rhs, buf, idx_expr, prev_idx_def, h, ctx) {
+            idx += 1;
+            continue;
+        }
+        let Stmt::If(if_cond, then_b, else_b) = &block[idx + 2] else {
+            idx += 1;
+            continue;
+        };
+        let Some((cmp_h, cmp_sentinel, cmp_is_eq)) = match_ident_nullish_cmp(if_cond) else {
+            idx += 1;
+            continue;
+        };
+        if cmp_h != h || cmp_sentinel != sentinel {
+            idx += 1;
+            continue;
+        }
+        let (non_null_arm, null_arm) = if !cmp_is_eq {
+            (then_b.as_slice(), else_b.as_deref())
+        } else {
+            let Some(eb) = else_b.as_deref() else {
+                idx += 1;
+                continue;
+            };
+            (eb, Some(then_b.as_slice()))
+        };
+        if null_arm.is_some_and(|na| stmts_mention_ident(na, h)) {
+            idx += 1;
+            continue;
+        }
+        let mut scan = SlotUseScan::default();
+        for stmt in non_null_arm {
+            scan.scan_stmt(stmt, h);
+        }
+        if scan.escaped || scan.ident_writes > 0 || scan.deref_writes > 0 || scan.deref_reads == 0 {
+            idx += 1;
+            continue;
+        }
+        if check_stmts_heap_effect_before_deref(non_null_arm, h, false).is_err() {
+            idx += 1;
+            continue;
+        }
+        let t_set: HashSet<String> = HashSet::from([t.to_owned()]);
+        if check_stmts_deps_write_before_deref(non_null_arm, h, &t_set, false).is_err() {
+            idx += 1;
+            continue;
+        }
+        let total_h_reads_here = 1 + scan.total_ident_reads();
+        let dead_after = if ctx
+            .rw
+            .usage
+            .get(h)
+            .is_some_and(|u| u.reads == total_h_reads_here)
+        {
+            true
+        } else if !ctx.has_try {
+            let mut cur_frames: Vec<ExitFrame<'_>> = Vec::with_capacity(frames.len() + 1);
+            cur_frames.extend_from_slice(frames);
+            if let Some(lp) = self_loop {
+                cur_frames.push(ExitFrame::Loop {
+                    label: lp.label,
+                    header_prefix: &block[..idx + 1],
+                    while_cond: lp.while_cond,
+                });
+            }
+            exits_inside_range_kill_var(&block[idx + 2..idx + 3], h, &cur_frames, 0)
+                && is_var_dead_after_stmts(&block[idx + 3..], h, &cur_frames)
+        } else {
+            false
+        };
+        if !dead_after {
+            idx += 1;
+            continue;
+        }
+
+        let t_owned = t.to_owned();
+        let h_owned = h.to_owned();
+        let expected_derefs = scan.deref_reads;
+        if let Stmt::If(if_cond_mut, then_mut, else_mut) = &mut block[idx + 2] {
+            let rewrote = if !cmp_is_eq {
+                rewrite_slot_derefs_to_ident_target_stmts(then_mut, &h_owned, &t_owned)
+            } else {
+                rewrite_slot_derefs_to_ident_target_stmts(
+                    else_mut.as_mut().expect("checked Some above"),
+                    &h_owned,
+                    &t_owned,
+                )
+            };
+            debug_assert_eq!(rewrote, expected_derefs);
+            *if_cond_mut = jsast::binary(
+                if cmp_is_eq {
+                    BinOp::StrictEq
+                } else {
+                    BinOp::StrictNe
+                },
+                Expr::Ident(t_owned.clone()),
+                sentinel.to_expr(),
+            );
+        }
+        block.remove(idx + 1);
+        mutated_vars.insert(h_owned);
+        mutated_vars.insert(t_owned);
+        changed = true;
+        idx += 1;
+    }
+    changed
 }
 
 struct NullableSlotWriteAudit<'a> {
@@ -6193,6 +6674,348 @@ mod tests {
         assert!(
             neg_null_js.contains("$b:"),
             "bare `e !== null` read must fail closed in function-wide slot scalar replacement:\n{neg_null_js}"
+        );
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "verifies positive If/Cond/polarity shapes, Node execution parity, and 5 fail-closed negatives for dead nullable slot elision"
+    )]
+    fn elides_dead_nullable_elem_slot_and_fails_closed_in_node() {
+        let mk_fn = |name: &str, params: &[&str], body: Vec<Stmt>| Stmt::FunctionDecl {
+            name: name.to_owned(),
+            params: params.iter().map(|s| (*s).to_owned()).collect(),
+            body,
+        };
+        let run_fuse_decl = |decl: &mut Stmt| {
+            let Stmt::FunctionDecl { params, body, .. } = decl else {
+                panic!("expected FunctionDecl");
+            };
+            let (locals, _) = crate::lower::js::ast_util::collect_fn_locals(params, body);
+            fuse_local_slot_offset_derefs(body, &locals);
+        };
+
+        let elem_idx = || {
+            jsast::binary(
+                BinOp::Add,
+                jsast::member(jsast::id("e"), ptr::OFF),
+                jsast::id("f"),
+            )
+        };
+        let slot_zero_guard = || {
+            jsast::cond(
+                jsast::binary(BinOp::StrictEq, jsast::id("f"), jsast::num(0.0)),
+                jsast::id("e"),
+                jsast::object_of(vec![
+                    (ptr::BUF, jsast::member(jsast::id("e"), ptr::BUF)),
+                    (ptr::OFF, elem_idx()),
+                ]),
+            )
+        };
+
+        // 1. Positive (exact `fuse::try_fold` shape with `for (;;)`, `break`, and `break a`):
+        let orig_fuse = mk_fn(
+            "try_fold_opt",
+            &["g", "sn"],
+            vec![
+                jsast::lets(vec![
+                    ("e".to_owned(), None),
+                    ("f".to_owned(), None),
+                    ("h".to_owned(), None),
+                    ("j".to_owned(), None),
+                    ("p".to_owned(), None),
+                    ("s".to_owned(), None),
+                    ("t".to_owned(), None),
+                ]),
+                Stmt::Labeled(
+                    "a".to_owned(),
+                    Box::new(Stmt::Block(vec![
+                        Stmt::LoopForever(vec![
+                            jsast::assign_stmt(
+                                AssignTarget::ident("f"),
+                                jsast::member(jsast::id("g"), "pos"),
+                            ),
+                            Stmt::If(
+                                jsast::binary(
+                                    BinOp::StrictEq,
+                                    jsast::id("f"),
+                                    jsast::member(jsast::id("g"), "end"),
+                                ),
+                                vec![Stmt::Break(None)],
+                                None,
+                            ),
+                            jsast::assign_stmt(
+                                AssignTarget::member(jsast::id("g"), "pos"),
+                                jsast::binary(
+                                    BinOp::UShr,
+                                    jsast::binary(BinOp::Add, jsast::id("f"), jsast::num(1.0)),
+                                    jsast::num(0.0),
+                                ),
+                            ),
+                            jsast::assign_stmt(
+                                AssignTarget::ident("e"),
+                                jsast::member(jsast::id("g"), "ptr"),
+                            ),
+                            jsast::assign_stmt(
+                                AssignTarget::ident("t"),
+                                jsast::index(jsast::member(jsast::id("e"), ptr::BUF), elem_idx()),
+                            ),
+                            Stmt::If(
+                                jsast::binary(BinOp::StrictEq, jsast::id("t"), Expr::Null),
+                                vec![jsast::assign_stmt(AssignTarget::ident("h"), Expr::Null)],
+                                Some(vec![jsast::assign_stmt(
+                                    AssignTarget::ident("h"),
+                                    slot_zero_guard(),
+                                )]),
+                            ),
+                            Stmt::If(
+                                jsast::binary(BinOp::StrictNe, jsast::id("h"), Expr::Null),
+                                vec![
+                                    jsast::assign_stmt(
+                                        AssignTarget::ident("s"),
+                                        jsast::member(slot_deref("h"), "$v"),
+                                    ),
+                                    jsast::assign_stmt(
+                                        AssignTarget::ident("p"),
+                                        jsast::index(jsast::id("s"), jsast::string("dom")),
+                                    ),
+                                    Stmt::If(
+                                        jsast::binary(
+                                            BinOp::StrictNe,
+                                            jsast::id("p"),
+                                            jsast::id("sn"),
+                                        ),
+                                        vec![
+                                            jsast::assign_stmt(
+                                                AssignTarget::ident("j"),
+                                                jsast::id("p"),
+                                            ),
+                                            Stmt::Break(Some("a".to_owned())),
+                                        ],
+                                        None,
+                                    ),
+                                ],
+                                None,
+                            ),
+                        ]),
+                        jsast::assign_stmt(AssignTarget::ident("j"), jsast::id("sn")),
+                    ])),
+                ),
+                Stmt::Return(Some(jsast::id("j"))),
+            ],
+        );
+        let mut opt_fuse = orig_fuse.clone();
+        run_fuse_decl(&mut opt_fuse);
+        let opt_fuse_js = jsast::stmt_to_string(&opt_fuse);
+        assert!(
+            !opt_fuse_js.contains("$b:")
+                && !opt_fuse_js.contains("h.$b")
+                && opt_fuse_js.contains("if (t !== null)")
+                && opt_fuse_js.contains("s = t.$v;"),
+            "dead nullable ephemeral slot must elide completely to `if (t !== null) {{ s = t.$v; }}`:\n{opt_fuse_js}"
+        );
+
+        // 2. Positive (Cond ternary + reversed `if (h === null) { ... } else { ... }` polarity):
+        let orig_tern = mk_fn(
+            "tern_rev",
+            &["arr", "i"],
+            vec![
+                jsast::lets(vec![
+                    ("t".to_owned(), None),
+                    ("h".to_owned(), None),
+                    ("r".to_owned(), None),
+                ]),
+                jsast::assign_stmt(
+                    AssignTarget::ident("t"),
+                    jsast::index(jsast::id("arr"), jsast::id("i")),
+                ),
+                jsast::assign_stmt(
+                    AssignTarget::ident("h"),
+                    jsast::cond(
+                        jsast::binary(BinOp::StrictNe, jsast::id("t"), Expr::Null),
+                        jsast::object_of(vec![
+                            (ptr::BUF, jsast::id("arr")),
+                            (ptr::OFF, jsast::id("i")),
+                        ]),
+                        Expr::Null,
+                    ),
+                ),
+                Stmt::If(
+                    jsast::binary(BinOp::StrictEq, jsast::id("h"), Expr::Null),
+                    vec![jsast::assign_stmt(
+                        AssignTarget::ident("r"),
+                        jsast::num(-1.0),
+                    )],
+                    Some(vec![jsast::assign_stmt(
+                        AssignTarget::ident("r"),
+                        jsast::member(slot_deref("h"), "val"),
+                    )]),
+                ),
+                Stmt::Return(Some(jsast::id("r"))),
+            ],
+        );
+        let mut opt_tern = orig_tern.clone();
+        run_fuse_decl(&mut opt_tern);
+        let opt_tern_js = jsast::stmt_to_string(&opt_tern);
+        assert!(
+            !opt_tern_js.contains("$b:")
+                && opt_tern_js.contains("if (t === null)")
+                && opt_tern_js.contains("r = t.val;"),
+            "ternary + reversed-polarity nullable slot must elide cleanly:\n{opt_tern_js}"
+        );
+
+        // Node execution parity for Positive 1 and Positive 2:
+        let orig_fuse_js = jsast::stmt_to_string(&orig_fuse)
+            .replace("function try_fold_opt", "function orig_try_fold");
+        let orig_tern_js = jsast::stmt_to_string(&orig_tern)
+            .replace("function tern_rev", "function orig_tern_rev");
+        let script = format!(
+            r#"
+{orig_fuse_js}
+{opt_fuse_js}
+{orig_tern_js}
+{opt_tern_js}
+const SN = {{ sent: 1 }};
+const mkNode = (dom) => ({{ $v: {{ dom }} }});
+for (const [buf, off, pos, end] of [
+  [[mkNode("first")], 0, 0, 1],
+  [[null, mkNode(SN), mkNode("hit"), mkNode("later")], 0, 0, 4],
+  [[null, null, mkNode(SN)], 0, 0, 3],
+  [[mkNode("pad"), null, mkNode(SN), mkNode("offhit")], 1, 0, 3],
+  [[], 0, 0, 0],
+]) {{
+  const g1 = {{ pos, end, ptr: {{ $b: buf, $o: off }} }};
+  const g2 = {{ pos, end, ptr: {{ $b: buf, $o: off }} }};
+  const r1 = orig_try_fold(g1, SN);
+  const r2 = try_fold_opt(g2, SN);
+  if (r1 !== r2 || g1.pos !== g2.pos) {{
+    throw new Error(`fuse mismatch: r=${{r1}}/${{r2}} pos=${{g1.pos}}/${{g2.pos}}`);
+  }}
+}}
+for (const [arr, i] of [[[null, {{ val: 42 }}], 0], [[null, {{ val: 42 }}], 1]]) {{
+  const r1 = orig_tern_rev(arr, i);
+  const r2 = tern_rev(arr, i);
+  if (r1 !== r2) throw new Error(`tern mismatch: ${{r1}} vs ${{r2}}`);
+}}
+"#
+        );
+        let out = std::process::Command::new("node")
+            .arg("-e")
+            .arg(&script)
+            .output()
+            .expect("node must run");
+        assert!(
+            out.status.success(),
+            "Node parity failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+
+        // 3. Negatives (strictly fail-closed):
+        let mk_neg_case = |extra_then: Vec<Stmt>, after_if: Vec<Stmt>| {
+            let mut body = vec![
+                jsast::lets(vec![
+                    ("t".to_owned(), None),
+                    ("h".to_owned(), None),
+                    ("r".to_owned(), None),
+                ]),
+                jsast::assign_stmt(
+                    AssignTarget::ident("t"),
+                    jsast::index(jsast::id("arr"), jsast::id("i")),
+                ),
+                Stmt::If(
+                    jsast::binary(BinOp::StrictEq, jsast::id("t"), Expr::Null),
+                    vec![jsast::assign_stmt(AssignTarget::ident("h"), Expr::Null)],
+                    Some(vec![jsast::assign_stmt(
+                        AssignTarget::ident("h"),
+                        jsast::object_of(vec![
+                            (ptr::BUF, jsast::id("arr")),
+                            (ptr::OFF, jsast::id("i")),
+                        ]),
+                    )]),
+                ),
+                Stmt::If(
+                    jsast::binary(BinOp::StrictNe, jsast::id("h"), Expr::Null),
+                    extra_then,
+                    None,
+                ),
+            ];
+            body.extend(after_if);
+            body.push(Stmt::Return(Some(jsast::id("r"))));
+            let mut d = mk_fn("neg", &["arr", "i", "other"], body);
+            run_fuse_decl(&mut d);
+            jsast::stmt_to_string(&d)
+        };
+
+        // 3a. Escaping `h` passed to call `sink(h)`
+        let neg_esc = mk_neg_case(
+            vec![
+                jsast::expr_stmt(jsast::call(jsast::id("sink"), vec![jsast::id("h")])),
+                jsast::assign_stmt(AssignTarget::ident("r"), slot_deref("h")),
+            ],
+            vec![],
+        );
+        assert!(
+            neg_esc.contains("$b:"),
+            "escaping `h` MUST fail closed:\n{neg_esc}"
+        );
+
+        // 3b. Mutating `h.$b[h.$o] = 99`
+        let neg_mut = mk_neg_case(
+            vec![
+                jsast::assign_stmt(
+                    AssignTarget::index(
+                        jsast::member(jsast::id("h"), ptr::BUF),
+                        jsast::member(jsast::id("h"), ptr::OFF),
+                    ),
+                    jsast::num(99.0),
+                ),
+                jsast::assign_stmt(AssignTarget::ident("r"), slot_deref("h")),
+            ],
+            vec![],
+        );
+        assert!(
+            neg_mut.contains("$b:"),
+            "mutating `h.$b[h.$o] = 99` MUST fail closed:\n{neg_mut}"
+        );
+
+        // 3c. `h` live after `if`
+        let neg_live = mk_neg_case(
+            vec![jsast::assign_stmt(
+                AssignTarget::ident("r"),
+                slot_deref("h"),
+            )],
+            vec![Stmt::Return(Some(jsast::id("h")))],
+        );
+        assert!(
+            neg_live.contains("$b:"),
+            "`h` live after `if` MUST fail closed:\n{neg_live}"
+        );
+
+        // 3d. Intervening call mutating heap before `h.$b[h.$o]` read
+        let neg_heap = mk_neg_case(
+            vec![
+                jsast::expr_stmt(jsast::call(jsast::id("mutate"), vec![jsast::id("arr")])),
+                jsast::assign_stmt(AssignTarget::ident("r"), slot_deref("h")),
+            ],
+            vec![],
+        );
+        assert!(
+            neg_heap.contains("$b:"),
+            "intervening heap call before `h.$b[h.$o]` MUST fail closed:\n{neg_heap}"
+        );
+
+        // 3e. Overwriting `t` before `h.$b[h.$o]` read
+        let neg_t_clobber = mk_neg_case(
+            vec![
+                jsast::assign_stmt(AssignTarget::ident("t"), jsast::id("other")),
+                jsast::assign_stmt(AssignTarget::ident("r"), slot_deref("h")),
+            ],
+            vec![],
+        );
+        assert!(
+            neg_t_clobber.contains("$b:"),
+            "writing `t` before `h.$b[h.$o]` MUST fail closed:\n{neg_t_clobber}"
         );
     }
 }

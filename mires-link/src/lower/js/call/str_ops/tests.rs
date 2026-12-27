@@ -3155,3 +3155,1095 @@ fn wave7a_host_utf16_str_byte_at_find_char_and_trim_matches_execute_in_node() {
     );
     assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "OK");
 }
+
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "Node-executed BMP + astral UTF-16 parity tests for Wave 7B InternalUtf8Search and diverging formatted panic_fmt"
+)]
+fn wave7b_host_utf16_internal_utf8_search_and_div_panic_fmt_execute_in_node() {
+    use mires_jir_ssa::repr::{BlockTarget, FuncBuilder, SwitchCase};
+    use mires_object::jir::origin::SourceFact;
+    use mires_object::jir::semantic::{DirectItemRef, UnaryOp};
+    use mires_object::jir::types::{
+        AdtKind, FieldDescriptor, FieldKey, IntFacts, IntWidth, JsFacts, JsShape, LayoutFacts,
+        NominalAbi, PinnedBoundary, PointerForm, SigAbi, SigDescriptor, StructMeta, TypeDescriptor,
+    };
+    use std::num::NonZeroU64;
+
+    let mut interns = Interns::new();
+    let sized = |s: u64, a: u64| LayoutFacts::sized(s, NonZeroU64::new(a).unwrap());
+    let def = |h: u64| DefinitionId {
+        crate_id: 2,
+        local_hash: h,
+    };
+
+    let t_unit = TypeId(1);
+    let t_bool = TypeId(2);
+    let t_u8 = TypeId(3);
+    let t_u32 = TypeId(4);
+    let t_char = TypeId(5);
+    let t_never = TypeId(6);
+    let t_str = TypeId(7);
+    let t_ref_str = TypeId(8);
+    let t_const_str = TypeId(9);
+    let t_ref_ref_str = TypeId(10);
+    let t_const_ref_str = TypeId(11);
+    let t_const_unit = TypeId(12);
+    let t_slice_u8 = TypeId(13);
+    let t_ref_slice_u8 = TypeId(14);
+    let t_const_slice_u8 = TypeId(15);
+    let t_const_u8 = TypeId(16);
+    let t_arr_u8_4 = TypeId(17);
+    let t_ref_arr_u8_4 = TypeId(18);
+    let t_fndef_disp_core = TypeId(19);
+    let t_fnptr_disp = TypeId(20);
+    let t_fnptr_erased = TypeId(21);
+    let t_arg_type = TypeId(22);
+    let t_argument = TypeId(23);
+    let t_arr_arg_1 = TypeId(24);
+    let t_ref_arr_arg_1 = TypeId(25);
+    let t_arr_arg_2 = TypeId(26);
+    let t_ref_arr_arg_2 = TypeId(27);
+    let t_const_argument = TypeId(28);
+    let t_arguments = TypeId(29);
+    let t_location = TypeId(30);
+
+    let s_f0 = interns.intern_str("0");
+    let s_f1 = interns.intern_str("1");
+    let s_loc = interns.intern_str("Location");
+    let s_file_k = interns.intern_str("file");
+    let s_line_k = interns.intern_str("line");
+    let s_col_k = interns.intern_str("col");
+    let s_arg_type = interns.intern_str("ArgumentType");
+    let s_argument = interns.intern_str("Argument");
+    let s_arguments = interns.intern_str("Arguments");
+    let s_find_char = interns.intern_str("core$str$bstr_find_char");
+    let s_rfind_char = interns.intern_str("core$str$bstr_rfind_char");
+    let s_panic_fmt = interns.intern_str("core$panicking$panic_fmt$h0123456789abcdef");
+    let s_disp_core = interns.intern_str("core$fmt$impl_82_fmt$had4f12404cb275a9");
+    let s_file_ascii = interns.intern_str("src/test.rs");
+    let fact_ascii = interns.intern_source_fact(SourceFact {
+        file: s_file_ascii,
+        line: 42,
+        col: 9,
+    });
+
+    let core_panic_id = ItemId {
+        definition: DefinitionId {
+            crate_id: 1,
+            local_hash: 920,
+        },
+        instantiation: 0,
+    };
+    let spoof_panic_id = ItemId {
+        definition: DefinitionId {
+            crate_id: 9,
+            local_hash: 920,
+        },
+        instantiation: 0,
+    };
+    let core_disp_id = ItemId {
+        definition: DefinitionId {
+            crate_id: 1,
+            local_hash: 921,
+        },
+        instantiation: 0,
+    };
+
+    interns.types.insert(TypeDescriptor {
+        id: t_unit,
+        name: None,
+        kind: TypeKind::Tuple(Vec::new()),
+        layout: LayoutFacts::zst(),
+        js: JsFacts::plain(t_unit),
+    });
+    interns.types.insert(TypeDescriptor {
+        id: t_bool,
+        name: None,
+        kind: TypeKind::Bool,
+        layout: sized(1, 1),
+        js: JsFacts::plain(t_bool),
+    });
+    interns.types.insert(TypeDescriptor {
+        id: t_u8,
+        name: None,
+        kind: TypeKind::Integer {
+            signed: false,
+            width: IntWidth::W8,
+        },
+        layout: sized(1, 1),
+        js: JsFacts {
+            byte_element: true,
+            shape: JsShape::Int(IntFacts {
+                signed: false,
+                width: IntWidth::W8,
+            }),
+            ..JsFacts::plain(t_u8)
+        },
+    });
+    interns.types.insert(TypeDescriptor {
+        id: t_u32,
+        name: None,
+        kind: TypeKind::Integer {
+            signed: false,
+            width: IntWidth::W32,
+        },
+        layout: sized(4, 4),
+        js: JsFacts {
+            shape: JsShape::Int(IntFacts {
+                signed: false,
+                width: IntWidth::W32,
+            }),
+            ..JsFacts::plain(t_u32)
+        },
+    });
+    interns.types.insert(TypeDescriptor {
+        id: t_char,
+        name: None,
+        kind: TypeKind::Char,
+        layout: sized(4, 4),
+        js: JsFacts::plain(t_char),
+    });
+    interns.types.insert(TypeDescriptor {
+        id: t_never,
+        name: None,
+        kind: TypeKind::Never,
+        layout: LayoutFacts::zst(),
+        js: JsFacts::plain(t_never),
+    });
+    interns.types.insert(TypeDescriptor {
+        id: t_str,
+        name: None,
+        kind: TypeKind::Str,
+        layout: LayoutFacts::unsized_layout(0, NonZeroU64::new(1).unwrap()),
+        js: JsFacts::plain(t_str),
+    });
+    interns.types.insert(TypeDescriptor {
+        id: t_ref_str,
+        name: None,
+        kind: TypeKind::Reference {
+            mutable: false,
+            pointee: t_str,
+        },
+        layout: sized(8, 4),
+        js: JsFacts {
+            shape: JsShape::Pointer(PointerForm::Str),
+            ..JsFacts::plain(t_ref_str)
+        },
+    });
+    interns.types.insert(TypeDescriptor {
+        id: t_const_str,
+        name: None,
+        kind: TypeKind::RawPointer {
+            mutable: false,
+            pointee: t_str,
+        },
+        layout: sized(8, 4),
+        js: JsFacts {
+            shape: JsShape::Pointer(PointerForm::Str),
+            ..JsFacts::plain(t_const_str)
+        },
+    });
+    interns.types.insert(TypeDescriptor {
+        id: t_ref_ref_str,
+        name: None,
+        kind: TypeKind::Reference {
+            mutable: false,
+            pointee: t_ref_str,
+        },
+        layout: sized(4, 4),
+        js: JsFacts::plain(t_ref_ref_str),
+    });
+    interns.types.insert(TypeDescriptor {
+        id: t_const_ref_str,
+        name: None,
+        kind: TypeKind::RawPointer {
+            mutable: false,
+            pointee: t_ref_str,
+        },
+        layout: sized(4, 4),
+        js: JsFacts::plain(t_const_ref_str),
+    });
+    interns.types.insert(TypeDescriptor {
+        id: t_const_unit,
+        name: None,
+        kind: TypeKind::RawPointer {
+            mutable: false,
+            pointee: t_unit,
+        },
+        layout: sized(4, 4),
+        js: JsFacts::plain(t_const_unit),
+    });
+    interns.types.insert(TypeDescriptor {
+        id: t_slice_u8,
+        name: None,
+        kind: TypeKind::Slice(t_u8),
+        layout: LayoutFacts::unsized_layout(0, NonZeroU64::new(1).unwrap()),
+        js: JsFacts::plain(t_slice_u8),
+    });
+    interns.types.insert(TypeDescriptor {
+        id: t_ref_slice_u8,
+        name: None,
+        kind: TypeKind::Reference {
+            mutable: false,
+            pointee: t_slice_u8,
+        },
+        layout: sized(8, 4),
+        js: JsFacts {
+            shape: JsShape::Pointer(PointerForm::FatSlice),
+            ..JsFacts::plain(t_ref_slice_u8)
+        },
+    });
+    interns.types.insert(TypeDescriptor {
+        id: t_const_slice_u8,
+        name: None,
+        kind: TypeKind::RawPointer {
+            mutable: false,
+            pointee: t_slice_u8,
+        },
+        layout: sized(8, 4),
+        js: JsFacts {
+            shape: JsShape::Pointer(PointerForm::FatSlice),
+            ..JsFacts::plain(t_const_slice_u8)
+        },
+    });
+    interns.types.insert(TypeDescriptor {
+        id: t_const_u8,
+        name: None,
+        kind: TypeKind::RawPointer {
+            mutable: false,
+            pointee: t_u8,
+        },
+        layout: sized(4, 4),
+        js: JsFacts::plain(t_const_u8),
+    });
+    interns.types.insert(TypeDescriptor {
+        id: t_arr_u8_4,
+        name: None,
+        kind: TypeKind::Array {
+            element: t_u8,
+            length: 4,
+        },
+        layout: sized(4, 1),
+        js: JsFacts {
+            is_indirect: true,
+            ..JsFacts::plain(t_arr_u8_4)
+        },
+    });
+    interns.types.insert(TypeDescriptor {
+        id: t_ref_arr_u8_4,
+        name: None,
+        kind: TypeKind::Reference {
+            mutable: false,
+            pointee: t_arr_u8_4,
+        },
+        layout: sized(4, 4),
+        js: JsFacts::plain(t_ref_arr_u8_4),
+    });
+    let sig_disp = interns.intern_sig(SigDescriptor {
+        inputs: vec![t_ref_ref_str],
+        output: t_bool,
+        abi: SigAbi::Rust,
+        track_caller: false,
+        unwind: false,
+    });
+    let sig_erased = interns.intern_sig(SigDescriptor {
+        inputs: vec![t_const_unit],
+        output: t_bool,
+        abi: SigAbi::Rust,
+        track_caller: false,
+        unwind: false,
+    });
+    interns.types.insert(TypeDescriptor {
+        id: t_fndef_disp_core,
+        name: None,
+        kind: TypeKind::FnDef {
+            def: core_disp_id.definition,
+            sig: sig_disp,
+            instance: Some(DirectItemRef {
+                item: core_disp_id,
+                link_name: s_disp_core,
+            }),
+        },
+        layout: LayoutFacts::zst(),
+        js: JsFacts::plain(t_fndef_disp_core),
+    });
+    interns.types.insert(TypeDescriptor {
+        id: t_fnptr_disp,
+        name: None,
+        kind: TypeKind::FnPtr { sig: sig_disp },
+        layout: sized(4, 4),
+        js: JsFacts::plain(t_fnptr_disp),
+    });
+    interns.types.insert(TypeDescriptor {
+        id: t_fnptr_erased,
+        name: None,
+        kind: TypeKind::FnPtr { sig: sig_erased },
+        layout: sized(4, 4),
+        js: JsFacts::plain(t_fnptr_erased),
+    });
+    interns.types.insert(TypeDescriptor {
+        id: t_arg_type,
+        name: Some(s_arg_type),
+        kind: TypeKind::Adt {
+            def: def(10),
+            args: Vec::new(),
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
+            kind: AdtKind::Struct {
+                name: s_arg_type,
+                fields: IndexVec::from(vec![
+                    FieldDescriptor {
+                        key: FieldKey::Name(s_f0),
+                        ty: t_const_unit,
+                        offset: 0,
+                    },
+                    FieldDescriptor {
+                        key: FieldKey::Name(s_f1),
+                        ty: t_fnptr_erased,
+                        offset: 4,
+                    },
+                ]),
+                meta: StructMeta::default(),
+            },
+        },
+        layout: sized(8, 4),
+        js: JsFacts::plain(t_arg_type),
+    });
+    interns.types.insert(TypeDescriptor {
+        id: t_argument,
+        name: Some(s_argument),
+        kind: TypeKind::Adt {
+            def: def(11),
+            args: Vec::new(),
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
+            kind: AdtKind::Struct {
+                name: s_argument,
+                fields: IndexVec::from(vec![FieldDescriptor {
+                    key: FieldKey::Name(s_f0),
+                    ty: t_arg_type,
+                    offset: 0,
+                }]),
+                meta: StructMeta::default(),
+            },
+        },
+        layout: sized(8, 4),
+        js: JsFacts::plain(t_argument),
+    });
+    interns.types.insert(TypeDescriptor {
+        id: t_arr_arg_1,
+        name: None,
+        kind: TypeKind::Array {
+            element: t_argument,
+            length: 1,
+        },
+        layout: sized(8, 4),
+        js: JsFacts {
+            is_indirect: true,
+            ..JsFacts::plain(t_arr_arg_1)
+        },
+    });
+    interns.types.insert(TypeDescriptor {
+        id: t_ref_arr_arg_1,
+        name: None,
+        kind: TypeKind::Reference {
+            mutable: false,
+            pointee: t_arr_arg_1,
+        },
+        layout: sized(4, 4),
+        js: JsFacts::plain(t_ref_arr_arg_1),
+    });
+    interns.types.insert(TypeDescriptor {
+        id: t_arr_arg_2,
+        name: None,
+        kind: TypeKind::Array {
+            element: t_argument,
+            length: 2,
+        },
+        layout: sized(16, 4),
+        js: JsFacts {
+            is_indirect: true,
+            ..JsFacts::plain(t_arr_arg_2)
+        },
+    });
+    interns.types.insert(TypeDescriptor {
+        id: t_ref_arr_arg_2,
+        name: None,
+        kind: TypeKind::Reference {
+            mutable: false,
+            pointee: t_arr_arg_2,
+        },
+        layout: sized(4, 4),
+        js: JsFacts::plain(t_ref_arr_arg_2),
+    });
+    interns.types.insert(TypeDescriptor {
+        id: t_const_argument,
+        name: None,
+        kind: TypeKind::RawPointer {
+            mutable: false,
+            pointee: t_argument,
+        },
+        layout: sized(4, 4),
+        js: JsFacts::plain(t_const_argument),
+    });
+    interns.types.insert(TypeDescriptor {
+        id: t_arguments,
+        name: Some(s_arguments),
+        kind: TypeKind::Adt {
+            def: def(12),
+            args: Vec::new(),
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
+            kind: AdtKind::Struct {
+                name: s_arguments,
+                fields: IndexVec::from(vec![
+                    FieldDescriptor {
+                        key: FieldKey::Name(s_f0),
+                        ty: t_const_u8,
+                        offset: 0,
+                    },
+                    FieldDescriptor {
+                        key: FieldKey::Name(s_f1),
+                        ty: t_const_argument,
+                        offset: 4,
+                    },
+                ]),
+                meta: StructMeta::default(),
+            },
+        },
+        layout: sized(8, 4),
+        js: JsFacts::plain(t_arguments),
+    });
+    interns.types.insert(TypeDescriptor {
+        id: t_location,
+        name: Some(s_loc),
+        kind: TypeKind::Adt {
+            def: def(13),
+            args: Vec::new(),
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
+            kind: AdtKind::Struct {
+                name: s_loc,
+                fields: IndexVec::from(vec![
+                    FieldDescriptor {
+                        key: FieldKey::Name(s_file_k),
+                        ty: t_ref_str,
+                        offset: 0,
+                    },
+                    FieldDescriptor {
+                        key: FieldKey::Name(s_line_k),
+                        ty: t_u32,
+                        offset: 8,
+                    },
+                    FieldDescriptor {
+                        key: FieldKey::Name(s_col_k),
+                        ty: t_u32,
+                        offset: 12,
+                    },
+                ]),
+                meta: StructMeta::default(),
+            },
+        },
+        layout: sized(16, 4),
+        js: JsFacts::plain(t_location),
+    });
+
+    let mut items = host::ItemIndex::new();
+    items.insert(
+        core_panic_id,
+        host::ItemEntry {
+            name: "core$panicking$panic_fmt$h0123456789abcdef".to_owned(),
+            params: Some(2),
+            arguments: vec![t_arguments],
+            result: Some(t_never),
+            caller_location: true,
+            caller_location_def: None,
+            is_core: true,
+            is_zst_closure_receiver: false,
+            standard: None,
+        },
+    );
+    items.insert(
+        spoof_panic_id,
+        host::ItemEntry {
+            name: "core$panicking$panic_fmt$h0123456789abcdef".to_owned(),
+            params: Some(2),
+            arguments: vec![t_arguments],
+            result: Some(t_never),
+            caller_location: true,
+            caller_location_def: None,
+            is_core: false,
+            is_zst_closure_receiver: false,
+            standard: None,
+        },
+    );
+    items.insert(
+        core_disp_id,
+        host::ItemEntry {
+            name: "core$fmt$impl_82_fmt$had4f12404cb275a9".to_owned(),
+            params: Some(1),
+            arguments: vec![t_ref_ref_str],
+            result: Some(t_bool),
+            caller_location: false,
+            caller_location_def: None,
+            is_core: true,
+            is_zst_closure_receiver: false,
+            standard: None,
+        },
+    );
+
+    let mut hoisted: std::collections::BTreeMap<JsName, jsast::Expr> =
+        std::collections::BTreeMap::new();
+    let mut lower_with_repr =
+        |fn_name: &str, f: &Func, repr: crate::lower::StrWireRepr| -> String {
+            let body = Body::Function(FnBody {
+                item: f.item,
+                locals: IndexVec::new(),
+                blocks: IndexVec::new(),
+                semantic: BodySemantic::Ordinary,
+                signature: f.sig.clone(),
+            });
+            let summary = ItemSummary::synthetic_available(JsName::from(fn_name), None);
+            let js_name = JsName::new(fn_name.to_owned());
+            let opts = Opts::default()
+                .with_optimizer(OptimizerConfig::on())
+                .with_profile(Some(Profile::ReleaseSpeed));
+            let vtables = unsize::VtableIndex::new();
+            let plans = crate::lower::WholeProgramPlans {
+                items: &items,
+                drop_glue: host::EMPTY_DROP_GLUE,
+                vtables: &vtables,
+                track_panic_unwind: false,
+                ..crate::lower::WholeProgramPlans::default()
+            };
+            let input = LowerInput {
+                name: &js_name,
+                summary: &summary,
+                body: crate::item::BodyRef::Decoded(&body),
+                origins: None,
+                interns: &interns,
+                table: &interns.types,
+                opts: &opts,
+                call_retargets: crate::lower::EMPTY_CALL_RETARGETS,
+                str_repr: repr,
+                origin_object: None,
+                plans: &plans,
+                ascii: None,
+            };
+            let verified = f
+                .clone()
+                .into_verified::<crate::jir::repr::AnyStage>(input.table)
+                .expect("valid test func");
+            let lowered = crate::lower::lower_func_probe(&input, &verified).expect("lower");
+            hoisted.extend(lowered.hoisted_consts);
+            jsast::stmt_to_string(&lowered.decl)
+        };
+
+    // Part A: InternalUtf8Search (`BstrFindChar` / `BstrRfindChar`) feeding a pure `&str` prefix
+    // sub-slice (`*const str -> *const u8 -> Offset -> SliceView -> *const str -> &str`).
+    let mk_internal_split = |id: u64, std_op: StandardOperation, const_ch: Option<char>| -> Func {
+        let mut args_sig = vec![t_ref_str];
+        if const_ch.is_none() {
+            args_sig.push(t_char);
+        }
+        let mut b = FuncBuilder::new(
+            mk_item(id),
+            Signature {
+                arguments: args_sig.clone(),
+                result: t_ref_str,
+                abi: AbiSignature {
+                    parameters: args_sig.len() as u16,
+                    ..AbiSignature::default()
+                },
+            },
+        );
+        let e = FuncBuilder::ENTRY;
+        let s = b.param(t_ref_str, OriginId(0));
+        let needle = match const_ch {
+            Some(ch) => b.op(
+                e,
+                OpKind::Const(ConstTree::Scalar {
+                    bits: u128::from(ch as u32),
+                    width: IntWidth::W32,
+                }),
+                t_char,
+                OriginId(0),
+            ),
+            None => b.param(t_char, OriginId(0)),
+        };
+        let bb_hit = b.block();
+        let bb_miss = b.block();
+        let as_bytes = b.op(
+            e,
+            OpKind::Cast {
+                kind: CastKind::Transmute,
+                v: s,
+                from: t_ref_str,
+                to: t_ref_slice_u8,
+            },
+            t_ref_slice_u8,
+            OriginId(0),
+        );
+        let end = b.op(
+            e,
+            OpKind::Unary {
+                op: UnaryOp::PtrMetadata,
+                v: as_bytes,
+                ty: t_ref_slice_u8,
+            },
+            t_u32,
+            OriginId(0),
+        );
+        let zero = b.op(
+            e,
+            OpKind::Const(ConstTree::Scalar {
+                bits: 0,
+                width: IntWidth::W32,
+            }),
+            t_u32,
+            OriginId(0),
+        );
+        let link = if std_op == StandardOperation::BstrFindChar {
+            s_find_char
+        } else {
+            s_rfind_char
+        };
+        let found = b.op(
+            e,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: mk_item(800 + id),
+                    link_name: link,
+                },
+                args: vec![s, zero, end, needle],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Standard(std_op),
+            },
+            t_u32,
+            OriginId(0),
+        );
+        b.terminate(
+            e,
+            RTerm::Switch {
+                scrut: found,
+                scrut_ty: t_u32,
+                cases: vec![SwitchCase::bare(u128::from(u32::MAX), bb_miss)],
+                default: BlockTarget::bare(bb_hit),
+            },
+        );
+        let raw_s = b.op(
+            bb_hit,
+            OpKind::RawView {
+                root: Root::Value(s),
+                path: vec![Proj::Deref],
+                mutable: false,
+            },
+            t_const_str,
+            OriginId(0),
+        );
+        let raw_u8 = b.op(
+            bb_hit,
+            OpKind::Cast {
+                kind: CastKind::PtrToPtr,
+                v: raw_s,
+                from: t_const_str,
+                to: t_const_u8,
+            },
+            t_const_u8,
+            OriginId(0),
+        );
+        let sv = b.op(
+            bb_hit,
+            OpKind::SliceView {
+                ptr: raw_u8,
+                len: found,
+            },
+            t_const_slice_u8,
+            OriginId(0),
+        );
+        let back_str = b.op(
+            bb_hit,
+            OpKind::Cast {
+                kind: CastKind::PtrToPtr,
+                v: sv,
+                from: t_const_slice_u8,
+                to: t_const_str,
+            },
+            t_const_str,
+            OriginId(0),
+        );
+        let res_str = b.op(
+            bb_hit,
+            OpKind::BorrowView {
+                root: Root::Value(back_str),
+                path: vec![Proj::Deref],
+                mutable: false,
+            },
+            t_ref_str,
+            OriginId(0),
+        );
+        b.terminate(bb_hit, RTerm::Return(Some(res_str)));
+        b.terminate(bb_miss, RTerm::Return(Some(s)));
+        b.finish()
+    };
+
+    let js_split_ascii = lower_with_repr(
+        "split_ascii",
+        &mk_internal_split(1, StandardOperation::BstrFindChar, Some(' ')),
+        crate::lower::StrWireRepr::HostUtf16,
+    );
+    let js_split_bmp = lower_with_repr(
+        "split_bmp",
+        &mk_internal_split(2, StandardOperation::BstrFindChar, Some('é')),
+        crate::lower::StrWireRepr::HostUtf16,
+    );
+    let js_split_astral = lower_with_repr(
+        "split_astral",
+        &mk_internal_split(3, StandardOperation::BstrFindChar, Some('😀')),
+        crate::lower::StrWireRepr::HostUtf16,
+    );
+    let js_rsplit_dyn = lower_with_repr(
+        "rsplit_dyn",
+        &mk_internal_split(4, StandardOperation::BstrRfindChar, None),
+        crate::lower::StrWireRepr::HostUtf16,
+    );
+
+    assert!(
+        js_split_ascii.contains("__rt.bstr_in(")
+            && !js_split_ascii.contains("core$str$bstr_find_char"),
+        "InternalUtf8Search const ASCII must lower via __rt.bstr_in:\n{js_split_ascii}"
+    );
+    assert!(
+        js_split_bmp.contains("__rt.bstr_in(") && !js_split_bmp.contains("core$str$bstr_find_char"),
+        "InternalUtf8Search const BMP must lower via __rt.bstr_in:\n{js_split_bmp}"
+    );
+    assert!(
+        js_split_astral.contains("__rt.bstr_in(")
+            && !js_split_astral.contains("core$str$bstr_find_char"),
+        "InternalUtf8Search const astral must lower via __rt.bstr_in:\n{js_split_astral}"
+    );
+    assert!(
+        js_rsplit_dyn.contains("__rt.bstr_in(") && js_rsplit_dyn.contains("__rt.bstr_rfind_char("),
+        "InternalUtf8Search runtime char must lower via __rt.bstr_in + __rt.bstr_rfind_char:\n{js_rsplit_dyn}"
+    );
+
+    // Part B: Diverging formatted `&str` `core::panicking::panic_fmt` cell conversion.
+    let mk_panic_fn = |id: u64, panic_cid: ItemId, dup_placeholder: bool| -> Func {
+        let mut b = FuncBuilder::new(
+            mk_item(id),
+            Signature {
+                arguments: vec![t_bool, t_ref_str],
+                result: t_ref_str,
+                abi: AbiSignature {
+                    parameters: 2,
+                    ..AbiSignature::default()
+                },
+            },
+        );
+        let e = FuncBuilder::ENTRY;
+        let cond = b.param(t_bool, OriginId(0));
+        let op_str = b.param(t_ref_str, OriginId(0));
+        let bb_ok = b.block();
+        let bb_panic = b.block();
+        b.terminate(
+            e,
+            RTerm::Switch {
+                scrut: cond,
+                scrut_ty: t_bool,
+                cases: vec![SwitchCase::bare(1, bb_ok)],
+                default: BlockTarget::bare(bb_panic),
+            },
+        );
+        b.terminate(bb_ok, RTerm::Return(Some(op_str)));
+        let cell = b.cell(t_ref_str, true, OriginId(0));
+        b.effect(bb_panic, OpKind::CellAlloc(cell), OriginId(0));
+        b.effect(bb_panic, OpKind::CellStore { cell, v: op_str }, OriginId(0));
+        let mk_arg = |b: &mut FuncBuilder| -> ValueId {
+            let rc = b.op(
+                bb_panic,
+                OpKind::BorrowView {
+                    root: Root::Cell(cell),
+                    path: Vec::new(),
+                    mutable: false,
+                },
+                t_ref_ref_str,
+                OriginId(0),
+            );
+            let rw = b.op(
+                bb_panic,
+                OpKind::RawView {
+                    root: Root::Value(rc),
+                    path: vec![Proj::Deref],
+                    mutable: false,
+                },
+                t_const_ref_str,
+                OriginId(0),
+            );
+            let ev = b.op(
+                bb_panic,
+                OpKind::Cast {
+                    kind: CastKind::Transmute,
+                    v: rw,
+                    from: t_const_ref_str,
+                    to: t_const_unit,
+                },
+                t_const_unit,
+                OriginId(0),
+            );
+            let fd = b.op(
+                bb_panic,
+                OpKind::Const(ConstTree::Unit),
+                t_fndef_disp_core,
+                OriginId(0),
+            );
+            let fp = b.op(
+                bb_panic,
+                OpKind::Cast {
+                    kind: CastKind::PointerCoercion,
+                    v: fd,
+                    from: t_fndef_disp_core,
+                    to: t_fnptr_disp,
+                },
+                t_fnptr_disp,
+                OriginId(0),
+            );
+            let fpe = b.op(
+                bb_panic,
+                OpKind::Cast {
+                    kind: CastKind::Transmute,
+                    v: fp,
+                    from: t_fnptr_disp,
+                    to: t_fnptr_erased,
+                },
+                t_fnptr_erased,
+                OriginId(0),
+            );
+            let at = b.op(
+                bb_panic,
+                OpKind::Aggregate {
+                    ty: t_arg_type,
+                    variant: 0,
+                    active_field: None,
+                    fields: vec![ev, fpe],
+                },
+                t_arg_type,
+                OriginId(0),
+            );
+            b.op(
+                bb_panic,
+                OpKind::Aggregate {
+                    ty: t_argument,
+                    variant: 0,
+                    active_field: None,
+                    fields: vec![at],
+                },
+                t_argument,
+                OriginId(0),
+            )
+        };
+        let (arr_ty, ref_arr_ty, elems) = if dup_placeholder {
+            let a0 = mk_arg(&mut b);
+            let a1 = mk_arg(&mut b);
+            (t_arr_arg_2, t_ref_arr_arg_2, vec![a0, a1])
+        } else {
+            let a0 = mk_arg(&mut b);
+            (t_arr_arg_1, t_ref_arr_arg_1, vec![a0])
+        };
+        let arr_v = b.op(
+            bb_panic,
+            OpKind::Aggregate {
+                ty: arr_ty,
+                variant: 0,
+                active_field: None,
+                fields: elems,
+            },
+            arr_ty,
+            OriginId(0),
+        );
+        let ref_arr = b.op(
+            bb_panic,
+            OpKind::BorrowView {
+                root: Root::Value(arr_v),
+                path: Vec::new(),
+                mutable: false,
+            },
+            ref_arr_ty,
+            OriginId(0),
+        );
+        let tmpl_c = b.op(
+            bb_panic,
+            OpKind::Const(ConstTree::Reference(Box::new(ConstTree::Aggregate(vec![
+                    ConstTree::Scalar {
+                        bits: 65,
+                        width: IntWidth::W8,
+                    };
+                    4
+                ])))),
+            t_ref_arr_u8_4,
+            OriginId(0),
+        );
+        let tmpl_p = b.op(
+            bb_panic,
+            OpKind::Cast {
+                kind: CastKind::Transmute,
+                v: tmpl_c,
+                from: t_ref_arr_u8_4,
+                to: t_const_u8,
+            },
+            t_const_u8,
+            OriginId(0),
+        );
+        let args_p = b.op(
+            bb_panic,
+            OpKind::Cast {
+                kind: CastKind::Transmute,
+                v: ref_arr,
+                from: ref_arr_ty,
+                to: t_const_argument,
+            },
+            t_const_argument,
+            OriginId(0),
+        );
+        let fmt_args = b.op(
+            bb_panic,
+            OpKind::Aggregate {
+                ty: t_arguments,
+                variant: 0,
+                active_field: None,
+                fields: vec![tmpl_p, args_p],
+            },
+            t_arguments,
+            OriginId(0),
+        );
+        b.effect(
+            bb_panic,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: panic_cid,
+                    link_name: s_panic_fmt,
+                },
+                args: vec![fmt_args],
+                track_caller: CallerLocation::Site(fact_ascii),
+                semantic: CallSemantic::Ordinary,
+            },
+            OriginId(0),
+        );
+        b.terminate(bb_panic, RTerm::Unreachable);
+        b.finish()
+    };
+
+    let js_panic_one = lower_with_repr(
+        "panic_fmt_one",
+        &mk_panic_fn(10, core_panic_id, false),
+        crate::lower::StrWireRepr::HostUtf16,
+    );
+    let js_panic_dup = lower_with_repr(
+        "panic_fmt_dup",
+        &mk_panic_fn(11, core_panic_id, true),
+        crate::lower::StrWireRepr::HostUtf16,
+    );
+    let js_panic_spoof = lower_with_repr(
+        "panic_fmt_spoof",
+        &mk_panic_fn(12, spoof_panic_id, false),
+        crate::lower::StrWireRepr::HostUtf16,
+    );
+    let js_panic_bytes = lower_with_repr(
+        "panic_fmt_bytes",
+        &mk_panic_fn(13, core_panic_id, false),
+        crate::lower::StrWireRepr::Bytes,
+    );
+
+    assert_eq!(
+        js_panic_one.matches("__rt.bstr_in(").count(),
+        1,
+        "HostUtf16 diverging panic_fmt must emit exactly one __rt.bstr_in:\n{js_panic_one}"
+    );
+    assert_eq!(
+        js_panic_dup.matches("__rt.bstr_in(").count(),
+        1,
+        "HostUtf16 duplicate-placeholder diverging panic_fmt must deduplicate __rt.bstr_in to 1 call:\n{js_panic_dup}"
+    );
+    assert!(
+        !js_panic_spoof.contains("__rt.bstr_in("),
+        "spoofed non-core panic_fmt MUST fail closed without emitting __rt.bstr_in:\n{js_panic_spoof}"
+    );
+    assert!(
+        !js_panic_bytes.contains("__rt.bstr_in("),
+        "Bytes-mode panic_fmt MUST NOT emit __rt.bstr_in:\n{js_panic_bytes}"
+    );
+
+    let hoisted_js: String = hoisted
+        .into_iter()
+        .map(|(name, expr)| {
+            format!(
+                "const {} = {};",
+                name.as_str(),
+                jsast::expr_to_string(&expr)
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    let shim = mires_runtime::runtime_shim::SHIM;
+    let script = format!(
+        "{shim}\n{hoisted_js}\n\
+         {js_split_ascii}\n{js_split_bmp}\n{js_split_astral}\n{js_rsplit_dyn}\n\
+         {js_panic_one}\n{js_panic_dup}\n\
+         // Part A: UTF-16 BMP + astral parity for InternalUtf8Search + pure &str sub-slice\n\
+         if (split_ascii('hello world') !== 'hello') throw new Error('split_ascii basic');\n\
+         if (split_ascii('café 😀 world') !== 'café') throw new Error('split_ascii bmp+astral: ' + split_ascii('café 😀 world'));\n\
+         if (split_ascii('😀€ world') !== '😀€') throw new Error('split_ascii astral+3b');\n\
+         if (split_ascii('nospace😀') !== 'nospace😀') throw new Error('split_ascii miss');\n\
+         if (split_bmp('🎉café€ world') !== '🎉caf') throw new Error('split_bmp astral prefix: ' + split_bmp('🎉café€ world'));\n\
+         if (split_bmp('éstart') !== '') throw new Error('split_bmp at 0');\n\
+         if (split_astral('café €😀tail') !== 'café €') throw new Error('split_astral bmp prefix: ' + split_astral('café €😀tail'));\n\
+         if (split_astral('😀first') !== '') throw new Error('split_astral at 0');\n\
+         if (rsplit_dyn('🎉café 😀 mid😀end', 0x1f600) !== '🎉café 😀 mid') throw new Error('rsplit_dyn astral: ' + rsplit_dyn('🎉café 😀 mid😀end', 0x1f600));\n\
+         if (rsplit_dyn('a€b€c', 0x20ac) !== 'a€b') throw new Error('rsplit_dyn bmp');\n\
+         if (rsplit_dyn('🎉café', 32) !== '🎉café') throw new Error('rsplit_dyn miss');\n\
+         // Part B: Diverging formatted &str panic_fmt receives exact UTF-8 byte-string (no double encode!)\n\
+         const captured = [];\n\
+         function core$fmt$impl_82_fmt$had4f12404cb275a9(ptr) {{ return ptr.$b[ptr.$o]; }}\n\
+         function core$panicking$panic_fmt$h0123456789abcdef(args, loc) {{\n\
+           const out = [];\n\
+           const arr = args[1].$b;\n\
+           for (let i = 0; i < arr.length; i++) {{\n\
+             const item = arr[i][0];\n\
+             out.push(item[1](item[0]));\n\
+           }}\n\
+           captured.push({{ out, file: loc && loc.file }});\n\
+           throw new Error('PANIC_CAUGHT');\n\
+         }}\n\
+         const te = new TextEncoder();\n\
+         const toBstr = (s) => Array.from(te.encode(s), (b) => String.fromCharCode(b)).join('');\n\
+         for (const s of ['add', 'café€', '🎉😀aé']) {{\n\
+           if (panic_fmt_one(true, s) !== s) throw new Error('ok path mutated ' + s);\n\
+           captured.length = 0;\n\
+           let threw = false;\n\
+           try {{ panic_fmt_one(false, s); }} catch (e) {{ if (e.message !== 'PANIC_CAUGHT') throw new Error('unexpected in panic_fmt_one: ' + e.stack + '\\nJS:\\n' + panic_fmt_one.toString()); threw = true; }}\n\
+           if (!threw || captured.length !== 1 || captured[0].out[0] !== toBstr(s) || captured[0].file !== 'src/test.rs') {{\n\
+             throw new Error('panic_fmt_one mismatch for ' + s + ': ' + JSON.stringify(captured));\n\
+           }}\n\
+           captured.length = 0;\n\
+           threw = false;\n\
+           try {{ panic_fmt_dup(false, s); }} catch (e) {{ if (e.message !== 'PANIC_CAUGHT') throw new Error('unexpected in panic_fmt_dup: ' + e.stack + '\\nJS:\\n' + panic_fmt_dup.toString()); threw = true; }}\n\
+           if (!threw || captured.length !== 1 || captured[0].out.length !== 2 || captured[0].out[0] !== toBstr(s) || captured[0].out[1] !== toBstr(s)) {{\n\
+             throw new Error('panic_fmt_dup double-encode or mismatch for ' + s + ': ' + JSON.stringify(captured));\n\
+           }}\n\
+         }}\n\
+         console.log('OK');\n"
+    );
+    let out = std::process::Command::new("node")
+        .arg("-e")
+        .arg(&script)
+        .output()
+        .expect("node execution");
+    assert!(
+        out.status.success(),
+        "node failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "OK");
+}

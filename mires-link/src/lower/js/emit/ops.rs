@@ -4304,7 +4304,21 @@ impl<'a> JsCx<'a> {
         let Some(carrier) = carrier_expr else {
             return Ok(false);
         };
-        let val = jsast::member(carrier, "$v");
+        let is_intrusive = self.heap().is_intrusive_native_rc(self.table, rc_ty)
+            && super::super::call::native_rc::is_intrusive_native_rc_pointee_in_plans(
+                self.table, self.plans, pointee_ty,
+            )
+            && crate::analysis::heap::native_rc::extract_intrusive_struct_field_keys(
+                self.table,
+                self.interns,
+                pointee_ty,
+            )
+            .is_some();
+        let val = if is_intrusive {
+            carrier
+        } else {
+            jsast::member(carrier, "$v")
+        };
         out.extend(prelude);
         if self.is_inline(result) {
             let (bind, name) = self.temp(val);
@@ -10939,5 +10953,389 @@ mod tests {
                 "SOUNDNESS: non-BoxNew parameter Box<[Data; 2]> -> Box<[Data]> MUST fail closed to __rt.unwindow_slice:\n{js_ext}"
             );
         }
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "verifies try_emit_direct_native_rc_deref elides .$v for intrusive NativeRc and retains .$v for standard NativeRc in Node"
+    )]
+    fn try_emit_direct_native_rc_deref_elides_dot_v_for_intrusive_rc() {
+        use crate::analysis::byte_views::ByteViewPlan;
+        use crate::analysis::heap::HeapPlan;
+        use crate::lower::js::host::{DropGlueIndex, ItemIndex};
+        use crate::lower::js::unsize::VtableIndex;
+        use crate::lower::{LowerInput, WholeProgramPlans};
+        use mires_jir_ssa::repr::{FuncBuilder, OpKind, Proj, RCallee, RTerm, Root};
+        use mires_object::index_vec::IndexVec;
+        use mires_object::item::{ItemSummary, JsName};
+        use mires_object::jir::interns::Interns;
+        use mires_object::jir::origin::{CallerLocation, OriginId};
+        use mires_object::jir::semantic::{
+            AbiSignature, BinaryOp, Body, BodySemantic, CallSemantic, DefinitionId, FnBody, ItemId,
+            Signature, StandardOperation,
+        };
+        use mires_object::jir::types::{
+            AdtKind, DropKind, FieldDescriptor, FieldKey, HeapAllocator, IntFacts, IntWidth,
+            JsFacts, JsShape, LayoutFacts, NominalAbi, PinnedBoundary, PointerForm,
+            StructCandidate, StructMeta, TypeDescriptor, TypeId, TypeKind,
+        };
+        use std::collections::BTreeSet;
+        use std::num::NonZeroU64;
+
+        let mut interns = Interns::new();
+        let nz4 = NonZeroU64::new(4).unwrap();
+        let o = OriginId(0);
+        let u32_ty = TypeId(1);
+        let vnode_ty = TypeId(2);
+        let global_ty = TypeId(3);
+        let inner_ty = TypeId(4);
+        let ptr_inner_ty = TypeId(5);
+        let rc_ty = TypeId(6);
+        let ref_rc_ty = TypeId(7);
+        let ref_vnode_ty = TypeId(8);
+        let ptr_rc_ty = TypeId(9);
+
+        let s_vnode = interns.intern_str("VNode");
+        let s_dom = interns.intern_str("dom");
+        let s_global = interns.intern_str("Global");
+        let s_inner = interns.intern_str("RcInner");
+        let s_rc = interns.intern_str("Rc");
+        let s_strong = interns.intern_str("strong");
+        let s_weak = interns.intern_str("weak");
+        let s_val = interns.intern_str("value");
+        let s_ptr = interns.intern_str("ptr");
+        let s_alloc = interns.intern_str("alloc");
+        let s_deref = interns.intern_str("mires_rc_deref");
+
+        interns.types.insert(TypeDescriptor {
+            id: u32_ty,
+            name: None,
+            kind: TypeKind::Integer {
+                signed: false,
+                width: IntWidth::W32,
+            },
+            layout: LayoutFacts::sized(4, nz4),
+            js: JsFacts {
+                shape: JsShape::Int(IntFacts {
+                    signed: false,
+                    width: IntWidth::W32,
+                }),
+                ..JsFacts::plain(u32_ty)
+            },
+        });
+        interns.types.insert(TypeDescriptor {
+            id: vnode_ty,
+            name: Some(s_vnode),
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 7,
+                    local_hash: 1,
+                },
+                args: Vec::new(),
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: s_vnode,
+                    fields: IndexVec::from(vec![FieldDescriptor {
+                        key: FieldKey::Name(s_dom),
+                        ty: u32_ty,
+                        offset: 0,
+                    }]),
+                    meta: StructMeta::default(),
+                },
+            },
+            layout: LayoutFacts::sized(4, nz4),
+            js: JsFacts {
+                is_indirect: true,
+                needs_clone: true,
+                ..JsFacts::plain(vnode_ty)
+            },
+        });
+        interns.types.insert(TypeDescriptor {
+            id: global_ty,
+            name: Some(s_global),
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 2,
+                    local_hash: 1,
+                },
+                args: Vec::new(),
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: s_global,
+                    fields: IndexVec::new(),
+                    meta: StructMeta::default(),
+                },
+            },
+            layout: LayoutFacts::zst(),
+            js: JsFacts::plain(global_ty),
+        });
+        interns.types.insert(TypeDescriptor {
+            id: inner_ty,
+            name: Some(s_inner),
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 2,
+                    local_hash: 2,
+                },
+                args: vec![vnode_ty],
+                abi: NominalAbi::C,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: s_inner,
+                    fields: IndexVec::from(vec![
+                        FieldDescriptor {
+                            key: FieldKey::Name(s_strong),
+                            ty: u32_ty,
+                            offset: 0,
+                        },
+                        FieldDescriptor {
+                            key: FieldKey::Name(s_weak),
+                            ty: u32_ty,
+                            offset: 4,
+                        },
+                        FieldDescriptor {
+                            key: FieldKey::Name(s_val),
+                            ty: vnode_ty,
+                            offset: 8,
+                        },
+                    ]),
+                    meta: StructMeta::default(),
+                },
+            },
+            layout: LayoutFacts::sized(12, nz4),
+            js: JsFacts::plain(inner_ty),
+        });
+        interns.types.insert(TypeDescriptor {
+            id: ptr_inner_ty,
+            name: None,
+            kind: TypeKind::RawPointer {
+                pointee: inner_ty,
+                mutable: false,
+            },
+            layout: LayoutFacts::sized(4, nz4),
+            js: JsFacts::plain(ptr_inner_ty),
+        });
+        interns.types.insert(TypeDescriptor {
+            id: rc_ty,
+            name: Some(s_rc),
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 2,
+                    local_hash: 3,
+                },
+                args: vec![vnode_ty, global_ty],
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: s_rc,
+                    fields: IndexVec::from(vec![
+                        FieldDescriptor {
+                            key: FieldKey::Name(s_ptr),
+                            ty: ptr_inner_ty,
+                            offset: 0,
+                        },
+                        FieldDescriptor {
+                            key: FieldKey::Name(s_alloc),
+                            ty: global_ty,
+                            offset: 4,
+                        },
+                    ]),
+                    meta: StructMeta {
+                        candidate: StructCandidate::Rc(HeapAllocator::Global),
+                        ..StructMeta::default()
+                    },
+                },
+            },
+            layout: LayoutFacts::sized(4, nz4).with_drop(DropKind::Own),
+            js: JsFacts::plain(rc_ty),
+        });
+        interns.types.insert(TypeDescriptor {
+            id: ref_rc_ty,
+            name: None,
+            kind: TypeKind::Reference {
+                pointee: rc_ty,
+                mutable: false,
+            },
+            layout: LayoutFacts::sized(4, nz4),
+            js: JsFacts {
+                shape: JsShape::Pointer(PointerForm::Slot),
+                ..JsFacts::plain(ref_rc_ty)
+            },
+        });
+        interns.types.insert(TypeDescriptor {
+            id: ref_vnode_ty,
+            name: None,
+            kind: TypeKind::Reference {
+                pointee: vnode_ty,
+                mutable: false,
+            },
+            layout: LayoutFacts::sized(4, nz4),
+            js: JsFacts {
+                shape: JsShape::Pointer(PointerForm::Thin),
+                ..JsFacts::plain(ref_vnode_ty)
+            },
+        });
+        interns.types.insert(TypeDescriptor {
+            id: ptr_rc_ty,
+            name: None,
+            kind: TypeKind::RawPointer {
+                pointee: rc_ty,
+                mutable: false,
+            },
+            layout: LayoutFacts::sized(4, nz4),
+            js: JsFacts {
+                shape: JsShape::Pointer(PointerForm::Slot),
+                ..JsFacts::plain(ptr_rc_ty)
+            },
+        });
+
+        let mk_item = |h: u64| ItemId {
+            definition: DefinitionId {
+                crate_id: 7,
+                local_hash: h,
+            },
+            instantiation: 0,
+        };
+        let mut b = FuncBuilder::new(
+            mk_item(91),
+            Signature {
+                arguments: vec![ptr_rc_ty, u32_ty],
+                result: u32_ty,
+                abi: AbiSignature {
+                    parameters: 2,
+                    ..AbiSignature::default()
+                },
+            },
+        );
+        let e = FuncBuilder::ENTRY;
+        let p_base = b.param(ptr_rc_ty, o);
+        let p_idx = b.param(u32_ty, o);
+        let p_off = b.op(
+            e,
+            OpKind::Binary {
+                op: BinaryOp::Offset,
+                l: p_base,
+                r: p_idx,
+                ty: ptr_rc_ty,
+            },
+            ptr_rc_ty,
+            o,
+        );
+        let r_rc = b.op(
+            e,
+            OpKind::BorrowView {
+                root: Root::Value(p_off),
+                path: vec![Proj::Deref],
+                mutable: false,
+            },
+            ref_rc_ty,
+            o,
+        );
+        let vref = b.op(
+            e,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: mk_item(92),
+                    link_name: s_deref,
+                },
+                args: vec![r_rc],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Standard(StandardOperation::NativeRcDeref),
+            },
+            ref_vnode_ty,
+            o,
+        );
+        let v = b.op(e, OpKind::Deref(vref), vnode_ty, o);
+        let dom = b.op(
+            e,
+            OpKind::Field {
+                base: v,
+                variant: None,
+                field: 0,
+            },
+            u32_ty,
+            o,
+        );
+        b.terminate(e, RTerm::Return(Some(dom)));
+        let func = b.finish();
+
+        let lower_with = |name: &str, heap: &HeapPlan| -> String {
+            let items = ItemIndex::new();
+            let drop_glue = DropGlueIndex::new();
+            let vtables = VtableIndex::new();
+            let plans = WholeProgramPlans {
+                items: &items,
+                drop_glue: &drop_glue,
+                vtables: &vtables,
+                byte_views: ByteViewPlan::ProxyFreeElideScalar,
+                heap,
+                ..WholeProgramPlans::default()
+            };
+            let body = Body::Function(FnBody {
+                item: func.item,
+                locals: IndexVec::new(),
+                blocks: IndexVec::new(),
+                semantic: BodySemantic::Ordinary,
+                signature: func.sig.clone(),
+            });
+            let summary = ItemSummary::synthetic_available(JsName::from(name), None);
+            let js_name = JsName::new(name.to_owned());
+            let opts = crate::opts::Opts::for_profile(mires_object::opts::Profile::ReleaseSpeed);
+            let input = LowerInput {
+                name: &js_name,
+                summary: &summary,
+                body: crate::item::BodyRef::Decoded(&body),
+                origins: None,
+                interns: &interns,
+                table: &interns.types,
+                opts: &opts,
+                call_retargets: crate::lower::EMPTY_CALL_RETARGETS,
+                str_repr: crate::lower::StrWireRepr::Bytes,
+                origin_object: None,
+                plans: &plans,
+                ascii: None,
+            };
+            let verified = func
+                .clone()
+                .into_verified::<crate::jir::repr::AnyStage>(input.table)
+                .expect("verifies");
+            let lowered = crate::lower::lower_func_probe(&input, &verified).expect("lowers");
+            jsast::stmt_to_string(&lowered.decl)
+        };
+
+        let heap_intrusive = HeapPlan::test_unregistered()
+            .with_intrusive_native_rc(BTreeSet::from([rc_ty]), BTreeSet::from([vnode_ty]));
+        let heap_standard = HeapPlan::test_unregistered();
+
+        let js_intrusive = lower_with("direct_deref_intrusive", &heap_intrusive);
+        let js_standard = lower_with("direct_deref_standard", &heap_standard);
+
+        assert!(
+            !js_intrusive.contains(".$v") && !js_intrusive.contains("$b:"),
+            "intrusive direct NativeRcDeref must emit ZERO .$v and ZERO slot object allocation:\n{js_intrusive}"
+        );
+        assert!(
+            js_standard.contains(".$v") && !js_standard.contains("$b:"),
+            "standard direct NativeRcDeref must retain .$v without slot object allocation:\n{js_standard}"
+        );
+
+        let script = format!(
+            "'use strict';\n\
+             const assert = require('node:assert/strict');\n\
+             {js_intrusive}\n{js_standard}\n\
+             const intrSlot = {{ $b: [{{ $rc: 1, $wc: 1, dom: 11 }}, {{ $rc: 1, $wc: 1, dom: 42 }}], $o: 0 }};\n\
+             const stdSlot = {{ $b: [{{ $rc: 1, $wc: 1, $v: {{ dom: 11 }} }}, {{ $rc: 1, $wc: 1, $v: {{ dom: 99 }} }}], $o: 0 }};\n\
+             assert.strictEqual(direct_deref_intrusive(intrSlot, 1), 42);\n\
+             assert.strictEqual(direct_deref_standard(stdSlot, 1), 99);\n"
+        );
+        let out = test_node::run(test_node::Node::Stdin(&script)).expect("node");
+        assert!(
+            out.status.success(),
+            "direct NativeRcDeref Node test failed:\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
     }
 }

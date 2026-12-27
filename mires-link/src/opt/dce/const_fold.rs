@@ -1253,94 +1253,477 @@ fn type_has_no_interior_mut(table: &TypeTable, interns: &Interns, ty: TypeId, de
     }
 }
 
-/// Computes the set of values whose enum discriminant and direct fields remain immutable after
-/// construction even in the presence of shared immutable borrows (`BorrowView { mutable: false }`)
-/// on `Freeze` (`!interior_mut`) values — such as `let f = Value::Text(Text::Static(""));
-/// assign(a, b, &f); drop_in_place(f);` where the inlined drop switch reads `f`'s tag and inner
-/// `Text` tag after passing `&f` to a call.
+/// Whether `ty` itself (before recursing into non-transparent fields) is an `UnsafeCell` /
+/// transparent union / opaque interior-mutability wrapper.
+fn is_unsafe_cell_ty_opt(table: &TypeTable, interns: Option<&Interns>, ty: TypeId) -> bool {
+    let Some(desc) = table.get(ty) else {
+        return true;
+    };
+    if desc.js.crosses_transparent_union {
+        return true;
+    }
+    match interns {
+        Some(interns) => crate::analysis::heap::is_unsafe_cell_descriptor(desc, interns),
+        None => match &desc.kind {
+            TypeKind::Adt {
+                kind: AdtKind::Struct { fields, .. },
+                ..
+            } => fields.is_empty() && desc.js.transparent.is_some(),
+            TypeKind::Adt {
+                kind: AdtKind::Opaque,
+                ..
+            } => desc.js.transparent.is_some(),
+            _ => false,
+        },
+    }
+}
+
+/// True iff `ty` is a real Rust enum (not a transparent wrapper, union, or `UnsafeCell`) whose
+/// own discriminant cannot legally be mutated through an immutable shared reference `&ty`, even
+/// when one or more variant payloads contain `Rc`, `Cell`, `RefCell`, or `dyn Trait`.
+fn enum_discriminant_is_immutable_under_shared_ref(
+    table: &TypeTable,
+    interns: Option<&Interns>,
+    ty: TypeId,
+) -> bool {
+    let Some(desc) = table.get(ty) else {
+        return false;
+    };
+    !desc.js.crosses_transparent_union
+        && desc.js.transparent.is_none()
+        && !is_unsafe_cell_ty_opt(table, interns, ty)
+        && matches!(
+            desc.kind,
+            TypeKind::Adt {
+                kind: AdtKind::Enum { .. },
+                ..
+            }
+        )
+}
+
+/// True iff the enum representation keeps its discriminant disjoint from any value extracted via
+/// `OpKind::Field { base, variant: Some(_), .. }` (so reading and mutating/dropping a payload
+/// value cannot alter the outer enum's tag or null/sentinel status).
+pub(super) fn is_safe_payload_read_enum_repr(table: &TypeTable, ty: TypeId) -> bool {
+    matches!(
+        table.enum_repr(table.peeled(ty)),
+        Some(
+            EnumRepr::Wire(WireEnumRepr::Tag { .. })
+                | EnumRepr::Specialized(
+                    SpecializedEnumRepr::IntTag { .. }
+                        | SpecializedEnumRepr::NullNiche { .. }
+                        | SpecializedEnumRepr::SentinelNiche { .. }
+                )
+        )
+    )
+}
+
+pub(super) fn is_tag_enum_repr(table: &TypeTable, ty: TypeId) -> bool {
+    matches!(
+        table.enum_repr(table.peeled(ty)),
+        Some(
+            EnumRepr::Wire(WireEnumRepr::Tag { .. })
+                | EnumRepr::Specialized(SpecializedEnumRepr::IntTag { .. })
+        )
+    )
+}
+
+/// Verifies that no type from `root_ty` along `fields` (including transparent wrapper layers) is
+/// an `UnsafeCell`, union, or transparent union, and that the terminal place is an enum whose own
+/// discriminant cannot be mutated through interior mutability of payload or sibling fields.
+fn path_has_no_unsafe_cell_wrapper(
+    table: &TypeTable,
+    interns: Option<&Interns>,
+    root_ty: TypeId,
+    fields: &[(Option<u32>, u32)],
+) -> bool {
+    let check_wrappers = |mut ty: TypeId| -> bool {
+        for _ in 0..8 {
+            if is_unsafe_cell_ty_opt(table, interns, ty) {
+                return false;
+            }
+            let Some(desc) = table.get(ty) else {
+                return false;
+            };
+            if matches!(
+                desc.kind,
+                TypeKind::Adt {
+                    kind: AdtKind::Union { .. } | AdtKind::Opaque,
+                    ..
+                }
+            ) {
+                return false;
+            }
+            let Some(inner) = desc.js.transparent else {
+                return true;
+            };
+            ty = inner.ty;
+        }
+        false
+    };
+
+    let mut cur_ty = root_ty;
+    if !check_wrappers(cur_ty) {
+        return false;
+    }
+    for &(var_opt, f) in fields {
+        let Some(next) = table.field(cur_ty, var_opt.map(VariantIdx), FieldIdx(f)) else {
+            return false;
+        };
+        cur_ty = next.ty;
+        if !check_wrappers(cur_ty) {
+            return false;
+        }
+    }
+    enum_discriminant_is_immutable_under_shared_ref(table, interns, cur_ty)
+}
+
+/// Pinning lattice for [`compute_freeze_immutable_agg_variants`].
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum AggPinState {
+    /// Neither mutated nor shared-borrowed as a non-`Freeze` enum: both the value's own
+    /// discriminant and its direct `Field` projections remain immutable.
+    Unpinned,
+    /// Shared-borrowed as a non-`Freeze` enum (or a payload field was extracted and mutated):
+    /// this value's OWN top-level enum discriminant remains immutable under Rust's aliasing rules,
+    /// but interior fields may contain `UnsafeCell` and must NOT be projected through `Field`.
+    DiscrOnlyImmutable,
+    /// Mutably borrowed, raw-address-taken, passed by value to a call, or otherwise potentially
+    /// mutated: fail closed completely.
+    MutPinned,
+}
+
+impl AggPinState {
+    fn join(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::MutPinned, _) | (_, Self::MutPinned) => Self::MutPinned,
+            (Self::DiscrOnlyImmutable, _) | (_, Self::DiscrOnlyImmutable) => {
+                Self::DiscrOnlyImmutable
+            }
+            (Self::Unpinned, Self::Unpinned) => Self::Unpinned,
+        }
+    }
+}
+
+/// Computes the set of values whose enum discriminant remains immutable after construction even
+/// in the presence of shared immutable borrows (`BorrowView { mutable: false }`) — including:
+/// - `Freeze` (`!interior_mut`) values (where both discriminant and direct fields stay immutable),
+/// - non-`Freeze` enums (e.g. `Hook` / `Value` containing `Rc` / `RefCell` / `dyn Trait` payloads)
+///   whose own enum discriminant cannot legally be mutated through `&Enum` (including shared
+///   borrows merged across CFG block parameters like `l = if c { &g } else { other }`), and
+/// - single-store non-mutably-borrowed `Cell`s holding a known-variant enum whose sole `CellStore`
+///   dominates the `CellLoad`.
 ///
-/// Strictly fails closed if a value has any non-`Freeze` type, any `mutable: true` borrow, any
-/// `RawView`, any `SetField`/`SetDiscriminant`, any non-trivial `Drop`, or any local cast of a
-/// shared borrow to a raw pointer (`*const`/`*mut`).
+/// Strictly fails closed on any `mutable: true` borrow, any `RawView`, any `SetField` /
+/// `SetDiscriminant`, any non-trivial `Drop`, any local cast of a shared borrow to a raw pointer
+/// or transmute, any store of a shared borrow into memory/aggregates, or any non-readonly
+/// intrinsic / non-shared-ref call argument derived from the borrow.
+#[expect(
+    clippy::too_many_lines,
+    reason = "tracks shared-borrow owners across CFG edges and single-store cells with strict fail-closed pinning"
+)]
 fn compute_freeze_immutable_agg_variants(
     func: &Func,
     table: &TypeTable,
-    interns: &Interns,
+    interns: Option<&Interns>,
+    cfg: &mut CfgCache,
 ) -> IndexVec<ValueId, Option<(TypeId, u32)>> {
+    const MAX_BORROW_OWNERS: usize = 4;
+
     let n_values = func.values.len();
-    let mut mut_pinned: IndexVec<ValueId, bool> = IndexVec::from_elem(false, n_values);
+    let n_cells = func.cells.len();
+    let mut pin: IndexVec<ValueId, AggPinState> =
+        IndexVec::from_elem(AggPinState::Unpinned, n_values);
     let mut def_op: IndexVec<ValueId, Option<(RBlockId, usize)>> =
         IndexVec::from_elem(None, n_values);
     let mut freeze_cache: std::collections::BTreeMap<TypeId, bool> =
         std::collections::BTreeMap::new();
     let mut is_freeze = |ty: TypeId| -> bool {
-        *freeze_cache
-            .entry(ty)
-            .or_insert_with(|| type_has_no_interior_mut(table, interns, ty, 0))
+        *freeze_cache.entry(ty).or_insert_with(|| {
+            interns.is_some_and(|ints| type_has_no_interior_mut(table, ints, ty, 0))
+        })
     };
 
     for (id, def) in func.values.iter_enumerated() {
         if def.carrier != Carrier::Baseline {
-            mut_pinned[id] = true;
+            pin[id] = AggPinState::MutPinned;
         }
     }
 
-    // Track `BorrowView { root: Root::Value(base), mutable: false }` results (and their
-    // `Copy`/`Move`/`Subtype`/immutable-reborrow aliases) so any local mutable reborrow,
-    // `RawView`, `Transmute`, or cast to a raw pointer conservatively pins `base`.
-    let mut imm_borrow_owner: IndexVec<ValueId, Option<ValueId>> =
-        IndexVec::from_elem(None, n_values);
+    // Analyze local `Cell`s to identify single-store cells with no mutable borrows, `RawView`s, or
+    // non-trivial `Drop`s.
+    let mut cell_stores: IndexVec<CellId, Option<(RBlockId, usize, ValueId)>> =
+        IndexVec::from_elem(None, n_cells);
+    let mut cell_disqualified: IndexVec<CellId, bool> = IndexVec::from_elem(false, n_cells);
+    let mut cell_has_load = false;
+    for (bb, block) in func.blocks.iter_enumerated() {
+        for (oi, op) in block.plain_ops.iter().enumerate() {
+            match &op.kind {
+                OpKind::CellStore { cell, v } => {
+                    if cell_stores[*cell].is_some() {
+                        cell_disqualified[*cell] = true;
+                    } else {
+                        cell_stores[*cell] = Some((bb, oi, *v));
+                    }
+                }
+                OpKind::CellLoad(_) => cell_has_load = true,
+                OpKind::BorrowView {
+                    root: Root::Cell(c),
+                    mutable: true,
+                    ..
+                }
+                | OpKind::RawView {
+                    root: Root::Cell(c),
+                    ..
+                } => {
+                    cell_disqualified[*c] = true;
+                }
+                OpKind::Drop {
+                    root: Root::Cell(c),
+                    glue,
+                    ..
+                } if !matches!(glue, DropGlue::None) => {
+                    cell_disqualified[*c] = true;
+                }
+                _ => {}
+            }
+        }
+        if let Some(inv) = block.invoke_op() {
+            if let OpKind::CellStore { cell, .. } = &inv.kind {
+                cell_disqualified[*cell] = true;
+            }
+        }
+    }
+    for c in func.cells.indices() {
+        if let Some((_, _, v)) = cell_stores[c] {
+            let cell_ty = func.cells[c].ty;
+            if func.values[v].carrier != Carrier::Baseline
+                || table.peeled(func.values[v].ty) != table.peeled(cell_ty)
+                || !is_freeze(cell_ty)
+            {
+                cell_disqualified[c] = true;
+            }
+        } else {
+            cell_disqualified[c] = true;
+        }
+    }
+
+    // Track `BorrowView { root: Value(base) | Cell(c), mutable: false }` results (and their
+    // `Copy`/`Move`/`Subtype`/immutable-reborrow/block-param aliases) so any dangerous use
+    // (mutable reborrow, `RawView`, raw/transmute cast, memory store, non-readonly intrinsic, or
+    // non-shared-ref call arg) conservatively pins every owning value/cell.
+    #[derive(Clone, Copy, Eq, PartialEq)]
+    enum BorrowOwner {
+        Val(ValueId),
+        Cell(CellId),
+    }
+
+    let mut imm_borrow_owners: IndexVec<ValueId, Vec<BorrowOwner>> =
+        IndexVec::from_elem(Vec::new(), n_values);
+    // Track mutable borrows restricted strictly to a `Tag`/`IntTag` enum's variant payload
+    // (`BorrowView(base, [Downcast(_), Field(_), ..], mutable: true)`, as emitted by inlined enum
+    // drop glue `&mut m._0`): writing or dropping the payload cannot mutate `base.TAG`, while any
+    // raw-pointer cast / `RawView` / `Transmute` derived from it conservatively pins `base`.
+    let mut variant_mut_borrow_owners: IndexVec<ValueId, Vec<BorrowOwner>> =
+        IndexVec::from_elem(Vec::new(), n_values);
     let mut prop_edges: Vec<(ValueId, ValueId)> = Vec::new();
+    let mut field_discr_edges: Vec<(ValueId, ValueId)> = Vec::new();
+
+    let is_tag_variant_payload_path = |table: &TypeTable, ty: TypeId, path: &[Proj]| -> bool {
+        is_tag_enum_repr(table, ty)
+            && matches!(path, [Proj::Downcast { .. }, Proj::Field { .. }, ..])
+    };
+
+    let pin_owner = |owner: BorrowOwner,
+                     pin: &mut IndexVec<ValueId, AggPinState>,
+                     cell_disq: &mut IndexVec<CellId, bool>| {
+        match owner {
+            BorrowOwner::Val(v) => pin[v] = AggPinState::MutPinned,
+            BorrowOwner::Cell(c) => cell_disq[c] = true,
+        }
+    };
+
+    let add_owners = |dst: ValueId,
+                      src_owners: &[BorrowOwner],
+                      imm_borrow_owners: &mut IndexVec<ValueId, Vec<BorrowOwner>>,
+                      pin: &mut IndexVec<ValueId, AggPinState>,
+                      cell_disq: &mut IndexVec<CellId, bool>|
+     -> bool {
+        let mut grew = false;
+        for &o in src_owners {
+            if imm_borrow_owners[dst].contains(&o) {
+                continue;
+            }
+            if imm_borrow_owners[dst].len() >= MAX_BORROW_OWNERS {
+                // Overflow: fail closed on all existing + incoming owners.
+                for &existing in &imm_borrow_owners[dst] {
+                    pin_owner(existing, pin, cell_disq);
+                }
+                pin_owner(o, pin, cell_disq);
+            } else {
+                imm_borrow_owners[dst].push(o);
+                grew = true;
+            }
+        }
+        grew
+    };
+
     for (bb, block) in func.blocks.iter_enumerated() {
         for (oi, op) in block.plain_ops.iter().enumerate() {
             if let Some(res) = op.result {
                 def_op[res] = Some((bb, oi));
                 if let OpKind::BorrowView {
-                    root: Root::Value(base),
-                    mutable: false,
-                    ..
+                    root,
+                    path,
+                    mutable,
                 } = &op.kind
                 {
-                    imm_borrow_owner[res] = Some(*base);
+                    if !*mutable {
+                        match *root {
+                            Root::Value(base) => {
+                                let _ = add_owners(
+                                    res,
+                                    &[BorrowOwner::Val(base)],
+                                    &mut imm_borrow_owners,
+                                    &mut pin,
+                                    &mut cell_disqualified,
+                                );
+                            }
+                            Root::Cell(c) => {
+                                let _ = add_owners(
+                                    res,
+                                    &[BorrowOwner::Cell(c)],
+                                    &mut imm_borrow_owners,
+                                    &mut pin,
+                                    &mut cell_disqualified,
+                                );
+                            }
+                        }
+                    } else if let Root::Value(base) = *root {
+                        if is_tag_variant_payload_path(table, func.values[base].ty, path) {
+                            let _ = add_owners(
+                                res,
+                                &[BorrowOwner::Val(base)],
+                                &mut variant_mut_borrow_owners,
+                                &mut pin,
+                                &mut cell_disqualified,
+                            );
+                        }
+                    }
                 }
             }
         }
     }
-    for _ in 0..4 {
+    let mut converged = false;
+    for _ in 0..16 {
         let mut grew = false;
         for block in &func.blocks {
             for op in &block.plain_ops {
                 let Some(res) = op.result else {
                     continue;
                 };
-                if imm_borrow_owner[res].is_some() {
-                    continue;
-                }
-                let src = match &op.kind {
+                let (prop_imm, prop_var_mut) = match &op.kind {
                     OpKind::Copy(s)
                     | OpKind::Move(s)
                     | OpKind::Cast {
                         kind: CastKind::Subtype,
                         v: s,
                         ..
-                    } => Some(*s),
-                    OpKind::BorrowView {
+                    }
+                    | OpKind::BorrowView {
                         root: Root::Value(s),
                         mutable: false,
                         ..
-                    } => Some(*s),
-                    _ => None,
+                    } => (Some(*s), Some(*s)),
+                    OpKind::Cast {
+                        kind: CastKind::PointerCoercion,
+                        v: s,
+                        to,
+                        ..
+                    } => match peeled_desc(table, *to).map(|d| &d.kind) {
+                        Some(TypeKind::Reference { mutable: false, .. }) => (Some(*s), Some(*s)),
+                        Some(TypeKind::Reference { mutable: true, .. }) => (None, Some(*s)),
+                        _ => (None, None),
+                    },
+                    OpKind::BorrowView {
+                        root: Root::Value(s),
+                        mutable: true,
+                        ..
+                    } => (None, Some(*s)),
+                    _ => (None, None),
                 };
-                if let Some(owner) = src.and_then(|s| imm_borrow_owner[s]) {
-                    imm_borrow_owner[res] = Some(owner);
-                    grew = true;
+                if let Some(s) = prop_imm {
+                    if !imm_borrow_owners[s].is_empty() {
+                        let cloned = imm_borrow_owners[s].clone();
+                        grew |= add_owners(
+                            res,
+                            &cloned,
+                            &mut imm_borrow_owners,
+                            &mut pin,
+                            &mut cell_disqualified,
+                        );
+                    }
+                }
+                if let Some(s) = prop_var_mut {
+                    if !variant_mut_borrow_owners[s].is_empty() {
+                        let cloned = variant_mut_borrow_owners[s].clone();
+                        grew |= add_owners(
+                            res,
+                            &cloned,
+                            &mut variant_mut_borrow_owners,
+                            &mut pin,
+                            &mut cell_disqualified,
+                        );
+                    }
+                }
+            }
+            for (target, args) in block.term.edges() {
+                let target_params = &func.blocks[target].params;
+                for (pos, &arg) in args.iter().enumerate() {
+                    if let Some(&param) = target_params.get(pos) {
+                        if !imm_borrow_owners[arg].is_empty() {
+                            let cloned = imm_borrow_owners[arg].clone();
+                            grew |= add_owners(
+                                param,
+                                &cloned,
+                                &mut imm_borrow_owners,
+                                &mut pin,
+                                &mut cell_disqualified,
+                            );
+                        }
+                        if !variant_mut_borrow_owners[arg].is_empty() {
+                            let cloned = variant_mut_borrow_owners[arg].clone();
+                            grew |= add_owners(
+                                param,
+                                &cloned,
+                                &mut variant_mut_borrow_owners,
+                                &mut pin,
+                                &mut cell_disqualified,
+                            );
+                        }
+                    }
                 }
             }
         }
         if !grew {
+            converged = true;
             break;
         }
     }
+    if !converged {
+        return IndexVec::from_elem(None, n_values);
+    }
+
+    let pin_all_borrow_owners =
+        |v: ValueId,
+         imm_borrow_owners: &IndexVec<ValueId, Vec<BorrowOwner>>,
+         pin: &mut IndexVec<ValueId, AggPinState>,
+         cell_disq: &mut IndexVec<CellId, bool>| {
+            for &o in &imm_borrow_owners[v] {
+                pin_owner(o, pin, cell_disq);
+            }
+        };
+
     for block in &func.blocks {
         for op in block.all_ops() {
             match &op.kind {
@@ -1348,14 +1731,24 @@ fn compute_freeze_immutable_agg_variants(
                     if let Some(res) = op.result {
                         prop_edges.push((res, *src));
                     } else {
-                        mut_pinned[*src] = true;
+                        pin[*src] = AggPinState::MutPinned;
                     }
                 }
-                OpKind::Field { base, .. } => {
+                OpKind::Field { base, variant, .. } => {
                     if let Some(res) = op.result {
-                        prop_edges.push((res, *base));
+                        if variant.is_some()
+                            && is_safe_payload_read_enum_repr(table, func.values[*base].ty)
+                        {
+                            // Extracting a payload field from a Tag/IntTag/NullNiche/SentinelNiche
+                            // enum and mutating/dropping that payload cannot alter `base`'s own
+                            // discriminant; at most prevent projecting further fields through
+                            // `base`.
+                            field_discr_edges.push((res, *base));
+                        } else {
+                            prop_edges.push((res, *base));
+                        }
                     } else {
-                        mut_pinned[*base] = true;
+                        pin[*base] = AggPinState::MutPinned;
                     }
                 }
                 OpKind::Aggregate {
@@ -1363,13 +1756,27 @@ fn compute_freeze_immutable_agg_variants(
                     fields,
                     ..
                 } => {
+                    for &f in fields {
+                        pin_all_borrow_owners(
+                            f,
+                            &imm_borrow_owners,
+                            &mut pin,
+                            &mut cell_disqualified,
+                        );
+                        pin_all_borrow_owners(
+                            f,
+                            &variant_mut_borrow_owners,
+                            &mut pin,
+                            &mut cell_disqualified,
+                        );
+                    }
                     if let Some(res) = op.result {
                         for &f in fields {
                             prop_edges.push((res, f));
                         }
                     } else {
                         for &f in fields {
-                            mut_pinned[f] = true;
+                            pin[f] = AggPinState::MutPinned;
                         }
                     }
                 }
@@ -1378,57 +1785,232 @@ fn compute_freeze_immutable_agg_variants(
                     glue: DropGlue::None,
                     ..
                 } => {}
+                OpKind::Deref(ptr) => {
+                    // Reading through a shared borrow `&T` is safe for the owner's discriminant
+                    // (do NOT pin `imm_borrow_owners[ptr]`); pin `ptr` itself.
+                    pin[*ptr] = AggPinState::MutPinned;
+                }
+                OpKind::CellLoad(_) => {}
+                OpKind::CellStore { cell, v } => {
+                    pin_all_borrow_owners(*v, &imm_borrow_owners, &mut pin, &mut cell_disqualified);
+                    pin_all_borrow_owners(
+                        *v,
+                        &variant_mut_borrow_owners,
+                        &mut pin,
+                        &mut cell_disqualified,
+                    );
+                    if cell_disqualified[*cell] || !is_freeze(func.values[*v].ty) {
+                        pin[*v] = AggPinState::MutPinned;
+                    }
+                }
                 OpKind::BorrowView {
-                    root: Root::Value(base),
+                    root,
                     path,
                     mutable: false,
                 } => {
-                    if !is_freeze(func.values[*base].ty) {
-                        mut_pinned[*base] = true;
+                    if let Root::Value(base) = *root {
+                        if !is_freeze(func.values[base].ty) {
+                            pin[base] = AggPinState::MutPinned;
+                        }
                     }
                     for p in path {
                         if let Proj::Index(idx) = p {
-                            mut_pinned[*idx] = true;
+                            pin[*idx] = AggPinState::MutPinned;
                         }
                     }
                 }
                 OpKind::BorrowView {
                     root: Root::Value(base),
+                    path,
                     mutable: true,
-                    ..
+                } => {
+                    pin_all_borrow_owners(
+                        *base,
+                        &imm_borrow_owners,
+                        &mut pin,
+                        &mut cell_disqualified,
+                    );
+                    if is_tag_variant_payload_path(table, func.values[*base].ty, path) {
+                        pin[*base] = pin[*base].join(AggPinState::DiscrOnlyImmutable);
+                        for p in path {
+                            if let Proj::Index(idx) = p {
+                                pin[*idx] = AggPinState::MutPinned;
+                            }
+                        }
+                    } else if !variant_mut_borrow_owners[*base].is_empty() {
+                        // Reborrowing inside an already-tracked variant payload field cannot reach
+                        // the outer enum's discriminant.
+                        pin[*base] = AggPinState::MutPinned;
+                        for p in path {
+                            if let Proj::Index(idx) = p {
+                                pin[*idx] = AggPinState::MutPinned;
+                            }
+                        }
+                    } else {
+                        op.kind.for_each_use(|v| {
+                            pin[v] = AggPinState::MutPinned;
+                        });
+                    }
                 }
-                | OpKind::RawView {
+                OpKind::RawView {
                     root: Root::Value(base),
                     ..
                 } => {
-                    if let Some(owner) = imm_borrow_owner[*base] {
-                        mut_pinned[owner] = true;
-                    }
+                    pin_all_borrow_owners(
+                        *base,
+                        &imm_borrow_owners,
+                        &mut pin,
+                        &mut cell_disqualified,
+                    );
+                    pin_all_borrow_owners(
+                        *base,
+                        &variant_mut_borrow_owners,
+                        &mut pin,
+                        &mut cell_disqualified,
+                    );
                     op.kind.for_each_use(|v| {
-                        mut_pinned[v] = true;
+                        pin[v] = AggPinState::MutPinned;
                     });
                 }
                 OpKind::Cast { kind, v, to, .. } => {
-                    if let Some(owner) = imm_borrow_owner[*v] {
-                        let dangerous = matches!(
-                            kind,
-                            CastKind::Transmute
-                                | CastKind::PtrToPtr
-                                | CastKind::PointerExposeProvenance
-                                | CastKind::FnPtrToPtr
-                        ) || matches!(
-                            table.get(table.peeled(*to)).map(|d| &d.kind),
-                            Some(TypeKind::RawPointer { .. })
+                    let imm_preserved = matches!(kind, CastKind::Subtype)
+                        || (matches!(kind, CastKind::PointerCoercion)
+                            && matches!(
+                                peeled_desc(table, *to).map(|d| &d.kind),
+                                Some(TypeKind::Reference { mutable: false, .. })
+                            ));
+                    let var_mut_preserved = matches!(kind, CastKind::Subtype)
+                        || (matches!(kind, CastKind::PointerCoercion)
+                            && matches!(
+                                peeled_desc(table, *to).map(|d| &d.kind),
+                                Some(TypeKind::Reference { .. })
+                            ));
+                    if !imm_preserved {
+                        pin_all_borrow_owners(
+                            *v,
+                            &imm_borrow_owners,
+                            &mut pin,
+                            &mut cell_disqualified,
                         );
-                        if dangerous {
-                            mut_pinned[owner] = true;
+                    }
+                    if !var_mut_preserved {
+                        pin_all_borrow_owners(
+                            *v,
+                            &variant_mut_borrow_owners,
+                            &mut pin,
+                            &mut cell_disqualified,
+                        );
+                    }
+                    if !matches!(kind, CastKind::Subtype) {
+                        pin[*v] = AggPinState::MutPinned;
+                    } else if let Some(res) = op.result {
+                        prop_edges.push((res, *v));
+                    } else {
+                        pin[*v] = AggPinState::MutPinned;
+                    }
+                }
+                OpKind::StoreThrough { ptr, v } => {
+                    // Writing through a variant-payload `&mut m._0` only writes `m._0`, never
+                    // `m.TAG`; storing any tracked borrow as the *value* fails closed.
+                    pin_all_borrow_owners(
+                        *ptr,
+                        &imm_borrow_owners,
+                        &mut pin,
+                        &mut cell_disqualified,
+                    );
+                    pin_all_borrow_owners(*v, &imm_borrow_owners, &mut pin, &mut cell_disqualified);
+                    pin_all_borrow_owners(
+                        *v,
+                        &variant_mut_borrow_owners,
+                        &mut pin,
+                        &mut cell_disqualified,
+                    );
+                    pin[*ptr] = AggPinState::MutPinned;
+                    pin[*v] = AggPinState::MutPinned;
+                }
+                OpKind::Call { args, .. } => {
+                    // Passing a shared reference `&Enum` or a variant-payload `&mut Enum._0` to a
+                    // call cannot legally mutate the enum's discriminant. Fail closed if the
+                    // argument is not an appropriate reference type.
+                    for &arg in args {
+                        if !imm_borrow_owners[arg].is_empty()
+                            && !matches!(
+                                peeled_desc(table, func.values[arg].ty).map(|d| &d.kind),
+                                Some(TypeKind::Reference { mutable: false, .. })
+                            )
+                        {
+                            pin_all_borrow_owners(
+                                arg,
+                                &imm_borrow_owners,
+                                &mut pin,
+                                &mut cell_disqualified,
+                            );
+                        }
+                        if !variant_mut_borrow_owners[arg].is_empty()
+                            && !matches!(
+                                peeled_desc(table, func.values[arg].ty).map(|d| &d.kind),
+                                Some(TypeKind::Reference { .. })
+                            )
+                        {
+                            pin_all_borrow_owners(
+                                arg,
+                                &variant_mut_borrow_owners,
+                                &mut pin,
+                                &mut cell_disqualified,
+                            );
                         }
                     }
-                    mut_pinned[*v] = true;
+                    op.kind.for_each_use(|v| {
+                        pin[v] = AggPinState::MutPinned;
+                    });
+                }
+                OpKind::Intrinsic { name, args, .. } => {
+                    let readonly = interns.is_some_and(|ints| {
+                        matches!(
+                            ints.str(*name),
+                            Some(
+                                "discriminant_value"
+                                    | "ptr_metadata"
+                                    | "size_of_val"
+                                    | "min_align_of_val"
+                            )
+                        )
+                    });
+                    if !readonly {
+                        for &arg in args {
+                            pin_all_borrow_owners(
+                                arg,
+                                &imm_borrow_owners,
+                                &mut pin,
+                                &mut cell_disqualified,
+                            );
+                            pin_all_borrow_owners(
+                                arg,
+                                &variant_mut_borrow_owners,
+                                &mut pin,
+                                &mut cell_disqualified,
+                            );
+                        }
+                    }
+                    op.kind.for_each_use(|v| {
+                        pin[v] = AggPinState::MutPinned;
+                    });
                 }
                 _ => {
                     op.kind.for_each_use(|v| {
-                        mut_pinned[v] = true;
+                        pin_all_borrow_owners(
+                            v,
+                            &imm_borrow_owners,
+                            &mut pin,
+                            &mut cell_disqualified,
+                        );
+                        pin_all_borrow_owners(
+                            v,
+                            &variant_mut_borrow_owners,
+                            &mut pin,
+                            &mut cell_disqualified,
+                        );
+                        pin[v] = AggPinState::MutPinned;
                     });
                 }
             }
@@ -1436,22 +2018,48 @@ fn compute_freeze_immutable_agg_variants(
         for (target, args) in block.term.edges() {
             let target_params = &func.blocks[target].params;
             for (pos, &arg) in args.iter().enumerate() {
-                if let Some(owner) = imm_borrow_owner[arg] {
-                    mut_pinned[owner] = true;
-                }
                 if let Some(&param) = target_params.get(pos) {
                     prop_edges.push((param, arg));
                 } else {
-                    mut_pinned[arg] = true;
+                    pin_all_borrow_owners(
+                        arg,
+                        &imm_borrow_owners,
+                        &mut pin,
+                        &mut cell_disqualified,
+                    );
+                    pin_all_borrow_owners(
+                        arg,
+                        &variant_mut_borrow_owners,
+                        &mut pin,
+                        &mut cell_disqualified,
+                    );
+                    pin[arg] = AggPinState::MutPinned;
                 }
             }
+        }
+        if let RTerm::Return(Some(v)) | RTerm::Throw(Some(v)) = block.term {
+            pin_all_borrow_owners(v, &imm_borrow_owners, &mut pin, &mut cell_disqualified);
+            pin_all_borrow_owners(
+                v,
+                &variant_mut_borrow_owners,
+                &mut pin,
+                &mut cell_disqualified,
+            );
+            pin[v] = AggPinState::MutPinned;
         }
     }
     loop {
         let mut changed = false;
         for &(res, src) in &prop_edges {
-            if mut_pinned[res] && !mut_pinned[src] {
-                mut_pinned[src] = true;
+            let joined = pin[src].join(pin[res]);
+            if joined != pin[src] {
+                pin[src] = joined;
+                changed = true;
+            }
+        }
+        for &(res, base) in &field_discr_edges {
+            if pin[res] != AggPinState::Unpinned && pin[base] == AggPinState::Unpinned {
+                pin[base] = AggPinState::DiscrOnlyImmutable;
                 changed = true;
             }
         }
@@ -1460,12 +2068,15 @@ fn compute_freeze_immutable_agg_variants(
         }
     }
 
-    // Resolve each value through unpinned `Move` and `Field(Aggregate)` chains up to depth 4.
+    // Resolve each value through non-`MutPinned` `Move`/`Copy`, single-store `CellLoad`, and
+    // `Unpinned` (`Freeze`) `Field(Aggregate)` chains up to depth 4.
+    let need_doms = cell_has_load && cell_disqualified.iter().any(|&d| !d);
+    let doms_opt = need_doms.then(|| &cfg.get(func).doms);
     let mut known: IndexVec<ValueId, Option<(TypeId, u32)>> = IndexVec::from_elem(None, n_values);
     for id in func.values.indices() {
         let mut cur = id;
-        for _ in 0..4 {
-            if mut_pinned[cur] {
+        for step in 0..4 {
+            if pin[cur] == AggPinState::MutPinned {
                 break;
             }
             let Some((bb, oi)) = def_op[cur] else {
@@ -1478,7 +2089,12 @@ fn compute_freeze_immutable_agg_variants(
                     active_field: None,
                     ..
                 } => {
-                    known[id] = Some((*ty, *variant));
+                    if step == 0
+                        || pin[cur] == AggPinState::Unpinned
+                        || enum_discriminant_is_immutable_under_shared_ref(table, interns, *ty)
+                    {
+                        known[id] = Some((*ty, *variant));
+                    }
                     break;
                 }
                 OpKind::Const(ConstTree::Variant { variant, .. })
@@ -1492,12 +2108,36 @@ fn compute_freeze_immutable_agg_variants(
                     break;
                 }
                 OpKind::Move(src) | OpKind::Copy(src) => cur = *src,
+                OpKind::CellLoad(cell) => {
+                    if cell_disqualified[*cell] {
+                        break;
+                    }
+                    let Some((store_bb, store_oi, init_v)) = cell_stores[*cell] else {
+                        break;
+                    };
+                    let Some(doms) = doms_opt else {
+                        break;
+                    };
+                    let dominated = if store_bb == bb {
+                        store_oi < oi
+                    } else {
+                        doms.dominates(store_bb, bb)
+                    };
+                    if dominated {
+                        cur = init_v;
+                        continue;
+                    }
+                    break;
+                }
                 OpKind::Field {
                     base,
                     variant,
                     field,
                 } => {
-                    if mut_pinned[*base] {
+                    // Only project through `Field` when the enclosing aggregate is strictly
+                    // `Unpinned` (i.e. `Freeze` if shared-borrowed), so an interior `UnsafeCell`
+                    // field inside a `!Freeze` enum/struct can never be folded.
+                    if pin[*base] != AggPinState::Unpinned {
                         break;
                     }
                     let Some((abb, aoi)) = def_op[*base] else {
@@ -1527,13 +2167,14 @@ fn compute_freeze_immutable_agg_variants(
 }
 
 /// Folds `OpKind::Discriminant(base)` to `OpKind::Const(ConstTree::Scalar { .. })` when `base`'s
-/// variant is statically known via `built_unpinned` (or immutable `Freeze` local `Aggregate`s with
-/// shared borrows, or types with at most one inhabited variant) and the discriminant's result type
-/// is an integer.
+/// variant is statically known via `built_unpinned` (or immutable local `Aggregate`s / single-store
+/// cells with shared borrows, or types with at most one inhabited variant) and the discriminant's
+/// result type is an integer.
 pub(super) fn fold_constant_discriminants(
     func: &mut FuncMut<'_>,
     table: &TypeTable,
     interns: Option<&Interns>,
+    cfg: &mut CfgCache,
     cache: &mut RoundCache,
 ) -> bool {
     let mut rewrites: Vec<(RBlockId, usize, u128, IntWidth)> = Vec::new();
@@ -1620,26 +2261,19 @@ pub(super) fn fold_constant_discriminants(
                 }
                 unresolved.push((block_id, op_idx, base, width));
             }
-            if !unresolved.is_empty() {
-                if let Some(interns) = interns {
-                    let freeze_known =
-                        compute_freeze_immutable_agg_variants(func.as_func(), table, interns);
-                    for (block_id, op_idx, base, width) in unresolved {
-                        let Some((ty, variant)) = freeze_known[base] else {
-                            continue;
-                        };
-                        let Some(discr) =
-                            table.logical_discriminant(table.peeled(ty), VariantIdx(variant))
-                        else {
-                            continue;
-                        };
-                        rewrites.push((
-                            block_id,
-                            op_idx,
-                            mask(discr as u128, width.bytes()),
-                            width,
-                        ));
-                    }
+            if !unresolved.is_empty() && interns.is_some() {
+                let freeze_known =
+                    compute_freeze_immutable_agg_variants(func.as_func(), table, interns, cfg);
+                for (block_id, op_idx, base, width) in unresolved {
+                    let Some((ty, variant)) = freeze_known[base] else {
+                        continue;
+                    };
+                    let Some(discr) =
+                        table.logical_discriminant(table.peeled(ty), VariantIdx(variant))
+                    else {
+                        continue;
+                    };
+                    rewrites.push((block_id, op_idx, mask(discr as u128, width.bytes()), width));
                 }
             }
         }
@@ -3542,20 +4176,21 @@ pub(super) fn collapse_exhaustive_enum_switches(
 }
 
 #[derive(Clone, Copy, Eq, PartialEq)]
-enum DiscrRoot {
+pub(super) enum DiscrRoot {
     DerefParam(ValueId),
     Cell(CellId),
     Value(ValueId),
 }
 
-struct DiscrPlace {
-    root: DiscrRoot,
-    root_ty: TypeId,
-    fields: Vec<u32>,
+#[derive(Clone, Eq, PartialEq)]
+pub(super) struct DiscrPlace {
+    pub(super) root: DiscrRoot,
+    pub(super) root_ty: TypeId,
+    pub(super) fields: Vec<(Option<u32>, u32)>,
 }
 
 #[derive(Clone, Copy, Eq, PartialEq)]
-enum DiscrAlias {
+pub(super) enum DiscrAlias {
     Unrelated,
     SafeSubBorrow,
     RefAt(u16),
@@ -3596,7 +4231,17 @@ fn is_struct_or_tuple(table: &TypeTable, ty: TypeId) -> bool {
     )
 }
 
-fn resolve_discr_place(
+fn is_enum_adt(table: &TypeTable, ty: TypeId) -> bool {
+    matches!(
+        peeled_desc(table, ty).map(|d| &d.kind),
+        Some(TypeKind::Adt {
+            kind: AdtKind::Enum { .. },
+            ..
+        })
+    )
+}
+
+pub(super) fn resolve_discr_place(
     func: &Func,
     table: &TypeTable,
     interns: Option<&Interns>,
@@ -3604,7 +4249,7 @@ fn resolve_discr_place(
     entry_params: &BTreeSet<ValueId>,
     base: ValueId,
 ) -> Option<DiscrPlace> {
-    let mut fields_rev: Vec<u32> = Vec::new();
+    let mut fields_rev: Vec<(Option<u32>, u32)> = Vec::new();
     let mut cur = base;
     let mut in_ptr_mode = false;
 
@@ -3615,13 +4260,16 @@ fn resolve_discr_place(
                 if is_raw {
                     return None;
                 }
-                if contains_interior_mutability(table, interns, pointee) {
+                fields_rev.reverse();
+                let safe_ty = if mutable {
+                    path_has_no_unsafe_cell_wrapper(table, interns, pointee, &fields_rev)
+                } else {
+                    !contains_interior_mutability(table, interns, pointee)
+                        || path_has_no_unsafe_cell_wrapper(table, interns, pointee, &fields_rev)
+                };
+                if !safe_ty {
                     return None;
                 }
-                if !mutable {
-                    // Already checked `!contains_interior_mutability`; freeze `&T` cannot alias mutations.
-                }
-                fields_rev.reverse();
                 return Some(DiscrPlace {
                     root: DiscrRoot::DerefParam(cur),
                     root_ty: pointee,
@@ -3636,25 +4284,43 @@ fn resolve_discr_place(
                 OpKind::BorrowView { root, path, .. } => match *root {
                     Root::Cell(cell) => {
                         let cell_ty = func.cells.get(cell)?.ty;
-                        if contains_interior_mutability(table, interns, cell_ty) {
-                            return None;
-                        }
                         let mut cur_ty = cell_ty;
-                        let mut step_fields: Vec<u32> = Vec::with_capacity(path.len());
-                        for proj in path {
-                            let Proj::Field { field, ty } = *proj else {
-                                return None;
-                            };
-                            if !is_struct_or_tuple(table, cur_ty) {
-                                return None;
+                        let mut step_fields: Vec<(Option<u32>, u32)> =
+                            Vec::with_capacity(path.len());
+                        let mut idx = 0usize;
+                        while idx < path.len() {
+                            match path[idx] {
+                                Proj::Field { field, ty } => {
+                                    if !is_struct_or_tuple(table, cur_ty) {
+                                        return None;
+                                    }
+                                    step_fields.push((None, field));
+                                    cur_ty = ty;
+                                    idx += 1;
+                                }
+                                Proj::Downcast { variant } => {
+                                    let Some(Proj::Field { field, ty }) =
+                                        path.get(idx + 1).copied()
+                                    else {
+                                        return None;
+                                    };
+                                    if !is_enum_adt(table, cur_ty) {
+                                        return None;
+                                    }
+                                    step_fields.push((Some(variant), field));
+                                    cur_ty = ty;
+                                    idx += 2;
+                                }
+                                _ => return None,
                             }
-                            step_fields.push(field);
-                            cur_ty = ty;
                         }
                         for f in step_fields.into_iter().rev() {
                             fields_rev.push(f);
                         }
                         fields_rev.reverse();
+                        if !path_has_no_unsafe_cell_wrapper(table, interns, cell_ty, &fields_rev) {
+                            return None;
+                        }
                         return Some(DiscrPlace {
                             root: DiscrRoot::Cell(cell),
                             root_ty: cell_ty,
@@ -3668,17 +4334,34 @@ fn resolve_discr_place(
                             if is_raw {
                                 return None;
                             }
-                            let mut step_fields: Vec<u32> =
+                            let mut step_fields: Vec<(Option<u32>, u32)> =
                                 Vec::with_capacity(path.len().saturating_sub(1));
-                            for proj in &path[1..] {
-                                let Proj::Field { field, ty } = *proj else {
-                                    return None;
-                                };
-                                if !is_struct_or_tuple(table, cur_ty) {
-                                    return None;
+                            let mut idx = 1usize;
+                            while idx < path.len() {
+                                match path[idx] {
+                                    Proj::Field { field, ty } => {
+                                        if !is_struct_or_tuple(table, cur_ty) {
+                                            return None;
+                                        }
+                                        step_fields.push((None, field));
+                                        cur_ty = ty;
+                                        idx += 1;
+                                    }
+                                    Proj::Downcast { variant } => {
+                                        let Some(Proj::Field { field, ty }) =
+                                            path.get(idx + 1).copied()
+                                        else {
+                                            return None;
+                                        };
+                                        if !is_enum_adt(table, cur_ty) {
+                                            return None;
+                                        }
+                                        step_fields.push((Some(variant), field));
+                                        cur_ty = ty;
+                                        idx += 2;
+                                    }
+                                    _ => return None,
                                 }
-                                step_fields.push(field);
-                                cur_ty = ty;
                             }
                             for f in step_fields.into_iter().rev() {
                                 fields_rev.push(f);
@@ -3686,16 +4369,34 @@ fn resolve_discr_place(
                             cur = src;
                         } else {
                             let mut cur_ty = func.values[src].ty;
-                            let mut step_fields: Vec<u32> = Vec::with_capacity(path.len());
-                            for proj in path {
-                                let Proj::Field { field, ty } = *proj else {
-                                    return None;
-                                };
-                                if !is_struct_or_tuple(table, cur_ty) {
-                                    return None;
+                            let mut step_fields: Vec<(Option<u32>, u32)> =
+                                Vec::with_capacity(path.len());
+                            let mut idx = 0usize;
+                            while idx < path.len() {
+                                match path[idx] {
+                                    Proj::Field { field, ty } => {
+                                        if !is_struct_or_tuple(table, cur_ty) {
+                                            return None;
+                                        }
+                                        step_fields.push((None, field));
+                                        cur_ty = ty;
+                                        idx += 1;
+                                    }
+                                    Proj::Downcast { variant } => {
+                                        let Some(Proj::Field { field, ty }) =
+                                            path.get(idx + 1).copied()
+                                        else {
+                                            return None;
+                                        };
+                                        if !is_enum_adt(table, cur_ty) {
+                                            return None;
+                                        }
+                                        step_fields.push((Some(variant), field));
+                                        cur_ty = ty;
+                                        idx += 2;
+                                    }
+                                    _ => return None,
                                 }
-                                step_fields.push(field);
-                                cur_ty = ty;
                             }
                             for f in step_fields.into_iter().rev() {
                                 fields_rev.push(f);
@@ -3710,10 +4411,10 @@ fn resolve_discr_place(
         } else {
             let Some((bid, oi)) = def_op[cur] else {
                 let val_ty = func.values[cur].ty;
-                if contains_interior_mutability(table, interns, val_ty) {
+                fields_rev.reverse();
+                if !path_has_no_unsafe_cell_wrapper(table, interns, val_ty, &fields_rev) {
                     return None;
                 }
-                fields_rev.reverse();
                 return Some(DiscrPlace {
                     root: DiscrRoot::Value(cur),
                     root_ty: val_ty,
@@ -3726,21 +4427,32 @@ fn resolve_discr_place(
                 }
                 OpKind::Field {
                     base: src,
-                    variant: None,
+                    variant,
                     field,
                 } => {
-                    if !is_struct_or_tuple(table, func.values[*src].ty) {
-                        return None;
+                    let src_ty = func.values[*src].ty;
+                    match variant {
+                        None => {
+                            if !is_struct_or_tuple(table, src_ty) {
+                                return None;
+                            }
+                            fields_rev.push((None, *field));
+                        }
+                        Some(v) => {
+                            if !is_enum_adt(table, src_ty) {
+                                return None;
+                            }
+                            fields_rev.push((Some(*v), *field));
+                        }
                     }
-                    fields_rev.push(*field);
                     cur = *src;
                 }
                 OpKind::CellLoad(cell) => {
                     let cell_ty = func.cells.get(*cell)?.ty;
-                    if contains_interior_mutability(table, interns, cell_ty) {
+                    fields_rev.reverse();
+                    if !path_has_no_unsafe_cell_wrapper(table, interns, cell_ty, &fields_rev) {
                         return None;
                     }
-                    fields_rev.reverse();
                     return Some(DiscrPlace {
                         root: DiscrRoot::Cell(*cell),
                         root_ty: cell_ty,
@@ -3753,10 +4465,10 @@ fn resolve_discr_place(
                 }
                 _ => {
                     let val_ty = func.values[cur].ty;
-                    if contains_interior_mutability(table, interns, val_ty) {
+                    fields_rev.reverse();
+                    if !path_has_no_unsafe_cell_wrapper(table, interns, val_ty, &fields_rev) {
                         return None;
                     }
-                    fields_rev.reverse();
                     return Some(DiscrPlace {
                         root: DiscrRoot::Value(cur),
                         root_ty: val_ty,
@@ -3774,25 +4486,44 @@ fn classify_proj_path(
     mut cur_ty: TypeId,
     mut depth: usize,
     sub_path: &[Proj],
-    fields: &[u32],
+    fields: &[(Option<u32>, u32)],
     tag_enum_repr: bool,
 ) -> DiscrAlias {
-    for (idx, proj) in sub_path.iter().enumerate() {
+    let mut idx = 0usize;
+    while idx < sub_path.len() {
         if depth < fields.len() {
-            let Proj::Field { field, ty } = *proj else {
-                return DiscrAlias::MayAliasOther;
-            };
-            if !is_struct_or_tuple(table, cur_ty) {
-                return DiscrAlias::MayAliasOther;
-            }
-            if field == fields[depth] {
-                depth += 1;
-                cur_ty = ty;
-            } else {
-                return DiscrAlias::SafeSubBorrow;
+            match (fields[depth], sub_path[idx]) {
+                ((None, expected_f), Proj::Field { field, ty }) => {
+                    if !is_struct_or_tuple(table, cur_ty) {
+                        return DiscrAlias::MayAliasOther;
+                    }
+                    if field == expected_f {
+                        depth += 1;
+                        cur_ty = ty;
+                        idx += 1;
+                    } else {
+                        return DiscrAlias::SafeSubBorrow;
+                    }
+                }
+                ((Some(expected_v), expected_f), Proj::Downcast { variant }) => {
+                    let Some(Proj::Field { field, ty }) = sub_path.get(idx + 1).copied() else {
+                        return DiscrAlias::MayAliasOther;
+                    };
+                    if !is_enum_adt(table, cur_ty) {
+                        return DiscrAlias::MayAliasOther;
+                    }
+                    if variant == expected_v && field == expected_f {
+                        depth += 1;
+                        cur_ty = ty;
+                        idx += 2;
+                    } else {
+                        return DiscrAlias::MayAliasOther;
+                    }
+                }
+                _ => return DiscrAlias::MayAliasOther,
             }
         } else {
-            if let Proj::Downcast { .. } = *proj {
+            if let Proj::Downcast { .. } = sub_path[idx] {
                 if tag_enum_repr && matches!(sub_path.get(idx + 1), Some(Proj::Field { .. })) {
                     return DiscrAlias::SafeSubBorrow;
                 }
@@ -3806,21 +4537,22 @@ fn classify_proj_path(
 fn field_ty_at_depth(
     table: &TypeTable,
     root_ty: TypeId,
-    fields: &[u32],
+    fields: &[(Option<u32>, u32)],
     depth: usize,
 ) -> Option<TypeId> {
     let mut ty = root_ty;
-    for &f in &fields[..depth] {
-        ty = table.field(ty, None, FieldIdx(f))?.ty;
+    for &(var_opt, f) in &fields[..depth] {
+        ty = table.field(ty, var_opt.map(VariantIdx), FieldIdx(f))?.ty;
     }
     Some(ty)
 }
 
-fn compute_discr_aliases(
+pub(super) fn compute_discr_aliases(
     func: &Func,
     table: &TypeTable,
     place: &DiscrPlace,
     tag_enum_repr: bool,
+    safe_payload_read_repr: bool,
 ) -> Option<IndexVec<ValueId, DiscrAlias>> {
     let mut alias: IndexVec<ValueId, DiscrAlias> =
         IndexVec::from_elem(DiscrAlias::Unrelated, func.values.len());
@@ -3842,24 +4574,49 @@ fn compute_discr_aliases(
                     OpKind::BorrowView {
                         root: Root::Cell(cell),
                         path,
-                        ..
+                        mutable,
                     } if place.root == DiscrRoot::Cell(*cell) => classify_proj_path(
                         table,
                         place.root_ty,
                         0,
                         path,
                         &place.fields,
-                        tag_enum_repr,
+                        tag_enum_repr || (safe_payload_read_repr && !*mutable),
                     ),
                     OpKind::BorrowView {
                         root: Root::Value(src),
                         path,
-                        ..
-                    } => match alias[*src] {
-                        DiscrAlias::Unrelated => DiscrAlias::Unrelated,
-                        DiscrAlias::SafeSubBorrow => DiscrAlias::SafeSubBorrow,
-                        DiscrAlias::RefAt(d) => {
-                            if matches!(path.first(), Some(Proj::Deref)) {
+                        mutable,
+                    } => {
+                        let safe_sub_borrow =
+                            tag_enum_repr || (safe_payload_read_repr && !*mutable);
+                        match alias[*src] {
+                            DiscrAlias::Unrelated => DiscrAlias::Unrelated,
+                            DiscrAlias::SafeSubBorrow => DiscrAlias::SafeSubBorrow,
+                            DiscrAlias::RefAt(d) => {
+                                if matches!(path.first(), Some(Proj::Deref)) {
+                                    if let Some(cur_ty) = field_ty_at_depth(
+                                        table,
+                                        place.root_ty,
+                                        &place.fields,
+                                        d as usize,
+                                    ) {
+                                        classify_proj_path(
+                                            table,
+                                            cur_ty,
+                                            d as usize,
+                                            &path[1..],
+                                            &place.fields,
+                                            safe_sub_borrow,
+                                        )
+                                    } else {
+                                        DiscrAlias::MayAliasOther
+                                    }
+                                } else {
+                                    DiscrAlias::MayAliasOther
+                                }
+                            }
+                            DiscrAlias::ValAt(d) => {
                                 if let Some(cur_ty) = field_ty_at_depth(
                                     table,
                                     place.root_ty,
@@ -3870,35 +4627,17 @@ fn compute_discr_aliases(
                                         table,
                                         cur_ty,
                                         d as usize,
-                                        &path[1..],
+                                        path,
                                         &place.fields,
-                                        tag_enum_repr,
+                                        safe_sub_borrow,
                                     )
                                 } else {
                                     DiscrAlias::MayAliasOther
                                 }
-                            } else {
-                                DiscrAlias::MayAliasOther
                             }
+                            DiscrAlias::MayAliasOther => DiscrAlias::MayAliasOther,
                         }
-                        DiscrAlias::ValAt(d) => {
-                            if let Some(cur_ty) =
-                                field_ty_at_depth(table, place.root_ty, &place.fields, d as usize)
-                            {
-                                classify_proj_path(
-                                    table,
-                                    cur_ty,
-                                    d as usize,
-                                    path,
-                                    &place.fields,
-                                    tag_enum_repr,
-                                )
-                            } else {
-                                DiscrAlias::MayAliasOther
-                            }
-                        }
-                        DiscrAlias::MayAliasOther => DiscrAlias::MayAliasOther,
-                    },
+                    }
                     OpKind::Deref(src) => match alias[*src] {
                         DiscrAlias::Unrelated => DiscrAlias::Unrelated,
                         DiscrAlias::SafeSubBorrow => DiscrAlias::SafeSubBorrow,
@@ -3916,19 +4655,37 @@ fn compute_discr_aliases(
                         DiscrAlias::SafeSubBorrow => DiscrAlias::SafeSubBorrow,
                         DiscrAlias::ValAt(d) => {
                             let depth = d as usize;
-                            if variant.is_none() && depth < place.fields.len() {
-                                if is_struct_or_tuple(table, func.values[*base].ty) {
-                                    if *field == place.fields[depth] {
-                                        u16::try_from(depth + 1)
-                                            .map_or(DiscrAlias::MayAliasOther, DiscrAlias::ValAt)
-                                    } else {
-                                        DiscrAlias::Unrelated
+                            if depth < place.fields.len() {
+                                let base_ty = func.values[*base].ty;
+                                match (place.fields[depth], *variant) {
+                                    ((None, expected_f), None)
+                                        if is_struct_or_tuple(table, base_ty) =>
+                                    {
+                                        if *field == expected_f {
+                                            u16::try_from(depth + 1).map_or(
+                                                DiscrAlias::MayAliasOther,
+                                                DiscrAlias::ValAt,
+                                            )
+                                        } else {
+                                            DiscrAlias::Unrelated
+                                        }
                                     }
-                                } else {
-                                    DiscrAlias::MayAliasOther
+                                    ((Some(expected_v), expected_f), Some(v))
+                                        if is_enum_adt(table, base_ty) =>
+                                    {
+                                        if v == expected_v && *field == expected_f {
+                                            u16::try_from(depth + 1).map_or(
+                                                DiscrAlias::MayAliasOther,
+                                                DiscrAlias::ValAt,
+                                            )
+                                        } else {
+                                            DiscrAlias::SafeSubBorrow
+                                        }
+                                    }
+                                    _ => DiscrAlias::MayAliasOther,
                                 }
                             } else if depth == place.fields.len()
-                                && tag_enum_repr
+                                && safe_payload_read_repr
                                 && variant.is_some()
                             {
                                 DiscrAlias::SafeSubBorrow
@@ -4027,7 +4784,7 @@ fn compute_discr_aliases(
     Some(alias)
 }
 
-fn op_may_clobber_discr(
+pub(super) fn op_may_clobber_discr(
     op: &Op,
     func: &Func,
     table: &TypeTable,
@@ -4053,7 +4810,8 @@ fn op_may_clobber_discr(
                 let disjoint_sibling = variant.is_none()
                     && depth < place.fields.len()
                     && is_struct_or_tuple(table, func.values[*base].ty)
-                    && *field != place.fields[depth];
+                    && place.fields[depth].0.is_none()
+                    && *field != place.fields[depth].1;
                 let inside_variant =
                     depth == place.fields.len() && tag_enum_repr && variant.is_some();
                 !(disjoint_sibling || inside_variant)
@@ -4084,7 +4842,7 @@ fn op_may_clobber_discr(
     }
 }
 
-fn find_discr_load_loc(
+pub(super) fn find_discr_load_loc(
     func: &Func,
     def_op: &IndexVec<ValueId, Option<(RBlockId, usize)>>,
     base: ValueId,
@@ -4094,11 +4852,7 @@ fn find_discr_load_loc(
         let (bid, oi) = def_op[cur]?;
         match &func.blocks[bid].plain_ops.get(oi)?.kind {
             OpKind::Copy(src) | OpKind::Move(src) => cur = *src,
-            OpKind::Field {
-                base: src,
-                variant: None,
-                ..
-            } => cur = *src,
+            OpKind::Field { base: src, .. } => cur = *src,
             OpKind::Deref(_) | OpKind::CellLoad(_) => return Some((bid, oi)),
             _ => return None,
         }
@@ -4116,6 +4870,7 @@ struct DomDiscrArmCtx<'a> {
     place_depth: u16,
     peeled_enum: TypeId,
     tag_enum_repr: bool,
+    safe_payload_read_repr: bool,
     sw_bb: RBlockId,
     outer_base: ValueId,
     outer_load_oi: usize,
@@ -4131,8 +4886,13 @@ fn try_fold_switch_arm_discriminants(
     rewrites: &mut BTreeMap<(RBlockId, usize), (u128, u8)>,
 ) {
     let doms = &ctx.cfg.doms;
-    let Some(alias) = compute_discr_aliases(ctx.func, ctx.table, ctx.place, ctx.tag_enum_repr)
-    else {
+    let Some(alias) = compute_discr_aliases(
+        ctx.func,
+        ctx.table,
+        ctx.place,
+        ctx.tag_enum_repr,
+        ctx.safe_payload_read_repr,
+    ) else {
         return;
     };
     let sw_block = &ctx.func.blocks[ctx.sw_bb];
@@ -4402,13 +5162,8 @@ pub(super) fn fold_dominating_discriminants(
 
         let peeled_enum = table.peeled(outer_base_ty);
         let enum_repr = table.enum_repr(peeled_enum);
-        let tag_enum_repr = matches!(
-            enum_repr,
-            Some(
-                EnumRepr::Wire(WireEnumRepr::Tag { .. })
-                    | EnumRepr::Specialized(SpecializedEnumRepr::IntTag { .. })
-            )
-        );
+        let tag_enum_repr = is_tag_enum_repr(table, peeled_enum);
+        let safe_payload_read_repr = is_safe_payload_read_enum_repr(table, peeled_enum);
         let enum_variants = match table.get(peeled_enum).map(|d| &d.kind) {
             Some(TypeKind::Adt {
                 kind: AdtKind::Enum { variants, .. },
@@ -4467,6 +5222,7 @@ pub(super) fn fold_dominating_discriminants(
             place_depth,
             peeled_enum,
             tag_enum_repr,
+            safe_payload_read_repr,
             sw_bb,
             outer_base,
             outer_load_oi,

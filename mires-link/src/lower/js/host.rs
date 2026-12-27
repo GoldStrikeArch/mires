@@ -174,26 +174,57 @@ fn host_intrinsic_of_op<'op>(
 }
 
 /// Whether `op` is a pure 1-arg JS-identity host transfer (`RawToJs`, `RawFromJs`, `OpaqueToJs`,
-/// `OpaqueFromJs`) with no `UnboxBoxMarker` representation rewrite and non-ZST operand/result.
+/// `OpaqueFromJs`, or non-converting `Erase` / `Read`) with no representation rewrite and non-ZST
+/// operand/result.
 fn pure_identity_host_transfer_src(cx: &JsCx<'_>, op: &Op) -> Option<ValueId> {
-    let (
+    let (intrinsic, [src]) = host_intrinsic_of_op(cx, op)? else {
+        return None;
+    };
+    let src_ty = cx.ty_of(*src).ok()?;
+    if cx.table.is_zst(src_ty) {
+        return None;
+    }
+    let res_ty = match op.result {
+        Some(r) => {
+            let t = cx.ty_of(r).ok()?;
+            if cx.table.is_zst(t) {
+                return None;
+            }
+            Some(t)
+        }
+        None => None,
+    };
+    match intrinsic {
         HostIntrinsic::RawToJs
         | HostIntrinsic::RawFromJs
         | HostIntrinsic::OpaqueToJs
-        | HostIntrinsic::OpaqueFromJs,
-        [src],
-    ) = host_intrinsic_of_op(cx, op)?
-    else {
-        return None;
-    };
-    if super::host_box::UnboxBoxMarker::from_op(op).is_some() {
-        return None;
+        | HostIntrinsic::OpaqueFromJs => {
+            (super::host_box::UnboxBoxMarker::from_op(op).is_none()).then_some(*src)
+        }
+        HostIntrinsic::Erase | HostIntrinsic::Read => {
+            if cx
+                .func
+                .values
+                .get(*src)
+                .is_some_and(|v| v.carrier == mires_jir_ssa::repr::Carrier::FmtKernel)
+                || option_param_info(cx, src_ty).is_some()
+                || crate::lower::bstr::reaches_str(cx.table, src_ty)
+            {
+                return None;
+            }
+            if intrinsic == HostIntrinsic::Read {
+                if let Some(rt) = res_ty {
+                    if crate::lower::bstr::reaches_str(cx.table, rt)
+                        || value::float_bits(cx.table, rt) == Some(32)
+                    {
+                        return None;
+                    }
+                }
+            }
+            Some(*src)
+        }
+        _ => None,
     }
-    let src_non_zst = cx.ty_of(*src).is_ok_and(|t| !cx.table.is_zst(t));
-    let res_non_zst = op
-        .result
-        .is_none_or(|r| cx.ty_of(r).is_ok_and(|t| !cx.table.is_zst(t)));
-    (src_non_zst && res_non_zst).then_some(*src)
 }
 
 /// Whether `entry` is proven non-reentrant with respect to `HostBox` (cannot invoke `box_mut`,
@@ -16320,5 +16351,312 @@ console.log("FAST_AST_MARKERS_OK");
             needs_observable_drop(&cx_no_nv, t_clos_nodrop),
             "3b neg: closure capturing Vec<u32> without native_vec_enabled MUST keep observable drop under General raw alloc"
         );
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "end-to-end JIR fixture testing Erase/Read identity hops in dead_temp_assign_target_for_obj_lit with positive and fail-closed negative cases"
+    )]
+    fn dead_temp_assign_forwards_through_erase_and_read_and_fails_closed() {
+        use std::num::NonZeroU64;
+
+        use mires_jir_ssa::repr::{BlockTarget, FuncBuilder, RCallee, RTerm};
+        use mires_object::index_vec::IndexVec;
+        use mires_object::jir::interns::{Interns, StrId};
+        use mires_object::jir::origin::CallerLocation;
+        use mires_object::jir::semantic::{
+            AbiSignature, CallSemantic, ConstTree, DefinitionId, HostPayload, ItemId, Signature,
+        };
+        use mires_object::jir::types::{
+            AdtKind, EnumBoundaryKind, EnumMeta, EnumTagLayout, FloatWidth, IntWidth, JsFacts,
+            JsShape, LayoutFacts, NominalAbi, PinnedBoundary, PointerForm, StructMeta,
+            TypeDescriptor, TypeKind, VariantDescriptor, WireEnumRepr,
+        };
+
+        let sized = |s: u64, a: u64| LayoutFacts::sized(s, NonZeroU64::new(a).unwrap());
+        let def = |h: u64| DefinitionId {
+            crate_id: 2,
+            local_hash: h,
+        };
+        let item = |h: u64| ItemId {
+            definition: def(h),
+            instantiation: 0,
+        };
+
+        let mut interns = Interns::default();
+        let t_u32 = TypeId(1);
+        let t_f32 = TypeId(2);
+        let t_zst = TypeId(3);
+        let t_str = TypeId(4);
+        let t_ref_str = TypeId(5);
+        let t_js = TypeId(6);
+        let t_opt_js = TypeId(7);
+
+        interns.intern_type(TypeDescriptor {
+            id: t_u32,
+            name: None,
+            kind: TypeKind::Integer {
+                signed: false,
+                width: IntWidth::W32,
+            },
+            layout: sized(4, 4),
+            js: JsFacts::plain(t_u32),
+        });
+        interns.intern_type(TypeDescriptor {
+            id: t_f32,
+            name: None,
+            kind: TypeKind::Float(FloatWidth::F32),
+            layout: sized(4, 4),
+            js: JsFacts::plain(t_f32),
+        });
+        interns.intern_type(TypeDescriptor {
+            id: t_zst,
+            name: None,
+            kind: TypeKind::Tuple(Vec::new()),
+            layout: LayoutFacts::zst(),
+            js: JsFacts::plain(t_zst),
+        });
+        interns.intern_type(TypeDescriptor {
+            id: t_str,
+            name: None,
+            kind: TypeKind::Str,
+            layout: LayoutFacts::unsized_layout(0, NonZeroU64::new(1).unwrap()),
+            js: JsFacts::plain(t_str),
+        });
+        interns.intern_type(TypeDescriptor {
+            id: t_ref_str,
+            name: None,
+            kind: TypeKind::Reference {
+                mutable: false,
+                pointee: t_str,
+            },
+            layout: sized(8, 4),
+            js: JsFacts {
+                shape: JsShape::Pointer(PointerForm::Str),
+                ..JsFacts::plain(t_ref_str)
+            },
+        });
+        let s_js = interns.intern_str("JsObject");
+        interns.intern_type(TypeDescriptor {
+            id: t_js,
+            name: Some(s_js),
+            kind: TypeKind::Adt {
+                def: def(1),
+                args: Vec::new(),
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::Host,
+                kind: AdtKind::Struct {
+                    name: s_js,
+                    fields: IndexVec::new(),
+                    meta: StructMeta::default(),
+                },
+            },
+            layout: sized(4, 4),
+            js: JsFacts::plain(t_js),
+        });
+        let s_opt = interns.intern_str("core::option::Option");
+        let s_none = interns.intern_str("None");
+        let s_some = interns.intern_str("Some");
+        let s_f0 = interns.intern_str("0");
+        interns.intern_type(TypeDescriptor {
+            id: t_opt_js,
+            name: Some(s_opt),
+            kind: TypeKind::Adt {
+                def: def(2),
+                args: vec![t_js],
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Enum {
+                    variants: IndexVec::from(vec![
+                        VariantDescriptor {
+                            name: s_none,
+                            logical_discr: 0,
+                            fields: IndexVec::new(),
+                        },
+                        VariantDescriptor {
+                            name: s_some,
+                            logical_discr: 1,
+                            fields: IndexVec::from(vec![
+                                mires_object::jir::types::FieldDescriptor {
+                                    key: mires_object::jir::types::FieldKey::Name(s_f0),
+                                    ty: t_js,
+                                    offset: 0,
+                                },
+                            ]),
+                        },
+                    ]),
+                    tag_layout: EnumTagLayout::None,
+                    result_ok_variant: None,
+                    tag_key: None,
+                    meta: EnumMeta {
+                        boundary_kind: EnumBoundaryKind::Option,
+                        ..EnumMeta::default()
+                    },
+                },
+            },
+            layout: sized(8, 4),
+            js: JsFacts {
+                shape: JsShape::Enum(WireEnumRepr::Tag { fieldless: false }),
+                ..JsFacts::plain(t_opt_js)
+            },
+        });
+
+        let s_obj = interns.intern_str(HostIntrinsic::ObjLit.section_name());
+        let s_pset = interns.intern_str(HostIntrinsic::PropSet.section_name());
+        let s_erase = interns.intern_str(HostIntrinsic::Erase.section_name());
+        let s_read = interns.intern_str(HostIntrinsic::Read.section_name());
+        let s_assign = interns.intern_str("ext$Object$assign");
+        let k_id = interns.intern_str("data-v");
+        let b_assign = interns.intern_bytes(b"3.c-.-.0,13.Object.assign");
+
+        let mk_marker = |h: u64, section: StrId, args: Vec<ValueId>| OpKind::Call {
+            callee: RCallee::Direct {
+                item: item(h),
+                link_name: section,
+            },
+            args,
+            semantic: CallSemantic::Host(HostPayload::Marker {
+                section,
+                def: def(h),
+                helpers: Vec::new(),
+            }),
+            track_caller: CallerLocation::None,
+        };
+
+        // Positive: `ObjLit -> Erase -> Read -> Erase -> PropSet -> Erase -> Read -> Erase -> Object.assign`
+        let mut b = FuncBuilder::new(
+            item(60),
+            Signature {
+                arguments: vec![t_u32],
+                result: t_js,
+                abi: AbiSignature {
+                    parameters: 1,
+                    ..AbiSignature::default()
+                },
+            },
+        );
+        let e = FuncBuilder::ENTRY;
+        let p_val = b.param(t_u32, NO_ORIGIN);
+        let bb1 = b.block();
+        let target_root = b.op(e, mk_marker(10, s_obj, Vec::new()), t_js, NO_ORIGIN);
+        let t_erased = b.op(
+            e,
+            mk_marker(11, s_erase, vec![target_root]),
+            t_js,
+            NO_ORIGIN,
+        );
+        let t_read = b.op(e, mk_marker(12, s_read, vec![t_erased]), t_js, NO_ORIGIN);
+        b.terminate(e, RTerm::Goto(BlockTarget::bare(bb1)));
+
+        let src_root = b.op(bb1, mk_marker(10, s_obj, Vec::new()), t_js, NO_ORIGIN);
+        let s_e1 = b.op(bb1, mk_marker(11, s_erase, vec![src_root]), t_js, NO_ORIGIN);
+        let s_r1 = b.op(bb1, mk_marker(12, s_read, vec![s_e1]), t_js, NO_ORIGIN);
+        let s_e2 = b.op(bb1, mk_marker(11, s_erase, vec![s_r1]), t_js, NO_ORIGIN);
+        let k = b.op(
+            bb1,
+            OpKind::Const(ConstTree::Str(k_id)),
+            t_ref_str,
+            NO_ORIGIN,
+        );
+        b.effect(bb1, mk_marker(13, s_pset, vec![s_e2, k, p_val]), NO_ORIGIN);
+        let s_e3 = b.op(bb1, mk_marker(11, s_erase, vec![s_r1]), t_js, NO_ORIGIN);
+        let s_r2 = b.op(bb1, mk_marker(12, s_read, vec![s_e3]), t_js, NO_ORIGIN);
+        let s_e4 = b.op(bb1, mk_marker(11, s_erase, vec![s_r2]), t_js, NO_ORIGIN);
+        let t_e2 = b.op(bb1, mk_marker(11, s_erase, vec![t_read]), t_js, NO_ORIGIN);
+        let assigned = b.op(
+            bb1,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: item(14),
+                    link_name: s_assign,
+                },
+                args: vec![t_e2, s_e4],
+                semantic: CallSemantic::Host(HostPayload::Extern(b_assign)),
+                track_caller: CallerLocation::None,
+            },
+            t_js,
+            NO_ORIGIN,
+        );
+        b.terminate(bb1, RTerm::Return(Some(assigned)));
+        let func = b.finish();
+
+        let mut plan = Plan::default();
+        plan.inline.insert(target_root);
+        plan.inline.insert(t_erased);
+        plan.names.insert(t_read, "dst".to_owned());
+        let opts = Opts::default().with_optimized();
+        let summary = empty_summary();
+        let plans = crate::lower::WholeProgramPlans::default();
+        let cx = JsCx::for_test(
+            &func,
+            &plan,
+            &interns.types,
+            &interns,
+            &opts,
+            &summary,
+            crate::lower::js::TestLowerConfig {
+                plans: &plans,
+                ..crate::lower::js::TestLowerConfig::default()
+            },
+        );
+        assert_eq!(
+            dead_temp_assign_target_for_obj_lit(&cx, src_root),
+            Some(t_read),
+            "ObjLit forwarded through non-converting Erase/Read chains must resolve to bound target"
+        );
+
+        // Fail-closed negatives for pure_identity_host_transfer_src:
+        // f32 Read (fround), &str Erase/Read, Option<JsObject> Erase, ZST Erase.
+        let mut bn = FuncBuilder::new(
+            item(61),
+            Signature {
+                arguments: vec![t_js, t_ref_str, t_opt_js, t_zst],
+                result: t_js,
+                abi: AbiSignature {
+                    parameters: 4,
+                    ..AbiSignature::default()
+                },
+            },
+        );
+        let ne = FuncBuilder::ENTRY;
+        let p_js = bn.param(t_js, NO_ORIGIN);
+        let p_str = bn.param(t_ref_str, NO_ORIGIN);
+        let p_opt = bn.param(t_opt_js, NO_ORIGIN);
+        let p_zst = bn.param(t_zst, NO_ORIGIN);
+        let v_f32_read = bn.op(ne, mk_marker(12, s_read, vec![p_js]), t_f32, NO_ORIGIN);
+        let v_str_erase = bn.op(ne, mk_marker(11, s_erase, vec![p_str]), t_js, NO_ORIGIN);
+        let v_str_read = bn.op(ne, mk_marker(12, s_read, vec![p_js]), t_ref_str, NO_ORIGIN);
+        let v_opt_erase = bn.op(ne, mk_marker(11, s_erase, vec![p_opt]), t_js, NO_ORIGIN);
+        let v_zst_erase = bn.op(ne, mk_marker(11, s_erase, vec![p_zst]), t_js, NO_ORIGIN);
+        bn.terminate(ne, RTerm::Return(Some(p_js)));
+        let func_neg = bn.finish();
+        let plan_neg = Plan::default();
+        let cx_neg = JsCx::for_test(
+            &func_neg,
+            &plan_neg,
+            &interns.types,
+            &interns,
+            &opts,
+            &summary,
+            crate::lower::js::TestLowerConfig {
+                plans: &plans,
+                ..crate::lower::js::TestLowerConfig::default()
+            },
+        );
+        for (label, vid) in [
+            ("f32 Read (Math.fround)", v_f32_read),
+            ("&str Erase (string conversion)", v_str_erase),
+            ("&str Read (string conversion)", v_str_read),
+            ("Option<T> Erase (Some/None unwrap)", v_opt_erase),
+            ("ZST Erase", v_zst_erase),
+        ] {
+            let op = cx_neg.def_of(vid).expect("op present");
+            assert_eq!(
+                pure_identity_host_transfer_src(&cx_neg, op),
+                None,
+                "pure_identity_host_transfer_src MUST fail closed on {label}"
+            );
+        }
     }
 }

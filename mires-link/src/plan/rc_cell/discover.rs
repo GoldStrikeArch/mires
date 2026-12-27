@@ -4,14 +4,16 @@
 use std::borrow::Borrow;
 use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 
-use mires_jir_ssa::repr::{Func, OpKind, PreAbi, RBlockId, RCallee, RTerm, ValueId, VerifiedFunc};
+use mires_jir_ssa::repr::{
+    CellId, Func, OpKind, PreAbi, Proj, RBlockId, RCallee, RTerm, Root, ValueId, VerifiedFunc,
+};
 use mires_marker_abi::host::{HostIntrinsic, MapIntrinsic};
 use mires_object::item::{AllocShimBody, SynthesizedItem};
 use mires_object::jir::interns::Interns;
 use mires_object::jir::origin::CallerLocation;
 use mires_object::jir::semantic::{
-    Body, BodySemantic, CastKind, ConstTree, DefinitionId, DropGlue, HostPayload, Signature,
-    StandardOperation, VtableMethod,
+    Body, BodySemantic, CallSemantic, CastKind, ConstTree, DefinitionId, DropGlue, HostPayload,
+    Signature, StandardOperation, VtableMethod,
 };
 use mires_object::jir::types::{
     AdtKind, AllocatorIdentity, BoundaryKind, EnumRepr, FieldKey, IntRepr, IntWidth,
@@ -78,6 +80,32 @@ fn payload_facts(table: &TypeTable, payload_ty: TypeId) -> Option<(bool, bool, b
 pub(super) struct LocalNoopDropDyn {
     pub(super) principals: BTreeSet<DefinitionId>,
     pub(super) tys: BTreeSet<TypeId>,
+}
+
+/// Closed-world per-`Rc`/`Arc` refcount-observation facts computed over `live` during `rc_cell`
+/// discovery. Defaults to fail-closed (`all: true`) so unit tests that invoke
+/// `payload_is_drop_free` directly without whole-program discovery stay conservative and defer to
+/// `HeapPlan::native_rc_plan()`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(super) struct LocalCountObservedRc {
+    pub(super) all: bool,
+    pub(super) handles: BTreeSet<TypeId>,
+}
+
+impl Default for LocalCountObservedRc {
+    fn default() -> Self {
+        Self {
+            all: true,
+            handles: BTreeSet::new(),
+        }
+    }
+}
+
+impl LocalCountObservedRc {
+    #[inline]
+    pub(super) fn is_observed(&self, ty: TypeId) -> bool {
+        self.all || self.handles.contains(&ty)
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -147,6 +175,7 @@ impl LocalNoopDropDynGraph {
         committed_native_types: &BTreeSet<TypeId>,
         default_allocator: bool,
         heap: &crate::analysis::heap::HeapPlan,
+        local_count_observed_rc: &LocalCountObservedRc,
     ) -> LocalNoopDropDyn {
         if !default_allocator || self.fail_closed_all || self.vtables.is_empty() {
             return LocalNoopDropDyn::default();
@@ -241,6 +270,7 @@ impl LocalNoopDropDynGraph {
                         default_allocator,
                         heap,
                         &cur,
+                        local_count_observed_rc,
                     );
                 if needs_drop {
                     let Some(def) = vt.trait_ref else {
@@ -1559,6 +1589,8 @@ pub(super) struct Discovery {
     /// Current iteration's closed-world `rc_cell`-local drop-free `dyn Trait` principals and
     /// monomorphized `dyn_ty`s supplementing `HeapPlan::is_noop_drop_dyn_ty`.
     pub(super) local_noop_drop_dyn: LocalNoopDropDyn,
+    /// Closed-world per-`Rc`/`Arc` refcount-observation facts computed once during discovery.
+    pub(super) local_count_observed_rc: LocalCountObservedRc,
 }
 
 #[derive(Clone, Copy)]
@@ -2355,6 +2387,7 @@ struct DiscoveryBuilder<'a, F> {
     authenticated_any_principals: BTreeSet<DefinitionId>,
     local_noop_drop_dyn_graph: LocalNoopDropDynGraph,
     local_noop_drop_dyn: LocalNoopDropDyn,
+    local_count_observed_rc: LocalCountObservedRc,
     existing_bodies: &'a BTreeMap<JsName, NativeBody>,
     existing_ssa_bodies: &'a BTreeMap<JsName, VerifiedFunc<PreAbi>>,
     rc_candidates: BTreeMap<TypeId, RcCandidate>,
@@ -2403,6 +2436,17 @@ impl<'a, F: Borrow<Func>> DiscoveryBuilder<'a, F> {
             &authenticated_any_principals,
         );
         let local_noop_drop_dyn = LocalNoopDropDyn::default();
+        let local_count_observed_rc = build_local_count_observed_rc(
+            table,
+            funcs,
+            live,
+            cx,
+            default_allocator,
+            &std_crate_ids,
+            existing_bodies,
+            existing_ssa_bodies,
+            &authenticated_any_principals,
+        );
         Self {
             table,
             funcs,
@@ -2413,6 +2457,7 @@ impl<'a, F: Borrow<Func>> DiscoveryBuilder<'a, F> {
             authenticated_any_principals,
             local_noop_drop_dyn_graph,
             local_noop_drop_dyn,
+            local_count_observed_rc,
             existing_bodies,
             existing_ssa_bodies,
             rc_candidates: BTreeMap::new(),
@@ -3800,6 +3845,22 @@ impl<'a, F: Borrow<Func>> DiscoveryBuilder<'a, F> {
             }
         }
 
+        // Defense in depth: any `Rc`/`Arc` candidate carrying a counted-only op (`StrongCount`,
+        // `GetMut`, `MakeMut`, `TryUnwrap`) is definitively count-observed.
+        if !self.local_count_observed_rc.all {
+            for info in self.supported_rc_items.values() {
+                if matches!(
+                    info.op,
+                    RcOpKind::StrongCount
+                        | RcOpKind::GetMut
+                        | RcOpKind::MakeMut
+                        | RcOpKind::TryUnwrap
+                ) {
+                    self.local_count_observed_rc.handles.insert(info.rc_ty);
+                }
+            }
+        }
+
         Discovery {
             rc_candidates: self.rc_candidates,
             cell_candidates: self.cell_candidates,
@@ -3818,6 +3879,7 @@ impl<'a, F: Borrow<Func>> DiscoveryBuilder<'a, F> {
             authenticated_any_principals: self.authenticated_any_principals,
             local_noop_drop_dyn_graph: self.local_noop_drop_dyn_graph,
             local_noop_drop_dyn: self.local_noop_drop_dyn,
+            local_count_observed_rc: self.local_count_observed_rc,
         }
     }
 }
@@ -3850,12 +3912,50 @@ pub(super) fn discover_candidates<F: Borrow<Func>>(
 /// Pushes child element types of a known stdlib container carrying `has_own_drop()` onto `stack`,
 /// returning `false` (fail closed) if the container is unsupported or its backing allocator/mode
 /// makes dropping it observable.
+fn rc_drop_is_count_unobserved(
+    table: &TypeTable,
+    ty: TypeId,
+    desc: &mires_object::jir::types::TypeDescriptor,
+    heap: &crate::analysis::heap::HeapPlan,
+    local_count_observed_rc: &LocalCountObservedRc,
+) -> bool {
+    if desc.allocator() != AllocatorIdentity::Global
+        || desc.abi() != NominalAbi::Rust
+        || desc.boundary() != PinnedBoundary::None
+        || desc.boundary_kind() != BoundaryKind::None
+    {
+        return false;
+    }
+    let is_dyn_pointee = matches!(&desc.kind, TypeKind::Adt { args, .. } if args.first().is_some_and(|&pt| {
+        matches!(
+            table.get(table.peeled(pt)).map(|d| &d.kind),
+            Some(TypeKind::Dynamic { .. })
+        )
+    }));
+    match heap.native_rc_plan() {
+        Some(plan) if !plan.count_observed_handles.is_all() => {
+            if !plan.is_count_observed(ty) {
+                heap.is_native_rc_ty(table, ty) || !local_count_observed_rc.is_observed(ty)
+            } else {
+                // `close_native_rc_plan_from_entries` conservatively inserts every `Rc<dyn Trait>`
+                // into `raw_map_handles` (and thus `count_observed_handles`) whenever any
+                // unrelated concrete `Rc` uses `from_raw`. When `local_count_observed_rc` proves
+                // this specific `Rc<dyn Trait>` has zero count/raw-map observations and never
+                // crosses external boundaries, it is still provably count-unobserved.
+                is_dyn_pointee && plan.needs_raw_map(ty) && !local_count_observed_rc.is_observed(ty)
+            }
+        }
+        _ => !local_count_observed_rc.is_observed(ty),
+    }
+}
+
 fn push_own_drop_container_children(
     table: &TypeTable,
     ty: TypeId,
     desc: &mires_object::jir::types::TypeDescriptor,
     is_committed_native: bool,
     heap: &crate::analysis::heap::HeapPlan,
+    local_count_observed_rc: &LocalCountObservedRc,
     stack: &mut Vec<TypeId>,
 ) -> bool {
     let TypeKind::Adt { args, .. } = &desc.kind else {
@@ -3890,10 +3990,7 @@ fn push_own_drop_container_children(
             })
         }
         RepresentationCandidate::Rc | RepresentationCandidate::Arc
-            if heap.is_native_rc_ty(table, ty)
-                && heap
-                    .native_rc_plan()
-                    .is_some_and(|plan| !plan.is_count_observed(ty)) =>
+            if rc_drop_is_count_unobserved(table, ty, desc, heap, local_count_observed_rc) =>
         {
             args.first().is_some_and(|&elem| {
                 stack.push(elem);
@@ -3991,9 +4088,14 @@ pub(super) fn payload_is_drop_free(
         default_allocator,
         heap,
         &LocalNoopDropDyn::default(),
+        &LocalCountObservedRc::default(),
     )
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "coinductive payload drop-freeness check threads active rcfree, native types, dyn noop-drop, and refcount-observation facts"
+)]
 pub(super) fn payload_is_drop_free_with_dyn(
     table: &TypeTable,
     raw_ty: TypeId,
@@ -4002,6 +4104,7 @@ pub(super) fn payload_is_drop_free_with_dyn(
     default_allocator: bool,
     heap: &crate::analysis::heap::HeapPlan,
     local_noop_dyn: &LocalNoopDropDyn,
+    local_count_observed_rc: &LocalCountObservedRc,
 ) -> bool {
     if !default_allocator {
         return false;
@@ -4103,6 +4206,7 @@ pub(super) fn payload_is_drop_free_with_dyn(
                 desc,
                 is_committed_native,
                 heap,
+                local_count_observed_rc,
                 &mut stack,
             ) {
                 continue;
@@ -5309,6 +5413,1726 @@ fn build_local_noop_drop_dyn_graph<F: Borrow<Func>>(
     }
 
     graph
+}
+
+fn is_rc_count_observing_std_op(op: StandardOperation) -> bool {
+    crate::analysis::heap::native_rc::std_op_observes_rc_count(op)
+        || crate::analysis::heap::native_rc::std_op_needs_rc_raw_map(op)
+        || op == StandardOperation::NativeRcIntoRaw
+}
+
+fn is_non_count_rc_hook_op(op: StandardOperation) -> bool {
+    matches!(
+        op,
+        StandardOperation::NativeRcNew
+            | StandardOperation::NativeRcClone
+            | StandardOperation::NativeRcDeref
+            | StandardOperation::NativeRcDrop
+            | StandardOperation::NativeRcFromVec
+            | StandardOperation::NativeRcFromSliceCopy
+            | StandardOperation::NativeRcFromStr
+            | StandardOperation::NativeRcFromString
+            | StandardOperation::NativeRcAsPtr
+            | StandardOperation::NativeRcDowncastUnchecked
+            | StandardOperation::RcNew
+            | StandardOperation::RcClone
+            | StandardOperation::RcDeref
+            | StandardOperation::RcDrop
+            | StandardOperation::RcFromVec
+            | StandardOperation::RcFromSliceCopy
+            | StandardOperation::RcFromBox
+            | StandardOperation::RcFromStr
+            | StandardOperation::RcFromString
+            | StandardOperation::RcPtrEq
+            | StandardOperation::RcSameAlloc
+            | StandardOperation::RcAllocSlice
+            | StandardOperation::ArcAllocSlice
+    )
+}
+
+fn collect_exported_rc_or_inner_mentioned(
+    types: &TypeTable,
+    root_ty: TypeId,
+    std_crate_ids: &BTreeSet<u64>,
+    out_handles: &mut BTreeSet<TypeId>,
+    out_inners: &mut BTreeSet<TypeId>,
+) {
+    let mut seen: BTreeSet<TypeId> = BTreeSet::new();
+    let mut stack: Vec<TypeId> = vec![root_ty];
+    while let Some(ty) = stack.pop() {
+        if !seen.insert(ty) {
+            continue;
+        }
+        let Some(desc) = types.get(ty) else {
+            continue;
+        };
+        if matches!(
+            desc.boundary_kind(),
+            BoundaryKind::HostBox | BoundaryKind::Opaque
+        ) {
+            continue;
+        }
+        if crate::analysis::heap::native_rc::global_rc_or_weak_pointee_and_inner(
+            types,
+            ty,
+            std_crate_ids,
+        )
+        .is_some()
+        {
+            out_handles.insert(ty);
+        }
+        let peeled = types.peeled(ty);
+        if crate::analysis::heap::native_rc::is_rc_or_arc_inner_ty(types, peeled, std_crate_ids) {
+            out_inners.insert(peeled);
+        }
+        if let Some(inner) = desc.js.transparent {
+            stack.push(inner.ty);
+        }
+        match &desc.kind {
+            TypeKind::Reference { pointee, .. }
+            | TypeKind::RawPointer { pointee, .. }
+            | TypeKind::Slice(pointee)
+            | TypeKind::Array {
+                element: pointee, ..
+            }
+            | TypeKind::Pattern(pointee) => stack.push(*pointee),
+            TypeKind::Tuple(elems)
+            | TypeKind::Closure { upvars: elems, .. }
+            | TypeKind::CoroutineClosure { upvars: elems, .. } => {
+                stack.extend(elems.iter().copied());
+            }
+            TypeKind::Adt { args, kind, .. } => {
+                stack.extend(args.iter().copied());
+                match kind {
+                    AdtKind::Struct { fields, .. } | AdtKind::Union { fields, .. } => {
+                        for f in fields {
+                            stack.push(f.ty);
+                        }
+                    }
+                    AdtKind::Enum { variants, .. } => {
+                        for v in variants {
+                            for f in &v.fields {
+                                stack.push(f.ty);
+                            }
+                        }
+                    }
+                    AdtKind::Opaque => {}
+                }
+            }
+            TypeKind::Coroutine(coro) => {
+                stack.extend(coro.upvars.iter().copied());
+                stack.extend(coro.saved_locals.iter().map(|l| l.ty));
+            }
+            TypeKind::Bool
+            | TypeKind::Char
+            | TypeKind::Integer { .. }
+            | TypeKind::Float(_)
+            | TypeKind::Str
+            | TypeKind::Never
+            | TypeKind::Opaque
+            | TypeKind::FnDef { .. }
+            | TypeKind::FnPtr { .. }
+            | TypeKind::Dynamic { .. }
+            | TypeKind::Foreign(_) => {}
+        }
+    }
+}
+
+fn unwrap_maybe_uninit_discover(types: &TypeTable, mut ty: TypeId) -> TypeId {
+    for _ in 0..8 {
+        let Some(desc) = types.get(ty) else {
+            break;
+        };
+        if let Some(tf) = desc.js.transparent {
+            if tf.ty == ty {
+                break;
+            }
+            ty = tf.ty;
+            continue;
+        }
+        if let TypeKind::Adt {
+            kind: AdtKind::Union { fields, .. },
+            ..
+        } = &desc.kind
+        {
+            let mut non_zst = fields.iter().filter(|f| !types.is_zst(f.ty));
+            if let Some(first) = non_zst.next() {
+                if non_zst.next().is_none() && first.ty != ty {
+                    ty = first.ty;
+                    continue;
+                }
+            }
+        }
+        let peeled = types.peeled(ty);
+        if peeled == ty {
+            break;
+        }
+        ty = peeled;
+    }
+    ty
+}
+
+fn unwrap_seq_and_maybe_uninit_discover(types: &TypeTable, mut ty: TypeId) -> TypeId {
+    for _ in 0..4 {
+        let unwrapped = unwrap_maybe_uninit_discover(types, ty);
+        match types.get(unwrapped).map(|d| &d.kind) {
+            Some(TypeKind::Slice(e) | TypeKind::Array { element: e, .. }) => ty = *e,
+            _ => return unwrapped,
+        }
+    }
+    unwrap_maybe_uninit_discover(types, ty)
+}
+
+fn is_same_pointee_discover(types: &TypeTable, fpt: TypeId, tpt: TypeId) -> bool {
+    let ea = unwrap_seq_and_maybe_uninit_discover(types, fpt);
+    let eb = unwrap_seq_and_maybe_uninit_discover(types, tpt);
+    types.peeled(ea) == types.peeled(eb)
+}
+
+fn is_identity_or_maybe_uninit_transmute_discover(
+    types: &TypeTable,
+    from: TypeId,
+    to: TypeId,
+) -> bool {
+    let uf = unwrap_maybe_uninit_discover(types, from);
+    let ut = unwrap_maybe_uninit_discover(types, to);
+    let elem_eq = |a: TypeId, b: TypeId| -> bool {
+        let ua = unwrap_maybe_uninit_discover(types, a);
+        let ub = unwrap_maybe_uninit_discover(types, b);
+        if ua == ub
+            && !matches!(
+                types.get(ua).map(|d| &d.kind),
+                Some(TypeKind::Adt {
+                    kind: AdtKind::Union { .. },
+                    ..
+                })
+            )
+        {
+            return true;
+        }
+        match (
+            types.get(types.peeled(ua)).map(|d| &d.kind),
+            types.get(types.peeled(ub)).map(|d| &d.kind),
+        ) {
+            (
+                Some(
+                    TypeKind::Reference { pointee: pa, .. }
+                    | TypeKind::RawPointer { pointee: pa, .. },
+                ),
+                Some(
+                    TypeKind::Reference { pointee: pb, .. }
+                    | TypeKind::RawPointer { pointee: pb, .. },
+                ),
+            ) => is_same_pointee_discover(types, *pa, *pb),
+            _ => false,
+        }
+    };
+    if elem_eq(uf, ut) {
+        return true;
+    }
+    match (
+        types.get(uf).map(|d| &d.kind),
+        types.get(ut).map(|d| &d.kind),
+    ) {
+        (
+            Some(TypeKind::Array {
+                element: fa,
+                length: fl,
+            }),
+            Some(TypeKind::Array {
+                element: ta,
+                length: tl,
+            }),
+        ) if fl == tl => elem_eq(*fa, *ta),
+        (
+            Some(TypeKind::Array {
+                element: fa,
+                length: 1,
+            }),
+            _,
+        ) => elem_eq(*fa, ut),
+        (
+            _,
+            Some(TypeKind::Array {
+                element: ta,
+                length: 1,
+            }),
+        ) => elem_eq(uf, *ta),
+        _ => false,
+    }
+}
+
+fn is_alloc_backing_discover(item: &LinkItem, interns: &Interns) -> bool {
+    if matches!(
+        item.jir.semantic(),
+        Some(BodySemantic::Standard(
+            StandardOperation::BoxNew
+                | StandardOperation::TypedAlloc
+                | StandardOperation::TypedRealloc
+                | StandardOperation::TypedDealloc
+        ))
+    ) {
+        return true;
+    }
+    let (_, path) = crate::lower::semantic_ops::item_origin_info(item, interns);
+    if path.contains("zeroed") {
+        return false;
+    }
+    path.starts_with("alloc::raw_vec::")
+        || path.starts_with("alloc::alloc::")
+        || path.starts_with("std::raw_vec::")
+        || path.starts_with("std::alloc::")
+        || path.contains(" as alloc::alloc::ManagedAlloc")
+        || path.contains(" as std::alloc::ManagedAlloc")
+}
+
+fn classify_rc_count_call_target(
+    func: &Func,
+    types: &TypeTable,
+    op_result: Option<ValueId>,
+    std_op: StandardOperation,
+    args: &[ValueId],
+) -> Option<crate::analysis::heap::NativeRcHookTarget> {
+    if std_op.is_native_rc_or_weak() {
+        return crate::analysis::heap::native_rc::classify_native_rc_call_target(
+            func, types, op_result, std_op, args,
+        );
+    }
+    let arg0_ty = args.first().and_then(|&v| func.ty(v))?;
+    if matches!(
+        std_op,
+        StandardOperation::RcStrongCount
+            | StandardOperation::RcGetMut
+            | StandardOperation::RcMakeMut
+    ) {
+        Some(crate::analysis::heap::NativeRcHookTarget::Handle(
+            deref_unpeeled(types, arg0_ty),
+        ))
+    } else if std_op == StandardOperation::RcTryUnwrap {
+        Some(crate::analysis::heap::NativeRcHookTarget::Handle(arg0_ty))
+    } else {
+        None
+    }
+}
+
+fn classify_rc_count_item_target(
+    item: Option<&LinkItem>,
+) -> Option<(StandardOperation, crate::analysis::heap::NativeRcHookTarget)> {
+    let item = item?;
+    if let Some(res) = crate::analysis::heap::native_rc::classify_native_rc_hook_item(Some(item)) {
+        return Some(res);
+    }
+    let Some(BodySemantic::Standard(op)) = item.jir.semantic() else {
+        return None;
+    };
+    if !is_rc_count_observing_std_op(op) {
+        return None;
+    }
+    let sig = item.jir.fn_signature()?;
+    let interns = item.jir.interns()?;
+    let arg0_ty = sig.arguments.first().copied()?;
+    let target = if matches!(
+        op,
+        StandardOperation::RcStrongCount
+            | StandardOperation::RcGetMut
+            | StandardOperation::RcMakeMut
+    ) {
+        crate::analysis::heap::NativeRcHookTarget::Handle(deref_unpeeled(&interns.types, arg0_ty))
+    } else if op == StandardOperation::RcTryUnwrap {
+        crate::analysis::heap::NativeRcHookTarget::Handle(arg0_ty)
+    } else {
+        return None;
+    };
+    Some((op, target))
+}
+
+fn collect_rc_or_inner_mentioned(
+    types: &TypeTable,
+    root_ty: TypeId,
+    std_crate_ids: &BTreeSet<u64>,
+    out_handles: &mut BTreeSet<TypeId>,
+    out_inners: &mut BTreeSet<TypeId>,
+) {
+    let mut seen: BTreeSet<TypeId> = BTreeSet::new();
+    let mut stack: Vec<TypeId> = vec![root_ty];
+    while let Some(ty) = stack.pop() {
+        if !seen.insert(ty) {
+            continue;
+        }
+        if crate::analysis::heap::native_rc::global_rc_or_weak_pointee_and_inner(
+            types,
+            ty,
+            std_crate_ids,
+        )
+        .is_some()
+        {
+            out_handles.insert(ty);
+        }
+        let peeled = types.peeled(ty);
+        if crate::analysis::heap::native_rc::is_rc_or_arc_inner_ty(types, peeled, std_crate_ids) {
+            out_inners.insert(peeled);
+        }
+        let Some(desc) = types.get(ty) else {
+            continue;
+        };
+        if let Some(inner) = desc.js.transparent {
+            stack.push(inner.ty);
+        }
+        match &desc.kind {
+            TypeKind::Reference { pointee, .. }
+            | TypeKind::RawPointer { pointee, .. }
+            | TypeKind::Slice(pointee)
+            | TypeKind::Array {
+                element: pointee, ..
+            }
+            | TypeKind::Pattern(pointee) => stack.push(*pointee),
+            TypeKind::Tuple(elems) | TypeKind::Closure { upvars: elems, .. } => {
+                stack.extend(elems.iter().copied());
+            }
+            TypeKind::Adt { args, kind, .. } => {
+                stack.extend(args.iter().copied());
+                match kind {
+                    AdtKind::Struct { fields, .. } | AdtKind::Union { fields, .. } => {
+                        for f in fields {
+                            stack.push(f.ty);
+                        }
+                    }
+                    AdtKind::Enum { variants, .. } => {
+                        for v in variants {
+                            for f in &v.fields {
+                                stack.push(f.ty);
+                            }
+                        }
+                    }
+                    AdtKind::Opaque => {}
+                }
+            }
+            TypeKind::Bool
+            | TypeKind::Char
+            | TypeKind::Integer { .. }
+            | TypeKind::Float(_)
+            | TypeKind::Str
+            | TypeKind::Never
+            | TypeKind::Opaque
+            | TypeKind::FnDef { .. }
+            | TypeKind::FnPtr { .. }
+            | TypeKind::Dynamic { .. }
+            | TypeKind::Coroutine(_)
+            | TypeKind::CoroutineClosure { .. }
+            | TypeKind::Foreign(_) => {}
+        }
+    }
+}
+
+fn step_proj_ty_discover(types: &TypeTable, cur: TypeId, proj: &Proj) -> Option<TypeId> {
+    let peeled = types.peeled(cur);
+    let desc = types.get(peeled)?;
+    match proj {
+        Proj::Deref => {
+            if let TypeKind::Reference { pointee, .. } | TypeKind::RawPointer { pointee, .. } =
+                desc.kind
+            {
+                Some(pointee)
+            } else {
+                None
+            }
+        }
+        Proj::Field { ty, .. } => Some(*ty),
+        Proj::Index(_) | Proj::ConstantIndex { .. } => {
+            if let TypeKind::Array { element, .. } | TypeKind::Slice(element) = desc.kind {
+                Some(element)
+            } else {
+                None
+            }
+        }
+        Proj::Subslice { .. } | Proj::Downcast { .. } => Some(cur),
+    }
+}
+
+/// Recognizes a pure ephemeral `Rc::ptr_eq` / `Arc::ptr_eq` wrapper on unsized `T` (such as
+/// `<T as RcPtrEqGlobal>::rc_ptr_eq_global` under both `panic = "abort"` and `panic = "unwind"`,
+/// including multi-block `Invoke` + cleanup blocks): takes two `&Rc<T, Global>` / `&Arc<T, Global>`
+/// args, returns `bool`, and ONLY downgrades those args into local `Weak<T, Global>`s solely for
+/// `NativeWeakPtrEq` before dropping them without escaping or calling `upgrade`/`strong_count`/
+/// `weak_count`.
+fn is_pure_ephemeral_dyn_rc_ptr_eq_fn(
+    func: &Func,
+    interns: &Interns,
+    std_crate_ids: &BTreeSet<u64>,
+) -> bool {
+    let types = &interns.types;
+    if func.sig.arguments.len() != 2
+        || types
+            .get(types.peeled(func.sig.result))
+            .is_none_or(|d| d.kind != TypeKind::Bool)
+    {
+        return false;
+    }
+    let Some(rc_ty) = (match (
+        types
+            .get(types.peeled(func.sig.arguments[0]))
+            .map(|d| &d.kind),
+        types
+            .get(types.peeled(func.sig.arguments[1]))
+            .map(|d| &d.kind),
+    ) {
+        (
+            Some(TypeKind::Reference {
+                pointee: p0,
+                mutable: false,
+            }),
+            Some(TypeKind::Reference {
+                pointee: p1,
+                mutable: false,
+            }),
+        ) if p0 == p1 => Some(*p0),
+        _ => None,
+    }) else {
+        return false;
+    };
+    let Some(rc_parts) = crate::analysis::heap::native_rc::global_rc_or_arc_parts(types, rc_ty)
+    else {
+        return false;
+    };
+    let is_matching_weak = |ty: TypeId| -> bool {
+        crate::analysis::heap::native_rc::global_weak_parts(types, ty).is_some_and(|w| {
+            (std_crate_ids.is_empty() || std_crate_ids.contains(&w.crate_id))
+                && (w.pointee_ty == rc_parts.pointee_ty
+                    || types.peeled(w.pointee_ty) == types.peeled(rc_parts.pointee_ty))
+        })
+    };
+    let is_matching_weak_ref = |ty: TypeId| -> bool {
+        matches!(
+            types.get(types.peeled(ty)).map(|d| &d.kind),
+            Some(TypeKind::Reference { pointee, .. }) if is_matching_weak(*pointee)
+        )
+    };
+    let is_matching_rc_ref = |ty: TypeId| -> bool {
+        matches!(
+            types.get(types.peeled(ty)).map(|d| &d.kind),
+            Some(TypeKind::Reference {
+                pointee,
+                mutable: false,
+            }) if *pointee == rc_ty
+        )
+    };
+
+    let mut saw_ptr_eq = false;
+    for block in &func.blocks {
+        for op in block.all_ops() {
+            match &op.kind {
+                OpKind::Copy(_)
+                | OpKind::Move(_)
+                | OpKind::Const(ConstTree::Unit)
+                | OpKind::CellAlloc(_)
+                | OpKind::CellLoad(_)
+                | OpKind::CellStore { .. }
+                | OpKind::Cast {
+                    kind: CastKind::Subtype,
+                    ..
+                }
+                | OpKind::Drop {
+                    glue: DropGlue::None,
+                    ..
+                } => {}
+                OpKind::BorrowView { path, .. } if path.is_empty() => {}
+                OpKind::Drop { root, path, .. } if path.is_empty() => {
+                    let rty = match root {
+                        Root::Value(v) => func.ty(*v),
+                        Root::Cell(c) => func.cells.get(*c).map(|cell| cell.ty),
+                    };
+                    if !rty.is_some_and(is_matching_weak) {
+                        return false;
+                    }
+                }
+                OpKind::Call {
+                    semantic: CallSemantic::Standard(StandardOperation::NativeRcDowngrade),
+                    args,
+                    ..
+                } if args.len() == 1
+                    && func.ty(args[0]).is_some_and(is_matching_rc_ref)
+                    && op
+                        .result
+                        .and_then(|r| func.ty(r))
+                        .is_some_and(is_matching_weak) => {}
+                OpKind::Call {
+                    semantic: CallSemantic::Standard(StandardOperation::NativeWeakPtrEq),
+                    args,
+                    ..
+                } if args.len() == 2
+                    && func.ty(args[0]).is_some_and(is_matching_weak_ref)
+                    && func.ty(args[1]).is_some_and(is_matching_weak_ref) =>
+                {
+                    saw_ptr_eq = true;
+                }
+                OpKind::Call {
+                    semantic: CallSemantic::Standard(StandardOperation::NativeWeakDrop),
+                    args,
+                    ..
+                } if args.len() == 1 && func.ty(args[0]).is_some_and(is_matching_weak_ref) => {}
+                OpKind::Call { .. }
+                | OpKind::Drop { .. }
+                | OpKind::Const(_)
+                | OpKind::Aggregate { .. }
+                | OpKind::Repeat { .. }
+                | OpKind::Field { .. }
+                | OpKind::SetField { .. }
+                | OpKind::Discriminant(_)
+                | OpKind::SetDiscriminant { .. }
+                | OpKind::BorrowView { .. }
+                | OpKind::RawView { .. }
+                | OpKind::SliceView { .. }
+                | OpKind::Deref(_)
+                | OpKind::StoreThrough { .. }
+                | OpKind::Binary { .. }
+                | OpKind::Unary { .. }
+                | OpKind::Cast { .. }
+                | OpKind::Intrinsic { .. }
+                | OpKind::Host { .. }
+                | OpKind::Assert { .. }
+                | OpKind::SpillRead(_)
+                | OpKind::SpillWrite { .. }
+                | OpKind::NativeMap(_)
+                | OpKind::VtableEq { .. } => return false,
+            }
+        }
+    }
+    saw_ptr_eq
+}
+
+fn is_non_count_rc_drop_glue(item: &LinkItem) -> bool {
+    let Some(BodySemantic::DropGlue { ty, .. }) = item.jir.semantic() else {
+        return false;
+    };
+    let Some(interns) = item.jir.interns() else {
+        return false;
+    };
+    crate::analysis::heap::native_rc::global_rc_or_arc_parts(&interns.types, ty).is_some()
+}
+
+/// Computes closed-world per-`Rc`/`Arc` refcount-observation facts over items reachable from
+/// program roots (excluding non-count `Rc` standard hooks and committed `existing_bodies`, while
+/// still following their pointee drop glues).
+///
+/// Fails closed (`all: true`) on missing/unlowered unknown functions, unknown raw-count recovery,
+/// or non-const integer-to-pointer forging feeding raw recovery.
+#[expect(
+    clippy::too_many_arguments,
+    clippy::too_many_lines,
+    reason = "closed-world Rc/Arc refcount-observation scan and equivalence closure over live items"
+)]
+fn build_local_count_observed_rc<F: Borrow<Func>>(
+    table: &BTreeMap<JsName, LinkItem>,
+    funcs: &BTreeMap<JsName, Result<F, Decline>>,
+    live: &BTreeSet<JsName>,
+    cx: &ReprCx<'_>,
+    default_allocator: bool,
+    std_crate_ids: &BTreeSet<u64>,
+    existing_bodies: &BTreeMap<JsName, NativeBody>,
+    existing_ssa_bodies: &BTreeMap<JsName, VerifiedFunc<PreAbi>>,
+    authenticated_any_principals: &BTreeSet<DefinitionId>,
+) -> LocalCountObservedRc {
+    if !default_allocator {
+        return LocalCountObservedRc::default();
+    }
+    let fail_closed = || LocalCountObservedRc::default();
+
+    // 1. Reachability walk from roots (falling back to all `live` for rootless synthetic fixtures),
+    //    skipping non-count `Rc`/`Arc` hook bodies so internal `Rc::clone`/`Rc::drop`/`drop_slow`
+    //    field accesses never falsely taint count-unobserved `Rc`s, while still traversing
+    //    pointee/slice drop glues and committed `existing_bodies` idents.
+    let seeds: Vec<JsName> = crate::analysis::reach::root_seeds(table, cx.opts.roots(), true)
+        .into_iter()
+        .filter(|s| live.contains(s))
+        .collect();
+    let scan_set: BTreeSet<JsName> = if seeds.is_empty() {
+        live.clone()
+    } else {
+        let mut seen: BTreeSet<JsName> = BTreeSet::new();
+        let mut queue: VecDeque<JsName> = VecDeque::new();
+        for s in seeds {
+            if seen.insert(s.clone()) {
+                queue.push_back(s);
+            }
+        }
+        let enqueue_drop_glue_for_ty =
+            |types: &TypeTable,
+             ty: TypeId,
+             seen: &mut BTreeSet<JsName>,
+             queue: &mut VecDeque<JsName>| {
+                let peeled = types.peeled(ty);
+                for cand_ty in [ty, peeled] {
+                    if let Some(g) = cx
+                        .drop_glue
+                        .get(&cand_ty)
+                        .and_then(|s| live.get(s.as_str()))
+                    {
+                        if seen.insert(g.clone()) {
+                            queue.push_back(g.clone());
+                        }
+                    }
+                }
+                if let Some(TypeKind::Slice(elem)) = types.get(peeled).map(|d| &d.kind) {
+                    let ep = types.peeled(*elem);
+                    for cand_ty in [*elem, ep] {
+                        if let Some(g) = cx
+                            .drop_glue
+                            .get(&cand_ty)
+                            .and_then(|s| live.get(s.as_str()))
+                        {
+                            if seen.insert(g.clone()) {
+                                queue.push_back(g.clone());
+                            }
+                        }
+                    }
+                }
+            };
+        while let Some(name) = queue.pop_front() {
+            if let Some(native) = existing_bodies.get(&name) {
+                for ident in crate::analysis::reach::native_body_idents(native) {
+                    if let Some(target) = live.get(ident.as_str()) {
+                        if seen.insert(target.clone()) {
+                            queue.push_back(target.clone());
+                        }
+                    }
+                }
+                continue;
+            }
+            let Some(item) = table.get(&name) else {
+                continue;
+            };
+            if crate::analysis::heap::is_dead_native_hook_item(cx.heap, item) {
+                if let Some((pt, slice_elem)) =
+                    crate::analysis::heap::native_rc::native_rc_drop_item_elem_tys(item)
+                {
+                    if let Some(interns) = item.jir.interns() {
+                        enqueue_drop_glue_for_ty(&interns.types, pt, &mut seen, &mut queue);
+                        if let Some(se) = slice_elem {
+                            enqueue_drop_glue_for_ty(&interns.types, se, &mut seen, &mut queue);
+                        }
+                    }
+                }
+                continue;
+            }
+            if let Some(elem_ty) = crate::analysis::heap::native_vec_drop_glue_elem(cx.heap, item) {
+                if let Some(interns) = item.jir.interns() {
+                    enqueue_drop_glue_for_ty(&interns.types, elem_ty, &mut seen, &mut queue);
+                }
+                continue;
+            }
+            if let Some(BodySemantic::Standard(op)) = item.jir.semantic() {
+                if is_non_count_rc_hook_op(op)
+                    || matches!(
+                        op,
+                        StandardOperation::NativeRcDowngrade
+                            | StandardOperation::NativeWeakPtrEq
+                            | StandardOperation::NativeWeakDrop
+                    )
+                {
+                    if matches!(
+                        op,
+                        StandardOperation::RcDrop | StandardOperation::NativeRcDrop
+                    ) {
+                        if let (Some(sig), Some(interns)) =
+                            (item.jir.fn_signature(), item.jir.interns())
+                        {
+                            if let Some(&arg0) = sig.arguments.first() {
+                                let rc_ty = deref_unpeeled(&interns.types, arg0);
+                                if let Some(parts) =
+                                    crate::analysis::heap::native_rc::global_rc_or_arc_parts(
+                                        &interns.types,
+                                        rc_ty,
+                                    )
+                                {
+                                    enqueue_drop_glue_for_ty(
+                                        &interns.types,
+                                        parts.pointee_ty,
+                                        &mut seen,
+                                        &mut queue,
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    continue;
+                }
+            }
+            if item.kind == ItemKind::Fn {
+                if let (Some(Ok(func)), Some(interns)) = (funcs.get(&name), item.jir.interns()) {
+                    if is_pure_ephemeral_dyn_rc_ptr_eq_fn(func.borrow(), interns, std_crate_ids) {
+                        continue;
+                    }
+                }
+            }
+            if let Some(BodySemantic::DropGlue { ty, .. }) = item.jir.semantic() {
+                if let Some(interns) = item.jir.interns() {
+                    if let Some(parts) =
+                        crate::analysis::heap::native_rc::global_rc_or_arc_parts(&interns.types, ty)
+                    {
+                        enqueue_drop_glue_for_ty(
+                            &interns.types,
+                            parts.pointee_ty,
+                            &mut seen,
+                            &mut queue,
+                        );
+                        continue;
+                    }
+                }
+            }
+            if let Some(ssa_func) = existing_ssa_bodies.get(&name) {
+                if let Some(interns) = item.jir.interns() {
+                    for block in &ssa_func.as_func().blocks {
+                        for op in block.all_ops() {
+                            let target_str = if let OpKind::Call {
+                                callee: RCallee::Direct { link_name, .. },
+                                ..
+                            } = &op.kind
+                            {
+                                interns.str(*link_name)
+                            } else if let OpKind::Drop {
+                                glue: DropGlue::Direct(d),
+                                ..
+                            } = &op.kind
+                            {
+                                interns.str(d.link_name)
+                            } else {
+                                None
+                            };
+                            if let Some(target) = target_str.and_then(|s| live.get(s)) {
+                                if seen.insert(target.clone()) {
+                                    queue.push_back(target.clone());
+                                }
+                            }
+                        }
+                    }
+                }
+                continue;
+            }
+            for r in &item.refs {
+                if let Some(target) = live.get(r.as_str()) {
+                    if seen.insert(target.clone()) {
+                        queue.push_back(target.clone());
+                    }
+                }
+            }
+        }
+        seen
+    };
+
+    // 2. Catalog all global `Rc`/`Arc`/`Weak` families across `TypeTable`s in `live`.
+    let mut family_adj: BTreeMap<TypeId, BTreeSet<TypeId>> = BTreeMap::new();
+    let mut handles_by_pointee: BTreeMap<TypeId, BTreeSet<TypeId>> = BTreeMap::new();
+    let mut known_inners: BTreeSet<TypeId> = BTreeSet::new();
+    let mut seen_tables: HashSet<TypeTableKey<'_>> = HashSet::new();
+    for name in live {
+        let Some(interns) = table.get(name).and_then(|it| it.jir.interns()) else {
+            continue;
+        };
+        if !seen_tables.insert(TypeTableKey::new(&interns.types)) {
+            continue;
+        }
+        let types = &interns.types;
+        for desc in types.iter() {
+            let Some((pointee_ty, inner_ty)) =
+                crate::analysis::heap::native_rc::global_rc_or_weak_pointee_and_inner(
+                    types,
+                    desc.id,
+                    std_crate_ids,
+                )
+            else {
+                continue;
+            };
+            let peeled_h = types.peeled(desc.id);
+            if peeled_h != desc.id {
+                family_adj.entry(desc.id).or_default().insert(peeled_h);
+                family_adj.entry(peeled_h).or_default().insert(desc.id);
+            }
+            if let Some(inner) = inner_ty {
+                known_inners.insert(inner);
+                family_adj.entry(desc.id).or_default().insert(inner);
+                family_adj.entry(inner).or_default().insert(desc.id);
+            }
+            handles_by_pointee
+                .entry(pointee_ty)
+                .or_default()
+                .insert(desc.id);
+            handles_by_pointee
+                .entry(types.peeled(pointee_ty))
+                .or_default()
+                .insert(desc.id);
+        }
+    }
+
+    let mut obs_handles: BTreeSet<TypeId> = BTreeSet::new();
+    let mut obs_inners: BTreeSet<TypeId> = BTreeSet::new();
+    let mut obs_pointees: BTreeSet<TypeId> = BTreeSet::new();
+    let mut raw_pointees: BTreeSet<TypeId> = BTreeSet::new();
+    let mut raw_ptr_cast_edges: BTreeSet<(TypeId, TypeId)> = BTreeSet::new();
+    let mut raw_int_to_ptr_pointees: BTreeSet<TypeId> = BTreeSet::new();
+    let mut equiv_edges: BTreeSet<(TypeId, TypeId)> = BTreeSet::new();
+    let mut saturated_all = false;
+
+    let record_target = |types: Option<&TypeTable>,
+                         op: StandardOperation,
+                         target: Option<crate::analysis::heap::NativeRcHookTarget>,
+                         obs_handles: &mut BTreeSet<TypeId>,
+                         obs_pointees: &mut BTreeSet<TypeId>,
+                         raw_pointees: &mut BTreeSet<TypeId>,
+                         saturated_all: &mut bool| {
+        if !is_rc_count_observing_std_op(op) {
+            return;
+        }
+        let needs_raw = crate::analysis::heap::native_rc::std_op_needs_rc_raw_map(op);
+        match target {
+            Some(crate::analysis::heap::NativeRcHookTarget::Handle(h)) => {
+                obs_handles.insert(h);
+                if needs_raw {
+                    if let Some(t) = types {
+                        if let Some((pt, _)) =
+                            crate::analysis::heap::native_rc::global_rc_or_weak_pointee_and_inner(
+                                t,
+                                h,
+                                std_crate_ids,
+                            )
+                        {
+                            let peeled_pt = t.peeled(pt);
+                            if matches!(
+                                t.get(peeled_pt).map(|d| &d.kind),
+                                Some(TypeKind::Dynamic { .. })
+                            ) {
+                                *saturated_all = true;
+                            } else {
+                                raw_pointees.insert(pt);
+                                raw_pointees.insert(peeled_pt);
+                            }
+                        }
+                    }
+                }
+            }
+            Some(crate::analysis::heap::NativeRcHookTarget::Pointee(pt)) => {
+                let peeled_pt = types.map_or(pt, |t| t.peeled(pt));
+                obs_pointees.insert(pt);
+                obs_pointees.insert(peeled_pt);
+                if needs_raw {
+                    if types.is_some_and(|t| {
+                        matches!(
+                            t.get(peeled_pt).map(|d| &d.kind),
+                            Some(TypeKind::Dynamic { .. })
+                        )
+                    }) {
+                        *saturated_all = true;
+                    } else {
+                        raw_pointees.insert(pt);
+                        raw_pointees.insert(peeled_pt);
+                    }
+                }
+            }
+            None => {
+                *saturated_all = true;
+            }
+        }
+    };
+
+    let extract_raw_pt = |types: &TypeTable, ty: TypeId| -> Option<TypeId> {
+        let p = types.peeled(ty);
+        match types.get(p).map(|d| &d.kind) {
+            Some(TypeKind::RawPointer { pointee, .. } | TypeKind::Reference { pointee, .. }) => {
+                Some(*pointee)
+            }
+            _ => None,
+        }
+    };
+
+    // 3. Scan every item in `scan_set`.
+    for name in &scan_set {
+        if saturated_all {
+            return fail_closed();
+        }
+        if existing_bodies.contains_key(name) {
+            continue;
+        }
+        let Some(item) = table.get(name) else {
+            return fail_closed();
+        };
+        match item.kind {
+            ItemKind::Import => {
+                let (Some(sig), Some(interns)) = (item.jir.fn_signature(), item.jir.interns())
+                else {
+                    return fail_closed();
+                };
+                for &ty in sig.arguments.iter().chain(std::iter::once(&sig.result)) {
+                    collect_rc_or_inner_mentioned(
+                        &interns.types,
+                        ty,
+                        std_crate_ids,
+                        &mut obs_handles,
+                        &mut obs_inners,
+                    );
+                }
+            }
+            ItemKind::Static => {
+                let (Some(st), Some(interns)) = (
+                    item.jir.body().and_then(Body::as_static),
+                    item.jir.interns(),
+                ) else {
+                    return fail_closed();
+                };
+                if item.linkage.is_exported() || item.linkage.is_root() {
+                    collect_rc_or_inner_mentioned(
+                        &interns.types,
+                        st.ty,
+                        std_crate_ids,
+                        &mut obs_handles,
+                        &mut obs_inners,
+                    );
+                }
+                crate::analysis::std_index::visit_const_fn_names(&st.init, interns, &mut |sym| {
+                    if let Some((op, target)) = classify_rc_count_item_target(table.get(sym)) {
+                        record_target(
+                            Some(&interns.types),
+                            op,
+                            Some(target),
+                            &mut obs_handles,
+                            &mut obs_pointees,
+                            &mut raw_pointees,
+                            &mut saturated_all,
+                        );
+                    }
+                });
+                // Any static holding a `Weak<T, Global>` observes refcount/weak liveness.
+                let mut static_handles = BTreeSet::new();
+                collect_rc_or_inner_mentioned(
+                    &interns.types,
+                    st.ty,
+                    std_crate_ids,
+                    &mut static_handles,
+                    &mut obs_inners,
+                );
+                for h in static_handles {
+                    if crate::analysis::heap::is_global_weak_ty(&interns.types, h) {
+                        obs_handles.insert(h);
+                    }
+                }
+            }
+            ItemKind::Vtable => {
+                let (Some(vt), Some(interns)) = (
+                    item.jir.body().and_then(Body::as_vtable),
+                    item.jir.interns(),
+                ) else {
+                    return fail_closed();
+                };
+                let mut check_vtable_fn = |sym: &str| {
+                    if let Some((op, target)) = classify_rc_count_item_target(table.get(sym)) {
+                        record_target(
+                            Some(&interns.types),
+                            op,
+                            Some(target),
+                            &mut obs_handles,
+                            &mut obs_pointees,
+                            &mut raw_pointees,
+                            &mut saturated_all,
+                        );
+                    }
+                };
+                if let Some(dg) = &vt.drop_in_place {
+                    if let Some(s) = interns.str(dg.link_name) {
+                        check_vtable_fn(s);
+                    }
+                }
+                for m in &vt.methods {
+                    if let VtableMethod::Method(r) = m {
+                        if let Some(s) = interns.str(r.link_name) {
+                            check_vtable_fn(s);
+                        }
+                    }
+                }
+            }
+            ItemKind::Fn => {
+                if item.linkage.is_exported() || item.linkage.is_root() {
+                    let (Some(sig), Some(interns)) = (item.jir.fn_signature(), item.jir.interns())
+                    else {
+                        return fail_closed();
+                    };
+                    for &ty in sig.arguments.iter().chain(std::iter::once(&sig.result)) {
+                        collect_exported_rc_or_inner_mentioned(
+                            &interns.types,
+                            ty,
+                            std_crate_ids,
+                            &mut obs_handles,
+                            &mut obs_inners,
+                        );
+                    }
+                }
+                if is_non_count_rc_drop_glue(item) {
+                    continue;
+                }
+                if let Some(BodySemantic::Standard(op)) = item.jir.semantic() {
+                    if is_non_count_rc_hook_op(op)
+                        || matches!(
+                            op,
+                            StandardOperation::NativeRcDowngrade
+                                | StandardOperation::NativeWeakPtrEq
+                                | StandardOperation::NativeWeakDrop
+                        )
+                    {
+                        continue;
+                    }
+                }
+                let func_opt: Option<&Func> = existing_ssa_bodies
+                    .get(name)
+                    .map(VerifiedFunc::as_func)
+                    .or_else(|| {
+                        funcs
+                            .get(name)
+                            .and_then(|r| r.as_ref().ok().map(Borrow::borrow))
+                    });
+                let Some(func) = func_opt else {
+                    if let Some((op, target)) = classify_rc_count_item_target(Some(item)) {
+                        record_target(
+                            item.jir.interns().map(|i| &i.types),
+                            op,
+                            Some(target),
+                            &mut obs_handles,
+                            &mut obs_pointees,
+                            &mut raw_pointees,
+                            &mut saturated_all,
+                        );
+                        continue;
+                    }
+                    let known_safe = crate::analysis::heap::is_dead_native_hook_item(cx.heap, item)
+                        || crate::analysis::heap::native_vec_drop_glue_elem(cx.heap, item)
+                            .is_some()
+                        || matches!(
+                            item.synthesized,
+                            Some(SynthesizedItem::AllocShim {
+                                body: AllocShimBody::Empty | AllocShimBody::Runtime { .. },
+                                ..
+                            })
+                        )
+                        || (item.jir.semantic() == Some(BodySemantic::PanicImpl)
+                            && item.refs.is_empty());
+                    if !known_safe {
+                        return fail_closed();
+                    }
+                    continue;
+                };
+                let Some(interns) = item.jir.interns() else {
+                    return fail_closed();
+                };
+                if is_pure_ephemeral_dyn_rc_ptr_eq_fn(func, interns, std_crate_ids) {
+                    continue;
+                }
+                let types = &interns.types;
+                let ephemeral_ptr_eq =
+                    crate::analysis::heap::native_rc::find_ephemeral_ptr_eq_weak_ops(func, types);
+
+                // Any non-ephemeral local `Cell` holding `Weak<T, Global>` marks `Weak<T, Global>`.
+                for (ci, cell) in func.cells.iter().enumerate() {
+                    let cid = CellId(ci as u32);
+                    if !ephemeral_ptr_eq.elided_weak_cells.contains(&cid)
+                        && crate::analysis::heap::is_global_weak_ty(types, cell.ty)
+                    {
+                        obs_handles.insert(cell.ty);
+                    }
+                }
+
+                for (bi, block) in func.blocks.iter().enumerate() {
+                    for (op_idx, op) in block.all_ops().enumerate() {
+                        let is_ephemeral_op = ephemeral_ptr_eq.elided_ops.contains(&(bi, op_idx));
+                        if !is_ephemeral_op {
+                            if let Some(res) = op.result {
+                                if !ephemeral_ptr_eq.elided_weak_vals.contains(&res) {
+                                    if let Some(rty) = func.ty(res) {
+                                        if crate::analysis::heap::is_global_weak_ty(types, rty) {
+                                            obs_handles.insert(rty);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        match &op.kind {
+                            OpKind::Call {
+                                callee,
+                                args,
+                                semantic,
+                                ..
+                            } => {
+                                if let CallSemantic::Standard(std_op) = *semantic {
+                                    if !is_ephemeral_op && is_rc_count_observing_std_op(std_op) {
+                                        let target = classify_rc_count_call_target(
+                                            func, types, op.result, std_op, args,
+                                        );
+                                        record_target(
+                                            Some(types),
+                                            std_op,
+                                            target,
+                                            &mut obs_handles,
+                                            &mut obs_pointees,
+                                            &mut raw_pointees,
+                                            &mut saturated_all,
+                                        );
+                                    }
+                                    if std_op == StandardOperation::NativeRcDowncastUnchecked {
+                                        if let (Some(src_ty), Some(res_ty)) = (
+                                            args.first().and_then(|&a| func.ty(a)),
+                                            op.result.and_then(|r| func.ty(r)),
+                                        ) {
+                                            equiv_edges.insert((src_ty, res_ty));
+                                        }
+                                    }
+                                } else if let RCallee::Direct { link_name, .. } = callee {
+                                    if !is_ephemeral_op {
+                                        if let Some(sym) = interns.str(*link_name) {
+                                            if let Some((std_op, target)) =
+                                                classify_rc_count_item_target(table.get(sym))
+                                            {
+                                                record_target(
+                                                    Some(types),
+                                                    std_op,
+                                                    Some(target),
+                                                    &mut obs_handles,
+                                                    &mut obs_pointees,
+                                                    &mut raw_pointees,
+                                                    &mut saturated_all,
+                                                );
+                                            }
+                                        }
+                                    }
+                                }
+                                if let CallSemantic::Host(payload) = semantic {
+                                    if !host_payload_cannot_forge_dyn_local(interns, payload) {
+                                        for ty in args
+                                            .iter()
+                                            .filter_map(|&a| func.ty(a))
+                                            .chain(op.result.and_then(|r| func.ty(r)))
+                                        {
+                                            collect_rc_or_inner_mentioned(
+                                                types,
+                                                ty,
+                                                std_crate_ids,
+                                                &mut obs_handles,
+                                                &mut obs_inners,
+                                            );
+                                        }
+                                    }
+                                }
+                                let is_external_call = match callee {
+                                    RCallee::Runtime { sysroot: false, .. } => true,
+                                    RCallee::Foreign { symbol, .. } => {
+                                        !interns.str(*symbol).is_some_and(|s| {
+                                            crate::analysis::ptr_world::is_raw_alloc_shim_name(s)
+                                                || s.contains("__rust_no_alloc_shim_is_unstable")
+                                                || s.contains("__rust_alloc_error_handler")
+                                                || table.get(s).is_some_and(|it| {
+                                                    it.kind == ItemKind::Fn && live.contains(s)
+                                                })
+                                        })
+                                    }
+                                    RCallee::Direct { .. }
+                                    | RCallee::Indirect { .. }
+                                    | RCallee::Virtual { .. }
+                                    | RCallee::Runtime { sysroot: true, .. }
+                                    | RCallee::Nop => false,
+                                };
+                                if is_external_call {
+                                    for ty in args
+                                        .iter()
+                                        .filter_map(|&a| func.ty(a))
+                                        .chain(op.result.and_then(|r| func.ty(r)))
+                                    {
+                                        collect_rc_or_inner_mentioned(
+                                            types,
+                                            ty,
+                                            std_crate_ids,
+                                            &mut obs_handles,
+                                            &mut obs_inners,
+                                        );
+                                    }
+                                }
+                            }
+                            OpKind::Host { payload, args } => {
+                                if !host_payload_cannot_forge_dyn_local(interns, payload) {
+                                    for ty in args
+                                        .iter()
+                                        .filter_map(|&a| func.ty(a))
+                                        .chain(op.result.and_then(|r| func.ty(r)))
+                                    {
+                                        collect_rc_or_inner_mentioned(
+                                            types,
+                                            ty,
+                                            std_crate_ids,
+                                            &mut obs_handles,
+                                            &mut obs_inners,
+                                        );
+                                    }
+                                }
+                            }
+                            OpKind::Aggregate { ty, .. } => {
+                                if crate::analysis::heap::native_rc::global_rc_or_weak_pointee_and_inner(
+                                    types,
+                                    *ty,
+                                    std_crate_ids,
+                                )
+                                .is_some()
+                                {
+                                    obs_handles.insert(*ty);
+                                }
+                                let p = types.peeled(*ty);
+                                if crate::analysis::heap::native_rc::is_rc_or_arc_inner_ty(
+                                    types,
+                                    p,
+                                    std_crate_ids,
+                                ) {
+                                    obs_inners.insert(p);
+                                }
+                            }
+                            OpKind::Field { base, .. } | OpKind::SetField { base, .. } => {
+                                if let Some(bty) = func.ty(*base) {
+                                    if crate::analysis::heap::native_rc::global_rc_or_weak_pointee_and_inner(
+                                        types,
+                                        bty,
+                                        std_crate_ids,
+                                    )
+                                    .is_some()
+                                    {
+                                        obs_handles.insert(bty);
+                                    }
+                                    let p = types.peeled(bty);
+                                    if crate::analysis::heap::native_rc::is_rc_or_arc_inner_ty(
+                                        types,
+                                        p,
+                                        std_crate_ids,
+                                    ) {
+                                        obs_inners.insert(p);
+                                    }
+                                }
+                            }
+                            OpKind::BorrowView { root, path, .. }
+                            | OpKind::RawView { root, path, .. } => {
+                                let is_raw = matches!(&op.kind, OpKind::RawView { .. });
+                                let root_ty = match root {
+                                    Root::Value(v) => func.ty(*v),
+                                    Root::Cell(c) => func.cells.get(*c).map(|cell| cell.ty),
+                                };
+                                if let Some(mut cur) = root_ty {
+                                    for proj in path {
+                                        if matches!(proj, Proj::Field { .. }) {
+                                            if crate::analysis::heap::native_rc::global_rc_or_weak_pointee_and_inner(
+                                                types,
+                                                cur,
+                                                std_crate_ids,
+                                            )
+                                            .is_some()
+                                            {
+                                                obs_handles.insert(cur);
+                                            }
+                                            let p = types.peeled(cur);
+                                            if crate::analysis::heap::native_rc::is_rc_or_arc_inner_ty(
+                                                types,
+                                                p,
+                                                std_crate_ids,
+                                            ) {
+                                                obs_inners.insert(p);
+                                            }
+                                        }
+                                        let Some(next) = step_proj_ty_discover(types, cur, proj)
+                                        else {
+                                            break;
+                                        };
+                                        cur = next;
+                                    }
+                                    if is_raw {
+                                        if crate::analysis::heap::native_rc::global_rc_or_weak_pointee_and_inner(
+                                            types,
+                                            cur,
+                                            std_crate_ids,
+                                        )
+                                        .is_some()
+                                        {
+                                            obs_handles.insert(cur);
+                                        }
+                                        let p = types.peeled(cur);
+                                        if crate::analysis::heap::native_rc::is_rc_or_arc_inner_ty(
+                                            types,
+                                            p,
+                                            std_crate_ids,
+                                        ) {
+                                            obs_inners.insert(p);
+                                        }
+                                    }
+                                }
+                            }
+                            OpKind::Cast { kind, from, to, .. } => match kind {
+                                CastKind::PointerCoercion | CastKind::DynUpcast { .. } => {
+                                    if let Some(TypeKind::FnDef {
+                                        instance: Some(inst),
+                                        ..
+                                    }) = types.get(types.peeled(*from)).map(|d| &d.kind)
+                                    {
+                                        if let Some(sym) = interns.str(inst.link_name) {
+                                            if let Some((op, target)) =
+                                                classify_rc_count_item_target(table.get(sym))
+                                            {
+                                                record_target(
+                                                    Some(types),
+                                                    op,
+                                                    Some(target),
+                                                    &mut obs_handles,
+                                                    &mut obs_pointees,
+                                                    &mut raw_pointees,
+                                                    &mut saturated_all,
+                                                );
+                                            }
+                                        }
+                                    }
+                                    let from_rc =
+                                        crate::analysis::heap::native_rc::global_rc_or_weak_pointee_and_inner(
+                                            types,
+                                            *from,
+                                            std_crate_ids,
+                                        )
+                                        .is_some();
+                                    let to_rc =
+                                        crate::analysis::heap::native_rc::global_rc_or_weak_pointee_and_inner(
+                                            types,
+                                            *to,
+                                            std_crate_ids,
+                                        )
+                                        .is_some();
+                                    if from_rc && to_rc {
+                                        equiv_edges.insert((*from, *to));
+                                    } else if from_rc {
+                                        obs_handles.insert(*from);
+                                    } else if to_rc {
+                                        obs_handles.insert(*to);
+                                    } else if let (Some(fp), Some(tp)) =
+                                        (extract_raw_pt(types, *from), extract_raw_pt(types, *to))
+                                    {
+                                        let p_fp = types.peeled(fp);
+                                        let p_tp = types.peeled(tp);
+                                        if p_fp != p_tp {
+                                            raw_ptr_cast_edges.insert((p_fp, p_tp));
+                                        }
+                                        if crate::analysis::heap::native_rc::is_rc_or_arc_inner_ty(
+                                            types,
+                                            p_tp,
+                                            std_crate_ids,
+                                        ) {
+                                            obs_inners.insert(p_tp);
+                                        }
+                                    }
+                                }
+                                CastKind::PtrToPtr => {
+                                    let fp = extract_raw_pt(types, *from);
+                                    let tp = extract_raw_pt(types, *to);
+                                    if let (Some(fpt), Some(tpt)) = (fp, tp) {
+                                        let p_fpt = types.peeled(fpt);
+                                        let p_tpt = types.peeled(tpt);
+                                        if p_fpt != p_tpt {
+                                            raw_ptr_cast_edges.insert((p_fpt, p_tpt));
+                                        }
+                                        let is_auth_any_downcast = matches!(
+                                            types.get(p_fpt).map(|d| &d.kind),
+                                            Some(TypeKind::Dynamic {
+                                                principal: Some(def),
+                                                ..
+                                            }) if authenticated_any_principals.contains(def)
+                                        ) && crate::analysis::heap::native_rc::global_rc_or_weak_pointee_and_inner(
+                                            types,
+                                            tpt,
+                                            std_crate_ids,
+                                        )
+                                        .is_none()
+                                            && !crate::analysis::heap::native_rc::is_rc_or_arc_inner_ty(
+                                                types,
+                                                p_tpt,
+                                                std_crate_ids,
+                                            );
+                                        let same_or_maybe_uninit =
+                                            is_same_pointee_discover(types, fpt, tpt);
+                                        let harmless_zst_target = types.is_zst(p_tpt);
+                                        let harmless_u8_dealloc = types.byte_element(types.peeled(
+                                            unwrap_seq_and_maybe_uninit_discover(types, tpt),
+                                        ))
+                                            && super::audit::u8_ptr_only_flows_to_dealloc(
+                                                func, interns, op.result,
+                                            );
+                                        let alloc_backing_u8 =
+                                            is_alloc_backing_discover(item, interns)
+                                                && (types.byte_element(types.peeled(
+                                                    unwrap_seq_and_maybe_uninit_discover(
+                                                        types, fpt,
+                                                    ),
+                                                )) || types.byte_element(types.peeled(
+                                                    unwrap_seq_and_maybe_uninit_discover(
+                                                        types, tpt,
+                                                    ),
+                                                )));
+                                        if !is_auth_any_downcast
+                                            && !same_or_maybe_uninit
+                                            && !harmless_zst_target
+                                            && !harmless_u8_dealloc
+                                            && !alloc_backing_u8
+                                        {
+                                            collect_rc_or_inner_mentioned(
+                                                types,
+                                                *from,
+                                                std_crate_ids,
+                                                &mut obs_handles,
+                                                &mut obs_inners,
+                                            );
+                                            collect_rc_or_inner_mentioned(
+                                                types,
+                                                *to,
+                                                std_crate_ids,
+                                                &mut obs_handles,
+                                                &mut obs_inners,
+                                            );
+                                        }
+                                    } else {
+                                        collect_rc_or_inner_mentioned(
+                                            types,
+                                            *from,
+                                            std_crate_ids,
+                                            &mut obs_handles,
+                                            &mut obs_inners,
+                                        );
+                                        collect_rc_or_inner_mentioned(
+                                            types,
+                                            *to,
+                                            std_crate_ids,
+                                            &mut obs_handles,
+                                            &mut obs_inners,
+                                        );
+                                    }
+                                }
+                                CastKind::Transmute => {
+                                    if let Some(tpt) = extract_raw_pt(types, *to) {
+                                        if let Some(fpt) = extract_raw_pt(types, *from) {
+                                            let p_fpt = types.peeled(fpt);
+                                            let p_tpt = types.peeled(tpt);
+                                            if p_fpt != p_tpt {
+                                                raw_ptr_cast_edges.insert((p_fpt, p_tpt));
+                                            }
+                                        } else {
+                                            raw_int_to_ptr_pointees.insert(types.peeled(tpt));
+                                        }
+                                    }
+                                    if !is_identity_or_maybe_uninit_transmute_discover(
+                                        types, *from, *to,
+                                    ) {
+                                        collect_rc_or_inner_mentioned(
+                                            types,
+                                            *from,
+                                            std_crate_ids,
+                                            &mut obs_handles,
+                                            &mut obs_inners,
+                                        );
+                                        collect_rc_or_inner_mentioned(
+                                            types,
+                                            *to,
+                                            std_crate_ids,
+                                            &mut obs_handles,
+                                            &mut obs_inners,
+                                        );
+                                    }
+                                }
+                                CastKind::PointerWithExposedProvenance => {
+                                    if let Some(tpt) = extract_raw_pt(types, *to) {
+                                        raw_int_to_ptr_pointees.insert(types.peeled(tpt));
+                                    }
+                                    collect_rc_or_inner_mentioned(
+                                        types,
+                                        *to,
+                                        std_crate_ids,
+                                        &mut obs_handles,
+                                        &mut obs_inners,
+                                    );
+                                }
+                                CastKind::PointerExposeProvenance
+                                | CastKind::Subtype
+                                | CastKind::IntToInt
+                                | CastKind::FloatToInt
+                                | CastKind::FloatToFloat
+                                | CastKind::IntToFloat
+                                | CastKind::FnPtrToPtr => {}
+                            },
+                            OpKind::Intrinsic {
+                                name: iname,
+                                types: ity,
+                                ..
+                            } => {
+                                let iname_str = interns.str(*iname).unwrap_or("");
+                                if matches!(iname_str, "transmute" | "transmute_unchecked") {
+                                    if ity.len() >= 2 {
+                                        if let Some(tpt) = extract_raw_pt(types, ity[1]) {
+                                            if let Some(fpt) = extract_raw_pt(types, ity[0]) {
+                                                let p_fpt = types.peeled(fpt);
+                                                let p_tpt = types.peeled(tpt);
+                                                if p_fpt != p_tpt {
+                                                    raw_ptr_cast_edges.insert((p_fpt, p_tpt));
+                                                }
+                                            } else {
+                                                raw_int_to_ptr_pointees.insert(types.peeled(tpt));
+                                            }
+                                        }
+                                        if !is_identity_or_maybe_uninit_transmute_discover(
+                                            types, ity[0], ity[1],
+                                        ) {
+                                            for &t in ity {
+                                                collect_rc_or_inner_mentioned(
+                                                    types,
+                                                    t,
+                                                    std_crate_ids,
+                                                    &mut obs_handles,
+                                                    &mut obs_inners,
+                                                );
+                                            }
+                                        }
+                                    } else {
+                                        for &t in ity {
+                                            collect_rc_or_inner_mentioned(
+                                                types,
+                                                t,
+                                                std_crate_ids,
+                                                &mut obs_handles,
+                                                &mut obs_inners,
+                                            );
+                                        }
+                                    }
+                                } else if matches!(
+                                    iname_str,
+                                    "write_bytes"
+                                        | "volatile_set_memory"
+                                        | "zeroed"
+                                        | "compare_bytes"
+                                        | "raw_eq"
+                                        | "aggregate_raw_ptr"
+                                ) {
+                                    for &t in ity {
+                                        collect_rc_or_inner_mentioned(
+                                            types,
+                                            t,
+                                            std_crate_ids,
+                                            &mut obs_handles,
+                                            &mut obs_inners,
+                                        );
+                                    }
+                                }
+                            }
+                            OpKind::Const(tree) => {
+                                crate::analysis::std_index::visit_const_fn_names(
+                                    tree,
+                                    interns,
+                                    &mut |sym| {
+                                        if let Some((std_op, target)) =
+                                            classify_rc_count_item_target(table.get(sym))
+                                        {
+                                            record_target(
+                                                Some(types),
+                                                std_op,
+                                                Some(target),
+                                                &mut obs_handles,
+                                                &mut obs_pointees,
+                                                &mut raw_pointees,
+                                                &mut saturated_all,
+                                            );
+                                        }
+                                    },
+                                );
+                            }
+                            OpKind::Copy(_)
+                            | OpKind::Move(_)
+                            | OpKind::Repeat { .. }
+                            | OpKind::Discriminant(_)
+                            | OpKind::SetDiscriminant { .. }
+                            | OpKind::CellAlloc(_)
+                            | OpKind::CellLoad(_)
+                            | OpKind::CellStore { .. }
+                            | OpKind::SliceView { .. }
+                            | OpKind::Deref(_)
+                            | OpKind::StoreThrough { .. }
+                            | OpKind::Binary { .. }
+                            | OpKind::Unary { .. }
+                            | OpKind::Drop { .. }
+                            | OpKind::Assert { .. }
+                            | OpKind::SpillRead(_)
+                            | OpKind::SpillWrite { .. }
+                            | OpKind::NativeMap(_)
+                            | OpKind::VtableEq { .. } => {}
+                        }
+                    }
+                }
+            }
+            ItemKind::Alloc | ItemKind::Const => {}
+        }
+    }
+
+    if saturated_all {
+        return fail_closed();
+    }
+
+    // 4. Close observed handles symmetrically across coercion edges, `RcInner`/`ArcInner`
+    //    adjacency, and backward raw-pointer cast chains from raw-recovery pointees.
+    for (a, b) in equiv_edges {
+        family_adj.entry(a).or_default().insert(b);
+        family_adj.entry(b).or_default().insert(a);
+    }
+    if !raw_pointees.is_empty() {
+        let mut rev_cast: BTreeMap<TypeId, BTreeSet<TypeId>> = BTreeMap::new();
+        for (from_pt, to_pt) in raw_ptr_cast_edges {
+            rev_cast.entry(to_pt).or_default().insert(from_pt);
+        }
+        let mut pt_queue: VecDeque<TypeId> = raw_pointees.iter().copied().collect();
+        let mut closed_raw_pts: BTreeSet<TypeId> = raw_pointees;
+        while let Some(pt) = pt_queue.pop_front() {
+            if raw_int_to_ptr_pointees.contains(&pt) {
+                return fail_closed();
+            }
+            obs_pointees.insert(pt);
+            if let Some(prevs) = rev_cast.get(&pt) {
+                for &prev in prevs {
+                    if closed_raw_pts.insert(prev) {
+                        pt_queue.push_back(prev);
+                    }
+                }
+            }
+        }
+    }
+
+    let mut closed: BTreeSet<TypeId> = BTreeSet::new();
+    let mut queue: VecDeque<TypeId> = VecDeque::new();
+    for ty in obs_handles.into_iter().chain(obs_inners) {
+        if closed.insert(ty) {
+            queue.push_back(ty);
+        }
+    }
+    for pt in obs_pointees {
+        if let Some(handles) = handles_by_pointee.get(&pt) {
+            for &h in handles {
+                if closed.insert(h) {
+                    queue.push_back(h);
+                }
+            }
+        }
+    }
+    while let Some(cur) = queue.pop_front() {
+        if let Some(neighbors) = family_adj.get(&cur) {
+            for &next in neighbors {
+                if closed.insert(next) {
+                    queue.push_back(next);
+                }
+            }
+        }
+    }
+    let handles: BTreeSet<TypeId> = closed
+        .into_iter()
+        .filter(|ty| !known_inners.contains(ty))
+        .collect();
+    LocalCountObservedRc {
+        all: false,
+        handles,
+    }
 }
 
 #[cfg(test)]

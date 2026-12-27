@@ -73,7 +73,7 @@ use crate::lower::js::value;
 use crate::opts::Opts;
 use crate::plan::native_types::NativeBody;
 use crate::plan::pod_flat::PodFlatPlan;
-use crate::ptr_key::TypeTableKey;
+use crate::ptr_key::{InternsKey, TypeTableKey};
 
 pub use boxes::direct_ref_copy_one_casts_with_pod_flat;
 pub use containers::{
@@ -123,10 +123,11 @@ use isolation::{
 };
 use native_rc::{
     build_drop_glue_map, classify_native_rc_call_target, classify_native_rc_hook_item,
-    close_disqualified_rcs, close_native_rc_plan, hook_target_is_native_rc,
-    native_rc_drop_elem_tys, native_rc_drop_item_elem_tys, native_rc_env_enabled,
-    pointee_is_native_rc_eligible, record_addr_taken_rc_hooks, scan_const_tree_for_native_rc,
-    scan_func_for_native_rc_disqualifiers, NativeRcAuditAcc, NativeRcPlan,
+    close_disqualified_rcs, close_intrusive_native_rc, close_native_rc_plan,
+    hook_target_is_native_rc, native_rc_drop_elem_tys, native_rc_drop_item_elem_tys,
+    native_rc_env_enabled, pointee_is_native_rc_eligible, record_addr_taken_rc_hooks,
+    scan_const_tree_for_native_rc, scan_func_for_native_rc_disqualifiers, NativeRcAuditAcc,
+    NativeRcPlan,
 };
 use unboxed_box::{
     collect_embedded_global_boxes, is_global_box_ty, scan_func_for_unboxed_boxes_cached,
@@ -832,6 +833,13 @@ pub(crate) struct HeapPlanExt {
     pub(crate) isolated_raw_alloc_needs_byte_slice_ref: bool,
     pub(crate) ptr_world: Option<PtrWorldPlan>,
     pub(crate) native_rc: NativeRcPlan,
+    /// Unpeeled global `Rc<T>` / `Arc<T>` / `Weak<T>` handle `TypeId`s eligible for intrusive
+    /// `{ $rc, $wc, ...fields }` representation (zero `$v` wrapper object). Empty (fail closed)
+    /// by default.
+    pub(crate) intrusive_native_rc_types: BTreeSet<TypeId>,
+    /// Peeled payload struct `T` `TypeId`s corresponding 1-to-1 with `intrusive_native_rc_types`.
+    /// Empty (fail closed) by default.
+    pub(crate) intrusive_native_rc_pointees: BTreeSet<TypeId>,
     /// Closed-world CHA `dyn Trait` principals whose every reachable concrete vtable has zero
     /// observable drop side effects under this plan. Empty (fail closed) by default.
     pub(crate) noop_drop_dyn_principals: BTreeSet<DefinitionId>,
@@ -1037,6 +1045,8 @@ impl HeapPlan {
                 isolated_raw_alloc_needs_byte_slice_ref: false,
                 ptr_world: None,
                 native_rc: NativeRcPlan::conservative(),
+                intrusive_native_rc_types: BTreeSet::new(),
+                intrusive_native_rc_pointees: BTreeSet::new(),
                 noop_drop_dyn_principals: BTreeSet::new(),
                 noop_drop_dyn_tys: BTreeSet::new(),
             })
@@ -1242,6 +1252,66 @@ impl HeapPlan {
             native_rc::global_rc_or_weak_pointee_and_inner(table, ty, &self.std_crate_ids)?;
         pointee_is_native_rc_eligible(table, pointee_ty, self.fat_str(), self.utf16_str_enabled())
             .then_some(pointee_ty)
+    }
+
+    /// Whether `peeled_struct_ty` has any field split by `split_i64_fields`.
+    #[inline]
+    pub(crate) fn has_split_i64_field(&self, peeled_struct_ty: TypeId) -> bool {
+        !self.split_i64_fields.is_empty()
+            && self
+                .split_i64_fields
+                .range((peeled_struct_ty, 0)..=(peeled_struct_ty, u32::MAX))
+                .next()
+                .is_some()
+    }
+
+    /// Whether unpeeled `handle_ty` (`Rc<T>`, `Arc<T>`, or `Weak<T>`) uses intrusive
+    /// `{ $rc, $wc, ...fields }` `NativeRc` layout (embedding `$rc` and `$wc` directly onto the
+    /// indirect payload struct object with zero `$v` wrapper).
+    ///
+    /// Fails closed (`false`) when `NativeRc` is disabled, [`HeapPlanExt`] is absent, `handle_ty`
+    /// is disqualified, or the payload struct has split `i64`/`u64` fields.
+    pub fn is_intrusive_native_rc(&self, table: &TypeTable, handle_ty: TypeId) -> bool {
+        if !self.native_rc_enabled() {
+            return false;
+        }
+        let Some(ext) = self.ext() else {
+            return false;
+        };
+        if ext.intrusive_native_rc_types.is_empty()
+            || !ext.intrusive_native_rc_types.contains(&handle_ty)
+            || ext.rc_retyped.contains(&handle_ty)
+        {
+            return false;
+        }
+        let Some(pointee_ty) = self.native_rc_or_weak_pointee(table, handle_ty) else {
+            return false;
+        };
+        let peeled = table.peeled(pointee_ty);
+        peeled == pointee_ty
+            && ext.intrusive_native_rc_pointees.contains(&peeled)
+            && !self.has_split_i64_field(peeled)
+    }
+
+    /// Whether `pointee_ty` (payload `T` of a `NativeRc`/`NativeWeak`) uses intrusive
+    /// `{ $rc, $wc, ...fields }` layout.
+    ///
+    /// Fails closed (`false`) when `NativeRc` is disabled, [`HeapPlanExt`] is absent, `pointee_ty`
+    /// is transparent-wrapped, or `T` has split `i64`/`u64` fields.
+    pub fn is_intrusive_native_rc_pointee(&self, table: &TypeTable, pointee_ty: TypeId) -> bool {
+        if !self.native_rc_enabled() {
+            return false;
+        }
+        let Some(ext) = self.ext() else {
+            return false;
+        };
+        if ext.intrusive_native_rc_pointees.is_empty() {
+            return false;
+        }
+        let peeled = table.peeled(pointee_ty);
+        peeled == pointee_ty
+            && ext.intrusive_native_rc_pointees.contains(&peeled)
+            && !self.has_split_i64_field(peeled)
     }
 
     /// Whether lossless UTF-16 JS-string carrier lowering is active.
@@ -2055,6 +2125,19 @@ impl HeapPlan {
         if enabled {
             self.ensure_test_ext();
         }
+        self
+    }
+
+    /// Builder helper for tests configuring intrusive `NativeRc` handles and payload pointees.
+    pub fn with_intrusive_native_rc(
+        mut self,
+        handles: BTreeSet<TypeId>,
+        pointees: BTreeSet<TypeId>,
+    ) -> Self {
+        self.flags.set_to(HeapPlanFlags::NATIVE_RC, true);
+        let ext = self.ensure_test_ext();
+        ext.intrusive_native_rc_types = handles;
+        ext.intrusive_native_rc_pointees = pointees;
         self
     }
 
@@ -2916,6 +2999,8 @@ struct HeapReachState<'a, F> {
     native_rc_acc: NativeRcAuditAcc,
     native_rc_disqualified: TrackedSet<TypeId>,
     native_rc_plan: NativeRcPlan,
+    intrusive_native_rc_types: BTreeSet<TypeId>,
+    intrusive_native_rc_pointees: BTreeSet<TypeId>,
     rc_retyped: TrackedSet<TypeId>,
     reachable_all: BTreeSet<JsName>,
     reachable_jir: BTreeSet<JsName>,
@@ -2948,6 +3033,8 @@ pub(super) struct ReachOutcome {
     unowned_vec_consumers: BTreeSet<TypeId>,
     native_rc_disqualified: TrackedSet<TypeId>,
     native_rc_plan: NativeRcPlan,
+    intrusive_native_rc_types: BTreeSet<TypeId>,
+    intrusive_native_rc_pointees: BTreeSet<TypeId>,
     rc_retyped: TrackedSet<TypeId>,
     reachable_all: BTreeSet<JsName>,
     pub(super) reachable_jir: BTreeSet<JsName>,
@@ -3116,6 +3203,15 @@ impl ReachOutcome {
         } else {
             NativeRcPlan::conservative()
         };
+        let (intrusive_native_rc_types, intrusive_native_rc_pointees) =
+            if native_rc_enabled && !has_fallback_fn && !self.byte_views.raw_byte_derefs() {
+                (
+                    self.intrusive_native_rc_types,
+                    self.intrusive_native_rc_pointees,
+                )
+            } else {
+                (BTreeSet::new(), BTreeSet::new())
+            };
         let (noop_drop_dyn_principals, noop_drop_dyn_tys) = {
             let vtable_refs: Vec<(JsName, &DynDropVtableFact<JsName>)> = self
                 .dyn_drop_vtables
@@ -3190,6 +3286,8 @@ impl ReachOutcome {
             isolated_raw_alloc_needs_byte_slice_ref,
             ptr_world: None,
             native_rc: final_native_rc_plan,
+            intrusive_native_rc_types,
+            intrusive_native_rc_pointees,
             noop_drop_dyn_principals,
             noop_drop_dyn_tys,
         });
@@ -3838,15 +3936,16 @@ impl<'a, F: std::borrow::Borrow<Func>> HeapReachState<'a, F> {
             }
         }
         if self.op_policy.native_rc() {
-            let mut seen_tables: HashMap<TypeTableKey<'_>, &TypeTable> = HashMap::new();
+            let mut seen_interns: HashMap<InternsKey<'_>, &Interns> = HashMap::new();
             for rname in &self.reachable_all {
                 if let Some(interns) = self.table.get(rname).and_then(|i| i.jir.interns()) {
-                    seen_tables
-                        .entry(TypeTableKey::of(&interns.types))
-                        .or_insert(&interns.types);
+                    seen_interns
+                        .entry(InternsKey::of(interns))
+                        .or_insert(interns);
                 }
             }
-            let unique_tables: Vec<&TypeTable> = seen_tables.into_values().collect();
+            let unique_interns: Vec<&Interns> = seen_interns.into_values().collect();
+            let unique_tables: Vec<&TypeTable> = unique_interns.iter().map(|i| &i.types).collect();
             self.native_rc_disqualified = close_disqualified_rcs(
                 &self.native_rc_acc,
                 &unique_tables,
@@ -3854,15 +3953,33 @@ impl<'a, F: std::borrow::Borrow<Func>> HeapReachState<'a, F> {
                 false,
                 &self.std_crate_ids,
             );
-            record_addr_taken_rc_hooks(&mut self.native_rc_acc, &self.addr_taken_items, self.table);
+            record_addr_taken_rc_hooks(
+                &mut self.native_rc_acc,
+                &self.addr_taken_items,
+                self.table,
+                &self.std_crate_ids,
+            );
+            let has_fallback_fn = self.flags.has(HeapReachFlags::HAS_FALLBACK_FN);
             self.native_rc_plan = close_native_rc_plan(
                 &self.native_rc_acc,
                 &unique_tables,
                 self.op_policy.fat_str(),
                 false,
                 &self.std_crate_ids,
-                self.flags.has(HeapReachFlags::HAS_FALLBACK_FN),
+                has_fallback_fn,
             );
+            let (intrusive_handles, intrusive_pointees) = close_intrusive_native_rc(
+                &self.native_rc_acc,
+                &unique_interns,
+                &self.native_rc_disqualified,
+                &self.native_rc_plan,
+                self.op_policy.fat_str(),
+                false,
+                &self.std_crate_ids,
+                has_fallback_fn || self.byte_views.raw_byte_derefs(),
+            );
+            self.intrusive_native_rc_types = intrusive_handles;
+            self.intrusive_native_rc_pointees = intrusive_pointees;
         }
     }
 
@@ -3931,6 +4048,8 @@ impl<'a, F: std::borrow::Borrow<Func>> HeapReachState<'a, F> {
             unowned_vec_consumers: self.unowned_vec_consumers,
             native_rc_disqualified: self.native_rc_disqualified,
             native_rc_plan: self.native_rc_plan,
+            intrusive_native_rc_types: self.intrusive_native_rc_types,
+            intrusive_native_rc_pointees: self.intrusive_native_rc_pointees,
             rc_retyped: self.rc_retyped,
             reachable_all: self.reachable_all,
             reachable_jir: self.reachable_jir,
@@ -4182,6 +4301,8 @@ fn run_reachability<F: std::borrow::Borrow<Func>>(inputs: ReachInputs<'_, F>) ->
         native_rc_acc: NativeRcAuditAcc::default(),
         native_rc_disqualified: TrackedSet::empty(),
         native_rc_plan: NativeRcPlan::conservative(),
+        intrusive_native_rc_types: BTreeSet::new(),
+        intrusive_native_rc_pointees: BTreeSet::new(),
         rc_retyped: TrackedSet::empty(),
         reachable_all: BTreeSet::new(),
         reachable_jir: BTreeSet::new(),
