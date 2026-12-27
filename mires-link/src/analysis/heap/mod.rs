@@ -106,9 +106,11 @@ use boxes::{
 use containers::{
     bare_eligible_vec_ty, collect_adt_contained_smi_vecs, collect_embedded_arr_vecs,
     collect_embedded_smi_vecs, collect_unowned_vec_consumers, collect_vec_internals_uses,
-    func_uses_string_internals, rc_alloc_slice_item_tys, scan_func_for_bare_arr_vecs_cached,
-    scan_func_for_packed_arr_vecs_cached, scan_func_for_smi_arr_vecs_cached,
-    scan_func_for_smi_stack_vecs, EmbeddedArrVecCache, EmbeddedSmiVecCache,
+    func_uses_string_internals, rc_alloc_slice_item_tys, scan_func_dyn_drop_facts,
+    scan_func_for_bare_arr_vecs_cached, scan_func_for_packed_arr_vecs_cached,
+    scan_func_for_smi_arr_vecs_cached, scan_func_for_smi_stack_vecs, scan_static_dyn_drop_facts,
+    scan_vtable_dyn_drop_fact, solve_noop_drop_dyn_principals, DynDropFuncFacts, DynDropSolveEnv,
+    DynDropVtableFact, EmbeddedArrVecCache, EmbeddedSmiVecCache,
 };
 pub(crate) use containers::{
     is_raw_vec_drop_glue, ty_drop_is_std_container_only, vec_item_ty, vec_method_intercept,
@@ -830,6 +832,9 @@ pub(crate) struct HeapPlanExt {
     pub(crate) isolated_raw_alloc_needs_byte_slice_ref: bool,
     pub(crate) ptr_world: Option<PtrWorldPlan>,
     pub(crate) native_rc: NativeRcPlan,
+    /// Closed-world CHA `dyn Trait` principals whose every reachable concrete vtable has zero
+    /// observable drop side effects under this plan. Empty (fail closed) by default.
+    pub(crate) noop_drop_dyn_principals: BTreeSet<DefinitionId>,
 }
 
 /// Whole-program inter-procedural summary of reference/pointer parameters (`0..64`) proven never
@@ -1028,6 +1033,7 @@ impl HeapPlan {
                 isolated_raw_alloc_needs_byte_slice_ref: false,
                 ptr_world: None,
                 native_rc: NativeRcPlan::conservative(),
+                noop_drop_dyn_principals: BTreeSet::new(),
             })
         });
         let flags = HeapPlanFlags::from_bits(HeapPlanFlags::STRING_CAPACITY_OBSERVED)
@@ -1368,6 +1374,23 @@ impl HeapPlan {
         false
     }
 
+    /// Whether closed-world CHA proved every reachable concrete vtable for `dyn` trait `principal`
+    /// has zero observable drop side effects under this plan. Fails closed (`false`) when
+    /// [`HeapPlanExt`] is absent or `principal` was not proven drop-free.
+    #[inline]
+    pub fn is_noop_drop_dyn_principal(&self, principal: DefinitionId) -> bool {
+        self.ext()
+            .is_some_and(|ext| ext.noop_drop_dyn_principals.contains(&principal))
+    }
+
+    fn clear_noop_drop_dyn_principals(&mut self) {
+        if let Some(ext) = self.ext.as_mut() {
+            if !ext.noop_drop_dyn_principals.is_empty() {
+                Arc::make_mut(ext).noop_drop_dyn_principals.clear();
+            }
+        }
+    }
+
     /// Enables or disables lossless UTF-16 JS-string carrier lowering.
     #[inline]
     pub fn set_utf16_str_enabled(&mut self, enabled: bool) {
@@ -1385,9 +1408,11 @@ impl HeapPlan {
     pub fn clamp_native_container_modes(&mut self, allow_string: bool, allow_vec: bool) {
         if !allow_string {
             self.flags.set_to(HeapPlanFlags::NATIVE_STRING, false);
+            self.clear_noop_drop_dyn_principals();
         }
         if !allow_vec {
             self.flags.set_to(HeapPlanFlags::NATIVE_VEC, false);
+            self.clear_noop_drop_dyn_principals();
         }
     }
 
@@ -1395,6 +1420,7 @@ impl HeapPlan {
     #[inline]
     pub fn disable_native_string(&mut self) {
         self.flags.set_to(HeapPlanFlags::NATIVE_STRING, false);
+        self.clear_noop_drop_dyn_principals();
     }
 
     /// Returns a copy with `native_vec_enabled` disabled (for non-RC raw-alloc drop queries).
@@ -1402,6 +1428,7 @@ impl HeapPlan {
     pub fn without_native_vec(&self) -> Self {
         let mut copy = self.clone();
         copy.flags.set_to(HeapPlanFlags::NATIVE_VEC, false);
+        copy.clear_noop_drop_dyn_principals();
         copy
     }
 
@@ -1413,6 +1440,7 @@ impl HeapPlan {
         copy.flags.set_to(HeapPlanFlags::NATIVE_VEC, false);
         copy.flags.set_to(HeapPlanFlags::NATIVE_RC, false);
         copy.typed_heap_mode = TypedHeapMode::Off;
+        copy.clear_noop_drop_dyn_principals();
         copy
     }
 
@@ -1420,6 +1448,9 @@ impl HeapPlan {
     #[inline]
     pub fn set_fat_str(&mut self, fat_str: bool) {
         self.flags.set_to(HeapPlanFlags::FAT_STR, fat_str);
+        if fat_str {
+            self.clear_noop_drop_dyn_principals();
+        }
     }
 
     /// Replaces the post-SSA filtered `smi_u32_fields` set.
@@ -2849,6 +2880,8 @@ struct HeapReachState<'a, F> {
     bare_arr_disqualified: TrackedSet<TypeId>,
     unboxed_box_candidates: BTreeMap<TypeId, UnboxedBoxMeta>,
     unboxed_box_disqualified: TrackedSet<TypeId>,
+    dyn_drop_func_facts: DynDropFuncFacts,
+    dyn_drop_vtables: Vec<(JsName, DynDropVtableFact<JsName>)>,
     solved_addr_free: addr_free::SolvedAddrFreeRefParams,
     scanned_funcs: BTreeSet<JsName>,
 }
@@ -2879,6 +2912,8 @@ pub(super) struct ReachOutcome {
     bare_arr_disqualified: TrackedSet<TypeId>,
     unboxed_box_candidates: BTreeMap<TypeId, UnboxedBoxMeta>,
     unboxed_box_disqualified: TrackedSet<TypeId>,
+    dyn_drop_func_facts: DynDropFuncFacts,
+    dyn_drop_vtables: Vec<(JsName, DynDropVtableFact<JsName>)>,
     solved_addr_free: addr_free::SolvedAddrFreeRefParams,
 }
 
@@ -3024,6 +3059,36 @@ impl ReachOutcome {
         if native_rc_enabled {
             self.rc_retyped.merge(self.native_rc_disqualified);
         }
+        let final_native_rc_plan = if native_rc_enabled {
+            self.native_rc_plan
+        } else {
+            NativeRcPlan::conservative()
+        };
+        let noop_drop_dyn_principals = {
+            let vtable_refs: Vec<(JsName, &DynDropVtableFact<JsName>)> = self
+                .dyn_drop_vtables
+                .iter()
+                .map(|(n, f)| (n.clone(), f))
+                .collect();
+            solve_noop_drop_dyn_principals(
+                &DynDropSolveEnv {
+                    has_fallback_fn,
+                    native_string_enabled,
+                    native_vec_enabled: native_vec_enabled
+                        && !self.vec_internally_accessed.is_all(),
+                    vec_internally_accessed: &self.vec_internally_accessed,
+                    vec_from_raw_disqualified: &vec_from_raw_disqualified,
+                    unregistered_box_enabled: typed_heap_mode.is_unregistered()
+                        && !effective_raw_alloc.non_rc(),
+                    native_rc_enabled,
+                    rc_retyped: &self.rc_retyped,
+                    native_rc_plan: &final_native_rc_plan,
+                    fat_str: self.fat_str,
+                },
+                &[&self.dyn_drop_func_facts],
+                &vtable_refs,
+            )
+        };
         let addr_free::SolvedAddrFreeRefParams {
             params,
             unsize_vtables,
@@ -3072,11 +3137,8 @@ impl ReachOutcome {
             boxed_array_elems: boxes.boxed_array_elems,
             isolated_raw_alloc_needs_byte_slice_ref,
             ptr_world: None,
-            native_rc: if native_rc_enabled {
-                self.native_rc_plan
-            } else {
-                NativeRcPlan::conservative()
-            },
+            native_rc: final_native_rc_plan,
+            noop_drop_dyn_principals,
         });
         HeapAnalysis {
             plan,
@@ -3575,6 +3637,17 @@ impl<'a, F: std::borrow::Borrow<Func>> HeapReachState<'a, F> {
                     ItemKind::Vtable | ItemKind::Alloc | ItemKind::Const | ItemKind::Import => {}
                 }
             }
+            match item.kind {
+                ItemKind::Static => {
+                    self.dyn_drop_func_facts
+                        .merge(scan_static_dyn_drop_facts(item));
+                }
+                ItemKind::Vtable => {
+                    self.dyn_drop_vtables
+                        .push((name.clone(), scan_vtable_dyn_drop_fact(item)));
+                }
+                ItemKind::Fn | ItemKind::Alloc | ItemKind::Const | ItemKind::Import => {}
+            }
         }
         let fallback_policy = self.op_policy.with_typed_heap(false);
         for r in &item.refs {
@@ -3791,6 +3864,7 @@ impl<'a, F: std::borrow::Borrow<Func>> HeapReachState<'a, F> {
         }
         self.unboxed_box_disqualified
             .extend_exact(partial.unboxed_box_disqualified);
+        self.dyn_drop_func_facts.merge(partial.dyn_drop_func_facts);
     }
 
     fn into_outcome(self) -> ReachOutcome {
@@ -3820,6 +3894,8 @@ impl<'a, F: std::borrow::Borrow<Func>> HeapReachState<'a, F> {
             bare_arr_disqualified: self.bare_arr_disqualified,
             unboxed_box_candidates: self.unboxed_box_candidates,
             unboxed_box_disqualified: self.unboxed_box_disqualified,
+            dyn_drop_func_facts: self.dyn_drop_func_facts,
+            dyn_drop_vtables: self.dyn_drop_vtables,
             solved_addr_free: self.solved_addr_free,
         }
     }
@@ -3846,6 +3922,7 @@ struct JirScanChunk<'a> {
     has_react_memo_anchor: bool,
     unboxed_box_candidates: BTreeMap<TypeId, UnboxedBoxMeta>,
     unboxed_box_disqualified: BTreeSet<TypeId>,
+    dyn_drop_func_facts: DynDropFuncFacts,
     embedded_arr_vec_cache: EmbeddedArrVecCache<'a>,
     embedded_smi_vec_cache: EmbeddedSmiVecCache<'a>,
     embedded_box_cache: EmbeddedGlobalBoxCache<'a>,
@@ -3870,6 +3947,9 @@ struct JirItemScanCtx<'a, 's> {
 }
 
 fn scan_jir_item_into_chunk<'a>(ctx: JirItemScanCtx<'a, '_>, local: &mut JirScanChunk<'a>) {
+    local
+        .dyn_drop_func_facts
+        .merge(scan_func_dyn_drop_facts(ctx.item, ctx.func, ctx.interns));
     scan_func_for_conversion_hooks_and_addr_taken(
         ctx.func,
         ctx.interns,
@@ -4065,6 +4145,8 @@ fn run_reachability<F: std::borrow::Borrow<Func>>(inputs: ReachInputs<'_, F>) ->
         bare_arr_disqualified: TrackedSet::empty(),
         unboxed_box_candidates: BTreeMap::new(),
         unboxed_box_disqualified: TrackedSet::empty(),
+        dyn_drop_func_facts: DynDropFuncFacts::default(),
+        dyn_drop_vtables: Vec::new(),
         solved_addr_free: addr_free::SolvedAddrFreeRefParams::default(),
         scanned_funcs: BTreeSet::new(),
     };

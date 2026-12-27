@@ -683,6 +683,32 @@ fn wire_round_trip_and_fail_closed_corruption() {
                 count_obs_pointees: vec![TypeId(7)],
             },
         )]),
+        referenced_dyn_principals: vec![def_b],
+        dyn_drop_funcs: BTreeMap::from([(
+            0,
+            crate::analysis::heap::containers::DynDropFuncFacts {
+                fail_closed_all: false,
+                disqualified: vec![def_c],
+                upcast_edges: vec![(def_a, def_b)],
+            },
+        )]),
+        dyn_drop_vtables: BTreeMap::from([(
+            1,
+            crate::analysis::heap::containers::DynDropVtableFact {
+                trait_ref: Some(def_b),
+                opaque: false,
+                drop_deps: crate::analysis::heap::containers::VtableDropDeps {
+                    always_needs_drop: false,
+                    needs_native_string: true,
+                    needs_unregistered_box: true,
+                    needs_non_fat_rc: false,
+                    req_native_vecs: vec![TypeId(10)],
+                    req_unobserved_native_rcs: vec![TypeId(20)],
+                    req_noop_dyn_principals: vec![def_a],
+                },
+                super_vtables: vec![s_vt_a],
+            },
+        )]),
     };
 
     let bytes1 = facts.to_wire_bytes();
@@ -2925,6 +2951,9 @@ fn addr_free_ref_params_slice_hash_tracks_relevant_and_ignores_unrelated() {
         item_rc_hooks: BTreeMap::new(),
         item_rc_call_edges: BTreeMap::new(),
         native_rc_audit: BTreeMap::new(),
+        referenced_dyn_principals: Vec::new(),
+        dyn_drop_funcs: BTreeMap::new(),
+        dyn_drop_vtables: BTreeMap::new(),
     };
 
     let hash_of = |heap: &HeapPlan| {
@@ -5669,5 +5698,902 @@ fn native_rc_plan_cross_partition_raw_map_count_obs_wire_roundtrip_and_narrow_ha
         hash_plan(Some(&rel_obs)),
         h_base,
         "adding partition-referenced Rc<str> to count_observed_handles MUST invalidate cache key"
+    );
+}
+
+#[test]
+fn closed_world_dyn_trait_drop_freeness_monolithic_thinlto_parity_and_fail_closed() {
+    use mires_object::jir::semantic::{ConstTree, HostPayload};
+    use mires_object::jir::types::DropKind;
+
+    let mut interns = Interns::new();
+    let std_crate = 1u64;
+    let alloc_crate = 2u64;
+    let user_crate = 11u64;
+
+    let unit_ty = TypeId(1);
+    let u32_ty = TypeId(2);
+    let i32_ty = TypeId(3);
+    let str_ty = TypeId(4);
+    let string_ty = TypeId(5);
+    let vec_u32_ty = TypeId(6);
+    let rc_str_ty = TypeId(7);
+    let rc_i32_ty = TypeId(8);
+
+    let def_clean = DefinitionId {
+        crate_id: user_crate,
+        local_hash: 100,
+    };
+    let def_drop = DefinitionId {
+        crate_id: user_crate,
+        local_hash: 101,
+    };
+    let def_super = DefinitionId {
+        crate_id: user_crate,
+        local_hash: 102,
+    };
+    let def_forged = DefinitionId {
+        crate_id: user_crate,
+        local_hash: 103,
+    };
+    let def_count_obs = DefinitionId {
+        crate_id: user_crate,
+        local_hash: 104,
+    };
+    let def_unrelated = DefinitionId {
+        crate_id: user_crate,
+        local_hash: 999,
+    };
+
+    let dyn_clean_ty = TypeId(20);
+    let dyn_drop_ty = TypeId(21);
+    let dyn_super_ty = TypeId(22);
+    let dyn_forged_ty = TypeId(23);
+    let dyn_count_obs_ty = TypeId(24);
+    let dyn_auto_only_ty = TypeId(25);
+
+    let box_dyn_clean_ty = TypeId(30);
+    let box_dyn_drop_ty = TypeId(31);
+    let box_dyn_super_ty = TypeId(32);
+    let box_dyn_forged_ty = TypeId(33);
+    let box_dyn_count_obs_ty = TypeId(34);
+    let box_dyn_auto_ty = TypeId(35);
+    let rc_dyn_clean_ty = TypeId(36);
+    let slice_box_dyn_clean_ty = TypeId(37);
+    let rc_slice_box_dyn_clean_ty = TypeId(38);
+
+    let ref_dyn_drop_ty = TypeId(40);
+    let ref_dyn_super_ty = TypeId(41);
+
+    let conc_clean_rec_ty = TypeId(50);
+    let conc_clean_leaf_ty = TypeId(51);
+    let conc_custom_drop_ty = TypeId(52);
+    let conc_count_obs_ty = TypeId(53);
+
+    let s_string = interns.intern_str("String");
+    let s_vec = interns.intern_str("Vec");
+    let s_rc = interns.intern_str("Rc");
+    let s_box = interns.intern_str("Box");
+    let s_clean_rec = interns.intern_str("CleanRecursive");
+    let s_clean_leaf = interns.intern_str("CleanLeaf");
+    let s_custom_drop = interns.intern_str("CustomDrop");
+    let s_count_obs = interns.intern_str("CountObsHolder");
+    let s_f0 = interns.intern_str("f0");
+    let s_f1 = interns.intern_str("f1");
+    let s_f2 = interns.intern_str("f2");
+    let s_f3 = interns.intern_str("f3");
+    let s_boxnew_marker = interns.intern_str("mires.host.boxnew");
+    let s_rawfromjs_marker = interns.intern_str("mires.host.rawfromjs");
+    let s_rc_sc = interns.intern_str("mires_rc_strong_count_i32");
+    let s_use_clean = interns.intern_str("part0$use_clean");
+    let s_helper = interns.intern_str("part1$helper");
+    let s_vt_clean_rec = interns.intern_str("vt_clean_rec");
+    let s_vt_clean_leaf = interns.intern_str("vt_clean_leaf");
+    let s_vt_drop_ok = interns.intern_str("vt_drop_ok");
+    let s_vt_drop_custom = interns.intern_str("vt_drop_custom");
+    let s_vt_super_ok = interns.intern_str("vt_super_ok");
+    let s_vt_forged_ok = interns.intern_str("vt_forged_ok");
+    let s_vt_count_obs = interns.intern_str("vt_count_obs");
+
+    interns
+        .types
+        .insert(mk_desc(1, TypeKind::Tuple(Vec::new()), 0, false));
+    interns.types.insert(mk_desc(
+        2,
+        TypeKind::Integer {
+            signed: false,
+            width: IntWidth::W32,
+        },
+        4,
+        false,
+    ));
+    interns.types.insert(mk_desc(
+        3,
+        TypeKind::Integer {
+            signed: true,
+            width: IntWidth::W32,
+        },
+        4,
+        false,
+    ));
+    interns.types.insert(TypeDescriptor {
+        id: str_ty,
+        name: None,
+        kind: TypeKind::Str,
+        layout: LayoutFacts::unsized_layout(0, NonZeroU64::new(1).unwrap()),
+        js: JsFacts::plain(str_ty),
+    });
+    let mut d_string = mk_struct_desc(
+        5,
+        DefinitionId {
+            crate_id: alloc_crate,
+            local_hash: 1,
+        },
+        s_string,
+        vec![],
+        12,
+        StructMeta {
+            candidate: StructCandidate::String,
+            ..StructMeta::default()
+        },
+    );
+    d_string.layout = d_string.layout.with_drop(DropKind::Own);
+    interns.types.insert(d_string);
+
+    let mut d_vec = mk_desc(
+        6,
+        TypeKind::Adt {
+            def: DefinitionId {
+                crate_id: alloc_crate,
+                local_hash: 2,
+            },
+            args: vec![u32_ty],
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
+            kind: AdtKind::Struct {
+                name: s_vec,
+                fields: IndexVec::new(),
+                meta: StructMeta {
+                    candidate: StructCandidate::Vec(HeapAllocator::Global),
+                    ..StructMeta::default()
+                },
+            },
+        },
+        12,
+        true,
+    );
+    d_vec.layout = d_vec.layout.with_drop(DropKind::Own);
+    interns.types.insert(d_vec);
+
+    let mk_rc = |id: u128, arg: TypeId| {
+        let mut d = mk_desc(
+            id,
+            TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: alloc_crate,
+                    local_hash: 3,
+                },
+                args: vec![arg],
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: s_rc,
+                    fields: IndexVec::new(),
+                    meta: StructMeta {
+                        candidate: StructCandidate::Rc(HeapAllocator::Global),
+                        ..StructMeta::default()
+                    },
+                },
+            },
+            4,
+            true,
+        );
+        d.layout = d.layout.with_drop(DropKind::Own);
+        d
+    };
+    let mk_box = |id: u128, arg: TypeId| {
+        let mut d = mk_desc(
+            id,
+            TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: alloc_crate,
+                    local_hash: 4,
+                },
+                args: vec![arg],
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: s_box,
+                    fields: IndexVec::new(),
+                    meta: StructMeta {
+                        candidate: StructCandidate::Box(HeapAllocator::Global),
+                        ..StructMeta::default()
+                    },
+                },
+            },
+            8,
+            true,
+        );
+        d.layout = d.layout.with_drop(DropKind::Own);
+        d
+    };
+    let mk_dyn = |id: u128, principal: Option<DefinitionId>| TypeDescriptor {
+        id: TypeId(id),
+        name: None,
+        kind: TypeKind::Dynamic {
+            principal,
+            auto: vec![],
+        },
+        layout: LayoutFacts::unsized_layout(0, NonZeroU64::new(1).unwrap())
+            .with_drop(DropKind::Own),
+        js: JsFacts::plain(TypeId(id)),
+    };
+
+    interns.types.insert(mk_rc(7, str_ty));
+    interns.types.insert(mk_rc(8, i32_ty));
+    let ref_rc_i32_ty = TypeId(10);
+    interns
+        .types
+        .insert(mk_ptr_desc(10, rc_i32_ty, false, false, PointerForm::Thin));
+
+    interns.types.insert(mk_dyn(20, Some(def_clean)));
+    interns.types.insert(mk_dyn(21, Some(def_drop)));
+    interns.types.insert(mk_dyn(22, Some(def_super)));
+    interns.types.insert(mk_dyn(23, Some(def_forged)));
+    interns.types.insert(mk_dyn(24, Some(def_count_obs)));
+    interns.types.insert(mk_dyn(25, None));
+
+    interns.types.insert(mk_box(30, dyn_clean_ty));
+    interns.types.insert(mk_box(31, dyn_drop_ty));
+    interns.types.insert(mk_box(32, dyn_super_ty));
+    interns.types.insert(mk_box(33, dyn_forged_ty));
+    interns.types.insert(mk_box(34, dyn_count_obs_ty));
+    interns.types.insert(mk_box(35, dyn_auto_only_ty));
+    interns.types.insert(mk_rc(36, dyn_clean_ty));
+    interns.types.insert(TypeDescriptor {
+        id: slice_box_dyn_clean_ty,
+        name: None,
+        kind: TypeKind::Slice(box_dyn_clean_ty),
+        layout: LayoutFacts::unsized_layout(0, NonZeroU64::new(4).unwrap())
+            .with_drop(DropKind::Structural),
+        js: JsFacts::plain(slice_box_dyn_clean_ty),
+    });
+    interns.types.insert(mk_rc(38, slice_box_dyn_clean_ty));
+
+    interns.types.insert(mk_ptr_desc(
+        40,
+        dyn_drop_ty,
+        false,
+        false,
+        PointerForm::FatDyn,
+    ));
+    interns.types.insert(mk_ptr_desc(
+        41,
+        dyn_super_ty,
+        false,
+        false,
+        PointerForm::FatDyn,
+    ));
+
+    // Concrete types for vtables:
+    // 1. CleanRecursive { String, Vec<u32>, Rc<str>, Box<dyn CleanConstraint> } -> recursive no-op!
+    let mut d_clean_rec = mk_struct_desc(
+        50,
+        DefinitionId {
+            crate_id: user_crate,
+            local_hash: 200,
+        },
+        s_clean_rec,
+        vec![
+            FieldDescriptor {
+                key: FieldKey::Name(s_f0),
+                ty: string_ty,
+                offset: 0,
+            },
+            FieldDescriptor {
+                key: FieldKey::Name(s_f1),
+                ty: vec_u32_ty,
+                offset: 12,
+            },
+            FieldDescriptor {
+                key: FieldKey::Name(s_f2),
+                ty: rc_str_ty,
+                offset: 24,
+            },
+            FieldDescriptor {
+                key: FieldKey::Name(s_f3),
+                ty: box_dyn_clean_ty,
+                offset: 28,
+            },
+        ],
+        36,
+        StructMeta::default(),
+    );
+    d_clean_rec.layout = d_clean_rec.layout.with_drop(DropKind::Structural);
+    interns.types.insert(d_clean_rec);
+
+    // 2. CleanLeaf { u32 } -> trivially no-op.
+    interns.types.insert(mk_struct_desc(
+        51,
+        DefinitionId {
+            crate_id: user_crate,
+            local_hash: 201,
+        },
+        s_clean_leaf,
+        vec![FieldDescriptor {
+            key: FieldKey::Name(s_f0),
+            ty: u32_ty,
+            offset: 0,
+        }],
+        4,
+        StructMeta::default(),
+    ));
+
+    // 3. CustomDrop { u32 } with `DropKind::Own`.
+    let mut d_custom = mk_struct_desc(
+        52,
+        DefinitionId {
+            crate_id: user_crate,
+            local_hash: 202,
+        },
+        s_custom_drop,
+        vec![FieldDescriptor {
+            key: FieldKey::Name(s_f0),
+            ty: u32_ty,
+            offset: 0,
+        }],
+        4,
+        StructMeta::default(),
+    );
+    d_custom.layout = d_custom.layout.with_drop(DropKind::Own);
+    interns.types.insert(d_custom);
+
+    // 4. CountObsHolder { Rc<i32> } where `Rc<i32>` has `strong_count` called.
+    let mut d_count_obs = mk_struct_desc(
+        53,
+        DefinitionId {
+            crate_id: user_crate,
+            local_hash: 203,
+        },
+        s_count_obs,
+        vec![FieldDescriptor {
+            key: FieldKey::Name(s_f0),
+            ty: rc_i32_ty,
+            offset: 0,
+        }],
+        4,
+        StructMeta::default(),
+    );
+    d_count_obs.layout = d_count_obs.layout.with_drop(DropKind::Structural);
+    interns.types.insert(d_count_obs);
+
+    let interns = Arc::new(interns);
+    let vd = |ty: TypeId| ValueDef {
+        ty,
+        origin: NO_ORIGIN,
+        carrier: Carrier::Baseline,
+    };
+
+    let mk_vtable_item =
+        |name: &str, hash: u64, trait_ref: Option<DefinitionId>, concrete: TypeId| -> LinkItem {
+            let item_id = ItemId {
+                definition: DefinitionId {
+                    crate_id: user_crate,
+                    local_hash: hash,
+                },
+                instantiation: 0,
+            };
+            let body = Body::Vtable(VtableBody {
+                item: item_id,
+                concrete,
+                trait_ref,
+                size: 4,
+                align: NonZeroU64::new(4).unwrap(),
+                drop_in_place: None,
+                methods: Vec::new(),
+            });
+            let summary = ItemSummary::synthetic_available(JsName::from(name), Some(item_id))
+                .with_kind(ItemKind::Vtable)
+                .with_linkage(Linkage::internal());
+            LinkItem {
+                name: JsName::from(name),
+                kind: ItemKind::Vtable,
+                crate_name: "app".to_owned(),
+                debug_path: name.to_owned(),
+                js: String::new(),
+                refs: BTreeSet::new(),
+                zombies: Vec::new(),
+                linkage: Linkage::internal(),
+                synthesized: None,
+                map: Default::default(),
+                dts: None,
+                optimization: Default::default(),
+                allocator_provider: AllocatorProvider::Default,
+                jir: LinkJir::from_decoded(
+                    summary,
+                    body,
+                    OriginTable::empty(StrId(0)),
+                    interns.clone(),
+                ),
+            }
+        };
+
+    // Partition 0 (`app$entry`, root with empty signature so `CleanConstraint` does not cross the
+    // exported/root boundary): calls internal `part0$use_clean` and `part1$helper`.
+    let entry_func = mk_func(
+        1,
+        vec![],
+        vec![],
+        unit_ty,
+        vec![
+            Op {
+                result: None,
+                origin: NO_ORIGIN,
+                kind: OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: ItemId {
+                            definition: DefinitionId {
+                                crate_id: user_crate,
+                                local_hash: 3,
+                            },
+                            instantiation: 0,
+                        },
+                        link_name: s_use_clean,
+                    },
+                    args: vec![],
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Ordinary,
+                },
+            },
+            Op {
+                result: None,
+                origin: NO_ORIGIN,
+                kind: OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: ItemId {
+                            definition: DefinitionId {
+                                crate_id: user_crate,
+                                local_hash: 2,
+                            },
+                            instantiation: 0,
+                        },
+                        link_name: s_helper,
+                    },
+                    args: vec![],
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Ordinary,
+                },
+            },
+        ],
+        vec![],
+        RTerm::Return(None),
+    );
+
+    // Partition 0 (`part0$use_clean`, internal):
+    // - Passes `Box<dyn CleanConstraint>` to `mires.host.boxnew` (repr-opaque, MUST remain clean!).
+    // - References `vt_clean_rec` and `vt_clean_leaf` via `ConstTree::Dyn` so both vtables are
+    //   reachable in Monolithic and ThinLTO.
+    let use_clean_func = mk_func(
+        3,
+        vec![ValueId(0)],
+        vec![box_dyn_clean_ty],
+        unit_ty,
+        vec![
+            Op {
+                result: None,
+                origin: NO_ORIGIN,
+                kind: OpKind::Host {
+                    payload: HostPayload::Marker {
+                        section: s_boxnew_marker,
+                        def: DefinitionId {
+                            crate_id: std_crate,
+                            local_hash: 1,
+                        },
+                        helpers: vec![],
+                    },
+                    args: vec![ValueId(0)],
+                },
+            },
+            Op {
+                result: Some(ValueId(1)),
+                origin: NO_ORIGIN,
+                kind: OpKind::Const(ConstTree::Dyn {
+                    data: Box::new(ConstTree::Unit),
+                    vtable: s_vt_clean_rec,
+                    concrete: conc_clean_rec_ty,
+                }),
+            },
+            Op {
+                result: Some(ValueId(2)),
+                origin: NO_ORIGIN,
+                kind: OpKind::Const(ConstTree::Dyn {
+                    data: Box::new(ConstTree::Unit),
+                    vtable: s_vt_clean_leaf,
+                    concrete: conc_clean_leaf_ty,
+                }),
+            },
+        ],
+        vec![
+            vd(box_dyn_clean_ty),
+            vd(box_dyn_clean_ty),
+            vd(box_dyn_clean_ty),
+        ],
+        RTerm::Return(None),
+    );
+
+    // Partition 1 (`part1$helper`):
+    // - Upcasts `&dyn DropTrait -> &dyn UpcastSuper` (`DynUpcast { slot: None }`) -> poisons `def_super`.
+    // - Forges `Box<dyn HostForged>` via `mires.host.rawfromjs` -> poisons `def_forged`.
+    // - Calls `mires_rc_strong_count_i32(&Rc<i32>)` -> poisons `def_count_obs` via count-observed `Rc<i32>`.
+    // - References all Partition-1 vtables via `ConstTree::Dyn`.
+    let helper_func = mk_func(
+        2,
+        vec![ValueId(0), ValueId(1)],
+        vec![ref_dyn_drop_ty, ref_rc_i32_ty],
+        unit_ty,
+        vec![
+            Op {
+                result: Some(ValueId(2)),
+                origin: NO_ORIGIN,
+                kind: OpKind::Cast {
+                    kind: CastKind::DynUpcast { slot: None },
+                    v: ValueId(0),
+                    from: ref_dyn_drop_ty,
+                    to: ref_dyn_super_ty,
+                },
+            },
+            Op {
+                result: Some(ValueId(3)),
+                origin: NO_ORIGIN,
+                kind: OpKind::Host {
+                    payload: HostPayload::Marker {
+                        section: s_rawfromjs_marker,
+                        def: DefinitionId {
+                            crate_id: std_crate,
+                            local_hash: 2,
+                        },
+                        helpers: vec![],
+                    },
+                    args: vec![],
+                },
+            },
+            Op {
+                result: Some(ValueId(4)),
+                origin: NO_ORIGIN,
+                kind: OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: ItemId {
+                            definition: DefinitionId {
+                                crate_id: alloc_crate,
+                                local_hash: 50,
+                            },
+                            instantiation: 0,
+                        },
+                        link_name: s_rc_sc,
+                    },
+                    args: vec![ValueId(1)],
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Standard(StandardOperation::NativeRcStrongCount),
+                },
+            },
+            Op {
+                result: Some(ValueId(5)),
+                origin: NO_ORIGIN,
+                kind: OpKind::Const(ConstTree::Dyn {
+                    data: Box::new(ConstTree::Unit),
+                    vtable: s_vt_drop_ok,
+                    concrete: conc_clean_leaf_ty,
+                }),
+            },
+            Op {
+                result: Some(ValueId(6)),
+                origin: NO_ORIGIN,
+                kind: OpKind::Const(ConstTree::Dyn {
+                    data: Box::new(ConstTree::Unit),
+                    vtable: s_vt_drop_custom,
+                    concrete: conc_custom_drop_ty,
+                }),
+            },
+            Op {
+                result: Some(ValueId(7)),
+                origin: NO_ORIGIN,
+                kind: OpKind::Const(ConstTree::Dyn {
+                    data: Box::new(ConstTree::Unit),
+                    vtable: s_vt_super_ok,
+                    concrete: conc_clean_leaf_ty,
+                }),
+            },
+            Op {
+                result: Some(ValueId(8)),
+                origin: NO_ORIGIN,
+                kind: OpKind::Const(ConstTree::Dyn {
+                    data: Box::new(ConstTree::Unit),
+                    vtable: s_vt_forged_ok,
+                    concrete: conc_clean_leaf_ty,
+                }),
+            },
+            Op {
+                result: Some(ValueId(9)),
+                origin: NO_ORIGIN,
+                kind: OpKind::Const(ConstTree::Dyn {
+                    data: Box::new(ConstTree::Unit),
+                    vtable: s_vt_count_obs,
+                    concrete: conc_count_obs_ty,
+                }),
+            },
+        ],
+        vec![
+            vd(ref_dyn_drop_ty),
+            vd(ref_rc_i32_ty),
+            vd(ref_dyn_super_ty),
+            vd(box_dyn_forged_ty),
+            vd(u32_ty),
+            vd(box_dyn_drop_ty),
+            vd(box_dyn_drop_ty),
+            vd(box_dyn_super_ty),
+            vd(box_dyn_forged_ty),
+            vd(box_dyn_count_obs_ty),
+        ],
+        RTerm::Return(None),
+    );
+
+    let mut sc_func = mk_func(
+        50,
+        vec![ValueId(0)],
+        vec![ref_rc_i32_ty],
+        u32_ty,
+        vec![],
+        vec![vd(ref_rc_i32_ty)],
+        RTerm::Return(None),
+    );
+    sc_func.item.definition.crate_id = alloc_crate;
+
+    let mut table = BTreeMap::new();
+    table.insert(
+        JsName::from("app$entry"),
+        mk_fn_item(FnItemSpec {
+            name: "app$entry",
+            crate_name: "app",
+            debug_path: "app::entry",
+            root: true,
+            provider: AllocatorProvider::Default,
+            interns: interns.clone(),
+            semantic: BodySemantic::Ordinary,
+            refs: &["part0$use_clean", "part1$helper"],
+            crate_id: user_crate,
+            local_hash: 1,
+        }),
+    );
+    table.insert(
+        JsName::from("part0$use_clean"),
+        mk_fn_item(FnItemSpec {
+            name: "part0$use_clean",
+            crate_name: "app",
+            debug_path: "app::use_clean",
+            root: false,
+            provider: AllocatorProvider::Default,
+            interns: interns.clone(),
+            semantic: BodySemantic::Ordinary,
+            refs: &["vt_clean_rec", "vt_clean_leaf"],
+            crate_id: user_crate,
+            local_hash: 3,
+        }),
+    );
+    table.insert(
+        JsName::from("part1$helper"),
+        mk_fn_item(FnItemSpec {
+            name: "part1$helper",
+            crate_name: "app",
+            debug_path: "app::helper",
+            root: false,
+            provider: AllocatorProvider::Default,
+            interns: interns.clone(),
+            semantic: BodySemantic::Ordinary,
+            refs: &[
+                "mires_rc_strong_count_i32",
+                "vt_drop_ok",
+                "vt_drop_custom",
+                "vt_super_ok",
+                "vt_forged_ok",
+                "vt_count_obs",
+            ],
+            crate_id: user_crate,
+            local_hash: 2,
+        }),
+    );
+    let sc_item_id = ItemId {
+        definition: DefinitionId {
+            crate_id: alloc_crate,
+            local_hash: 50,
+        },
+        instantiation: 0,
+    };
+    let sc_body = Body::Function(FnBody {
+        item: sc_item_id,
+        locals: IndexVec::new(),
+        blocks: IndexVec::new(),
+        semantic: BodySemantic::Standard(StandardOperation::NativeRcStrongCount),
+        signature: Signature {
+            arguments: vec![ref_rc_i32_ty],
+            result: u32_ty,
+            abi: AbiSignature::default(),
+        },
+    });
+    let sc_summary = ItemSummary::synthetic_available(
+        JsName::from("mires_rc_strong_count_i32"),
+        Some(sc_item_id),
+    )
+    .with_kind(ItemKind::Fn)
+    .with_linkage(Linkage::internal());
+    let sc_item = LinkItem {
+        name: JsName::from("mires_rc_strong_count_i32"),
+        kind: ItemKind::Fn,
+        crate_name: "alloc".to_owned(),
+        debug_path: "alloc::rc::mires_rc_strong_count".to_owned(),
+        js: String::new(),
+        refs: BTreeSet::new(),
+        zombies: Vec::new(),
+        linkage: Linkage::internal(),
+        synthesized: None,
+        map: Default::default(),
+        dts: None,
+        optimization: Default::default(),
+        allocator_provider: AllocatorProvider::Default,
+        jir: LinkJir::from_decoded(
+            sc_summary,
+            sc_body,
+            OriginTable::empty(StrId(0)),
+            interns.clone(),
+        ),
+    };
+    table.insert(JsName::from("mires_rc_strong_count_i32"), sc_item);
+    for (vname, vhash, tr, conc) in [
+        ("vt_clean_rec", 300, Some(def_clean), conc_clean_rec_ty),
+        ("vt_clean_leaf", 301, Some(def_clean), conc_clean_leaf_ty),
+        ("vt_drop_ok", 302, Some(def_drop), conc_clean_leaf_ty),
+        ("vt_drop_custom", 303, Some(def_drop), conc_custom_drop_ty),
+        ("vt_super_ok", 304, Some(def_super), conc_clean_leaf_ty),
+        ("vt_forged_ok", 305, Some(def_forged), conc_clean_leaf_ty),
+        ("vt_count_obs", 306, Some(def_count_obs), conc_count_obs_ty),
+    ] {
+        table.insert(JsName::from(vname), mk_vtable_item(vname, vhash, tr, conc));
+    }
+
+    let mut funcs: BTreeMap<JsName, Result<Func, Decline>> = BTreeMap::new();
+    funcs.insert(JsName::from("app$entry"), Ok(entry_func));
+    funcs.insert(JsName::from("part0$use_clean"), Ok(use_clean_func));
+    funcs.insert(JsName::from("part1$helper"), Ok(helper_func));
+    funcs.insert(JsName::from("mires_rc_strong_count_i32"), Ok(sc_func));
+
+    let partitions = vec![
+        vec![
+            JsName::from("app$entry"),
+            JsName::from("part0$use_clean"),
+            JsName::from("vt_clean_rec"),
+            JsName::from("vt_clean_leaf"),
+        ],
+        vec![
+            JsName::from("part1$helper"),
+            JsName::from("mires_rc_strong_count_i32"),
+            JsName::from("vt_drop_ok"),
+            JsName::from("vt_drop_custom"),
+            JsName::from("vt_super_ok"),
+            JsName::from("vt_forged_ok"),
+            JsName::from("vt_count_obs"),
+        ],
+    ];
+
+    let opts = speed_opts();
+    let solved = assert_full_parity(&table, &funcs, &partitions, &opts, ParityConfig::default());
+    let plan = &solved.analysis.plan;
+
+    // 1. Positive: `CleanConstraint` solved cleanly (including recursive Box<dyn CleanConstraint>,
+    //    String, NativeVec, count-unobserved NativeRc<str>, and repr-opaque HostBox).
+    assert!(
+        plan.is_noop_drop_dyn_principal(def_clean),
+        "closed-world no-op dyn CleanConstraint must be proven drop-free"
+    );
+    let empty_rcfree = BTreeSet::new();
+    for (label, ty) in [
+        ("dyn CleanConstraint", dyn_clean_ty),
+        ("Box<dyn CleanConstraint>", box_dyn_clean_ty),
+        ("Rc<dyn CleanConstraint>", rc_dyn_clean_ty),
+        ("Rc<[Box<dyn CleanConstraint>]>", rc_slice_box_dyn_clean_ty),
+    ] {
+        assert!(
+            !crate::analysis::heap::containers::ty_effectively_needs_drop_for_heap(
+                &interns.types,
+                ty,
+                plan,
+                &empty_rcfree,
+            ),
+            "{label} must NOT need drop / FinalizationRegistry registration"
+        );
+    }
+
+    // 2. Fail-closed negatives:
+    for (label, def, ty) in [
+        ("DropTrait (custom Drop vtable)", def_drop, box_dyn_drop_ty),
+        (
+            "UpcastSuper (upcast from droppable subtrait)",
+            def_super,
+            box_dyn_super_ty,
+        ),
+        (
+            "HostForged (RawFromJs hazard)",
+            def_forged,
+            box_dyn_forged_ty,
+        ),
+        (
+            "CountObsTrait (count-observed Rc<i32>)",
+            def_count_obs,
+            box_dyn_count_obs_ty,
+        ),
+    ] {
+        assert!(
+            !plan.is_noop_drop_dyn_principal(def),
+            "{label} MUST fail closed"
+        );
+        assert!(
+            crate::analysis::heap::containers::ty_effectively_needs_drop_for_heap(
+                &interns.types,
+                ty,
+                plan,
+                &empty_rcfree,
+            ),
+            "Box<{label}> MUST retain drop obligation"
+        );
+    }
+    assert!(
+        crate::analysis::heap::containers::ty_effectively_needs_drop_for_heap(
+            &interns.types,
+            box_dyn_auto_ty,
+            plan,
+            &empty_rcfree,
+        ),
+        "principal-less auto-trait Box<dyn Send> MUST fail closed"
+    );
+
+    // 3. Mode-invalidation soundness:
+    assert!(
+        !plan
+            .clone()
+            .without_native_vec()
+            .is_noop_drop_dyn_principal(def_clean),
+        "without_native_vec must invalidate noop_drop_dyn_principals"
+    );
+    let mut fat_plan = plan.clone();
+    fat_plan.set_fat_str(true);
+    assert!(
+        !fat_plan.is_noop_drop_dyn_principal(def_clean),
+        "set_fat_str(true) must invalidate noop_drop_dyn_principals"
+    );
+
+    // 4. Narrow Stage 2 cache slice hashing (Section 16):
+    let std_crate_ids = collect_std_crate_ids(&table);
+    let part_facts = scan_partitions_isolated(&table, &funcs, &partitions, &std_crate_ids, None);
+    let hash_p0 = |p: &HeapPlan| {
+        let mut h = Hasher128::new();
+        hash_partition_heap_slice(&mut h, &part_facts[0], p, solved.byte_views, false, false);
+        h.finish()
+    };
+    let h_base = hash_p0(plan);
+    let mut unrelated_plan = plan.clone();
+    Arc::make_mut(unrelated_plan.ext.as_mut().unwrap())
+        .noop_drop_dyn_principals
+        .insert(def_unrelated);
+    assert_eq!(
+        hash_p0(&unrelated_plan),
+        h_base,
+        "unrelated noop_drop_dyn_principals entry must NOT invalidate Partition 0 cache key"
+    );
+    let mut removed_clean = plan.clone();
+    Arc::make_mut(removed_clean.ext.as_mut().unwrap())
+        .noop_drop_dyn_principals
+        .remove(&def_clean);
+    assert_ne!(
+        hash_p0(&removed_clean),
+        h_base,
+        "removing partition-referenced def_clean from noop_drop_dyn_principals MUST invalidate Partition 0 cache key"
     );
 }

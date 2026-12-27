@@ -48,7 +48,7 @@ pub(crate) use collection::{
 };
 #[cfg(test)]
 pub(crate) use collection::{rewrite_collection, rewrite_collection_with_config, rewrite_hash_aux};
-pub(crate) use key_layout::{emit_pack_tuple, emit_unpack_tuple};
+pub(crate) use key_layout::{emit_pack_tuple, emit_unpack_tuple, emit_unwrap_slot_to_obj};
 pub(crate) use ssa::{try_build_ssa_op, try_build_ssa_op_with_proofs};
 
 /// Structural layout for a single-non-ZST-field newtype struct key `K` whose `PartialEq` and
@@ -109,6 +109,7 @@ pub(crate) const ADAPTIVE_STR_PROMOTE_THRESHOLD: f64 = 64.0;
 #[inline]
 pub(crate) fn is_adaptive_str_map_meta(
     table: &crate::jir::types::TypeTable,
+    interns: &crate::jir::interns::Interns,
     meta: mires_jir_ssa::repr::NativeMapMeta,
 ) -> bool {
     meta.checks_hash_capacity
@@ -119,7 +120,7 @@ pub(crate) fn is_adaptive_str_map_meta(
                 ..
             } | mires_jir_ssa::repr::NativeMapStorage::JsSet
         )
-        && key_ty_is_adaptive_str(table, meta.key_ty)
+        && key_ty_is_adaptive_str(table, interns, meta.key_ty)
 }
 
 /// Whole-program proofs computed by `plan::native_types::audit` that unlock pure custom
@@ -320,6 +321,8 @@ pub(crate) enum EntryKeyEncoding {
     U16SliceRef,
     /// Borrowed `&[u8]` fat slice.
     U8SliceRef,
+    /// Proven canonical JS object-identity thin raw pointer that may arrive as a `{ $b, $o }` slot.
+    ObjIdUnwrapSlot,
 }
 
 /// Representation of a map value stored in a scalarized `StdHashMap::entry` slot.

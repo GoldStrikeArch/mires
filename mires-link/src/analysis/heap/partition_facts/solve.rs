@@ -39,6 +39,10 @@ use crate::analysis::heap::boxes::{
     apply_pending_field_slot_borrows, solve_safe_field_ref_params_from_summaries, BoxFinalizeCtx,
     BoxScanAcc, BoxedSet, FieldRefCallDep, FieldRefParamSummary, PendingFieldSlotBorrow,
 };
+use crate::analysis::heap::containers::{
+    solve_noop_drop_dyn_principals, DynDropFuncFacts, DynDropSolveEnv, DynDropVtableFact,
+    VtableDropDeps,
+};
 use crate::analysis::heap::native_rc::{
     close_disqualified_rcs_from_entries, close_native_rc_plan_from_entries, native_rc_env_enabled,
     std_op_needs_rc_raw_map, std_op_observes_rc_count, NativeRcAuditAcc, NativeRcPlan,
@@ -612,22 +616,17 @@ fn finalize_partition_heap_solve(
     }
     let isolated_raw_alloc_needs_byte_slice_ref =
         reach.raw_alloc_reach.non_rc() && !eff_non_rc_raw_alloc && !byte_views.raw_byte_derefs();
-    let final_op_policy = InterceptedOpPolicy::baseline()
-        .with_flag(
-            InterceptedOpPolicy::TYPED_HEAP,
-            !matches!(typed_heap_mode, TypedHeapMode::Off),
-        )
-        .with_flag(InterceptedOpPolicy::NATIVE_STRING, next_string)
-        .with_flag(
-            InterceptedOpPolicy::NATIVE_VEC,
-            next_vec && !vec_internally_accessed.is_all(),
-        )
-        .with_flag(InterceptedOpPolicy::NATIVE_RC, next_native_rc)
-        .with_flag(InterceptedOpPolicy::FAT_STR, fat_str)
-        .with_flag(
-            InterceptedOpPolicy::RC_ALLOC_SLICE,
-            typed_heap_mode.is_unregistered() && !all_rc_retyped,
-        );
+    let native_vec_enabled = next_vec && !vec_internally_accessed.is_all();
+    let dyn_flags = DynDropPartitionFlags {
+        has_fallback_fn,
+        native_string_enabled: next_string,
+        native_vec_enabled,
+        unregistered_box_enabled: typed_heap_mode.is_unregistered()
+            && !effective_raw_alloc.non_rc(),
+        native_rc_enabled: next_native_rc,
+        fat_str,
+    };
+    let final_op_policy = build_final_op_policy(typed_heap_mode, &dyn_flags, all_rc_retyped);
     let ptr_world = merge_and_solve_ptr_world_dense(DensePtrWorldInput {
         facts,
         index,
@@ -650,7 +649,15 @@ fn finalize_partition_heap_solve(
     } else {
         world2_mode
     };
-    let native_vec_enabled = next_vec && !vec_internally_accessed.is_all();
+    let noop_drop_dyn_principals = solve_noop_drop_dyn_principals_for_partition(
+        facts,
+        index,
+        scratch,
+        &dyn_flags,
+        &vec_internally_accessed,
+        &rc_retyped,
+        &native_rc_plan,
+    );
     let plan_flags = HeapPlanFlags::empty()
         .with(HeapPlanFlags::NATIVE_STRING, next_string)
         .with(
@@ -678,6 +685,7 @@ fn finalize_partition_heap_solve(
         vec_internally_accessed,
         rc_retyped,
         native_rc_plan,
+        noop_drop_dyn_principals,
         isolated_raw_alloc_needs_byte_slice_ref,
         ptr_world,
     });
@@ -714,6 +722,7 @@ struct FinalHeapPlanParts {
     vec_internally_accessed: TrackedSet<TypeId>,
     rc_retyped: TrackedSet<TypeId>,
     native_rc_plan: NativeRcPlan,
+    noop_drop_dyn_principals: BTreeSet<DefinitionId>,
     isolated_raw_alloc_needs_byte_slice_ref: bool,
     ptr_world: PtrWorldPlan,
 }
@@ -783,6 +792,7 @@ fn build_final_heap_plan(parts: FinalHeapPlanParts) -> HeapPlan {
         isolated_raw_alloc_needs_byte_slice_ref: parts.isolated_raw_alloc_needs_byte_slice_ref,
         ptr_world: Some(parts.ptr_world),
         native_rc: parts.native_rc_plan,
+        noop_drop_dyn_principals: parts.noop_drop_dyn_principals,
     });
     plan
 }
@@ -2306,4 +2316,133 @@ fn solve_unboxed_box_types_dense(
         boxed_defs,
         raw_field_projected_defs,
     )
+}
+
+fn solve_noop_drop_dyn_principals_dense(
+    facts: &[&PartitionHeapFacts],
+    index: &DenseHeapIndex<'_>,
+    reachable_jir_list: &[u32],
+    fallback_items_list: &[u32],
+    env: &DynDropSolveEnv<'_>,
+) -> BTreeSet<DefinitionId> {
+    if env.has_fallback_fn {
+        return BTreeSet::new();
+    }
+    let mut func_facts: Vec<&DynDropFuncFacts> = Vec::new();
+    for &idx in reachable_jir_list {
+        let item = &index.items[idx as usize];
+        if let Some(ff) = facts[item.part_idx as usize]
+            .dyn_drop_funcs
+            .get(&item.local_idx)
+        {
+            func_facts.push(ff);
+        }
+    }
+    let mut owned_vtables: Vec<(&JsName, DynDropVtableFact<&JsName>)> = Vec::new();
+    for &idx in fallback_items_list {
+        let item = &index.items[idx as usize];
+        let pf = facts[item.part_idx as usize];
+        match item.fact.kind {
+            ItemKind::Fn => return BTreeSet::new(),
+            ItemKind::Static => {
+                if let Some(ff) = pf.dyn_drop_funcs.get(&item.local_idx) {
+                    func_facts.push(ff);
+                }
+            }
+            ItemKind::Vtable => {
+                let resolved = match pf.dyn_drop_vtables.get(&item.local_idx) {
+                    Some(vt) => DynDropVtableFact {
+                        trait_ref: vt.trait_ref,
+                        opaque: vt.opaque,
+                        drop_deps: vt.drop_deps.clone(),
+                        super_vtables: vt
+                            .super_vtables
+                            .iter()
+                            .map(|&s| &pf.str_pool[s as usize])
+                            .collect(),
+                    },
+                    None => DynDropVtableFact {
+                        trait_ref: None,
+                        opaque: true,
+                        drop_deps: VtableDropDeps {
+                            always_needs_drop: true,
+                            ..VtableDropDeps::default()
+                        },
+                        super_vtables: Vec::new(),
+                    },
+                };
+                owned_vtables.push((item.name, resolved));
+            }
+            ItemKind::Alloc | ItemKind::Const | ItemKind::Import => {}
+        }
+    }
+    let vtable_refs: Vec<(&JsName, &DynDropVtableFact<&JsName>)> =
+        owned_vtables.iter().map(|(n, vt)| (*n, vt)).collect();
+    solve_noop_drop_dyn_principals(env, &func_facts, &vtable_refs)
+}
+
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "finalized partition heap-mode flags passed into dyn-drop solver"
+)]
+struct DynDropPartitionFlags {
+    has_fallback_fn: bool,
+    native_string_enabled: bool,
+    native_vec_enabled: bool,
+    unregistered_box_enabled: bool,
+    native_rc_enabled: bool,
+    fat_str: bool,
+}
+
+fn solve_noop_drop_dyn_principals_for_partition(
+    facts: &[&PartitionHeapFacts],
+    index: &DenseHeapIndex<'_>,
+    scratch: &DenseReachScratch,
+    flags: &DynDropPartitionFlags,
+    vec_internally_accessed: &TrackedSet<TypeId>,
+    rc_retyped: &TrackedSet<TypeId>,
+    native_rc_plan: &NativeRcPlan,
+) -> BTreeSet<DefinitionId> {
+    let empty_vec_from_raw = TrackedSet::empty();
+    solve_noop_drop_dyn_principals_dense(
+        facts,
+        index,
+        &scratch.reachable_jir_list,
+        &scratch.fallback_items_list,
+        &DynDropSolveEnv {
+            has_fallback_fn: flags.has_fallback_fn,
+            native_string_enabled: flags.native_string_enabled,
+            native_vec_enabled: flags.native_vec_enabled,
+            vec_internally_accessed,
+            vec_from_raw_disqualified: &empty_vec_from_raw,
+            unregistered_box_enabled: flags.unregistered_box_enabled,
+            native_rc_enabled: flags.native_rc_enabled,
+            rc_retyped,
+            native_rc_plan,
+            fat_str: flags.fat_str,
+        },
+    )
+}
+
+fn build_final_op_policy(
+    typed_heap_mode: TypedHeapMode,
+    flags: &DynDropPartitionFlags,
+    all_rc_retyped: bool,
+) -> InterceptedOpPolicy {
+    InterceptedOpPolicy::baseline()
+        .with_flag(
+            InterceptedOpPolicy::TYPED_HEAP,
+            !matches!(typed_heap_mode, TypedHeapMode::Off),
+        )
+        .with_flag(
+            InterceptedOpPolicy::NATIVE_STRING,
+            flags.native_string_enabled,
+        )
+        .with_flag(InterceptedOpPolicy::NATIVE_VEC, flags.native_vec_enabled)
+        .with_flag(InterceptedOpPolicy::NATIVE_RC, flags.native_rc_enabled)
+        .with_flag(InterceptedOpPolicy::FAT_STR, flags.fat_str)
+        .with_flag(
+            InterceptedOpPolicy::RC_ALLOC_SLICE,
+            typed_heap_mode.is_unregistered() && !all_rc_retyped,
+        )
 }

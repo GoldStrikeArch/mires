@@ -3458,7 +3458,7 @@ fn compute_group_storage(
                         .as_ref()
                         .filter(|nt| nt.outer_ty == raw_k)
                         .map_or(raw_k, |nt| nt.inner_ty);
-                    map::key_ty_is_adaptive_str(&interns.types, k_ty)
+                    map::key_ty_is_adaptive_str(&interns.types, interns, k_ty)
                 })
             });
         if is_adaptive_str {
@@ -8453,7 +8453,7 @@ fn validate_collection_group_items(
                         .filter_map(|name| table.get(name)?.jir.interns())
                         .find(|interns| interns.types.get(m).is_some())
                         .is_some_and(|interns| {
-                            map::is_adaptive_str_map_meta(&interns.types, *baked)
+                            map::is_adaptive_str_map_meta(&interns.types, interns, *baked)
                         });
                     if baked_adaptive {
                         if !matches!(storage, MapStorage::AdaptiveStrMap { .. }) {

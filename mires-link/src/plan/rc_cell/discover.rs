@@ -3079,6 +3079,134 @@ pub(super) fn discover_candidates<F: Borrow<Func>>(
 /// Coinductive drop-free check for `ty` under `default_allocator` and the current `active_rc` set.
 /// Returns `true` only when dropping a value of type `ty` has NO observable user `Drop` side
 /// effects (never runs custom `Drop::drop` impls and never observes deallocation via raw pointers).
+/// Pushes child element types of a known stdlib container carrying `has_own_drop()` onto `stack`,
+/// returning `false` (fail closed) if the container is unsupported or its backing allocator/mode
+/// makes dropping it observable.
+fn push_own_drop_container_children(
+    table: &TypeTable,
+    ty: TypeId,
+    desc: &mires_object::jir::types::TypeDescriptor,
+    is_committed_native: bool,
+    heap: &crate::analysis::heap::HeapPlan,
+    stack: &mut Vec<TypeId>,
+) -> bool {
+    let TypeKind::Adt { args, .. } = &desc.kind else {
+        return false;
+    };
+    if desc.allocator() != AllocatorIdentity::Global {
+        return false;
+    }
+    match desc.candidate() {
+        RepresentationCandidate::String
+            if !heap.non_rc_raw_alloc_reachable() || heap.native_string_enabled() =>
+        {
+            true
+        }
+        RepresentationCandidate::Vec
+            if !heap.non_rc_raw_alloc_reachable()
+                && (heap.is_native_vec_ty(table, ty)
+                    || (heap.is_unregistered_typed_heap()
+                        && !heap.has_vec_from_raw_disqualified())) =>
+        {
+            args.first().is_some_and(|&elem| {
+                stack.push(elem);
+                true
+            })
+        }
+        RepresentationCandidate::Box
+            if heap.typed_heap_enabled() && !heap.non_rc_raw_alloc_reachable() =>
+        {
+            args.first().is_some_and(|&elem| {
+                stack.push(elem);
+                true
+            })
+        }
+        RepresentationCandidate::Rc | RepresentationCandidate::Arc
+            if !heap.non_rc_raw_alloc_reachable()
+                && heap.is_native_rc_ty(table, ty)
+                && heap
+                    .native_rc_plan()
+                    .is_some_and(|plan| !plan.is_count_observed(ty)) =>
+        {
+            args.first().is_some_and(|&elem| {
+                stack.push(elem);
+                true
+            })
+        }
+        RepresentationCandidate::BTreeMap
+            if !heap.non_rc_raw_alloc_reachable() || is_committed_native =>
+        {
+            if args.len() >= 2 {
+                stack.push(args[0]);
+                stack.push(args[1]);
+                true
+            } else {
+                false
+            }
+        }
+        RepresentationCandidate::None
+        | RepresentationCandidate::Box
+        | RepresentationCandidate::Vec
+        | RepresentationCandidate::String
+        | RepresentationCandidate::BTreeMap
+        | RepresentationCandidate::StructuralEqEnum
+        | RepresentationCandidate::Rc
+        | RepresentationCandidate::Arc
+        | RepresentationCandidate::RefCell
+        | RepresentationCandidate::RefCellRef
+        | RepresentationCandidate::RefCellRefMut
+        | RepresentationCandidate::Mutex
+        | RepresentationCandidate::MutexGuard
+        | RepresentationCandidate::RwLock
+        | RepresentationCandidate::RwLockReadGuard
+        | RepresentationCandidate::RwLockWriteGuard => match desc.boundary_kind() {
+            BoundaryKind::BTreeMap if !heap.non_rc_raw_alloc_reachable() || is_committed_native => {
+                if args.len() >= 2 {
+                    stack.push(args[0]);
+                    stack.push(args[1]);
+                    true
+                } else {
+                    false
+                }
+            }
+            BoundaryKind::BTreeSet if !heap.non_rc_raw_alloc_reachable() || is_committed_native => {
+                args.first().is_some_and(|&elem| {
+                    stack.push(elem);
+                    true
+                })
+            }
+            BoundaryKind::BTreeMap
+            | BoundaryKind::BTreeSet
+            | BoundaryKind::None
+            | BoundaryKind::String
+            | BoundaryKind::Vec
+            | BoundaryKind::Option
+            | BoundaryKind::Result
+            | BoundaryKind::Box
+            | BoundaryKind::StdHashMap
+            | BoundaryKind::HostHashMap
+            | BoundaryKind::StdHashSet
+            | BoundaryKind::HostHashSet
+            | BoundaryKind::JsMapEntries
+            | BoundaryKind::JsBTreeMapEntries
+            | BoundaryKind::JsSetEntries
+            | BoundaryKind::JsBTreeSetEntries
+            | BoundaryKind::HostAny
+            | BoundaryKind::JsString
+            | BoundaryKind::JsArray
+            | BoundaryKind::JsUint8Array
+            | BoundaryKind::JsFn
+            | BoundaryKind::Promise
+            | BoundaryKind::TypedPromise
+            | BoundaryKind::Opaque
+            | BoundaryKind::JsObject
+            | BoundaryKind::HostBox
+            | BoundaryKind::DisposableCallback
+            | BoundaryKind::JsCallback => false,
+        },
+    }
+}
+
 pub(super) fn payload_is_drop_free(
     table: &TypeTable,
     raw_ty: TypeId,
@@ -3169,118 +3297,33 @@ pub(super) fn payload_is_drop_free(
                 | BoundaryKind::JsCallback => {}
             }
         }
+        // Check `TypeKind::Dynamic` before `has_own_drop()` because trait objects may carry
+        // `DropKind::Own`; closed-world CHA proves every concrete vtable's drop is a no-op.
+        if let TypeKind::Dynamic {
+            principal: Some(def),
+            ..
+        } = &desc.kind
+        {
+            if heap.is_noop_drop_dyn_principal(*def) {
+                continue;
+            }
+            return false;
+        }
         if desc.layout.has_own_drop() {
             if active_rc.contains(&ty) || active_rc.contains(&peeled) {
                 continue;
             }
-            let TypeKind::Adt { args, .. } = &desc.kind else {
-                return false;
-            };
-            if desc.allocator() != AllocatorIdentity::Global {
-                return false;
+            if push_own_drop_container_children(
+                table,
+                ty,
+                desc,
+                is_committed_native,
+                heap,
+                &mut stack,
+            ) {
+                continue;
             }
-            match desc.candidate() {
-                RepresentationCandidate::String
-                    if !heap.non_rc_raw_alloc_reachable() || heap.native_string_enabled() =>
-                {
-                    continue;
-                }
-                RepresentationCandidate::Vec
-                    if !heap.non_rc_raw_alloc_reachable()
-                        && (heap.is_native_vec_ty(table, ty)
-                            || (heap.is_unregistered_typed_heap()
-                                && !heap.has_vec_from_raw_disqualified())) =>
-                {
-                    if let Some(&elem) = args.first() {
-                        stack.push(elem);
-                        continue;
-                    }
-                    return false;
-                }
-                RepresentationCandidate::Box
-                    if heap.typed_heap_enabled() && !heap.non_rc_raw_alloc_reachable() =>
-                {
-                    if let Some(&elem) = args.first() {
-                        stack.push(elem);
-                        continue;
-                    }
-                    return false;
-                }
-                RepresentationCandidate::BTreeMap
-                    if !heap.non_rc_raw_alloc_reachable() || is_committed_native =>
-                {
-                    if args.len() >= 2 {
-                        stack.push(args[0]);
-                        stack.push(args[1]);
-                        continue;
-                    }
-                    return false;
-                }
-                RepresentationCandidate::None
-                | RepresentationCandidate::Box
-                | RepresentationCandidate::Vec
-                | RepresentationCandidate::String
-                | RepresentationCandidate::BTreeMap
-                | RepresentationCandidate::StructuralEqEnum
-                | RepresentationCandidate::Rc
-                | RepresentationCandidate::Arc
-                | RepresentationCandidate::RefCell
-                | RepresentationCandidate::RefCellRef
-                | RepresentationCandidate::RefCellRefMut
-                | RepresentationCandidate::Mutex
-                | RepresentationCandidate::MutexGuard
-                | RepresentationCandidate::RwLock
-                | RepresentationCandidate::RwLockReadGuard
-                | RepresentationCandidate::RwLockWriteGuard => match desc.boundary_kind() {
-                    BoundaryKind::BTreeMap
-                        if !heap.non_rc_raw_alloc_reachable() || is_committed_native =>
-                    {
-                        if args.len() >= 2 {
-                            stack.push(args[0]);
-                            stack.push(args[1]);
-                            continue;
-                        }
-                        return false;
-                    }
-                    BoundaryKind::BTreeSet
-                        if !heap.non_rc_raw_alloc_reachable() || is_committed_native =>
-                    {
-                        if let Some(&elem) = args.first() {
-                            stack.push(elem);
-                            continue;
-                        }
-                        return false;
-                    }
-                    BoundaryKind::BTreeMap
-                    | BoundaryKind::BTreeSet
-                    | BoundaryKind::None
-                    | BoundaryKind::String
-                    | BoundaryKind::Vec
-                    | BoundaryKind::Option
-                    | BoundaryKind::Result
-                    | BoundaryKind::Box
-                    | BoundaryKind::StdHashMap
-                    | BoundaryKind::HostHashMap
-                    | BoundaryKind::StdHashSet
-                    | BoundaryKind::HostHashSet
-                    | BoundaryKind::JsMapEntries
-                    | BoundaryKind::JsBTreeMapEntries
-                    | BoundaryKind::JsSetEntries
-                    | BoundaryKind::JsBTreeSetEntries
-                    | BoundaryKind::HostAny
-                    | BoundaryKind::JsString
-                    | BoundaryKind::JsArray
-                    | BoundaryKind::JsUint8Array
-                    | BoundaryKind::JsFn
-                    | BoundaryKind::Promise
-                    | BoundaryKind::TypedPromise
-                    | BoundaryKind::Opaque
-                    | BoundaryKind::JsObject
-                    | BoundaryKind::HostBox
-                    | BoundaryKind::DisposableCallback
-                    | BoundaryKind::JsCallback => return false,
-                },
-            }
+            return false;
         }
         if let Some(inner) = desc.js.transparent {
             stack.push(inner.ty);

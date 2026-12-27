@@ -9,6 +9,15 @@ use mires_runtime::rt_helper::ShimHelper;
 use super::super::{shim_call, value, JsCx, Res};
 use super::Lowered;
 
+/// Field names for intercepted `EncodeUtf16<'a>` JS lowering.
+struct EncodeUtf16LayoutKeys {
+    chars: String,
+    extra: String,
+    str_field: &'static str,
+    start: &'static str,
+    end: &'static str,
+}
+
 /// Expected result handling for a native `String` call lowered by
 /// [`JsCx::lower_native_string_call_with_result`].
 #[derive(Clone, Copy, Debug)]
@@ -1318,7 +1327,7 @@ impl JsCx<'_> {
             return Ok(None);
         }
         let res_ty = self.ty_of(result)?;
-        let Some((chars_key, extra_key)) = self.encode_utf16_outer_keys(res_ty) else {
+        let Some(keys) = self.encode_utf16_layout_keys(res_ty) else {
             return Ok(None);
         };
         let mut setup = Vec::new();
@@ -1333,11 +1342,11 @@ impl JsCx<'_> {
         };
         let s = self.bind_atom(&mut setup, s_host).into_expr();
         let chars_obj = jsast::object_of(vec![
-            ("s", s.clone()),
-            ("i", jsast::num(0)),
-            ("e", jsast::member(s, "length")),
+            (keys.str_field, s.clone()),
+            (keys.start, jsast::num(0)),
+            (keys.end, jsast::member(s, "length")),
         ]);
-        let iter_obj = jsast::object(vec![(chars_key, chars_obj), (extra_key, jsast::num(0))]);
+        let iter_obj = jsast::object(vec![(keys.chars, chars_obj), (keys.extra, jsast::num(0))]);
         Ok(Some(Lowered::Value(setup, iter_obj)))
     }
 
@@ -1353,25 +1362,25 @@ impl JsCx<'_> {
             return Ok(None);
         }
         let iter_ty = self.peel_ref_pointee(self.ty_of(*iter_ref_v)?)?;
-        let Some((chars_key, _extra_key)) = self.encode_utf16_outer_keys(iter_ty) else {
+        let Some(keys) = self.encode_utf16_layout_keys(iter_ty) else {
             return Ok(None);
         };
         let Some(result) = op.result else {
             let mut setup = Vec::new();
             let iter_expr = self.expr_of(*iter_ref_v)?;
             let iter_id = self.bind_atom(&mut setup, iter_expr).into_expr();
-            let (bind_c, c_id) = self.temp(jsast::member(iter_id, chars_key));
+            let (bind_c, c_id) = self.temp(jsast::member(iter_id, keys.chars));
             setup.push(bind_c);
-            let (bind_i, i_id) = self.temp(jsast::member(c_id.clone(), "i"));
+            let (bind_i, i_id) = self.temp(jsast::member(c_id.clone(), keys.start));
             setup.push(bind_i);
             setup.push(jsast::if_(
                 jsast::binary(
                     jsast::BinOp::Lt,
                     i_id.clone(),
-                    jsast::member(c_id.clone(), "e"),
+                    jsast::member(c_id.clone(), keys.end),
                 ),
                 vec![jsast::assign_stmt(
-                    jsast::AssignTarget::member(c_id, "i"),
+                    jsast::AssignTarget::member(c_id, keys.start),
                     jsast::binary(
                         jsast::BinOp::BitOr,
                         jsast::binary(jsast::BinOp::Add, i_id, jsast::num(1)),
@@ -1393,12 +1402,12 @@ impl JsCx<'_> {
         let mut setup = Vec::new();
         let iter_expr = self.expr_of(*iter_ref_v)?;
         let iter_id = self.bind_atom(&mut setup, iter_expr).into_expr();
-        let (bind_c, c_id) = self.temp(jsast::member(iter_id, chars_key));
+        let (bind_c, c_id) = self.temp(jsast::member(iter_id, keys.chars));
         setup.push(bind_c);
-        let (bind_i, i_id) = self.temp(jsast::member(c_id.clone(), "i"));
+        let (bind_i, i_id) = self.temp(jsast::member(c_id.clone(), keys.start));
         setup.push(bind_i);
         let unit = jsast::method_call(
-            jsast::member(c_id.clone(), "s"),
+            jsast::member(c_id.clone(), keys.str_field),
             "charCodeAt",
             vec![i_id.clone()],
         );
@@ -1418,11 +1427,11 @@ impl JsCx<'_> {
             jsast::binary(
                 jsast::BinOp::Lt,
                 i_id.clone(),
-                jsast::member(c_id.clone(), "e"),
+                jsast::member(c_id.clone(), keys.end),
             ),
             vec![
                 jsast::assign_stmt(
-                    jsast::AssignTarget::member(c_id, "i"),
+                    jsast::AssignTarget::member(c_id, keys.start),
                     jsast::binary(
                         jsast::BinOp::BitOr,
                         jsast::binary(jsast::BinOp::Add, i_id, jsast::num(1)),
@@ -1447,7 +1456,7 @@ impl JsCx<'_> {
             return Ok(None);
         }
         let iter_ty = self.peel_ref_pointee(self.ty_of(*iter_ref_v)?)?;
-        let Some((chars_key, _extra_key)) = self.encode_utf16_outer_keys(iter_ty) else {
+        let Some(keys) = self.encode_utf16_layout_keys(iter_ty) else {
             return Ok(None);
         };
         let Some(result) = op.result else {
@@ -1464,14 +1473,14 @@ impl JsCx<'_> {
         let mut setup = Vec::new();
         let iter_expr = self.expr_of(*iter_ref_v)?;
         let iter_id = self.bind_atom(&mut setup, iter_expr).into_expr();
-        let (bind_c, c_id) = self.temp(jsast::member(iter_id, chars_key));
+        let (bind_c, c_id) = self.temp(jsast::member(iter_id, keys.chars));
         setup.push(bind_c);
         let rem_expr = jsast::binary(
             jsast::BinOp::BitOr,
             jsast::binary(
                 jsast::BinOp::Sub,
-                jsast::member(c_id.clone(), "e"),
-                jsast::member(c_id, "i"),
+                jsast::member(c_id.clone(), keys.end),
+                jsast::member(c_id, keys.start),
             ),
             jsast::num(0),
         );
@@ -1500,20 +1509,20 @@ impl JsCx<'_> {
             return Ok(None);
         }
         let iter_ty = self.ty_of(*iter_v)?;
-        let Some((chars_key, _extra_key)) = self.encode_utf16_outer_keys(iter_ty) else {
+        let Some(keys) = self.encode_utf16_layout_keys(iter_ty) else {
             return Ok(None);
         };
         let mut setup = Vec::new();
         let iter_expr = self.expr_of(*iter_v)?;
         let iter_id = self.bind_atom(&mut setup, iter_expr).into_expr();
-        let (bind_c, c_id) = self.temp(jsast::member(iter_id, chars_key));
+        let (bind_c, c_id) = self.temp(jsast::member(iter_id, keys.chars));
         setup.push(bind_c);
         let count = jsast::binary(
             jsast::BinOp::BitOr,
             jsast::binary(
                 jsast::BinOp::Sub,
-                jsast::member(c_id.clone(), "e"),
-                jsast::member(c_id, "i"),
+                jsast::member(c_id.clone(), keys.end),
+                jsast::member(c_id, keys.start),
             ),
             jsast::num(0),
         );
@@ -1579,23 +1588,23 @@ impl JsCx<'_> {
             return Ok(None);
         }
         let iter_ty = self.ty_of(*iter_v)?;
-        let Some((chars_key, extra_key)) = self.encode_utf16_outer_keys(iter_ty) else {
+        let Some(keys) = self.encode_utf16_layout_keys(iter_ty) else {
             return Ok(None);
         };
         let mut setup = Vec::new();
         let iter_expr = self.expr_of(*iter_v)?;
         let iter_id = self.bind_atom(&mut setup, iter_expr).into_expr();
-        let (bind_c, c_id) = self.temp(jsast::member(iter_id.clone(), chars_key));
+        let (bind_c, c_id) = self.temp(jsast::member(iter_id.clone(), keys.chars));
         setup.push(bind_c);
-        // `c.s` is already a host UTF-16 JS string (even in `Bytes` mode, because
+        // `c.<str_field>` is already a host UTF-16 JS string (even in `Bytes` mode, because
         // `lower_str_encode_utf16` already decoded it via `BstrOut`).
         let call = shim_call(
             ShimHelper::HstrToU16Vec,
             vec![
-                jsast::member(c_id.clone(), "s"),
-                jsast::member(c_id.clone(), "i"),
-                jsast::member(c_id, "e"),
-                jsast::member(iter_id, extra_key),
+                jsast::member(c_id.clone(), keys.str_field),
+                jsast::member(c_id.clone(), keys.start),
+                jsast::member(c_id, keys.end),
+                jsast::member(iter_id, keys.extra),
             ],
         );
         Ok(Some(Lowered::Value(setup, call)))
@@ -1618,7 +1627,9 @@ impl JsCx<'_> {
         if use_utf16_str_vec {
             // Validate eligibility before emitting vec_id setup so declined paths stay clean.
             if self.direct_encode_utf16_str_arg(*iter_v).is_none()
-                && self.encode_utf16_outer_keys(self.ty_of(*iter_v)?).is_none()
+                && self
+                    .encode_utf16_layout_keys(self.ty_of(*iter_v)?)
+                    .is_none()
             {
                 return Ok(None);
             }
@@ -1677,7 +1688,7 @@ impl JsCx<'_> {
             return Ok(None);
         }
         let iter_ty = self.ty_of(*iter_v)?;
-        let Some((chars_key, extra_key)) = self.encode_utf16_outer_keys(iter_ty) else {
+        let Some(keys) = self.encode_utf16_layout_keys(iter_ty) else {
             return Ok(None);
         };
         let mut setup = Vec::new();
@@ -1685,16 +1696,16 @@ impl JsCx<'_> {
         let vec_id = self.bind_atom(&mut setup, vec_expr).into_expr();
         let iter_expr = self.expr_of(*iter_v)?;
         let iter_id = self.bind_atom(&mut setup, iter_expr).into_expr();
-        let (bind_c, c_id) = self.temp(jsast::member(iter_id.clone(), chars_key));
+        let (bind_c, c_id) = self.temp(jsast::member(iter_id.clone(), keys.chars));
         setup.push(bind_c);
         setup.push(jsast::expr_stmt(shim_call(
             ShimHelper::HstrExtendU16Vec,
             vec![
                 vec_id,
-                jsast::member(c_id.clone(), "s"),
-                jsast::member(c_id.clone(), "i"),
-                jsast::member(c_id, "e"),
-                jsast::member(iter_id, extra_key),
+                jsast::member(c_id.clone(), keys.str_field),
+                jsast::member(c_id.clone(), keys.start),
+                jsast::member(c_id, keys.end),
+                jsast::member(iter_id, keys.extra),
             ],
         )));
         Ok(Some(Lowered::Done(setup)))
@@ -1725,19 +1736,22 @@ impl JsCx<'_> {
             return Ok(None);
         }
         let iter_ty = self.ty_of(iter_v)?;
-        let Some((chars_key, extra_key)) = self.encode_utf16_outer_keys(iter_ty) else {
+        let Some(keys) = self.encode_utf16_layout_keys(iter_ty) else {
             return Ok(None);
         };
         let iter_expr = self.expr_of(iter_v)?;
         let iter_id = self.bind_atom(setup, iter_expr).into_expr();
-        let (bind_c, c_id) = self.temp(jsast::member(iter_id.clone(), chars_key));
+        let (bind_c, c_id) = self.temp(jsast::member(iter_id.clone(), keys.chars));
         setup.push(bind_c);
-        let (bind_x, x_id) = self.temp(jsast::member(iter_id, extra_key));
+        let (bind_x, x_id) = self.temp(jsast::member(iter_id, keys.extra));
         setup.push(bind_x);
         let slice = jsast::method_call(
-            jsast::member(c_id.clone(), "s"),
+            jsast::member(c_id.clone(), keys.str_field),
             "slice",
-            vec![jsast::member(c_id.clone(), "i"), jsast::member(c_id, "e")],
+            vec![
+                jsast::member(c_id.clone(), keys.start),
+                jsast::member(c_id, keys.end),
+            ],
         );
         let full = jsast::cond(
             x_id.clone(),
@@ -2471,10 +2485,10 @@ impl JsCx<'_> {
         }
     }
 
-    fn encode_utf16_outer_keys(
+    fn encode_utf16_layout_keys(
         &self,
         ty: mires_object::jir::types::TypeId,
-    ) -> Option<(String, String)> {
+    ) -> Option<EncodeUtf16LayoutKeys> {
         let peeled = self.table.peeled(ty);
         let mires_object::jir::types::TypeKind::Adt {
             kind: mires_object::jir::types::AdtKind::Struct { fields, .. },
@@ -2486,12 +2500,56 @@ impl JsCx<'_> {
         let find_field = |wanted: &str| {
             fields.iter().find_map(|f| {
                 let name = value::key_name(self.interns, f.key)?;
-                (name == wanted).then_some(name)
+                (name == wanted).then_some((name, f.ty))
             })
         };
-        let chars_key = find_field("chars")?;
-        let extra_key = find_field("extra")?;
-        Some((chars_key, extra_key))
+        let (chars, chars_ty) = find_field("chars")?;
+        let (extra, _extra_ty) = find_field("extra")?;
+        // When `Chars` uses the patched 3-field `{ s: &str, start: usize, end: usize }` layout,
+        // emit those exact Rust field keys so `abi_flat` recursive/niche unpacking and repacking
+        // of by-value `EncodeUtf16` (or `Map<EncodeUtf16, F>`) is an exact identity.
+        let use_patched_chars = self
+            .table
+            .get(self.table.peeled(chars_ty))
+            .is_some_and(|d| {
+                matches!(
+                    &d.kind,
+                    mires_object::jir::types::TypeKind::Adt {
+                        kind: mires_object::jir::types::AdtKind::Struct { name, fields, .. },
+                        ..
+                    } if self.interns.str(*name) == Some("Chars")
+                        && fields.len() == 3
+                        && fields
+                            .iter()
+                            .any(|f| value::key_name(self.interns, f.key).as_deref() == Some("s"))
+                        && fields.iter().any(
+                            |f| value::key_name(self.interns, f.key).as_deref() == Some("start")
+                        )
+                        && fields
+                            .iter()
+                            .any(|f| value::key_name(self.interns, f.key).as_deref() == Some("end"))
+                )
+            });
+        let (str_field, start, end) = if use_patched_chars {
+            ("s", "start", "end")
+        } else {
+            ("s", "i", "e")
+        };
+        Some(EncodeUtf16LayoutKeys {
+            chars,
+            extra,
+            str_field,
+            start,
+            end,
+        })
+    }
+
+    fn encode_utf16_outer_keys(
+        &self,
+        ty: mires_object::jir::types::TypeId,
+    ) -> Option<(String, String)> {
+        let keys = self.encode_utf16_layout_keys(ty)?;
+        Some((keys.chars, keys.extra))
     }
 
     fn build_from_utf16_error_val(
@@ -4826,5 +4884,576 @@ mod tests {
                 && js_escape.contains("std_encode_utf16_next"),
             "Bytes mode escaping EncodeUtf16 MUST fail closed to Rust fallback:\n{js_escape}"
         );
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "builds HostUtf16 lowercase + encode_utf16 + size_hint + next function with patched 3-field Chars and verifies exact UTF-16 output in Node"
+    )]
+    fn host_utf16_lowercase_encode_utf16_patched_chars_matches_rust_in_node() {
+        use mires_jir_ssa::repr::{FuncBuilder, OpKind, RCallee, RTerm, Root};
+        use mires_object::jir::interns::Interns;
+        use mires_object::jir::origin::{CallerLocation, OriginId};
+        use mires_object::jir::semantic::{
+            AbiSignature, Body, BodySemantic, CallSemantic, DefinitionId, DropGlue, FnBody, ItemId,
+            Signature,
+        };
+        use mires_object::jir::summary::ItemSummary;
+        use mires_object::jir::types::{
+            AdtKind, EnumTagLayout, FieldDescriptor, FieldKey, IntWidth, JsFacts, LayoutFacts,
+            NominalAbi, PinnedBoundary, PointerForm, StructCandidate, StructMeta, TypeDescriptor,
+            TypeId, TypeKind, VariantDescriptor, WireEnumRepr,
+        };
+
+        let mut interns = Interns::default();
+        let sym_str_low = interns.intern_str("std_str_to_lowercase");
+        let sym_str_as_str = interns.intern_str("std_string_as_str");
+        let sym_str_enc = interns.intern_str("std_str_encode_utf16");
+        let sym_enc_next = interns.intern_str("std_encode_utf16_next");
+        let sym_enc_hint = interns.intern_str("std_encode_utf16_size_hint");
+        let sym_chars_name = interns.intern_str("Chars");
+        let sym_enc_name = interns.intern_str("EncodeUtf16");
+        let sym_string_name = interns.intern_str("String");
+        let sym_chars = interns.intern_str("chars");
+        let sym_extra = interns.intern_str("extra");
+        let sym_s = interns.intern_str("s");
+        let sym_start = interns.intern_str("start");
+        let sym_end = interns.intern_str("end");
+        let sym_none = interns.intern_str("None");
+        let sym_some = interns.intern_str("Some");
+        let sym_f0 = interns.intern_str("0");
+
+        let sized = |size: u64, align: u64| {
+            LayoutFacts::sized(size, std::num::NonZeroU64::new(align).unwrap())
+        };
+        let t_u16 = TypeId(10);
+        interns.intern_type(TypeDescriptor {
+            id: t_u16,
+            name: None,
+            kind: TypeKind::Integer {
+                signed: false,
+                width: IntWidth::W16,
+            },
+            layout: sized(2, 2),
+            js: JsFacts::plain(t_u16),
+        });
+        let t_usize = TypeId(11);
+        interns.intern_type(TypeDescriptor {
+            id: t_usize,
+            name: None,
+            kind: TypeKind::Integer {
+                signed: false,
+                width: IntWidth::W32,
+            },
+            layout: sized(4, 4),
+            js: JsFacts::plain(t_usize),
+        });
+        let t_str = TypeId(12);
+        interns.intern_type(TypeDescriptor {
+            id: t_str,
+            name: None,
+            kind: TypeKind::Str,
+            layout: LayoutFacts::unsized_layout(0, std::num::NonZeroU64::new(1).unwrap()),
+            js: JsFacts::plain(t_str),
+        });
+        let t_ref_str = TypeId(13);
+        let mut ref_str_desc = TypeDescriptor {
+            id: t_ref_str,
+            name: None,
+            kind: TypeKind::Reference {
+                mutable: false,
+                pointee: t_str,
+            },
+            layout: sized(16, 8),
+            js: JsFacts::plain(t_ref_str),
+        };
+        ref_str_desc.js.shape = mires_object::jir::types::JsShape::Pointer(PointerForm::Str);
+        interns.intern_type(ref_str_desc);
+
+        let t_string = TypeId(14);
+        interns.intern_type(TypeDescriptor {
+            id: t_string,
+            name: Some(sym_string_name),
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 2,
+                    local_hash: 14,
+                },
+                args: Vec::new(),
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: sym_string_name,
+                    fields: mires_object::index_vec::IndexVec::new(),
+                    meta: StructMeta {
+                        candidate: StructCandidate::String,
+                        ..StructMeta::default()
+                    },
+                },
+            },
+            layout: sized(24, 8),
+            js: JsFacts {
+                is_indirect: true,
+                ..JsFacts::plain(t_string)
+            },
+        });
+        let t_ref_string = TypeId(15);
+        interns.intern_type(TypeDescriptor {
+            id: t_ref_string,
+            name: None,
+            kind: TypeKind::Reference {
+                mutable: false,
+                pointee: t_string,
+            },
+            layout: sized(8, 8),
+            js: JsFacts::plain(t_ref_string),
+        });
+
+        let t_chars = TypeId(16);
+        interns.intern_type(TypeDescriptor {
+            id: t_chars,
+            name: Some(sym_chars_name),
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 2,
+                    local_hash: 16,
+                },
+                args: Vec::new(),
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: sym_chars_name,
+                    fields: mires_object::index_vec::IndexVec::from(vec![
+                        FieldDescriptor {
+                            key: FieldKey::Name(sym_s),
+                            ty: t_ref_str,
+                            offset: 0,
+                        },
+                        FieldDescriptor {
+                            key: FieldKey::Name(sym_start),
+                            ty: t_usize,
+                            offset: 16,
+                        },
+                        FieldDescriptor {
+                            key: FieldKey::Name(sym_end),
+                            ty: t_usize,
+                            offset: 20,
+                        },
+                    ]),
+                    meta: StructMeta::default(),
+                },
+            },
+            layout: sized(24, 8),
+            js: JsFacts {
+                is_indirect: true,
+                ..JsFacts::plain(t_chars)
+            },
+        });
+        let t_enc = TypeId(17);
+        interns.intern_type(TypeDescriptor {
+            id: t_enc,
+            name: Some(sym_enc_name),
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 2,
+                    local_hash: 17,
+                },
+                args: Vec::new(),
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: sym_enc_name,
+                    fields: mires_object::index_vec::IndexVec::from(vec![
+                        FieldDescriptor {
+                            key: FieldKey::Name(sym_chars),
+                            ty: t_chars,
+                            offset: 0,
+                        },
+                        FieldDescriptor {
+                            key: FieldKey::Name(sym_extra),
+                            ty: t_u16,
+                            offset: 24,
+                        },
+                    ]),
+                    meta: StructMeta::default(),
+                },
+            },
+            layout: sized(32, 8),
+            js: JsFacts {
+                is_indirect: true,
+                ..JsFacts::plain(t_enc)
+            },
+        });
+        let t_ref_enc = TypeId(18);
+        interns.intern_type(TypeDescriptor {
+            id: t_ref_enc,
+            name: None,
+            kind: TypeKind::Reference {
+                mutable: false,
+                pointee: t_enc,
+            },
+            layout: sized(8, 8),
+            js: JsFacts::plain(t_ref_enc),
+        });
+        let t_mut_enc = TypeId(19);
+        interns.intern_type(TypeDescriptor {
+            id: t_mut_enc,
+            name: None,
+            kind: TypeKind::Reference {
+                mutable: true,
+                pointee: t_enc,
+            },
+            layout: sized(8, 8),
+            js: JsFacts::plain(t_mut_enc),
+        });
+
+        let mk_opt = |id: TypeId, inner: TypeId, hash: u64| {
+            let mut d = TypeDescriptor {
+                id,
+                name: None,
+                kind: TypeKind::Adt {
+                    def: DefinitionId {
+                        crate_id: 2,
+                        local_hash: hash,
+                    },
+                    args: vec![inner],
+                    abi: NominalAbi::Rust,
+                    boundary: PinnedBoundary::None,
+                    kind: AdtKind::Enum {
+                        variants: mires_object::index_vec::IndexVec::from(vec![
+                            VariantDescriptor {
+                                name: sym_none,
+                                logical_discr: 0,
+                                fields: mires_object::index_vec::IndexVec::new(),
+                            },
+                            VariantDescriptor {
+                                name: sym_some,
+                                logical_discr: 1,
+                                fields: mires_object::index_vec::IndexVec::from(vec![
+                                    FieldDescriptor {
+                                        key: FieldKey::Name(sym_f0),
+                                        ty: inner,
+                                        offset: 0,
+                                    },
+                                ]),
+                            },
+                        ]),
+                        tag_layout: EnumTagLayout::None,
+                        result_ok_variant: None,
+                        tag_key: None,
+                        meta: mires_object::jir::types::EnumMeta::default(),
+                    },
+                },
+                layout: sized(8, 4),
+                js: JsFacts {
+                    is_indirect: true,
+                    ..JsFacts::plain(id)
+                },
+            };
+            d.js.shape =
+                mires_object::jir::types::JsShape::Enum(WireEnumRepr::Tag { fieldless: false });
+            d
+        };
+        let t_opt_u16 = TypeId(20);
+        interns.intern_type(mk_opt(t_opt_u16, t_u16, 20));
+        let t_opt_usize = TypeId(21);
+        interns.intern_type(mk_opt(t_opt_usize, t_usize, 21));
+        let t_hint = TypeId(22);
+        interns.intern_type(TypeDescriptor {
+            id: t_hint,
+            name: None,
+            kind: TypeKind::Tuple(vec![t_usize, t_opt_usize]),
+            layout: sized(16, 8),
+            js: JsFacts {
+                is_indirect: true,
+                ..JsFacts::plain(t_hint)
+            },
+        });
+        let t_res = TypeId(23);
+        interns.intern_type(TypeDescriptor {
+            id: t_res,
+            name: None,
+            kind: TypeKind::Tuple(vec![t_hint, t_opt_u16, t_opt_u16, t_opt_u16]),
+            layout: sized(48, 8),
+            js: JsFacts {
+                is_indirect: true,
+                ..JsFacts::plain(t_res)
+            },
+        });
+
+        let mk_call = |h: u64,
+                       sym: mires_object::jir::StrId,
+                       op: StandardOperation,
+                       args: Vec<ValueId>| OpKind::Call {
+            callee: RCallee::Direct {
+                item: ItemId {
+                    definition: DefinitionId {
+                        crate_id: 2,
+                        local_hash: h,
+                    },
+                    instantiation: 0,
+                },
+                link_name: sym,
+            },
+            args,
+            semantic: CallSemantic::Standard(op),
+            track_caller: CallerLocation::None,
+        };
+
+        let mut b = FuncBuilder::new(
+            ItemId {
+                definition: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 99,
+                },
+                instantiation: 0,
+            },
+            Signature {
+                arguments: vec![t_ref_str],
+                result: t_res,
+                abi: AbiSignature {
+                    parameters: 1,
+                    spread: None,
+                    caller_location: false,
+                    inline: mires_object::jir::semantic::InlineHint::None,
+                },
+            },
+        );
+        let e = FuncBuilder::ENTRY;
+        let s = b.param(t_ref_str, OriginId(0));
+        let low = b.op(
+            e,
+            mk_call(1, sym_str_low, StandardOperation::StrToLowercase, vec![s]),
+            t_string,
+            OriginId(0),
+        );
+        let c_low = b.cell(t_string, false, OriginId(0));
+        b.effect(e, OpKind::CellAlloc(c_low), OriginId(0));
+        b.effect(
+            e,
+            OpKind::CellStore {
+                cell: c_low,
+                v: low,
+            },
+            OriginId(0),
+        );
+        let r_low = b.op(
+            e,
+            OpKind::BorrowView {
+                root: Root::Cell(c_low),
+                path: Vec::new(),
+                mutable: false,
+            },
+            t_ref_string,
+            OriginId(0),
+        );
+        let low_str = b.op(
+            e,
+            mk_call(
+                2,
+                sym_str_as_str,
+                StandardOperation::StringAsStr,
+                vec![r_low],
+            ),
+            t_ref_str,
+            OriginId(0),
+        );
+        let it = b.op(
+            e,
+            mk_call(
+                3,
+                sym_str_enc,
+                StandardOperation::StrEncodeUtf16,
+                vec![low_str],
+            ),
+            t_enc,
+            OriginId(0),
+        );
+        let c_it = b.cell(t_enc, false, OriginId(0));
+        b.effect(e, OpKind::CellAlloc(c_it), OriginId(0));
+        b.effect(e, OpKind::CellStore { cell: c_it, v: it }, OriginId(0));
+        let r_it_shared = b.op(
+            e,
+            OpKind::BorrowView {
+                root: Root::Cell(c_it),
+                path: Vec::new(),
+                mutable: false,
+            },
+            t_ref_enc,
+            OriginId(0),
+        );
+        let hint = b.op(
+            e,
+            mk_call(
+                4,
+                sym_enc_hint,
+                StandardOperation::EncodeUtf16SizeHint,
+                vec![r_it_shared],
+            ),
+            t_hint,
+            OriginId(0),
+        );
+        let mut nexts = Vec::new();
+        for k in 0..3 {
+            let r_it = b.op(
+                e,
+                OpKind::BorrowView {
+                    root: Root::Cell(c_it),
+                    path: Vec::new(),
+                    mutable: true,
+                },
+                t_mut_enc,
+                OriginId(0),
+            );
+            nexts.push(b.op(
+                e,
+                mk_call(
+                    5 + k,
+                    sym_enc_next,
+                    StandardOperation::EncodeUtf16Next,
+                    vec![r_it],
+                ),
+                t_opt_u16,
+                OriginId(0),
+            ));
+        }
+        b.effect(
+            e,
+            OpKind::Drop {
+                root: Root::Cell(c_it),
+                path: Vec::new(),
+                glue: DropGlue::None,
+            },
+            OriginId(0),
+        );
+        b.effect(
+            e,
+            OpKind::Drop {
+                root: Root::Cell(c_low),
+                path: Vec::new(),
+                glue: DropGlue::None,
+            },
+            OriginId(0),
+        );
+        let out = b.op(
+            e,
+            OpKind::Aggregate {
+                ty: t_res,
+                variant: 0,
+                active_field: None,
+                fields: vec![hint, nexts[0], nexts[1], nexts[2]],
+            },
+            t_res,
+            OriginId(0),
+        );
+        b.terminate(e, RTerm::Return(Some(out)));
+        let func = b.finish();
+
+        let body = Body::Function(FnBody {
+            item: func.item,
+            locals: mires_object::index_vec::IndexVec::new(),
+            blocks: mires_object::index_vec::IndexVec::new(),
+            semantic: BodySemantic::Ordinary,
+            signature: func.sig.clone(),
+        });
+        let js_name = crate::item::JsName::new("host_lower_enc".to_owned());
+        let summary = ItemSummary::synthetic_available(js_name.clone(), None);
+        let opts = crate::opts::Opts::default()
+            .with_optimizer(crate::opts::OptimizerConfig::on())
+            .with_profile(Some(crate::opts::Profile::ReleaseSpeed));
+        let items = crate::lower::js::host::ItemIndex::new();
+        let vtables = crate::lower::js::unsize::VtableIndex::new();
+        let mut heap = crate::analysis::heap::HeapPlan::default()
+            .with_native_string(true)
+            .with_native_vec(true);
+        heap.set_utf16_str_enabled(false);
+        let plans = crate::lower::WholeProgramPlans {
+            items: &items,
+            drop_glue: crate::lower::js::host::EMPTY_DROP_GLUE,
+            vtables: &vtables,
+            heap: &heap,
+            track_panic_unwind: false,
+            ..crate::lower::WholeProgramPlans::default()
+        };
+        let input = crate::lower::LowerInput {
+            name: &js_name,
+            summary: &summary,
+            body: crate::item::BodyRef::Decoded(&body),
+            origins: None,
+            interns: &interns,
+            table: &interns.types,
+            opts: &opts,
+            call_retargets: crate::lower::EMPTY_CALL_RETARGETS,
+            str_repr: crate::lower::StrWireRepr::HostUtf16,
+            origin_object: None,
+            plans: &plans,
+            ascii: None,
+        };
+        let verified = func
+            .into_verified::<crate::jir::repr::AnyStage>(input.table)
+            .expect("valid func");
+        let js = jsast::stmt_to_string(
+            &crate::lower::lower_func_probe(&input, &verified)
+                .expect("lower")
+                .decl,
+        );
+        assert!(
+            !js.contains("bstr_out") && !js.contains("bstr_in") && !js.contains("TextEncoder"),
+            "HostUtf16 to_lowercase + encode_utf16 must emit zero bstr/TextEncoder round-trips:\n{js}"
+        );
+        assert!(
+            js.contains("start") && js.contains("end") && js.contains("charCodeAt"),
+            "patched 3-field Chars must use exact s/start/end keys and charCodeAt:\n{js}"
+        );
+
+        let script = format!(
+            "{js}\nconst cases = ['Hi', 'É😀', 'İA', 'ΟΔΥΣΣΕΥΣ'];\n\
+             const out = cases.map(s => host_lower_enc(s));\n\
+             console.log(JSON.stringify(out));"
+        );
+        let node = std::process::Command::new("node")
+            .arg("-e")
+            .arg(&script)
+            .output()
+            .expect("node execution");
+        assert!(
+            node.status.success(),
+            "node failed: {}\njs:\n{js}",
+            String::from_utf8_lossy(&node.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&node.stdout);
+        // Check exact UTF-16 code units matching Rust `s.to_lowercase().encode_utf16()`:
+        // "Hi" -> "hi" (len 2): 104, 105, None
+        // "É😀" -> "é😀" (len 3: 0x00E9=233, 0xD83D=55357, 0xDE00=56832)
+        // "İA" -> "i\u{0307}a" (len 3: 105, 775, 97)
+        // "ΟΔΥΣΣΕΥΣ" -> "οδυσσευς" (len 8: 959, 948, 965)
+        let rust_expected: Vec<(usize, Vec<Option<u16>>)> = ["Hi", "É😀", "İA", "ΟΔΥΣΣΕΥΣ"]
+            .iter()
+            .map(|s| {
+                let low = s.to_lowercase();
+                let units: Vec<u16> = low.encode_utf16().collect();
+                (
+                    units.len(),
+                    vec![
+                        units.first().copied(),
+                        units.get(1).copied(),
+                        units.get(2).copied(),
+                    ],
+                )
+            })
+            .collect();
+        for (len, units) in &rust_expected {
+            assert!(
+                stdout.contains(&format!("[{len},")),
+                "expected size_hint {len} in {stdout}"
+            );
+            for u in units.iter().flatten() {
+                assert!(
+                    stdout.contains(&u.to_string()),
+                    "expected UTF-16 code unit {u} in {stdout}"
+                );
+            }
+        }
     }
 }

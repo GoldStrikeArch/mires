@@ -3752,16 +3752,17 @@ fn has_cell_alloc_sink_candidate(func: &Func) -> bool {
 }
 
 /// Fast pre-`Cfg` check for whether [`rematerialize_non_escaping_view_derefs`] has any pure
-/// pointer-deref `BorrowView`/`RawView` with at least one cross-block use.
+/// pointer-deref `BorrowView`/`RawView` candidate.
 fn has_remat_view_candidate(func: &Func, table: &TypeTable) -> bool {
-    if func.blocks.len() <= 1 {
+    if func.blocks.is_empty() {
         return false;
     }
+    let multi_block = func.blocks.len() > 1;
     for block in &func.blocks {
         for op in &block.plain_ops {
-            if op.result.is_none() {
+            let Some(res) = op.result else {
                 continue;
-            }
+            };
             if let OpKind::BorrowView {
                 root: Root::Value(v),
                 path,
@@ -3779,7 +3780,9 @@ fn has_remat_view_candidate(func: &Func, table: &TypeTable) -> bool {
                             peeled_desc(table, d.ty).map(|td| &td.kind),
                             Some(TypeKind::Reference { .. } | TypeKind::RawPointer { .. })
                         )
-                }) {
+                }) && (multi_block
+                    || table.pointer_form(func.values[res].ty) == Some(PointerForm::Slot))
+                {
                     return true;
                 }
             }
@@ -4608,6 +4611,7 @@ fn rematerialize_non_escaping_view_derefs(
         combined_path: Vec<Proj>,
         leaf_ptr_ty: TypeId,
         is_raw: bool,
+        reuse_val: Option<ValueId>,
     }
     enum RematEdit {
         SpliceBeforeDeref(LeafSplice),
@@ -4644,6 +4648,7 @@ fn rematerialize_non_escaping_view_derefs(
 
         let mut direct_derefs: Vec<RematLeaf> = Vec::new();
         let mut derived_subtrees: Vec<DerivedDerefSubtree> = Vec::new();
+        let mut direct_noop_drops: Vec<(RBlockId, usize)> = Vec::new();
         let mut escape_bbs: Vec<RBlockId> = non_plain_bbs[v].clone();
 
         for &(u_bb, u_oi) in &plain_uses[v] {
@@ -4665,6 +4670,17 @@ fn rematerialize_non_escaping_view_derefs(
                     });
                     continue;
                 }
+            }
+            if matches!(
+                &u_op.kind,
+                OpKind::Drop {
+                    root: Root::Value(p),
+                    path,
+                    glue: DropGlue::None,
+                } if *p == v && path.is_empty()
+            ) {
+                direct_noop_drops.push((u_bb, u_oi));
+                continue;
             }
             if can_neutralize {
                 if let Some((first_w, first_projs, first_pt)) =
@@ -4749,7 +4765,76 @@ fn rematerialize_non_escaping_view_derefs(
             }
         }
 
-        if escape_bbs.is_empty() || (direct_derefs.is_empty() && derived_subtrees.is_empty()) {
+        // Fast-fuse purely non-escaping `PointerForm::Slot` immutable views (e.g. `slice_iter`'s
+        // `BorrowView(slice, [Deref, Index(i)])`) adjacent to each of their `1..=4` `Deref` uses
+        // so `fuse.rs` emits `slice.$b[slice.$o + i]` directly with zero `{ $b, $o }` allocation.
+        if escape_bbs.is_empty() {
+            if derived_subtrees.is_empty()
+                && table.pointer_form(v_ty) == Some(PointerForm::Slot)
+                && !direct_derefs.is_empty()
+                && direct_derefs.len() <= 4
+            {
+                let already_adjacent = direct_derefs.len() == 1
+                    && direct_noop_drops.is_empty()
+                    && direct_derefs[0].deref_bb == def_bb
+                    && direct_derefs[0].deref_oi == def_oi + 1;
+                let loops_ok = direct_derefs.iter().all(|leaf| {
+                    loop_members
+                        .iter()
+                        .all(|m| !m.contains(leaf.deref_bb) || m.contains(def_bb))
+                });
+                if !already_adjacent && loops_ok {
+                    let mut local_claim: BTreeSet<(RBlockId, usize)> = BTreeSet::new();
+                    let mut clash = false;
+                    for leaf in &direct_derefs {
+                        let loc = (leaf.deref_bb, leaf.deref_oi);
+                        if claimed_ops.contains(&loc) || !local_claim.insert(loc) {
+                            clash = true;
+                            break;
+                        }
+                    }
+                    for &loc in &direct_noop_drops {
+                        if claimed_ops.contains(&loc) || !local_claim.insert(loc) {
+                            clash = true;
+                            break;
+                        }
+                    }
+                    if !clash && !local_claim.contains(&(def_bb, def_oi)) {
+                        claimed_ops.insert((def_bb, def_oi));
+                        claimed_ops.extend(local_claim);
+                        per_block_edits
+                            .entry(def_bb)
+                            .or_default()
+                            .push(RematEdit::RemoveOp(def_oi));
+                        for (dr_bb, dr_oi) in direct_noop_drops {
+                            per_block_edits
+                                .entry(dr_bb)
+                                .or_default()
+                                .push(RematEdit::RemoveOp(dr_oi));
+                        }
+                        let is_raw = matches!(
+                            peeled_desc(table, v_ty).map(|d| &d.kind),
+                            Some(TypeKind::RawPointer { .. })
+                        );
+                        for (idx, leaf) in direct_derefs.into_iter().enumerate() {
+                            per_block_edits.entry(leaf.deref_bb).or_default().push(
+                                RematEdit::SpliceBeforeDeref(LeafSplice {
+                                    deref_oi: leaf.deref_oi,
+                                    orig_leaf_ptr: leaf.leaf_ptr,
+                                    root_v,
+                                    combined_path: base_path.clone(),
+                                    leaf_ptr_ty: leaf.leaf_ptr_ty,
+                                    is_raw,
+                                    reuse_val: (idx == 0).then_some(v),
+                                }),
+                            );
+                        }
+                    }
+                }
+            }
+            continue;
+        }
+        if direct_derefs.is_empty() && derived_subtrees.is_empty() {
             continue;
         }
         let mut lca = escape_bbs[0];
@@ -4843,6 +4928,7 @@ fn rematerialize_non_escaping_view_derefs(
                     combined_path,
                     leaf_ptr_ty: leaf.leaf_ptr_ty,
                     is_raw,
+                    reuse_val: None,
                 }));
         }
         for (n_bb, n_oi, n_val) in selected_nodes {
@@ -4876,7 +4962,10 @@ fn rematerialize_non_escaping_view_derefs(
             match edit {
                 RematEdit::SpliceBeforeDeref(s) => {
                     let origin = raw.blocks[bb].plain_ops[s.deref_oi].origin;
-                    let fresh_v = raw.push_value(s.leaf_ptr_ty, Carrier::Baseline, origin);
+                    let fresh_v = match s.reuse_val {
+                        Some(orig) => orig,
+                        None => raw.push_value(s.leaf_ptr_ty, Carrier::Baseline, origin),
+                    };
                     let view_kind = if s.is_raw {
                         OpKind::RawView {
                             root: Root::Value(s.root_v),
@@ -7755,30 +7844,44 @@ fn has_slot_offset_candidate(func: &Func, table: &TypeTable, interns: Option<&In
     })
 }
 
-/// Moves single-use `PointerForm::Slot` pointer-offset ops (`BinaryOp::Offset` or
-/// `Intrinsic("offset" | "arith_offset")`, plus an optional 1-hop `Slot -> Slot` `[Proj::Deref]`
-/// reborrow) immediately adjacent to their non-escaping `Deref` / `StoreThrough` /
-/// `[Proj::Deref, ..]` view uses (even across intra-block calls), and rematerializes bounded
-/// multi-use (`2..=6`) non-escaping `Slot` offsets at the same or shallower natural-loop depth so
-/// JS expression fusion folds `p.$b[p.$o + i]` with zero `{ $b, $o }` object allocations.
+/// Moves or rematerializes `PointerForm::Slot` pointer-offset ops (`BinaryOp::Offset` or
+/// `Intrinsic("offset" | "arith_offset")`, plus up to 3 pure `Slot -> Slot` chain hops:
+/// `Copy`, `Move`, same-pointee `Cast(PtrToPtr | Subtype)`, or `[Proj::Deref]` `BorrowView` /
+/// `RawView`) in two modes:
+///
+/// 1. **All-non-escaping (`escape_bbs.is_empty()`):** moves/rematerializes (`1..=6` uses, never
+///    into a deeper loop) immediately adjacent to every `Deref` / `StoreThrough` / `[Proj::Deref,
+///    ..]` view use (even across intra-block calls) so JS expression fusion folds `p.$b[p.$o + i]`
+///    with zero `{ $b, $o }` object allocations.
+/// 2. **Mixed hot read + cold escape (`!escape_bbs.is_empty()`, immutable chain):** when every
+///    escaping use (`Call`, `Invoke`, `Aggregate`, `Return`, edge arg) is dominated by a strictly
+///    deeper block `target_bb != def_bb` (clamped outside deeper loops), clones the offset chain
+///    immediately before its (`1..=4`) hot non-escaping `Deref` / immutable `[Proj::Deref, ..]`
+///    uses outside `dom(target_bb)`, leaving the original offset chain in `def_bb` so
+///    [`sink_pure_ops_checked`] immediately sinks it past the guard/filter branch into `target_bb`.
 #[expect(
     clippy::too_many_lines,
-    reason = "audits single/multi-use Slot Offset + optional Slot->Slot Deref reborrow chains and applies non-overlapping per-block splices"
+    reason = "audits single/multi-use and mixed hot-read/cold-escape Slot Offset chains and applies non-overlapping per-block splices"
 )]
 fn rematerialize_non_escaping_slot_offsets(
     func: &mut FuncMut<'_>,
     table: &TypeTable,
     interns: Option<&Interns>,
     cfg: &Cfg,
+    loop_info: &crate::analysis::graph::LoopInfo,
     loop_members: &[BitSet<RBlockId>],
 ) -> bool {
     const MAX_OFFSET_REMAT_USES: usize = 6;
+    const MAX_HOT_SPLIT_USES: usize = 4;
+    const MAX_CHAIN_HOPS: usize = 3;
 
     let n_vals = func.values.len();
     let mut moved: BitSet<ValueId> = BitSet::with_capacity(n_vals);
     let mut plain_uses: IndexVec<ValueId, Vec<(RBlockId, usize)>> =
         IndexVec::from_elem(Vec::new(), n_vals);
-    let mut non_plain_or_unreach: BitSet<ValueId> = BitSet::with_capacity(n_vals);
+    let mut non_plain_bbs: IndexVec<ValueId, Vec<RBlockId>> =
+        IndexVec::from_elem(Vec::new(), n_vals);
+    let mut used_in_unreach: BitSet<ValueId> = BitSet::with_capacity(n_vals);
 
     for (bb, block) in func.blocks.iter_enumerated() {
         let reachable = cfg.doms.is_reachable(bb);
@@ -7793,7 +7896,7 @@ fn rematerialize_non_escaping_slot_offsets(
                     return;
                 }
                 if !reachable {
-                    non_plain_or_unreach.insert(v);
+                    used_in_unreach.insert(v);
                 } else {
                     let list = &mut plain_uses[v];
                     if list.last().copied() != Some((bb, oi)) {
@@ -7809,24 +7912,50 @@ fn rematerialize_non_escaping_slot_offsets(
                 }
             }
             inv.kind.for_each_use(|v| {
-                if func.values.get(v).is_some() {
-                    non_plain_or_unreach.insert(v);
+                if func.values.get(v).is_none() {
+                    return;
+                }
+                if !reachable {
+                    used_in_unreach.insert(v);
+                } else if non_plain_bbs[v].last().copied() != Some(bb) {
+                    non_plain_bbs[v].push(bb);
                 }
             });
         }
         block.term.for_each_use(|v| {
-            if func.values.get(v).is_some() {
-                non_plain_or_unreach.insert(v);
+            if func.values.get(v).is_none() {
+                return;
+            }
+            if !reachable {
+                used_in_unreach.insert(v);
+            } else if non_plain_bbs[v].last().copied() != Some(bb) {
+                non_plain_bbs[v].push(bb);
             }
         });
     }
 
     #[derive(Clone, Copy)]
-    struct SlotReborrowSpec {
-        is_raw: bool,
-        mutable: bool,
+    enum SlotHopKind {
+        Copy,
+        Cast {
+            kind: CastKind,
+            from: TypeId,
+            to: TypeId,
+        },
+        Reborrow {
+            is_raw: bool,
+            mutable: bool,
+        },
+    }
+
+    #[derive(Clone, Copy)]
+    struct SlotHopSpec {
+        bb: RBlockId,
+        oi: usize,
+        orig_val: ValueId,
         ty: TypeId,
         origin: OriginId,
+        kind: SlotHopKind,
     }
 
     struct RematOffsetEdit {
@@ -7835,8 +7964,9 @@ fn rematerialize_non_escaping_slot_offsets(
         offset_kind: OpKind,
         offset_val_ty: TypeId,
         offset_origin: OriginId,
-        reborrow: Option<SlotReborrowSpec>,
-        reuse_ids: Option<(ValueId, Option<ValueId>)>,
+        hops: Vec<SlotHopSpec>,
+        reuse_orig_ids: bool,
+        orig_off_val: ValueId,
     }
 
     enum OffsetEdit {
@@ -7864,7 +7994,7 @@ fn rematerialize_non_escaping_slot_offsets(
                 continue;
             };
             if claimed_ops.contains(&(def_bb, def_oi))
-                || non_plain_or_unreach.contains(off_val)
+                || used_in_unreach.contains(off_val)
                 || moved.contains(off_val)
                 || moved.contains(l)
                 || moved.contains(r)
@@ -7878,153 +8008,338 @@ fn rematerialize_non_escaping_slot_offsets(
                 continue;
             }
 
-            // Detect an optional 1-hop `Slot -> Slot` `[Proj::Deref]` reborrow when `off_val` has
-            // a single plain use feeding it.
-            let (root_val, reborrow_site) = if let [(r_bb, r_oi)] = plain_uses[off_val].as_slice() {
-                let r_op = &func.blocks[*r_bb].plain_ops[*r_oi];
-                let maybe_reborrow = match &r_op.kind {
+            // Peel up to `MAX_CHAIN_HOPS` single-use `Slot -> Slot` pure hops (`Copy`, `Cast`,
+            // `[Proj::Deref]` `BorrowView` / `RawView`), ignoring no-op `Drop`s along the chain.
+            let mut root_val = off_val;
+            let mut hops: Vec<SlotHopSpec> = Vec::new();
+            let mut chain_noop_drops: Vec<(RBlockId, usize)> = Vec::new();
+            let mut any_mut_borrow = false;
+            while hops.len() < MAX_CHAIN_HOPS {
+                if !non_plain_bbs[root_val].is_empty() {
+                    break;
+                }
+                let mut real_uses = Vec::new();
+                let mut step_drops = Vec::new();
+                for &(u_bb, u_oi) in &plain_uses[root_val] {
+                    let u_op = &func.blocks[u_bb].plain_ops[u_oi];
+                    if matches!(
+                        &u_op.kind,
+                        OpKind::Drop {
+                            root: Root::Value(p),
+                            path,
+                            glue: DropGlue::None,
+                        } if *p == root_val && path.is_empty()
+                    ) {
+                        step_drops.push((u_bb, u_oi));
+                    } else {
+                        real_uses.push((u_bb, u_oi));
+                    }
+                }
+                let [(h_bb, h_oi)] = real_uses.as_slice() else {
+                    break;
+                };
+                if claimed_ops.contains(&(*h_bb, *h_oi)) {
+                    break;
+                }
+                let h_op = &func.blocks[*h_bb].plain_ops[*h_oi];
+                let Some(h_val) = h_op.result else {
+                    break;
+                };
+                let h_def = func.values[h_val];
+                if used_in_unreach.contains(h_val)
+                    || moved.contains(h_val)
+                    || h_def.carrier != Carrier::Baseline
+                    || table.pointer_form(h_def.ty) != Some(PointerForm::Slot)
+                {
+                    break;
+                }
+                let hop_kind = match &h_op.kind {
+                    OpKind::Copy(p) if *p == root_val => SlotHopKind::Copy,
+                    OpKind::Cast {
+                        kind: kind @ (CastKind::PtrToPtr | CastKind::Subtype),
+                        v: p,
+                        from,
+                        to,
+                    } if *p == root_val
+                        && table.pointee(*from).is_some()
+                        && table.pointee(*from) == table.pointee(*to) =>
+                    {
+                        SlotHopKind::Cast {
+                            kind: *kind,
+                            from: *from,
+                            to: *to,
+                        }
+                    }
                     OpKind::BorrowView {
                         root: Root::Value(p),
                         path,
                         mutable,
-                    } if *p == off_val && matches!(path.as_slice(), [Proj::Deref]) => {
-                        Some((false, *mutable, r_op.result, r_op.origin))
+                    } if *p == root_val && matches!(path.as_slice(), [Proj::Deref]) => {
+                        if *mutable {
+                            any_mut_borrow = true;
+                        }
+                        SlotHopKind::Reborrow {
+                            is_raw: false,
+                            mutable: *mutable,
+                        }
                     }
                     OpKind::RawView {
                         root: Root::Value(p),
                         path,
                         mutable,
-                    } if *p == off_val && matches!(path.as_slice(), [Proj::Deref]) => {
-                        Some((true, *mutable, r_op.result, r_op.origin))
+                    } if *p == root_val && matches!(path.as_slice(), [Proj::Deref]) => {
+                        if *mutable {
+                            any_mut_borrow = true;
+                        }
+                        SlotHopKind::Reborrow {
+                            is_raw: true,
+                            mutable: *mutable,
+                        }
                     }
-                    _ => None,
+                    _ => break,
                 };
-                if let Some((is_raw, mutable, Some(rb_val), rb_origin)) = maybe_reborrow {
-                    let rb_def = func.values[rb_val];
-                    if !claimed_ops.contains(&(*r_bb, *r_oi))
-                        && !non_plain_or_unreach.contains(rb_val)
-                        && !moved.contains(rb_val)
-                        && rb_def.carrier == Carrier::Baseline
-                        && table.pointer_form(rb_def.ty) == Some(PointerForm::Slot)
-                    {
-                        (
-                            rb_val,
-                            Some((
-                                *r_bb,
-                                *r_oi,
-                                SlotReborrowSpec {
-                                    is_raw,
-                                    mutable,
-                                    ty: rb_def.ty,
-                                    origin: rb_origin,
-                                },
-                            )),
-                        )
-                    } else {
-                        (off_val, None)
-                    }
-                } else {
-                    (off_val, None)
+                if hops.iter().any(|h| h.bb == *h_bb && h.oi == *h_oi) {
+                    break;
                 }
-            } else {
-                (off_val, None)
-            };
+                chain_noop_drops.extend(step_drops);
+                hops.push(SlotHopSpec {
+                    bb: *h_bb,
+                    oi: *h_oi,
+                    orig_val: h_val,
+                    ty: h_def.ty,
+                    origin: h_op.origin,
+                    kind: hop_kind,
+                });
+                root_val = h_val;
+            }
 
-            let uses = &plain_uses[root_val];
-            if uses.is_empty() || uses.len() > MAX_OFFSET_REMAT_USES {
+            if used_in_unreach.contains(root_val) {
                 continue;
             }
 
-            // Idempotency: if a single-use chain is already immediately adjacent to its sole use,
-            // leave it untouched.
-            if uses.len() == 1 {
-                let (u_bb, u_oi) = uses[0];
-                let already_adjacent = match reborrow_site {
-                    None => u_bb == def_bb && u_oi == def_oi + 1,
-                    Some((rb_bb, rb_oi, _)) => {
-                        rb_bb == def_bb
-                            && rb_oi == def_oi + 1
-                            && u_bb == def_bb
-                            && u_oi == rb_oi + 1
-                    }
-                };
-                if already_adjacent {
-                    continue;
-                }
-            }
+            let mut non_esc_uses: Vec<(RBlockId, usize, bool)> = Vec::new();
+            let mut root_noop_drops: Vec<(RBlockId, usize)> = Vec::new();
+            let mut escape_bbs: Vec<RBlockId> = non_plain_bbs[root_val].clone();
 
-            let all_uses_ok = uses.iter().all(|&(u_bb, u_oi)| {
+            for &(u_bb, u_oi) in &plain_uses[root_val] {
                 if claimed_ops.contains(&(u_bb, u_oi))
                     || (u_bb == def_bb && u_oi == def_oi)
-                    || reborrow_site.is_some_and(|(rb_bb, rb_oi, _)| u_bb == rb_bb && u_oi == rb_oi)
+                    || hops.iter().any(|h| h.bb == u_bb && h.oi == u_oi)
                 {
-                    return false;
-                }
-                // Never sink or duplicate an `Offset` into a natural loop that does not contain
-                // its defining block.
-                if !loop_members
-                    .iter()
-                    .all(|m| !m.contains(u_bb) || m.contains(def_bb))
-                {
-                    return false;
+                    if !escape_bbs.contains(&u_bb) {
+                        escape_bbs.push(u_bb);
+                    }
+                    continue;
                 }
                 let u_op = &func.blocks[u_bb].plain_ops[u_oi];
                 match &u_op.kind {
-                    OpKind::Deref(p) => *p == root_val,
-                    OpKind::StoreThrough { ptr, v } => *ptr == root_val && *v != root_val,
+                    OpKind::Deref(p) if *p == root_val => {
+                        non_esc_uses.push((u_bb, u_oi, true));
+                    }
+                    OpKind::StoreThrough { ptr, v } if *ptr == root_val && *v != root_val => {
+                        non_esc_uses.push((u_bb, u_oi, false));
+                    }
                     OpKind::BorrowView {
                         root: Root::Value(p),
                         path,
-                        ..
+                        mutable,
                     }
                     | OpKind::RawView {
                         root: Root::Value(p),
                         path,
-                        ..
-                    } => {
-                        *p == root_val
-                            && matches!(path.first(), Some(Proj::Deref))
-                            && !path
-                                .iter()
-                                .any(|proj| matches!(proj, Proj::Index(idx) if *idx == root_val))
+                        mutable,
+                    } if *p == root_val
+                        && matches!(path.first(), Some(Proj::Deref))
+                        && !path
+                            .iter()
+                            .any(|proj| matches!(proj, Proj::Index(idx) if *idx == root_val)) =>
+                    {
+                        non_esc_uses.push((u_bb, u_oi, !*mutable));
                     }
-                    _ => false,
+                    OpKind::Drop {
+                        root: Root::Value(p),
+                        path,
+                        glue: DropGlue::None,
+                    } if *p == root_val && path.is_empty() => {
+                        root_noop_drops.push((u_bb, u_oi));
+                    }
+                    _ => {
+                        if !escape_bbs.contains(&u_bb) {
+                            escape_bbs.push(u_bb);
+                        }
+                    }
                 }
-            });
-            if !all_uses_ok {
+            }
+
+            if non_esc_uses.is_empty() {
                 continue;
             }
 
-            claimed_ops.insert((def_bb, def_oi));
-            per_block_edits
-                .entry(def_bb)
-                .or_default()
-                .push(OffsetEdit::Remove(def_oi));
-            let (reborrow_info, reborrow_val) = if let Some((rb_bb, rb_oi, rb_spec)) = reborrow_site
-            {
-                claimed_ops.insert((rb_bb, rb_oi));
+            if escape_bbs.is_empty() {
+                // Mode A: all uses are non-escaping; move/rematerialize adjacent to every use.
+                if non_esc_uses.len() > MAX_OFFSET_REMAT_USES {
+                    continue;
+                }
+                if non_esc_uses.len() == 1
+                    && chain_noop_drops.is_empty()
+                    && root_noop_drops.is_empty()
+                {
+                    let (u_bb, u_oi, _) = non_esc_uses[0];
+                    let mut prev_bb = def_bb;
+                    let mut prev_oi = def_oi;
+                    let mut consecutive = true;
+                    for hop in &hops {
+                        if hop.bb != prev_bb || hop.oi != prev_oi + 1 {
+                            consecutive = false;
+                            break;
+                        }
+                        prev_bb = hop.bb;
+                        prev_oi = hop.oi;
+                    }
+                    if consecutive && u_bb == prev_bb && u_oi == prev_oi + 1 {
+                        continue;
+                    }
+                }
+                let loops_ok = non_esc_uses.iter().all(|&(u_bb, _, _)| {
+                    loop_members
+                        .iter()
+                        .all(|m| !m.contains(u_bb) || m.contains(def_bb))
+                });
+                if !loops_ok {
+                    continue;
+                }
+                let mut local_claim: BTreeSet<(RBlockId, usize)> = BTreeSet::new();
+                let mut clash = !local_claim.insert((def_bb, def_oi));
+                for hop in &hops {
+                    if claimed_ops.contains(&(hop.bb, hop.oi))
+                        || !local_claim.insert((hop.bb, hop.oi))
+                    {
+                        clash = true;
+                        break;
+                    }
+                }
+                for &(dr_bb, dr_oi) in chain_noop_drops.iter().chain(root_noop_drops.iter()) {
+                    if claimed_ops.contains(&(dr_bb, dr_oi)) || !local_claim.insert((dr_bb, dr_oi))
+                    {
+                        clash = true;
+                        break;
+                    }
+                }
+                for &(u_bb, u_oi, _) in &non_esc_uses {
+                    if claimed_ops.contains(&(u_bb, u_oi)) || !local_claim.insert((u_bb, u_oi)) {
+                        clash = true;
+                        break;
+                    }
+                }
+                if clash {
+                    continue;
+                }
+
+                claimed_ops.extend(local_claim);
                 per_block_edits
-                    .entry(rb_bb)
+                    .entry(def_bb)
                     .or_default()
-                    .push(OffsetEdit::Remove(rb_oi));
-                (Some(rb_spec), Some(root_val))
-            } else {
-                (None, None)
-            };
-            for (use_idx, &(u_bb, u_oi)) in uses.iter().enumerate() {
-                claimed_ops.insert((u_bb, u_oi));
-                per_block_edits
-                    .entry(u_bb)
-                    .or_default()
-                    .push(OffsetEdit::RematBeforeUse(Box::new(RematOffsetEdit {
-                        use_oi: u_oi,
-                        old_ptr: root_val,
-                        offset_kind: op.kind.clone(),
-                        offset_val_ty: off_def.ty,
-                        offset_origin: op.origin,
-                        reborrow: reborrow_info,
-                        reuse_ids: (use_idx == 0).then_some((off_val, reborrow_val)),
-                    })));
+                    .push(OffsetEdit::Remove(def_oi));
+                for hop in &hops {
+                    per_block_edits
+                        .entry(hop.bb)
+                        .or_default()
+                        .push(OffsetEdit::Remove(hop.oi));
+                }
+                for (dr_bb, dr_oi) in chain_noop_drops.into_iter().chain(root_noop_drops) {
+                    per_block_edits
+                        .entry(dr_bb)
+                        .or_default()
+                        .push(OffsetEdit::Remove(dr_oi));
+                }
+                for (use_idx, &(u_bb, u_oi, _)) in non_esc_uses.iter().enumerate() {
+                    per_block_edits
+                        .entry(u_bb)
+                        .or_default()
+                        .push(OffsetEdit::RematBeforeUse(Box::new(RematOffsetEdit {
+                            use_oi: u_oi,
+                            old_ptr: root_val,
+                            offset_kind: op.kind.clone(),
+                            offset_val_ty: off_def.ty,
+                            offset_origin: op.origin,
+                            hops: hops.clone(),
+                            reuse_orig_ids: use_idx == 0,
+                            orig_off_val: off_val,
+                        })));
+                }
+            } else if !any_mut_borrow && hops.iter().all(|h| h.bb == def_bb) {
+                // Mode B: mixed hot non-escaping read + cold escaping use; clone fresh offset
+                // chains before hot reads outside `dom(target_bb)` so `sink_pure_ops_checked` can
+                // sink the original offset chain past guards/branches into `target_bb`.
+                let mut lca = escape_bbs[0];
+                let mut lca_ok = true;
+                for &eb in &escape_bbs[1..] {
+                    match cfg.dom_lca(lca, eb) {
+                        Some(next) => lca = next,
+                        None => {
+                            lca_ok = false;
+                            break;
+                        }
+                    }
+                }
+                if !lca_ok {
+                    continue;
+                }
+                let target_bb =
+                    clamp_sink_target_outside_loops(cfg, loop_info, loop_members, def_bb, lca);
+                if target_bb == def_bb || !cfg.doms.dominates(def_bb, target_bb) {
+                    continue;
+                }
+                let hot_uses: Vec<(RBlockId, usize)> = non_esc_uses
+                    .iter()
+                    .filter_map(|&(u_bb, u_oi, is_ro_hot)| {
+                        (is_ro_hot
+                            && !cfg.doms.dominates(target_bb, u_bb)
+                            && loop_members
+                                .iter()
+                                .all(|m| !m.contains(u_bb) || m.contains(def_bb)))
+                        .then_some((u_bb, u_oi))
+                    })
+                    .collect();
+                if hot_uses.is_empty() || hot_uses.len() > MAX_HOT_SPLIT_USES {
+                    continue;
+                }
+                let mut local_claim: BTreeSet<(RBlockId, usize)> = BTreeSet::new();
+                let mut clash = !local_claim.insert((def_bb, def_oi));
+                for hop in &hops {
+                    if claimed_ops.contains(&(hop.bb, hop.oi))
+                        || !local_claim.insert((hop.bb, hop.oi))
+                    {
+                        clash = true;
+                        break;
+                    }
+                }
+                for &(u_bb, u_oi) in &hot_uses {
+                    if claimed_ops.contains(&(u_bb, u_oi)) || !local_claim.insert((u_bb, u_oi)) {
+                        clash = true;
+                        break;
+                    }
+                }
+                if clash {
+                    continue;
+                }
+
+                claimed_ops.extend(local_claim);
+                for (u_bb, u_oi) in hot_uses {
+                    per_block_edits
+                        .entry(u_bb)
+                        .or_default()
+                        .push(OffsetEdit::RematBeforeUse(Box::new(RematOffsetEdit {
+                            use_oi: u_oi,
+                            old_ptr: root_val,
+                            offset_kind: op.kind.clone(),
+                            offset_val_ty: off_def.ty,
+                            offset_origin: op.origin,
+                            hops: hops.clone(),
+                            reuse_orig_ids: false,
+                            orig_off_val: off_val,
+                        })));
+                }
             }
         }
     }
@@ -8048,49 +8363,63 @@ fn rematerialize_non_escaping_slot_offsets(
                         offset_kind,
                         offset_val_ty,
                         offset_origin,
-                        reborrow,
-                        reuse_ids,
+                        hops,
+                        reuse_orig_ids,
+                        orig_off_val,
                     } = *remat;
-                    let fresh_off = match reuse_ids {
-                        Some((orig_off, _)) => orig_off,
-                        None => raw.push_value(offset_val_ty, Carrier::Baseline, offset_origin),
+                    let fresh_off = if reuse_orig_ids {
+                        orig_off_val
+                    } else {
+                        raw.push_value(offset_val_ty, Carrier::Baseline, offset_origin)
                     };
-                    let mut prefix = vec![Op {
+                    let mut prefix = Vec::with_capacity(1 + hops.len());
+                    prefix.push(Op {
                         result: Some(fresh_off),
                         origin: offset_origin,
                         kind: offset_kind,
-                    }];
-                    let replacement_ptr = if let Some(rb) = reborrow {
-                        let fresh_rb = match reuse_ids.and_then(|(_, orig_rb)| orig_rb) {
-                            Some(orig_rb) => orig_rb,
-                            None => raw.push_value(rb.ty, Carrier::Baseline, rb.origin),
-                        };
-                        let rb_kind = if rb.is_raw {
-                            OpKind::RawView {
-                                root: Root::Value(fresh_off),
-                                path: vec![Proj::Deref],
-                                mutable: rb.mutable,
-                            }
+                    });
+                    let mut cur_ptr = fresh_off;
+                    for hop in hops {
+                        let next_val = if reuse_orig_ids {
+                            hop.orig_val
                         } else {
-                            OpKind::BorrowView {
-                                root: Root::Value(fresh_off),
-                                path: vec![Proj::Deref],
-                                mutable: rb.mutable,
+                            raw.push_value(hop.ty, Carrier::Baseline, hop.origin)
+                        };
+                        let kind = match hop.kind {
+                            SlotHopKind::Copy => OpKind::Copy(cur_ptr),
+                            SlotHopKind::Cast { kind, from, to } => OpKind::Cast {
+                                kind,
+                                v: cur_ptr,
+                                from,
+                                to,
+                            },
+                            SlotHopKind::Reborrow { is_raw, mutable } => {
+                                if is_raw {
+                                    OpKind::RawView {
+                                        root: Root::Value(cur_ptr),
+                                        path: vec![Proj::Deref],
+                                        mutable,
+                                    }
+                                } else {
+                                    OpKind::BorrowView {
+                                        root: Root::Value(cur_ptr),
+                                        path: vec![Proj::Deref],
+                                        mutable,
+                                    }
+                                }
                             }
                         };
                         prefix.push(Op {
-                            result: Some(fresh_rb),
-                            origin: rb.origin,
-                            kind: rb_kind,
+                            result: Some(next_val),
+                            origin: hop.origin,
+                            kind,
                         });
-                        fresh_rb
-                    } else {
-                        fresh_off
-                    };
+                        cur_ptr = next_val;
+                    }
                     match &mut raw.blocks[bb].plain_ops[use_oi].kind {
-                        OpKind::Deref(p) if *p == old_ptr => *p = replacement_ptr,
+                        OpKind::Deref(p) if *p == old_ptr => *p = cur_ptr,
                         OpKind::StoreThrough { ptr, .. } if *ptr == old_ptr => {
-                            *ptr = replacement_ptr;
+                            *ptr = cur_ptr;
                         }
                         OpKind::BorrowView {
                             root: Root::Value(p),
@@ -8099,7 +8428,7 @@ fn rematerialize_non_escaping_slot_offsets(
                         | OpKind::RawView {
                             root: Root::Value(p),
                             ..
-                        } if *p == old_ptr => *p = replacement_ptr,
+                        } if *p == old_ptr => *p = cur_ptr,
                         _ => unreachable!("invariant: audited Offset use op kind changed"),
                     }
                     raw.blocks[bb].plain_ops.splice(use_oi..use_oi, prefix);
@@ -8165,11 +8494,15 @@ pub(super) fn sink_pure_ops_standalone_with_interns(
     table: &TypeTable,
     interns: Option<&Interns>,
 ) -> bool {
+    let array_changed = super::array_sroa::run(func, table, interns);
+    if array_changed {
+        super::sweep_dead_cell_views(func, table);
+    }
     let Some(triggers) = SinkingTriggers::detect(func, table, interns) else {
-        return false;
+        return array_changed;
     };
     let cfg = Cfg::of(func);
-    run_sinking_suite(func, table, interns, &cfg, triggers)
+    array_changed | run_sinking_suite(func, table, interns, &cfg, triggers)
 }
 
 /// Sinks pure, memory-independent ops, cold single-store boxed cells, cold `CellAlloc`s, and
@@ -8226,17 +8559,36 @@ fn run_sinking_suite(
             rematerialize_non_escaping_view_derefs(func, table, cfg, &loop_info, &loop_members);
     }
     let has_slot_offset = triggers.has(SinkingTriggers::SLOT_OFFSET);
+    if has_slot_offset || changed {
+        changed |= rematerialize_non_escaping_slot_offsets(
+            func,
+            table,
+            interns,
+            cfg,
+            &loop_info,
+            &loop_members,
+        );
+    }
     let sinkable = if changed {
         find_cross_block_sinkable(func, table, interns)
     } else {
         triggers.pre_sinkable
     };
-    if let Some(is_sinkable) = sinkable {
-        changed |= sink_pure_ops_checked(func, cfg, &loop_info, &loop_members, &is_sinkable);
-    }
-    if has_slot_offset || changed {
-        changed |=
-            rematerialize_non_escaping_slot_offsets(func, table, interns, cfg, &loop_members);
+    let sunk = if let Some(is_sinkable) = sinkable {
+        sink_pure_ops_checked(func, cfg, &loop_info, &loop_members, &is_sinkable)
+    } else {
+        false
+    };
+    changed |= sunk;
+    if sunk && (has_slot_offset || changed) {
+        changed |= rematerialize_non_escaping_slot_offsets(
+            func,
+            table,
+            interns,
+            cfg,
+            &loop_info,
+            &loop_members,
+        );
     }
     changed
 }
@@ -8357,7 +8709,7 @@ mod tests {
     use crate::jir::interns::Interns;
     use crate::jir::origin::{CallerLocation, OriginId};
     use crate::jir::repr::{
-        BlockTarget, FuncBuilder, FuncMut, OpKind, RCallee, RTerm, Root, SwitchCase,
+        BlockTarget, FuncBuilder, FuncMut, OpKind, Proj, RCallee, RTerm, Root, SwitchCase,
     };
     use crate::jir::semantic::{
         AbiSignature, BinaryOp, CallSemantic, CastKind, ConstTree, DefinitionId, ItemId, Signature,
@@ -12919,5 +13271,238 @@ mod tests {
                 "PointerForm::Thin [Proj::Deref] view must NOT sink across intervening Call"
             );
         }
+    }
+
+    #[test]
+    fn mixed_hot_deref_and_cold_escape_slot_offset_splits_and_sinks_past_guard() {
+        let mut interns = mk_world();
+        let consume_sym = interns.intern_str("consume_ref");
+        const REF_U8: TypeId = TypeId(40);
+        interns.intern_type(TypeDescriptor {
+            id: REF_U8,
+            name: None,
+            kind: TypeKind::Reference {
+                pointee: U8,
+                mutable: false,
+            },
+            layout: LayoutFacts::sized(4, NonZeroU64::new(4).unwrap()),
+            js: JsFacts {
+                shape: JsShape::Pointer(PointerForm::Slot),
+                ..js_facts(REF_U8)
+            },
+        });
+
+        let sig = Signature {
+            arguments: vec![PTR_CONST_U8, USIZE, U8],
+            result: U8,
+            abi: AbiSignature {
+                parameters: 3,
+                ..AbiSignature::default()
+            },
+        };
+        let mut b = FuncBuilder::new(item(840), sig);
+        let entry = FuncBuilder::ENTRY;
+        let cold_bb = b.block();
+        let skip_bb = b.block();
+        let base = b.param(PTR_CONST_U8, O);
+        let idx = b.param(USIZE, O);
+        let thresh = b.param(U8, O);
+
+        // Hot block computes `off = Offset(base, idx)` + `rb = BorrowView(off, [Deref])`,
+        // checks `byte = Deref(rb) > thresh`, and ONLY calls `consume_ref(rb)` in `cold_bb`!
+        let off = b.op(
+            entry,
+            OpKind::Binary {
+                op: BinaryOp::Offset,
+                l: base,
+                r: idx,
+                ty: PTR_CONST_U8,
+            },
+            PTR_CONST_U8,
+            O,
+        );
+        let rb = b.op(
+            entry,
+            OpKind::BorrowView {
+                root: Root::Value(off),
+                path: vec![Proj::Deref],
+                mutable: false,
+            },
+            REF_U8,
+            O,
+        );
+        let byte = b.op(entry, OpKind::Deref(rb), U8, O);
+        let cond = b.op(
+            entry,
+            OpKind::Binary {
+                op: BinaryOp::Gt,
+                l: byte,
+                r: thresh,
+                ty: U8,
+            },
+            BOOL,
+            O,
+        );
+        b.terminate(
+            entry,
+            RTerm::Switch {
+                scrut: cond,
+                scrut_ty: BOOL,
+                cases: vec![SwitchCase::bare(1, cold_bb)],
+                default: BlockTarget::bare(skip_bb),
+            },
+        );
+        let call_res = b.op(
+            cold_bb,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: item(841),
+                    link_name: consume_sym,
+                },
+                args: vec![rb],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Ordinary,
+            },
+            U8,
+            O,
+        );
+        b.terminate(cold_bb, RTerm::Return(Some(call_res)));
+        b.terminate(skip_bb, RTerm::Return(Some(byte)));
+
+        let mut func = b.finish();
+        func.verify(&interns.types).expect("pre verify");
+        let changed = super::sink_pure_ops_standalone(&mut func, &interns.types);
+        assert!(
+            changed,
+            "mixed hot Deref + cold escape Offset must split and sink"
+        );
+        func.verify(&interns.types).expect("post verify");
+
+        // Original `off` and `rb` must have sunk into `cold_bb` (past the filter branch),
+        // while `entry` has ONLY the hot fused `[Offset, BorrowView, Deref]` immediately adjacent!
+        assert!(
+            func.blocks[cold_bb]
+                .plain_ops
+                .iter()
+                .any(|op| op.result == Some(off)),
+            "escaping Offset must sink into cold_bb"
+        );
+        assert!(
+            func.blocks[cold_bb]
+                .plain_ops
+                .iter()
+                .any(|op| op.result == Some(rb)),
+            "escaping BorrowView must sink into cold_bb"
+        );
+        let entry_deref_pos = func.blocks[entry]
+            .plain_ops
+            .iter()
+            .position(|op| matches!(op.kind, OpKind::Deref(_)))
+            .expect("entry Deref present");
+        assert!(
+            entry_deref_pos >= 2
+                && matches!(
+                    func.blocks[entry].plain_ops[entry_deref_pos - 2].kind,
+                    OpKind::Binary {
+                        op: BinaryOp::Offset,
+                        ..
+                    }
+                )
+                && matches!(
+                    func.blocks[entry].plain_ops[entry_deref_pos - 1].kind,
+                    OpKind::BorrowView { .. }
+                ),
+            "entry Deref must be immediately preceded by fused [Offset, BorrowView]"
+        );
+
+        // Idempotency: a second pass makes zero changes!
+        assert!(
+            !super::sink_pure_ops_standalone(&mut func, &interns.types),
+            "mixed hot/cold split must be idempotent"
+        );
+    }
+
+    #[test]
+    fn non_escaping_slot_index_view_with_multiple_derefs_rematerializes_for_fusion() {
+        let mut interns = mk_world();
+        const REF_U8: TypeId = TypeId(41);
+        interns.intern_type(TypeDescriptor {
+            id: REF_U8,
+            name: None,
+            kind: TypeKind::Reference {
+                pointee: U8,
+                mutable: false,
+            },
+            layout: LayoutFacts::sized(4, NonZeroU64::new(4).unwrap()),
+            js: JsFacts {
+                shape: JsShape::Pointer(PointerForm::Slot),
+                ..js_facts(REF_U8)
+            },
+        });
+        let sig = Signature {
+            arguments: vec![REF_SLICE_U8, USIZE],
+            result: U8,
+            abi: AbiSignature {
+                parameters: 2,
+                ..AbiSignature::default()
+            },
+        };
+        let mut b = FuncBuilder::new(item(842), sig);
+        let entry = FuncBuilder::ENTRY;
+        let slice = b.param(REF_SLICE_U8, O);
+        let idx = b.param(USIZE, O);
+        let item_ref = b.op(
+            entry,
+            OpKind::BorrowView {
+                root: Root::Value(slice),
+                path: vec![Proj::Deref, Proj::Index(idx)],
+                mutable: false,
+            },
+            REF_U8,
+            O,
+        );
+        let a = b.op(entry, OpKind::Deref(item_ref), U8, O);
+        let b_val = b.op(entry, OpKind::Deref(item_ref), U8, O);
+        let sum = b.op(
+            entry,
+            OpKind::Binary {
+                op: BinaryOp::Add,
+                l: a,
+                r: b_val,
+                ty: U8,
+            },
+            U8,
+            O,
+        );
+        b.terminate(entry, RTerm::Return(Some(sum)));
+
+        let mut func = b.finish();
+        func.verify(&interns.types).expect("pre verify");
+        assert!(
+            super::sink_pure_ops_standalone(&mut func, &interns.types),
+            "2-use non-escaping Slot BorrowView([Deref, Index]) must rematerialize before each Deref"
+        );
+        func.verify(&interns.types).expect("post verify");
+        let deref_positions: Vec<usize> = func.blocks[entry]
+            .plain_ops
+            .iter()
+            .enumerate()
+            .filter_map(|(i, op)| matches!(op.kind, OpKind::Deref(_)).then_some(i))
+            .collect();
+        assert_eq!(deref_positions.len(), 2);
+        for pos in deref_positions {
+            assert!(
+                pos >= 1
+                    && matches!(
+                        func.blocks[entry].plain_ops[pos - 1].kind,
+                        OpKind::BorrowView { .. }
+                    ),
+                "each Deref must be immediately preceded by its own fused BorrowView"
+            );
+        }
+        assert!(
+            !super::sink_pure_ops_standalone(&mut func, &interns.types),
+            "rematerialized Slot views must be idempotent"
+        );
     }
 }

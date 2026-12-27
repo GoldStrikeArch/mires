@@ -19,7 +19,7 @@ use super::super::cfg::Cfg;
 use super::super::copy_elide::FreshOwnedTypeCache;
 use super::super::dce::{DceRunOutcome, DceScope};
 use super::cost::{
-    callee_is_heavy_multi_loop, callee_is_multi_loop, is_cold_fallback_site,
+    callee_is_heavy_multi_loop, callee_is_multi_loop, callee_loop_shape, is_cold_fallback_site,
     is_compact_inline_always_non_loop_helper, is_speed_hot_loop_callee,
     is_speed_in_loop_tiny_ref_leaf, speed_recursive_caller_cap, BudgetTicket, CostModel,
     SiteCostInput, SiteFlags, SpeedExemptFacts, SpeedExemptQuery, SPEED_NON_LOOP_GROWTH_CAP,
@@ -62,8 +62,10 @@ use super::{
     SPEED_HOT_LOOP_CALLER_CAP, SPEED_HOT_LOOP_CLOSURE_CALLER_CAP, SPEED_HOT_LOOP_CLOSURE_FOOTPRINT,
     SPEED_INLINE_ALWAYS_FOOTPRINT, SPEED_INLINE_HINT_FOOTPRINT,
     SPEED_LOOP_ACYCLIC_HELPER_FOOTPRINT, SPEED_LOOP_CALLEE_FOOTPRINT, SPEED_RECURSIVE_CALLEE_CAP,
-    SPEED_RECURSIVE_CALLER_CAP, SPEED_RECURSIVE_HINT_CALLEE_CAP, SPEED_RECURSIVE_LOOP_CALLER_CAP,
+    SPEED_RECURSIVE_CALLER_CAP, SPEED_RECURSIVE_COMPACT_LOOP_LEAF_FOOTPRINT,
+    SPEED_RECURSIVE_HINT_CALLEE_CAP, SPEED_RECURSIVE_LOOP_CALLER_CAP,
     SPEED_REPR_SOLE_CALLEE_FOOTPRINT, SPEED_REPR_SOLE_CALLER_CAP, SPEED_SHARED_CALLEE_FOOTPRINT,
+    SPEED_SINGLE_LOOP_CLOSURE_CALLER_CAP, SPEED_SINGLE_LOOP_CLOSURE_HELPER_FOOTPRINT,
     SPEED_SMALL_SOLE_CALLER_CAP, SPEED_SOLE_WRAPPER_CALLER_CAP, SPEED_STR_BYTE_COPY_FOOTPRINT,
     SPEED_TINY_REF_LEAF_CALLER_CAP, SPEED_TRACK_CALLER_SHARED_FOOTPRINT,
     TRACK_CALLER_SHARED_FOOTPRINT,
@@ -1318,6 +1320,9 @@ where
                 )
             }) {
                 Ok(batch) => {
+                    if let Some(ticket) = batch.ticket {
+                        self.commit_ticket(state, ticket);
+                    }
                     self.stats.cross_object_applied += batch.cross_object;
                     let current_blocks = batch.candidate.blocks.len();
                     state.record_accepted(AcceptedUpdate {
@@ -3184,10 +3189,21 @@ where
         // If this batch already evaluated ALL remaining references to a sole-caller callee and
         // violated `try_inline_sole_caller_batch`'s acceptance rule, skip re-probing it at the
         // end of `process_caller`.
+        let compact_loop_batch = self.cost.is_speed()
+            && first_in_loop
+            && !self.recursive.contains(callee)
+            && callee_bytes <= SPEED_RECURSIVE_COMPACT_LOOP_LEAF_FOOTPRINT
+            && callee_is_inline_leaf(callee_func)
+            && callee_loop_shape(callee_func).0 <= 1
+            && after <= SPEED_RECURSIVE_LOOP_CALLER_CAP
+            && after
+                <= current_bytes.saturating_add(
+                    (batch_indices.len() as u64).saturating_mul(callee_bytes.saturating_add(96)),
+                );
         if is_sole
-            && (net > 0
+            && ((!compact_loop_batch
+                && (net > 0 || after > current_bytes.saturating_add(callee_bytes)))
                 || after > CostModel::shrink_caller_limit(state.limit, current_bytes, true)
-                || after > current_bytes.saturating_add(callee_bytes)
                 || (self.cost.is_speed()
                     && !first_in_loop
                     && !self.recursive.contains(state.caller)
@@ -4183,14 +4199,30 @@ where
             && !tiny_for_rec
             && delta > 0
             && (after > rec_caller_cap || (!any_in_loop && callee_bytes > max_rec_callee));
+        let compact_loop_batch = self.cost.is_speed()
+            && any_in_loop
+            && !self.recursive.contains(callee)
+            && callee_bytes <= SPEED_RECURSIVE_COMPACT_LOOP_LEAF_FOOTPRINT
+            && callee_is_inline_leaf(callee_func)
+            && callee_loop_shape(callee_func).0 <= 1
+            && after <= SPEED_RECURSIVE_LOOP_CALLER_CAP
+            && after
+                <= current_bytes.saturating_add(
+                    (remaining.len() as u64).saturating_mul(callee_bytes.saturating_add(96)),
+                );
         if non_loop_growth_capped
             || recursive_growth_capped
-            || net > 0
             || after > size_limit
-            || after > current_bytes.saturating_add(callee_bytes)
+            || (!compact_loop_batch
+                && (net > 0 || after > current_bytes.saturating_add(callee_bytes)))
         {
             return Err(InlineDecline::CostRejected);
         }
+        let ticket = if compact_loop_batch && net > 0 {
+            self.cost.try_batch_ticket(net, false, true)
+        } else {
+            None
+        };
         let cross_object = (remaining.len() as u32)
             * u32::from(Self::is_cross_object(
                 caller_universe,
@@ -4206,6 +4238,7 @@ where
             sites_applied: remaining.len() as u32,
             cross_object,
             used_pool_interns: batch_used_pool,
+            ticket,
         })
     }
 
@@ -4376,6 +4409,14 @@ where
                     && callee_bytes <= SPEED_INLINE_ALWAYS_FOOTPRINT)
                     || (callee_func.sig.abi.inline.is_hint()
                         && callee_bytes <= SPEED_INLINE_HINT_FOOTPRINT)
+                    || (!self.recursive.contains(caller)
+                        && callee_func.sig.abi.inline.wants_inline()
+                        && callee_bytes <= SPEED_SINGLE_LOOP_CLOSURE_HELPER_FOOTPRINT
+                        && self.size_of(lookup, caller).unwrap_or(u64::MAX)
+                            <= SPEED_SINGLE_LOOP_CLOSURE_CALLER_CAP
+                        && callee_loop_shape(callee_func).0 == 1
+                        && (self.callee_takes_closure_func(lookup, callee, callee_func)
+                            || callee_is_inline_leaf(callee_func)))
                 {
                     return Some(Criterion::InlineHint);
                 }
@@ -5236,5 +5277,426 @@ mod tests {
             1,
             "6 tiny leaves batch into 1 probe and 420 B cold callee rejects in O(1) without probing"
         );
+    }
+
+    #[test]
+    fn filtered_partition_preinlines_tiny_leaf_into_imported_callee() {
+        use crate::opt::inline::run_with_shared_interns_filtered;
+
+        // Filtered partition mode (`eligible_callers = Some({own_caller})`):
+        // `own_caller` (16,957 B, loop) -> `imported_contains` (757 B, #[inline]) ->
+        // `imported_le` (72 B, tiny leaf).
+        // `expand_eligible_for_imported_preinline` must fold `imported_le` into
+        // `imported_contains` FIRST (shrinking it 757 B -> 110 B) so `own_caller` inlines
+        // `imported_contains` in the same bottom-up pass!
+        let mut interns = test_interns();
+        let verify = |f: Func, interns: &Interns| {
+            f.into_verified::<PreAbi>(&interns.types)
+                .expect("valid test func")
+        };
+        let s_le = interns.intern_str("imported_le");
+        let s_contains = interns.intern_str("imported_contains");
+        let n_le = JsName::new("imported_le".to_owned());
+        let n_contains = JsName::new("imported_contains".to_owned());
+        let n_caller = JsName::new("own_caller".to_owned());
+
+        let fn_le = {
+            let sig = Signature {
+                abi: AbiSignature {
+                    parameters: 1,
+                    spread: None,
+                    caller_location: false,
+                    inline: InlineHint::Hint,
+                },
+                arguments: vec![I32],
+                result: I32,
+            };
+            let mut b = FuncBuilder::new(item(501), sig);
+            let p = b.param(I32, O);
+            let c = b.op(
+                FuncBuilder::ENTRY,
+                OpKind::Const(ConstTree::Scalar {
+                    bits: 1,
+                    width: IntWidth::W32,
+                }),
+                I32,
+                O,
+            );
+            let sum = b.op(
+                FuncBuilder::ENTRY,
+                OpKind::Binary {
+                    op: BinaryOp::Add,
+                    l: p,
+                    r: c,
+                    ty: I32,
+                },
+                I32,
+                O,
+            );
+            b.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(sum)));
+            b.finish()
+        };
+        let fn_contains = {
+            let sig = Signature {
+                abi: AbiSignature {
+                    parameters: 1,
+                    spread: None,
+                    caller_location: false,
+                    inline: InlineHint::Hint,
+                },
+                arguments: vec![I32],
+                result: I32,
+            };
+            let mut b = FuncBuilder::new(item(502), sig);
+            let p = b.param(I32, O);
+            let r = b.op(
+                FuncBuilder::ENTRY,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: item(501),
+                        link_name: s_le,
+                    },
+                    args: vec![p],
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Ordinary,
+                },
+                I32,
+                O,
+            );
+            b.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(r)));
+            b.finish()
+        };
+        let fn_caller = {
+            let sig = Signature {
+                abi: AbiSignature {
+                    parameters: 1,
+                    spread: None,
+                    caller_location: false,
+                    inline: InlineHint::None,
+                },
+                arguments: vec![I32],
+                result: I32,
+            };
+            let mut b = FuncBuilder::new(item(503), sig);
+            let p = b.param(I32, O);
+            let hdr = b.block();
+            let body = b.block();
+            let exit = b.block();
+            b.terminate(FuncBuilder::ENTRY, RTerm::Goto(BlockTarget::bare(hdr)));
+            b.terminate(
+                hdr,
+                RTerm::Switch {
+                    scrut: p,
+                    scrut_ty: I32,
+                    cases: vec![SwitchCase::bare(0, exit)],
+                    default: BlockTarget::bare(body),
+                },
+            );
+            let _r = b.op(
+                body,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: item(502),
+                        link_name: s_contains,
+                    },
+                    args: vec![p],
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Ordinary,
+                },
+                I32,
+                O,
+            );
+            b.terminate(body, RTerm::Goto(BlockTarget::bare(hdr)));
+            b.terminate(exit, RTerm::Return(Some(p)));
+            b.finish()
+        };
+
+        let mut funcs = BTreeMap::from([
+            (n_le.clone(), Ok(verify(fn_le, &interns))),
+            (n_contains.clone(), Ok(verify(fn_contains, &interns))),
+            (n_caller.clone(), Ok(verify(fn_caller, &interns))),
+        ]);
+        let sizes = BTreeMap::from([
+            (n_le.clone(), 72),
+            (n_contains.clone(), 757),
+            (n_caller.clone(), 16_957), // past SPEED_CALLER_CAP, only <= 160 B tiny leaf inlines
+        ]);
+        let interns_map: BTreeMap<JsName, &Interns> =
+            funcs.keys().map(|n| (n.clone(), &interns)).collect();
+        let graph = callgraph::build(&funcs, &interns_map);
+        let mut metadata: BTreeMap<JsName, Metadata<'_>> = funcs
+            .keys()
+            .map(|n| {
+                (
+                    n.clone(),
+                    Metadata {
+                        universe: &interns,
+                        interns: std::borrow::Cow::Borrowed(&interns),
+                        origins: None,
+                        header: None,
+                        summary: None,
+                    },
+                )
+            })
+            .collect();
+        let (stats, _) = run_with_shared_interns_filtered(
+            &mut funcs,
+            &mut metadata,
+            InlineConfig {
+                graph: &graph,
+                items: &ItemIndex::new(),
+                measure: &|name, func, _| {
+                    let calls = count_calls(func);
+                    if name == &n_contains {
+                        // Shrunk from 757 B -> 110 B once `imported_le` is inlined!
+                        let bytes = if calls == 0 { 110 } else { 757 };
+                        let refs = if calls == 0 {
+                            BTreeSet::new()
+                        } else {
+                            BTreeSet::from([n_le.clone()])
+                        };
+                        Some((bytes, refs))
+                    } else if name == &n_caller {
+                        let bytes = if calls == 0 { 17_020 } else { 16_957 };
+                        let refs = if calls == 0 {
+                            BTreeSet::new()
+                        } else {
+                            BTreeSet::from([n_contains.clone()])
+                        };
+                        Some((bytes, refs))
+                    } else {
+                        Some((sizes[name], BTreeSet::new()))
+                    }
+                },
+                sole_referrer: &|_, _| false,
+                zombie_free: &|_| true,
+                program_bytes: 100_000,
+                sizes: &sizes,
+                allow_std_post_repr: true,
+                profile: Some(crate::opts::Profile::ReleaseSpeed),
+                call_retargets: None,
+                fat_str: false,
+            },
+            Some(BTreeSet::from([n_caller.clone()])),
+        );
+        assert_eq!(
+            count_calls(funcs[&n_contains].as_ref().unwrap()),
+            0,
+            "imported_contains must pre-inline imported_le bottom-up"
+        );
+        assert_eq!(
+            count_calls(funcs[&n_caller].as_ref().unwrap()),
+            0,
+            "own_caller must inline shrunk imported_contains (110 B <= 120 B) in the same pass"
+        );
+        assert!(stats.applied >= 2);
+    }
+
+    #[test]
+    fn compact_single_loop_leaf_batches_into_recursive_speed_caller() {
+        // Recursive caller (`5,259 B`, > `SPEED_RECURSIVE_CALLER_CAP = 4,096 B`) with 4 calls
+        // (2 in loop, 2 outside loop) to a compact single-loop sole-caller leaf (`379 B`,
+        // 4-site batch grows `5,259 -> 6,111 B`, `net = +473 > 0`, `<= 8,192 B`):
+        // `try_inline_sole_caller_batch` accepts all 4 sites via `compact_loop_batch`!
+        {
+            let mut interns = test_interns();
+            let verify = |f: Func, interns: &Interns| {
+                f.into_verified::<PreAbi>(&interns.types)
+                    .expect("valid test func")
+            };
+            let s_find = interns.intern_str("compact_loop_find");
+            let s_self = interns.intern_str("rec_diff_elem");
+            let n_find = JsName::new("compact_loop_find".to_owned());
+            let n_caller = JsName::new("rec_diff_elem".to_owned());
+
+            // Single-loop leaf callee (1 natural loop, 0 calls).
+            let fn_find = {
+                let sig = Signature {
+                    abi: AbiSignature {
+                        parameters: 1,
+                        spread: None,
+                        caller_location: false,
+                        inline: InlineHint::Hint,
+                    },
+                    arguments: vec![I32],
+                    result: I32,
+                };
+                let mut b = FuncBuilder::new(item(510), sig);
+                let p = b.param(I32, O);
+                let hdr = b.block();
+                let body = b.block();
+                let exit = b.block();
+                b.terminate(FuncBuilder::ENTRY, RTerm::Goto(BlockTarget::bare(hdr)));
+                b.terminate(
+                    hdr,
+                    RTerm::Switch {
+                        scrut: p,
+                        scrut_ty: I32,
+                        cases: vec![SwitchCase::bare(0, exit)],
+                        default: BlockTarget::bare(body),
+                    },
+                );
+                b.terminate(body, RTerm::Goto(BlockTarget::bare(hdr)));
+                b.terminate(exit, RTerm::Return(Some(p)));
+                b.finish()
+            };
+
+            // Self-recursive caller with 2 in-loop calls + 2 non-loop calls to `compact_loop_find`.
+            let fn_caller = {
+                let sig = Signature {
+                    abi: AbiSignature {
+                        parameters: 1,
+                        spread: None,
+                        caller_location: false,
+                        inline: InlineHint::None,
+                    },
+                    arguments: vec![I32],
+                    result: I32,
+                };
+                let mut b = FuncBuilder::new(item(511), sig);
+                let p = b.param(I32, O);
+                let hdr = b.block();
+                let body = b.block();
+                let after_loop = b.block();
+                b.terminate(FuncBuilder::ENTRY, RTerm::Goto(BlockTarget::bare(hdr)));
+                b.terminate(
+                    hdr,
+                    RTerm::Switch {
+                        scrut: p,
+                        scrut_ty: I32,
+                        cases: vec![SwitchCase::bare(0, after_loop)],
+                        default: BlockTarget::bare(body),
+                    },
+                );
+                let call_find = |b: &mut FuncBuilder, bb: RBlockId, arg: ValueId| {
+                    b.op(
+                        bb,
+                        OpKind::Call {
+                            callee: RCallee::Direct {
+                                item: item(510),
+                                link_name: s_find,
+                            },
+                            args: vec![arg],
+                            track_caller: CallerLocation::None,
+                            semantic: CallSemantic::Ordinary,
+                        },
+                        I32,
+                        O,
+                    )
+                };
+                let _c1 = call_find(&mut b, body, p);
+                let _c2 = call_find(&mut b, body, p);
+                b.terminate(body, RTerm::Goto(BlockTarget::bare(hdr)));
+                let c3 = call_find(&mut b, after_loop, p);
+                let c4 = call_find(&mut b, after_loop, c3);
+                // Direct self-recursion marks `rec_diff_elem` as recursive.
+                let rec = b.op(
+                    after_loop,
+                    OpKind::Call {
+                        callee: RCallee::Direct {
+                            item: item(511),
+                            link_name: s_self,
+                        },
+                        args: vec![c4],
+                        track_caller: CallerLocation::None,
+                        semantic: CallSemantic::Ordinary,
+                    },
+                    I32,
+                    O,
+                );
+                b.terminate(after_loop, RTerm::Return(Some(rec)));
+                b.finish()
+            };
+
+            let mut funcs = BTreeMap::from([
+                (n_find.clone(), Ok(verify(fn_find, &interns))),
+                (n_caller.clone(), Ok(verify(fn_caller, &interns))),
+            ]);
+            let sizes = BTreeMap::from([(n_find.clone(), 379), (n_caller.clone(), 5_259)]);
+            let interns_map: BTreeMap<JsName, &Interns> =
+                funcs.keys().map(|n| (n.clone(), &interns)).collect();
+            let graph = callgraph::build(&funcs, &interns_map);
+            let mut metadata: BTreeMap<JsName, Metadata<'_>> = funcs
+                .keys()
+                .map(|n| {
+                    (
+                        n.clone(),
+                        Metadata {
+                            universe: &interns,
+                            interns: std::borrow::Cow::Borrowed(&interns),
+                            origins: None,
+                            header: None,
+                            summary: None,
+                        },
+                    )
+                })
+                .collect();
+            let _stats = run_with_config(
+                &mut funcs,
+                &mut metadata,
+                InlineConfig {
+                    graph: &graph,
+                    items: &ItemIndex::new(),
+                    measure: &|name, func, _| {
+                        if name != &n_caller {
+                            return Some((sizes[name], BTreeSet::new()));
+                        }
+                        let mut rem_find = 0u64;
+                        for op in func.blocks.iter().flat_map(|b| b.all_ops()) {
+                            if let OpKind::Call {
+                                callee: RCallee::Direct { link_name, .. },
+                                ..
+                            } = &op.kind
+                            {
+                                if *link_name == s_find {
+                                    rem_find += 1;
+                                }
+                            }
+                        }
+                        let inlined = 4u64.saturating_sub(rem_find);
+                        // Exact Wave 2A diff_element profile numbers:
+                        // 0 inlined = 5,259 B; 2 inlined = 5,685 B; 4 inlined = 6,111 B.
+                        let bytes = 5_259 + inlined * 213;
+                        let mut refs = BTreeSet::from([n_caller.clone()]);
+                        if rem_find > 0 {
+                            refs.insert(n_find.clone());
+                        }
+                        Some((bytes, refs))
+                    },
+                    sole_referrer: &|callee, caller| callee == &n_find && caller == &n_caller,
+                    zombie_free: &|_| true,
+                    program_bytes: 100_000,
+                    sizes: &sizes,
+                    allow_std_post_repr: true,
+                    profile: Some(crate::opts::Profile::ReleaseSpeed),
+                    call_retargets: None,
+                    fat_str: false,
+                },
+            );
+            // Both hot loop calls MUST be inlined (leaving at most the 2 cold non-loop calls or 0
+            // if batched together, never 4 uninlined calls).
+            let mut rem_find = 0usize;
+            for op in funcs[&n_caller]
+                .as_ref()
+                .unwrap()
+                .blocks
+                .iter()
+                .flat_map(|b| b.all_ops())
+            {
+                if let OpKind::Call {
+                    callee: RCallee::Direct { link_name, .. },
+                    ..
+                } = &op.kind
+                {
+                    if *link_name == s_find {
+                        rem_find += 1;
+                    }
+                }
+            }
+            assert!(
+                rem_find <= 2,
+                "both hot loop sites of compact_loop_find must inline into recursive caller (remaining={rem_find})"
+            );
+        }
     }
 }

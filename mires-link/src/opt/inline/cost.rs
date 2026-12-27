@@ -18,8 +18,9 @@ use super::{
     SPEED_MULTI_RET_LOOP_FOOTPRINT, SPEED_MULTI_RET_WRAPPER_FOOTPRINT, SPEED_RECURSIVE_CALLEE_CAP,
     SPEED_RECURSIVE_CALLER_CAP, SPEED_RECURSIVE_COMPACT_LOOP_LEAF_FOOTPRINT,
     SPEED_RECURSIVE_HINT_CALLEE_CAP, SPEED_RECURSIVE_LOOP_CALLER_CAP,
-    SPEED_REPR_SOLE_CALLEE_FOOTPRINT, SPEED_REPR_SOLE_CALLER_CAP, SPEED_SMALL_SOLE_CALLER_CAP,
-    SPEED_SOLE_WRAPPER_CALLER_CAP, SPEED_TINY_REF_LEAF_CALLER_CAP,
+    SPEED_REPR_SOLE_CALLEE_FOOTPRINT, SPEED_REPR_SOLE_CALLER_CAP,
+    SPEED_SINGLE_LOOP_CLOSURE_CALLER_CAP, SPEED_SINGLE_LOOP_CLOSURE_HELPER_FOOTPRINT,
+    SPEED_SMALL_SOLE_CALLER_CAP, SPEED_SOLE_WRAPPER_CALLER_CAP, SPEED_TINY_REF_LEAF_CALLER_CAP,
 };
 
 /// Whether `callee_func` is a compact single-loop inline leaf (`1` natural loop,
@@ -28,6 +29,24 @@ pub(super) fn is_compact_single_loop_leaf(callee_func: &Func, callee_bytes: u64)
     callee_bytes <= SPEED_RECURSIVE_COMPACT_LOOP_LEAF_FOOTPRINT
         && callee_is_inline_leaf(callee_func)
         && callee_loop_shape(callee_func).0 == 1
+}
+
+/// Whether `callee_func` is a compact single-loop `#[inline]` helper taking a closure parameter
+/// (or already specialized into a compact single-loop inline leaf) called from a compact
+/// non-recursive caller (`<= SPEED_SINGLE_LOOP_CLOSURE_CALLER_CAP`) outside a cold fallback site.
+pub(super) fn is_speed_single_loop_closure_helper(
+    flags: SiteFlags,
+    callee_func: &Func,
+    callee_bytes: u64,
+    caller_bytes: u64,
+) -> bool {
+    !flags.has(SiteFlags::CALLER_RECURSIVE)
+        && !flags.has(SiteFlags::COLD_FALLBACK_SITE)
+        && callee_func.sig.abi.inline.wants_inline()
+        && callee_bytes <= SPEED_SINGLE_LOOP_CLOSURE_HELPER_FOOTPRINT
+        && caller_bytes <= SPEED_SINGLE_LOOP_CLOSURE_CALLER_CAP
+        && callee_loop_shape(callee_func).0 == 1
+        && (flags.has(SiteFlags::CALLEE_TAKES_CLOSURE) || callee_is_inline_leaf(callee_func))
 }
 
 /// Whether a site is a tiny (`<= SPEED_IN_LOOP_TINY_REF_LEAF_FOOTPRINT`), `#[inline]` acyclic
@@ -451,6 +470,8 @@ impl CostModel {
             && (loop_acyclic_helper || compact_single_loop_leaf)
             && (tiny_for_recursive || q.caller_bytes <= rec_caller_cap);
         let hot_loop_closure_helper = loop_acyclic_helper && f.has(SiteFlags::CALLEE_TAKES_CLOSURE);
+        let single_loop_closure_helper =
+            is_speed_single_loop_closure_helper(f, q.callee_func, q.callee_bytes, q.caller_bytes);
         let repr_sole_exempt = f.has(SiteFlags::REPR_SOLE_EXEMPT)
             && is_sole
             && q.callee_bytes <= SPEED_REPR_SOLE_CALLEE_FOOTPRINT
@@ -460,6 +481,7 @@ impl CostModel {
             || speed_sole_loop
             || speed_recursive_loop_helper
             || hot_loop_closure_helper
+            || single_loop_closure_helper
             || repr_sole_exempt
             || flat_mutator_exempt;
         SpeedExemptFacts::default()
@@ -691,12 +713,19 @@ impl CostModel {
             && !callee_has_loop(input.callee_func)
             && f.has(SiteFlags::CALLEE_TAKES_CLOSURE)
             && input.callee_bytes <= SPEED_LOOP_ACYCLIC_HELPER_FOOTPRINT;
+        let single_loop_closure_helper = speed
+            && is_speed_single_loop_closure_helper(
+                f.with_if(SiteFlags::CALLER_RECURSIVE, caller_recursive),
+                input.callee_func,
+                input.callee_bytes,
+                input.bytes,
+            );
         let effective_callee_bytes = self.effective_callee_bytes(
             input,
             facts,
             flat_mutator_exempt,
             hot_loop_closure,
-            hot_loop_closure_helper,
+            hot_loop_closure_helper || single_loop_closure_helper,
         );
 
         let small_sole_exempt = speed
@@ -1491,5 +1520,107 @@ mod tests {
                 .err(),
             Some(InlineDecline::CostRejected)
         );
+    }
+
+    #[test]
+    fn single_loop_closure_helper_and_boxref_host_marker_rules() {
+        use super::super::eligibility::independent_host;
+        use mires_object::jir::interns::Interns;
+        use mires_object::jir::semantic::HostPayload;
+
+        let mut one_loop_inline = func_with_natural_loops(1);
+        one_loop_inline.sig.abi.inline = InlineHint::Hint;
+        let mut two_loop_inline = func_with_natural_loops(2);
+        two_loop_inline.sig.abi.inline = InlineHint::Hint;
+        let caller_name = JsName::new("lower_bound".to_owned());
+        let site = Site {
+            block: RBlockId(0),
+            op: 0,
+            callee: JsName::new("slice_binary_search_by".to_owned()),
+            has_track_caller: false,
+            host_boundary: false,
+        };
+
+        // 1. Single-loop `#[inline]` closure-taking helper (950 B) into a compact non-recursive
+        //    caller (220 B, `in_loop = false`, non-sole) succeeds even if program budget is spent.
+        let mut spent_cost = CostModel::new(CostPolicy::SpeedFirst, 10_000);
+        spent_cost.growth = spent_cost.budget as i64 + 1_000;
+        let ok_site = SiteCostInput {
+            caller: &caller_name,
+            site: &site,
+            criterion: Criterion::InlineHint,
+            flags: SiteFlags::default().with_if(SiteFlags::CALLEE_TAKES_CLOSURE, true),
+            limit: spent_cost.caller_limit(220),
+            bytes: 220,
+            after: 1_250,
+            callee_bytes: 950,
+            removed: 0,
+            callee_func: &one_loop_inline,
+        };
+        assert!(spent_cost.evaluate_site(&ok_site).is_ok());
+
+        // Rejects recursive caller, multi-loop callee, oversized caller (> 2048), or cold fallback.
+        assert!(!is_speed_single_loop_closure_helper(
+            SiteFlags::default()
+                .with_if(SiteFlags::CALLEE_TAKES_CLOSURE, true)
+                .with_if(SiteFlags::CALLER_RECURSIVE, true),
+            &one_loop_inline,
+            950,
+            220,
+        ));
+        assert!(!is_speed_single_loop_closure_helper(
+            SiteFlags::default().with_if(SiteFlags::CALLEE_TAKES_CLOSURE, true),
+            &two_loop_inline,
+            950,
+            220,
+        ));
+        assert!(!is_speed_single_loop_closure_helper(
+            SiteFlags::default().with_if(SiteFlags::CALLEE_TAKES_CLOSURE, true),
+            &one_loop_inline,
+            950,
+            SPEED_SINGLE_LOOP_CLOSURE_CALLER_CAP + 1,
+        ));
+        assert!(!is_speed_single_loop_closure_helper(
+            SiteFlags::default()
+                .with_if(SiteFlags::CALLEE_TAKES_CLOSURE, true)
+                .with_if(SiteFlags::COLD_FALLBACK_SITE, true),
+            &one_loop_inline,
+            950,
+            220,
+        ));
+
+        // 2. `mires.host.boxref` / `mires.host.boxmut` with empty helpers are `independent_host`
+        //    under `speed = true` only, and fail closed with non-empty helpers or `speed = false`.
+        let mut interns = Interns::new();
+        let def = DefinitionId {
+            crate_id: 1,
+            local_hash: 999,
+        };
+        let helper_sym = interns.intern_str("helper_fn");
+        for marker in ["mires.host.boxref", "mires.host.boxmut"] {
+            let section = interns.intern_str(marker);
+            let empty_payload = HostPayload::Marker {
+                section,
+                def,
+                helpers: Vec::new(),
+            };
+            assert!(independent_host(&empty_payload, &interns, true));
+            assert!(!independent_host(&empty_payload, &interns, false));
+            let non_empty_payload = HostPayload::Marker {
+                section,
+                def,
+                helpers: vec![(
+                    helper_sym,
+                    mires_object::jir::semantic::DirectItemRef {
+                        item: ItemId {
+                            definition: def,
+                            instantiation: 0,
+                        },
+                        link_name: helper_sym,
+                    },
+                )],
+            };
+            assert!(!independent_host(&non_empty_payload, &interns, true));
+        }
     }
 }

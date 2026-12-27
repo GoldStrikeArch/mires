@@ -800,16 +800,11 @@ impl<'a> JsCx<'a> {
     }
 
     /// Returns `true` when `result = OpKind::Copy(v)` is provably a dead/last-use ownership
-    /// transfer of a uniquely owned parameter or local (`Payload`, `Issue`, `Vec`, aggregates)
-    /// with zero live borrows, zero subsequent reads on any reachable path, and at most one
-    /// execution per definition of `v`.
-    #[expect(
-        clippy::too_many_lines,
-        reason = "fail-closed CFG reachability and aliasing verifier for dead-source Copy elision"
-    )]
-    fn can_elide_dead_source_copy(&self, v: ValueId, result: ValueId) -> bool {
-        use mires_jir_ssa::repr::{Carrier, RBlockId, RTerm};
-        use mires_object::jir::semantic::{CallSemantic, DropGlue};
+    /// transfer of a uniquely owned parameter, local, or `CellLoad` (`Payload`, `Issue`,
+    /// `NodeKind`, `Vec`, aggregates) with zero surviving borrows/aliases, zero subsequent reads
+    /// on any reachable path before clean rebind, and at most one execution per definition.
+    fn can_elide_dead_source_copy(&mut self, v: ValueId, result: ValueId) -> bool {
+        use mires_jir_ssa::repr::{Carrier, RBlockId};
         use mires_object::jir::types::PinnedBoundary;
 
         let v_def = self.func.values[v];
@@ -834,120 +829,45 @@ impl<'a> JsCx<'a> {
             return false;
         }
 
-        // Locate `(copy_bb, copy_idx)` of `result = OpKind::Copy(v)` and `origin_bb` of `v`.
+        // Locate `(copy_bb, copy_idx)` of `result = OpKind::Copy(v)`.
         let mut copy_loc: Option<(RBlockId, usize)> = None;
-        let mut origin_bb: Option<RBlockId> = None;
-        let mut is_entry_param = false;
-        if self.func.blocks[RBlockId(0)].params.contains(&v) {
-            origin_bb = Some(RBlockId(0));
-            is_entry_param = true;
-        }
-        let mut fresh_cache = crate::opt::copy_elide::FreshOwnedTypeCache::default();
+        let mut cell_load_loc: Option<(mires_jir_ssa::repr::CellId, RBlockId, usize)> = None;
         for (bb, block) in self.func.blocks.iter_enumerated() {
-            if origin_bb.is_none() {
-                for op in &block.plain_ops {
-                    if op.result == Some(v) {
-                        let owned = match &op.kind {
-                            OpKind::Copy(_) => true,
-                            OpKind::Aggregate {
-                                active_field: None,
-                                fields,
-                                ..
-                            } => {
-                                crate::opt::copy_elide::is_disjoint_field_aggregate_ty(
-                                    self.table, ty,
-                                ) && fields.iter().all(|f| {
-                                    let fty = self.func.values[*f].ty;
-                                    !self.table.needs_clone(fty) || self.table.is_zst(fty)
-                                })
-                            }
-                            OpKind::Repeat { v: elem, .. } => {
-                                let ety = self.func.values[*elem].ty;
-                                !self.table.needs_clone(ety) || self.table.is_zst(ety)
-                            }
-                            OpKind::Call {
-                                callee:
-                                    mires_jir_ssa::repr::RCallee::Direct { .. }
-                                    | mires_jir_ssa::repr::RCallee::Indirect { .. }
-                                    | mires_jir_ssa::repr::RCallee::Virtual { .. },
-                                semantic: CallSemantic::Ordinary | CallSemantic::Standard(_),
-                                ..
-                            } => fresh_cache.is_fresh_owned_or_container_ty(self.table, ty),
-                            _ => false,
-                        };
-                        if !owned {
-                            return false;
-                        }
-                        origin_bb = Some(bb);
-                        break;
-                    }
+            for (oi, op) in block.plain_ops.iter().enumerate() {
+                if op.result == Some(result) && matches!(op.kind, OpKind::Copy(s) if s == v) {
+                    copy_loc = Some((bb, oi));
                 }
-                if origin_bb.is_none() {
-                    if let RTerm::Invoke { op, normal, unwind } = &block.term {
-                        if op.result == Some(v)
-                            && normal.block != bb
-                            && normal.block != unwind.block
-                            && matches!(
-                                &op.kind,
-                                OpKind::Call {
-                                    callee: mires_jir_ssa::repr::RCallee::Direct { .. }
-                                        | mires_jir_ssa::repr::RCallee::Indirect { .. }
-                                        | mires_jir_ssa::repr::RCallee::Virtual { .. },
-                                    semantic: CallSemantic::Ordinary | CallSemantic::Standard(_),
-                                    ..
-                                }
-                            )
-                            && fresh_cache.is_fresh_owned_or_container_ty(self.table, ty)
-                        {
-                            origin_bb = Some(normal.block);
-                        }
-                    }
-                }
-            }
-            if copy_loc.is_none() {
-                for (oi, op) in block.plain_ops.iter().enumerate() {
-                    if op.result == Some(result) && matches!(op.kind, OpKind::Copy(s) if s == v) {
-                        copy_loc = Some((bb, oi));
-                        break;
+                if op.result == Some(v) {
+                    if let OpKind::CellLoad(cell) = op.kind {
+                        cell_load_loc = Some((cell, bb, oi));
                     }
                 }
             }
         }
-        let (Some(origin_bb), Some((copy_bb, copy_idx))) = (origin_bb, copy_loc) else {
+        let Some((copy_bb, copy_idx)) = copy_loc else {
             return false;
         };
 
-        // For an entry parameter, strictly require a move-only (`needs_drop`) uniquely owned type
-        // (matching `opt::copy_elide`) and no incoming CFG back-edge to `ENTRY`. `Copy`
-        // (`!needs_drop`) parameters may be passed without caller-side cloning or cloned
-        // explicitly by a `Copy(param)` body and must fail closed.
-        if is_entry_param {
-            if !desc.layout.needs_drop()
-                || !fresh_cache.is_fresh_owned_or_container_ty(self.table, ty)
-            {
-                return false;
-            }
-            let entry_has_pred = self
-                .func
-                .blocks
-                .iter()
-                .any(|b| b.term.successors().contains(&RBlockId(0)));
-            if entry_has_pred {
-                return false;
-            }
+        let mut fresh_cache = crate::opt::copy_elide::FreshOwnedTypeCache::default();
+        if let Some((cell, load_bb, load_idx)) = cell_load_loc {
+            return self.can_elide_dead_cell_load_copy(
+                v,
+                cell,
+                ty,
+                (load_bb, load_idx),
+                (copy_bb, copy_idx),
+                &mut fresh_cache,
+            );
         }
 
-        // Compute blocks reachable AFTER `copy_bb` (without passing through `origin_bb`) and
-        // blocks that can reach `copy_bb` (without passing through `origin_bb`).
+        let Some(origin_bb) =
+            self.fresh_owned_source_origin(v, &mut fresh_cache, 0, &mut Vec::new())
+        else {
+            return false;
+        };
+
         let n_blocks = self.func.blocks.len();
-        let mut preds: Vec<Vec<RBlockId>> = vec![Vec::new(); n_blocks];
-        for (bb, block) in self.func.blocks.iter_enumerated() {
-            for succ in block.term.successors() {
-                if (succ.0 as usize) < n_blocks {
-                    preds[succ.0 as usize].push(bb);
-                }
-            }
-        }
+        let preds = self.cfg_preds();
         let mut reachable_after = vec![false; n_blocks];
         let mut work: Vec<RBlockId> = Vec::new();
         for succ in self.func.blocks[copy_bb].term.successors() {
@@ -998,34 +918,13 @@ impl<'a> JsCx<'a> {
             }
         }
 
-        // Helper: whether an op reading `v` strictly before `copy_idx` is a pure non-aliasing
-        // scalar/tag observation (cannot create a live alias to any mutable JS sub-object of `v`).
-        let is_pure_scalar_obs = |op: &Op| -> bool {
-            match &op.kind {
-                OpKind::Discriminant(base) => *base == v,
-                OpKind::Field { base, .. } => {
-                    *base == v
-                        && op
-                            .result
-                            .is_some_and(|r| !self.table.needs_clone(self.func.values[r].ty))
-                }
-                OpKind::Drop {
-                    root: Root::Value(r),
-                    path,
-                    glue: DropGlue::None,
-                } => *r == v && path.is_empty(),
-                _ => false,
-            }
-        };
-
-        // Audit every use of `v` across the entire function.
+        let mut borrow_seeds: Vec<ValueId> = Vec::new();
+        // Audit every use of `v` across blocks that can execute on a dynamic path through `copy_bb`.
         for (bb, block) in self.func.blocks.iter_enumerated() {
             let b_idx = bb.0 as usize;
             let in_copy_bb = bb == copy_bb;
             let after_copy = reachable_after[b_idx];
             let before_copy = can_reach_copy[b_idx];
-            // Mutually exclusive CFG branches (`!in_copy_bb && !after_copy && !before_copy`) can
-            // never execute on the same dynamic path from `origin_bb` as `copy_bb`.
             if !in_copy_bb && !after_copy && !before_copy {
                 continue;
             }
@@ -1042,22 +941,39 @@ impl<'a> JsCx<'a> {
                 if !uses_v {
                     continue;
                 }
-                if matches!(
-                    &op.kind,
-                    OpKind::Drop {
-                        root: Root::Value(r),
-                        path,
-                        glue: DropGlue::None,
-                    } if *r == v && path.is_empty()
-                ) {
+                if Self::is_noop_val_drop(op, v) {
                     continue;
                 }
                 if after_copy || (in_copy_bb && oi > copy_idx) {
                     return false;
                 }
-                if !is_pure_scalar_obs(op) {
-                    return false;
+                if self.is_pure_scalar_val_obs(op, v) {
+                    continue;
                 }
+                if let OpKind::SetField { base, v: rhs, .. } = &op.kind {
+                    if *base == v && *rhs != v && !self.table.needs_clone(self.func.values[*rhs].ty)
+                    {
+                        continue;
+                    }
+                }
+                if let OpKind::BorrowView {
+                    root: Root::Value(r),
+                    path,
+                    mutable: false,
+                } = &op.kind
+                {
+                    if *r == v
+                        && !path
+                            .iter()
+                            .any(|p| matches!(p, mires_jir_ssa::repr::Proj::Index(i) if *i == v))
+                    {
+                        if let Some(bres) = op.result {
+                            borrow_seeds.push(bres);
+                            continue;
+                        }
+                    }
+                }
+                return false;
             }
             if let Some(inv_op) = block.invoke_op() {
                 let mut uses_v = false;
@@ -1078,6 +994,976 @@ impl<'a> JsCx<'a> {
             });
             if term_uses_v {
                 return false;
+            }
+        }
+        if !borrow_seeds.is_empty() {
+            let after_limit: Vec<Option<usize>> = reachable_after
+                .iter()
+                .map(|&a| a.then_some(usize::MAX))
+                .collect();
+            if !self.aliases_die_before_copy(
+                &borrow_seeds,
+                copy_bb,
+                copy_idx,
+                &after_limit,
+                &can_reach_copy,
+            ) {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn cfg_preds(&self) -> Vec<Vec<mires_jir_ssa::repr::RBlockId>> {
+        let n_blocks = self.func.blocks.len();
+        let mut preds: Vec<Vec<mires_jir_ssa::repr::RBlockId>> = vec![Vec::new(); n_blocks];
+        for (bb, block) in self.func.blocks.iter_enumerated() {
+            for succ in block.term.successors() {
+                if (succ.0 as usize) < n_blocks {
+                    preds[succ.0 as usize].push(bb);
+                }
+            }
+        }
+        preds
+    }
+
+    fn is_noop_val_drop(op: &Op, v: ValueId) -> bool {
+        matches!(
+            &op.kind,
+            OpKind::Drop {
+                root: Root::Value(r),
+                path,
+                glue: mires_object::jir::semantic::DropGlue::None,
+            } if *r == v && path.is_empty()
+        )
+    }
+
+    fn is_pure_scalar_val_obs(&self, op: &Op, v: ValueId) -> bool {
+        match &op.kind {
+            OpKind::Discriminant(base) => *base == v,
+            OpKind::Field { base, .. } => {
+                *base == v
+                    && op
+                        .result
+                        .is_some_and(|r| !self.table.needs_clone(self.func.values[r].ty))
+            }
+            _ => Self::is_noop_val_drop(op, v),
+        }
+    }
+
+    /// Counts non-scalar, non-noop-drop uses of `val` across the whole function.
+    fn non_scalar_use_count(&self, val: ValueId) -> usize {
+        let mut count = 0usize;
+        for block in &self.func.blocks {
+            for op in &block.plain_ops {
+                let mut uses = false;
+                op.kind.for_each_use(|u| {
+                    if u == val {
+                        uses = true;
+                    }
+                });
+                if uses && !self.is_pure_scalar_val_obs(op, val) {
+                    count += 1;
+                }
+            }
+            if let Some(inv_op) = block.invoke_op() {
+                let mut uses = false;
+                inv_op.kind.for_each_use(|u| {
+                    if u == val {
+                        uses = true;
+                    }
+                });
+                if uses {
+                    count += 1;
+                }
+            }
+            let mut term_uses = false;
+            block.term.for_each_use(|u| {
+                if u == val {
+                    term_uses = true;
+                }
+            });
+            if term_uses {
+                count += 1;
+            }
+        }
+        count
+    }
+
+    /// Returns `Some(origin_bb)` when `v` is provably a freshly owned baseline value originating
+    /// in `origin_bb` (move-only `needs_drop` entry parameter, `Copy`, `Call`/`Invoke` returning a
+    /// fresh owned/container type, `read_via_copy`/`volatile_load`, disjoint `Aggregate` of fresh
+    /// fields, `Repeat` of non-clone, `Move`/`Transmute` of single-use fresh, disjoint `Field` of
+    /// fresh aggregate, or non-loop merge block param whose incoming edges are all single-use
+    /// fresh). Fails closed (`None`) on cycles, depth overflow, or unverified sources.
+    fn fresh_owned_source_origin(
+        &self,
+        v: ValueId,
+        fresh_cache: &mut crate::opt::copy_elide::FreshOwnedTypeCache,
+        depth: u8,
+        visiting: &mut Vec<ValueId>,
+    ) -> Option<mires_jir_ssa::repr::RBlockId> {
+        use mires_jir_ssa::repr::{Carrier, RBlockId, RCallee, RTerm};
+        use mires_object::jir::semantic::{CallSemantic, CastKind};
+        use mires_object::jir::types::PinnedBoundary;
+
+        if depth >= 8 || visiting.contains(&v) {
+            return None;
+        }
+        let v_def = self.func.values.get(v)?;
+        if v_def.carrier != Carrier::Baseline || self.state.special_value(v).is_some() {
+            return None;
+        }
+        let ty = v_def.ty;
+        let desc = self.table.get(ty)?;
+        if !desc.layout.is_sized()
+            || desc.js.crosses_transparent_union
+            || desc.boundary() != PinnedBoundary::None
+            || crate::opt::copy_elide::is_ptr_or_ref(self.table, ty)
+        {
+            return None;
+        }
+
+        // Entry parameter: strictly require a move-only (`needs_drop`) uniquely owned type and no
+        // CFG back-edge to `ENTRY`.
+        if self.func.blocks[RBlockId(0)].params.contains(&v) {
+            if !desc.layout.needs_drop()
+                || !fresh_cache.is_fresh_owned_or_container_ty(self.table, ty)
+            {
+                return None;
+            }
+            let entry_has_pred = self
+                .func
+                .blocks
+                .iter()
+                .any(|b| b.term.successors().contains(&RBlockId(0)));
+            return (!entry_has_pred).then_some(RBlockId(0));
+        }
+
+        visiting.push(v);
+        let result = (|| {
+            for (bb, block) in self.func.blocks.iter_enumerated() {
+                if bb.0 != 0 {
+                    if let Some(pos) = block.params.iter().position(|&p| p == v) {
+                        // Acyclic merge block parameter: fail closed if `bb` can reach itself.
+                        let n_blocks = self.func.blocks.len();
+                        let mut seen = vec![false; n_blocks];
+                        let mut work: Vec<RBlockId> = block.term.successors();
+                        for &s in &work {
+                            if (s.0 as usize) < n_blocks {
+                                seen[s.0 as usize] = true;
+                            }
+                        }
+                        while let Some(cur) = work.pop() {
+                            if cur == bb {
+                                return None;
+                            }
+                            for succ in self.func.blocks[cur].term.successors() {
+                                if (succ.0 as usize) < n_blocks && !seen[succ.0 as usize] {
+                                    seen[succ.0 as usize] = true;
+                                    work.push(succ);
+                                }
+                            }
+                        }
+                        let mut incoming = 0usize;
+                        for pred_blk in &self.func.blocks {
+                            for (target, args) in pred_blk.term.edges() {
+                                if target != bb {
+                                    continue;
+                                }
+                                incoming += 1;
+                                let &arg = args.get(pos)?;
+                                if arg == v || self.non_scalar_use_count(arg) != 1 {
+                                    return None;
+                                }
+                                self.fresh_owned_source_origin(
+                                    arg,
+                                    fresh_cache,
+                                    depth + 1,
+                                    visiting,
+                                )?;
+                            }
+                        }
+                        return (incoming > 0).then_some(bb);
+                    }
+                }
+                for op in &block.plain_ops {
+                    if op.result != Some(v) {
+                        continue;
+                    }
+                    let owned = match &op.kind {
+                        OpKind::Copy(_) => true,
+                        OpKind::Move(inner)
+                        | OpKind::Cast {
+                            kind: CastKind::Transmute,
+                            v: inner,
+                            ..
+                        } => {
+                            self.non_scalar_use_count(*inner) == 1
+                                && self
+                                    .fresh_owned_source_origin(
+                                        *inner,
+                                        fresh_cache,
+                                        depth + 1,
+                                        visiting,
+                                    )
+                                    .is_some()
+                        }
+                        OpKind::Field {
+                            base,
+                            variant,
+                            field,
+                        } => {
+                            let base_ty = self.func.values[*base].ty;
+                            crate::opt::copy_elide::is_disjoint_field_aggregate_ty(
+                                self.table, base_ty,
+                            ) && self.base_has_disjoint_field_use(*base, *variant, *field, v)
+                                && self
+                                    .fresh_owned_source_origin(
+                                        *base,
+                                        fresh_cache,
+                                        depth + 1,
+                                        visiting,
+                                    )
+                                    .is_some()
+                        }
+                        OpKind::Aggregate {
+                            active_field: None,
+                            fields,
+                            ..
+                        } => {
+                            crate::opt::copy_elide::is_disjoint_field_aggregate_ty(self.table, ty)
+                                && fields.iter().all(|&f| {
+                                    let fty = self.func.values[f].ty;
+                                    if !self.table.needs_clone(fty) || self.table.is_zst(fty) {
+                                        return true;
+                                    }
+                                    self.non_scalar_use_count(f) == 1
+                                        && self
+                                            .fresh_owned_source_origin(
+                                                f,
+                                                fresh_cache,
+                                                depth + 1,
+                                                visiting,
+                                            )
+                                            .is_some()
+                                })
+                        }
+                        OpKind::Repeat { v: elem, .. } => {
+                            let ety = self.func.values[*elem].ty;
+                            !self.table.needs_clone(ety) || self.table.is_zst(ety)
+                        }
+                        OpKind::Call {
+                            callee:
+                                RCallee::Direct { .. }
+                                | RCallee::Indirect { .. }
+                                | RCallee::Virtual { .. },
+                            semantic: CallSemantic::Ordinary | CallSemantic::Standard(_),
+                            ..
+                        } => fresh_cache.is_fresh_owned_or_container_ty(self.table, ty),
+                        OpKind::Intrinsic { name, .. } => matches!(
+                            self.interns.str(*name),
+                            Some("read_via_copy" | "volatile_load" | "unaligned_volatile_load")
+                        ),
+                        _ => false,
+                    };
+                    return owned.then_some(bb);
+                }
+                if let RTerm::Invoke { op, normal, unwind } = &block.term {
+                    if op.result == Some(v) {
+                        let ok = normal.block != bb
+                            && normal.block != unwind.block
+                            && matches!(
+                                &op.kind,
+                                OpKind::Call {
+                                    callee: RCallee::Direct { .. }
+                                        | RCallee::Indirect { .. }
+                                        | RCallee::Virtual { .. },
+                                    semantic: CallSemantic::Ordinary | CallSemantic::Standard(_),
+                                    ..
+                                }
+                            )
+                            && fresh_cache.is_fresh_owned_or_container_ty(self.table, ty);
+                        return ok.then_some(normal.block);
+                    }
+                }
+            }
+            None
+        })();
+        visiting.pop();
+        result
+    }
+
+    /// Returns `true` iff every use of `base` across `self.func` is either `field_res = Field(base,
+    /// variant, field)`, a disjoint cloning `Field` on a different `(variant, field)`, a pure
+    /// scalar/tag observation (`Discriminant` or `!needs_clone` `Field`), or `DropGlue::None`.
+    fn base_has_disjoint_field_use(
+        &self,
+        base: ValueId,
+        variant: Option<u32>,
+        field: u32,
+        field_res: ValueId,
+    ) -> bool {
+        for block in &self.func.blocks {
+            for op in &block.plain_ops {
+                let mut uses_base = false;
+                op.kind.for_each_use(|u| {
+                    if u == base {
+                        uses_base = true;
+                    }
+                });
+                if !uses_base {
+                    continue;
+                }
+                if op.result == Some(field_res) {
+                    continue;
+                }
+                if self.is_pure_scalar_val_obs(op, base) {
+                    continue;
+                }
+                if let OpKind::Field {
+                    base: b,
+                    variant: v2,
+                    field: f2,
+                } = op.kind
+                {
+                    if b == base && (v2, f2) != (variant, field) {
+                        continue;
+                    }
+                }
+                return false;
+            }
+            if let Some(inv_op) = block.invoke_op() {
+                let mut uses = false;
+                inv_op.kind.for_each_use(|u| {
+                    if u == base {
+                        uses = true;
+                    }
+                });
+                if uses {
+                    return false;
+                }
+            }
+            let mut term_uses = false;
+            block.term.for_each_use(|u| {
+                if u == base {
+                    term_uses = true;
+                }
+            });
+            if term_uses {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Fail-closed verifier for `v = OpKind::CellLoad(cell); result = OpKind::Copy(v)`.
+    ///
+    /// Proves:
+    /// 1. `cell` has exact type `ty`, is not SoA-boxed, and every `CellStore(cell, stored)` writes
+    ///    a uniquely owned value (not an aliased `Copy` entry parameter or deref).
+    /// 2. `v` is loaded in `copy_bb` strictly before `copy_idx` with no intervening effect op and
+    ///    only used at `(copy_bb, copy_idx)` (plus optional pure scalar reads / noop drops).
+    /// 3. On every CFG path after `(copy_bb, copy_idx)`, `cell` is never read, borrowed, dropped
+    ///    with observable glue, or overwritten in-place before either function exit or a clean
+    ///    rebind `CellStore` (`cell_boxed || !cell_preserves_identity`).
+    /// 4. Every `BorrowView` or earlier `CellLoad` of `cell` on any path reaching `(copy_bb,
+    ///    copy_idx)` (and all transitively derived references/cloning projections) dies strictly
+    ///    before `(copy_bb, copy_idx)` and never escapes; any `RawView` fails closed immediately.
+    fn can_elide_dead_cell_load_copy(
+        &mut self,
+        v: ValueId,
+        cell: mires_jir_ssa::repr::CellId,
+        ty: TypeId,
+        (load_bb, load_idx): (mires_jir_ssa::repr::RBlockId, usize),
+        (copy_bb, copy_idx): (mires_jir_ssa::repr::RBlockId, usize),
+        fresh_cache: &mut crate::opt::copy_elide::FreshOwnedTypeCache,
+    ) -> bool {
+        use mires_jir_ssa::repr::RBlockId;
+        use mires_object::jir::semantic::DropGlue;
+
+        if self.func.cells.get(cell).map(|c| c.ty) != Some(ty) || self.is_soa_boxed_cell(cell) {
+            return false;
+        }
+        if load_bb != copy_bb || load_idx >= copy_idx {
+            return false;
+        }
+        // Require no effect/write barrier between `CellLoad(cell)` and `Copy(v)` in `copy_bb`, and
+        // no uses of `v` other than `(copy_bb, copy_idx)` (and pure scalar obs / noop drops).
+        if self.func.blocks[copy_bb].plain_ops[load_idx + 1..copy_idx]
+            .iter()
+            .any(|op| !crate::opt::copy_elide::is_pure_op_no_memory_write(&op.kind))
+        {
+            return false;
+        }
+        if self.non_scalar_use_count(v) != 1 {
+            return false;
+        }
+
+        // Audit every `CellStore { cell, v: stored }`: require >= 1 store, and every stored value
+        // must be uniquely freshly owned with no other escaping uses (only `CellStore(cell, s)`
+        // and pure scalar observations).
+        let mut store_count = 0usize;
+        for block in &self.func.blocks {
+            for op in &block.plain_ops {
+                if let OpKind::CellStore { cell: c, v: stored } = op.kind {
+                    if c != cell {
+                        continue;
+                    }
+                    store_count += 1;
+                    if self
+                        .fresh_owned_source_origin(stored, fresh_cache, 0, &mut Vec::new())
+                        .is_none()
+                    {
+                        return false;
+                    }
+                    if self.non_scalar_use_count(stored) != 1 {
+                        return false;
+                    }
+                }
+            }
+        }
+        if store_count == 0 {
+            return false;
+        }
+
+        // Whether `CellStore(cell, new_val)` cleanly rebinds `cell` to a fresh JS object rather
+        // than overwriting the previous JS object's fields in place (`cell_preserves_identity`).
+        let cell_rebinds_cleanly = self.cell_boxed(cell) || !self.cell_preserves_identity(cell, ty);
+
+        let op_touches_cell = |op: &Op| -> bool {
+            match &op.kind {
+                OpKind::CellAlloc(_) => false,
+                OpKind::Drop {
+                    root: Root::Cell(c),
+                    glue: DropGlue::None,
+                    ..
+                } if *c == cell => false,
+                OpKind::CellLoad(c) | OpKind::CellStore { cell: c, .. } => *c == cell,
+                OpKind::BorrowView {
+                    root: Root::Cell(c),
+                    ..
+                }
+                | OpKind::RawView {
+                    root: Root::Cell(c),
+                    ..
+                }
+                | OpKind::Drop {
+                    root: Root::Cell(c),
+                    ..
+                } => *c == cell,
+                _ => false,
+            }
+        };
+
+        let n_blocks = self.func.blocks.len();
+        // `after_limit[b] = Some(lim)` records that ops `0..lim` of block `b` (or the whole block
+        // including its invoke/terminator when `lim == usize::MAX`) are reachable after `(copy_bb,
+        // copy_idx)` before any clean-rebind `CellStore(cell, _)`.
+        let mut after_limit: Vec<Option<usize>> = vec![None; n_blocks];
+        let mut after_work: Vec<RBlockId> = Vec::new();
+
+        // Scan remainder of `copy_bb` after `copy_idx`.
+        let mut rebound_in_copy_bb = false;
+        for op in &self.func.blocks[copy_bb].plain_ops[copy_idx + 1..] {
+            if cell_rebinds_cleanly
+                && matches!(op.kind, OpKind::CellStore { cell: c, .. } if c == cell)
+            {
+                rebound_in_copy_bb = true;
+                break;
+            }
+            if op_touches_cell(op) {
+                return false;
+            }
+        }
+        if !rebound_in_copy_bb {
+            if let Some(inv_op) = self.func.blocks[copy_bb].invoke_op() {
+                if op_touches_cell(inv_op) {
+                    return false;
+                }
+            }
+            for succ in self.func.blocks[copy_bb].term.successors() {
+                let si = succ.0 as usize;
+                if si < n_blocks && after_limit[si].is_none() {
+                    after_limit[si] = Some(usize::MAX);
+                    after_work.push(succ);
+                }
+            }
+        }
+
+        while let Some(b) = after_work.pop() {
+            let block = &self.func.blocks[b];
+            let mut rebound_at: Option<usize> = None;
+            for (oi, op) in block.plain_ops.iter().enumerate() {
+                if cell_rebinds_cleanly
+                    && matches!(op.kind, OpKind::CellStore { cell: c, .. } if c == cell)
+                {
+                    rebound_at = Some(oi);
+                    break;
+                }
+                if b == copy_bb && oi == copy_idx {
+                    return false;
+                }
+                if op_touches_cell(op) {
+                    return false;
+                }
+            }
+            if let Some(lim) = rebound_at {
+                after_limit[b.0 as usize] = Some(lim);
+                continue;
+            }
+            if let Some(inv_op) = block.invoke_op() {
+                if op_touches_cell(inv_op) {
+                    return false;
+                }
+            }
+            for succ in block.term.successors() {
+                let si = succ.0 as usize;
+                if si < n_blocks && after_limit[si].is_none() {
+                    after_limit[si] = Some(usize::MAX);
+                    after_work.push(succ);
+                }
+            }
+        }
+
+        // Backward reachability to `copy_bb` (all blocks that can execute before `copy_bb`).
+        let preds = self.cfg_preds();
+        let mut can_reach_copy = vec![false; n_blocks];
+        let mut back_work: Vec<RBlockId> = Vec::new();
+        for &pred in &preds[copy_bb.0 as usize] {
+            let pi = pred.0 as usize;
+            if pi < n_blocks && !can_reach_copy[pi] {
+                can_reach_copy[pi] = true;
+                back_work.push(pred);
+            }
+        }
+        while let Some(cur) = back_work.pop() {
+            for &pred in &preds[cur.0 as usize] {
+                let pi = pred.0 as usize;
+                if pi < n_blocks && !can_reach_copy[pi] {
+                    can_reach_copy[pi] = true;
+                    back_work.push(pred);
+                }
+            }
+        }
+
+        // Collect all borrows and earlier `CellLoad`s of `cell` on any path reaching `(copy_bb,
+        // copy_idx)`. Any `RawView` fails closed immediately; every `BorrowView` / `CellLoad`
+        // (and all transitively derived refs/cloning projections) must die strictly before
+        // `(copy_bb, copy_idx)`.
+        let mut alias_seeds: Vec<ValueId> = Vec::new();
+        for (bb, block) in self.func.blocks.iter_enumerated() {
+            let in_copy_bb = bb == copy_bb;
+            if !in_copy_bb && !can_reach_copy[bb.0 as usize] {
+                continue;
+            }
+            let limit = if in_copy_bb {
+                copy_idx
+            } else {
+                block.plain_ops.len()
+            };
+            for op in &block.plain_ops[..limit] {
+                match &op.kind {
+                    OpKind::RawView {
+                        root: Root::Cell(c),
+                        ..
+                    } if *c == cell => return false,
+                    OpKind::BorrowView {
+                        root: Root::Cell(c),
+                        ..
+                    } if *c == cell => {
+                        let Some(res) = op.result else {
+                            return false;
+                        };
+                        alias_seeds.push(res);
+                    }
+                    OpKind::CellLoad(c) if *c == cell => {
+                        let Some(res) = op.result else {
+                            return false;
+                        };
+                        if res != v {
+                            alias_seeds.push(res);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        if alias_seeds.is_empty() {
+            return true;
+        }
+        self.aliases_die_before_copy(
+            &alias_seeds,
+            copy_bb,
+            copy_idx,
+            &after_limit,
+            &can_reach_copy,
+        )
+    }
+
+    /// Proves that every value in `seeds` (borrows or earlier loads of a cell/value) and every
+    /// transitively derived reference/pointer/cloning-projection dies strictly before `(copy_bb,
+    /// copy_idx)`, never escapes to memory/host/return/throw/raw-pointer, and has zero uses at or
+    /// after `(copy_bb, copy_idx)` or in any pre-rebind region in `after_limit`.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "iterative transitive alias-escape and death-before-copy verifier"
+    )]
+    fn aliases_die_before_copy(
+        &self,
+        seeds: &[ValueId],
+        copy_bb: mires_jir_ssa::repr::RBlockId,
+        copy_idx: usize,
+        after_limit: &[Option<usize>],
+        can_reach_copy: &[bool],
+    ) -> bool {
+        use mires_jir_ssa::repr::{RCallee, RTerm};
+        use mires_object::jir::semantic::{CallSemantic, CastKind, DropGlue, UnaryOp};
+
+        let mut ref_cache = crate::opt::copy_elide::RefTypeCache::default();
+        let mut seen: std::collections::BTreeSet<ValueId> = std::collections::BTreeSet::new();
+        let mut queue: std::collections::VecDeque<ValueId> = std::collections::VecDeque::new();
+        for &s in seeds {
+            if seen.insert(s) {
+                queue.push_back(s);
+            }
+        }
+
+        let other_arg_can_smuggle_ref =
+            |arg: ValueId, ref_cache: &mut crate::opt::copy_elide::RefTypeCache| -> bool {
+                let ty = self.table.peeled(self.func.values[arg].ty);
+                match self.table.get(ty).map(|d| &d.kind) {
+                    Some(TypeKind::RawPointer { .. }) => true,
+                    Some(TypeKind::Reference {
+                        pointee,
+                        mutable: true,
+                    }) => {
+                        crate::opt::copy_elide::is_ptr_or_ref(self.table, *pointee)
+                            || ref_cache.contains_reference(self.table, *pointee)
+                    }
+                    _ => false,
+                }
+            };
+
+        while let Some(cur) = queue.pop_front() {
+            let cur_is_ref =
+                crate::opt::copy_elide::is_ptr_or_ref(self.table, self.func.values[cur].ty);
+            for (bb, block) in self.func.blocks.iter_enumerated() {
+                let b_idx = bb.0 as usize;
+                let in_copy_bb = bb == copy_bb;
+                let block_after_lim = after_limit[b_idx];
+                let term_after = block_after_lim == Some(usize::MAX);
+                let before_copy = can_reach_copy[b_idx];
+
+                for (oi, op) in block.plain_ops.iter().enumerate() {
+                    let mut uses_cur = false;
+                    op.kind.for_each_use(|u| {
+                        if u == cur {
+                            uses_cur = true;
+                        }
+                    });
+                    if !uses_cur {
+                        continue;
+                    }
+                    if matches!(
+                        &op.kind,
+                        OpKind::Drop {
+                            root: Root::Value(r),
+                            path,
+                            glue: DropGlue::None,
+                        } if *r == cur && path.is_empty()
+                    ) {
+                        continue;
+                    }
+                    if block_after_lim.is_some_and(|lim| oi < lim) || (in_copy_bb && oi >= copy_idx)
+                    {
+                        return false;
+                    }
+                    if !in_copy_bb && !before_copy {
+                        // Use on a mutually exclusive branch cannot affect `copy_bb`.
+                        continue;
+                    }
+                    match &op.kind {
+                        OpKind::Discriminant(_)
+                        | OpKind::Unary {
+                            op: UnaryOp::PtrMetadata,
+                            ..
+                        } => {}
+                        OpKind::Copy(x) if *x == cur => {
+                            let Some(r) = op.result else {
+                                return false;
+                            };
+                            let rty = self.func.values[r].ty;
+                            if (cur_is_ref
+                                || crate::opt::copy_elide::is_ptr_or_ref(self.table, rty)
+                                || ref_cache.contains_reference(self.table, rty))
+                                && seen.insert(r)
+                            {
+                                queue.push_back(r);
+                            }
+                        }
+                        OpKind::Move(x) if *x == cur => {
+                            let Some(r) = op.result else {
+                                return false;
+                            };
+                            if seen.insert(r) {
+                                queue.push_back(r);
+                            }
+                        }
+                        OpKind::Field { base, .. } if *base == cur => {
+                            if let Some(r) = op.result {
+                                let rty = self.func.values[r].ty;
+                                if (self.table.needs_clone(rty)
+                                    || ref_cache.contains_reference(self.table, rty)
+                                    || crate::opt::copy_elide::is_ptr_or_ref(self.table, rty))
+                                    && seen.insert(r)
+                                {
+                                    queue.push_back(r);
+                                }
+                            }
+                        }
+                        OpKind::Deref(x) if *x == cur => {
+                            if let Some(r) = op.result {
+                                let rty = self.func.values[r].ty;
+                                if (self.table.needs_clone(rty)
+                                    || ref_cache.contains_reference(self.table, rty)
+                                    || crate::opt::copy_elide::is_ptr_or_ref(self.table, rty))
+                                    && seen.insert(r)
+                                {
+                                    queue.push_back(r);
+                                }
+                            }
+                        }
+                        OpKind::BorrowView {
+                            root: Root::Value(x),
+                            path,
+                            ..
+                        } if *x == cur
+                            && !path.iter().any(
+                                |p| matches!(p, mires_jir_ssa::repr::Proj::Index(i) if *i == cur),
+                            ) =>
+                        {
+                            let Some(r) = op.result else {
+                                return false;
+                            };
+                            if seen.insert(r) {
+                                queue.push_back(r);
+                            }
+                        }
+                        OpKind::SliceView { ptr, len } if *ptr == cur && *len != cur => {
+                            let Some(r) = op.result else {
+                                return false;
+                            };
+                            if seen.insert(r) {
+                                queue.push_back(r);
+                            }
+                        }
+                        OpKind::Cast {
+                            kind: CastKind::PointerCoercion | CastKind::Subtype,
+                            v: x,
+                            to,
+                            ..
+                        } if *x == cur
+                            && !matches!(
+                                self.table.get(self.table.peeled(*to)).map(|d| &d.kind),
+                                Some(TypeKind::RawPointer { .. })
+                            ) =>
+                        {
+                            let Some(r) = op.result else {
+                                return false;
+                            };
+                            if seen.insert(r) {
+                                queue.push_back(r);
+                            }
+                        }
+                        // Writing a non-aliasing value through a borrow/base mutates the cell
+                        // itself before `copy_idx` without leaking the borrow.
+                        OpKind::StoreThrough { ptr, v: rhs } if *ptr == cur && *rhs != cur => {
+                            if seen.contains(rhs) {
+                                return false;
+                            }
+                        }
+                        OpKind::SetField { base, v: rhs, .. } if *base == cur && *rhs != cur => {
+                            if seen.contains(rhs)
+                                || self.table.needs_clone(self.func.values[*rhs].ty)
+                            {
+                                return false;
+                            }
+                        }
+                        OpKind::SetDiscriminant { base, .. } if *base == cur => {}
+                        OpKind::Call {
+                            callee:
+                                RCallee::Direct { .. }
+                                | RCallee::Indirect { .. }
+                                | RCallee::Virtual { .. },
+                            args,
+                            semantic: CallSemantic::Ordinary | CallSemantic::Standard(_),
+                            ..
+                        } if cur_is_ref
+                            && args.iter().all(|&a| {
+                                a == cur || !other_arg_can_smuggle_ref(a, &mut ref_cache)
+                            }) =>
+                        {
+                            if let Some(r) = op.result {
+                                let rty = self.func.values[r].ty;
+                                if matches!(
+                                    self.table.get(self.table.peeled(rty)).map(|d| &d.kind),
+                                    Some(TypeKind::RawPointer { .. })
+                                ) {
+                                    return false;
+                                }
+                                if (ref_cache.contains_reference(self.table, rty)
+                                    || crate::opt::copy_elide::is_ptr_or_ref(self.table, rty))
+                                    && seen.insert(r)
+                                {
+                                    queue.push_back(r);
+                                }
+                            }
+                        }
+                        _ => return false,
+                    }
+                }
+
+                if let Some(inv_op) = block.invoke_op() {
+                    let mut uses_cur = false;
+                    inv_op.kind.for_each_use(|u| {
+                        if u == cur {
+                            uses_cur = true;
+                        }
+                    });
+                    if uses_cur {
+                        if term_after || in_copy_bb {
+                            return false;
+                        }
+                        if before_copy {
+                            let ok = cur_is_ref
+                                && matches!(
+                                    &inv_op.kind,
+                                    OpKind::Call {
+                                        callee: RCallee::Direct { .. }
+                                            | RCallee::Indirect { .. }
+                                            | RCallee::Virtual { .. },
+                                        args,
+                                        semantic: CallSemantic::Ordinary | CallSemantic::Standard(_),
+                                        ..
+                                    } if args.iter().all(|&a| a == cur || !other_arg_can_smuggle_ref(a, &mut ref_cache))
+                                );
+                            if !ok {
+                                return false;
+                            }
+                            if let Some(r) = inv_op.result {
+                                let rty = self.func.values[r].ty;
+                                if matches!(
+                                    self.table.get(self.table.peeled(rty)).map(|d| &d.kind),
+                                    Some(TypeKind::RawPointer { .. })
+                                ) {
+                                    return false;
+                                }
+                                if (ref_cache.contains_reference(self.table, rty)
+                                    || crate::opt::copy_elide::is_ptr_or_ref(self.table, rty))
+                                    && seen.insert(r)
+                                {
+                                    queue.push_back(r);
+                                }
+                            }
+                        }
+                    }
+                }
+
+                match &block.term {
+                    RTerm::Goto(target) => {
+                        for (arg_idx, &arg) in target.args.iter().enumerate() {
+                            if arg == cur {
+                                if term_after || in_copy_bb {
+                                    return false;
+                                }
+                                if before_copy {
+                                    let t_idx = target.block.0 as usize;
+                                    if after_limit[t_idx].is_some() {
+                                        return false;
+                                    }
+                                    let Some(&param) =
+                                        self.func.blocks[target.block].params.get(arg_idx)
+                                    else {
+                                        return false;
+                                    };
+                                    if seen.insert(param) {
+                                        queue.push_back(param);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    RTerm::Switch {
+                        scrut,
+                        cases,
+                        default,
+                        ..
+                    } => {
+                        if *scrut == cur && (term_after || in_copy_bb) {
+                            return false;
+                        }
+                        for target in cases
+                            .iter()
+                            .map(|c| &c.target)
+                            .chain(std::iter::once(default))
+                        {
+                            for (arg_idx, &arg) in target.args.iter().enumerate() {
+                                if arg == cur {
+                                    if term_after || in_copy_bb {
+                                        return false;
+                                    }
+                                    if before_copy {
+                                        let t_idx = target.block.0 as usize;
+                                        if after_limit[t_idx].is_some() {
+                                            return false;
+                                        }
+                                        let Some(&param) =
+                                            self.func.blocks[target.block].params.get(arg_idx)
+                                        else {
+                                            return false;
+                                        };
+                                        if seen.insert(param) {
+                                            queue.push_back(param);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    RTerm::Invoke { normal, unwind, .. } => {
+                        for target in [normal, unwind] {
+                            for (arg_idx, &arg) in target.args.iter().enumerate() {
+                                if arg == cur {
+                                    if term_after || in_copy_bb {
+                                        return false;
+                                    }
+                                    if before_copy {
+                                        let t_idx = target.block.0 as usize;
+                                        if after_limit[t_idx].is_some() {
+                                            return false;
+                                        }
+                                        let Some(&param) =
+                                            self.func.blocks[target.block].params.get(arg_idx)
+                                        else {
+                                            return false;
+                                        };
+                                        if seen.insert(param) {
+                                            queue.push_back(param);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    RTerm::Return(Some(r)) | RTerm::Throw(Some(r)) if *r == cur => {
+                        if term_after || in_copy_bb || before_copy {
+                            return false;
+                        }
+                    }
+                    RTerm::Return(_) | RTerm::Throw(_) | RTerm::Unreachable => {}
+                }
             }
         }
         true
@@ -4724,6 +5610,839 @@ mod tests {
                     && !js_peq.contains("if (")
                     && !js_peq.contains("switch ("),
                 "disjoint non-float TypeofUnion PartialEq must collapse directly to `$v0 === $v1`:\n{js_peq}"
+            );
+        }
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "exercises param_cell switch arms, loop clean-rebind, fresh Aggregate, and fail-closed aliasing controls"
+    )]
+    fn dead_source_copy_elides_param_cell_switch_and_loop_rebind_and_fails_closed_on_aliases() {
+        use crate::analysis::heap::HeapPlan;
+        use crate::opts::{Opts, Profile};
+        use mires_jir_ssa::repr::{
+            BlockTarget, FuncBuilder, OpKind, Proj, RCallee, RTerm, Root, SwitchCase,
+        };
+        use mires_object::index_vec::IndexVec;
+        use mires_object::item::{ItemSummary, JsName};
+        use mires_object::jir::interns::Interns;
+        use mires_object::jir::origin::{CallerLocation, OriginId};
+        use mires_object::jir::semantic::{
+            AbiSignature, Body, BodySemantic, CallSemantic, DefinitionId, FnBody, ItemId,
+            Signature, TypeId,
+        };
+        use mires_object::jir::types::{
+            AdtKind, DropKind, FieldDescriptor, FieldKey, HeapAllocator, IntFacts, IntWidth,
+            JsFacts, JsShape, LayoutFacts, NominalAbi, PinnedBoundary, PointerForm,
+            StructCandidate, StructMeta, TypeDescriptor, TypeKind,
+        };
+        use std::num::NonZeroU64;
+
+        let origin = OriginId(0);
+        let mut interns = Interns::new();
+        let s_value = interns.intern_str("value");
+        let s_issues = interns.intern_str("issues");
+        let s_mutate = interns.intern_str("mutate_payload");
+        let s_next_issue = interns.intern_str("next_issue");
+        let s_push_issue = interns.intern_str("push_issue");
+
+        let t_unit = TypeId(1);
+        let t_u32 = TypeId(2);
+        let t_jsval = TypeId(3);
+        let t_vec = TypeId(4);
+        let t_payload = TypeId(5);
+        let t_mut_payload = TypeId(6);
+        let t_mut_vec = TypeId(7);
+        let t_copy_pair = TypeId(8);
+
+        let sized = |b: u64| LayoutFacts::sized(b, NonZeroU64::new(4).unwrap());
+        let def = |h: u64| DefinitionId {
+            crate_id: 1,
+            local_hash: h,
+        };
+
+        interns.types.insert(TypeDescriptor {
+            id: t_unit,
+            name: None,
+            kind: TypeKind::Tuple(Vec::new()),
+            layout: LayoutFacts::zst(),
+            js: JsFacts::plain(t_unit),
+        });
+        interns.types.insert(TypeDescriptor {
+            id: t_u32,
+            name: None,
+            kind: TypeKind::Integer {
+                signed: false,
+                width: IntWidth::W32,
+            },
+            layout: sized(4),
+            js: JsFacts {
+                shape: JsShape::Int(IntFacts {
+                    signed: false,
+                    width: IntWidth::W32,
+                }),
+                ..JsFacts::plain(t_u32)
+            },
+        });
+        interns.types.insert(TypeDescriptor {
+            id: t_jsval,
+            name: None,
+            kind: TypeKind::Adt {
+                def: def(900),
+                args: Vec::new(),
+                abi: NominalAbi::Transparent,
+                boundary: PinnedBoundary::Host,
+                kind: AdtKind::Struct {
+                    name: s_value,
+                    fields: IndexVec::from(vec![FieldDescriptor {
+                        key: FieldKey::Index(0),
+                        ty: t_u32,
+                        offset: 0,
+                    }]),
+                    meta: StructMeta::default(),
+                },
+            },
+            layout: sized(4),
+            js: JsFacts::plain(t_jsval),
+        });
+        let mut vec_layout = sized(12);
+        vec_layout.drop = DropKind::Own;
+        interns.types.insert(TypeDescriptor {
+            id: t_vec,
+            name: None,
+            kind: TypeKind::Adt {
+                def: def(901),
+                args: vec![t_u32],
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: s_issues,
+                    fields: IndexVec::new(),
+                    meta: StructMeta {
+                        candidate: StructCandidate::Vec(HeapAllocator::Global),
+                        ..StructMeta::default()
+                    },
+                },
+            },
+            layout: vec_layout,
+            js: JsFacts {
+                is_indirect: true,
+                needs_clone: true,
+                ..JsFacts::plain(t_vec)
+            },
+        });
+        let mut payload_layout = sized(16);
+        payload_layout.drop = DropKind::Structural;
+        interns.types.insert(TypeDescriptor {
+            id: t_payload,
+            name: None,
+            kind: TypeKind::Adt {
+                def: def(902),
+                args: Vec::new(),
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: s_value,
+                    fields: IndexVec::from(vec![
+                        FieldDescriptor {
+                            key: FieldKey::Name(s_value),
+                            ty: t_jsval,
+                            offset: 0,
+                        },
+                        FieldDescriptor {
+                            key: FieldKey::Name(s_issues),
+                            ty: t_vec,
+                            offset: 4,
+                        },
+                    ]),
+                    meta: StructMeta::default(),
+                },
+            },
+            layout: payload_layout,
+            js: JsFacts {
+                is_indirect: true,
+                needs_clone: true,
+                ..JsFacts::plain(t_payload)
+            },
+        });
+        interns.types.insert(TypeDescriptor {
+            id: t_mut_payload,
+            name: None,
+            kind: TypeKind::Reference {
+                pointee: t_payload,
+                mutable: true,
+            },
+            layout: sized(4),
+            js: JsFacts {
+                shape: JsShape::Pointer(PointerForm::Thin),
+                ..JsFacts::plain(t_mut_payload)
+            },
+        });
+        interns.types.insert(TypeDescriptor {
+            id: t_mut_vec,
+            name: None,
+            kind: TypeKind::Reference {
+                pointee: t_vec,
+                mutable: true,
+            },
+            layout: sized(4),
+            js: JsFacts {
+                shape: JsShape::Pointer(PointerForm::Thin),
+                ..JsFacts::plain(t_mut_vec)
+            },
+        });
+        interns.types.insert(TypeDescriptor {
+            id: t_copy_pair,
+            name: None,
+            kind: TypeKind::Adt {
+                def: def(903),
+                args: Vec::new(),
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: s_value,
+                    fields: IndexVec::from(vec![
+                        FieldDescriptor {
+                            key: FieldKey::Name(s_value),
+                            ty: t_u32,
+                            offset: 0,
+                        },
+                        FieldDescriptor {
+                            key: FieldKey::Name(s_issues),
+                            ty: t_u32,
+                            offset: 4,
+                        },
+                    ]),
+                    meta: StructMeta::default(),
+                },
+            },
+            layout: sized(8),
+            js: JsFacts {
+                is_indirect: true,
+                needs_clone: true,
+                ..JsFacts::plain(t_copy_pair)
+            },
+        });
+
+        let lower_js = |name: &str, func: mires_jir_ssa::repr::Func| -> String {
+            let items = host::ItemIndex::new();
+            let vtables = unsize::VtableIndex::new();
+            let heap = HeapPlan::default().with_native_vec(true);
+            let opts = Opts::default()
+                .with_optimizer(OptimizerConfig::on())
+                .with_profile(Some(Profile::ReleaseSpeed));
+            let plans = crate::lower::WholeProgramPlans {
+                items: &items,
+                drop_glue: host::EMPTY_DROP_GLUE,
+                vtables: &vtables,
+                heap: &heap,
+                ..crate::lower::WholeProgramPlans::default()
+            };
+            let fn_name = JsName::new(name.to_owned());
+            let summary = ItemSummary::synthetic_available(fn_name.clone(), Some(func.item))
+                .with_abi(Some(func.sig.abi));
+            let body = Body::Function(FnBody {
+                item: func.item,
+                signature: func.sig.clone(),
+                locals: IndexVec::new(),
+                blocks: IndexVec::new(),
+                semantic: BodySemantic::Ordinary,
+            });
+            let input = LowerInput {
+                name: &fn_name,
+                summary: &summary,
+                body: crate::item::BodyRef::Decoded(&body),
+                origins: None,
+                origin_object: None,
+                interns: &interns,
+                table: &interns.types,
+                opts: &opts,
+                plans: &plans,
+                str_repr: crate::lower::StrWireRepr::Bytes,
+                call_retargets: crate::lower::EMPTY_CALL_RETARGETS,
+                ascii: None,
+            };
+            let verified = func
+                .into_verified::<mires_jir_ssa::repr::PreAbi>(&interns.types)
+                .expect("func verifies");
+            let lowered = crate::lower::lower_func_probe(&input, &verified).expect("lowers");
+            jsast::stmt_to_string(&lowered.decl)
+        };
+
+        // 1. Positive (`zod::parse::parse` shape): `param_cell` Payload stored in entry, scalar
+        //    field observed in entry, mutated via `&mut payload` in arm 1, `CellLoad -> Copy` in
+        //    both arm 0 and arm 1 -> ZERO structural `{ value: ..., issues: ... }` clones!
+        {
+            let mut b = FuncBuilder::new(
+                ItemId {
+                    definition: def(910),
+                    instantiation: 0,
+                },
+                Signature {
+                    abi: AbiSignature {
+                        parameters: 2,
+                        ..AbiSignature::default()
+                    },
+                    arguments: vec![t_u32, t_payload],
+                    result: t_payload,
+                },
+            );
+            let e = FuncBuilder::ENTRY;
+            let tag = b.param(t_u32, origin);
+            let param_p = b.param(t_payload, origin);
+            let cell = b.cell(t_payload, false, origin);
+            b.effect(e, OpKind::CellAlloc(cell), origin);
+            b.effect(e, OpKind::CellStore { cell, v: param_p }, origin);
+            let p0 = b.op(e, OpKind::CellLoad(cell), t_payload, origin);
+            let _val = b.op(
+                e,
+                OpKind::Field {
+                    base: p0,
+                    variant: None,
+                    field: 0,
+                },
+                t_jsval,
+                origin,
+            );
+            let arm0 = b.block();
+            let arm1 = b.block();
+            b.terminate(
+                e,
+                RTerm::Switch {
+                    scrut: tag,
+                    scrut_ty: t_u32,
+                    cases: vec![SwitchCase::bare(0, arm0)],
+                    default: BlockTarget::bare(arm1),
+                },
+            );
+            // Arm 0: straight return of `Copy(CellLoad(cell))`.
+            let l0 = b.op(arm0, OpKind::CellLoad(cell), t_payload, origin);
+            let c0 = b.op(arm0, OpKind::Copy(l0), t_payload, origin);
+            b.terminate(arm0, RTerm::Return(Some(c0)));
+            // Arm 1: mutates via `&mut payload` (`BorrowView` dies in call), then returns copy.
+            let r_mut = b.op(
+                arm1,
+                OpKind::BorrowView {
+                    root: Root::Cell(cell),
+                    path: Vec::new(),
+                    mutable: true,
+                },
+                t_mut_payload,
+                origin,
+            );
+            let _call = b.op(
+                arm1,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: ItemId {
+                            definition: def(911),
+                            instantiation: 0,
+                        },
+                        link_name: s_mutate,
+                    },
+                    args: vec![r_mut],
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Ordinary,
+                },
+                t_unit,
+                origin,
+            );
+            let l1 = b.op(arm1, OpKind::CellLoad(cell), t_payload, origin);
+            let c1 = b.op(arm1, OpKind::Copy(l1), t_payload, origin);
+            b.terminate(arm1, RTerm::Return(Some(c1)));
+            let js = lower_js("parse_param_cell", b.finish());
+            assert!(
+                !js.contains("issues:"),
+                "param_cell Payload Copy in switch arms must elide structural clone:\n{js}"
+            );
+        }
+
+        // 2. Positive (`zod::issue::adopt` loop shape): loop body stores fresh Call result into
+        //    `cell`, borrows `&mut cell.issues` to mutate, then `CellLoad -> Copy` -> `push`,
+        //    looping back to header -> clean rebind (`!cell_preserves_identity`) elides clone!
+        {
+            let mut b = FuncBuilder::new(
+                ItemId {
+                    definition: def(912),
+                    instantiation: 0,
+                },
+                Signature {
+                    abi: AbiSignature {
+                        parameters: 1,
+                        ..AbiSignature::default()
+                    },
+                    arguments: vec![t_u32],
+                    result: t_unit,
+                },
+            );
+            let e = FuncBuilder::ENTRY;
+            let n = b.param(t_u32, origin);
+            let cell = b.cell(t_payload, false, origin);
+            b.effect(e, OpKind::CellAlloc(cell), origin);
+            let hdr = b.block();
+            let body = b.block();
+            let exit = b.block();
+            b.terminate(e, RTerm::Goto(BlockTarget::bare(hdr)));
+            b.terminate(
+                hdr,
+                RTerm::Switch {
+                    scrut: n,
+                    scrut_ty: t_u32,
+                    cases: vec![SwitchCase::bare(0, exit)],
+                    default: BlockTarget::bare(body),
+                },
+            );
+            let fresh = b.op(
+                body,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: ItemId {
+                            definition: def(913),
+                            instantiation: 0,
+                        },
+                        link_name: s_next_issue,
+                    },
+                    args: Vec::new(),
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Ordinary,
+                },
+                t_payload,
+                origin,
+            );
+            b.effect(body, OpKind::CellStore { cell, v: fresh }, origin);
+            let r_issues = b.op(
+                body,
+                OpKind::BorrowView {
+                    root: Root::Cell(cell),
+                    path: vec![Proj::Field {
+                        field: 1,
+                        ty: t_vec,
+                    }],
+                    mutable: true,
+                },
+                t_mut_vec,
+                origin,
+            );
+            let _call_mut = b.op(
+                body,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: ItemId {
+                            definition: def(914),
+                            instantiation: 0,
+                        },
+                        link_name: s_mutate,
+                    },
+                    args: vec![r_issues],
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Ordinary,
+                },
+                t_unit,
+                origin,
+            );
+            let g = b.op(body, OpKind::CellLoad(cell), t_payload, origin);
+            let w = b.op(body, OpKind::Copy(g), t_payload, origin);
+            let _call_push = b.op(
+                body,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: ItemId {
+                            definition: def(915),
+                            instantiation: 0,
+                        },
+                        link_name: s_push_issue,
+                    },
+                    args: vec![w],
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Ordinary,
+                },
+                t_unit,
+                origin,
+            );
+            b.terminate(body, RTerm::Goto(BlockTarget::bare(hdr)));
+            b.terminate(exit, RTerm::Return(None));
+            let js = lower_js("adopt_loop_clean_rebind", b.finish());
+            assert!(
+                !js.contains("issues:"),
+                "loop cell with clean rebind and dead pre-copy borrow must elide structural clone:\n{js}"
+            );
+        }
+
+        // 3. Negative: earlier `CellLoad` used AFTER `Copy(CellLoad)` MUST fail closed (clone)!
+        {
+            let mut b = FuncBuilder::new(
+                ItemId {
+                    definition: def(916),
+                    instantiation: 0,
+                },
+                Signature {
+                    abi: AbiSignature {
+                        parameters: 1,
+                        ..AbiSignature::default()
+                    },
+                    arguments: vec![t_payload],
+                    result: t_payload,
+                },
+            );
+            let e = FuncBuilder::ENTRY;
+            let param_p = b.param(t_payload, origin);
+            let cell = b.cell(t_payload, false, origin);
+            b.effect(e, OpKind::CellAlloc(cell), origin);
+            b.effect(e, OpKind::CellStore { cell, v: param_p }, origin);
+            let alias = b.op(e, OpKind::CellLoad(cell), t_payload, origin);
+            let loaded = b.op(e, OpKind::CellLoad(cell), t_payload, origin);
+            let copied = b.op(e, OpKind::Copy(loaded), t_payload, origin);
+            // Using `alias` AFTER `Copy(loaded)` proves an alias survived -> MUST clone!
+            let _call_alias = b.op(
+                e,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: ItemId {
+                            definition: def(917),
+                            instantiation: 0,
+                        },
+                        link_name: s_push_issue,
+                    },
+                    args: vec![alias],
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Ordinary,
+                },
+                t_unit,
+                origin,
+            );
+            b.terminate(e, RTerm::Return(Some(copied)));
+            let js = lower_js("fail_closed_surviving_cell_alias", b.finish());
+            assert!(
+                js.contains("issues:"),
+                "SOUNDNESS: surviving earlier CellLoad alias after Copy MUST keep structural clone:\n{js}"
+            );
+        }
+
+        // 4. Negative: `!needs_drop` (`Copy`) entry param stored in `param_cell` MUST fail closed!
+        {
+            let mut b = FuncBuilder::new(
+                ItemId {
+                    definition: def(918),
+                    instantiation: 0,
+                },
+                Signature {
+                    abi: AbiSignature {
+                        parameters: 1,
+                        ..AbiSignature::default()
+                    },
+                    arguments: vec![t_copy_pair],
+                    result: t_copy_pair,
+                },
+            );
+            let e = FuncBuilder::ENTRY;
+            let param_p = b.param(t_copy_pair, origin);
+            let cell = b.cell(t_copy_pair, false, origin);
+            b.effect(e, OpKind::CellAlloc(cell), origin);
+            b.effect(e, OpKind::CellStore { cell, v: param_p }, origin);
+            let loaded = b.op(e, OpKind::CellLoad(cell), t_copy_pair, origin);
+            let copied = b.op(e, OpKind::Copy(loaded), t_copy_pair, origin);
+            b.terminate(e, RTerm::Return(Some(copied)));
+            let js = lower_js("fail_closed_copy_param_cell", b.finish());
+            assert!(
+                js.contains("issues:"),
+                "SOUNDNESS: !needs_drop Copy entry param in CellStore MUST keep structural clone:\n{js}"
+            );
+        }
+
+        // 5. Negative: loop cell with `cell_preserves_identity` (`stores > 1 && bare_borrowed`,
+        //    unboxed) overwrites JS object in place on next iteration -> MUST fail closed!
+        {
+            let mut b = FuncBuilder::new(
+                ItemId {
+                    definition: def(919),
+                    instantiation: 0,
+                },
+                Signature {
+                    abi: AbiSignature {
+                        parameters: 1,
+                        ..AbiSignature::default()
+                    },
+                    arguments: vec![t_u32],
+                    result: t_unit,
+                },
+            );
+            let e = FuncBuilder::ENTRY;
+            let n = b.param(t_u32, origin);
+            let cell = b.cell(t_payload, false, origin);
+            b.effect(e, OpKind::CellAlloc(cell), origin);
+            let init_val = b.op(
+                e,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: ItemId {
+                            definition: def(920),
+                            instantiation: 0,
+                        },
+                        link_name: s_next_issue,
+                    },
+                    args: Vec::new(),
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Ordinary,
+                },
+                t_payload,
+                origin,
+            );
+            // Store #1 before loop (`stores == 2`) + bare borrow makes `cell_preserves_identity = true`.
+            b.effect(e, OpKind::CellStore { cell, v: init_val }, origin);
+            let hdr = b.block();
+            let body = b.block();
+            let exit = b.block();
+            b.terminate(e, RTerm::Goto(BlockTarget::bare(hdr)));
+            b.terminate(
+                hdr,
+                RTerm::Switch {
+                    scrut: n,
+                    scrut_ty: t_u32,
+                    cases: vec![SwitchCase::bare(0, exit)],
+                    default: BlockTarget::bare(body),
+                },
+            );
+            let fresh = b.op(
+                body,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: ItemId {
+                            definition: def(921),
+                            instantiation: 0,
+                        },
+                        link_name: s_next_issue,
+                    },
+                    args: Vec::new(),
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Ordinary,
+                },
+                t_payload,
+                origin,
+            );
+            b.effect(body, OpKind::CellStore { cell, v: fresh }, origin);
+            let r_bare = b.op(
+                body,
+                OpKind::BorrowView {
+                    root: Root::Cell(cell),
+                    path: Vec::new(),
+                    mutable: true,
+                },
+                t_mut_payload,
+                origin,
+            );
+            let _call_mut = b.op(
+                body,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: ItemId {
+                            definition: def(922),
+                            instantiation: 0,
+                        },
+                        link_name: s_mutate,
+                    },
+                    args: vec![r_bare],
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Ordinary,
+                },
+                t_unit,
+                origin,
+            );
+            let g = b.op(body, OpKind::CellLoad(cell), t_payload, origin);
+            let w = b.op(body, OpKind::Copy(g), t_payload, origin);
+            let _call_push = b.op(
+                body,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: ItemId {
+                            definition: def(923),
+                            instantiation: 0,
+                        },
+                        link_name: s_push_issue,
+                    },
+                    args: vec![w],
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Ordinary,
+                },
+                t_unit,
+                origin,
+            );
+            b.terminate(body, RTerm::Goto(BlockTarget::bare(hdr)));
+            b.terminate(exit, RTerm::Return(None));
+            let js = lower_js("fail_closed_identity_preserving_loop_cell", b.finish());
+            assert!(
+                js.contains("issues:"),
+                "SOUNDNESS: identity-preserving unboxed loop cell MUST keep structural clone:\n{js}"
+            );
+        }
+
+        // 6. Positive (`acorn` `NodeKind` shape): `OpKind::Aggregate` holding a fresh `needs_clone`
+        //    owned container (`Vec`) copied before return -> structural clone elided!
+        {
+            let mut b = FuncBuilder::new(
+                ItemId {
+                    definition: def(924),
+                    instantiation: 0,
+                },
+                Signature {
+                    abi: AbiSignature {
+                        parameters: 1,
+                        ..AbiSignature::default()
+                    },
+                    arguments: vec![t_jsval],
+                    result: t_payload,
+                },
+            );
+            let e = FuncBuilder::ENTRY;
+            let js_v = b.param(t_jsval, origin);
+            let fresh_vec = b.op(
+                e,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: ItemId {
+                            definition: def(925),
+                            instantiation: 0,
+                        },
+                        link_name: s_next_issue,
+                    },
+                    args: Vec::new(),
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Ordinary,
+                },
+                t_vec,
+                origin,
+            );
+            let agg = b.op(
+                e,
+                OpKind::Aggregate {
+                    ty: t_payload,
+                    variant: 0,
+                    active_field: None,
+                    fields: vec![js_v, fresh_vec],
+                },
+                t_payload,
+                origin,
+            );
+            let copied = b.op(e, OpKind::Copy(agg), t_payload, origin);
+            b.terminate(e, RTerm::Return(Some(copied)));
+            let js = lower_js("fresh_aggregate_with_vec_field", b.finish());
+            // The Aggregate itself emits one `{ value: ..., issues: ... }` literal, and eliding
+            // `Copy(agg)` must emit ZERO secondary `issues:` field clones (only 1 occurrence total).
+            assert_eq!(
+                js.matches("issues:").count(),
+                1,
+                "Aggregate with fresh Vec field must elide trailing Copy clone:\n{js}"
+            );
+        }
+
+        // 7. Negative: earlier by-value `CellLoad` passed to a `Call` BEFORE `Copy(CellLoad)`
+        //    escapes the JS object reference -> MUST fail closed (keep structural clone)!
+        {
+            let mut b = FuncBuilder::new(
+                ItemId {
+                    definition: def(926),
+                    instantiation: 0,
+                },
+                Signature {
+                    abi: AbiSignature {
+                        parameters: 1,
+                        ..AbiSignature::default()
+                    },
+                    arguments: vec![t_payload],
+                    result: t_payload,
+                },
+            );
+            let e = FuncBuilder::ENTRY;
+            let param_p = b.param(t_payload, origin);
+            let cell = b.cell(t_payload, false, origin);
+            b.effect(e, OpKind::CellAlloc(cell), origin);
+            b.effect(e, OpKind::CellStore { cell, v: param_p }, origin);
+            let escaped = b.op(e, OpKind::CellLoad(cell), t_payload, origin);
+            let _call_escape = b.op(
+                e,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: ItemId {
+                            definition: def(927),
+                            instantiation: 0,
+                        },
+                        link_name: s_push_issue,
+                    },
+                    args: vec![escaped],
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Ordinary,
+                },
+                t_unit,
+                origin,
+            );
+            let loaded = b.op(e, OpKind::CellLoad(cell), t_payload, origin);
+            let copied = b.op(e, OpKind::Copy(loaded), t_payload, origin);
+            b.terminate(e, RTerm::Return(Some(copied)));
+            let js = lower_js("fail_closed_escaped_cell_load_value", b.finish());
+            assert!(
+                js.contains("issues:"),
+                "SOUNDNESS: earlier CellLoad passed by value to Call before Copy MUST keep structural clone:\n{js}"
+            );
+        }
+
+        // 8. Negative: `r2 = Copy(BorrowView(cell))` surviving AFTER `Copy(CellLoad)` MUST fail
+        //    closed (copied reference must be tracked transitively as an alias)!
+        {
+            let mut b = FuncBuilder::new(
+                ItemId {
+                    definition: def(928),
+                    instantiation: 0,
+                },
+                Signature {
+                    abi: AbiSignature {
+                        parameters: 1,
+                        ..AbiSignature::default()
+                    },
+                    arguments: vec![t_payload],
+                    result: t_payload,
+                },
+            );
+            let e = FuncBuilder::ENTRY;
+            let param_p = b.param(t_payload, origin);
+            let cell = b.cell(t_payload, false, origin);
+            b.effect(e, OpKind::CellAlloc(cell), origin);
+            b.effect(e, OpKind::CellStore { cell, v: param_p }, origin);
+            let r1 = b.op(
+                e,
+                OpKind::BorrowView {
+                    root: Root::Cell(cell),
+                    path: Vec::new(),
+                    mutable: true,
+                },
+                t_mut_payload,
+                origin,
+            );
+            let r2 = b.op(e, OpKind::Copy(r1), t_mut_payload, origin);
+            let loaded = b.op(e, OpKind::CellLoad(cell), t_payload, origin);
+            let copied = b.op(e, OpKind::Copy(loaded), t_payload, origin);
+            let _call_late = b.op(
+                e,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: ItemId {
+                            definition: def(929),
+                            instantiation: 0,
+                        },
+                        link_name: s_mutate,
+                    },
+                    args: vec![r2],
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Ordinary,
+                },
+                t_unit,
+                origin,
+            );
+            b.terminate(e, RTerm::Return(Some(copied)));
+            let js = lower_js("fail_closed_copied_borrow_alias", b.finish());
+            assert!(
+                js.contains("issues:"),
+                "SOUNDNESS: Copy of BorrowView surviving after Copy(CellLoad) MUST keep structural clone:\n{js}"
             );
         }
     }

@@ -8,7 +8,9 @@ use crate::jir::repr::{
     BlockTarget, Carrier, Func, FuncMut, Op, OpKind, Proj, RAssertMessage, RBlock, RBlockId,
     RCallee, RTerm, Root, SwitchCase, ValueId,
 };
-use crate::jir::semantic::{BinaryOp, CallSemantic, CastKind, ConstTree, TypeId, UnaryOp};
+use crate::jir::semantic::{
+    BinaryOp, CallSemantic, CastKind, ConstTree, DropGlue, TypeId, UnaryOp,
+};
 use crate::jir::types::{AdtKind, IntRepr, IntWidth, IteratorIdentity, TypeKind};
 use crate::jir::{OriginId, TypeTable};
 use mires_object::index_vec::IndexVec;
@@ -174,12 +176,30 @@ struct Site {
     op: usize,
 }
 
+#[derive(Clone, Copy, Debug)]
+enum PreheaderEdge {
+    /// Sole outside predecessor terminates in `RTerm::Goto(header)`.
+    Existing(RBlockId),
+    /// Sole outside predecessor terminates in `RTerm::Switch` with a unique arm targeting `header`,
+    /// or `RTerm::Invoke { normal: header, unwind != header }`; split into a dedicated
+    /// `RTerm::Goto(header)` preheader block during `apply`.
+    SplitEdge(RBlockId),
+}
+
+impl PreheaderEdge {
+    const fn pred(self) -> RBlockId {
+        match self {
+            Self::Existing(b) | Self::SplitEdge(b) => b,
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 struct LoopMatch {
     adapter: Adapter,
     item: ItemAccess,
     header: RBlockId,
-    preheader: RBlockId,
+    preheader: PreheaderEdge,
     backedges: Vec<RBlockId>,
     driver: RBlockId,
     body: RBlockId,
@@ -223,7 +243,7 @@ struct HeaderShape {
 
 struct LoopRegion {
     header: RBlockId,
-    preheader: RBlockId,
+    preheader: PreheaderEdge,
     backedges: Vec<RBlockId>,
     scc: BTreeSet<RBlockId>,
 }
@@ -311,7 +331,7 @@ pub(crate) fn run_tracked_with_interns(
         let Some(found) = cx.match_scalarized_loop(header) else {
             continue;
         };
-        if !reserve_region(&found.rewrite_blocks, found.preheader, &mut occupied) {
+        if !reserve_region(&found.rewrite_blocks, found.preheader.pred(), &mut occupied) {
             continue;
         }
         matches.push(found);
@@ -464,19 +484,44 @@ impl<'a> MatchCx<'a> {
             }] => (*val, target),
             _ => return None,
         };
-        let cmp_val = self.strip_copies_local(header_id, *scrut);
-        let cmp_op = header
-            .plain_ops
-            .iter()
-            .find(|op| op.result == Some(cmp_val))?;
+        let mut cmp_val = self.strip_copies_local(header_id, *scrut);
+        let mut negated = false;
+        let cmp_op = loop {
+            let op = header
+                .plain_ops
+                .iter()
+                .find(|op| op.result == Some(cmp_val))?;
+            if let OpKind::Unary {
+                op: UnaryOp::Not,
+                v,
+                ty,
+            } = op.kind
+            {
+                if ty == bool_ty {
+                    negated = !negated;
+                    cmp_val = self.strip_copies_local(header_id, v);
+                    continue;
+                }
+            }
+            break op;
+        };
         let OpKind::Binary {
-            op: cmp_kind @ (BinaryOp::Eq | BinaryOp::Ne),
+            op: raw_cmp_kind @ (BinaryOp::Eq | BinaryOp::Ne),
             l,
             r,
             ty: cmp_ty,
         } = cmp_op.kind
         else {
             return None;
+        };
+        let cmp_kind = if negated {
+            match raw_cmp_kind {
+                BinaryOp::Eq => BinaryOp::Ne,
+                BinaryOp::Ne => BinaryOp::Eq,
+                _ => unreachable!(),
+            }
+        } else {
+            raw_cmp_kind
         };
         let (continue_target, exit_target) = match (cmp_kind, case_val) {
             (BinaryOp::Eq, 0) | (BinaryOp::Ne, 1) => (case_target, default),
@@ -490,7 +535,7 @@ impl<'a> MatchCx<'a> {
         let exit_target = exit_target.clone();
 
         // Header ops must only compute the comparison driving the switch (or pure constants
-        // forwarded exclusively as `exit_target.args`) and must not escape header.
+        // forwarded exclusively as `exit_target.args`, or no-op drops) and must not escape header.
         let header_results: BTreeSet<ValueId> =
             header.plain_ops.iter().filter_map(|op| op.result).collect();
         let header_const_results: BTreeSet<ValueId> = header
@@ -503,6 +548,15 @@ impl<'a> MatchCx<'a> {
             })
             .collect();
         for op in &header.plain_ops {
+            if matches!(
+                op.kind,
+                OpKind::Drop {
+                    glue: DropGlue::None,
+                    ..
+                }
+            ) {
+                continue;
+            }
             let allowed = matches!(
                 op.kind,
                 OpKind::Const(_)
@@ -512,6 +566,10 @@ impl<'a> MatchCx<'a> {
                     | OpKind::Field { .. }
                     | OpKind::Aggregate { .. }
                     | OpKind::BorrowView { .. }
+                    | OpKind::Unary {
+                        op: UnaryOp::Not,
+                        ..
+                    }
                     | OpKind::Binary {
                         op: BinaryOp::Eq | BinaryOp::Ne,
                         ..
@@ -562,18 +620,24 @@ impl<'a> MatchCx<'a> {
             .copied()
             .filter(|&b| !doms.dominates(header_id, b))
             .collect();
-        let [preheader] = outside_preds.as_slice() else {
+        let [preheader_pred] = outside_preds.as_slice() else {
             return None;
         };
-        let preheader = *preheader;
-        if !matches!(&self.block(preheader)?.term, RTerm::Goto(t) if t.block == header_id) {
-            return None;
-        }
+        let preheader_pred = *preheader_pred;
+        let preheader = match &self.block(preheader_pred)?.term {
+            RTerm::Goto(t) if t.block == header_id => PreheaderEdge::Existing(preheader_pred),
+            RTerm::Switch { .. } | RTerm::Invoke { .. }
+                if unique_edge_args(&self.block(preheader_pred)?.term, header_id).is_some() =>
+            {
+                PreheaderEdge::SplitEdge(preheader_pred)
+            }
+            _ => return None,
+        };
         let backedges: Vec<RBlockId> = predecessors
             .into_iter()
             .filter(|&b| doms.dominates(header_id, b))
             .collect();
-        if backedges.is_empty() || !doms.dominates(preheader, header_id) {
+        if backedges.is_empty() || !doms.dominates(preheader_pred, header_id) {
             return None;
         }
         let scc: BTreeSet<RBlockId> = self.cfg.natural_loop(header_id);
@@ -599,10 +663,8 @@ impl<'a> MatchCx<'a> {
         region: &LoopRegion,
     ) -> Option<CursorBounds> {
         let header = self.block(region.header)?;
-        let preheader_args = match &self.block(region.preheader)?.term {
-            RTerm::Goto(target) => target.args.as_slice(),
-            _ => return None,
-        };
+        let preheader_args =
+            unique_edge_args(&self.block(region.preheader.pred())?.term, region.header)?;
         self.match_cursor_orientation(
             shape,
             region,
@@ -659,7 +721,9 @@ impl<'a> MatchCx<'a> {
             _ => (raw, is_slice_ref(self.func, self.table, raw)?),
         };
         let source_block = self.value_def_block(source)?;
-        if region.scc.contains(&source_block) || !doms.dominates(source_block, region.preheader) {
+        if region.scc.contains(&source_block)
+            || !doms.dominates(source_block, region.preheader.pred())
+        {
             return None;
         }
         let (elem_ty, mutable) = sized_non_zst_slice_element(self.table, self.value_ty(source)?)?;
@@ -686,19 +750,12 @@ impl<'a> MatchCx<'a> {
                 (end_leaf, None)
             };
         let end_site = self.def_site(end_root)?;
-        if region.scc.contains(&end_site.block) || !doms.dominates(end_site.block, region.preheader)
+        if region.scc.contains(&end_site.block)
+            || !doms.dominates(end_site.block, region.preheader.pred())
         {
             return None;
         }
-        let OpKind::Binary {
-            op: BinaryOp::Offset,
-            l: end_base,
-            r: len,
-            ty: end_ty,
-        } = self.definition(end_root)?.kind
-        else {
-            return None;
-        };
+        let (end_base, len, end_ty) = self.match_ptr_offset_op(self.definition(end_root)?)?;
         if !is_raw_ptr_to(self.table, end_ty, elem_ty, mutable) {
             return None;
         }
@@ -761,13 +818,7 @@ impl<'a> MatchCx<'a> {
         let mut next_ptr_val = None;
         let mut one_val = None;
         for (op_idx, op) in driver_block.plain_ops.iter().enumerate() {
-            if let OpKind::Binary {
-                op: BinaryOp::Offset,
-                l: base,
-                r: one,
-                ty: next_ty,
-            } = op.kind
-            {
+            if let Some((base, one, next_ty)) = self.match_ptr_offset_op(op) {
                 if is_raw_ptr_to(self.table, next_ty, bounds.elem_ty, bounds.mutable)
                     && self.strip_ptr_wrapper(base) == Some(bounds.ptr_param)
                     && self.is_scalar(one, 1)
@@ -964,10 +1015,11 @@ impl<'a> MatchCx<'a> {
         driver: &DriverMatch,
     ) -> EnumerateMatch {
         let header = &self.func.blocks[region.header];
-        let preheader_args = match &self.func.blocks[region.preheader].term {
-            RTerm::Goto(target) => target.args.as_slice(),
-            _ => &[],
-        };
+        let preheader_args = unique_edge_args(
+            &self.func.blocks[region.preheader.pred()].term,
+            region.header,
+        )
+        .unwrap_or(&[]);
         let mut removed_driver_ops = driver.removed_driver_ops.clone();
         let mut removed_header_params = vec![bounds.p_idx];
         if let Some(e_idx) = bounds.end_param_idx {
@@ -1052,20 +1104,20 @@ impl<'a> MatchCx<'a> {
         // Check if driver is a pure forwarding block to `body(item_ref)` or `body()`.
         let mut body = driver.driver;
         let mut item = driver.item;
-        let driver_remaining = driver_block
-            .op_count()
-            .saturating_sub(enumerated.removed_driver_ops.len());
         let sole_header_pred = driver.driver != RBlockId(0)
             && self.func.blocks.iter_enumerated().all(|(bid, b)| {
                 bid == region.header || !b.term.successors().contains(&driver.driver)
             });
-        if driver_remaining == 0 && sole_header_pred {
+        if sole_header_pred {
             if let RTerm::Goto(target) = &driver_block.term {
                 let next_b = target.block;
                 let args = &target.args;
                 if next_b != region.header && region.scc.contains(&next_b) {
                     let body_block = self.block(next_b)?;
-                    if args.is_empty() && body_block.params.is_empty() {
+                    let driver_remaining = driver_block
+                        .op_count()
+                        .saturating_sub(enumerated.removed_driver_ops.len());
+                    if driver_remaining == 0 && args.is_empty() && body_block.params.is_empty() {
                         body = next_b;
                     } else if let (
                         ItemAccess::ByRef {
@@ -1079,9 +1131,29 @@ impl<'a> MatchCx<'a> {
                         [_],
                     ) = (&mut item, args.as_slice(), body_block.params.as_slice())
                     {
-                        if *arg == *old_item_ref {
-                            body = next_b;
-                            *pass_to_body = true;
+                        if self.strip_copies_local(driver.driver, *arg) == *old_item_ref {
+                            let mut extra_drops = BTreeSet::new();
+                            let mut cur = *arg;
+                            while cur != *old_item_ref {
+                                let Some(site) = self.def_site(cur) else {
+                                    break;
+                                };
+                                if site.block != driver.driver {
+                                    break;
+                                }
+                                extra_drops.insert(site.op);
+                                match self.func.blocks[driver.driver].plain_ops[site.op].kind {
+                                    OpKind::Copy(s) | OpKind::Move(s) => cur = s,
+                                    _ => break,
+                                }
+                            }
+                            let mut cand_removed = enumerated.removed_driver_ops.clone();
+                            cand_removed.extend(extra_drops);
+                            if driver_block.op_count().saturating_sub(cand_removed.len()) == 0 {
+                                removed_ops.insert(driver.driver, cand_removed);
+                                body = next_b;
+                                *pass_to_body = true;
+                            }
                         }
                     }
                 }
@@ -1874,13 +1946,11 @@ impl<'a> MatchCx<'a> {
         };
         collect_chain(preheader_ptr);
         collect_chain(end_root);
-        if let Some(OpKind::Binary {
-            op: BinaryOp::Offset,
-            l,
-            ..
-        }) = self.definition(end_root).map(|op| &op.kind)
+        if let Some((l, _, _)) = self
+            .definition(end_root)
+            .and_then(|op| self.match_ptr_offset_op(op))
         {
-            collect_chain(*l);
+            collect_chain(l);
         }
         cursor_setup.remove(&source);
         cursor_setup.insert(len);
@@ -2031,7 +2101,11 @@ impl<'a> MatchCx<'a> {
                                 && loop_blocks.contains(&block_id)
                                 && !tainted.contains(v))
                     }
-                    OpKind::Assert { .. } => true,
+                    OpKind::Assert { .. }
+                    | OpKind::Drop {
+                        glue: DropGlue::None,
+                        ..
+                    } => true,
                     _ => false,
                 };
                 if !allowed {
@@ -2148,6 +2222,10 @@ impl<'a> MatchCx<'a> {
             OpKind::StoreThrough { ptr, .. } => {
                 op.result.is_none() && tainted.contains(ptr) && self.mutable_borrow(*ptr)
             }
+            OpKind::Drop {
+                glue: DropGlue::None,
+                ..
+            } => true,
             _ => false,
         }
     }
@@ -2256,6 +2334,27 @@ impl<'a> MatchCx<'a> {
             }
         }
         false
+    }
+
+    fn match_ptr_offset_op(&self, op: &Op) -> Option<(ValueId, ValueId, TypeId)> {
+        match &op.kind {
+            OpKind::Binary {
+                op: BinaryOp::Offset,
+                l,
+                r,
+                ty,
+            } => Some((*l, *r, *ty)),
+            OpKind::Intrinsic { name, args, .. }
+                if args.len() == 2
+                    && self.interns.is_some_and(|i| {
+                        matches!(i.str(*name), Some("offset" | "arith_offset"))
+                    }) =>
+            {
+                let res_ty = self.value_ty(op.result?)?;
+                Some((args[0], args[1], res_ty))
+            }
+            _ => None,
+        }
     }
 
     fn is_scalar(&self, value: ValueId, expected: u128) -> bool {
@@ -2367,12 +2466,52 @@ fn distances(func: &Func, start: RBlockId) -> IndexVec<RBlockId, Option<usize>> 
     distance
 }
 
+fn materialize_preheader(
+    func: &mut Func,
+    edge: PreheaderEdge,
+    header: RBlockId,
+    preheader_ops: Vec<Op>,
+    removed_params: &[usize],
+    initial: ValueId,
+) -> RBlockId {
+    match edge {
+        PreheaderEdge::Existing(pre) => {
+            func.blocks[pre].plain_ops.extend(preheader_ops);
+            let preheader_args = edge_to(&mut func.blocks[pre].term, header)
+                .expect("a matched preheader edge exists");
+            for &idx in removed_params.iter().rev() {
+                preheader_args.remove(idx);
+            }
+            preheader_args.push(initial);
+            pre
+        }
+        PreheaderEdge::SplitEdge(pred) => {
+            let new_pre = RBlockId(func.blocks.len() as u32);
+            let orig_target = replace_edge_target(&mut func.blocks[pred].term, header, new_pre)
+                .expect("a matched split preheader edge exists");
+            let mut preheader_args = orig_target.args;
+            for &idx in removed_params.iter().rev() {
+                preheader_args.remove(idx);
+            }
+            preheader_args.push(initial);
+            func.blocks.push(RBlock {
+                params: Vec::new(),
+                plain_ops: preheader_ops,
+                term: RTerm::Goto(BlockTarget::new(header, preheader_args)),
+            });
+            new_pre
+        }
+    }
+}
+
 fn apply(func: &mut Func, found: LoopMatch) -> SliceIteratorLoop {
     let cursor = fresh_with_type(func, found.cursor_ty, found.origin);
     let body_cursor = fresh_with_type(func, found.cursor_ty, found.origin);
+
+    let mut preheader_ops = Vec::new();
     let bound_len = if found.cursor_ty != found.usize_ty {
         let cast_len = fresh_with_type(func, found.cursor_ty, found.origin);
-        func.blocks[found.preheader].plain_ops.push(Op {
+        preheader_ops.push(Op {
             result: Some(cast_len),
             origin: found.origin,
             kind: OpKind::Cast {
@@ -2387,7 +2526,7 @@ fn apply(func: &mut Func, found: LoopMatch) -> SliceIteratorLoop {
         found.len
     };
     let initial = fresh_with_type(func, found.cursor_ty, found.origin);
-    func.blocks[found.preheader].plain_ops.push(Op {
+    preheader_ops.push(Op {
         result: Some(initial),
         origin: found.origin,
         kind: OpKind::Const(ConstTree::Scalar {
@@ -2395,6 +2534,20 @@ fn apply(func: &mut Func, found: LoopMatch) -> SliceIteratorLoop {
             width: found.cursor_width,
         }),
     });
+
+    let mut removed_params = found.removed_header_params.clone();
+    removed_params.sort_unstable();
+    removed_params.dedup();
+
+    let preheader = materialize_preheader(
+        func,
+        found.preheader,
+        found.header,
+        preheader_ops,
+        &removed_params,
+        initial,
+    );
+
     let condition = fresh_bool(func, found.bool_ty, found.origin);
     let index = match found.adapter {
         Adapter::Plain => body_cursor,
@@ -2431,9 +2584,6 @@ fn apply(func: &mut Func, found: LoopMatch) -> SliceIteratorLoop {
             ty: found.cursor_ty,
         },
     });
-    let mut removed_params = found.removed_header_params.clone();
-    removed_params.sort_unstable();
-    removed_params.dedup();
     for &idx in removed_params.iter().rev() {
         func.blocks[found.header].params.remove(idx);
     }
@@ -2447,12 +2597,6 @@ fn apply(func: &mut Func, found: LoopMatch) -> SliceIteratorLoop {
         default: BlockTarget::new(direct, vec![cursor]),
     };
 
-    let preheader_args = edge_to(&mut func.blocks[found.preheader].term, found.header)
-        .expect("a matched preheader edge exists");
-    for &idx in removed_params.iter().rev() {
-        preheader_args.remove(idx);
-    }
-    preheader_args.push(initial);
     for &backedge in &found.backedges {
         let args = edge_to(&mut func.blocks[backedge].term, found.header)
             .expect("a matched backedge exists");
@@ -2585,7 +2729,7 @@ fn apply(func: &mut Func, found: LoopMatch) -> SliceIteratorLoop {
             Adapter::Plain => IteratorIdentity::Slice,
             Adapter::Enumerate { .. } => IteratorIdentity::Enumerate,
         },
-        preheader: found.preheader,
+        preheader,
         header: found.header,
         direct,
         body: found.body,
@@ -2667,6 +2811,47 @@ fn unique_edge_args(term: &RTerm, target: RBlockId) -> Option<&[ValueId]> {
             }
             found
         }
+        RTerm::Invoke { normal, unwind, .. }
+            if normal.block == target && unwind.block != target =>
+        {
+            Some(&normal.args)
+        }
+        _ => None,
+    }
+}
+
+fn replace_edge_target(
+    term: &mut RTerm,
+    old_target: RBlockId,
+    new_target: RBlockId,
+) -> Option<BlockTarget> {
+    match term {
+        RTerm::Goto(goto_target) if goto_target.block == old_target => Some(std::mem::replace(
+            goto_target,
+            BlockTarget::bare(new_target),
+        )),
+        RTerm::Switch { cases, default, .. } => {
+            let case_hits = cases
+                .iter()
+                .filter(|c| c.target.block == old_target)
+                .count();
+            let def_hit = usize::from(default.block == old_target);
+            if case_hits + def_hit != 1 {
+                return None;
+            }
+            if default.block == old_target {
+                return Some(std::mem::replace(default, BlockTarget::bare(new_target)));
+            }
+            cases
+                .iter_mut()
+                .find(|c| c.target.block == old_target)
+                .map(|c| std::mem::replace(&mut c.target, BlockTarget::bare(new_target)))
+        }
+        RTerm::Invoke { normal, unwind, .. }
+            if normal.block == old_target && unwind.block != old_target =>
+        {
+            Some(std::mem::replace(normal, BlockTarget::bare(new_target)))
+        }
         _ => None,
     }
 }
@@ -2687,6 +2872,11 @@ fn edge_to(term: &mut RTerm, target: RBlockId) -> Option<&mut Vec<ValueId>> {
                 .iter_mut()
                 .find(|c| c.target.block == target)
                 .map(|c| &mut c.target.args)
+        }
+        RTerm::Invoke { normal, unwind, .. }
+            if normal.block == target && unwind.block != target =>
+        {
+            Some(&mut normal.args)
         }
         _ => None,
     }

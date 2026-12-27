@@ -2021,11 +2021,40 @@ pub(crate) fn plan_and_commit<F: Borrow<Func>>(
             (vtable_idx, effects)
         };
 
-        // 4. Audit every reachable item.
+        // 4. Collect the set of reachable items whose SSA body will be audited in this iteration
+        //    (used to verify concrete `Placeholder` formatters such as `<Rc<T> as Display>::fmt`),
+        //    then audit every reachable item.
+        let audited_ssa_fns: BTreeSet<JsName> = reachable
+            .iter()
+            .filter(|name| {
+                let Some(item) = table.get(*name) else {
+                    return false;
+                };
+                if item.jir.interns().is_none()
+                    || discovery
+                        .supported_rc_items
+                        .get(*name)
+                        .is_some_and(|info| active_rc.contains(&info.rc_ty))
+                    || discovery
+                        .supported_cell_items
+                        .get(*name)
+                        .is_some_and(|info| active_cell.contains(&info.cell_ty))
+                    || outcome.bodies.contains_key(*name)
+                    || crate::analysis::heap::is_dead_native_hook_item(cx.heap, item)
+                    || crate::analysis::heap::native_vec_drop_glue_elem(cx.heap, item).is_some()
+                {
+                    return false;
+                }
+                outcome.ssa_bodies.contains_key(*name)
+                    || funcs.get(*name).is_some_and(Result::is_ok)
+            })
+            .cloned()
+            .collect();
         let audit_cx = RcCellAuditCx {
             default_allocator,
             table,
             reachable: &reachable,
+            audited_ssa_fns: &audited_ssa_fns,
             heap: cx.heap,
             drop_glue: cx.drop_glue,
             has_custom_panic_hook,

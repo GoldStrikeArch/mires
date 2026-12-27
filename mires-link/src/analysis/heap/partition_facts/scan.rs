@@ -60,9 +60,10 @@ use crate::analysis::heap::containers::{
     collect_embedded_arr_vecs, collect_embedded_smi_vecs, collect_unowned_vec_consumers,
     collect_vec_internals_uses, drop_targets_native_string, drop_targets_noop_native_vec,
     func_uses_string_internals, is_global_vec_drop_glue, is_noop_global_vec_drop_glue,
-    is_raw_vec_drop_glue, is_string_drop_glue, rc_alloc_slice_item_tys,
+    is_raw_vec_drop_glue, is_string_drop_glue, rc_alloc_slice_item_tys, scan_func_dyn_drop_facts,
     scan_func_for_bare_arr_vecs_cached, scan_func_for_packed_arr_vecs_cached,
-    scan_func_for_smi_arr_vecs_cached, smi_i32_u32_vec_ty, vec_item_ty, vec_method_intercept,
+    scan_func_for_smi_arr_vecs_cached, scan_static_dyn_drop_facts, scan_vtable_dyn_drop_fact,
+    smi_i32_u32_vec_ty, vec_item_ty, vec_method_intercept, DynDropFuncFacts, DynDropVtableFact,
     EmbeddedArrVecCache, EmbeddedSmiVecCache, VecMethodIntercept,
 };
 use crate::analysis::heap::isolation::{
@@ -102,6 +103,7 @@ struct PartitionFactsScanner<'a, F> {
     ref_arr_vec_types: BTreeSet<TypeId>,
     ref_smi_vec_types: BTreeSet<TypeId>,
     ref_unboxed_box_types: BTreeSet<TypeId>,
+    ref_dyn_principals: BTreeSet<DefinitionId>,
     vtables_set: BTreeSet<(TypeId, Option<DefinitionId>, JsName)>,
     embedded_arr_vec_cache: EmbeddedArrVecCache<'a>,
     embedded_smi_vec_cache: EmbeddedSmiVecCache<'a>,
@@ -128,6 +130,8 @@ struct PartitionFactsScanner<'a, F> {
     item_rc_hooks: BTreeMap<u32, PartRcHookItem>,
     item_rc_call_edges: BTreeMap<u32, Vec<PartRcCallEdge>>,
     native_rc_audit: BTreeMap<u32, PartNativeRcAudit>,
+    dyn_drop_funcs: BTreeMap<u32, DynDropFuncFacts>,
+    dyn_drop_vtables: BTreeMap<u32, DynDropVtableFact<u32>>,
 }
 
 impl<'a, F: Borrow<Func>> PartitionFactsScanner<'a, F> {
@@ -161,6 +165,7 @@ impl<'a, F: Borrow<Func>> PartitionFactsScanner<'a, F> {
             ref_arr_vec_types: BTreeSet::new(),
             ref_smi_vec_types: BTreeSet::new(),
             ref_unboxed_box_types: BTreeSet::new(),
+            ref_dyn_principals: BTreeSet::new(),
             vtables_set: BTreeSet::new(),
             embedded_arr_vec_cache: EmbeddedArrVecCache::default(),
             embedded_smi_vec_cache: EmbeddedSmiVecCache::default(),
@@ -187,6 +192,8 @@ impl<'a, F: Borrow<Func>> PartitionFactsScanner<'a, F> {
             item_rc_hooks: BTreeMap::new(),
             item_rc_call_edges: BTreeMap::new(),
             native_rc_audit: BTreeMap::new(),
+            dyn_drop_funcs: BTreeMap::new(),
+            dyn_drop_vtables: BTreeMap::new(),
         }
     }
 
@@ -204,6 +211,7 @@ impl<'a, F: Borrow<Func>> PartitionFactsScanner<'a, F> {
                         arr_vec_types: &mut self.ref_arr_vec_types,
                         smi_vec_types: &mut self.ref_smi_vec_types,
                         unboxed_box_types: &mut self.ref_unboxed_box_types,
+                        dyn_principals: &mut self.ref_dyn_principals,
                         has_native_type_candidate: &mut self.has_native_type_candidate,
                     },
                 );
@@ -487,6 +495,10 @@ impl<'a, F: Borrow<Func>> PartitionFactsScanner<'a, F> {
             self.unboxed_box_disqualified
                 .insert(cur_item_idx, box_disq.into_iter().collect());
         }
+        let dyn_facts = scan_func_dyn_drop_facts(item, func, interns);
+        if !dyn_facts.is_empty() {
+            self.dyn_drop_funcs.insert(cur_item_idx, dyn_facts);
+        }
 
         let mut acc = BoxScanAcc::default();
         let mut pending_borrows = Vec::new();
@@ -603,6 +615,10 @@ impl<'a, F: Borrow<Func>> PartitionFactsScanner<'a, F> {
                 } else {
                     flags |= FLAG_FB_SATURATE_UNBOXED_BOX | FLAG_FB_SATURATE_NATIVE_RC;
                 }
+                let dyn_facts = scan_static_dyn_drop_facts(item);
+                if !dyn_facts.is_empty() {
+                    self.dyn_drop_funcs.insert(cur_item_idx, dyn_facts);
+                }
             }
             ItemKind::Vtable => {
                 if let (Some(vt), Some(interns)) = (
@@ -617,6 +633,21 @@ impl<'a, F: Borrow<Func>> PartitionFactsScanner<'a, F> {
                         bare_disq.insert(vec_ty);
                     }
                 }
+                let raw_vt = scan_vtable_dyn_drop_fact(item);
+                let super_vtables = raw_vt
+                    .super_vtables
+                    .iter()
+                    .map(|n| self.str_pool.intern_name(n))
+                    .collect();
+                self.dyn_drop_vtables.insert(
+                    cur_item_idx,
+                    DynDropVtableFact {
+                        trait_ref: raw_vt.trait_ref,
+                        opaque: raw_vt.opaque,
+                        drop_deps: raw_vt.drop_deps,
+                        super_vtables,
+                    },
+                );
             }
             ItemKind::Alloc | ItemKind::Const | ItemKind::Import => {}
         }
@@ -786,6 +817,9 @@ impl<'a, F: Borrow<Func>> PartitionFactsScanner<'a, F> {
             item_rc_hooks: self.item_rc_hooks,
             item_rc_call_edges: self.item_rc_call_edges,
             native_rc_audit: self.native_rc_audit,
+            referenced_dyn_principals: self.ref_dyn_principals.into_iter().collect(),
+            dyn_drop_funcs: self.dyn_drop_funcs,
+            dyn_drop_vtables: self.dyn_drop_vtables,
         }
     }
 }
@@ -1245,6 +1279,7 @@ struct PartitionRefTypesOut<'a> {
     arr_vec_types: &'a mut BTreeSet<TypeId>,
     smi_vec_types: &'a mut BTreeSet<TypeId>,
     unboxed_box_types: &'a mut BTreeSet<TypeId>,
+    dyn_principals: &'a mut BTreeSet<DefinitionId>,
     has_native_type_candidate: &'a mut bool,
 }
 
@@ -1257,6 +1292,7 @@ fn collect_partition_referenced_types(interns: &Interns, out: PartitionRefTypesO
         arr_vec_types,
         smi_vec_types,
         unboxed_box_types,
+        dyn_principals,
         has_native_type_candidate,
     } = out;
     let ty_table = &interns.types;
@@ -1304,6 +1340,13 @@ fn collect_partition_referenced_types(interns: &Interns, out: PartitionRefTypesO
         }
         if is_global_box_ty(ty_table, desc.id) {
             unboxed_box_types.insert(desc.id);
+        }
+        if let TypeKind::Dynamic {
+            principal: Some(def),
+            ..
+        } = &desc.kind
+        {
+            dyn_principals.insert(*def);
         }
     }
 }

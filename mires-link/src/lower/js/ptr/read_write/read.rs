@@ -1294,16 +1294,53 @@ impl<'a> JsCx<'a> {
         }
     }
 
-    /// Classifies the runtime `$b` backing carrier of a `*const u16` / `&u16` SSA value via an
-    /// iterative worklist over SSA defs, offsets, casts, and loop block parameters.
+    /// Classifies the runtime `$b` backing carrier of a `*const u16` / `&u16` / `&[u16]` SSA value
+    /// via an iterative worklist over SSA defs, borrows, fields, offsets, casts, and block params.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "iterative SSA worklist covering all Utf16Str slice/vec/borrow/field/cast/call sources"
+    )]
     fn classify_u16_slot_backing(&self, start: ValueId) -> U16SlotBacking {
         let mut visited = std::collections::BTreeSet::new();
         let mut worklist = vec![start];
         let mut merged: Option<U16SlotBacking> = None;
 
+        let mut merge = |kind: U16SlotBacking| -> bool {
+            if let Some(prev) = merged {
+                prev == kind
+            } else {
+                merged = Some(kind);
+                true
+            }
+        };
+
         while let Some(v) = worklist.pop() {
             if !visited.insert(v) {
                 continue;
+            }
+            if self.utf16_str_enabled() {
+                if let Ok(vty) = self.ty_of(v) {
+                    if is_ro_u16_slice_ptr_ty(self.table, vty)
+                        || crate::analysis::utf16_str::is_utf16_str_slice_carrier(self.table, vty)
+                    {
+                        if !merge(U16SlotBacking::Utf16Str) {
+                            return U16SlotBacking::Unknown;
+                        }
+                        continue;
+                    }
+                    let vec_ty = value::pointee_of(self.table, vty).unwrap_or(vty);
+                    if crate::analysis::utf16_str::is_u16_vec_ty(self.table, vec_ty) {
+                        let kind = if self.utf16_chains.typed_array_u16_values.contains(&v) {
+                            U16SlotBacking::TypedArray
+                        } else {
+                            U16SlotBacking::Utf16Str
+                        };
+                        if !merge(kind) {
+                            return U16SlotBacking::Unknown;
+                        }
+                        continue;
+                    }
+                }
             }
             let Some(def) = self.def_of(v) else {
                 if self.func.blocks[RBlockId(0)].params.contains(&v) {
@@ -1357,8 +1394,137 @@ impl<'a> JsCx<'a> {
                     root: Root::Value(src),
                     path,
                     ..
-                } if path.is_empty() || matches!(path.as_slice(), [Proj::Deref]) => {
-                    worklist.push(*src);
+                } => {
+                    if path.is_empty() || matches!(path.as_slice(), [Proj::Deref]) {
+                        worklist.push(*src);
+                    } else if self.utf16_str_enabled()
+                        && matches!(
+                            path.as_slice(),
+                            [Proj::Index(_) | Proj::ConstantIndex { .. }]
+                                | [Proj::Deref, Proj::Index(_) | Proj::ConstantIndex { .. }]
+                        )
+                    {
+                        let Ok(src_ty) = self.ty_of(*src) else {
+                            return U16SlotBacking::Unknown;
+                        };
+                        if is_ro_u16_slice_ptr_ty(self.table, src_ty)
+                            || crate::analysis::utf16_str::is_utf16_str_slice_carrier(
+                                self.table, src_ty,
+                            )
+                        {
+                            if !merge(U16SlotBacking::Utf16Str) {
+                                return U16SlotBacking::Unknown;
+                            }
+                        } else if value::pointee_of(self.table, src_ty)
+                            .unwrap_or(src_ty)
+                            .pipe(|vt| crate::analysis::utf16_str::is_u16_vec_ty(self.table, vt))
+                        {
+                            let kind = if self.utf16_chains.typed_array_u16_values.contains(src) {
+                                U16SlotBacking::TypedArray
+                            } else {
+                                U16SlotBacking::Utf16Str
+                            };
+                            if !merge(kind) {
+                                return U16SlotBacking::Unknown;
+                            }
+                        } else {
+                            return U16SlotBacking::Unknown;
+                        }
+                    } else if self.utf16_str_enabled()
+                        && matches!(
+                            path.as_slice(),
+                            [
+                                Proj::Deref,
+                                Proj::Field { .. },
+                                Proj::Deref,
+                                Proj::Index(_) | Proj::ConstantIndex { .. }
+                            ] | [
+                                Proj::Field { .. },
+                                Proj::Deref,
+                                Proj::Index(_) | Proj::ConstantIndex { .. }
+                            ]
+                        )
+                    {
+                        let Ok(src_ty) = self.ty_of(*src) else {
+                            return U16SlotBacking::Unknown;
+                        };
+                        let (struct_ty, fi) = match path.as_slice() {
+                            [Proj::Deref, Proj::Field { field, .. }, ..] => {
+                                let Some(pt) = value::pointee_of(self.table, src_ty) else {
+                                    return U16SlotBacking::Unknown;
+                                };
+                                (pt, *field)
+                            }
+                            [Proj::Field { field, .. }, ..] => (src_ty, *field),
+                            _ => return U16SlotBacking::Unknown,
+                        };
+                        if struct_field_ty(self.table, struct_ty, fi).is_some_and(|fty| {
+                            is_ro_u16_slice_ptr_ty(self.table, fty)
+                                || crate::analysis::utf16_str::is_utf16_str_slice_carrier(
+                                    self.table, fty,
+                                )
+                        }) {
+                            if !merge(U16SlotBacking::Utf16Str) {
+                                return U16SlotBacking::Unknown;
+                            }
+                        } else {
+                            return U16SlotBacking::Unknown;
+                        }
+                    } else {
+                        return U16SlotBacking::Unknown;
+                    }
+                }
+                OpKind::BorrowView {
+                    root: Root::Cell(cell),
+                    path,
+                    ..
+                }
+                | OpKind::RawView {
+                    root: Root::Cell(cell),
+                    path,
+                    ..
+                } if self.utf16_str_enabled() => {
+                    let cell_ty = self.func.cells[*cell].ty;
+                    if matches!(
+                        path.as_slice(),
+                        [Proj::Deref, Proj::Index(_) | Proj::ConstantIndex { .. }]
+                    ) && (is_ro_u16_slice_ptr_ty(self.table, cell_ty)
+                        || crate::analysis::utf16_str::is_utf16_str_slice_carrier(
+                            self.table, cell_ty,
+                        ))
+                    {
+                        if !merge(U16SlotBacking::Utf16Str) {
+                            return U16SlotBacking::Unknown;
+                        }
+                    } else if let [Proj::Field { field: fi, .. }, Proj::Deref, Proj::Index(_) | Proj::ConstantIndex { .. }] =
+                        path.as_slice()
+                    {
+                        if struct_field_ty(self.table, cell_ty, *fi).is_some_and(|fty| {
+                            is_ro_u16_slice_ptr_ty(self.table, fty)
+                                || crate::analysis::utf16_str::is_utf16_str_slice_carrier(
+                                    self.table, fty,
+                                )
+                        }) {
+                            if !merge(U16SlotBacking::Utf16Str) {
+                                return U16SlotBacking::Unknown;
+                            }
+                        } else {
+                            return U16SlotBacking::Unknown;
+                        }
+                    } else if path.is_empty()
+                        && crate::analysis::utf16_str::is_u16_vec_ty(self.table, cell_ty)
+                    {
+                        let kind = if self.utf16_chains.typed_array_u16_cells.contains(cell) {
+                            U16SlotBacking::TypedArray
+                        } else {
+                            U16SlotBacking::Utf16Str
+                        };
+                        if !merge(kind) {
+                            return U16SlotBacking::Unknown;
+                        }
+                    } else {
+                        return U16SlotBacking::Unknown;
+                    }
                 }
                 OpKind::Cast {
                     kind: CastKind::PtrToPtr | CastKind::Transmute | CastKind::Subtype,
@@ -1366,16 +1532,15 @@ impl<'a> JsCx<'a> {
                     from,
                     to,
                 } => {
-                    if is_ro_u16_slice_ptr_ty(self.table, *from)
+                    if (is_ro_u16_slice_ptr_ty(self.table, *from)
+                        || crate::analysis::utf16_str::is_utf16_str_slice_carrier(
+                            self.table, *from,
+                        ))
                         && value::pointee_of(self.table, *to)
                             .is_some_and(|pt| crate::analysis::utf16_str::is_u16_ty(self.table, pt))
                     {
-                        if let Some(prev) = merged {
-                            if prev != U16SlotBacking::Utf16Str {
-                                return U16SlotBacking::Unknown;
-                            }
-                        } else {
-                            merged = Some(U16SlotBacking::Utf16Str);
+                        if !merge(U16SlotBacking::Utf16Str) {
+                            return U16SlotBacking::Unknown;
                         }
                     } else if value::pointee_of(self.table, *from)
                         .is_some_and(|pt| crate::analysis::utf16_str::is_u16_ty(self.table, pt))
@@ -1409,12 +1574,8 @@ impl<'a> JsCx<'a> {
                     } else {
                         U16SlotBacking::Utf16Str
                     };
-                    if let Some(prev) = merged {
-                        if prev != kind {
-                            return U16SlotBacking::Unknown;
-                        }
-                    } else {
-                        merged = Some(kind);
+                    if !merge(kind) {
+                        return U16SlotBacking::Unknown;
                     }
                 }
                 _ => return U16SlotBacking::Unknown,
@@ -1423,49 +1584,155 @@ impl<'a> JsCx<'a> {
         merged.unwrap_or(U16SlotBacking::Unknown)
     }
 
+    /// Resolves a unique cell name in `self.plan.cell_names` back to its `CellId`.
+    fn unique_cell_ident_id(&self, name: &str) -> Option<mires_jir_ssa::repr::CellId> {
+        let mut found = None;
+        for (&cid, cname) in &self.plan.cell_names {
+            if cname == name {
+                if found.is_some() {
+                    return None;
+                }
+                found = Some(cid);
+            }
+        }
+        found
+    }
+
     /// AST-level fallback for classifying an unwrapped slot's `$b` expression when no SSA
     /// `ValueId` was threaded through.
     fn classify_u16_slot_buf_expr(&self, buf: &Expr) -> U16SlotBacking {
         match buf {
             Expr::Str(_) => U16SlotBacking::Utf16Str,
             Expr::Ident(name) => {
-                let Some(v) = self.unique_ssa_ident_value(name) else {
-                    return U16SlotBacking::Unknown;
-                };
-                let Ok(ty) = self.ty_of(v) else {
-                    return U16SlotBacking::Unknown;
-                };
-                if is_ro_u16_slice_ptr_ty(self.table, ty)
-                    || crate::analysis::utf16_str::is_utf16_str_slice_carrier(self.table, ty)
-                {
-                    U16SlotBacking::Utf16Str
-                } else {
-                    U16SlotBacking::Unknown
+                if let Some(v) = self.unique_ssa_ident_value(name) {
+                    if let Ok(ty) = self.ty_of(v) {
+                        if is_ro_u16_slice_ptr_ty(self.table, ty)
+                            || crate::analysis::utf16_str::is_utf16_str_slice_carrier(
+                                self.table, ty,
+                            )
+                        {
+                            return U16SlotBacking::Utf16Str;
+                        }
+                    }
                 }
+                if let Some(cid) = self.unique_cell_ident_id(name) {
+                    let ty = self.func.cells[cid].ty;
+                    if is_ro_u16_slice_ptr_ty(self.table, ty)
+                        || crate::analysis::utf16_str::is_utf16_str_slice_carrier(self.table, ty)
+                    {
+                        return U16SlotBacking::Utf16Str;
+                    }
+                }
+                U16SlotBacking::Unknown
+            }
+            Expr::Member(obj, prop) if prop == ptr::BUF => {
+                let Expr::Ident(p_name) = obj.as_ref() else {
+                    return U16SlotBacking::Unknown;
+                };
+                self.unique_ssa_ident_value(p_name)
+                    .map_or(U16SlotBacking::Unknown, |v| {
+                        self.classify_u16_slot_backing(v)
+                    })
             }
             Expr::Member(obj, prop) if prop == "buf" => {
                 let Expr::Ident(v_name) = obj.as_ref() else {
                     return U16SlotBacking::Unknown;
                 };
-                let Some(v) = self.unique_ssa_ident_value(v_name) else {
-                    return U16SlotBacking::Unknown;
-                };
-                let Ok(ty) = self.ty_of(v) else {
-                    return U16SlotBacking::Unknown;
-                };
-                let vec_ty = value::pointee_of(self.table, ty).unwrap_or(ty);
-                if crate::analysis::utf16_str::is_u16_vec_ty(self.table, vec_ty) {
-                    if self.utf16_chains.typed_array_u16_values.contains(&v) {
-                        U16SlotBacking::TypedArray
-                    } else {
-                        U16SlotBacking::Utf16Str
+                if let Some(v) = self.unique_ssa_ident_value(v_name) {
+                    if let Ok(ty) = self.ty_of(v) {
+                        let vec_ty = value::pointee_of(self.table, ty).unwrap_or(ty);
+                        if crate::analysis::utf16_str::is_u16_vec_ty(self.table, vec_ty) {
+                            return if self.utf16_chains.typed_array_u16_values.contains(&v) {
+                                U16SlotBacking::TypedArray
+                            } else {
+                                U16SlotBacking::Utf16Str
+                            };
+                        }
                     }
+                }
+                if let Some(cid) = self.unique_cell_ident_id(v_name) {
+                    let ty = self.func.cells[cid].ty;
+                    if crate::analysis::utf16_str::is_u16_vec_ty(self.table, ty) {
+                        return if self.utf16_chains.typed_array_u16_cells.contains(&cid) {
+                            U16SlotBacking::TypedArray
+                        } else {
+                            U16SlotBacking::Utf16Str
+                        };
+                    }
+                }
+                U16SlotBacking::Unknown
+            }
+            Expr::Member(obj, prop) if self.utf16_str_enabled() => {
+                let Expr::Ident(s_name) = obj.as_ref() else {
+                    return U16SlotBacking::Unknown;
+                };
+                let base_ty = self
+                    .unique_ssa_ident_value(s_name)
+                    .and_then(|v| self.ty_of(v).ok())
+                    .or_else(|| {
+                        self.unique_cell_ident_id(s_name)
+                            .map(|cid| self.func.cells[cid].ty)
+                    });
+                let Some(raw_ty) = base_ty else {
+                    return U16SlotBacking::Unknown;
+                };
+                let struct_ty = value::pointee_of(self.table, raw_ty).unwrap_or(raw_ty);
+                if struct_field_ty_by_name(self.table, self.interns, struct_ty, prop).is_some_and(
+                    |fty| {
+                        is_ro_u16_slice_ptr_ty(self.table, fty)
+                            || crate::analysis::utf16_str::is_utf16_str_slice_carrier(
+                                self.table, fty,
+                            )
+                    },
+                ) {
+                    U16SlotBacking::Utf16Str
                 } else {
                     U16SlotBacking::Unknown
                 }
             }
             _ => U16SlotBacking::Unknown,
         }
+    }
+}
+
+trait PipeExt: Sized {
+    fn pipe<R>(self, f: impl FnOnce(Self) -> R) -> R {
+        f(self)
+    }
+}
+impl<T> PipeExt for T {}
+
+fn struct_field_ty(
+    table: &mires_object::jir::types::TypeTable,
+    ty: TypeId,
+    field: u32,
+) -> Option<TypeId> {
+    match table.get(table.peeled(ty)).map(|d| &d.kind) {
+        Some(TypeKind::Adt {
+            kind: mires_object::jir::types::AdtKind::Struct { fields, .. },
+            ..
+        }) => fields
+            .get(mires_object::jir::types::FieldIdx(field))
+            .map(|f| f.ty),
+        Some(TypeKind::Tuple(elems)) => elems.get(field as usize).copied(),
+        _ => None,
+    }
+}
+
+fn struct_field_ty_by_name(
+    table: &mires_object::jir::types::TypeTable,
+    interns: &mires_object::jir::interns::Interns,
+    ty: TypeId,
+    prop: &str,
+) -> Option<TypeId> {
+    match table.get(table.peeled(ty)).map(|d| &d.kind) {
+        Some(TypeKind::Adt {
+            kind: mires_object::jir::types::AdtKind::Struct { fields, .. },
+            ..
+        }) => fields.iter().find_map(|f| {
+            (value::key_name(interns, f.key).as_deref() == Some(prop)).then_some(f.ty)
+        }),
+        _ => None,
     }
 }
 
@@ -1496,6 +1763,12 @@ fn strip_zero_add_lhs(off: Expr) -> Expr {
     match off {
         Expr::Binary(BinOp::Add, lhs, rhs) if matches!(lhs.as_ref(), Expr::Num(n) if *n == 0.0) => {
             *rhs
+        }
+        Expr::Binary(BinOp::Add, lhs, rhs) if matches!(rhs.as_ref(), Expr::Num(n) if *n == 0.0) => {
+            *lhs
+        }
+        Expr::Binary(op @ (BinOp::BitOr | BinOp::UShr), lhs, rhs) if matches!(rhs.as_ref(), Expr::Num(n) if *n == 0.0) => {
+            Expr::Binary(op, Box::new(strip_zero_add_lhs(*lhs)), rhs)
         }
         other => other,
     }
@@ -1735,6 +2008,203 @@ mod u16_slot_fusion_tests {
         assert!(
             unknown.contains("typeof") && unknown.contains("charCodeAt"),
             "unknown *const u16 param must retain typeof check: {unknown}"
+        );
+
+        // 4. `0 + d` inside slot literal over `&[u16]` slice param (even without `ptr_val`)
+        // classifies `s` as `Utf16Str` and strips `0 + d` -> direct `s.charCodeAt(d)`.
+        let slice_slot = ptr::slot(
+            jsast::id("s"),
+            jsast::binary(BinOp::Add, jsast::num(0), jsast::id("d")),
+        );
+        let direct_slice = jsast::expr_to_string(&cx.emit_read_u16_slot_val(slice_slot, None));
+        assert_eq!(
+            direct_slice, "s.charCodeAt(d)",
+            "slot literal over &[u16] param must emit direct charCodeAt without typeof"
+        );
+
+        // 5. `p.$b` member expression classifies via `p`'s SSA backing (`Utf16Str`), eliminating
+        // polymorphic `typeof` even when `ptr_val` is not threaded.
+        let member_slot = ptr::slot(
+            ptr::slot_buf(jsast::id("p")),
+            jsast::binary(
+                BinOp::BitOr,
+                jsast::binary(BinOp::Add, jsast::num(0), jsast::id("d")),
+                jsast::num(0),
+            ),
+        );
+        let direct_member = jsast::expr_to_string(&cx.emit_read_u16_slot_val(member_slot, None));
+        assert_eq!(
+            direct_member, "p.$b.charCodeAt(d | 0)",
+            "p.$b over &[u16] ptr must emit direct charCodeAt and strip 0 + d"
+        );
+    }
+
+    #[test]
+    fn borrow_view_index_and_iter_slice_field_eliminate_typeof_check() {
+        let mut interns = Interns::default();
+        let sym_iter = interns.intern_str("Iter");
+        let sym_slice = interns.intern_str("slice");
+        let sized =
+            |sz: u64, al: u64| LayoutFacts::sized(sz, std::num::NonZeroU64::new(al).unwrap());
+        let t_u16 = TypeId(1);
+        let t_usize = TypeId(2);
+        let t_slice_u16 = TypeId(3);
+        let t_ref_slice_u16 = TypeId(4);
+        let t_ref_u16 = TypeId(5);
+        let t_iter = TypeId(6);
+        interns.intern_type(TypeDescriptor {
+            id: t_u16,
+            name: None,
+            kind: TypeKind::Integer {
+                signed: false,
+                width: IntWidth::W16,
+            },
+            layout: sized(2, 2),
+            js: JsFacts::plain(t_u16),
+        });
+        interns.intern_type(TypeDescriptor {
+            id: t_usize,
+            name: None,
+            kind: TypeKind::Integer {
+                signed: false,
+                width: IntWidth::W32,
+            },
+            layout: sized(4, 4),
+            js: JsFacts::plain(t_usize),
+        });
+        interns.intern_type(TypeDescriptor {
+            id: t_slice_u16,
+            name: None,
+            kind: TypeKind::Slice(t_u16),
+            layout: LayoutFacts::unsized_layout(0, std::num::NonZeroU64::new(2).unwrap()),
+            js: JsFacts::plain(t_slice_u16),
+        });
+        interns.intern_type(TypeDescriptor {
+            id: t_ref_slice_u16,
+            name: None,
+            kind: TypeKind::Reference {
+                mutable: false,
+                pointee: t_slice_u16,
+            },
+            layout: sized(16, 8),
+            js: JsFacts::plain(t_ref_slice_u16),
+        });
+        interns.intern_type(TypeDescriptor {
+            id: t_ref_u16,
+            name: None,
+            kind: TypeKind::Reference {
+                mutable: false,
+                pointee: t_u16,
+            },
+            layout: sized(8, 8),
+            js: JsFacts::plain(t_ref_u16),
+        });
+        interns.intern_type(TypeDescriptor {
+            id: t_iter,
+            name: Some(sym_iter),
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 2,
+                    local_hash: 6,
+                },
+                args: vec![t_u16],
+                abi: mires_object::jir::types::NominalAbi::Rust,
+                boundary: mires_object::jir::types::PinnedBoundary::None,
+                kind: mires_object::jir::types::AdtKind::Struct {
+                    name: sym_iter,
+                    fields: mires_object::index_vec::IndexVec::from(vec![
+                        mires_object::jir::types::FieldDescriptor {
+                            key: mires_object::jir::types::FieldKey::Name(sym_slice),
+                            ty: t_ref_slice_u16,
+                            offset: 0,
+                        },
+                    ]),
+                    meta: mires_object::jir::types::StructMeta::default(),
+                },
+            },
+            layout: sized(16, 8),
+            js: JsFacts {
+                is_indirect: true,
+                ..JsFacts::plain(t_iter)
+            },
+        });
+
+        let mut b = FuncBuilder::new(
+            ItemId {
+                definition: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 2,
+                },
+                instantiation: 0,
+            },
+            Signature {
+                arguments: vec![t_ref_slice_u16, t_usize, t_iter],
+                result: t_u16,
+                abi: AbiSignature::default(),
+            },
+        );
+        let e = FuncBuilder::ENTRY;
+        let s = b.param(t_ref_slice_u16, NO_ORIGIN);
+        let i = b.param(t_usize, NO_ORIGIN);
+        let it = b.param(t_iter, NO_ORIGIN);
+        let elem_ref = b.op(
+            e,
+            OpKind::BorrowView {
+                root: Root::Value(s),
+                path: vec![Proj::Deref, Proj::Index(i)],
+                mutable: false,
+            },
+            t_ref_u16,
+            NO_ORIGIN,
+        );
+        let read_v = b.op(e, OpKind::Deref(elem_ref), t_u16, NO_ORIGIN);
+        b.terminate(e, RTerm::Return(Some(read_v)));
+        let func = b.finish();
+
+        let mut plan = Plan::default();
+        plan.names.insert(s, "s".to_owned());
+        plan.names.insert(i, "i".to_owned());
+        plan.names.insert(it, "it".to_owned());
+        plan.names.insert(elem_ref, "er".to_owned());
+        plan.names.insert(read_v, "r".to_owned());
+
+        let mut heap = HeapPlan::default().with_native_vec(true);
+        heap.set_utf16_str_enabled(true);
+        let items = crate::lower::js::host::ItemIndex::new();
+        let glue = crate::lower::js::host::DropGlueIndex::new();
+        let plans = WholeProgramPlans {
+            items: &items,
+            drop_glue: &glue,
+            heap: &heap,
+            ..WholeProgramPlans::default()
+        };
+        let opts = Opts::default().with_optimized();
+        let summary = ItemSummary::synthetic_available(crate::item::JsName::from("g"), None);
+        let mut cx = JsCx::for_test(
+            &func,
+            &plan,
+            &interns.types,
+            &interns,
+            &opts,
+            &summary,
+            crate::lower::js::TestLowerConfig {
+                plans: &plans,
+                ..crate::lower::js::TestLowerConfig::default()
+            },
+        );
+
+        let via_borrow =
+            jsast::expr_to_string(&cx.emit_read_u16_slot_val(jsast::id("er"), Some(elem_ref)));
+        assert_eq!(
+            via_borrow, "er.$b.charCodeAt(er.$o)",
+            "BorrowView([Deref, Index]) on &[u16] must emit direct charCodeAt"
+        );
+
+        let iter_slot = ptr::slot(jsast::member(jsast::id("it"), "slice"), jsast::id("i"));
+        let via_iter_field = jsast::expr_to_string(&cx.emit_read_u16_slot_val(iter_slot, None));
+        assert_eq!(
+            via_iter_field, "it.slice.charCodeAt(i)",
+            "struct field it.slice: &[u16] must emit direct charCodeAt without typeof"
         );
     }
 }

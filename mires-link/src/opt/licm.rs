@@ -1541,6 +1541,80 @@ fn can_hoist_op(ctx: &LoopHoistCtx<'_>, op: &Op, res: ValueId, is_guaranteed_exe
     }
 }
 
+enum FieldDerefOrigin {
+    /// Peeled `0..=8` `OpKind::Field` hops back to a safe `OpKind::Deref(ptr)` place `(rr, rp)`.
+    SafeDeref(PlaceRoot, Vec<ProjKey>),
+    /// Peeled `0..=8` `OpKind::Field` hops back to an `OpKind::CellLoad(cell)` place.
+    CellLoad(PlaceRoot, Vec<ProjKey>),
+    /// Hit an unresolvable `OpKind::Deref(ptr)` or exceeded the hop limit (fail closed).
+    Opaque,
+    /// Reached a non-`Deref`, non-`CellLoad` root value (e.g. entry param, `Aggregate`, `Call`).
+    ValueRoot(ValueId),
+}
+
+fn is_proj_only_indirect_val(
+    table: &TypeTable,
+    val_def: mires_jir_ssa::repr::ValueDef,
+    flags: u8,
+) -> bool {
+    val_def.carrier == Carrier::Baseline
+        && table.is_indirect(val_def.ty)
+        && !table.is_zst(val_def.ty)
+        && !table.crosses_transparent_union(val_def.ty)
+        && (flags & (FLAG_EXCLUDED | FLAG_MUTATED | FLAG_WRITTEN | FLAG_MOVED | FLAG_NON_PROJ_USE))
+            == 0
+}
+
+/// Peels up to 8 `OpKind::Field` hops from `base` to determine whether `base` aliases memory
+/// behind an `OpKind::Deref(ptr)` or `OpKind::CellLoad(cell)` (so multi-hop chains like
+/// `Deref(schema) -> Field(states) -> Field(buf) -> Field(ptr)` inherit full place readability
+/// and `Freeze` proofs across opaque calls).
+fn resolve_field_deref_origin(
+    func: &Func,
+    table: &TypeTable,
+    defs: &DefsTable,
+    base: ValueId,
+) -> FieldDerefOrigin {
+    let mut hops: Vec<(Option<u32>, u32, TypeId)> = Vec::new();
+    let mut cur = base;
+    for _ in 0..8 {
+        match def_kind(func, defs, cur) {
+            Some(OpKind::Field {
+                base: next,
+                variant,
+                field,
+            }) => {
+                hops.push((*variant, *field, func.values[cur].ty));
+                cur = *next;
+            }
+            Some(OpKind::Deref(ptr)) => {
+                let Some((rr, mut rp)) = resolve_safe_deref_place(func, table, defs, *ptr) else {
+                    return FieldDerefOrigin::Opaque;
+                };
+                for (variant, field, ty) in hops.into_iter().rev() {
+                    if let Some(v) = variant {
+                        rp.push(ProjKey::Downcast { variant: v });
+                    }
+                    rp.push(ProjKey::Field { field, ty });
+                }
+                return FieldDerefOrigin::SafeDeref(rr, rp);
+            }
+            Some(OpKind::CellLoad(cell)) => {
+                let mut rp = Vec::with_capacity(hops.len() * 2);
+                for (variant, field, ty) in hops.into_iter().rev() {
+                    if let Some(v) = variant {
+                        rp.push(ProjKey::Downcast { variant: v });
+                    }
+                    rp.push(ProjKey::Field { field, ty });
+                }
+                return FieldDerefOrigin::CellLoad(PlaceRoot::Cell(*cell), rp);
+            }
+            _ => return FieldDerefOrigin::ValueRoot(cur),
+        }
+    }
+    FieldDerefOrigin::Opaque
+}
+
 fn can_hoist_field(
     ctx: &LoopHoistCtx<'_>,
     res: ValueId,
@@ -1566,7 +1640,11 @@ fn can_hoist_field(
         ..
     } = *ctx;
     let res_def = func.values[res];
-    if !is_cse_result_ty(table, res_def) || loop_fx.mutated_values.contains(&base) {
+    let is_scalar = is_cse_result_ty(table, res_def);
+    let is_indirect_proj = !is_scalar
+        && variant.is_none()
+        && is_proj_only_indirect_val(table, res_def, val_flags[res]);
+    if (!is_scalar && !is_indirect_proj) || loop_fx.mutated_values.contains(&base) {
         return false;
     }
     let base_ty = func.values[base].ty;
@@ -1574,61 +1652,118 @@ fn can_hoist_field(
         return false;
     }
     let base_in_loop = def_block[base].is_some_and(|bb| loop_blocks.contains(&bb));
-    if let Some(OpKind::Deref(ptr)) = def_kind(func, defs, base) {
-        if base_in_loop || (!loop_fx.is_memory_clean() && table.is_indirect(base_ty)) {
-            let Some((rr, mut rp)) = resolve_safe_deref_place(func, table, defs, *ptr) else {
-                return false;
-            };
-            if let Some(v) = variant {
-                rp.push(ProjKey::Downcast { variant: v });
-            }
-            rp.push(ProjKey::Field {
-                field,
-                ty: res_def.ty,
-            });
-            normalize_place_path(func, table, rr, &mut rp);
-            if !is_safe_ref_place(func, table, rr, &rp) {
-                return false;
-            }
-            if !loop_fx.is_memory_clean()
-                && !place_readable_across_loop(
-                    func,
-                    table,
-                    interns,
-                    defs,
-                    val_flags,
-                    field_effects,
-                    loop_fx,
-                    rr,
-                    &rp,
-                    false,
-                    Some(res_def.ty),
-                )
+    match resolve_field_deref_origin(func, table, defs, base) {
+        FieldDerefOrigin::Opaque => {
+            if base_in_loop
+                || is_indirect_proj
+                || (!loop_fx.is_memory_clean() && table.is_indirect(base_ty))
             {
                 return false;
             }
-            if variant.is_some() && !is_guaranteed_exec {
-                return false;
-            }
-            if base_in_loop && !is_guaranteed_exec {
-                if let PlaceRoot::Cell(cell) = rr {
-                    return cell_field_place_initialized_before(
-                        func, table, cfg, cell, &rp, dom_anchor,
+        }
+        FieldDerefOrigin::SafeDeref(rr, mut rp) => {
+            if base_in_loop
+                || is_indirect_proj
+                || (!loop_fx.is_memory_clean() && table.is_indirect(base_ty))
+            {
+                if let Some(v) = variant {
+                    rp.push(ProjKey::Downcast { variant: v });
+                }
+                rp.push(ProjKey::Field {
+                    field,
+                    ty: res_def.ty,
+                });
+                normalize_place_path(func, table, rr, &mut rp);
+                if !is_safe_ref_place(func, table, rr, &rp) {
+                    return false;
+                }
+                if !loop_fx.is_memory_clean()
+                    && !place_readable_across_loop(
+                        func,
+                        table,
+                        interns,
+                        defs,
+                        val_flags,
+                        field_effects,
+                        loop_fx,
+                        rr,
+                        &rp,
+                        false,
+                        Some(res_def.ty),
+                    )
+                {
+                    return false;
+                }
+                if variant.is_some() && !is_guaranteed_exec {
+                    return false;
+                }
+                if base_in_loop && !is_guaranteed_exec {
+                    if let PlaceRoot::Cell(cell) = rr {
+                        return cell_field_place_initialized_before(
+                            func, table, cfg, cell, &rp, dom_anchor,
+                        );
+                    }
+                    return is_guaranteed_deref_place(
+                        func,
+                        table,
+                        cfg,
+                        defs,
+                        entry_params,
+                        func_has_drop,
+                        dom_anchor,
+                        rr,
+                        &rp,
                     );
                 }
-                return is_guaranteed_deref_place(
-                    func,
-                    table,
-                    cfg,
-                    defs,
-                    entry_params,
-                    func_has_drop,
-                    dom_anchor,
-                    rr,
-                    &rp,
-                );
+                return true;
             }
-            return true;
+        }
+        FieldDerefOrigin::CellLoad(rr, mut rp) => {
+            if is_indirect_proj || (!loop_fx.is_memory_clean() && table.is_indirect(base_ty)) {
+                if let Some(v) = variant {
+                    rp.push(ProjKey::Downcast { variant: v });
+                }
+                rp.push(ProjKey::Field {
+                    field,
+                    ty: res_def.ty,
+                });
+                normalize_place_path(func, table, rr, &mut rp);
+                if !is_safe_ref_place(func, table, rr, &rp) {
+                    return false;
+                }
+                if !loop_fx.is_memory_clean()
+                    && !place_readable_across_loop(
+                        func,
+                        table,
+                        interns,
+                        defs,
+                        val_flags,
+                        field_effects,
+                        loop_fx,
+                        rr,
+                        &rp,
+                        false,
+                        Some(res_def.ty),
+                    )
+                {
+                    return false;
+                }
+                return variant.is_none() || is_guaranteed_exec;
+            }
+        }
+        FieldDerefOrigin::ValueRoot(root_v) => {
+            if is_indirect_proj {
+                if base_in_loop
+                    || (val_flags[base] & FLAG_WRITTEN) != 0
+                    || (val_flags[root_v] & FLAG_WRITTEN) != 0
+                    || loop_fx.mutated_values.contains(&root_v)
+                {
+                    return false;
+                }
+                return loop_fx.is_memory_clean()
+                    || entry_params.contains(&root_v)
+                    || matches!(def_kind(func, defs, root_v), Some(OpKind::Aggregate { .. }));
+            }
         }
     }
     if (val_flags[base] & FLAG_WRITTEN) != 0
@@ -1672,13 +1807,63 @@ fn can_hoist_discriminant(
         return false;
     }
     let base_in_loop = def_block[base].is_some_and(|bb| loop_blocks.contains(&bb));
-    if let Some(OpKind::Deref(ptr)) = def_kind(func, defs, base) {
-        if base_in_loop || (!loop_fx.is_memory_clean() && table.is_indirect(base_ty)) {
-            let Some((rr, rp)) = resolve_safe_deref_place(func, table, defs, *ptr) else {
+    match resolve_field_deref_origin(func, table, defs, base) {
+        FieldDerefOrigin::Opaque => {
+            if base_in_loop || (!loop_fx.is_memory_clean() && table.is_indirect(base_ty)) {
                 return false;
-            };
-            if !loop_fx.is_memory_clean()
-                && !place_readable_across_loop(
+            }
+        }
+        FieldDerefOrigin::SafeDeref(rr, mut rp) => {
+            if base_in_loop || (!loop_fx.is_memory_clean() && table.is_indirect(base_ty)) {
+                normalize_place_path(func, table, rr, &mut rp);
+                if !is_safe_ref_place(func, table, rr, &rp) {
+                    return false;
+                }
+                if !loop_fx.is_memory_clean()
+                    && !place_readable_across_loop(
+                        func,
+                        table,
+                        interns,
+                        defs,
+                        val_flags,
+                        field_effects,
+                        loop_fx,
+                        rr,
+                        &rp,
+                        false,
+                        Some(base_ty),
+                    )
+                {
+                    return false;
+                }
+                if base_in_loop && !is_guaranteed_exec {
+                    if let PlaceRoot::Cell(cell) = rr {
+                        return cell_field_place_initialized_before(
+                            func, table, cfg, cell, &rp, dom_anchor,
+                        );
+                    }
+                    return is_guaranteed_deref_place(
+                        func,
+                        table,
+                        cfg,
+                        defs,
+                        entry_params,
+                        func_has_drop,
+                        dom_anchor,
+                        rr,
+                        &rp,
+                    );
+                }
+                return true;
+            }
+        }
+        FieldDerefOrigin::CellLoad(rr, mut rp) => {
+            if !loop_fx.is_memory_clean() && table.is_indirect(base_ty) {
+                normalize_place_path(func, table, rr, &mut rp);
+                if !is_safe_ref_place(func, table, rr, &rp) {
+                    return false;
+                }
+                return place_readable_across_loop(
                     func,
                     table,
                     interns,
@@ -1690,30 +1875,10 @@ fn can_hoist_discriminant(
                     &rp,
                     false,
                     Some(base_ty),
-                )
-            {
-                return false;
-            }
-            if base_in_loop && !is_guaranteed_exec {
-                if let PlaceRoot::Cell(cell) = rr {
-                    return cell_field_place_initialized_before(
-                        func, table, cfg, cell, &rp, dom_anchor,
-                    );
-                }
-                return is_guaranteed_deref_place(
-                    func,
-                    table,
-                    cfg,
-                    defs,
-                    entry_params,
-                    func_has_drop,
-                    dom_anchor,
-                    rr,
-                    &rp,
                 );
             }
-            return true;
         }
+        FieldDerefOrigin::ValueRoot(_) => {}
     }
     (val_flags[base] & FLAG_WRITTEN) == 0 || loop_fx.is_memory_clean()
 }
@@ -1742,16 +1907,11 @@ fn can_hoist_deref(
     let res_def = func.values[res];
     let place = resolve_safe_deref_place(func, table, defs, ptr);
     if !is_cse_result_ty(table, res_def) {
-        // Projection-only thin indirect `Deref(ptr)` (e.g. `d = Deref(r)` feeding multiple
-        // `Freeze` `Field`/`Discriminant` reads on `r: &Element` across opaque calls).
-        if res_def.carrier != Carrier::Baseline
-            || !table.is_indirect(res_def.ty)
-            || table.is_zst(res_def.ty)
-            || table.crosses_transparent_union(res_def.ty)
+        // Projection-only thin indirect `Deref(ptr)` (e.g. `d = Deref(r)` feeding `Freeze`
+        // `Field`/`Discriminant` reads or chained indirect `Freeze` projections like
+        // `schema.states.buf` / `schema.states.len` across opaque calls).
+        if !is_proj_only_indirect_val(table, res_def, val_flags[res])
             || table.pointer_form(func.values[ptr].ty) != Some(PointerForm::Thin)
-            || (val_flags[res]
-                & (FLAG_EXCLUDED | FLAG_MUTATED | FLAG_WRITTEN | FLAG_MOVED | FLAG_NON_PROJ_USE))
-                != 0
         {
             return false;
         }
@@ -1764,33 +1924,41 @@ fn can_hoist_deref(
         if loop_fx.mutated_values.contains(&rv) {
             return false;
         }
-        let has_freeze_target =
-            is_freeze_shared_read_place(func, table, interns, defs, val_flags, rr, &rp, res_def.ty)
-                || loop_blocks.iter().any(|&bb| {
-                    func.blocks[bb].plain_ops.iter().any(|op| {
-                        let Some(f_res) = op.result else {
-                            return false;
-                        };
-                        let OpKind::Field {
-                            base,
-                            variant: None,
-                            field,
-                        } = op.kind
-                        else {
-                            return false;
-                        };
-                        if base != res || !is_cse_result_ty(table, func.values[f_res]) {
-                            return false;
-                        }
-                        let f_ty = func.values[f_res].ty;
-                        let mut f_path = rp.clone();
-                        f_path.push(ProjKey::Field { field, ty: f_ty });
-                        normalize_place_path(func, table, rr, &mut f_path);
-                        is_freeze_shared_read_place(
-                            func, table, interns, defs, val_flags, rr, &f_path, f_ty,
-                        )
-                    })
-                });
+        let has_freeze_target = loop_fx.is_memory_clean()
+            || is_freeze_shared_read_place(
+                func, table, interns, defs, val_flags, rr, &rp, res_def.ty,
+            )
+            || loop_blocks.iter().any(|&bb| {
+                func.blocks[bb].plain_ops.iter().any(|op| {
+                    let Some(f_res) = op.result else {
+                        return false;
+                    };
+                    let OpKind::Field {
+                        base,
+                        variant: None,
+                        field,
+                    } = op.kind
+                    else {
+                        return false;
+                    };
+                    if base != res {
+                        return false;
+                    }
+                    let f_def = func.values[f_res];
+                    let f_ty = f_def.ty;
+                    if !is_cse_result_ty(table, f_def)
+                        && !is_proj_only_indirect_val(table, f_def, val_flags[f_res])
+                    {
+                        return false;
+                    }
+                    let mut f_path = rp.clone();
+                    f_path.push(ProjKey::Field { field, ty: f_ty });
+                    normalize_place_path(func, table, rr, &mut f_path);
+                    is_freeze_shared_read_place(
+                        func, table, interns, defs, val_flags, rr, &f_path, f_ty,
+                    )
+                })
+            });
         if !has_freeze_target {
             return false;
         }
@@ -6827,6 +6995,224 @@ mod tests {
                     .iter()
                     .any(|op| op.result == Some(val)),
                 "negative LICM case must keep Deref inside loop body"
+            );
+        }
+    }
+
+    #[test]
+    fn licm_hoists_chained_indirect_freeze_fields_and_fails_closed_on_mut_ref() {
+        use crate::jir::origin::CallerLocation;
+
+        let (mut interns, t) = make_freeze_shared_licm_interns();
+        let align4 = std::num::NonZeroU64::new(4).expect("non-zero");
+        let align8 = std::num::NonZeroU64::new(8).expect("non-zero");
+
+        // `StatesVec { buf: u32, len: u32 }` (indirect, Freeze)
+        // `Schema { states: StatesVec, cache: RefCell<u32> }` (indirect, !Freeze due to sibling RefCell)
+        const STATES_VEC: TypeId = TypeId(450);
+        const SCHEMA: TypeId = TypeId(451);
+        const REF_SCHEMA: TypeId = TypeId(452);
+        const MUT_REF_SCHEMA: TypeId = TypeId(453);
+
+        let f_buf = interns.intern_str("buf");
+        let f_len = interns.intern_str("len");
+        let f_states = interns.intern_str("states");
+        let f_cache = interns.intern_str("cache");
+        let states_name = interns.intern_str("StatesVec");
+        let schema_name = interns.intern_str("Schema");
+
+        let mut sv_js = base_js(STATES_VEC);
+        sv_js.is_indirect = true;
+        sv_js.needs_clone = true;
+        sv_js.is_freeze = true;
+        interns.intern_type(TypeDescriptor {
+            id: STATES_VEC,
+            name: None,
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 2,
+                    local_hash: 450,
+                },
+                args: Vec::new(),
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: states_name,
+                    fields: IndexVec::from(vec![
+                        FieldDescriptor {
+                            key: FieldKey::Name(f_buf),
+                            ty: t.u32_ty,
+                            offset: 0,
+                        },
+                        FieldDescriptor {
+                            key: FieldKey::Name(f_len),
+                            ty: t.u32_ty,
+                            offset: 4,
+                        },
+                    ]),
+                    meta: StructMeta::default(),
+                },
+            },
+            layout: LayoutFacts::sized(8, align4),
+            js: sv_js,
+        });
+
+        let mut schema_js = base_js(SCHEMA);
+        schema_js.is_indirect = true;
+        schema_js.needs_clone = true;
+        schema_js.is_freeze = false; // sibling RefCell field makes outer Schema !Freeze
+        interns.intern_type(TypeDescriptor {
+            id: SCHEMA,
+            name: None,
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 2,
+                    local_hash: 451,
+                },
+                args: Vec::new(),
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: schema_name,
+                    fields: IndexVec::from(vec![
+                        FieldDescriptor {
+                            key: FieldKey::Name(f_states),
+                            ty: STATES_VEC,
+                            offset: 0,
+                        },
+                        FieldDescriptor {
+                            key: FieldKey::Name(f_cache),
+                            ty: t.ref_cell_u32,
+                            offset: 8,
+                        },
+                    ]),
+                    meta: StructMeta::default(),
+                },
+            },
+            layout: LayoutFacts::sized(16, align4),
+            js: schema_js,
+        });
+
+        for (id, mutable) in [(REF_SCHEMA, false), (MUT_REF_SCHEMA, true)] {
+            let mut js = base_js(id);
+            js.shape = JsShape::Pointer(PointerForm::Thin);
+            js.is_freeze = true;
+            interns.intern_type(TypeDescriptor {
+                id,
+                name: None,
+                kind: TypeKind::Reference {
+                    pointee: SCHEMA,
+                    mutable,
+                },
+                layout: LayoutFacts::sized(8, align8),
+                js,
+            });
+        }
+
+        let entry = FuncBuilder::ENTRY;
+
+        // Positive: `&Schema` with chained `Deref -> Field(states: indirect Freeze) -> Field(len)`
+        // hoists ALL THREE ops across an opaque loop call.
+        {
+            let mut lp = FreezeLicmLoop::new(&t, REF_SCHEMA);
+            let d = lp.b.op(lp.body, OpKind::Deref(lp.p), SCHEMA, ORIGIN);
+            let states = lp.b.op(
+                lp.body,
+                OpKind::Field {
+                    base: d,
+                    variant: None,
+                    field: 0,
+                },
+                STATES_VEC,
+                ORIGIN,
+            );
+            let len = lp.b.op(
+                lp.body,
+                OpKind::Field {
+                    base: states,
+                    variant: None,
+                    field: 1,
+                },
+                t.u32_ty,
+                ORIGIN,
+            );
+            lp.b.effect(
+                lp.body,
+                OpKind::Call {
+                    callee: t.opaque_callee,
+                    args: vec![lp.p],
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Ordinary,
+                },
+                ORIGIN,
+            );
+            let mut func = lp.finish(&t, len);
+            func.verify(&interns.types).expect("pre-LICM verifies");
+            assert!(
+                run(&mut func, &interns.types, Some(&interns), None),
+                "chained Deref -> indirect Freeze Field -> scalar Field must hoist"
+            );
+            func.verify(&interns.types).expect("post-LICM verifies");
+            for v in [d, states, len] {
+                assert!(
+                    func.blocks[entry]
+                        .plain_ops
+                        .iter()
+                        .any(|op| op.result == Some(v)),
+                    "expected {v:?} to hoist into preheader"
+                );
+            }
+        }
+
+        // Negative: `&mut Schema` with `Deref` and `Field(states)` already in preheader must STILL
+        // refuse to hoist `Field(states, len)` across an opaque loop call!
+        {
+            let mut lp = FreezeLicmLoop::new(&t, MUT_REF_SCHEMA);
+            let body = lp.body;
+            let d = lp.b.op(entry, OpKind::Deref(lp.p), SCHEMA, ORIGIN);
+            let states = lp.b.op(
+                entry,
+                OpKind::Field {
+                    base: d,
+                    variant: None,
+                    field: 0,
+                },
+                STATES_VEC,
+                ORIGIN,
+            );
+            let len = lp.b.op(
+                body,
+                OpKind::Field {
+                    base: states,
+                    variant: None,
+                    field: 1,
+                },
+                t.u32_ty,
+                ORIGIN,
+            );
+            lp.b.effect(
+                body,
+                OpKind::Call {
+                    callee: t.opaque_callee,
+                    args: vec![lp.p],
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Ordinary,
+                },
+                ORIGIN,
+            );
+            let mut func = lp.finish(&t, len);
+            func.verify(&interns.types).expect("pre-LICM mut verifies");
+            assert!(
+                !run(&mut func, &interns.types, Some(&interns), None),
+                "multi-hop Field -> Deref(&mut) must fail closed across opaque call"
+            );
+            func.verify(&interns.types).expect("post-LICM mut verifies");
+            assert!(
+                func.blocks[body]
+                    .plain_ops
+                    .iter()
+                    .any(|op| op.result == Some(len)),
+                "Field(states, len) from &mut Schema must remain inside loop"
             );
         }
     }

@@ -37,6 +37,7 @@ use wire::{encode_float_width, encode_int_width};
 
 use super::addr_free::AddrFreeUnsizeDep;
 use super::boxes::{BoxScanAcc, BoxedSet, FieldSlotKey};
+use super::containers::{DynDropFuncFacts, DynDropVtableFact};
 use super::native_rc::{NativeRcAuditAcc, RcFamilyEntry};
 use super::unboxed_box::UnboxedBoxMeta;
 use super::{HeapAnalysis, NonAdtBoxKey, NonAdtElemKey, TrackedSet, ZstKey};
@@ -143,7 +144,7 @@ fn try_map_vec<T, U>(src: Vec<T>, mut f: impl FnMut(T) -> Option<U>) -> Option<V
 }
 
 /// Wire schema version embedded in [`PartitionHeapFacts::to_wire_bytes`].
-pub const PARTITION_HEAP_FACTS_SCHEMA: u32 = 18;
+pub const PARTITION_HEAP_FACTS_SCHEMA: u32 = 19;
 
 // Bitflags packed into `ItemHeapFact::flags`.
 const FLAG_IS_ROOT: u64 = 1 << 0;
@@ -735,6 +736,14 @@ pub struct PartitionHeapFacts {
     /// Per-item `NativeRc` layout-escape disqualifications, coercion equivalence edges, and
     /// deferred `NativeRcFromVec` / `NativeRcFromString` dependencies.
     native_rc_audit: BTreeMap<u32, PartNativeRcAudit>,
+    /// Trait-object principal `DefinitionId`s referenced anywhere in this partition's `TypeTable`s
+    /// (for narrow Stage 2 cache hashing of `HeapPlanExt::noop_drop_dyn_principals`).
+    pub referenced_dyn_principals: Vec<DefinitionId>,
+    /// Per-item closed-world `dyn Trait` drop-freeness hazard facts for JIR functions and statics.
+    dyn_drop_funcs: BTreeMap<u32, DynDropFuncFacts>,
+    /// Per-item closed-world `dyn Trait` vtable drop dependencies and supertrait vtable names
+    /// (indexed into `self.str_pool`).
+    dyn_drop_vtables: BTreeMap<u32, DynDropVtableFact<u32>>,
 }
 
 /// Result of whole-program [`ByteViewPlan`] and [`HeapAnalysis`] solving from merged

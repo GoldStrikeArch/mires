@@ -600,6 +600,19 @@ pub(crate) fn hash_partition_heap_slice(
     } else {
         hasher.write(&[15, 0]);
     }
+
+    // Section 16: Partition-referenced closed-world `noop_drop_dyn_principals`.
+    hasher.write(&[16]);
+    if let Some(ext) = ext.as_deref() {
+        if !ext.noop_drop_dyn_principals.is_empty() && !facts.referenced_dyn_principals.is_empty() {
+            for &def in dedup_sorted(&facts.referenced_dyn_principals).as_ref() {
+                if ext.noop_drop_dyn_principals.contains(&def) {
+                    hasher.write(&[1]);
+                    hash_def_id(hasher, def);
+                }
+            }
+        }
+    }
 }
 
 // -------------------------------------------------------------------------------------------

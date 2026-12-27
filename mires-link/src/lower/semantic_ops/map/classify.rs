@@ -1177,12 +1177,12 @@ pub(crate) fn ty_is_obj_id_raw_ptr_eligible(
 
 /// Returns `true` iff a leaf key `TypeId` (`NativeMapMeta::key_ty` or unwrapped `k_desc.id`) uses
 /// JS string keys eligible for [`MapStorage::AdaptiveStrMap`] on `StdHashMap` / `StdHashSet`.
-pub(crate) fn key_ty_is_adaptive_str(table: &TypeTable, key_ty: TypeId) -> bool {
+pub(crate) fn key_ty_is_adaptive_str(table: &TypeTable, interns: &Interns, key_ty: TypeId) -> bool {
     let Some(k_desc) = table.get(table.peeled(key_ty)) else {
         return false;
     };
     matches!(
-        classify_key(table, k_desc),
+        classify_key_for(table, interns, NativeCollectionKind::StdHashMap, k_desc),
         Some(
             KeyKind::OwnedString
                 | KeyKind::StrRef
@@ -1368,6 +1368,7 @@ pub(crate) fn classify_entry_meta_with_proofs(
         KeyKind::ObjIdRawPtr(ObjIdRawPtrMode::DirectObj) => {
             EntryKeyEncoding::Direct { is_bool: false }
         }
+        KeyKind::ObjIdRawPtr(ObjIdRawPtrMode::UnwrapSlotToObj) => EntryKeyEncoding::ObjIdUnwrapSlot,
         _ => return None,
     };
     let val_layout = if v_desc.layout.is_zst() {
@@ -1946,6 +1947,130 @@ mod w9b_tests {
             )
             .is_none(),
             "UnboxedDirect on direct primitive V must fail closed in classify_entry_meta"
+        );
+
+        // 5. Positive: `StdHashMap<*const IndirectVal, IndirectVal>` with `ObjIdRawPtrMode`.
+        let s_rs = interns.intern_str("RandomState");
+        let ptr_val_ty = TypeId(11);
+        let std_hm_ptr_ty = TypeId(12);
+        let std_hm_ptr_ref = TypeId(13);
+        let rs_ty = TypeId(14);
+        let mut ptr_val_desc = mk_desc(
+            11,
+            TypeKind::RawPointer {
+                pointee: indirect_val_ty,
+                mutable: false,
+            },
+            4,
+            false,
+        );
+        ptr_val_desc.js.shape = JsShape::Pointer(crate::jir::types::PointerForm::Slot);
+        interns.types.insert(ptr_val_desc);
+        interns.types.insert(mk_desc(
+            14,
+            TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 3,
+                    local_hash: 22,
+                },
+                args: Vec::new(),
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: s_rs,
+                    fields: IndexVec::new(),
+                    meta: StructMeta::default(),
+                },
+            },
+            16,
+            true,
+        ));
+        interns.types.insert(mk_desc(
+            12,
+            TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 3,
+                    local_hash: 21,
+                },
+                args: vec![ptr_val_ty, indirect_val_ty, rs_ty],
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: s_hm,
+                    fields: IndexVec::new(),
+                    meta: StructMeta {
+                        boundary_kind: StructBoundaryKind::StdHashMap,
+                        ..StructMeta::default()
+                    },
+                },
+            },
+            8,
+            true,
+        ));
+        let mut std_hm_ptr_ref_desc = mk_desc(
+            13,
+            TypeKind::Reference {
+                pointee: std_hm_ptr_ty,
+                mutable: true,
+            },
+            4,
+            false,
+        );
+        std_hm_ptr_ref_desc.js.shape = JsShape::Pointer(crate::jir::types::PointerForm::Slot);
+        interns.types.insert(std_hm_ptr_ref_desc);
+        let sig_ptr = Signature {
+            arguments: vec![std_hm_ptr_ref, ptr_val_ty],
+            result: entry_ty,
+            abi: AbiSignature::default(),
+        };
+        let cx_ptr = LowerCx {
+            semantic: BodySemantic::Ordinary,
+            sig: &sig_ptr,
+            table: &interns.types,
+            interns: &interns,
+            element_glue: None,
+            native_string_enabled: false,
+            native_vec_enabled: false,
+            str_repr: crate::lower::StrWireRepr::Bytes,
+            utf16_str_enabled: false,
+        };
+        let meta_unwrap = classify_entry_meta_with_proofs(
+            &cx_ptr,
+            NativeCollectionKind::StdHashMap,
+            std_hm_ptr_ty,
+            MapStorage::JsMap {
+                values: JsMapValueMode::UnboxedDirect,
+                iter: super::super::JsMapIterMode::Live,
+            },
+            MapLowerConfig::default(),
+            &MapProofs {
+                obj_id_raw_ptr: Some(ObjIdRawPtrMode::UnwrapSlotToObj),
+                ..MapProofs::default()
+            },
+        )
+        .expect(
+            "StdHashMap<*const IndirectVal, IndirectVal> entry with UnwrapSlotToObj must classify",
+        );
+        assert_eq!(meta_unwrap.key_encoding, EntryKeyEncoding::ObjIdUnwrapSlot);
+
+        let meta_direct = classify_entry_meta_with_proofs(
+            &cx_ptr,
+            NativeCollectionKind::StdHashMap,
+            std_hm_ptr_ty,
+            MapStorage::JsMap {
+                values: JsMapValueMode::UnboxedDirect,
+                iter: super::super::JsMapIterMode::Live,
+            },
+            MapLowerConfig::default(),
+            &MapProofs {
+                obj_id_raw_ptr: Some(ObjIdRawPtrMode::DirectObj),
+                ..MapProofs::default()
+            },
+        )
+        .expect("StdHashMap<*const IndirectVal, IndirectVal> entry with DirectObj must classify");
+        assert_eq!(
+            meta_direct.key_encoding,
+            EntryKeyEncoding::Direct { is_bool: false }
         );
     }
 }

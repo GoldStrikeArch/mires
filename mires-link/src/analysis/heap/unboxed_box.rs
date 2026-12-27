@@ -1429,6 +1429,7 @@ fn is_value_preserving_box_intrinsic(name: &str) -> bool {
         "size_of"
             | "align_of"
             | "min_align_of"
+            | "align_of_val"
             | "min_align_of_val"
             | "size_of_val"
             | "needs_drop"
@@ -3345,6 +3346,371 @@ mod tests {
         assert!(
             !solved_off.contains(&t_box_node),
             "pointer-arithmetic Offset on field RawView MUST disqualify Box<Node>"
+        );
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "self-contained positive and fail-closed regression test for align_of_val in Box drop glue"
+    )]
+    fn drop_glue_align_of_val_and_size_of_val_preserves_unboxed_box_and_embedded_child() {
+        use mires_jir_ssa::repr::{FuncBuilder, OpKind, RCallee, RTerm};
+        use mires_object::jir::origin::{CallerLocation, OriginId};
+        use mires_object::jir::semantic::{AbiSignature, CallSemantic, ItemId, Signature};
+        use mires_object::jir::types::{IntWidth, TransparentField};
+
+        let mut interns = Interns::new();
+        let nz4 = NonZeroU64::new(4).expect("align");
+        let ptr_layout = LayoutFacts::sized(4, nz4);
+        let ptr_js = |id: TypeId, form: PointerForm| JsFacts {
+            shape: JsShape::Pointer(form),
+            ..JsFacts::plain(id)
+        };
+
+        let t_unit = TypeId(1);
+        let t_usize = TypeId(2);
+        let t_child = TypeId(3);
+        let t_raw_child = TypeId(4);
+        let t_box_child = TypeId(5);
+        let t_node = TypeId(6);
+        let t_raw_node = TypeId(7);
+        let t_box_node = TypeId(8);
+
+        let child_def = DefinitionId {
+            crate_id: 1,
+            local_hash: 10,
+        };
+        let node_def = DefinitionId {
+            crate_id: 1,
+            local_hash: 11,
+        };
+        let box_def = DefinitionId {
+            crate_id: 2,
+            local_hash: 20,
+        };
+
+        let s_child = interns.intern_str("Child");
+        let s_node = interns.intern_str("Node");
+        let s_box = interns.intern_str("Box");
+        let s_val = interns.intern_str("val");
+        let s_next = interns.intern_str("next");
+        let s_box_new = interns.intern_str("box_new");
+        let s_size_of_val = interns.intern_str("size_of_val");
+        let s_align_of_val = interns.intern_str("align_of_val");
+        let s_min_align_of_val = interns.intern_str("min_align_of_val");
+        let s_unknown_intr = interns.intern_str("unknown_ptr_intrinsic");
+
+        interns.intern_type(TypeDescriptor {
+            id: t_unit,
+            name: None,
+            kind: TypeKind::Tuple(Vec::new()),
+            layout: LayoutFacts::sized(0, NonZeroU64::new(1).expect("align")),
+            js: JsFacts::plain(t_unit),
+        });
+        interns.intern_type(TypeDescriptor {
+            id: t_usize,
+            name: None,
+            kind: TypeKind::Integer {
+                signed: false,
+                width: IntWidth::W32,
+            },
+            layout: ptr_layout,
+            js: JsFacts::plain(t_usize),
+        });
+        let mut child_fields = IndexVec::new();
+        child_fields.push(FieldDescriptor {
+            key: FieldKey::Name(s_val),
+            ty: t_usize,
+            offset: 0,
+        });
+        interns.intern_type(TypeDescriptor {
+            id: t_child,
+            name: Some(s_child),
+            kind: TypeKind::Adt {
+                def: child_def,
+                args: vec![],
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: s_child,
+                    fields: child_fields,
+                    meta: StructMeta::default(),
+                },
+            },
+            layout: LayoutFacts::sized(4, nz4),
+            js: JsFacts {
+                is_indirect: true,
+                needs_clone: true,
+                ..JsFacts::plain(t_child)
+            },
+        });
+        interns.intern_type(TypeDescriptor {
+            id: t_raw_child,
+            name: None,
+            kind: TypeKind::RawPointer {
+                pointee: t_child,
+                mutable: true,
+            },
+            layout: ptr_layout,
+            js: ptr_js(t_raw_child, PointerForm::Slot),
+        });
+        let mut box_child_fields = IndexVec::new();
+        box_child_fields.push(FieldDescriptor {
+            key: FieldKey::Transparent,
+            ty: t_raw_child,
+            offset: 0,
+        });
+        let mut box_layout = ptr_layout;
+        box_layout.drop = DropKind::Own;
+        interns.intern_type(TypeDescriptor {
+            id: t_box_child,
+            name: Some(s_box),
+            kind: TypeKind::Adt {
+                def: box_def,
+                args: vec![t_child],
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: s_box,
+                    fields: box_child_fields,
+                    meta: StructMeta {
+                        candidate: StructCandidate::Box(HeapAllocator::Global),
+                        ..StructMeta::default()
+                    },
+                },
+            },
+            layout: box_layout,
+            js: JsFacts {
+                peeled: t_raw_child,
+                transparent: Some(TransparentField {
+                    field: mires_object::jir::types::FieldIdx(0),
+                    ty: t_raw_child,
+                }),
+                ..JsFacts::plain(t_box_child)
+            },
+        });
+        let mut node_fields = IndexVec::new();
+        node_fields.push(FieldDescriptor {
+            key: FieldKey::Name(s_next),
+            ty: t_box_child,
+            offset: 0,
+        });
+        node_fields.push(FieldDescriptor {
+            key: FieldKey::Index(1),
+            ty: t_box_node,
+            offset: 4,
+        });
+        let mut node_layout = LayoutFacts::sized(8, nz4);
+        node_layout.drop = DropKind::Structural;
+        interns.intern_type(TypeDescriptor {
+            id: t_node,
+            name: Some(s_node),
+            kind: TypeKind::Adt {
+                def: node_def,
+                args: vec![],
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: s_node,
+                    fields: node_fields,
+                    meta: StructMeta::default(),
+                },
+            },
+            layout: node_layout,
+            js: JsFacts {
+                is_indirect: true,
+                needs_clone: true,
+                ..JsFacts::plain(t_node)
+            },
+        });
+        interns.intern_type(TypeDescriptor {
+            id: t_raw_node,
+            name: None,
+            kind: TypeKind::RawPointer {
+                pointee: t_node,
+                mutable: true,
+            },
+            layout: ptr_layout,
+            js: ptr_js(t_raw_node, PointerForm::Slot),
+        });
+        let mut box_node_fields = IndexVec::new();
+        box_node_fields.push(FieldDescriptor {
+            key: FieldKey::Transparent,
+            ty: t_raw_node,
+            offset: 0,
+        });
+        interns.intern_type(TypeDescriptor {
+            id: t_box_node,
+            name: Some(s_box),
+            kind: TypeKind::Adt {
+                def: box_def,
+                args: vec![t_node],
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: s_box,
+                    fields: box_node_fields,
+                    meta: StructMeta {
+                        candidate: StructCandidate::Box(HeapAllocator::Global),
+                        ..StructMeta::default()
+                    },
+                },
+            },
+            layout: box_layout,
+            js: JsFacts {
+                peeled: t_raw_node,
+                transparent: Some(TransparentField {
+                    field: mires_object::jir::types::FieldIdx(0),
+                    ty: t_raw_node,
+                }),
+                ..JsFacts::plain(t_box_node)
+            },
+        });
+
+        let run_case = |include_unknown_intrinsic: bool| -> BTreeSet<TypeId> {
+            let mut b = FuncBuilder::new(
+                ItemId {
+                    definition: DefinitionId {
+                        crate_id: 1,
+                        local_hash: 99,
+                    },
+                    instantiation: 0,
+                },
+                Signature {
+                    arguments: vec![t_raw_node],
+                    result: t_unit,
+                    abi: AbiSignature {
+                        parameters: 1,
+                        ..AbiSignature::default()
+                    },
+                },
+            );
+            let e = FuncBuilder::ENTRY;
+            let raw_node = b.param(t_raw_node, OriginId(0));
+            // Seed both `Box<Node>` and `Box<Child>` candidates via `BoxNew`.
+            let _bn = b.op(
+                e,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: ItemId {
+                            definition: DefinitionId {
+                                crate_id: 2,
+                                local_hash: 21,
+                            },
+                            instantiation: 0,
+                        },
+                        link_name: s_box_new,
+                    },
+                    args: vec![],
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Standard(StandardOperation::BoxNew),
+                },
+                t_box_node,
+                OriginId(0),
+            );
+            let _bc = b.op(
+                e,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: ItemId {
+                            definition: DefinitionId {
+                                crate_id: 2,
+                                local_hash: 22,
+                            },
+                            instantiation: 0,
+                        },
+                        link_name: s_box_new,
+                    },
+                    args: vec![],
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Standard(StandardOperation::BoxNew),
+                },
+                t_box_child,
+                OriginId(0),
+            );
+            for intr in [s_size_of_val, s_align_of_val, s_min_align_of_val] {
+                let _ = b.op(
+                    e,
+                    OpKind::Intrinsic {
+                        name: intr,
+                        types: vec![t_node],
+                        args: vec![raw_node],
+                        track_caller: CallerLocation::None,
+                        fallback: None,
+                    },
+                    t_usize,
+                    OriginId(0),
+                );
+            }
+            if include_unknown_intrinsic {
+                let _ = b.op(
+                    e,
+                    OpKind::Intrinsic {
+                        name: s_unknown_intr,
+                        types: vec![t_node],
+                        args: vec![raw_node],
+                        track_caller: CallerLocation::None,
+                        fallback: None,
+                    },
+                    t_usize,
+                    OriginId(0),
+                );
+            }
+            b.terminate(e, RTerm::Return(None));
+            let func = b.finish();
+            let dummy_item = LinkItem {
+                name: mires_object::item::JsName::new("drop_glue_box_node".to_owned()),
+                kind: mires_object::item::ItemKind::Fn,
+                js: String::new(),
+                refs: BTreeSet::new(),
+                zombies: Vec::new(),
+                linkage: mires_object::object::Linkage::fixed(mires_object::item::JsName::new(
+                    "drop_glue_box_node".to_owned(),
+                )),
+                debug_path: String::new(),
+                crate_name: "core".to_owned(),
+                synthesized: None,
+                map: Default::default(),
+                dts: None,
+                optimization: Default::default(),
+                allocator_provider: Default::default(),
+                jir: crate::item::LinkJir::Synthesized,
+            };
+            let mut candidates = BTreeMap::new();
+            let mut disqualified = BTreeSet::new();
+            let mut cache = EmbeddedGlobalBoxCache::default();
+            let mut out = UnboxedBoxScanOut {
+                candidates: &mut candidates,
+                disqualified: &mut disqualified,
+                cache: &mut cache,
+            };
+            scan_func_for_unboxed_boxes_cached(
+                &dummy_item,
+                &func,
+                &interns.types,
+                &interns,
+                None,
+                &mut out,
+            );
+            solve_unboxed_box_types(
+                &candidates,
+                &super::super::TrackedSet::from_parts(false, disqualified),
+                &super::super::TrackedSet::empty(),
+                &BTreeSet::new(),
+            )
+        };
+
+        let ok = run_case(false);
+        assert!(
+            ok.contains(&t_box_node) && ok.contains(&t_box_child),
+            "size_of_val + align_of_val + min_align_of_val in Box<Node> drop glue must preserve unboxing for both Box<Node> and embedded Box<Child>: got {ok:?}"
+        );
+
+        let bad = run_case(true);
+        assert!(
+            !bad.contains(&t_box_node) && !bad.contains(&t_box_child),
+            "unknown intrinsic on *mut Node must fail closed and disqualify both Box<Node> and embedded Box<Child>: got {bad:?}"
         );
     }
 }

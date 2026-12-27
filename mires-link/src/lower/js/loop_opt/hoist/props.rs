@@ -11,9 +11,10 @@ use crate::lower::js::ast_util::{
     is_panic_callee, rt_shim_call, rt_shim_member, stmts_definitely_diverge, WriteScanMode,
 };
 use crate::lower::js::loop_opt::util::{
-    expr_is_proven_int32_or_u32, extract_iter0_then_body_mut, is_nv_buf_realloc_helper,
-    is_pure_char_callee, is_pure_math_callee_ext, is_readonly_shim_helper,
-    loop_guaranteed_iter0_body, prop_name_written, DYNAMIC_PROP_WRITE_WILDCARD,
+    expr_has_non_panic_call, expr_is_proven_int32_or_u32, extract_iter0_then_body_mut,
+    is_nv_buf_realloc_helper, is_pure_char_callee, is_pure_math_callee_ext,
+    is_readonly_shim_helper, loop_guaranteed_iter0_body, prop_name_written,
+    stmts_have_non_panic_call, DYNAMIC_PROP_WRITE_WILDCARD,
 };
 
 use super::alias::{
@@ -1414,13 +1415,28 @@ fn hoist_loop_slice_props(
     hoisted_ro_pairs
 }
 
-/// For proven read-only loop-invariant `(buf, off)` slice pairs with `>= 2` offset-added index
-/// reads `buf[off + idx]` (or `buf[idx + off]` / `buf[off]`) inside `loop_stmt`, hoists a
-/// zero-offset base view `hz = off === 0 ? buf : ArrayBuffer.isView(buf) ? buf.subarray(off) :
-/// buf.slice(off)` before the loop and rewrites those reads to `hz[idx]`.
+/// Minimum unconditional `buf[off + idx]` reads inside a call-free leaf loop before allocating
+/// a zero-offset `.subarray(off)` / `.slice(off)` view pays off over direct `buf[off + idx]`.
+const MIN_LEAF_UNCOND_ZERO_OFF_READS: usize = 4;
+
+/// Minimum `buf[off + idx]` reads inside a call-free nested inner loop before hoisting a single
+/// zero-offset view outside the enclosing loop pays off.
+const MIN_INNER_LOOP_ZERO_OFF_READS: usize = 2;
+
+/// For proven read-only loop-invariant `(buf, off)` slice pairs, hoists a zero-offset base view
+/// `hz = off === 0 ? buf : ArrayBuffer.isView(buf) ? buf.subarray(off) : buf.slice(off)` before
+/// `loop_stmt` and rewrites `buf[off + idx]` reads to `hz[idx]` ONLY when the view allocation is
+/// amortized over either:
+/// - `>= 2` offset-added reads inside a call-free nested inner loop, OR
+/// - `>= 4` unconditional offset-added reads inside a call-free leaf loop.
+///
+/// Short/branch-guarded leaf loops and call-bearing loops stay on direct `buf[off + idx]`,
+/// avoiding per-call `Uint8Array.subarray(off)` view allocations on short sub-slices.
 fn hoist_zero_offset_slice_bases(
     loop_stmt: &mut Stmt,
     assigned_in_loop: &HashSet<String>,
+    has_nested_loop: bool,
+    has_calls: bool,
     pairs: &[(String, String)],
     cx: &mut HoistPropsCx<'_>,
     pre_hoisted_stmts: &mut Vec<Stmt>,
@@ -1428,14 +1444,86 @@ fn hoist_zero_offset_slice_bases(
     if pairs.is_empty() || cx.local_names.contains("ArrayBuffer") {
         return;
     }
+    // A leaf loop that makes calls cannot amortize a `.subarray(off)` / `.slice(off)` allocation.
+    if !has_nested_loop && has_calls {
+        return;
+    }
 
     struct ZeroOffScan<'a> {
         buf: &'a str,
         off: &'a str,
-        reads: usize,
+        unconditional_reads: usize,
+        inner_call_free_reads: usize,
         has_write: bool,
+        branch_depth: usize,
+        nested_depth: usize,
+        in_call_free_inner_loop: bool,
+    }
+    impl ZeroOffScan<'_> {
+        fn scan_loop_body(&mut self, lp_cond: Option<&Expr>, lp_body: &[Stmt]) {
+            if let Some(c) = lp_cond {
+                self.visit_expr(c);
+            }
+            for s in lp_body {
+                self.visit_stmt(s);
+            }
+        }
     }
     impl Visit for ZeroOffScan<'_> {
+        fn visit_stmt(&mut self, stmt: &Stmt) {
+            match stmt {
+                Stmt::FunctionDecl { .. } => {}
+                Stmt::If(c, then_b, else_b) => {
+                    self.visit_expr(c);
+                    self.branch_depth += 1;
+                    self.visit_stmts(then_b);
+                    if let Some(eb) = else_b {
+                        self.visit_stmts(eb);
+                    }
+                    self.branch_depth -= 1;
+                }
+                Stmt::Switch(disc, cases) => {
+                    self.visit_expr(disc);
+                    self.branch_depth += 1;
+                    for case in cases {
+                        for t in case.tests() {
+                            self.visit_expr(t);
+                        }
+                        self.visit_stmts(case.body());
+                    }
+                    self.branch_depth -= 1;
+                }
+                Stmt::While(c, body) => {
+                    let prev_cf = self.in_call_free_inner_loop;
+                    let this_cf = !expr_has_non_panic_call(c) && !stmts_have_non_panic_call(body);
+                    self.nested_depth += 1;
+                    self.in_call_free_inner_loop = if self.nested_depth == 1 {
+                        this_cf
+                    } else {
+                        prev_cf && this_cf
+                    };
+                    self.visit_expr(c);
+                    self.visit_stmts(body);
+                    self.nested_depth -= 1;
+                    self.in_call_free_inner_loop = prev_cf;
+                }
+                Stmt::LoopForever(body) => {
+                    let prev_cf = self.in_call_free_inner_loop;
+                    let this_cf = !stmts_have_non_panic_call(body);
+                    self.nested_depth += 1;
+                    self.in_call_free_inner_loop = if self.nested_depth == 1 {
+                        this_cf
+                    } else {
+                        prev_cf && this_cf
+                    };
+                    self.visit_stmts(body);
+                    self.nested_depth -= 1;
+                    self.in_call_free_inner_loop = prev_cf;
+                }
+                _ => jsast::walk_stmt(self, stmt),
+            }
+        }
+
         fn visit_assign_target(&mut self, target: &AssignTarget) {
             if let AssignTarget::Index(obj, key) = target {
                 if matches!(obj.as_ref(), Expr::Ident(id) if id == self.buf) {
@@ -1449,20 +1537,45 @@ fn hoist_zero_offset_slice_bases(
         }
 
         fn visit_expr(&mut self, expr: &Expr) {
-            if let Expr::Index(obj, key) = expr {
-                if matches!(obj.as_ref(), Expr::Ident(id) if id == self.buf) {
-                    let matches_off = match key.as_ref() {
-                        Expr::Ident(id) => id == self.off,
-                        Expr::Binary(BinOp::Add, l, r) => {
-                            matches!(l.as_ref(), Expr::Ident(id) if id == self.off)
-                                || matches!(r.as_ref(), Expr::Ident(id) if id == self.off)
+            match expr {
+                Expr::Arrow(..) => return,
+                Expr::Cond(c, t, e) => {
+                    self.visit_expr(c);
+                    self.branch_depth += 1;
+                    self.visit_expr(t);
+                    self.visit_expr(e);
+                    self.branch_depth -= 1;
+                    return;
+                }
+                Expr::Binary(BinOp::And | BinOp::Or, l, r) => {
+                    self.visit_expr(l);
+                    self.branch_depth += 1;
+                    self.visit_expr(r);
+                    self.branch_depth -= 1;
+                    return;
+                }
+                Expr::Index(obj, key) => {
+                    if matches!(obj.as_ref(), Expr::Ident(id) if id == self.buf) {
+                        let matches_off = match key.as_ref() {
+                            Expr::Ident(id) => id == self.off,
+                            Expr::Binary(BinOp::Add, l, r) => {
+                                matches!(l.as_ref(), Expr::Ident(id) if id == self.off)
+                                    || matches!(r.as_ref(), Expr::Ident(id) if id == self.off)
+                            }
+                            _ => false,
+                        };
+                        if matches_off {
+                            if self.nested_depth > 0 {
+                                if self.in_call_free_inner_loop {
+                                    self.inner_call_free_reads += 1;
+                                }
+                            } else if self.branch_depth == 0 {
+                                self.unconditional_reads += 1;
+                            }
                         }
-                        _ => false,
-                    };
-                    if matches_off {
-                        self.reads += 1;
                     }
                 }
+                _ => {}
             }
             jsast::walk_expr(self, expr);
         }
@@ -1474,7 +1587,17 @@ fn hoist_zero_offset_slice_bases(
         hz: &'a str,
     }
     impl VisitMut for ZeroOffRewrite<'_> {
+        fn visit_stmt_mut(&mut self, stmt: &mut Stmt) {
+            if matches!(stmt, Stmt::FunctionDecl { .. }) {
+                return;
+            }
+            jsast::walk_stmt_mut(self, stmt);
+        }
+
         fn visit_expr_mut(&mut self, expr: &mut Expr) {
+            if matches!(expr, Expr::Arrow(..)) {
+                return;
+            }
             jsast::walk_expr_mut(self, expr);
             let Expr::Index(obj, key) = expr else {
                 return;
@@ -1509,11 +1632,26 @@ fn hoist_zero_offset_slice_bases(
         let mut scan = ZeroOffScan {
             buf,
             off,
-            reads: 0,
+            unconditional_reads: 0,
+            inner_call_free_reads: 0,
             has_write: false,
+            branch_depth: 0,
+            nested_depth: 0,
+            in_call_free_inner_loop: false,
         };
-        scan.visit_stmt(loop_stmt);
-        if scan.has_write || scan.reads < 2 {
+        if let Some(lp) = loop_stmt.as_loop() {
+            scan.scan_loop_body(lp.cond, lp.body);
+        } else {
+            scan.visit_stmt(loop_stmt);
+        }
+        if scan.has_write {
+            continue;
+        }
+        let profitable = scan.inner_call_free_reads >= MIN_INNER_LOOP_ZERO_OFF_READS
+            || (!has_nested_loop
+                && !has_calls
+                && scan.unconditional_reads >= MIN_LEAF_UNCOND_ZERO_OFF_READS);
+        if !profitable {
             continue;
         }
         let hz = alloc_fresh_local(cx.local_names, cx.extra_decls, "$hz_");
@@ -1629,6 +1767,8 @@ pub(super) fn hoist_loop_props(
         hoist_zero_offset_slice_bases(
             &mut stmts[i],
             &initial_scan.analysis.assigned_in_loop,
+            initial_scan.flags.has_nested_loop(),
+            initial_scan.analysis.has_non_panic || initial_scan.analysis.has_mutating_call,
             &flat_pairs,
             cx,
             &mut pre_hoisted_stmts,
@@ -1689,6 +1829,8 @@ pub(super) fn hoist_loop_props(
                 hoist_zero_offset_slice_bases(
                     &mut stmts[i],
                     &initial_scan.analysis.assigned_in_loop,
+                    true,
+                    initial_scan.analysis.has_non_panic || initial_scan.analysis.has_mutating_call,
                     &outer_ro_pairs,
                     cx,
                     &mut pre_hoisted_stmts,
@@ -1790,6 +1932,8 @@ pub(super) fn hoist_loop_props(
         hoist_zero_offset_slice_bases(
             &mut stmts[i],
             &scanned.analysis.assigned_in_loop,
+            scanned.flags.has_nested_loop(),
+            scanned.analysis.has_non_panic || scanned.analysis.has_mutating_call,
             &hoisted_ro_pairs,
             cx,
             &mut pre_hoisted_stmts,
@@ -3326,6 +3470,239 @@ mod fused_scan_tests {
         assert!(
             !js.contains("$hv_2"),
             "written columns f3/f4 must never be hoisted as invariant scalars:\n{js}"
+        );
+    }
+
+    #[test]
+    fn zero_offset_slice_base_skips_short_or_call_loops_and_hoists_nested_or_dense_inner_loops() {
+        let run_hoist = |stmts: &mut Vec<Stmt>| -> String {
+            let mut local_names: HashSet<String> = ["buf", "off", "i", "j", "n", "m", "acc", "b"]
+                .into_iter()
+                .map(str::to_owned)
+                .collect();
+            let mut extra_decls: Vec<(String, Option<Expr>)> = Vec::new();
+            let flat_pairs = vec![("buf".to_owned(), "off".to_owned())];
+            let slice_facts = super::super::ImmutableSliceFacts {
+                descriptors: HashSet::new(),
+                readonly_descriptors: HashSet::new(),
+                readonly_flat_pairs: flat_pairs,
+            };
+            let _ = super::super::hoist_loop_invariant_props_with_facts(
+                stmts,
+                &mut local_names,
+                &mut extra_decls,
+                &slice_facts,
+                None,
+            );
+            stmts
+                .iter()
+                .map(jsast::stmt_to_string)
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+
+        let idx_read = |delta: f64| {
+            let off_plus_i = jsast::binary(BinOp::Add, jsast::id("off"), jsast::id("i"));
+            let key = if delta == 0.0 {
+                off_plus_i
+            } else {
+                jsast::binary(BinOp::Add, off_plus_i, jsast::num(delta))
+            };
+            jsast::index(jsast::id("buf"), key)
+        };
+        let off_plus = |k: Expr| {
+            jsast::index(
+                jsast::id("buf"),
+                jsast::binary(BinOp::Add, jsast::id("off"), k),
+            )
+        };
+
+        // 1. Negative: short leaf byte scanner (only 2 unconditional reads) must NOT allocate `.subarray(off)`.
+        let mut short_leaf = vec![jsast::while_(
+            jsast::binary(BinOp::Lt, jsast::id("i"), jsast::id("n")),
+            vec![
+                jsast::assign_stmt(AssignTarget::ident("b"), idx_read(0.0)),
+                jsast::assign_stmt(
+                    AssignTarget::ident("acc"),
+                    jsast::binary(
+                        BinOp::Add,
+                        jsast::id("acc"),
+                        off_plus(jsast::binary(BinOp::Add, jsast::id("i"), jsast::num(1.0))),
+                    ),
+                ),
+                jsast::assign_stmt(
+                    AssignTarget::ident("i"),
+                    jsast::binary(BinOp::Add, jsast::id("i"), jsast::num(1.0)),
+                ),
+            ],
+        )];
+        let short_js = run_hoist(&mut short_leaf);
+        assert!(
+            !short_js.contains("subarray") && !short_js.contains("$hz_"),
+            "short 2-read leaf loop must keep direct buf[off + i] without subarray allocation:\n{short_js}"
+        );
+
+        // 2. Negative: 1 unconditional read + 3 branch-guarded lookahead reads (HTML/link scanner) must NOT allocate `.subarray(off)`.
+        let mut guarded_scanner = vec![jsast::while_(
+            jsast::binary(BinOp::Lt, jsast::id("i"), jsast::id("n")),
+            vec![
+                jsast::assign_stmt(AssignTarget::ident("b"), off_plus(jsast::id("i"))),
+                jsast::if_(
+                    jsast::binary(BinOp::StrictEq, jsast::id("b"), jsast::num(60.0)),
+                    vec![jsast::assign_stmt(
+                        AssignTarget::ident("acc"),
+                        jsast::binary(
+                            BinOp::Add,
+                            off_plus(jsast::binary(BinOp::Add, jsast::id("i"), jsast::num(1.0))),
+                            jsast::binary(
+                                BinOp::Add,
+                                off_plus(jsast::binary(
+                                    BinOp::Add,
+                                    jsast::id("i"),
+                                    jsast::num(2.0),
+                                )),
+                                off_plus(jsast::binary(
+                                    BinOp::Add,
+                                    jsast::id("i"),
+                                    jsast::num(3.0),
+                                )),
+                            ),
+                        ),
+                    )],
+                ),
+                jsast::assign_stmt(
+                    AssignTarget::ident("i"),
+                    jsast::binary(BinOp::Add, jsast::id("i"), jsast::num(1.0)),
+                ),
+            ],
+        )];
+        let guarded_js = run_hoist(&mut guarded_scanner);
+        assert!(
+            !guarded_js.contains("subarray") && !guarded_js.contains("$hz_"),
+            "branch-guarded lookahead scanner must not allocate subarray:\n{guarded_js}"
+        );
+
+        // 3. Negative: leaf loop with a non-panic function call (even with 4 reads) must NOT allocate `.subarray(off)`.
+        let mut call_leaf = vec![jsast::while_(
+            jsast::binary(BinOp::Lt, jsast::id("i"), jsast::id("n")),
+            vec![
+                jsast::expr_stmt(jsast::call(
+                    jsast::id("helper"),
+                    vec![
+                        off_plus(jsast::id("i")),
+                        off_plus(jsast::binary(BinOp::Add, jsast::id("i"), jsast::num(1.0))),
+                        off_plus(jsast::binary(BinOp::Add, jsast::id("i"), jsast::num(2.0))),
+                        off_plus(jsast::binary(BinOp::Add, jsast::id("i"), jsast::num(3.0))),
+                    ],
+                )),
+                jsast::assign_stmt(
+                    AssignTarget::ident("i"),
+                    jsast::binary(BinOp::Add, jsast::id("i"), jsast::num(1.0)),
+                ),
+            ],
+        )];
+        let call_js = run_hoist(&mut call_leaf);
+        assert!(
+            !call_js.contains("subarray") && !call_js.contains("$hz_"),
+            "call-bearing leaf loop must not allocate subarray:\n{call_js}"
+        );
+
+        // 4. Positive: call-free dense leaf loop with 4 unconditional reads (4x unrolled byte load) DOES hoist `$hz_0`.
+        let mut dense_leaf = vec![jsast::while_(
+            jsast::binary(BinOp::Lt, jsast::id("i"), jsast::id("n")),
+            vec![
+                jsast::assign_stmt(
+                    AssignTarget::ident("acc"),
+                    jsast::binary(
+                        BinOp::Add,
+                        jsast::binary(
+                            BinOp::Add,
+                            off_plus(jsast::id("i")),
+                            off_plus(jsast::binary(BinOp::Add, jsast::id("i"), jsast::num(1.0))),
+                        ),
+                        jsast::binary(
+                            BinOp::Add,
+                            off_plus(jsast::binary(BinOp::Add, jsast::id("i"), jsast::num(2.0))),
+                            off_plus(jsast::binary(BinOp::Add, jsast::id("i"), jsast::num(3.0))),
+                        ),
+                    ),
+                ),
+                jsast::assign_stmt(
+                    AssignTarget::ident("i"),
+                    jsast::binary(BinOp::Add, jsast::id("i"), jsast::num(4.0)),
+                ),
+            ],
+        )];
+        let dense_js = run_hoist(&mut dense_leaf);
+        assert!(
+            dense_js.contains("$hz_0") && dense_js.contains("subarray"),
+            "dense 4-read call-free leaf loop must hoist zero-offset base:\n{dense_js}"
+        );
+
+        // 5. Positive: outer loop wrapping a call-free inner loop with >= 2 reads (fflate/diff match loop) hoists `$hz_0` ONCE before the outer loop.
+        let mut nested = vec![jsast::while_(
+            jsast::binary(BinOp::Lt, jsast::id("i"), jsast::id("n")),
+            vec![
+                jsast::while_(
+                    jsast::binary(BinOp::Lt, jsast::id("j"), jsast::id("m")),
+                    vec![
+                        jsast::assign_stmt(
+                            AssignTarget::ident("acc"),
+                            jsast::binary(
+                                BinOp::Add,
+                                off_plus(jsast::id("i")),
+                                off_plus(jsast::id("j")),
+                            ),
+                        ),
+                        jsast::assign_stmt(
+                            AssignTarget::ident("j"),
+                            jsast::binary(BinOp::Add, jsast::id("j"), jsast::num(1.0)),
+                        ),
+                    ],
+                ),
+                jsast::assign_stmt(
+                    AssignTarget::ident("i"),
+                    jsast::binary(BinOp::Add, jsast::id("i"), jsast::num(1.0)),
+                ),
+            ],
+        )];
+        let nested_js = run_hoist(&mut nested);
+        assert!(
+            nested_js.contains("$hz_0") && nested_js.starts_with("$hz_0 = "),
+            "nested call-free inner loop must hoist zero-offset base once before outer loop:\n{nested_js}"
+        );
+
+        // 6. Negative: nested loop that writes to `buf[...]` must NEVER hoist `$hz_`.
+        let mut written_nested = vec![jsast::while_(
+            jsast::binary(BinOp::Lt, jsast::id("i"), jsast::id("n")),
+            vec![
+                jsast::while_(
+                    jsast::binary(BinOp::Lt, jsast::id("j"), jsast::id("m")),
+                    vec![
+                        jsast::assign_stmt(
+                            AssignTarget::index(jsast::id("buf"), jsast::id("j")),
+                            jsast::binary(
+                                BinOp::Add,
+                                off_plus(jsast::id("i")),
+                                off_plus(jsast::id("j")),
+                            ),
+                        ),
+                        jsast::assign_stmt(
+                            AssignTarget::ident("j"),
+                            jsast::binary(BinOp::Add, jsast::id("j"), jsast::num(1.0)),
+                        ),
+                    ],
+                ),
+                jsast::assign_stmt(
+                    AssignTarget::ident("i"),
+                    jsast::binary(BinOp::Add, jsast::id("i"), jsast::num(1.0)),
+                ),
+            ],
+        )];
+        let written_js = run_hoist(&mut written_nested);
+        assert!(
+            !written_js.contains("$hz_"),
+            "written buffer must never hoist zero-offset base:\n{written_js}"
         );
     }
 }

@@ -2672,11 +2672,13 @@ mod tests {
         let js_unboxed = lower_with(true);
         let js_boxed = lower_with(false);
         assert!(
-            js_boxed.contains("$b: ["),
+            js_boxed.contains("$b: [") || js_boxed.contains("= [{"),
             "baseline Box<Quad> should allocate slot wrapper:\n{js_boxed}"
         );
         assert!(
-            !js_unboxed.contains("$b: [") && !js_unboxed.contains("box_quad_drop_glue"),
+            !js_unboxed.contains("$b: [")
+                && !js_unboxed.contains("[{")
+                && !js_unboxed.contains("box_quad_drop_glue"),
             "unboxed Box<Quad> must eliminate slot wrappers and elide Box drop glue:\n{js_unboxed}"
         );
 

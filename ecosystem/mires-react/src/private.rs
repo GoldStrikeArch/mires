@@ -338,6 +338,13 @@ pub fn props_assign(target: &mires::JsObject, source: impl Into<mires::JsValue>)
     }
 }
 
+/// Merges all own enumerable properties of a known non-null [`mires::JsObject`] onto `target`
+/// (`Object.assign(target, source)`) without a redundant `null`/`undefined` guard.
+#[inline(always)]
+pub fn props_assign_obj(target: &mires::JsObject, source: mires::JsObject) {
+    let _ = js_object_assign(target.as_value(), source.as_value());
+}
+
 /// Converts a [`Callback<T>`] into a JavaScript function value for `extern_components!` props.
 #[inline(always)]
 #[must_use]

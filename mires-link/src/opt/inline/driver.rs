@@ -19,7 +19,8 @@ use crate::ptr_key::InternsKey;
 use super::super::cfg::Cfg;
 use super::cost::{CostModel, CostPolicy};
 use super::eligibility::{
-    count_direct_sites, has_param_carrier_mismatch, trivial_pure_leaf, virtualizable,
+    callee_is_closure, callee_is_inline_leaf, count_direct_sites, has_param_carrier_mismatch,
+    trivial_pure_leaf, virtualizable,
 };
 use super::remap::{
     DenseScratch, InternsDelta, InternsPool, InternsView, MetaRef, Metadata,
@@ -30,9 +31,11 @@ use super::scratch::{CheckedOutUniverse, UniverseScratchPool};
 use super::sites::{in_same_scc, SiteCollector};
 use super::worker::CallerWorker;
 use super::{
-    caller_probe_budget, InlineConfig, InlineDecline, InlineStats, Site, SHARED_CALLEE_FOOTPRINT,
-    SPEED_EXEMPT_GROWTH_CAP, SPEED_HOT_LOOP_CALLER_CAP, SPEED_LOOP_ACYCLIC_HELPER_FOOTPRINT,
-    SPEED_LOOP_CALLEE_FOOTPRINT, SPEED_RECURSIVE_LOOP_CALLER_CAP,
+    caller_probe_budget, InlineConfig, InlineDecline, InlineStats, Site,
+    IMPORTED_PREINLINE_LEAF_MAX_BYTES, IMPORTED_PREINLINE_MAX_BYTES_SIZE,
+    IMPORTED_PREINLINE_MAX_BYTES_SPEED, SHARED_CALLEE_FOOTPRINT, SPEED_EXEMPT_GROWTH_CAP,
+    SPEED_HOT_LOOP_CALLER_CAP, SPEED_LOOP_ACYCLIC_HELPER_FOOTPRINT, SPEED_LOOP_CALLEE_FOOTPRINT,
+    SPEED_RECURSIVE_LOOP_CALLER_CAP,
 };
 
 /// Stack size for DAG worker threads (8 MiB, matching `crate::par` and typical main-thread limits
@@ -308,6 +311,7 @@ pub(super) struct InlinedBatch<'m> {
     pub(super) sites_applied: u32,
     pub(super) cross_object: u32,
     pub(super) used_pool_interns: bool,
+    pub(super) ticket: Option<super::cost::BudgetTicket>,
 }
 
 /// Read-only interns lookup strategy shared by [`SiteCollector`] across sequential pool runs and
@@ -1202,6 +1206,7 @@ impl<'a, 'm> InlineCx<'a, 'm> {
             let dag = crate::profile::time("inline.build_dag", || {
                 self.build_inline_dag(funcs, metadata)
             });
+            self.expand_eligible_for_imported_preinline(&dag, funcs, metadata);
             self.run_inline_dag(&dag, funcs, metadata, workers.max(1));
             // Soundness fixup for the rare case where a deferred >2 KB shared callee shrank below
             // the qualifying footprint and was omitted from the dependency DAG.
@@ -1242,6 +1247,91 @@ impl<'a, 'm> InlineCx<'a, 'm> {
         }
         self.stats.hit_program_budget |= self.cost.growth >= self.cost.budget as i64;
         (self.stats, shared_interns)
+    }
+
+    /// In filtered mode (`active_eligible = Some(own_set)`, e.g. ThinLTO Stage 2 partitions),
+    /// expands `active_eligible` to also pre-inline tiny leaf/closure/`#[inline]` callees into
+    /// compact imported dependencies (`<= 1,536 B` in `SpeedFirst`, `<= 1,024 B` in `SizeFirst`)
+    /// bottom-up before their owned callers size or inline them (e.g. `RangeBounds::contains`
+    /// folding `impl_64_le`, `slice::iter::find` folding its predicate closure, or
+    /// `slice::binary_search_by` folding `partition_point`'s closure).
+    fn expand_eligible_for_imported_preinline(
+        &mut self,
+        dag: &InlineDag<'m>,
+        funcs: &BTreeMap<JsName, Result<VerifiedFunc<PreAbi>, Decline>>,
+        metadata: &BTreeMap<JsName, Metadata<'m>>,
+    ) {
+        let Some(eligible) = self.active_eligible.as_mut() else {
+            return;
+        };
+        if eligible.is_empty() || dag.sccs.is_empty() {
+            return;
+        }
+        // Mark every SCC transitively depended on by at least one originally-eligible caller.
+        let mut needed_scc = vec![false; dag.sccs.len()];
+        let mut work: Vec<usize> = Vec::new();
+        for (scc_idx, members) in dag.sccs.iter().enumerate() {
+            if members
+                .iter()
+                .any(|&node_i| eligible.contains(&dag.nodes[node_i]))
+            {
+                needed_scc[scc_idx] = true;
+                work.push(scc_idx);
+            }
+        }
+        while let Some(scc_idx) = work.pop() {
+            for &dep_scc in &dag.scc_deps[scc_idx] {
+                if !needed_scc[dep_scc] {
+                    needed_scc[dep_scc] = true;
+                    work.push(dep_scc);
+                }
+            }
+        }
+
+        let max_caller_bytes = if self.cost.is_speed() {
+            IMPORTED_PREINLINE_MAX_BYTES_SPEED
+        } else {
+            IMPORTED_PREINLINE_MAX_BYTES_SIZE
+        };
+        let mut preinlined = vec![false; dag.nodes.len()];
+        // Walk Tarjan condensation SCCs bottom-up (`0..dag.sccs.len()`, callees before callers).
+        for (scc_idx, members) in dag.sccs.iter().enumerate() {
+            if !needed_scc[scc_idx] || members.len() > 1 {
+                continue;
+            }
+            let node_i = members[0];
+            let caller = &dag.nodes[node_i];
+            if eligible.contains(caller)
+                || self.recursive.contains(caller)
+                || dag.hard_edges[node_i].is_empty()
+            {
+                continue;
+            }
+            let caller_bytes = self.sizes.get(caller).copied().unwrap_or(u64::MAX);
+            if caller_bytes > max_caller_bytes {
+                continue;
+            }
+            let has_compact_callee = dag.hard_edges[node_i].iter().any(|&callee_i| {
+                if preinlined[callee_i] {
+                    return true;
+                }
+                let callee = &dag.nodes[callee_i];
+                let callee_bytes = self.sizes.get(callee).copied().unwrap_or(u64::MAX);
+                if callee_bytes > IMPORTED_PREINLINE_LEAF_MAX_BYTES {
+                    return false;
+                }
+                let (Some(Ok(cf)), Some(cm)) = (funcs.get(callee), metadata.get(callee)) else {
+                    return false;
+                };
+                callee_is_inline_leaf(cf)
+                    || cf.sig.abi.inline.wants_inline()
+                    || callee_is_closure(cf, &self.pool.interns_of(cm).types)
+            });
+            if has_compact_callee {
+                preinlined[node_i] = true;
+                eligible.insert(caller.clone());
+            }
+        }
     }
 
     /// Executes the condensation DAG, choosing bounded topological wave commits under tight

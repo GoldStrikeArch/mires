@@ -2958,3 +2958,590 @@ fn refcell_same_block_raw_to_ref_view_and_fmt_placeholder_isolation() {
         "fake user-crate Placeholder enum MUST fail closed and propagate ZstKey::Unit to Inner"
     );
 }
+
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "positive and fail-closed regression test for 2-step direct-ref and scalar Placeholder erasures"
+)]
+fn fmt_placeholder_direct_ref_and_scalar_erasure_does_not_poison_boxed_defs() {
+    use mires_jir_ssa::repr::{FuncBuilder, OpKind, Proj, RCallee, RTerm, Root};
+    use mires_object::index_vec::IndexVec;
+    use mires_object::jir::origin::{CallerLocation, OriginId};
+    use mires_object::jir::semantic::{
+        AbiSignature, CallSemantic, CastKind, ConstTree, DirectItemRef, ItemId, Signature,
+    };
+    use mires_object::jir::types::{
+        AdtKind, EnumBoundaryKind, EnumMeta, EnumTagLayout, FieldDescriptor, FieldKey, IntWidth,
+        JsFacts, JsShape, LayoutFacts, NominalAbi, PinnedBoundary, PointerForm, SigAbi,
+        SigDescriptor, StructMeta, TypeDescriptor, TypeKind, VariantDescriptor,
+    };
+    use std::num::NonZeroU64;
+
+    const CORE_CRATE: u64 = 1;
+    const USER_CRATE: u64 = 2;
+
+    let mut interns = Interns::new();
+    let s_frag = interns.intern_str("Fragment");
+    let s_node = interns.intern_str("NodeData");
+    let s_f_frag = interns.intern_str("frag");
+    let s_f_off = interns.intern_str("offset");
+    let s_ok = interns.intern_str("Ok");
+    let s_err = interns.intern_str("Err");
+    let s_placeholder = interns.intern_str("Placeholder");
+    let s_count = interns.intern_str("Count");
+    let s_value = interns.intern_str("value");
+    let s_formatter = interns.intern_str("formatter");
+    let s_fmt_fn = interns.intern_str("ref_frag_display_fmt");
+    let s_sink_fn = interns.intern_str("observe_field_ref");
+
+    let nz1 = NonZeroU64::new(1).expect("align");
+    let nz4 = NonZeroU64::new(4).expect("align");
+    let ptr_layout = LayoutFacts::sized(4, nz4);
+    let ptr_js = |id: TypeId, form: PointerForm| JsFacts {
+        shape: JsShape::Pointer(form),
+        ..JsFacts::plain(id)
+    };
+
+    let t_unit = TypeId(1);
+    let t_usize = TypeId(2);
+    let t_frag = TypeId(3);
+    let t_ref_frag = TypeId(4);
+    let t_ref_ref_frag = TypeId(5);
+    let t_raw_ref_frag = TypeId(6);
+    let t_ref_usize = TypeId(7);
+    let t_raw_usize = TypeId(8);
+    let t_raw_unit = TypeId(9);
+    let t_node = TypeId(10);
+    let t_ref_node = TypeId(11);
+    let t_core_result = TypeId(12);
+    let t_fn_ptr = TypeId(13);
+    let t_fndef_fmt = TypeId(14);
+    let t_core_arg_type = TypeId(15);
+    let t_user_arg_type = TypeId(16);
+
+    let frag_def = DefinitionId {
+        crate_id: USER_CRATE,
+        local_hash: 10,
+    };
+    let node_def = DefinitionId {
+        crate_id: USER_CRATE,
+        local_hash: 11,
+    };
+
+    interns.intern_type(TypeDescriptor {
+        id: t_unit,
+        name: None,
+        kind: TypeKind::Tuple(Vec::new()),
+        layout: LayoutFacts::sized(0, nz1),
+        js: JsFacts::plain(t_unit),
+    });
+    interns.intern_type(TypeDescriptor {
+        id: t_usize,
+        name: None,
+        kind: TypeKind::Integer {
+            signed: false,
+            width: IntWidth::W32,
+        },
+        layout: ptr_layout,
+        js: JsFacts::plain(t_usize),
+    });
+    let mut frag_fields = IndexVec::new();
+    frag_fields.push(FieldDescriptor {
+        key: FieldKey::Name(s_f_off),
+        ty: t_usize,
+        offset: 0,
+    });
+    interns.intern_type(TypeDescriptor {
+        id: t_frag,
+        name: Some(s_frag),
+        kind: TypeKind::Adt {
+            def: frag_def,
+            args: vec![],
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
+            kind: AdtKind::Struct {
+                name: s_frag,
+                fields: frag_fields,
+                meta: StructMeta::default(),
+            },
+        },
+        layout: LayoutFacts::sized(4, nz4),
+        js: JsFacts {
+            is_indirect: true,
+            ..JsFacts::plain(t_frag)
+        },
+    });
+    interns.intern_type(TypeDescriptor {
+        id: t_ref_frag,
+        name: None,
+        kind: TypeKind::Reference {
+            pointee: t_frag,
+            mutable: false,
+        },
+        layout: ptr_layout,
+        js: ptr_js(t_ref_frag, PointerForm::Thin),
+    });
+    interns.intern_type(TypeDescriptor {
+        id: t_ref_ref_frag,
+        name: None,
+        kind: TypeKind::Reference {
+            pointee: t_ref_frag,
+            mutable: false,
+        },
+        layout: ptr_layout,
+        js: ptr_js(t_ref_ref_frag, PointerForm::Slot),
+    });
+    interns.intern_type(TypeDescriptor {
+        id: t_raw_ref_frag,
+        name: None,
+        kind: TypeKind::RawPointer {
+            pointee: t_ref_frag,
+            mutable: false,
+        },
+        layout: ptr_layout,
+        js: ptr_js(t_raw_ref_frag, PointerForm::Slot),
+    });
+    interns.intern_type(TypeDescriptor {
+        id: t_ref_usize,
+        name: None,
+        kind: TypeKind::Reference {
+            pointee: t_usize,
+            mutable: false,
+        },
+        layout: ptr_layout,
+        js: ptr_js(t_ref_usize, PointerForm::Slot),
+    });
+    interns.intern_type(TypeDescriptor {
+        id: t_raw_usize,
+        name: None,
+        kind: TypeKind::RawPointer {
+            pointee: t_usize,
+            mutable: false,
+        },
+        layout: ptr_layout,
+        js: ptr_js(t_raw_usize, PointerForm::Slot),
+    });
+    interns.intern_type(TypeDescriptor {
+        id: t_raw_unit,
+        name: None,
+        kind: TypeKind::RawPointer {
+            pointee: t_unit,
+            mutable: false,
+        },
+        layout: ptr_layout,
+        js: ptr_js(t_raw_unit, PointerForm::Thin),
+    });
+    let mut node_fields = IndexVec::new();
+    node_fields.push(FieldDescriptor {
+        key: FieldKey::Name(s_f_frag),
+        ty: t_ref_frag,
+        offset: 0,
+    });
+    node_fields.push(FieldDescriptor {
+        key: FieldKey::Name(s_f_off),
+        ty: t_usize,
+        offset: 4,
+    });
+    interns.intern_type(TypeDescriptor {
+        id: t_node,
+        name: Some(s_node),
+        kind: TypeKind::Adt {
+            def: node_def,
+            args: vec![],
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
+            kind: AdtKind::Struct {
+                name: s_node,
+                fields: node_fields,
+                meta: StructMeta::default(),
+            },
+        },
+        layout: LayoutFacts::sized(8, nz4),
+        js: JsFacts {
+            is_indirect: true,
+            ..JsFacts::plain(t_node)
+        },
+    });
+    interns.intern_type(TypeDescriptor {
+        id: t_ref_node,
+        name: None,
+        kind: TypeKind::Reference {
+            pointee: t_node,
+            mutable: false,
+        },
+        layout: ptr_layout,
+        js: ptr_js(t_ref_node, PointerForm::Thin),
+    });
+    interns.intern_type(TypeDescriptor {
+        id: t_core_result,
+        name: None,
+        kind: TypeKind::Adt {
+            def: DefinitionId {
+                crate_id: CORE_CRATE,
+                local_hash: 99,
+            },
+            args: vec![t_unit, t_unit],
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
+            kind: AdtKind::Enum {
+                variants: IndexVec::from(vec![
+                    VariantDescriptor {
+                        name: s_ok,
+                        logical_discr: 0,
+                        fields: IndexVec::new(),
+                    },
+                    VariantDescriptor {
+                        name: s_err,
+                        logical_discr: 1,
+                        fields: IndexVec::new(),
+                    },
+                ]),
+                tag_layout: EnumTagLayout::Direct(IntWidth::W8),
+                result_ok_variant: Some(mires_object::jir::types::VariantIdx(0)),
+                tag_key: None,
+                meta: EnumMeta {
+                    structural_eq: false,
+                    boundary_kind: EnumBoundaryKind::Result,
+                },
+            },
+        },
+        layout: LayoutFacts::sized(1, nz1),
+        js: JsFacts::plain(t_core_result),
+    });
+    let sig_id = interns.intern_sig(SigDescriptor {
+        inputs: vec![t_raw_unit],
+        output: t_core_result,
+        abi: SigAbi::Rust,
+        track_caller: false,
+        unwind: false,
+    });
+    interns.intern_type(TypeDescriptor {
+        id: t_fn_ptr,
+        name: None,
+        kind: TypeKind::FnPtr { sig: sig_id },
+        layout: ptr_layout,
+        js: JsFacts::plain(t_fn_ptr),
+    });
+    interns.intern_type(TypeDescriptor {
+        id: t_fndef_fmt,
+        name: None,
+        kind: TypeKind::FnDef {
+            def: DefinitionId {
+                crate_id: USER_CRATE,
+                local_hash: 50,
+            },
+            sig: sig_id,
+            instance: Some(DirectItemRef {
+                item: ItemId {
+                    definition: DefinitionId {
+                        crate_id: USER_CRATE,
+                        local_hash: 50,
+                    },
+                    instantiation: 0,
+                },
+                link_name: s_fmt_fn,
+            }),
+        },
+        layout: LayoutFacts::sized(0, nz1),
+        js: JsFacts::plain(t_fndef_fmt),
+    });
+    let mk_placeholder_enum = |id: TypeId, crate_id: u64| {
+        let mut ph_fields = IndexVec::new();
+        ph_fields.push(FieldDescriptor {
+            key: FieldKey::Name(s_value),
+            ty: t_raw_unit,
+            offset: 0,
+        });
+        ph_fields.push(FieldDescriptor {
+            key: FieldKey::Name(s_formatter),
+            ty: t_fn_ptr,
+            offset: 4,
+        });
+        let mut count_fields = IndexVec::new();
+        count_fields.push(FieldDescriptor {
+            key: FieldKey::Index(0),
+            ty: t_usize,
+            offset: 0,
+        });
+        let mut variants = IndexVec::new();
+        variants.push(VariantDescriptor {
+            name: s_placeholder,
+            logical_discr: 0,
+            fields: ph_fields,
+        });
+        variants.push(VariantDescriptor {
+            name: s_count,
+            logical_discr: 1,
+            fields: count_fields,
+        });
+        TypeDescriptor {
+            id,
+            name: None,
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id,
+                    local_hash: 88,
+                },
+                args: vec![],
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Enum {
+                    variants,
+                    tag_layout: EnumTagLayout::Direct(IntWidth::W8),
+                    result_ok_variant: None,
+                    tag_key: None,
+                    meta: EnumMeta::default(),
+                },
+            },
+            layout: LayoutFacts::sized(8, nz4),
+            js: JsFacts::plain(id),
+        }
+    };
+    interns.intern_type(mk_placeholder_enum(t_core_arg_type, CORE_CRATE));
+    interns.intern_type(mk_placeholder_enum(t_user_arg_type, USER_CRATE));
+
+    #[derive(Clone, Copy)]
+    enum Mode {
+        CorePlaceholderCast,
+        CorePlaceholderRawView,
+        FakeUserPlaceholder,
+        EscapingDirectErasure,
+    }
+
+    let run = |mode: Mode| -> (BoxScanAcc, super::FinalizedBoxes) {
+        let o0 = OriginId(0);
+        let ret_ty = match mode {
+            Mode::EscapingDirectErasure => t_raw_unit,
+            Mode::FakeUserPlaceholder => t_user_arg_type,
+            Mode::CorePlaceholderCast | Mode::CorePlaceholderRawView => t_core_arg_type,
+        };
+        let mut fb = FuncBuilder::new(
+            ItemId {
+                definition: DefinitionId {
+                    crate_id: USER_CRATE,
+                    local_hash: 201,
+                },
+                instantiation: 0,
+            },
+            Signature {
+                arguments: vec![t_ref_node, t_ref_ref_frag, t_ref_usize],
+                result: ret_ty,
+                abi: AbiSignature {
+                    parameters: 3,
+                    ..AbiSignature::default()
+                },
+            },
+        );
+        let e = FuncBuilder::ENTRY;
+        let p_node = fb.param(t_ref_node, o0);
+        let p_rr_frag = fb.param(t_ref_ref_frag, o0);
+        let p_r_usize = fb.param(t_ref_usize, o0);
+
+        // Borrow `&node.frag` and `&node.offset` and pass to an unknown callee so `node_def`
+        // appears in `field_slot_containers[PtrOther]` and `field_slot_containers[Int]`.
+        let b_frag = fb.op(
+            e,
+            OpKind::BorrowView {
+                root: Root::Value(p_node),
+                path: vec![
+                    Proj::Deref,
+                    Proj::Field {
+                        field: 0,
+                        ty: t_ref_frag,
+                    },
+                ],
+                mutable: false,
+            },
+            t_ref_ref_frag,
+            o0,
+        );
+        let b_off = fb.op(
+            e,
+            OpKind::BorrowView {
+                root: Root::Value(p_node),
+                path: vec![
+                    Proj::Deref,
+                    Proj::Field {
+                        field: 1,
+                        ty: t_usize,
+                    },
+                ],
+                mutable: false,
+            },
+            t_ref_usize,
+            o0,
+        );
+        fb.effect(
+            e,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: ItemId {
+                        definition: DefinitionId {
+                            crate_id: USER_CRATE,
+                            local_hash: 202,
+                        },
+                        instantiation: 0,
+                    },
+                    link_name: s_sink_fn,
+                },
+                args: vec![b_frag, b_off],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Ordinary,
+            },
+            o0,
+        );
+
+        // 2-step `NonNull::from_ref(&self).cast::<()>()` on `&&Fragment` and `&usize`.
+        let raw_ref_frag = match mode {
+            Mode::CorePlaceholderRawView => fb.op(
+                e,
+                OpKind::RawView {
+                    root: Root::Value(p_rr_frag),
+                    path: vec![Proj::Deref],
+                    mutable: false,
+                },
+                t_raw_ref_frag,
+                o0,
+            ),
+            Mode::CorePlaceholderCast | Mode::FakeUserPlaceholder | Mode::EscapingDirectErasure => {
+                fb.op(
+                    e,
+                    OpKind::Cast {
+                        kind: CastKind::PointerCoercion,
+                        v: p_rr_frag,
+                        from: t_ref_ref_frag,
+                        to: t_raw_ref_frag,
+                    },
+                    t_raw_ref_frag,
+                    o0,
+                )
+            }
+        };
+        let erased_frag = fb.op(
+            e,
+            OpKind::Cast {
+                kind: CastKind::PtrToPtr,
+                v: raw_ref_frag,
+                from: t_raw_ref_frag,
+                to: t_raw_unit,
+            },
+            t_raw_unit,
+            o0,
+        );
+        let raw_usize = fb.op(
+            e,
+            OpKind::Cast {
+                kind: CastKind::PointerCoercion,
+                v: p_r_usize,
+                from: t_ref_usize,
+                to: t_raw_usize,
+            },
+            t_raw_usize,
+            o0,
+        );
+        let erased_usize = fb.op(
+            e,
+            OpKind::Cast {
+                kind: CastKind::PtrToPtr,
+                v: raw_usize,
+                from: t_raw_usize,
+                to: t_raw_unit,
+            },
+            t_raw_unit,
+            o0,
+        );
+
+        match mode {
+            Mode::EscapingDirectErasure => {
+                fb.terminate(e, RTerm::Return(Some(erased_frag)));
+            }
+            Mode::CorePlaceholderCast
+            | Mode::CorePlaceholderRawView
+            | Mode::FakeUserPlaceholder => {
+                let ph_ty = if matches!(mode, Mode::FakeUserPlaceholder) {
+                    t_user_arg_type
+                } else {
+                    t_core_arg_type
+                };
+                let fn_def = fb.op(e, OpKind::Const(ConstTree::Unit), t_fndef_fmt, o0);
+                let fn_ptr = fb.op(
+                    e,
+                    OpKind::Cast {
+                        kind: CastKind::PointerCoercion,
+                        v: fn_def,
+                        from: t_fndef_fmt,
+                        to: t_fn_ptr,
+                    },
+                    t_fn_ptr,
+                    o0,
+                );
+                let _ph_usize = fb.op(
+                    e,
+                    OpKind::Aggregate {
+                        ty: ph_ty,
+                        variant: 0,
+                        active_field: None,
+                        fields: vec![erased_usize, fn_ptr],
+                    },
+                    ph_ty,
+                    o0,
+                );
+                let ph_frag = fb.op(
+                    e,
+                    OpKind::Aggregate {
+                        ty: ph_ty,
+                        variant: 0,
+                        active_field: None,
+                        fields: vec![erased_frag, fn_ptr],
+                    },
+                    ph_ty,
+                    o0,
+                );
+                fb.terminate(e, RTerm::Return(Some(ph_frag)));
+            }
+        }
+
+        let func = fb.finish();
+        let mut acc = BoxScanAcc::default();
+        // Simulate an unrelated `*const ()` observation elsewhere in the crate.
+        acc.observed_zst_ptrs.insert(ZstKey::Unit);
+        scan_func_for_boxes(&func, &interns.types, &interns, false, &mut acc);
+        let plan = acc.clone().finalize(BoxFinalizeCtx {
+            typed_heap_enabled: true,
+            raw_alloc_reach: RawAllocReach::None,
+            byte_views: ByteViewPlan::proxy_free_elide_scalar(),
+            has_fallback_fn: false,
+        });
+        (acc, plan)
+    };
+
+    for (label, mode) in [
+        ("PointerCoercion", Mode::CorePlaceholderCast),
+        ("RawView(&raw const *x)", Mode::CorePlaceholderRawView),
+    ] {
+        let (acc, plan) = run(mode);
+        assert!(
+            acc.ref_to_raw_slot_ptrs.is_empty() && acc.slot_to_zst_edges.is_empty(),
+            "{label} core Placeholder direct-ref/scalar erasure must NOT record slot raw-ptr/ZST edges: ref_to_raw={:?}, zst_edges={:?}",
+            acc.ref_to_raw_slot_ptrs,
+            acc.slot_to_zst_edges
+        );
+        assert!(
+            !plan.boxed_defs.contains(&node_def) && !plan.boxed_defs.contains(&frag_def),
+            "{label} core Placeholder direct-ref/scalar erasure must NOT box NodeData or Fragment"
+        );
+    }
+
+    let (_fake_acc, fake_plan) = run(Mode::FakeUserPlaceholder);
+    assert!(
+        fake_plan.boxed_defs.contains(&node_def),
+        "fake user-crate Placeholder for &&Fragment MUST fail closed and box NodeData"
+    );
+
+    let (esc_acc, esc_plan) = run(Mode::EscapingDirectErasure);
+    assert!(
+        !esc_acc.slot_to_zst_edges.is_empty() && esc_plan.boxed_defs.contains(&node_def),
+        "escaping non-Placeholder 2-step &&Fragment -> *const () erasure MUST fail closed and box NodeData"
+    );
+}

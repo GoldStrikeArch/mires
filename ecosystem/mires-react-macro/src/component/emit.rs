@@ -502,12 +502,19 @@ fn emit_props_marker_impl(bctx: &PropsBuilderCtx<'_>) -> TokenStream {
         generics.builder_args_tokens(bctx.req_type_params().map(|_| quote! { #missing_ident }));
     let init_builder_ty = quote! { #builder_ident #init_builder_args };
     let mut init_builder_fields: Vec<TokenStream> = bctx
-        .slots
+        .params
         .iter()
-        .map(|slot| match slot {
-            ParamSlot::Required { field, .. } => quote! { #field: #missing_ident {} },
-            ParamSlot::Optional { field, .. } => {
+        .zip(&bctx.slots)
+        .map(|(p, slot)| match (p.is_rest(), slot) {
+            (false, ParamSlot::Required { field, .. }) => quote! { #field: #missing_ident {} },
+            (false, ParamSlot::Optional { field, .. }) => {
                 quote! { #field: ::core::option::Option::None }
+            }
+            (true, ParamSlot::Optional { field, .. }) => {
+                quote! { #field: ::mires_react::__private::RestProps::new() }
+            }
+            (true, ParamSlot::Required { .. }) => {
+                unreachable!("rest param is always an optional builder slot")
             }
         })
         .collect();
@@ -607,7 +614,7 @@ fn emit_props_marker_impl(bctx: &PropsBuilderCtx<'_>) -> TokenStream {
         #(#cfg_attrs)*
         impl #fn_ident {
             #[doc(hidden)]
-            #[inline]
+            #[inline(always)]
             #[allow(dead_code, reason = "called by rsx! macro expansion")]
             pub fn __mires_props_builder #decl_gen() -> #init_builder_ty #where_clause {
                 #builder_ident {

@@ -1093,8 +1093,16 @@ fn rest_props_internal_and_exported_components_expand_cleanly() {
         "declared `disabled` prop must not collide with button mixin `disabled`:\n{internal}"
     );
     assert!(
-        internal.contains("unwrap_or_else (:: mires_react :: __private :: RestProps :: new)"),
-        "{internal}"
+        internal.contains("rest : :: mires_react :: __private :: RestProps :: new ()"),
+        "rest builder field must initialize directly to RestProps::new() without Option wrapper:\n{internal}"
+    );
+    assert!(
+        !internal.contains("unwrap_or_else (:: mires_react :: __private :: RestProps :: new)"),
+        "rest build() must not branch on Option::unwrap_or_else:\n{internal}"
+    );
+    assert!(
+        internal.contains("props_assign_obj"),
+        "RestProps/JsObject spreads must use guard-free props_assign_obj:\n{internal}"
     );
     assert!(
         !internal.contains("register_component_with_ssr"),

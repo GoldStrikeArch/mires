@@ -425,6 +425,11 @@ impl JsCx<'_> {
         match info.storage {
             NativeVecStorage::Zst => unreachable!("filtered above"),
             NativeVecStorage::Utf16Str => {
+                let unit_str = self
+                    .try_cse_u16_from_char_code(None, *val_v, &val, false)
+                    .unwrap_or_else(|| {
+                        jsast::method_call(jsast::id("String"), "fromCharCode", vec![val])
+                    });
                 let grow_body = vec![
                     jsast::if_(
                         jsast::binary(
@@ -438,7 +443,7 @@ impl JsCx<'_> {
                         jsast::CompoundOp::Add,
                         jsast::AssignTarget::member(v.clone(), "buf"),
                         jsast::method_call(
-                            jsast::method_call(jsast::id("String"), "fromCharCode", vec![val]),
+                            unit_str,
                             "repeat",
                             vec![jsast::binary(jsast::BinOp::Sub, nl.clone(), ol.clone())],
                         ),
@@ -4611,6 +4616,339 @@ impl JsCx<'_> {
         }
     }
 
+    /// Peels `Copy`/`Move`/`Cast::Subtype` on a `[u16; 1]` array argument to recover the single
+    /// `u16` SSA element when constructed by `Aggregate([v])` or `Repeat { v, .. }`.
+    fn single_u16_array_elem(&self, mut arr_v: ValueId) -> Option<ValueId> {
+        for _ in 0..8 {
+            let def = self.def_of(arr_v)?;
+            match &def.kind {
+                OpKind::Copy(src)
+                | OpKind::Move(src)
+                | OpKind::Cast {
+                    kind: mires_object::jir::semantic::CastKind::Subtype,
+                    v: src,
+                    ..
+                } => arr_v = *src,
+                OpKind::Aggregate {
+                    variant: 0, fields, ..
+                } if fields.len() == 1 => return Some(fields[0]),
+                OpKind::Repeat { v, .. } => return Some(*v),
+                _ => return None,
+            }
+        }
+        None
+    }
+
+    /// Canonicalizes a `u16` SSA value for dominating `String.fromCharCode` CSE, rejecting
+    /// constants and inlined `CellLoad`s (whose mutable cells could be overwritten between uses).
+    fn canonical_u16_cse_root(&self, mut v: ValueId) -> Option<ValueId> {
+        for _ in 0..8 {
+            let Some(def) = self.def_of(v) else {
+                break;
+            };
+            match &def.kind {
+                OpKind::Copy(src)
+                | OpKind::Move(src)
+                | OpKind::Cast {
+                    kind: mires_object::jir::semantic::CastKind::Subtype,
+                    v: src,
+                    ..
+                } => v = *src,
+                OpKind::Const(_) => return None,
+                OpKind::CellLoad(_) if self.is_inline(v) => return None,
+                _ => break,
+            }
+        }
+        Some(v)
+    }
+
+    /// Extracts `(canonical_u16_root, is_unconditional_producer)` if `cand` is a `Utf16Str` op
+    /// that computes `String.fromCharCode(u16)`.
+    fn u16_from_char_code_site(&self, cand: &Op) -> Option<(ValueId, bool)> {
+        let OpKind::Call {
+            semantic: mires_object::jir::semantic::CallSemantic::Standard(std_op),
+            args,
+            ..
+        } = &cand.kind
+        else {
+            return None;
+        };
+        match *std_op {
+            StandardOperation::NativeVecPush => {
+                let [vec_ref, val_v] = args.as_slice() else {
+                    return None;
+                };
+                if self.utf16_chains.typed_array_u16_values.contains(vec_ref) {
+                    return None;
+                }
+                let vec_ty = value::pointee_of(self.table, self.ty_of(*vec_ref).ok()?)?;
+                if !crate::analysis::utf16_str::is_u16_vec_ty(self.table, vec_ty) {
+                    return None;
+                }
+                Some((self.canonical_u16_cse_root(*val_v)?, true))
+            }
+            StandardOperation::NativeVecFromArray => {
+                let [arr_v] = args.as_slice() else {
+                    return None;
+                };
+                if cand
+                    .result
+                    .is_some_and(|r| self.utf16_chains.typed_array_u16_values.contains(&r))
+                {
+                    return None;
+                }
+                let arr_ty = self.ty_of(*arr_v).ok()?;
+                let Some(TypeKind::Array { element, length: 1 }) =
+                    self.table.get(self.table.peeled(arr_ty)).map(|d| &d.kind)
+                else {
+                    return None;
+                };
+                if !crate::analysis::utf16_str::is_u16_ty(self.table, *element) {
+                    return None;
+                }
+                let u16_v = self.single_u16_array_elem(*arr_v)?;
+                Some((self.canonical_u16_cse_root(u16_v)?, true))
+            }
+            StandardOperation::VecResize => {
+                let [vec_ref, _, val_v] = args.as_slice() else {
+                    return None;
+                };
+                if self.utf16_chains.typed_array_u16_values.contains(vec_ref) {
+                    return None;
+                }
+                let vec_ty = value::pointee_of(self.table, self.ty_of(*vec_ref).ok()?)?;
+                if !crate::analysis::utf16_str::is_u16_vec_ty(self.table, vec_ty) {
+                    return None;
+                }
+                // `VecResize` only evaluates `String.fromCharCode` inside `if (nl > ol)`.
+                Some((self.canonical_u16_cse_root(*val_v)?, false))
+            }
+            _ => None,
+        }
+    }
+
+    /// Resolves `(block, op_index)` for `op` (handling inlined ops whose `cur_op_loc` points at
+    /// their consumer or `None` at a terminator).
+    fn locate_op_for_cse(&self, op: Option<&Op>) -> Option<(mires_jir_ssa::repr::RBlockId, u32)> {
+        if let Some(res) = op.and_then(|o| o.result) {
+            if let Some((bb, oi)) = self.state.cur_op_loc {
+                if self.func.blocks[bb]
+                    .all_ops()
+                    .nth(oi as usize)
+                    .is_some_and(|cand| cand.result == Some(res))
+                {
+                    return Some((bb, oi));
+                }
+            }
+            for (bb, block) in self.func.blocks.iter_enumerated() {
+                for (oi, cand) in block.all_ops().enumerate() {
+                    if cand.result == Some(res) {
+                        return Some((bb, oi as u32));
+                    }
+                }
+            }
+            return None;
+        }
+        self.state.cur_op_loc
+    }
+
+    /// Effective execution `(oi, is_invoke)` within `bb` for an op that is guaranteed to execute
+    /// unconditionally when `bb` runs (walking single-use inlined chains through eager ops).
+    fn unconditional_exec_loc_in_block(
+        &self,
+        bb: mires_jir_ssa::repr::RBlockId,
+        oi: u32,
+    ) -> Option<(u32, bool)> {
+        let block = &self.func.blocks[bb];
+        let mut cur_oi = oi as usize;
+        let op = block.all_ops().nth(cur_oi)?;
+        let Some(mut cur_val) = op.result else {
+            return Some((oi, block.is_invoke_op(cur_oi)));
+        };
+        if !self.is_inline(cur_val) {
+            return Some((oi, block.is_invoke_op(cur_oi)));
+        }
+        for _ in 0..16 {
+            let mut op_consumer: Option<(usize, &Op)> = None;
+            let mut op_use_count = 0usize;
+            for (ci, cand) in block.all_ops().enumerate() {
+                let mut hits = 0usize;
+                cand.kind.for_each_use(|u| {
+                    if u == cur_val {
+                        hits += 1;
+                    }
+                });
+                if hits > 0 {
+                    op_use_count += hits;
+                    op_consumer = Some((ci, cand));
+                }
+            }
+            let mut term_use_count = 0usize;
+            block.term.for_each_use(|u| {
+                if u == cur_val {
+                    term_use_count += 1;
+                }
+            });
+            if op_use_count + term_use_count != 1 {
+                return None;
+            }
+            if term_use_count == 1 {
+                let term_eager = match &block.term {
+                    mires_jir_ssa::repr::RTerm::Return(Some(v))
+                    | mires_jir_ssa::repr::RTerm::Throw(Some(v))
+                    | mires_jir_ssa::repr::RTerm::Switch { scrut: v, .. } => *v == cur_val,
+                    mires_jir_ssa::repr::RTerm::Goto(t) => t.args.contains(&cur_val),
+                    _ => false,
+                };
+                return term_eager.then_some((block.all_ops().count() as u32, false));
+            }
+            let (ci, cand) = op_consumer?;
+            if ci <= cur_oi {
+                return None;
+            }
+            let eager = matches!(
+                &cand.kind,
+                OpKind::Copy(_)
+                    | OpKind::Move(_)
+                    | OpKind::Cast { .. }
+                    | OpKind::Aggregate { .. }
+                    | OpKind::Repeat { .. }
+                    | OpKind::CellStore { .. }
+                    | OpKind::StoreThrough { .. }
+                    | OpKind::SetField { .. }
+                    | OpKind::Unary { .. }
+                    | OpKind::Binary { .. }
+                    | OpKind::NativeMap(_)
+                    | OpKind::Call {
+                        semantic: mires_object::jir::semantic::CallSemantic::Ordinary
+                            | mires_object::jir::semantic::CallSemantic::Standard(_),
+                        ..
+                    }
+            );
+            if !eager {
+                return None;
+            }
+            cur_oi = ci;
+            match cand.result {
+                Some(next_v) if self.is_inline(next_v) => cur_val = next_v,
+                _ => return Some((ci as u32, block.is_invoke_op(ci))),
+            }
+        }
+        None
+    }
+
+    fn u16_cse_temp_name(&self, canon: ValueId) -> String {
+        let mut name = format!("$fc{}", canon.0);
+        while self.plan.names.values().any(|n| n == &name)
+            || self.plan.cell_names.values().any(|n| n == &name)
+        {
+            name.push('_');
+        }
+        name
+    }
+
+    /// Common-subexpression elimination for repeated `String.fromCharCode(u16)` on the same
+    /// canonical `u16` SSA value across a basic block or dominating CFG path in optimized
+    /// `Utf16Str` mode. Returns either `$fcN` (dominated reuse) or `($fcN = String.fromCharCode(v))`
+    /// (first dominating producer), requiring zero prelude statements so it works cleanly for both
+    /// inlined and non-inlined calls.
+    fn try_cse_u16_from_char_code(
+        &mut self,
+        op: Option<&Op>,
+        val_v: ValueId,
+        val_expr: &Expr,
+        can_produce: bool,
+    ) -> Option<Expr> {
+        if !self.opts.is_optimized() || !self.utf16_str_enabled() {
+            return None;
+        }
+        if super::super::ast_util::expr_has_side_effect(val_expr) {
+            return None;
+        }
+        let canon = self.canonical_u16_cse_root(val_v)?;
+        let (cur_bb, cur_oi) = self.locate_op_for_cse(op)?;
+        let (cur_eff_oi, cur_is_invoke) = self.unconditional_exec_loc_in_block(cur_bb, cur_oi)?;
+        let cfg = crate::opt::cfg::Cfg::of(self.func);
+        let dominates_site = |prod_bb: mires_jir_ssa::repr::RBlockId,
+                              prod_eff_oi: u32,
+                              prod_is_invoke: bool,
+                              use_bb: mires_jir_ssa::repr::RBlockId,
+                              use_eff_oi: u32|
+         -> bool {
+            if prod_bb == use_bb {
+                return prod_eff_oi < use_eff_oi;
+            }
+            if !prod_is_invoke {
+                return cfg.doms.dominates(prod_bb, use_bb);
+            }
+            matches!(
+                &self.func.blocks[prod_bb].term,
+                mires_jir_ssa::repr::RTerm::Invoke { normal, unwind, .. }
+                    if normal.block != unwind.block && cfg.doms.dominates(normal.block, use_bb)
+            )
+        };
+
+        let temp_name = self.u16_cse_temp_name(canon);
+
+        // 1. Check whether any strictly dominating unconditional producer already computed `$fcN`.
+        let mut walk_bb = Some(cur_bb);
+        while let Some(bb) = walk_bb {
+            for (oi_usize, cand) in self.func.blocks[bb].all_ops().enumerate() {
+                let oi = oi_usize as u32;
+                let Some((cand_canon, is_prod)) = self.u16_from_char_code_site(cand) else {
+                    continue;
+                };
+                if !is_prod || cand_canon != canon {
+                    continue;
+                }
+                let Some((prod_eff_oi, prod_is_invoke)) =
+                    self.unconditional_exec_loc_in_block(bb, oi)
+                else {
+                    continue;
+                };
+                if dominates_site(bb, prod_eff_oi, prod_is_invoke, cur_bb, cur_eff_oi) {
+                    self.ensure_temp_declared(&temp_name);
+                    return Some(jsast::id(temp_name));
+                }
+            }
+            walk_bb = cfg.doms.idom[bb];
+        }
+
+        // 2. Otherwise, if THIS op is an unconditional producer and dominates at least one later
+        //    `String.fromCharCode(canon)` consumer, assign `$fcN` inline.
+        if !can_produce {
+            return None;
+        }
+        let mut has_later_dominated_use = false;
+        'scan: for (bb_id, block) in self.func.blocks.iter_enumerated() {
+            if bb_id != cur_bb && !cfg.doms.dominates(cur_bb, bb_id) {
+                continue;
+            }
+            for (oi_usize, cand) in block.all_ops().enumerate() {
+                let oi = oi_usize as u32;
+                let Some((cand_canon, _)) = self.u16_from_char_code_site(cand) else {
+                    continue;
+                };
+                if cand_canon != canon {
+                    continue;
+                }
+                let Some((use_eff_oi, _)) = self.unconditional_exec_loc_in_block(bb_id, oi) else {
+                    continue;
+                };
+                if dominates_site(cur_bb, cur_eff_oi, cur_is_invoke, bb_id, use_eff_oi) {
+                    has_later_dominated_use = true;
+                    break 'scan;
+                }
+            }
+        }
+        if !has_later_dominated_use {
+            return None;
+        }
+        self.ensure_temp_declared(&temp_name);
+        let call = jsast::method_call(jsast::id("String"), "fromCharCode", vec![val_expr.clone()]);
+        Some(jsast::assign(jsast::AssignTarget::ident(temp_name), call))
+    }
+
     fn is_copy_of_array_val(&self, mut v: ValueId) -> bool {
         for _ in 0..8 {
             let Some(def) = self.def_of(v) else {
@@ -4701,7 +5039,7 @@ impl JsCx<'_> {
             | StandardOperation::NativeVecFromElemZeroed
             | StandardOperation::NativeVecFromArray
             | StandardOperation::NativeVecFromRawParts => {
-                self.lower_native_vec_construct(&info, operation, args)
+                self.lower_native_vec_construct(op, &info, operation, args)
             }
             StandardOperation::NativeVecCapacity
             | StandardOperation::NativeVecAsPtr
@@ -4732,6 +5070,7 @@ impl JsCx<'_> {
 
     fn lower_native_vec_construct(
         &mut self,
+        op: &Op,
         info: &NativeVecInfo,
         operation: StandardOperation,
         args: &[ValueId],
@@ -4747,7 +5086,9 @@ impl JsCx<'_> {
             StandardOperation::NativeVecFromElemZeroed => {
                 self.lower_native_vec_from_elem_zeroed(info, args)
             }
-            StandardOperation::NativeVecFromArray => self.lower_native_vec_from_array(info, args),
+            StandardOperation::NativeVecFromArray => {
+                self.lower_native_vec_from_array(op, info, args)
+            }
             StandardOperation::NativeVecFromRawParts => {
                 self.lower_native_vec_from_raw_parts(info, args)
             }
@@ -5557,6 +5898,7 @@ impl JsCx<'_> {
     )]
     fn lower_native_vec_from_array(
         &mut self,
+        op: &Op,
         info: &NativeVecInfo,
         args: &[ValueId],
     ) -> Res<Option<Lowered>> {
@@ -5659,7 +6001,26 @@ impl JsCx<'_> {
                                     _ => unreachable!("checked above"),
                                 })
                                 .collect();
-                            let s = jsast::method_call(jsast::id("String"), "fromCharCode", args);
+                            let s = if args.len() == 1 {
+                                self.single_u16_array_elem(*arr_v)
+                                    .and_then(|u16_v| {
+                                        self.try_cse_u16_from_char_code(
+                                            Some(op),
+                                            u16_v,
+                                            &args[0],
+                                            true,
+                                        )
+                                    })
+                                    .unwrap_or_else(|| {
+                                        jsast::method_call(
+                                            jsast::id("String"),
+                                            "fromCharCode",
+                                            args,
+                                        )
+                                    })
+                            } else {
+                                jsast::method_call(jsast::id("String"), "fromCharCode", args)
+                            };
                             return Ok(Some(finish_val(
                                 Vec::new(),
                                 jsast::object_of(vec![("buf", s), ("len", jsast::num(len as f64))]),
@@ -5686,11 +6047,23 @@ impl JsCx<'_> {
                     Err(arr_expr) if len <= 8 => {
                         let mut setup = Vec::new();
                         let s = if len == 1 {
-                            jsast::method_call(
-                                jsast::id("String"),
-                                "fromCharCode",
-                                vec![jsast::index(arr_expr, jsast::num(0))],
-                            )
+                            let elem_expr = jsast::index(arr_expr, jsast::num(0));
+                            self.single_u16_array_elem(*arr_v)
+                                .and_then(|u16_v| {
+                                    self.try_cse_u16_from_char_code(
+                                        Some(op),
+                                        u16_v,
+                                        &elem_expr,
+                                        true,
+                                    )
+                                })
+                                .unwrap_or_else(|| {
+                                    jsast::method_call(
+                                        jsast::id("String"),
+                                        "fromCharCode",
+                                        vec![elem_expr],
+                                    )
+                                })
                         } else {
                             let a = self.bind_atom(&mut setup, arr_expr).into_expr();
                             let args = (0..len)
@@ -6356,14 +6729,16 @@ impl JsCx<'_> {
                         jsast::AssignTarget::ident(pc_name.clone()),
                         val_expr,
                     ));
+                    let pc_expr = jsast::id(pc_name);
+                    let unit_str = self
+                        .try_cse_u16_from_char_code(Some(op), *val_v, &pc_expr, true)
+                        .unwrap_or_else(|| {
+                            jsast::method_call(jsast::id("String"), "fromCharCode", vec![pc_expr])
+                        });
                     setup.push(jsast::expr_stmt(jsast::compound_assign(
                         jsast::CompoundOp::Add,
                         jsast::AssignTarget::member(v.clone(), "buf"),
-                        jsast::method_call(
-                            jsast::id("String"),
-                            "fromCharCode",
-                            vec![jsast::id(pc_name)],
-                        ),
+                        unit_str,
                     )));
                     setup.push(jsast::assign_stmt(
                         jsast::AssignTarget::member(v.clone(), "len"),
@@ -6379,10 +6754,15 @@ impl JsCx<'_> {
                     ));
                     return Ok(Some(Lowered::Done(setup)));
                 }
+                let unit_str = self
+                    .try_cse_u16_from_char_code(Some(op), *val_v, &val_expr, true)
+                    .unwrap_or_else(|| {
+                        jsast::method_call(jsast::id("String"), "fromCharCode", vec![val_expr])
+                    });
                 setup.push(jsast::expr_stmt(jsast::compound_assign(
                     jsast::CompoundOp::Add,
                     jsast::AssignTarget::member(v.clone(), "buf"),
-                    jsast::method_call(jsast::id("String"), "fromCharCode", vec![val_expr]),
+                    unit_str,
                 )));
                 setup.push(jsast::assign_stmt(
                     jsast::AssignTarget::member(v.clone(), "len"),
@@ -6765,6 +7145,28 @@ impl JsCx<'_> {
         if matches!(info.storage, NativeVecStorage::Utf16Str) {
             let v_expr = self.expr_of(*v_v)?;
             return Ok(Some(Lowered::value(jsast::member(v_expr, "buf"))));
+        }
+        if self.utf16_str_enabled()
+            && matches!(
+                info.storage,
+                NativeVecStorage::TypedArray(TypedArrayKind::U16)
+            )
+            && crate::analysis::utf16_str::is_u16_ty(self.table, info.elem_ty)
+        {
+            let mut setup = Vec::new();
+            let v_expr = self.expr_of(*v_v)?;
+            let v = self.bind_temp_if_needed(v_expr, &mut setup);
+            return Ok(Some(Lowered::Value(
+                setup,
+                call_rt(
+                    ShimHelper::U16Key,
+                    vec![
+                        jsast::member(v.clone(), "buf"),
+                        jsast::num(0),
+                        jsast::member(v, "len"),
+                    ],
+                ),
+            )));
         }
         let mut setup = Vec::new();
         let v_expr = self.expr_of(*v_v)?;
@@ -15702,6 +16104,309 @@ assert.strictEqual(v7.buf.length, 1);
         assert!(
             cx.state.hoisted_consts.contains_key("$nv_ea_8"),
             "constant _nv_ea(8) must be hoisted into hoisted_consts"
+        );
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "builds multi-block Utf16Str function with NativeVecPush + NativeVecFromArray([unit]) to test dominating String.fromCharCode CSE and exact UTF-16 output in Node"
+    )]
+    fn utf16_str_from_char_code_cse_reuses_temp_across_dominated_blocks_and_matches_node() {
+        use crate::lower::WholeProgramPlans;
+        use mires_jir_ssa::repr::BlockTarget;
+        use mires_object::jir::origin::CallerLocation;
+        use mires_object::jir::semantic::CallSemantic;
+        use mires_object::jir::types::{
+            HeapAllocator, NominalAbi, StructBoundaryKind, StructCandidate, StructMeta,
+        };
+        use mires_object::jir::StrId;
+        let mut interns = Interns::default();
+        let sym_vec = interns.intern_str("Vec");
+        let sym_global = interns.intern_str("Global");
+        let sym_push = interns.intern_str("mires_vec_push");
+        let sym_from_arr = interns.intern_str("mires_vec_from_array");
+        let sized = |s: u64, a: u64| LayoutFacts::sized(s, std::num::NonZeroU64::new(a).unwrap());
+        let t_unit = TypeId(1);
+        let t_bool = TypeId(2);
+        let t_u16 = TypeId(3);
+        let t_global = TypeId(4);
+        let t_vec_u16 = TypeId(5);
+        let t_mut_vec_u16 = TypeId(6);
+        let t_arr1_u16 = TypeId(7);
+        interns.intern_type(TypeDescriptor {
+            id: t_unit,
+            name: None,
+            kind: TypeKind::Tuple(Vec::new()),
+            layout: sized(0, 1),
+            js: JsFacts::plain(t_unit),
+        });
+        interns.intern_type(TypeDescriptor {
+            id: t_bool,
+            name: None,
+            kind: TypeKind::Bool,
+            layout: sized(1, 1),
+            js: JsFacts::plain(t_bool),
+        });
+        interns.intern_type(TypeDescriptor {
+            id: t_u16,
+            name: None,
+            kind: TypeKind::Integer {
+                signed: false,
+                width: IntWidth::W16,
+            },
+            layout: sized(2, 2),
+            js: JsFacts::plain(t_u16),
+        });
+        interns.intern_type(TypeDescriptor {
+            id: t_global,
+            name: Some(sym_global),
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 2,
+                    local_hash: 4,
+                },
+                args: Vec::new(),
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: sym_global,
+                    fields: mires_object::index_vec::IndexVec::new(),
+                    meta: StructMeta::default(),
+                },
+            },
+            layout: sized(0, 1),
+            js: JsFacts::plain(t_global),
+        });
+        interns.intern_type(TypeDescriptor {
+            id: t_vec_u16,
+            name: Some(sym_vec),
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 2,
+                    local_hash: 5,
+                },
+                args: vec![t_u16, t_global],
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: sym_vec,
+                    fields: mires_object::index_vec::IndexVec::new(),
+                    meta: StructMeta {
+                        candidate: StructCandidate::Vec(HeapAllocator::Global),
+                        boundary_kind: StructBoundaryKind::Vec(HeapAllocator::Global),
+                        ..StructMeta::default()
+                    },
+                },
+            },
+            layout: sized(24, 8),
+            js: JsFacts {
+                is_indirect: true,
+                ..JsFacts::plain(t_vec_u16)
+            },
+        });
+        interns.intern_type(TypeDescriptor {
+            id: t_mut_vec_u16,
+            name: None,
+            kind: TypeKind::Reference {
+                mutable: true,
+                pointee: t_vec_u16,
+            },
+            layout: sized(8, 8),
+            js: JsFacts::plain(t_mut_vec_u16),
+        });
+        interns.intern_type(TypeDescriptor {
+            id: t_arr1_u16,
+            name: None,
+            kind: TypeKind::Array {
+                element: t_u16,
+                length: 1,
+            },
+            layout: sized(2, 2),
+            js: JsFacts::plain(t_arr1_u16),
+        });
+
+        let mk_std = |h: u64, sym: StrId, op: StandardOperation, args: Vec<ValueId>| OpKind::Call {
+            callee: RCallee::Direct {
+                item: ItemId {
+                    definition: DefinitionId {
+                        crate_id: 2,
+                        local_hash: h,
+                    },
+                    instantiation: 0,
+                },
+                link_name: sym,
+            },
+            args,
+            semantic: CallSemantic::Standard(op),
+            track_caller: CallerLocation::None,
+        };
+
+        let mut b = FuncBuilder::new(
+            ItemId {
+                definition: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 55,
+                },
+                instantiation: 0,
+            },
+            Signature {
+                arguments: vec![t_mut_vec_u16, t_u16, t_bool],
+                result: t_vec_u16,
+                abi: AbiSignature {
+                    parameters: 3,
+                    ..AbiSignature::default()
+                },
+            },
+        );
+        let e = FuncBuilder::ENTRY;
+        let b_then = b.block();
+        let b_else = b.block();
+        let v_ref = b.param(t_mut_vec_u16, OriginId(0));
+        let unit = b.param(t_u16, OriginId(0));
+        let cond = b.param(t_bool, OriginId(0));
+        // Entry block pushes `unit` onto `v_ref`, then branches; both dominated blocks construct
+        // `vec![unit]` via `NativeVecFromArray([unit])`.
+        b.effect(
+            e,
+            mk_std(
+                1,
+                sym_push,
+                StandardOperation::NativeVecPush,
+                vec![v_ref, unit],
+            ),
+            OriginId(0),
+        );
+        b.terminate(
+            e,
+            RTerm::Switch {
+                scrut: cond,
+                scrut_ty: t_bool,
+                cases: vec![mires_jir_ssa::repr::SwitchCase::bare(1, b_then)],
+                default: BlockTarget::bare(b_else),
+            },
+        );
+        let arr_then = b.op(
+            b_then,
+            OpKind::Aggregate {
+                ty: t_arr1_u16,
+                variant: 0,
+                active_field: None,
+                fields: vec![unit],
+            },
+            t_arr1_u16,
+            OriginId(0),
+        );
+        let v_then = b.op(
+            b_then,
+            mk_std(
+                2,
+                sym_from_arr,
+                StandardOperation::NativeVecFromArray,
+                vec![arr_then],
+            ),
+            t_vec_u16,
+            OriginId(0),
+        );
+        b.terminate(b_then, RTerm::Return(Some(v_then)));
+
+        let arr_else = b.op(
+            b_else,
+            OpKind::Aggregate {
+                ty: t_arr1_u16,
+                variant: 0,
+                active_field: None,
+                fields: vec![unit],
+            },
+            t_arr1_u16,
+            OriginId(0),
+        );
+        let v_else = b.op(
+            b_else,
+            mk_std(
+                3,
+                sym_from_arr,
+                StandardOperation::NativeVecFromArray,
+                vec![arr_else],
+            ),
+            t_vec_u16,
+            OriginId(0),
+        );
+        b.terminate(b_else, RTerm::Return(Some(v_else)));
+
+        let func = b.finish();
+        let body =
+            mires_object::jir::semantic::Body::Function(mires_object::jir::semantic::FnBody {
+                item: func.item,
+                locals: mires_object::index_vec::IndexVec::new(),
+                blocks: mires_object::index_vec::IndexVec::new(),
+                semantic: mires_object::jir::semantic::BodySemantic::Ordinary,
+                signature: func.sig.clone(),
+            });
+        let js_name = crate::item::JsName::new("cse_u16_fc".to_owned());
+        let summary = ItemSummary::synthetic_available(js_name.clone(), None);
+        let opts = Opts::default()
+            .with_optimizer(crate::opts::OptimizerConfig::on())
+            .with_profile(Some(crate::opts::Profile::ReleaseSpeed));
+        let items = crate::lower::js::host::ItemIndex::new();
+        let vtables = crate::lower::js::unsize::VtableIndex::new();
+        let mut heap = HeapPlan::default().with_native_vec(true);
+        heap.set_utf16_str_enabled(true);
+        let plans = WholeProgramPlans {
+            items: &items,
+            drop_glue: crate::lower::js::host::EMPTY_DROP_GLUE,
+            vtables: &vtables,
+            heap: &heap,
+            track_panic_unwind: false,
+            ..WholeProgramPlans::default()
+        };
+        let input = crate::lower::LowerInput {
+            name: &js_name,
+            summary: &summary,
+            body: crate::item::BodyRef::Decoded(&body),
+            origins: None,
+            interns: &interns,
+            table: &interns.types,
+            opts: &opts,
+            call_retargets: crate::lower::EMPTY_CALL_RETARGETS,
+            str_repr: crate::lower::StrWireRepr::Bytes,
+            origin_object: None,
+            plans: &plans,
+            ascii: None,
+        };
+        let verified = func
+            .into_verified::<crate::jir::repr::AnyStage>(input.table)
+            .expect("valid func");
+        let js = jsast::stmt_to_string(
+            &crate::lower::lower_func_probe(&input, &verified)
+                .expect("lower")
+                .decl,
+        );
+        assert_eq!(
+            js.matches("String.fromCharCode").count(),
+            1,
+            "entry push + two dominated vec![unit] branches must emit ONE String.fromCharCode:\n{js}"
+        );
+        let script = format!(
+            "{js}\n\
+             const v = {{ buf: 'x', len: 1 }};\n\
+             const r1 = cse_u16_fc(v, 0xD83D, true);\n\
+             const r2 = cse_u16_fc(v, 0xDE00, false);\n\
+             console.log(JSON.stringify([v.buf.charCodeAt(1), v.buf.charCodeAt(2), v.len, r1.buf.charCodeAt(0), r2.buf.charCodeAt(0)]));"
+        );
+        let node = std::process::Command::new("node")
+            .arg("-e")
+            .arg(&script)
+            .output()
+            .expect("node execution");
+        assert!(
+            node.status.success(),
+            "node failed: {}\njs:\n{js}",
+            String::from_utf8_lossy(&node.stderr)
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&node.stdout).trim(),
+            "[55357,56832,3,55357,56832]"
         );
     }
 }

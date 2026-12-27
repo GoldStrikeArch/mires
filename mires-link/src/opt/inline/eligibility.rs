@@ -2739,6 +2739,8 @@ pub(super) fn independent_host<'a>(
                             | "base64urlnative"
                             | "base64urlsupported"
                             | "boxval"
+                            | "boxref"
+                            | "boxmut"
                             | "vecarr"
                     ))
         }

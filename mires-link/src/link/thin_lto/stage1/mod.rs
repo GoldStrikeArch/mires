@@ -205,8 +205,8 @@ impl ImportThresholds {
         cleanup_general_max_bytes: 256,
         drop_glue_max_bytes: 768,
         deep_hop_small_max_bytes: 512,
-        max_imports_per_partition: 1_024,
-        max_deep_hop_imports_per_partition: 256,
+        max_imports_per_partition: 2_048,
+        max_deep_hop_imports_per_partition: 512,
     };
 
     const COMPACT: Self = Self {

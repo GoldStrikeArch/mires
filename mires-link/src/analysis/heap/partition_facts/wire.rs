@@ -22,6 +22,7 @@ use super::{
 };
 use crate::analysis::heap::addr_free::AddrFreeUnsizeDep;
 use crate::analysis::heap::boxes::FieldSlotKey;
+use crate::analysis::heap::containers::{DynDropFuncFacts, DynDropVtableFact, VtableDropDeps};
 use crate::analysis::heap::native_rc::RcFamilyEntry;
 use crate::analysis::heap::{NonAdtBoxKey, NonAdtElemKey, ZstKey};
 
@@ -1110,6 +1111,61 @@ impl PartitionHeapFacts {
                             )
                         })
                         .collect::<Vec<_>>(),
+                    (
+                        self.referenced_dyn_principals
+                            .iter()
+                            .map(|&d| pools.intern_def(d))
+                            .collect::<Vec<_>>(),
+                        self.dyn_drop_funcs
+                            .iter()
+                            .map(|(&idx, f)| {
+                                (
+                                    idx,
+                                    f.fail_closed_all,
+                                    f.disqualified
+                                        .iter()
+                                        .map(|&d| pools.intern_def(d))
+                                        .collect::<Vec<_>>(),
+                                    f.upcast_edges
+                                        .iter()
+                                        .map(|&(a, b)| (pools.intern_def(a), pools.intern_def(b)))
+                                        .collect::<Vec<_>>(),
+                                )
+                            })
+                            .collect::<Vec<_>>(),
+                        self.dyn_drop_vtables
+                            .iter()
+                            .map(|(&idx, vt)| {
+                                (
+                                    idx,
+                                    vt.trait_ref.map(|d| pools.intern_def(d)),
+                                    vt.opaque,
+                                    (
+                                        vt.drop_deps.always_needs_drop,
+                                        vt.drop_deps.needs_native_string,
+                                        vt.drop_deps.needs_unregistered_box,
+                                        vt.drop_deps.needs_non_fat_rc,
+                                        vt.drop_deps
+                                            .req_native_vecs
+                                            .iter()
+                                            .map(|&t| pools.intern_type(t))
+                                            .collect::<Vec<_>>(),
+                                        vt.drop_deps
+                                            .req_unobserved_native_rcs
+                                            .iter()
+                                            .map(|&t| pools.intern_type(t))
+                                            .collect::<Vec<_>>(),
+                                        vt.drop_deps
+                                            .req_noop_dyn_principals
+                                            .iter()
+                                            .map(|&d| pools.intern_def(d))
+                                            .collect::<Vec<_>>(),
+                                    ),
+                                    vt.super_vtables.clone(),
+                                )
+                            })
+                            .collect::<Vec<_>>(),
+                    ),
                 ),
             ),
         );
@@ -1313,6 +1369,9 @@ impl PartitionHeapFacts {
             item_rc_hooks,
             item_rc_call_edges,
             native_rc_audit,
+            referenced_dyn_principals,
+            dyn_drop_funcs,
+            dyn_drop_vtables,
         } = decode_native_rc_wire_extra(native_rc_extra_raw, items.len(), &resolver)?;
 
         Some(Self {
@@ -1348,6 +1407,9 @@ impl PartitionHeapFacts {
             item_rc_hooks,
             item_rc_call_edges,
             native_rc_audit,
+            referenced_dyn_principals,
+            dyn_drop_funcs,
+            dyn_drop_vtables,
         })
     }
 }
@@ -1376,6 +1438,10 @@ type WireNativeRcAuditRaw = Vec<(
     Vec<u32>,
     WireNativeRcPlanAuditRaw,
 )>;
+type WireDynDropDepsRaw = (bool, bool, bool, bool, Vec<u32>, Vec<u32>, Vec<u32>);
+type WireDynDropFuncsRaw = Vec<(u32, bool, Vec<u32>, Vec<(u32, u32)>)>;
+type WireDynDropVtablesRaw = Vec<(u32, Option<u32>, bool, WireDynDropDepsRaw, Vec<u32>)>;
+type WireDynDropExtra = (Vec<u32>, WireDynDropFuncsRaw, WireDynDropVtablesRaw);
 type WireNativeRcExtra = (
     Vec<(u32, u32)>,
     WireRcTableRaw,
@@ -1383,6 +1449,7 @@ type WireNativeRcExtra = (
     WireRcHooksRaw,
     WireRcCallEdgesRaw,
     WireNativeRcAuditRaw,
+    WireDynDropExtra,
 );
 
 struct DecodedNativeRcExtra {
@@ -1392,6 +1459,9 @@ struct DecodedNativeRcExtra {
     item_rc_hooks: BTreeMap<u32, PartRcHookItem>,
     item_rc_call_edges: BTreeMap<u32, Vec<PartRcCallEdge>>,
     native_rc_audit: BTreeMap<u32, PartNativeRcAudit>,
+    referenced_dyn_principals: Vec<DefinitionId>,
+    dyn_drop_funcs: BTreeMap<u32, DynDropFuncFacts>,
+    dyn_drop_vtables: BTreeMap<u32, DynDropVtableFact<u32>>,
 }
 
 fn decode_native_rc_wire_extra(
@@ -1406,6 +1476,7 @@ fn decode_native_rc_wire_extra(
         item_rc_hooks_raw,
         item_rc_call_edges_raw,
         native_rc_audit_raw,
+        (ref_dyn_raw, dyn_funcs_raw, dyn_vtables_raw),
     ) = raw;
     let drop_glues = try_map_vec(drop_glues_raw, |(ty_idx, name_idx)| {
         Some((resolver.ty(ty_idx)?, resolver.check_str(name_idx)?))
@@ -1529,6 +1600,70 @@ fn decode_native_rc_wire_extra(
             },
         );
     }
+    let referenced_dyn_principals = try_map_vec(ref_dyn_raw, |d| resolver.def(d))?;
+    let mut dyn_drop_funcs = BTreeMap::new();
+    for (idx, fail_closed_all, disq_raw, edges_raw) in dyn_funcs_raw {
+        if (idx as usize) >= item_count {
+            return None;
+        }
+        let disqualified = try_map_vec(disq_raw, |d| resolver.def(d))?;
+        let upcast_edges = try_map_vec(edges_raw, |(a, b)| {
+            Some((resolver.def(a)?, resolver.def(b)?))
+        })?;
+        dyn_drop_funcs.insert(
+            idx,
+            DynDropFuncFacts {
+                fail_closed_all,
+                disqualified,
+                upcast_edges,
+            },
+        );
+    }
+    let mut dyn_drop_vtables = BTreeMap::new();
+    for (
+        idx,
+        trait_ref_raw,
+        opaque,
+        (
+            always_needs_drop,
+            needs_native_string,
+            needs_unregistered_box,
+            needs_non_fat_rc,
+            req_vecs_raw,
+            req_rcs_raw,
+            req_dyns_raw,
+        ),
+        super_vtables_raw,
+    ) in dyn_vtables_raw
+    {
+        if (idx as usize) >= item_count || !resolver.check_strs(&super_vtables_raw) {
+            return None;
+        }
+        let trait_ref = match trait_ref_raw {
+            Some(d) => Some(resolver.def(d)?),
+            None => None,
+        };
+        let req_native_vecs = try_map_vec(req_vecs_raw, |t| resolver.ty(t))?;
+        let req_unobserved_native_rcs = try_map_vec(req_rcs_raw, |t| resolver.ty(t))?;
+        let req_noop_dyn_principals = try_map_vec(req_dyns_raw, |d| resolver.def(d))?;
+        dyn_drop_vtables.insert(
+            idx,
+            DynDropVtableFact {
+                trait_ref,
+                opaque,
+                drop_deps: VtableDropDeps {
+                    always_needs_drop,
+                    needs_native_string,
+                    needs_unregistered_box,
+                    needs_non_fat_rc,
+                    req_native_vecs,
+                    req_unobserved_native_rcs,
+                    req_noop_dyn_principals,
+                },
+                super_vtables: super_vtables_raw,
+            },
+        );
+    }
     Some(DecodedNativeRcExtra {
         drop_glues,
         rc_tables,
@@ -1536,6 +1671,9 @@ fn decode_native_rc_wire_extra(
         item_rc_hooks,
         item_rc_call_edges,
         native_rc_audit,
+        referenced_dyn_principals,
+        dyn_drop_funcs,
+        dyn_drop_vtables,
     })
 }
 

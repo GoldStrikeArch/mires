@@ -963,7 +963,7 @@ fn lower_host_arg_cse(
     cx: &mut JsCx<'_>,
     op: &Op,
     arg: ValueId,
-    seen_cse: &mut BTreeSet<ValueId>,
+    seen_cse: &mut BTreeSet<BstrOutKey>,
 ) -> Res<Expr> {
     let expr = cx.expr_of(arg)?;
     host_argument_with_cse(cx, op, arg, expr, seen_cse)
@@ -2117,23 +2117,223 @@ fn host_argument_for_ty(
     })
 }
 
-/// Walks `Copy`/`Move` hops to the canonical root SSA value.
+/// Canonical identity of an immutable `&str` expression eligible for dominating `bstr_out` CSE.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+enum BstrOutKey {
+    /// Non-inlined `&str` SSA value (never an inlined `CellLoad`).
+    StrVal(ValueId),
+    /// `NativeStrAsStr`/`StringAsStr` on a non-inlined immutable `&String` SSA value.
+    StrOfSharedStringRef(ValueId),
+    /// Immutable `&str` (or `String::as_str` on `&base.field`) projected from a non-inlined
+    /// immutable `&T` (`T: Freeze`) or by-value `T` SSA value.
+    SharedFieldStr {
+        base: ValueId,
+        field: u32,
+        via_string_as_str: bool,
+    },
+}
+
+/// Walks `Copy`/`Move`/`Cast::Subtype` hops to the canonical root SSA value.
 fn canonical_copy_move_root(cx: &JsCx<'_>, mut v: ValueId) -> ValueId {
     for _ in 0..8 {
         let Some(def) = cx.def_of(v) else {
             break;
         };
         match def.kind {
-            OpKind::Copy(src) | OpKind::Move(src) if src != v => v = src,
+            OpKind::Copy(src)
+            | OpKind::Move(src)
+            | OpKind::Cast {
+                kind: mires_object::jir::semantic::CastKind::Subtype,
+                v: src,
+                ..
+            } if src != v => v = src,
             _ => break,
         }
     }
     v
 }
 
-/// Computes a collision-free deterministic prelude temp name for caching `__rt.bstr_out(canon)`.
-fn bstr_out_cse_temp_name(cx: &JsCx<'_>, canon: ValueId) -> String {
-    let base = format!("$bo{}", canon.0);
+/// Whether `v` (already peeled via `canonical_copy_move_root`) is a bound, immutable SSA value
+/// (not an inlined op that could re-read a mutable cell or re-run a call on each use).
+fn is_bound_immutable_ssa_root(cx: &JsCx<'_>, v: ValueId) -> bool {
+    !cx.is_inline(v)
+}
+
+/// Whether `ty` is an immutable `&T` whose pointee `T` satisfies `Freeze` (no interior mutability).
+fn is_shared_freeze_ref(table: &TypeTable, ty: TypeId) -> bool {
+    matches!(
+        table.get(table.peeled(ty)).map(|d| &d.kind),
+        Some(TypeKind::Reference {
+            mutable: false,
+            pointee,
+        }) if table.is_freeze(*pointee)
+    )
+}
+
+/// Extracts a canonical `BstrOutKey` for a `&str` argument if its underlying UTF-8 bytes are
+/// guaranteed immutable across every dominated point in the CFG.
+fn canonical_bstr_out_key(cx: &JsCx<'_>, arg: ValueId) -> Option<BstrOutKey> {
+    let cur = canonical_copy_move_root(cx, arg);
+    let ty = cx.ty_of(cur).ok()?;
+    if !value::is_const_str_ptr(cx.table, ty) {
+        return None;
+    }
+    if let Some(def) = cx.def_of(cur) {
+        match &def.kind {
+            OpKind::Call {
+                semantic:
+                    CallSemantic::Standard(
+                        StandardOperation::NativeStrAsStr | StandardOperation::StringAsStr,
+                    ),
+                args,
+                ..
+            } if args.len() == 1 && cx.heap().native_string_enabled() && !cx.is_fat_str() => {
+                let str_ref = canonical_copy_move_root(cx, args[0]);
+                let ref_ty = cx.ty_of(str_ref).ok()?;
+                let is_shared_string_ref = matches!(
+                    cx.table.get(cx.table.peeled(ref_ty)).map(|d| &d.kind),
+                    Some(TypeKind::Reference {
+                        mutable: false,
+                        pointee,
+                    }) if is_rust_owned_string_ty(cx.table, *pointee)
+                );
+                if is_shared_string_ref {
+                    if let Some(ref_def) = cx.def_of(str_ref) {
+                        if let OpKind::BorrowView {
+                            root: mires_jir_ssa::repr::Root::Value(b),
+                            path,
+                            mutable: false,
+                        } = &ref_def.kind
+                        {
+                            let base = canonical_copy_move_root(cx, *b);
+                            if is_bound_immutable_ssa_root(cx, base) {
+                                let base_ty = cx.ty_of(base).ok()?;
+                                let field_opt = match path.as_slice() {
+                                    [mires_jir_ssa::repr::Proj::Field { field, .. }]
+                                        if !matches!(
+                                            cx.table.get(cx.table.peeled(base_ty)).map(|d| &d.kind),
+                                            Some(
+                                                TypeKind::Reference { .. }
+                                                    | TypeKind::RawPointer { .. }
+                                            )
+                                        ) =>
+                                    {
+                                        Some(*field)
+                                    }
+                                    [mires_jir_ssa::repr::Proj::Deref, mires_jir_ssa::repr::Proj::Field { field, .. }]
+                                        if is_shared_freeze_ref(cx.table, base_ty) =>
+                                    {
+                                        Some(*field)
+                                    }
+                                    _ => None,
+                                };
+                                if let Some(field) = field_opt {
+                                    return Some(BstrOutKey::SharedFieldStr {
+                                        base,
+                                        field,
+                                        via_string_as_str: true,
+                                    });
+                                }
+                            }
+                        }
+                    }
+                    if is_bound_immutable_ssa_root(cx, str_ref) {
+                        return Some(BstrOutKey::StrOfSharedStringRef(str_ref));
+                    }
+                }
+            }
+            OpKind::Field {
+                base,
+                variant: None,
+                field,
+            } => {
+                let b = canonical_copy_move_root(cx, *base);
+                if let Some(bdef) = cx.def_of(b) {
+                    if let OpKind::Deref(ptr) = bdef.kind {
+                        let ptr_root = canonical_copy_move_root(cx, ptr);
+                        if is_bound_immutable_ssa_root(cx, ptr_root)
+                            && cx
+                                .ty_of(ptr_root)
+                                .ok()
+                                .is_some_and(|t| is_shared_freeze_ref(cx.table, t))
+                        {
+                            return Some(BstrOutKey::SharedFieldStr {
+                                base: ptr_root,
+                                field: *field,
+                                via_string_as_str: false,
+                            });
+                        }
+                    }
+                }
+                if is_bound_immutable_ssa_root(cx, b)
+                    && cx.ty_of(b).ok().is_some_and(|t| {
+                        !matches!(
+                            cx.table.get(cx.table.peeled(t)).map(|d| &d.kind),
+                            Some(TypeKind::Reference { .. } | TypeKind::RawPointer { .. })
+                        )
+                    })
+                {
+                    return Some(BstrOutKey::SharedFieldStr {
+                        base: b,
+                        field: *field,
+                        via_string_as_str: false,
+                    });
+                }
+            }
+            OpKind::Deref(ptr) => {
+                let p = canonical_copy_move_root(cx, *ptr);
+                if let Some(pdef) = cx.def_of(p) {
+                    if let OpKind::BorrowView {
+                        root: mires_jir_ssa::repr::Root::Value(b),
+                        path,
+                        mutable: false,
+                    } = &pdef.kind
+                    {
+                        if let [mires_jir_ssa::repr::Proj::Deref, mires_jir_ssa::repr::Proj::Field { field, .. }] =
+                            path.as_slice()
+                        {
+                            let base = canonical_copy_move_root(cx, *b);
+                            if is_bound_immutable_ssa_root(cx, base)
+                                && cx
+                                    .ty_of(base)
+                                    .ok()
+                                    .is_some_and(|t| is_shared_freeze_ref(cx.table, t))
+                            {
+                                return Some(BstrOutKey::SharedFieldStr {
+                                    base,
+                                    field: *field,
+                                    via_string_as_str: false,
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    if !is_bound_immutable_ssa_root(cx, cur) {
+        return None;
+    }
+    Some(BstrOutKey::StrVal(cur))
+}
+
+/// Computes a collision-free deterministic prelude temp name for caching `__rt.bstr_out(key)`.
+fn bstr_out_cse_temp_name(cx: &JsCx<'_>, key: BstrOutKey) -> String {
+    let base = match key {
+        BstrOutKey::StrVal(v) => format!("$bo{}", v.0),
+        BstrOutKey::StrOfSharedStringRef(v) => format!("$bos{}", v.0),
+        BstrOutKey::SharedFieldStr {
+            base,
+            field,
+            via_string_as_str: false,
+        } => format!("$bof{}_{}", base.0, field),
+        BstrOutKey::SharedFieldStr {
+            base,
+            field,
+            via_string_as_str: true,
+        } => format!("$bofs{}_{}", base.0, field),
+    };
     let collides = |cand: &str| {
         cx.plan.globals.contains(cand)
             || cx.state.formal_param_names.contains(cand)
@@ -2153,9 +2353,155 @@ fn bstr_out_cse_temp_name(cx: &JsCx<'_>, canon: ValueId) -> String {
     }
 }
 
-/// Counts how many direct `&str` arguments of host call `cand_op` unconditionally decode `canon`
+/// Resolves the `(block, op_index)` of host call `op` even when `op` is inlined into another op
+/// or into a block terminator (where `cx.state.cur_op_loc` points at the consumer or `None`).
+fn locate_host_op(cx: &JsCx<'_>, op: &Op) -> Option<(mires_jir_ssa::repr::RBlockId, u32)> {
+    if let Some(res) = op.result {
+        if let Some((bb, oi)) = cx.state.cur_op_loc {
+            if cx.func.blocks[bb]
+                .all_ops()
+                .nth(oi as usize)
+                .is_some_and(|cand| cand.result == Some(res))
+            {
+                return Some((bb, oi));
+            }
+        }
+        for (bb, block) in cx.func.blocks.iter_enumerated() {
+            for (oi, cand) in block.all_ops().enumerate() {
+                if cand.result == Some(res) {
+                    return Some((bb, oi as u32));
+                }
+            }
+        }
+        return None;
+    }
+    cx.state.cur_op_loc
+}
+
+/// Effective execution `(oi, is_invoke)` within `bb` for a host op guaranteed to execute
+/// unconditionally when `bb` runs. For non-inlined ops returns `(oi, is_invoke)`; for inlined
+/// ops walks the single-use chain strictly within `bb` through eager non-short-circuiting ops or
+/// terminators (`Switch` scrutinee, `Return`, `Throw`, `Goto` args).
+fn bstr_out_unconditional_exec_loc(
+    cx: &JsCx<'_>,
+    bb: mires_jir_ssa::repr::RBlockId,
+    oi: u32,
+) -> Option<(u32, bool)> {
+    let block = &cx.func.blocks[bb];
+    let mut cur_oi = oi as usize;
+    let op = block.all_ops().nth(cur_oi)?;
+    let Some(mut cur_val) = op.result else {
+        return Some((oi, block.is_invoke_op(cur_oi)));
+    };
+    if !cx.is_inline(cur_val) {
+        return Some((oi, block.is_invoke_op(cur_oi)));
+    }
+    for _ in 0..16 {
+        let mut op_consumer: Option<(usize, &Op)> = None;
+        let mut op_use_count = 0usize;
+        for (ci, cand) in block.all_ops().enumerate() {
+            let mut hits = 0usize;
+            cand.kind.for_each_use(|u| {
+                if u == cur_val {
+                    hits += 1;
+                }
+            });
+            if hits > 0 {
+                op_use_count += hits;
+                op_consumer = Some((ci, cand));
+            }
+        }
+        let mut term_use_count = 0usize;
+        block.term.for_each_use(|u| {
+            if u == cur_val {
+                term_use_count += 1;
+            }
+        });
+        if op_use_count + term_use_count != 1 {
+            return None;
+        }
+        if term_use_count == 1 {
+            let term_eager = match &block.term {
+                mires_jir_ssa::repr::RTerm::Return(Some(v))
+                | mires_jir_ssa::repr::RTerm::Throw(Some(v))
+                | mires_jir_ssa::repr::RTerm::Switch { scrut: v, .. } => *v == cur_val,
+                mires_jir_ssa::repr::RTerm::Goto(t) => t.args.contains(&cur_val),
+                _ => false,
+            };
+            return term_eager.then_some((block.all_ops().count() as u32, false));
+        }
+        let (ci, cand) = op_consumer?;
+        if ci <= cur_oi {
+            return None;
+        }
+        let eager = match &cand.kind {
+            OpKind::Copy(_)
+            | OpKind::Move(_)
+            | OpKind::Cast { .. }
+            | OpKind::Aggregate { .. }
+            | OpKind::Repeat { .. }
+            | OpKind::CellStore { .. }
+            | OpKind::StoreThrough { .. }
+            | OpKind::SetField { .. }
+            | OpKind::Unary { .. }
+            | OpKind::Binary { .. }
+            | OpKind::NativeMap(_) => true,
+            OpKind::Call { semantic, .. } => match semantic {
+                CallSemantic::Ordinary
+                | CallSemantic::Standard(_)
+                | CallSemantic::GlobalAllocator
+                | CallSemantic::RawParts => true,
+                CallSemantic::Host(_) => matches!(
+                    family(cx, cand),
+                    Some(
+                        Family::Extern(_)
+                            | Family::Block(_)
+                            | Family::Host(
+                                HostIntrinsic::ObjLit
+                                    | HostIntrinsic::ArrLit
+                                    | HostIntrinsic::SlotGet
+                                    | HostIntrinsic::SlotSet
+                                    | HostIntrinsic::PropGet
+                                    | HostIntrinsic::PropSet
+                                    | HostIntrinsic::Erase
+                                    | HostIntrinsic::Read
+                                    | HostIntrinsic::Add
+                                    | HostIntrinsic::StrictEq
+                                    | HostIntrinsic::BadRead
+                                    | HostIntrinsic::Throw
+                                    | HostIntrinsic::Invoke
+                                    | HostIntrinsic::IsNull
+                                    | HostIntrinsic::IsUndefined
+                                    | HostIntrinsic::IsBoolean
+                                    | HostIntrinsic::IsNumber
+                                    | HostIntrinsic::IsBigInt
+                                    | HostIntrinsic::IsString
+                                    | HostIntrinsic::IsObject
+                                    | HostIntrinsic::IsFunction
+                                    | HostIntrinsic::IsError
+                                    | HostIntrinsic::IsInteger
+                                    | HostIntrinsic::Truthy
+                            )
+                    )
+                ),
+            },
+            _ => false,
+        };
+        if !eager {
+            return None;
+        }
+        cur_oi = ci;
+        match cand.result {
+            Some(next_v) if cx.is_inline(next_v) => cur_val = next_v,
+            _ => return Some((ci as u32, block.is_invoke_op(ci))),
+        }
+    }
+    None
+}
+
+/// Counts how many direct `&str` arguments of host call `cand_op` unconditionally decode `key`
 /// via `bstr_out`.
-fn op_unconditional_bstr_out_uses(cx: &JsCx<'_>, cand_op: &Op, canon: ValueId) -> usize {
+fn op_unconditional_bstr_out_uses(cx: &JsCx<'_>, cand_op: &Op, key: BstrOutKey) -> usize {
     let OpKind::Call { args, .. } = &cand_op.kind else {
         return 0;
     };
@@ -2163,10 +2509,15 @@ fn op_unconditional_bstr_out_uses(cx: &JsCx<'_>, cand_op: &Op, canon: ValueId) -
         return 0;
     };
     let check_arg = |arg: ValueId| -> bool {
-        cx.ty_of(arg)
-            .ok()
-            .is_some_and(|ty| value::is_const_str_ptr(cx.table, ty))
-            && canonical_copy_move_root(cx, arg) == canon
+        let carrier = cx
+            .func
+            .values
+            .get(arg)
+            .map(|v| v.carrier)
+            .unwrap_or(mires_jir_ssa::repr::Carrier::Baseline);
+        carrier != mires_jir_ssa::repr::Carrier::FmtKernel
+            && !is_known_ascii_str_arg(cx, arg)
+            && canonical_bstr_out_key(cx, arg) == Some(key)
     };
     match fam {
         Family::Extern(bytes) => {
@@ -2206,14 +2557,15 @@ fn bstr_out_producer_dominates(
     cfg: &crate::opt::cfg::Cfg,
     func: &mires_jir_ssa::repr::Func,
     prod_bb: mires_jir_ssa::repr::RBlockId,
-    prod_oi: u32,
+    prod_eff_oi: u32,
+    prod_is_invoke: bool,
     use_bb: mires_jir_ssa::repr::RBlockId,
-    use_oi: u32,
+    use_eff_oi: u32,
 ) -> bool {
     if prod_bb == use_bb {
-        return prod_oi < use_oi;
+        return prod_eff_oi < use_eff_oi;
     }
-    if !func.blocks[prod_bb].is_invoke_op(prod_oi as usize) {
+    if !prod_is_invoke {
         return cfg.doms.dominates(prod_bb, use_bb);
     }
     matches!(
@@ -2223,80 +2575,79 @@ fn bstr_out_producer_dominates(
     )
 }
 
-/// Common-subexpression elimination for repeated `__rt.bstr_out(v)` on the same canonical `&str`
-/// SSA value across a basic block or dominating CFG path in optimized `Bytes` mode.
+/// Common-subexpression elimination for repeated `__rt.bstr_out(v)` on the same canonical
+/// immutable `&str` key across a basic block or dominating CFG path in optimized `Bytes` mode.
 ///
-/// Soundness: every non-inlined dominating producer assigns the deterministic prelude temp `$boN`,
-/// and every strictly dominated use reads `$boN` (remaining safe under structured block duplication
-/// because every copy of the producer block still executes the assignment before its dominated
-/// uses, and safe under loops because `def_bb(canon)` dominates every producer so each loop
-/// iteration refreshes `$boN`).
+/// Soundness: every unconditionally executed dominating producer (including single-use inlined
+/// host calls such as `host::get` / `Reflect.has` feeding eager ops or `Switch` scrutinees)
+/// assigns the deterministic prelude temp `$bo*`, and every strictly dominated use reads `$bo*`
+/// (remaining safe under structured block duplication because every copy of the producer block
+/// still executes the assignment before its dominated uses, and safe under loops because the
+/// key's root dominates every producer so each loop iteration refreshes `$bo*`).
 fn try_cse_bstr_out(
     cx: &mut JsCx<'_>,
     op: &Op,
     arg: ValueId,
     value: &Expr,
-    seen_in_op: &mut BTreeSet<ValueId>,
+    seen_in_op: &mut BTreeSet<BstrOutKey>,
 ) -> Option<Expr> {
     if !cx.opts.is_optimized() || !cx.str_repr.is_bytes() {
         return None;
     }
-    let (cur_bb, cur_oi) = cx.state.cur_op_loc?;
-    if !matches!(value, Expr::Ident(_)) {
+    if super::ast_util::expr_has_side_effect(value) {
         return None;
     }
-    let canon = canonical_copy_move_root(cx, arg);
-    if cx.is_inline(canon) {
-        return None;
+    let key = canonical_bstr_out_key(cx, arg)?;
+    if let BstrOutKey::StrVal(canon) = key {
+        if is_known_ascii_str_arg(cx, canon) {
+            return None;
+        }
     }
-    if !cx
-        .ty_of(canon)
-        .ok()
-        .is_some_and(|ty| value::is_const_str_ptr(cx.table, ty))
-    {
-        return None;
-    }
-    if is_known_ascii_str_arg(cx, canon) {
-        return None;
-    }
-    let temp_name = bstr_out_cse_temp_name(cx, canon);
-    if seen_in_op.contains(&canon) {
+    let (cur_bb, cur_oi) = locate_host_op(cx, op)?;
+    let (cur_eff_oi, cur_is_invoke) = bstr_out_unconditional_exec_loc(cx, cur_bb, cur_oi)?;
+    let temp_name = bstr_out_cse_temp_name(cx, key);
+    if seen_in_op.contains(&key) {
         return Some(jsast::id(temp_name));
     }
 
     let cfg = crate::opt::cfg::Cfg::of(cx.func);
 
-    // 1. Check whether any strictly dominating non-inlined host op already computed `$boN`.
+    // 1. Check whether any strictly dominating unconditional host op already computed `$bo*`.
     let mut walk_bb = Some(cur_bb);
     while let Some(bb) = walk_bb {
         let block = &cx.func.blocks[bb];
         for (oi_usize, cand) in block.all_ops().enumerate() {
             let oi = oi_usize as u32;
-            if bb == cur_bb && oi >= cur_oi {
-                break;
-            }
-            if cand.result.is_some_and(|r| cx.is_inline(r)) {
+            if op_unconditional_bstr_out_uses(cx, cand, key) == 0 {
                 continue;
             }
-            if op_unconditional_bstr_out_uses(cx, cand, canon) > 0
-                && bstr_out_producer_dominates(&cfg, cx.func, bb, oi, cur_bb, cur_oi)
-            {
+            let Some((prod_eff_oi, prod_is_invoke)) = bstr_out_unconditional_exec_loc(cx, bb, oi)
+            else {
+                continue;
+            };
+            if bstr_out_producer_dominates(
+                &cfg,
+                cx.func,
+                bb,
+                prod_eff_oi,
+                prod_is_invoke,
+                cur_bb,
+                cur_eff_oi,
+            ) {
                 if !cx.state.temps.contains(&temp_name) {
                     cx.state.temps.push(temp_name.clone());
                 }
-                seen_in_op.insert(canon);
+                seen_in_op.insert(key);
                 return Some(jsast::id(temp_name));
             }
         }
         walk_bb = cfg.doms.idom[bb];
     }
 
-    // 2. No strictly dominating producer exists: if THIS op is non-inlined and dominates at least
-    //    one subsequent `bstr_out(canon)` use (or uses `canon` twice itself), assign `$boN`.
-    if op.result.is_some_and(|r| cx.is_inline(r)) {
-        return None;
-    }
-    let self_uses = op_unconditional_bstr_out_uses(cx, op, canon);
+    // 2. No strictly dominating producer exists: if THIS op unconditionally executes and
+    //    dominates at least one subsequent `bstr_out(key)` use (or uses `key` twice itself),
+    //    assign `$bo*`.
+    let self_uses = op_unconditional_bstr_out_uses(cx, op, key);
     if self_uses == 0 {
         return None;
     }
@@ -2308,9 +2659,21 @@ fn try_cse_bstr_out(
             }
             for (oi_usize, cand) in block.all_ops().enumerate() {
                 let oi = oi_usize as u32;
-                if bstr_out_producer_dominates(&cfg, cx.func, cur_bb, cur_oi, bb_id, oi)
-                    && op_unconditional_bstr_out_uses(cx, cand, canon) > 0
-                {
+                if op_unconditional_bstr_out_uses(cx, cand, key) == 0 {
+                    continue;
+                }
+                let Some((use_eff_oi, _)) = bstr_out_unconditional_exec_loc(cx, bb_id, oi) else {
+                    continue;
+                };
+                if bstr_out_producer_dominates(
+                    &cfg,
+                    cx.func,
+                    cur_bb,
+                    cur_eff_oi,
+                    cur_is_invoke,
+                    bb_id,
+                    use_eff_oi,
+                ) {
                     has_later_dominated_use = true;
                     break 'scan;
                 }
@@ -2323,7 +2686,7 @@ fn try_cse_bstr_out(
     if !cx.state.temps.contains(&temp_name) {
         cx.state.temps.push(temp_name.clone());
     }
-    seen_in_op.insert(canon);
+    seen_in_op.insert(key);
     let converted = crate::lower::bstr::host_out_for(value.clone(), cx.str_repr);
     Some(jsast::assign(
         jsast::AssignTarget::ident(temp_name),
@@ -2338,7 +2701,7 @@ fn host_argument_with_cse(
     op: &Op,
     arg: ValueId,
     value: Expr,
-    seen_in_op: &mut BTreeSet<ValueId>,
+    seen_in_op: &mut BTreeSet<BstrOutKey>,
 ) -> Res<Expr> {
     let carrier = cx
         .func
@@ -7565,5 +7928,312 @@ console.log("FAST_AST_MARKERS_OK");
             &lower_call(&mut cx, &func.blocks[b_not_str].plain_ops[0]).unwrap(),
         );
         assert_eq!(js_dom_false, "false");
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "tests cross-block bstr_out CSE across inlined host::get -> inlined Reflect.has in Switch -> dominated host::set, shared &String as_str, and fail-closed on inlined CellLoad"
+    )]
+    fn bstr_out_cse_cross_block_inlined_producers_and_shared_string_ref() {
+        let mut interns = Interns::default();
+        let sized = |s: u64, a: u64| LayoutFacts::sized(s, std::num::NonZeroU64::new(a).unwrap());
+        let t_unit = TypeId(1);
+        let t_bool = TypeId(2);
+        let t_js = TypeId(3);
+        let t_str = TypeId(4);
+        let t_ref_str = TypeId(5);
+        let t_string = TypeId(6);
+        let t_ref_string = TypeId(7);
+        let sym_string = interns.intern_str("String");
+        interns.intern_type(type_desc(t_unit, TypeKind::Tuple(Vec::new()), false, false));
+        interns.intern_type(type_desc(t_bool, TypeKind::Bool, false, false));
+        interns.intern_type(type_desc(
+            t_js,
+            TypeKind::Integer {
+                signed: false,
+                width: mires_object::jir::types::IntWidth::W32,
+            },
+            false,
+            false,
+        ));
+        interns.intern_type(type_desc(t_str, TypeKind::Str, false, false));
+        let mut ref_str_desc = type_desc(
+            t_ref_str,
+            TypeKind::Reference {
+                mutable: false,
+                pointee: t_str,
+            },
+            false,
+            false,
+        );
+        ref_str_desc.js.shape =
+            mires_object::jir::types::JsShape::Pointer(mires_object::jir::types::PointerForm::Str);
+        interns.intern_type(ref_str_desc);
+        interns.intern_type(TypeDescriptor {
+            id: t_string,
+            name: Some(sym_string),
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 2,
+                    local_hash: 6,
+                },
+                args: Vec::new(),
+                abi: mires_object::jir::types::NominalAbi::Rust,
+                boundary: mires_object::jir::types::PinnedBoundary::None,
+                kind: mires_object::jir::types::AdtKind::Struct {
+                    name: sym_string,
+                    fields: mires_object::index_vec::IndexVec::new(),
+                    meta: mires_object::jir::types::StructMeta {
+                        candidate: mires_object::jir::types::StructCandidate::String,
+                        ..mires_object::jir::types::StructMeta::default()
+                    },
+                },
+            },
+            layout: sized(24, 8),
+            js: JsFacts {
+                is_indirect: true,
+                is_freeze: true,
+                ..JsFacts::plain(t_string)
+            },
+        });
+        interns.intern_type(type_desc(
+            t_ref_string,
+            TypeKind::Reference {
+                mutable: false,
+                pointee: t_string,
+            },
+            false,
+            false,
+        ));
+
+        let s_prop_get = interns.intern_str(HostIntrinsic::PropGet.section_name());
+        let s_prop_set = interns.intern_str(HostIntrinsic::PropSet.section_name());
+        let s_ext_link = interns.intern_str("ext_reflect_has");
+        let b_reflect_has = interns.intern_bytes(b"3.c-.-.0,11.Reflect.has");
+        let s_as_str = interns.intern_str("String::as_str");
+        let s_sink = interns.intern_str("sink");
+
+        let mk_marker =
+            |h: u64, section: mires_object::jir::StrId, args: Vec<ValueId>| OpKind::Call {
+                callee: RCallee::Direct {
+                    item: item(h),
+                    link_name: section,
+                },
+                args,
+                semantic: CallSemantic::Host(HostPayload::Marker {
+                    section,
+                    def: def(h),
+                    helpers: Vec::new(),
+                }),
+                track_caller: CallerLocation::None,
+            };
+        let mk_extern =
+            |h: u64, bytes: mires_object::jir::BytesId, args: Vec<ValueId>| OpKind::Call {
+                callee: RCallee::Direct {
+                    item: item(h),
+                    link_name: s_ext_link,
+                },
+                args,
+                semantic: CallSemantic::Host(HostPayload::Extern(bytes)),
+                track_caller: CallerLocation::None,
+            };
+
+        // Pattern matching object parsing:
+        //   b0:
+        //     val = PropGet(input, key)        [inlined into ordinary call sink(val)]
+        //     sink(val)
+        //     has = Reflect.has(input, key)    [inlined into Switch scrutinee!]
+        //     switch has { 1 -> b_then, _ -> b_else }
+        //   b_then:
+        //     PropSet(out, key, val_param)
+        //     s1 = String::as_str(str_ref)     [inlined into PropGet]
+        //     g1 = PropGet(out, s1)
+        //     s2 = String::as_str(str_ref)     [inlined into PropSet]
+        //     PropSet(out, s2, g1)
+        //     return g1
+        //   b_else:
+        //     return out
+        let mut b = FuncBuilder::new(
+            ItemId {
+                definition: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 90,
+                },
+                instantiation: 0,
+            },
+            Signature {
+                arguments: vec![t_js, t_js, t_ref_str, t_ref_string],
+                result: t_js,
+                abi: AbiSignature {
+                    parameters: 4,
+                    ..AbiSignature::default()
+                },
+            },
+        );
+        let b0 = FuncBuilder::ENTRY;
+        let b_then = b.block();
+        let b_else = b.block();
+        let input = b.param(t_js, NO_ORIGIN);
+        let out = b.param(t_js, NO_ORIGIN);
+        let key = b.param(t_ref_str, NO_ORIGIN);
+        let str_ref = b.param(t_ref_string, NO_ORIGIN);
+
+        let get_inlined = b.op(
+            b0,
+            mk_marker(1, s_prop_get, vec![input, key]),
+            t_js,
+            NO_ORIGIN,
+        );
+        b.effect(
+            b0,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: ItemId {
+                        definition: DefinitionId {
+                            crate_id: 2,
+                            local_hash: 2,
+                        },
+                        instantiation: 0,
+                    },
+                    link_name: s_sink,
+                },
+                args: vec![get_inlined],
+                semantic: CallSemantic::Ordinary,
+                track_caller: CallerLocation::None,
+            },
+            NO_ORIGIN,
+        );
+        let has_inlined = b.op(
+            b0,
+            mk_extern(3, b_reflect_has, vec![input, key]),
+            t_bool,
+            NO_ORIGIN,
+        );
+        b.terminate(
+            b0,
+            RTerm::Switch {
+                scrut: has_inlined,
+                scrut_ty: t_bool,
+                cases: vec![mires_jir_ssa::repr::SwitchCase::bare(1, b_then)],
+                default: mires_jir_ssa::repr::BlockTarget::bare(b_else),
+            },
+        );
+
+        b.effect(
+            b_then,
+            mk_marker(4, s_prop_set, vec![out, key, input]),
+            NO_ORIGIN,
+        );
+        let s1 = b.op(
+            b_then,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: ItemId {
+                        definition: DefinitionId {
+                            crate_id: 2,
+                            local_hash: 5,
+                        },
+                        instantiation: 0,
+                    },
+                    link_name: s_as_str,
+                },
+                args: vec![str_ref],
+                semantic: CallSemantic::Standard(StandardOperation::StringAsStr),
+                track_caller: CallerLocation::None,
+            },
+            t_ref_str,
+            NO_ORIGIN,
+        );
+        let g1 = b.op(
+            b_then,
+            mk_marker(6, s_prop_get, vec![out, s1]),
+            t_js,
+            NO_ORIGIN,
+        );
+        let s2 = b.op(
+            b_then,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: ItemId {
+                        definition: DefinitionId {
+                            crate_id: 2,
+                            local_hash: 7,
+                        },
+                        instantiation: 0,
+                    },
+                    link_name: s_as_str,
+                },
+                args: vec![str_ref],
+                semantic: CallSemantic::Standard(StandardOperation::StringAsStr),
+                track_caller: CallerLocation::None,
+            },
+            t_ref_str,
+            NO_ORIGIN,
+        );
+        b.effect(
+            b_then,
+            mk_marker(8, s_prop_set, vec![out, s2, g1]),
+            NO_ORIGIN,
+        );
+        b.terminate(b_then, RTerm::Return(Some(g1)));
+
+        b.terminate(b_else, RTerm::Return(Some(out)));
+
+        let func = b.finish();
+        let body =
+            mires_object::jir::semantic::Body::Function(mires_object::jir::semantic::FnBody {
+                item: func.item,
+                locals: mires_object::index_vec::IndexVec::new(),
+                blocks: mires_object::index_vec::IndexVec::new(),
+                semantic: mires_object::jir::semantic::BodySemantic::Ordinary,
+                signature: func.sig.clone(),
+            });
+        let js_name = crate::item::JsName::new("obj_parse_cse".to_owned());
+        let summary = crate::jir::summary::ItemSummary::synthetic_available(js_name.clone(), None);
+        let opts = Opts::default()
+            .with_optimizer(crate::opts::OptimizerConfig::on())
+            .with_profile(Some(crate::opts::Profile::ReleaseSpeed));
+        let items = ItemIndex::new();
+        let vtables = crate::lower::js::unsize::VtableIndex::new();
+        let heap = crate::analysis::heap::HeapPlan::default().with_native_string(true);
+        let plans = crate::lower::WholeProgramPlans {
+            items: &items,
+            drop_glue: EMPTY_DROP_GLUE,
+            vtables: &vtables,
+            heap: &heap,
+            track_panic_unwind: false,
+            ..crate::lower::WholeProgramPlans::default()
+        };
+        let input_l = crate::lower::LowerInput {
+            name: &js_name,
+            summary: &summary,
+            body: crate::item::BodyRef::Decoded(&body),
+            origins: None,
+            interns: &interns,
+            table: &interns.types,
+            opts: &opts,
+            call_retargets: crate::lower::EMPTY_CALL_RETARGETS,
+            str_repr: crate::lower::StrWireRepr::Bytes,
+            origin_object: None,
+            plans: &plans,
+            ascii: None,
+        };
+        let verified = func
+            .into_verified::<crate::jir::repr::AnyStage>(input_l.table)
+            .expect("valid func");
+        let js = jsast::stmt_to_string(
+            &crate::lower::lower_func_probe(&input_l, &verified)
+                .expect("lower")
+                .decl,
+        );
+        // `key` is used 3x across inlined `PropGet`, inlined `Reflect.has` (in Switch), and
+        // dominated `PropSet`; `str_ref` is used 2x via `String::as_str`. Total `bstr_out` calls
+        // MUST be 2 (one for `key`, one for `str_ref`), NOT 5!
+        assert_eq!(
+            js.matches("bstr_out").count(),
+            2,
+            "expected exactly 2 bstr_out calls (1 for key across 3 inlined/cross-block uses, 1 for &String across 2 uses):\n{js}"
+        );
     }
 }

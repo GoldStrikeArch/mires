@@ -694,10 +694,10 @@ fn cross_partition_inline_imports_respects_cap_and_priority() {
     let mut cap_table: BTreeMap<JsName, LinkItem> = BTreeMap::new();
     let mut cap_caller_thin = base_thin(200);
     let mut cap_refs = BTreeSet::new();
-    for i in 0..1_200u32 {
+    for i in 0..2_200u32 {
         let callee_name = JsName::new(format!("h_{i:04}"));
         cap_refs.insert(callee_name.clone());
-        let in_loop = i == 1_199;
+        let in_loop = i == 2_199;
         fn_thin_mut(&mut cap_caller_thin)
             .call_edges
             .push(ThinCallEdge {
@@ -707,7 +707,7 @@ fn cross_partition_inline_imports_respects_cap_and_priority() {
                 call_count: 1,
             });
         let mut c_thin = base_thin(100 + (i % 50));
-        if i == 1_198 {
+        if i == 2_198 {
             fn_thin_mut(&mut c_thin).inline_hint = InlineHint::Always;
         }
         let item = fn_item(
@@ -761,11 +761,11 @@ fn cross_partition_inline_imports_respects_cap_and_priority() {
         let imports = &plan.slices[&cap_pid].inline_imports;
         assert_eq!(imports.len(), expected_cap, "{label} profile cap mismatch");
         assert!(
-            imports.contains(&JsName::new("h_1199".to_owned())),
+            imports.contains(&JsName::new("h_2199".to_owned())),
             "in_loop callee must outrank non-loop callees under {label} cap"
         );
         assert!(
-            imports.contains(&JsName::new("h_1198".to_owned())),
+            imports.contains(&JsName::new("h_2198".to_owned())),
             "inline(always) callee must outrank plain callees under {label} cap"
         );
     }
@@ -5933,4 +5933,236 @@ fn deep_iterator_adapter_hops_import_leaf_closures_and_propagate_in_loop_across_
         !imports_c.contains(&JsName::from("ext_cold_large")),
         "oversized local bridge (> in_loop_max_bytes) must NOT propagate in_loop to cold 1215 B callees: {imports_c:?}"
     );
+}
+
+#[test]
+fn hot_deep_hop_adapter_chain_never_starved_by_cold_hop0_imports_above_cap() {
+    let edge = |callee: &str, in_loop: bool| ThinCallEdge {
+        callee: JsName::from(callee),
+        in_loop,
+        const_arg_mask: 0,
+        call_count: 1,
+    };
+
+    let mut table: BTreeMap<JsName, LinkItem> = BTreeMap::new();
+    let mut root_thin = base_thin(300);
+    let mut root_refs: BTreeSet<JsName> = BTreeSet::new();
+
+    // Saturate hop-0 with 2,500 cold non-loop imports (> SPEED max_imports_per_partition = 2,048).
+    for i in 0..2_500u32 {
+        let cname = format!("cold_hop0_{i:04}");
+        root_refs.insert(JsName::from(cname.as_str()));
+        fn_thin_mut(&mut root_thin)
+            .call_edges
+            .push(edge(&cname, false));
+        let mut c_thin = base_thin(240);
+        fn_thin_mut(&mut c_thin).inline_hint = InlineHint::None;
+        let item = fn_item(
+            &cname,
+            "crate_cold",
+            &format!("crate_cold::m::{cname}"),
+            &[],
+            cname.as_bytes(),
+            Some(c_thin),
+        );
+        table.insert(item.name.clone(), item);
+    }
+
+    // Multi-hop adapter chain starting non-loop from `root` in `crate_a`:
+    // `root` -> `iter_find` (core) -> `chain_try_fold` (core) -> `rev_try_fold` (core, loop)
+    //   -> `find_check` (core) -> `local_closure_1` (crate_a) -> `local_closure_0` (crate_a)
+    //   -> `ext_is_match` (crate_c, 1215 B) + `ext_slice_get` (core, 120 B).
+    // Plus `run_end` (crate_a, loop) -> `local_pred` (crate_a) -> `range_contains` (core, 757 B)
+    //   -> `impl_64_le` (core, 72 B).
+    root_refs.insert(JsName::from("iter_find"));
+    root_refs.insert(JsName::from("local_pred"));
+    fn_thin_mut(&mut root_thin)
+        .call_edges
+        .push(edge("iter_find", false));
+    fn_thin_mut(&mut root_thin)
+        .call_edges
+        .push(edge("local_pred", true));
+    let mut root = fn_item(
+        "root",
+        "crate_a",
+        "crate_a::mod_a::root",
+        &[],
+        b"root",
+        Some(root_thin),
+    );
+    root.refs = root_refs;
+    root.linkage = Linkage::exported(root.name.clone());
+    let pid_a = partition_id_for(&root);
+    table.insert(root.name.clone(), root);
+
+    let mut mk_fn = |name: &str,
+                     krate: &str,
+                     path: &str,
+                     bytes: u32,
+                     hint: InlineHint,
+                     edges: &[(&str, bool)]| {
+        let mut thin = base_thin(bytes);
+        fn_thin_mut(&mut thin).inline_hint = hint;
+        let refs: Vec<&str> = edges.iter().map(|&(c, _)| c).collect();
+        for &(c, in_loop) in edges {
+            fn_thin_mut(&mut thin).call_edges.push(edge(c, in_loop));
+        }
+        let item = fn_item(name, krate, path, &refs, name.as_bytes(), Some(thin));
+        table.insert(item.name.clone(), item);
+    };
+
+    mk_fn(
+        "iter_find",
+        "core_iter",
+        "core_iter::iter_find",
+        220,
+        InlineHint::Hint,
+        &[("chain_try_fold", false)],
+    );
+    mk_fn(
+        "chain_try_fold",
+        "core_iter",
+        "core_iter::chain_try_fold",
+        240,
+        InlineHint::Hint,
+        &[("rev_try_fold", false)],
+    );
+    mk_fn(
+        "rev_try_fold",
+        "core_iter",
+        "core_iter::rev_try_fold",
+        260,
+        InlineHint::Hint,
+        &[("find_check", true)],
+    );
+    mk_fn(
+        "find_check",
+        "core_iter",
+        "core_iter::find_check",
+        180,
+        InlineHint::Hint,
+        &[("local_closure_1", false)],
+    );
+    mk_fn(
+        "local_closure_1",
+        "crate_a",
+        "crate_a::mod_a::local_closure_1",
+        180,
+        InlineHint::None,
+        &[("local_closure_0", false), ("ext_is_match", false)],
+    );
+    mk_fn(
+        "local_closure_0",
+        "crate_a",
+        "crate_a::mod_a::local_closure_0",
+        160,
+        InlineHint::None,
+        &[("ext_slice_get", false)],
+    );
+    mk_fn(
+        "ext_is_match",
+        "crate_c",
+        "crate_c::ext_is_match",
+        1_215,
+        InlineHint::None,
+        &[],
+    );
+    mk_fn(
+        "ext_slice_get",
+        "core_iter",
+        "core_iter::ext_slice_get",
+        120,
+        InlineHint::Hint,
+        &[],
+    );
+    mk_fn(
+        "local_pred",
+        "crate_a",
+        "crate_a::mod_a::local_pred",
+        160,
+        InlineHint::None,
+        &[("range_contains", false)],
+    );
+    mk_fn(
+        "range_contains",
+        "core_ops",
+        "core_ops::range_contains",
+        757,
+        InlineHint::Hint,
+        &[("impl_64_le", false)],
+    );
+    mk_fn(
+        "impl_64_le",
+        "core_cmp",
+        "core_cmp::impl_64_le",
+        72,
+        InlineHint::Hint,
+        &[],
+    );
+
+    // Second caller keeps all chain targets non-sole.
+    let mut other_thin = base_thin(200);
+    for callee in [
+        "iter_find",
+        "chain_try_fold",
+        "rev_try_fold",
+        "find_check",
+        "ext_is_match",
+        "ext_slice_get",
+        "range_contains",
+        "impl_64_le",
+    ] {
+        fn_thin_mut(&mut other_thin)
+            .call_edges
+            .push(edge(callee, false));
+    }
+    let mut other = fn_item(
+        "other_caller",
+        "crate_d",
+        "crate_d::other",
+        &[
+            "iter_find",
+            "chain_try_fold",
+            "rev_try_fold",
+            "find_check",
+            "ext_is_match",
+            "ext_slice_get",
+            "range_contains",
+            "impl_64_le",
+        ],
+        b"other",
+        Some(other_thin),
+    );
+    other.linkage = Linkage::exported(other.name.clone());
+    table.insert(other.name.clone(), other);
+
+    let reach: Vec<JsName> = table.keys().cloned().collect();
+    let plan = solve_stage1_with_str_prov_mode(
+        &table,
+        &reach,
+        &Opts::for_profile(Profile::ReleaseSpeed),
+        None,
+        StrProvenanceMode::Auto,
+    );
+    let imports = &plan.slices[&pid_a].inline_imports;
+    assert_eq!(
+        imports.len(),
+        ImportThresholds::SPEED.max_imports_per_partition,
+        "partition must remain strictly bounded by SPEED max_imports_per_partition"
+    );
+    for required in [
+        "iter_find",
+        "chain_try_fold",
+        "rev_try_fold",
+        "find_check",
+        "ext_is_match",
+        "ext_slice_get",
+        "range_contains",
+        "impl_64_le",
+    ] {
+        assert!(
+            imports.contains(&JsName::from(required)),
+            "hot chain member `{required}` was starved by cold hop-0 imports"
+        );
+    }
 }

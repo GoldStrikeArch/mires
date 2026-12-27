@@ -482,12 +482,36 @@ fn style_spread_and_inline_if_for_expand_cleanly() {
         "{spread_html}"
     );
     assert!(
-        spread_html.contains(r#"prop_set (& __mires_props , "className""#),
-        "{spread_html}"
+        spread_html
+            .contains(r#"obj1 ("className" , :: mires_react :: __private :: prop_val ("base"))"#),
+        "leading static-key attr before spread must lower into obj1 literal:\n{spread_html}"
     );
     assert!(
         spread_html.contains(r#"prop_set (& __mires_props , "disabled""#),
         "{spread_html}"
+    );
+
+    let multi_lead_spread =
+        expand_ok(r#"<div id={id} class="card" role="option" {...extra} data-active="true" />"#);
+    assert!(
+        multi_lead_spread.contains(r#"obj3 ("id" ,"#)
+            && multi_lead_spread.contains(r#""className""#)
+            && multi_lead_spread.contains(r#""role""#),
+        "multiple unique leading static attrs before spread must batch into obj3:\n{multi_lead_spread}"
+    );
+    let obj3_pos = multi_lead_spread.find("obj3 (").unwrap();
+    let assign_pos = multi_lead_spread.find("props_assign (").unwrap();
+    let active_pos = multi_lead_spread.find(r#""data-active""#).unwrap();
+    assert!(
+        obj3_pos < assign_pos && assign_pos < active_pos,
+        "spread precedence order must be preserved (leading obj3 < spread < trailing attr):\n{multi_lead_spread}"
+    );
+
+    let dup_before_spread = expand_ok(r#"<div id="a" id="b" {...extra} />"#);
+    assert!(
+        dup_before_spread.contains(r#"obj1 ("id" ,"#)
+            && dup_before_spread.contains(r#"prop_set (& __mires_props , "id""#),
+        "duplicate key before spread must stop batching and apply override via prop_set:\n{dup_before_spread}"
     );
 
     let spread_comp = expand_ok(r#"<MuiButton variant="contained" {...extra}>"Go"</MuiButton>"#);

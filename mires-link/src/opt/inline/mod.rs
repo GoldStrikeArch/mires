@@ -101,6 +101,21 @@ pub(super) const SPEED_RECURSIVE_LOOP_CALLER_CAP: u64 = 8_192;
 /// `slice::iter::find`) eligible for [`SPEED_RECURSIVE_LOOP_CALLER_CAP`] at loop sites inside a
 /// recursive / mutual-SCC caller.
 pub(super) const SPEED_RECURSIVE_COMPACT_LOOP_LEAF_FOOTPRINT: u64 = 512;
+/// Maximum JS byte footprint for a single-loop `#[inline]` closure-taking helper (e.g.
+/// `slice::binary_search_by`, `slice::partition_point`) allowed to inline into a compact
+/// non-recursive caller under `ReleaseSpeed` to scalarize closure captures.
+pub(super) const SPEED_SINGLE_LOOP_CLOSURE_HELPER_FOOTPRINT: u64 = 1_536;
+/// Maximum caller JS byte size for non-loop inlining of a compact single-loop `#[inline]`
+/// closure-taking helper under `ReleaseSpeed`.
+pub(super) const SPEED_SINGLE_LOOP_CLOSURE_CALLER_CAP: u64 = 2_048;
+/// Maximum JS byte footprint for an imported (non-eligible) callee pre-inlined bottom-up inside
+/// a filtered partition DAG (`SpeedFirst`) so tiny leaf/closure calls fold before callers size it.
+pub(super) const IMPORTED_PREINLINE_MAX_BYTES_SPEED: u64 = 1_536;
+/// Tighter byte footprint cap for imported-callee pre-inlining in `SizeFirst` mode.
+pub(super) const IMPORTED_PREINLINE_MAX_BYTES_SIZE: u64 = 1_024;
+/// Maximum byte footprint for a leaf/closure/`#[inline]` callee that triggers bottom-up
+/// pre-inlining into a compact imported wrapper.
+pub(super) const IMPORTED_PREINLINE_LEAF_MAX_BYTES: u64 = 512;
 /// Maximum JIR op count for a tiny acyclic helper/wrapper exempt from `SPEED_RECURSIVE_CALLER_CAP`
 /// and `SPEED_RECURSIVE_CALLEE_CAP`.
 pub(super) const SPEED_RECURSIVE_TINY_OPS: usize = 25;

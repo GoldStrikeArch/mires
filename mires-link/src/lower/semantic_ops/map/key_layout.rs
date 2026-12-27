@@ -356,7 +356,7 @@ pub(super) fn emit_clone_val_expr(
 /// Unwraps a `{ $b, $o }` slot wrapper (from `std::ptr::from_ref`) to its canonical indirect JS
 /// object while returning bare JS objects (from `NativeRc::as_ptr`) unchanged, immune to
 /// `Object.prototype.$b` pollution via short-circuited own-property check.
-pub(super) fn emit_unwrap_slot_to_obj(p: Expr) -> Expr {
+pub(crate) fn emit_unwrap_slot_to_obj(p: Expr) -> Expr {
     let has_own_b = jsast::binary(
         BinOp::And,
         jsast::binary(

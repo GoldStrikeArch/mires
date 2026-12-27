@@ -22,8 +22,8 @@ use mires_object::jir::types::{TypeId, TypeTable};
 use mires_runtime::rt_helper::ShimHelper;
 
 use crate::lower::semantic_ops::map::{
-    emit_pack_tuple, emit_unpack_tuple, EntryKeyEncoding, EntryValLayout, HashAuxOp, MapEntryMeta,
-    MapInlineOp,
+    emit_pack_tuple, emit_unpack_tuple, emit_unwrap_slot_to_obj, EntryKeyEncoding, EntryValLayout,
+    HashAuxOp, MapEntryMeta, MapInlineOp,
 };
 use crate::ptr;
 
@@ -458,6 +458,7 @@ fn encode_entry_key(key_expr: Expr, meta: MapEntryMeta) -> Expr {
                 ptr::slot_len(key_expr),
             ],
         ),
+        EntryKeyEncoding::ObjIdUnwrapSlot => emit_unwrap_slot_to_obj(key_expr),
     }
 }
 
@@ -580,6 +581,7 @@ impl<'a> JsCx<'a> {
                     | EntryKeyEncoding::NativeVecU8
                     | EntryKeyEncoding::U16SliceRef
                     | EntryKeyEncoding::U8SliceRef
+                    | EntryKeyEncoding::ObjIdUnwrapSlot
             ) && !matches!(&key_expr, Expr::Ident(_))
             {
                 let (stmt, id) = self.temp(key_expr);

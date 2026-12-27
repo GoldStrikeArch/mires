@@ -57,7 +57,7 @@ use crate::jir::repr::{
 };
 use crate::jir::semantic::{BinaryOp, CastKind, ConstTree, DropGlue, TypeId};
 use crate::jir::types::{
-    AdtKind, BoundaryKind, EnumRepr, FieldIdx, IntWidth, NominalAbi, PinnedBoundary,
+    AdtKind, BoundaryKind, EnumRepr, FieldIdx, IntWidth, NominalAbi, PinnedBoundary, PointerForm,
     SpecializedEnumRepr, TypeDescriptor, TypeKind, TypeTable, VariantIdx, WireEnumRepr,
 };
 
@@ -89,6 +89,7 @@ impl PeaStats {
     }
 }
 
+mod array_sroa;
 mod copy_elide;
 mod slice_sink;
 
@@ -132,13 +133,18 @@ fn pea_allows_single_variant_enum_repr(desc: &TypeDescriptor, repr: Option<EnumR
     match repr {
         Some(
             EnumRepr::Wire(WireEnumRepr::Tag { fieldless: false })
-            | EnumRepr::Specialized(SpecializedEnumRepr::IntTag { fieldless: false }),
+            | EnumRepr::Specialized(
+                SpecializedEnumRepr::IntTag { fieldless: false }
+                | SpecializedEnumRepr::NullNiche { .. }
+                | SpecializedEnumRepr::SentinelNiche { .. }
+                | SpecializedEnumRepr::ZeroNicheU32 { .. },
+            ),
         ) => true,
-        Some(EnumRepr::Specialized(
-            SpecializedEnumRepr::ErrBox { .. }
-            | SpecializedEnumRepr::NullNiche { .. }
-            | SpecializedEnumRepr::SentinelNiche { .. },
-        )) if desc.boundary_kind() == BoundaryKind::Result => true,
+        Some(EnumRepr::Specialized(SpecializedEnumRepr::ErrBox { .. }))
+            if desc.boundary_kind() == BoundaryKind::Result =>
+        {
+            true
+        }
         _ => false,
     }
 }
@@ -148,7 +154,12 @@ fn pea_allows_multi_enum_repr(desc: &TypeDescriptor, repr: Option<EnumRepr>) -> 
     match repr {
         Some(
             EnumRepr::Wire(WireEnumRepr::Tag { fieldless: false })
-            | EnumRepr::Specialized(SpecializedEnumRepr::IntTag { fieldless: false }),
+            | EnumRepr::Specialized(
+                SpecializedEnumRepr::IntTag { fieldless: false }
+                | SpecializedEnumRepr::NullNiche { .. }
+                | SpecializedEnumRepr::SentinelNiche { .. }
+                | SpecializedEnumRepr::ZeroNicheU32 { .. },
+            ),
         ) => true,
         Some(EnumRepr::Specialized(SpecializedEnumRepr::ErrBox { .. }))
             if desc.boundary_kind() == BoundaryKind::Result =>
@@ -207,9 +218,9 @@ fn pea_scalar_shape_allow_drop(table: &TypeTable, ty: TypeId) -> Option<Vec<Type
 }
 
 /// PEA-local variant shape that additionally admits strictly non-escaping internal
-/// `BoundaryKind::Result` enums (including `LockResult<Guard>` and `ErrBox`/`NullNiche`/
-/// `SentinelNiche` specialized results) and transparent 1-non-ZST-upvar closures without exposing
-/// them to ABI-reshaping consumers of `opt::candidates`.
+/// `BoundaryKind::None` / `BoundaryKind::Result` niche-specialized enums (`NullNiche`,
+/// `SentinelNiche`, `ZeroNicheU32`, `ErrBox`) and transparent 1-non-ZST-upvar closures without
+/// exposing them to ABI-reshaping consumers of `opt::candidates`.
 fn pea_variant_shape_allow_drop(
     table: &TypeTable,
     ty: TypeId,
@@ -224,7 +235,7 @@ fn pea_variant_shape_allow_drop(
             return Some(fields);
         }
     }
-    if desc.boundary_kind() != BoundaryKind::Result {
+    if !pea_allows_boundary_kind(desc) {
         return None;
     }
     let layout = desc.layout;
@@ -263,13 +274,18 @@ fn pea_variant_shape_allow_drop(
 }
 
 /// PEA-local multi-variant enum shape that additionally admits non-escaping internal
-/// `BoundaryKind::Result` enums (`Tag`, `IntTag`, or `ErrBox`).
+/// `NullNiche` / `SentinelNiche` / `ZeroNicheU32` / `ErrBox` enums and enums with `needs_clone`
+/// payload fields (e.g. `Option<Range<usize>>`, `Option<Rev<Range<usize>>>`).
+///
+/// Copying, whole-object dereferencing, or non-fieldless whole-object overwriting of a
+/// `needs_clone` enum still fails closed in `Analysis::decide`; only projection, field-level
+/// mutation, and fieldless-variant overwrites (`*opt = None`) stay virtual.
 fn pea_enum_shape(table: &TypeTable, ty: TypeId) -> Option<candidates::EnumShape> {
     if let Some(shape) = candidates::enum_shape(table, ty) {
         return Some(shape);
     }
     let desc = table.get(ty)?;
-    if desc.boundary_kind() != BoundaryKind::Result {
+    if !pea_allows_boundary_kind(desc) {
         return None;
     }
     let layout = desc.layout;
@@ -304,9 +320,6 @@ fn pea_enum_shape(table: &TypeTable, ty: TypeId) -> Option<candidates::EnumShape
             return None;
         }
         let fields: Vec<TypeId> = variant.fields.iter().map(|f| f.ty).collect();
-        if !candidates::shape_survives_copy(table, &fields) {
-            return None;
-        }
         total_fields = total_fields.saturating_add(fields.len());
         out.push(candidates::EnumVariantShape {
             logical_discr: variant.logical_discr,
@@ -602,6 +615,16 @@ impl PeaPresence {
                             && check_pea_ty(*ty)
                         {
                             bits |= Self::PEA_SEED;
+                        }
+                    }
+                    OpKind::Repeat { count, .. }
+                        if (bits & Self::PEA_SEED) == 0 && (2..=4).contains(count) =>
+                    {
+                        if let Some(res) = op.result {
+                            let def = func.values[res];
+                            if def.carrier == Carrier::Baseline && check_pea_ty(def.ty) {
+                                bits |= Self::PEA_SEED;
+                            }
                         }
                     }
                     OpKind::Const(ConstTree::Aggregate(_) | ConstTree::Variant { .. })
@@ -956,43 +979,52 @@ pub(crate) fn run_with_options_tracked(
         copy_elide::CopyElideOutcome::default()
     };
     let pre_copy_changed = pre_copy_outcome.changed;
-    let mut aux_changed = pre_slice_changed || pre_copy_changed;
+    let promoted_agg_cells = if !func.cells.is_empty()
+        && (pre_slice_changed || pre_copy_changed || presence.needs_analysis())
+    {
+        promote_single_store_aggregate_cells(func, table, &cfg)
+    } else {
+        false
+    };
+    let mut aux_changed = pre_slice_changed || pre_copy_changed || promoted_agg_cells;
 
     let mut stats = PeaStats::default();
     let mut rebuilt_cfg: Option<Cfg> = None;
-    let post_scan = if pre_slice_changed || pre_copy_changed || presence.needs_analysis() {
-        let analysis = Analysis::of(func, table, &cfg);
-        let objects = analysis.nodes.len() as u32;
-        let escaped = analysis.escaped_count as u32;
-        stats.objects = objects;
-        stats.scalarized = objects - escaped;
-        stats.escaped = escaped;
-        if stats.scalarized > 0 {
-            match rewrite(func, table, &analysis, &cfg) {
-                Some((built, params_added)) => {
-                    *func.raw_mut() = built;
-                    stats.params_added = params_added;
-                    if !func.cells.is_empty() {
-                        if promote_cell_borrows_tracked(func, table) {
-                            sweep_dead_cell_views(func, table);
+    let post_scan =
+        if pre_slice_changed || pre_copy_changed || promoted_agg_cells || presence.needs_analysis()
+        {
+            let analysis = Analysis::of(func, table, &cfg);
+            let objects = analysis.nodes.len() as u32;
+            let escaped = analysis.escaped_count as u32;
+            stats.objects = objects;
+            stats.scalarized = objects - escaped;
+            stats.escaped = escaped;
+            if stats.scalarized > 0 {
+                match rewrite(func, table, &analysis, &cfg) {
+                    Some((built, params_added)) => {
+                        *func.raw_mut() = built;
+                        stats.params_added = params_added;
+                        if !func.cells.is_empty() {
+                            if promote_cell_borrows_tracked(func, table) {
+                                sweep_dead_cell_views(func, table);
+                            }
+                            unbox_cells_tracked(func, table);
                         }
-                        unbox_cells_tracked(func, table);
+                        reach_cache = None;
+                        rebuilt_cfg = Some(Cfg::of(func));
                     }
-                    reach_cache = None;
-                    rebuilt_cfg = Some(Cfg::of(func));
-                }
-                // The rewrite found the function in a shape it does not model. Doing nothing is
-                // always correct here, so the function is left exactly as the builder made it.
-                None => {
-                    stats.scalarized = 0;
-                    stats.escaped = objects;
+                    // The rewrite found the function in a shape it does not model. Doing nothing is
+                    // always correct here, so the function is left exactly as the builder made it.
+                    None => {
+                        stats.scalarized = 0;
+                        stats.escaped = objects;
+                    }
                 }
             }
-        }
-        analysis.post_scan
-    } else {
-        presence
-    };
+            analysis.post_scan
+        } else {
+            presence
+        };
     let (final_cfg, post_copy_changed) = match &rebuilt_cfg {
         Some(new_cfg) => {
             let mut new_reach: Option<CfgReach<'_>> = None;
@@ -1060,6 +1092,7 @@ pub(crate) fn run_with_options_tracked(
     let pre_slice_clean = rebuilt_cfg.is_none()
         && !pre_slice_changed
         && !pre_copy_changed
+        && !promoted_agg_cells
         && !post_copy_changed
         && !forwarded_cells;
     // Skip the second `forward_slice_views` pass when nothing changed since the first call
@@ -1085,6 +1118,15 @@ pub(crate) fn run_with_options_tracked(
             );
         }
     }
+    let array_sroa_changed = array_sroa::run(func, table, interns);
+    let array_cfg = if array_sroa_changed {
+        sweep_dead_cell_views(func, table);
+        aux_changed = true;
+        Some(Cfg::of(func))
+    } else {
+        None
+    };
+    let final_cfg = array_cfg.as_ref().unwrap_or(final_cfg);
     if sink_pure == SinkPureMode::Enabled {
         aux_changed |= slice_sink::sink_pure_ops(func, table, interns, final_cfg);
     }
@@ -1096,7 +1138,9 @@ pub(crate) fn run_with_options_tracked(
 pub(super) type CellProjStep = (Option<u32>, u32, TypeId);
 
 /// Extends a cell projection chain (`(downcast_variant, field_index, field_ty)`) with pure
-/// `Downcast`/`Field` steps over direct, non-cloned values.
+/// `Downcast`/`Field` steps over non-union aggregates. Leaf directness/non-cloning is verified
+/// at `OpKind::Deref` so multi-step projections through indirect containers (e.g.
+/// `Option<Range>` -> `Some.0` -> `start: usize`) remain eligible for read-only load promotion.
 pub(super) fn extend_cell_proj(
     table: &TypeTable,
     start_ty: TypeId,
@@ -1134,8 +1178,11 @@ pub(super) fn extend_cell_proj(
                     | Some(TypeKind::Tuple(_)) => {}
                     _ => return None,
                 }
+                if table.crosses_transparent_union(cur_ty) || table.crosses_transparent_union(ty) {
+                    return None;
+                }
                 let desc = table.field(cur_ty, pending_variant.map(VariantIdx), FieldIdx(field))?;
-                if desc.ty != ty || table.is_indirect(ty) || table.needs_clone(ty) {
+                if desc.ty != ty {
                     return None;
                 }
                 steps.push((pending_variant.take(), field, ty));
@@ -1216,6 +1263,7 @@ struct CellBorrowUseIndex {
     non_edge_term_uses: BitSet<ValueId>,
     edge_arg_uses: IndexVec<ValueId, Vec<(RBlockId, usize)>>,
     param_incoming: IndexVec<ValueId, Vec<ValueId>>,
+    param_block: IndexVec<ValueId, Option<RBlockId>>,
     value_uses: IndexVec<ValueId, Vec<(RBlockId, usize)>>,
 }
 
@@ -1226,9 +1274,15 @@ fn build_cell_borrow_use_index(func: &Func) -> CellBorrowUseIndex {
         IndexVec::from_elem(Vec::new(), n_values);
     let mut param_incoming: IndexVec<ValueId, Vec<ValueId>> =
         IndexVec::from_elem(Vec::new(), n_values);
+    let mut param_block: IndexVec<ValueId, Option<RBlockId>> = IndexVec::from_elem(None, n_values);
     let mut value_uses: IndexVec<ValueId, Vec<(RBlockId, usize)>> =
         IndexVec::from_elem(Vec::new(), n_values);
     for (block_id, block) in func.blocks.iter_enumerated() {
+        for &param in &block.params {
+            if let Some(slot) = param_block.get_mut(param) {
+                *slot = Some(block_id);
+            }
+        }
         match &block.term {
             RTerm::Switch { scrut, .. }
             | RTerm::Return(Some(scrut))
@@ -1268,6 +1322,7 @@ fn build_cell_borrow_use_index(func: &Func) -> CellBorrowUseIndex {
         non_edge_term_uses,
         edge_arg_uses,
         param_incoming,
+        param_block,
         value_uses,
     }
 }
@@ -1284,6 +1339,7 @@ fn audit_cell_borrow_root(
     preds_cache: &mut Option<IndexVec<RBlockId, Vec<RBlockId>>>,
     cell: CellId,
     root_site: (RBlockId, usize, ValueId, Vec<CellProjStep>, TypeId),
+    allow_whole_ops: bool,
 ) -> Option<CellBorrowRootAudit> {
     let (root_block, root_op_idx, root_val, root_steps, root_ty) = root_site;
     let cell_ty = func.cells[cell].ty;
@@ -1408,6 +1464,13 @@ fn audit_cell_borrow_root(
                     ..
                 } if *v == ptr => {}
                 OpKind::Deref(p) if *p == ptr => {
+                    if ptr_steps.is_empty() {
+                        if !allow_whole_ops {
+                            return None;
+                        }
+                    } else if table.is_indirect(ptr_ty) || table.needs_clone(ptr_ty) {
+                        return None;
+                    }
                     if let Some(res) = use_op.result {
                         let res_def = func.values[res];
                         if res_def.ty != ptr_ty || res_def.carrier != Carrier::Baseline {
@@ -1419,7 +1482,7 @@ fn audit_cell_borrow_root(
                     derefs.push((b_id, o_idx, ptr_steps.clone()));
                 }
                 OpKind::StoreThrough { ptr: p, v }
-                    if *p == ptr && *v != ptr && ptr_steps.is_empty() =>
+                    if *p == ptr && *v != ptr && ptr_steps.is_empty() && allow_whole_ops =>
                 {
                     let val_def = func.values[*v];
                     if val_def.ty != cell_ty || val_def.carrier != Carrier::Baseline {
@@ -1432,16 +1495,13 @@ fn audit_cell_borrow_root(
         }
     }
 
-    // When tracing through `BlockParam`s (e.g. loop-carried iterator captures):
-    // 1. Keep promotions strictly read-only (no `StoreThrough`).
-    // 2. Verify EVERY incoming edge to every visited `BlockParam` carries an alias of this
+    // When tracing through `BlockParam`s (e.g. loop-carried iterator/closure captures):
+    // 1. Verify EVERY incoming edge to every visited `BlockParam` carries an alias of this
     //    exact `(cell, steps, ty)` (rejecting joins with other cells/values).
-    // 3. Verify no `CellAlloc(cell)` can execute on any path between `root_op` and any
-    //    promoted `Deref` site (which would re-allocate the cell while an older borrow is live).
+    // 2. Verify no `CellAlloc(cell)` can execute on any path between `root_op` and any
+    //    promoted `Deref`, `StoreThrough`, or visited `BlockParam` block entry (preventing stale
+    //    references across re-allocation, including self-loop backedges through `root_block`).
     if !visited_block_params.is_empty() {
-        if !stores.is_empty() {
-            return None;
-        }
         for &bp in &visited_block_params {
             let expected = aliases.get(&bp)?;
             let incomings = &index.param_incoming[bp];
@@ -1453,7 +1513,14 @@ fn audit_cell_borrow_root(
                 return None;
             }
         }
-        if !derefs.is_empty() {
+        let mut check_sites: Vec<(RBlockId, usize)> =
+            Vec::with_capacity(derefs.len() + stores.len() + visited_block_params.len());
+        check_sites.extend(derefs.iter().map(|&(b, o, _)| (b, o)));
+        check_sites.extend(stores.iter().map(|&(b, o, _)| (b, o)));
+        for &bp in &visited_block_params {
+            check_sites.push((index.param_block[bp]?, 0));
+        }
+        if !check_sites.is_empty() {
             let preds = preds_cache.get_or_insert_with(|| {
                 let mut p: IndexVec<RBlockId, Vec<RBlockId>> =
                     IndexVec::from_elem(Vec::new(), func.blocks.len());
@@ -1466,9 +1533,7 @@ fn audit_cell_borrow_root(
                 }
                 p
             });
-            let read_sites: Vec<(RBlockId, usize)> =
-                derefs.iter().map(|&(b, o, _)| (b, o)).collect();
-            if cell_realloc_between(func, preds, cell, root_block, root_op_idx, &read_sites) {
+            if cell_realloc_between(func, preds, cell, root_block, root_op_idx, &check_sites) {
                 return None;
             }
         }
@@ -1480,14 +1545,222 @@ fn audit_cell_borrow_root(
     Some(CellBorrowRootAudit { derefs, stores })
 }
 
-pub(crate) fn promote_cell_borrows_tracked(func: &mut FuncMut<'_>, table: &TypeTable) -> bool {
-    let mut eligible: BitSet<CellId> = BitSet::with_capacity(func.cells.len());
-    for (ci, c) in func.cells.iter_enumerated() {
-        if is_direct_non_cloning_cell(table, c.ty) {
-            eligible.insert(ci);
+/// Promotes single-store indirect aggregate cells (`CellAlloc(c); init = Aggregate(...);
+/// CellStore(c, init); BorrowView(Cell(c), ...)`) to value-rooted borrows (`BorrowView(Value(init),
+/// ...)`) so PEA immediately sees and scalarizes local `mut` iterators (`Chain`, `Flatten`,
+/// `Filter`, `Map`) and local `mut` closures capturing outer cells.
+///
+/// Soundness: requires `c.ty` to be `is_indirect`, non-ZST, non-transparent, non-union,
+/// `could_be_pea_type`; exactly one `CellAlloc(c)` dominating the sole `CellStore { cell: c, v:
+/// init }`; zero `CellLoad(c)`, zero `RawView(Cell(c))`, zero non-trivial `Drop(Cell(c))`; `init`
+/// freshly constructed in the same block as `CellStore` with sole use at that `CellStore`; every
+/// `BorrowView(Cell(c), path)` strictly dominated by the `CellStore` and having `PointerForm::Thin`
+/// when `path.is_empty()`. Because an `is_indirect` cell's `Thin` or field-projected borrows
+/// eagerly read `c[0]` = `init` (and `c` is never overwritten again), `Root::Value(init)` lowers
+/// identically even if PEA later leaves `init` escaped.
+fn promote_single_store_aggregate_cells(
+    func: &mut FuncMut<'_>,
+    table: &TypeTable,
+    cfg: &Cfg,
+) -> bool {
+    let n_cells = func.cells.len();
+    if n_cells == 0 {
+        return false;
+    }
+    let mut candidate: BitSet<CellId> = BitSet::with_capacity(n_cells);
+    for (ci, cell) in func.cells.iter_enumerated() {
+        let Some(desc) = table.get(cell.ty) else {
+            continue;
+        };
+        if desc.js.is_indirect
+            && !desc.layout.is_zst()
+            && desc.js.transparent.is_none()
+            && !desc.js.crosses_transparent_union
+            && could_be_pea_desc(table, cell.ty, desc)
+        {
+            candidate.insert(ci);
         }
     }
-    if eligible.is_empty() {
+    if candidate.is_empty() {
+        return false;
+    }
+
+    let mut disqualified: BitSet<CellId> = BitSet::with_capacity(n_cells);
+    let mut alloc_site: IndexVec<CellId, Option<(RBlockId, usize)>> =
+        IndexVec::from_elem(None, n_cells);
+    let mut store_site: IndexVec<CellId, Option<(RBlockId, usize, ValueId)>> =
+        IndexVec::from_elem(None, n_cells);
+    let mut borrow_sites: IndexVec<CellId, Vec<(RBlockId, usize)>> =
+        IndexVec::from_elem(Vec::new(), n_cells);
+    let mut use_counts: IndexVec<ValueId, u32> = IndexVec::from_elem(0, func.values.len());
+    let mut fresh_def_block: IndexVec<ValueId, Option<RBlockId>> =
+        IndexVec::from_elem(None, func.values.len());
+
+    for (bb, block) in func.blocks.iter_enumerated() {
+        let plain_len = block.plain_ops.len();
+        for (oi, op) in block.all_ops().enumerate() {
+            op.kind.for_each_use(|v| {
+                if let Some(slot) = use_counts.get_mut(v) {
+                    *slot = slot.saturating_add(1);
+                }
+            });
+            if oi < plain_len {
+                if let Some(res) = op.result {
+                    if matches!(
+                        op.kind,
+                        OpKind::Aggregate {
+                            active_field: None,
+                            ..
+                        } | OpKind::Const(ConstTree::Aggregate(_) | ConstTree::Variant { .. })
+                    ) {
+                        fresh_def_block[res] = Some(bb);
+                    }
+                }
+            }
+            match &op.kind {
+                OpKind::CellAlloc(c) if candidate.contains(*c) => {
+                    if oi >= plain_len || alloc_site[*c].is_some() {
+                        disqualified.insert(*c);
+                    } else {
+                        alloc_site[*c] = Some((bb, oi));
+                    }
+                }
+                OpKind::CellStore { cell: c, v } if candidate.contains(*c) => {
+                    if oi >= plain_len || store_site[*c].is_some() {
+                        disqualified.insert(*c);
+                    } else {
+                        store_site[*c] = Some((bb, oi, *v));
+                    }
+                }
+                OpKind::CellLoad(c)
+                | OpKind::RawView {
+                    root: Root::Cell(c),
+                    ..
+                } if candidate.contains(*c) => {
+                    disqualified.insert(*c);
+                }
+                OpKind::Drop {
+                    root: Root::Cell(c),
+                    glue,
+                    ..
+                } if candidate.contains(*c) && !matches!(glue, DropGlue::None) => {
+                    disqualified.insert(*c);
+                }
+                OpKind::BorrowView {
+                    root: Root::Cell(c),
+                    path,
+                    ..
+                } if candidate.contains(*c) => {
+                    let empty_ok = !path.is_empty()
+                        || op.result.is_some_and(|r| {
+                            let def = func.values[r];
+                            def.carrier == Carrier::Baseline
+                                && table.pointer_form(def.ty) == Some(PointerForm::Thin)
+                        });
+                    if oi >= plain_len || !empty_ok {
+                        disqualified.insert(*c);
+                    } else {
+                        borrow_sites[*c].push((bb, oi));
+                    }
+                }
+                _ => {}
+            }
+        }
+        block.term.for_each_use(|v| {
+            if let Some(slot) = use_counts.get_mut(v) {
+                *slot = slot.saturating_add(1);
+            }
+        });
+    }
+
+    let mut promoted: BTreeMap<CellId, ValueId> = BTreeMap::new();
+    for ci in func.cells.indices() {
+        if !candidate.contains(ci) || disqualified.contains(ci) || borrow_sites[ci].is_empty() {
+            continue;
+        }
+        let (Some((alloc_bb, alloc_idx)), Some((store_bb, store_idx, init_val))) =
+            (alloc_site[ci], store_site[ci])
+        else {
+            continue;
+        };
+        let init_def = func.values[init_val];
+        if init_def.ty != func.cells[ci].ty
+            || init_def.carrier != Carrier::Baseline
+            || use_counts[init_val] != 1
+            || fresh_def_block[init_val] != Some(store_bb)
+        {
+            continue;
+        }
+        let alloc_dom_store = if alloc_bb == store_bb {
+            alloc_idx < store_idx
+        } else {
+            cfg.doms.dominates(alloc_bb, store_bb)
+        };
+        if !alloc_dom_store {
+            continue;
+        }
+        let store_dom_all_borrows = borrow_sites[ci].iter().all(|&(b_bb, b_idx)| {
+            if b_bb == store_bb {
+                store_idx < b_idx
+            } else {
+                cfg.doms.dominates(store_bb, b_bb)
+            }
+        });
+        if !store_dom_all_borrows {
+            continue;
+        }
+        promoted.insert(ci, init_val);
+    }
+
+    if promoted.is_empty() {
+        return false;
+    }
+
+    let raw = func.raw_mut();
+    for block in &mut raw.blocks {
+        for op in &mut block.plain_ops {
+            if let OpKind::BorrowView {
+                root: root @ Root::Cell(_),
+                ..
+            } = &mut op.kind
+            {
+                if let Root::Cell(c) = *root {
+                    if let Some(&init_val) = promoted.get(&c) {
+                        *root = Root::Value(init_val);
+                    }
+                }
+            }
+        }
+        block.plain_ops.retain(|op| {
+            !matches!(
+                op.kind,
+                OpKind::CellAlloc(c)
+                    | OpKind::CellStore { cell: c, .. }
+                    | OpKind::Drop {
+                        root: Root::Cell(c),
+                        glue: DropGlue::None,
+                        ..
+                    } if promoted.contains_key(&c)
+            )
+        });
+    }
+    true
+}
+
+pub(crate) fn promote_cell_borrows_tracked(func: &mut FuncMut<'_>, table: &TypeTable) -> bool {
+    let mut whole_eligible: BitSet<CellId> = BitSet::with_capacity(func.cells.len());
+    let mut proj_eligible: BitSet<CellId> = BitSet::with_capacity(func.cells.len());
+    for (ci, c) in func.cells.iter_enumerated() {
+        if is_direct_non_cloning_cell(table, c.ty)
+            || (!table.is_indirect(c.ty) && is_unborrowed_unboxable_cell_ty(table, c.ty))
+        {
+            whole_eligible.insert(ci);
+            proj_eligible.insert(ci);
+        } else if is_unborrowed_unboxable_cell_ty(table, c.ty) {
+            proj_eligible.insert(ci);
+        }
+    }
+    if proj_eligible.is_empty() {
         return false;
     }
     let has_cell_borrow = func.blocks.iter().any(|block| {
@@ -1497,7 +1770,7 @@ pub(crate) fn promote_cell_borrows_tracked(func: &mut FuncMut<'_>, table: &TypeT
                 OpKind::BorrowView {
                     root: Root::Cell(cell),
                     ..
-                } if eligible.contains(cell)
+                } if proj_eligible.contains(cell)
             )
         })
     });
@@ -1522,7 +1795,12 @@ pub(crate) fn promote_cell_borrows_tracked(func: &mut FuncMut<'_>, table: &TypeT
             let Some(root_val) = op.result else {
                 continue;
             };
-            if !eligible.contains(cell) {
+            let allow_whole = whole_eligible.contains(cell);
+            if path.is_empty() {
+                if !allow_whole {
+                    continue;
+                }
+            } else if !proj_eligible.contains(cell) {
                 continue;
             }
             let cell_ty = func.cells[cell].ty;
@@ -1545,6 +1823,7 @@ pub(crate) fn promote_cell_borrows_tracked(func: &mut FuncMut<'_>, table: &TypeT
                 &mut preds_cache,
                 cell,
                 (root_block, root_op_idx, root_val, root_steps, root_ty),
+                allow_whole,
             ) else {
                 continue;
             };
@@ -2629,14 +2908,30 @@ struct EnumVariantSlots {
     fields: Vec<TypeId>,
 }
 
-/// Slot layout for a multi-variant `EnumRepr::Tag { fieldless: false }` enum node:
-/// slot `0` holds the virtual `tag` (`discr_ty`), followed by each variant's payload slots.
+/// Slot layout for a multi-variant scalarized enum node (`Tag`, `IntTag`, `NullNiche`,
+/// `SentinelNiche`, `ZeroNicheU32`, or `ErrBox`): slot `0` holds the virtual `tag` (`discr_ty`),
+/// followed by each variant's payload slots.
 #[derive(Clone, Debug, Eq, PartialEq)]
 struct EnumInfo {
     discr_ty: TypeId,
     discr_bytes: u8,
     variants: Vec<EnumVariantSlots>,
     slots: Vec<Shape>,
+    /// Whether every field of variant `i` has a synthesizable default `ConstTree`.
+    variant_has_default: Vec<bool>,
+    /// Whether every variant has synthesizable default `ConstTree`s (required for `BlockParam`s).
+    all_fields_have_default: bool,
+}
+
+impl EnumInfo {
+    /// Whether constructing `variant` can fill all inactive sibling variants' slots with defaults.
+    #[inline]
+    fn can_construct_variant(&self, variant: u32) -> bool {
+        self.variant_has_default
+            .iter()
+            .enumerate()
+            .all(|(idx, &ok)| idx == variant as usize || ok)
+    }
 }
 
 /// Virtual slot layout of a tracked object node.
@@ -2911,6 +3206,8 @@ struct DiscoverCx<'a> {
     is_call_result: IndexVec<ValueId, bool>,
     store_through_tys: LookupSet<TypeId>,
     discriminant_tys: LookupMap<TypeId, Vec<TypeId>>,
+    const_uints: LookupMap<ValueId, u64>,
+    fieldless_variant: LookupMap<ValueId, u32>,
     int_types: Option<IntTypeTableCache>,
     enum_info_cache: LookupMap<TypeId, Option<EnumInfo>>,
     agg_nodes: Vec<(NodeId, RBlockId, usize)>,
@@ -2926,6 +3223,10 @@ impl<'a> DiscoverCx<'a> {
         let mut is_call_result: IndexVec<ValueId, bool> = IndexVec::from_elem(false, n_values);
         let mut store_through_tys: LookupSet<TypeId> = LookupSet::new();
         let mut discriminant_tys: LookupMap<TypeId, Vec<TypeId>> = LookupMap::new();
+        let mut const_uints: LookupMap<ValueId, u64> = LookupMap::new();
+        let mut fieldless_variant: LookupMap<ValueId, u32> = LookupMap::new();
+        let mut mutated_fieldless_cand: BitSet<ValueId> = BitSet::with_capacity(n_values);
+        let mut move_pairs: Vec<(ValueId, ValueId)> = Vec::new();
         let mut phase1_ops: Vec<(RBlockId, usize)> = Vec::new();
         let mut phase2_ops: Vec<(RBlockId, usize)> = Vec::new();
         let mut post_scan = PeaPresence::default();
@@ -2933,6 +3234,17 @@ impl<'a> DiscoverCx<'a> {
         for (block_id, block) in func.blocks.iter_enumerated() {
             for (op_idx, op) in block.plain_ops.iter().enumerate() {
                 match &op.kind {
+                    OpKind::SetField { base, .. } | OpKind::SetDiscriminant { base, .. } => {
+                        mutated_fieldless_cand.insert(*base);
+                        continue;
+                    }
+                    OpKind::RawView {
+                        root: Root::Value(v),
+                        ..
+                    } => {
+                        mutated_fieldless_cand.insert(*v);
+                        continue;
+                    }
                     OpKind::StoreThrough { v, .. } => {
                         store_through_tys.insert(func.values[*v].ty);
                         continue;
@@ -2964,6 +3276,7 @@ impl<'a> DiscoverCx<'a> {
                     OpKind::Aggregate {
                         variant,
                         active_field,
+                        fields,
                         ..
                     } => {
                         post_scan.set(PeaPresence::AGGREGATE);
@@ -2971,8 +3284,19 @@ impl<'a> DiscoverCx<'a> {
                             if let Some(result) = op.result {
                                 built_variant[result] = Some(*variant);
                                 if func.values[result].carrier == Carrier::Baseline {
+                                    if fields.is_empty() {
+                                        fieldless_variant.insert(result, *variant);
+                                    }
                                     phase1_ops.push((block_id, op_idx));
                                 }
+                            }
+                        }
+                        continue;
+                    }
+                    OpKind::Const(ConstTree::Scalar { bits, .. }) => {
+                        if let Some(result) = op.result {
+                            if let Ok(v) = u64::try_from(*bits) {
+                                const_uints.insert(result, v);
                             }
                         }
                         continue;
@@ -2986,16 +3310,28 @@ impl<'a> DiscoverCx<'a> {
                         }
                         continue;
                     }
-                    OpKind::Const(ConstTree::Variant { variant, .. }) => {
+                    OpKind::Const(ConstTree::Variant { variant, fields }) => {
                         if let Some(result) = op.result {
                             built_variant[result] = Some(variant.0);
                             if func.values[result].carrier == Carrier::Baseline {
+                                if fields.is_empty() {
+                                    fieldless_variant.insert(result, variant.0);
+                                }
                                 phase1_ops.push((block_id, op_idx));
                             }
                         }
                         continue;
                     }
-                    OpKind::Move(_) | OpKind::Deref(_) => {
+                    OpKind::Move(src) => {
+                        if let Some(result) = op.result {
+                            if func.values[result].carrier == Carrier::Baseline {
+                                move_pairs.push((result, *src));
+                                phase1_ops.push((block_id, op_idx));
+                            }
+                        }
+                        continue;
+                    }
+                    OpKind::Deref(_) => {
                         if op
                             .result
                             .is_some_and(|r| func.values[r].carrier == Carrier::Baseline)
@@ -3005,10 +3341,19 @@ impl<'a> DiscoverCx<'a> {
                         continue;
                     }
                     OpKind::BorrowView {
-                        root: Root::Value(_),
+                        root: Root::Value(root_v),
                         ..
+                    } => {
+                        mutated_fieldless_cand.insert(*root_v);
+                        if op
+                            .result
+                            .is_some_and(|r| func.values[r].carrier == Carrier::Baseline)
+                        {
+                            phase2_ops.push((block_id, op_idx));
+                        }
+                        continue;
                     }
-                    | OpKind::Cast {
+                    OpKind::Cast {
                         kind: CastKind::PtrToPtr | CastKind::Subtype,
                         ..
                     } => {
@@ -3049,6 +3394,27 @@ impl<'a> DiscoverCx<'a> {
                 }
             }
         }
+        if !fieldless_variant.is_empty() {
+            fieldless_variant.retain(|v, _| !mutated_fieldless_cand.contains(*v));
+            for _ in 0..4 {
+                let mut moved_any = false;
+                for &(res, src) in &move_pairs {
+                    if fieldless_variant.contains_key(&res)
+                        || mutated_fieldless_cand.contains(res)
+                        || Shape::of(func, res) != Shape::of(func, src)
+                    {
+                        continue;
+                    }
+                    if let Some(&fv) = fieldless_variant.get(&src) {
+                        fieldless_variant.insert(res, fv);
+                        moved_any = true;
+                    }
+                }
+                if !moved_any {
+                    break;
+                }
+            }
+        }
         Self {
             func,
             table,
@@ -3056,6 +3422,8 @@ impl<'a> DiscoverCx<'a> {
             is_call_result,
             store_through_tys,
             discriminant_tys,
+            const_uints,
+            fieldless_variant,
             int_types: None,
             enum_info_cache: LookupMap::new(),
             agg_nodes: Vec::new(),
@@ -3115,11 +3483,23 @@ impl<'a> DiscoverCx<'a> {
     fn compute_enum_info(&mut self, ty: TypeId) -> Option<EnumInfo> {
         let table = self.table;
         let shape = pea_enum_shape(table, ty)?;
-        for variant in &shape.variants {
-            for &field_ty in &variant.fields {
-                default_const_tree(table, field_ty)?;
-            }
+        let variant_has_default: Vec<bool> = shape
+            .variants
+            .iter()
+            .map(|variant| {
+                variant
+                    .fields
+                    .iter()
+                    .all(|&field_ty| default_const_tree(table, field_ty).is_some())
+            })
+            .collect();
+        let non_default_count = variant_has_default.iter().filter(|&&ok| !ok).count();
+        // If two or more variants lack defaults, no variant can be constructed without needing a
+        // missing sibling default.
+        if non_default_count > 1 {
+            return None;
         }
+        let all_fields_have_default = non_default_count == 0;
         let (discr_ty, discr_bytes) = self.enum_discr_type(ty, &shape)?;
         let mut offset = 1usize;
         let mut variants = Vec::with_capacity(shape.variants.len());
@@ -3141,6 +3521,8 @@ impl<'a> DiscoverCx<'a> {
             discr_bytes,
             variants,
             slots,
+            variant_has_default,
+            all_fields_have_default,
         })
     }
 }
@@ -3257,8 +3639,19 @@ struct Analysis {
     /// `(child, parent)` links where a `BorrowView` rooted at `parent` stepped through `nested`
     /// into `child`; `child` and `parent` must agree on escape.
     view_parent_links: Vec<(NodeId, NodeId)>,
-    /// Nodes mutated via `SetField`/`SetDiscriminant` or `StoreThrough` through a tracked view.
-    mutated_nodes: Vec<bool>,
+    /// Per-slot mutation bitmask per node (`1u64 << slot`, or `u64::MAX` for whole-node writes
+    /// / slots `>= 64`). Lets loop-header unpinning and param creation stay per-slot so mutating
+    /// one field (or an enum's tag slot) never unpins immutable sibling/nested slots.
+    mutated_fields: Vec<u64>,
+    /// Nodes targeted by any mutable `BorrowView` or `RawView` (used to fail closed on loop-header
+    /// real-arg unpacking).
+    mut_borrowed_nodes: Vec<bool>,
+    /// Loop-header block-parameter nodes whose non-`Invoke` preheader edges may unpack real
+    /// incoming struct/tuple values via `OpKind::Field`.
+    unpackable_header_params: Vec<bool>,
+    /// Immutable fieldless-variant values (`Const(Variant { fields: [] })` / `Aggregate { fields: [] }`)
+    /// eligible for tag-only `StoreThrough(Whole(enum_node), v)` writes.
+    fieldless_variant: LookupMap<ValueId, u32>,
     escaped: Vec<bool>,
     escaped_count: usize,
     /// Cached all-node backward liveness computed when `func.has_invoke()`, reusable by
@@ -3351,7 +3744,10 @@ impl Analysis {
             nested: Vec::new(),
             has_nested: false,
             view_parent_links: Vec::new(),
-            mutated_nodes: Vec::new(),
+            mutated_fields: Vec::new(),
+            mut_borrowed_nodes: Vec::new(),
+            unpackable_header_params: Vec::new(),
+            fieldless_variant: LookupMap::new(),
             escaped: Vec::new(),
             escaped_count: 0,
             invoke_bwd_live: None,
@@ -3364,8 +3760,17 @@ impl Analysis {
                 .iter()
                 .any(|&(target, _)| !func.blocks[target].params.is_empty())
         });
-        let incoming: IndexVec<RBlockId, Vec<&[ValueId]>> = if has_param_target_edge {
-            cfg.reachable_incoming_args(func).into()
+        let incoming: IndexVec<RBlockId, Vec<(RBlockId, &[ValueId])>> = if has_param_target_edge {
+            let mut map: IndexVec<RBlockId, Vec<(RBlockId, &[ValueId])>> =
+                IndexVec::from_elem(Vec::new(), func.blocks.len());
+            for &pred in &cfg.doms.rpo {
+                for (target, args) in func.blocks[pred].term.edges() {
+                    if !func.blocks[target].params.is_empty() {
+                        map[target].push((pred, args));
+                    }
+                }
+            }
+            map
         } else {
             IndexVec::new()
         };
@@ -3374,6 +3779,66 @@ impl Analysis {
             analysis.decide(func, table, &incoming, cfg);
         }
         analysis
+    }
+
+    #[inline]
+    fn is_node_mutated(&self, node: NodeId) -> bool {
+        self.mutated_fields.get(node).copied().unwrap_or(0) != 0
+    }
+
+    #[inline]
+    fn is_slot_mutated(&self, node: NodeId, slot: usize) -> bool {
+        let mask = self.mutated_fields.get(node).copied().unwrap_or(0);
+        if mask == 0 {
+            return false;
+        }
+        if slot >= 64 {
+            return true;
+        }
+        (mask & (1u64 << slot)) != 0
+    }
+
+    #[inline]
+    fn mark_node_slot_mutated(&mut self, node: NodeId, slot: usize) {
+        if slot >= 64 {
+            self.mutated_fields[node] = u64::MAX;
+        } else {
+            self.mutated_fields[node] |= 1u64 << slot;
+        }
+    }
+
+    /// Returns `Some(variant)` if `v` is an immutable fieldless variant of `target_node`'s
+    /// `MultiEnum` type, allowing `StoreThrough(Whole(target_node), v)` to update only slot `0`
+    /// (the discriminant tag) without touching or cloning payload slots.
+    fn fieldless_store_variant(&self, func: &Func, target_node: NodeId, v: ValueId) -> Option<u32> {
+        let info = self.nodes[target_node].enum_info()?;
+        let &fv = self.fieldless_variant.get(&v)?;
+        if Shape::of(func, v) != self.nodes[target_node].shape {
+            return None;
+        }
+        info.variants
+            .get(fv as usize)
+            .is_some_and(|vi| vi.fields.is_empty())
+            .then_some(fv)
+    }
+
+    /// Whether `target` is a loop-header parameter allowed to unpack a real incoming value on
+    /// non-`Invoke` preheader edge `from -> to`.
+    #[inline]
+    fn can_unpack_on_edge(
+        &self,
+        target: NodeId,
+        from: RBlockId,
+        to: RBlockId,
+        func: &Func,
+        cfg: &Cfg,
+    ) -> bool {
+        self.unpackable_header_params
+            .get(target)
+            .copied()
+            .unwrap_or(false)
+            && !cfg.doms.dominates(to, from)
+            && !matches!(func.blocks[from].term, RTerm::Invoke { .. })
     }
 
     #[inline]
@@ -3437,12 +3902,12 @@ impl Analysis {
     }
 
     /// Whether `node` is an immutable baseline single-variant aggregate of plain non-cloning
-    /// fields (`Copy` scalar struct/tuple like `{ hi: u32, lo: u32 }`, or a small closure) that
-    /// can be materialized lazily at an escaping `OpKind::Aggregate`, `RTerm::Return`, or
-    /// non-loop-deeper cold `OpKind::Call` without escaping its defining block/loop. Read-only
-    /// `BorrowView`s are allowed because they stay virtual and never mutate `node`.
+    /// fields (`Copy` scalar struct/tuple like `{ hi: u32, lo: u32 }`, `ContentMatch`, or a small
+    /// closure) that can be materialized lazily at an escaping `OpKind::Aggregate`,
+    /// `RTerm::Return`, or cold/exit `OpKind::Call` without escaping its defining block/loop.
+    /// Read-only `BorrowView`s are allowed because they stay virtual and never mutate `node`.
     fn can_late_materialize(&self, node: NodeId, table: &TypeTable) -> bool {
-        if self.mutated_nodes[node] {
+        if self.is_node_mutated(node) {
             return false;
         }
         let info = &self.nodes[node];
@@ -3466,16 +3931,21 @@ impl Analysis {
             && candidates::field_reads_resolve(table, info.shape.ty, *variant, fields.len())
     }
 
-    /// Whether `node` is a small (`<= 4`-upvar) immutable baseline closure that may stay virtual
-    /// on hot paths and materialize right before an escaping `OpKind::Call` in `call_bb` (never
-    /// inside a deeper loop than its defining block).
-    fn can_late_materialize_closure_at_call(
+    /// Whether `node` may stay virtual on hot paths and materialize right before an escaping plain
+    /// `OpKind::Call` in `call_bb`:
+    /// - Small (`1..=4`-upvar) immutable baseline closures at any dominated `call_bb != info.block`
+    ///   not inside a deeper loop than `info.block`.
+    /// - Small (`1..=4`-field) immutable baseline structs/tuples (e.g. loop-header-unpacked
+    ///   `ContentMatch`) at a dominated loop-exit `call_bb` strictly outside a loop containing
+    ///   `info.block` (`loop_depths[call_bb] < loop_depths[info.block]`).
+    fn can_late_materialize_at_call(
         &self,
         node: NodeId,
         call_bb: RBlockId,
         table: &TypeTable,
         cfg: &Cfg,
         loop_headers: &[RBlockId],
+        loop_depths: &IndexVec<RBlockId, u32>,
     ) -> bool {
         if !self.can_late_materialize(node, table) {
             return false;
@@ -3488,14 +3958,15 @@ impl Analysis {
             table.get(info.shape.ty).map(|d| &d.kind),
             Some(TypeKind::Closure { upvars, .. }) if !upvars.is_empty() && upvars.len() <= 4
         );
-        if !is_small_closure {
-            return false;
+        if is_small_closure {
+            return !loop_headers.iter().any(|&header| {
+                info.block != header
+                    && cfg.doms.dominates(info.block, header)
+                    && cfg.doms.dominates(header, call_bb)
+            });
         }
-        !loop_headers.iter().any(|&header| {
-            info.block != header
-                && cfg.doms.dominates(info.block, header)
-                && cfg.doms.dominates(header, call_bb)
-        })
+        let arity = info.slots().len();
+        (1..=4).contains(&arity) && loop_depths[call_bb] < loop_depths[info.block]
     }
 
     /// The node `v` is an alias of, if the fixpoint kept it virtual.
@@ -3520,10 +3991,11 @@ impl Analysis {
         &mut self,
         func: &Func,
         table: &TypeTable,
-        incoming: &IndexVec<RBlockId, Vec<&[ValueId]>>,
+        incoming: &IndexVec<RBlockId, Vec<(RBlockId, &[ValueId])>>,
     ) {
         let mut cx = DiscoverCx::new(func, table);
         self.post_scan = cx.post_scan;
+        self.fieldless_variant = std::mem::take(&mut cx.fieldless_variant);
 
         // A block parameter is a node by its type alone — but only where it really is bound from
         // an incoming edge. The entry parameters come from the caller, and an unreachable block's
@@ -3556,7 +4028,11 @@ impl Analysis {
                         self.add_node(*param, block_id, ty, 0, fields, NodeOrigin::Direct);
                         continue;
                     }
-                    if let Some(info) = cx.enum_info(ty).cloned() {
+                    if let Some(info) = cx
+                        .enum_info(ty)
+                        .filter(|i| i.all_fields_have_default)
+                        .cloned()
+                    {
                         self.add_enum_node(*param, block_id, ty, info, NodeOrigin::Direct);
                         continue;
                     }
@@ -3565,7 +4041,7 @@ impl Analysis {
                     // variant — the shape discriminant jump-threading leaves at each arm.
                     let mut agreed: Option<u32> = None;
                     let mut all_known = true;
-                    for args in &incoming[block_id] {
+                    for &(_, args) in &incoming[block_id] {
                         let Some(arg) = args.get(position) else {
                             all_known = false;
                             break;
@@ -3595,16 +4071,21 @@ impl Analysis {
         let phase2_ops = std::mem::take(&mut cx.phase2_ops);
         loop {
             // Phase 1: discover non-BorrowView nodes and populate `self.nested` to a fixpoint so
-            // depth-2 `BorrowView` classification always sees complete nested parent->child edges.
+            // nested `BorrowView` classification always sees complete parent->child edges.
             loop {
                 let mut changed = false;
                 for &(parent, blk, op_idx) in &cx.agg_nodes {
-                    if let OpKind::Aggregate { fields, .. } =
-                        &func.blocks[blk].plain_ops[op_idx].kind
+                    if let OpKind::Aggregate {
+                        variant, fields, ..
+                    } = &func.blocks[blk].plain_ops[op_idx].kind
                     {
                         for (index, field) in fields.iter().enumerate() {
                             if let Some(child) = self.node_of(*field) {
-                                changed |= self.nested_insert(parent, index as u32, child);
+                                if let Some(slot) =
+                                    self.nodes[parent].slot_of(Some(*variant), index as u32)
+                                {
+                                    changed |= self.nested_insert(parent, slot as u32, child);
+                                }
                             }
                         }
                     }
@@ -3670,6 +4151,9 @@ impl Analysis {
                 fields,
             } => {
                 if let Some(info) = cx.enum_info(*aggregate_ty) {
+                    if !info.can_construct_variant(*variant) {
+                        return false;
+                    }
                     let Some(vinfo) = info.variants.get(*variant as usize) else {
                         return false;
                     };
@@ -3681,7 +4165,9 @@ impl Analysis {
                         return false;
                     }
                     let info = info.clone();
-                    self.add_enum_node(result, block, *aggregate_ty, info, NodeOrigin::Direct);
+                    let node_id =
+                        self.add_enum_node(result, block, *aggregate_ty, info, NodeOrigin::Direct);
+                    cx.agg_nodes.push((node_id, block, op_idx));
                     return true;
                 }
                 let Some(shape) = pea_variant_shape_allow_drop(table, *aggregate_ty, *variant)
@@ -3717,6 +4203,9 @@ impl Analysis {
                 };
                 if matches!(tree, ConstTree::Variant { .. }) {
                     if let Some(info) = cx.enum_info(ty) {
+                        if !info.can_construct_variant(variant) {
+                            return false;
+                        }
                         let Some(vinfo) = info.variants.get(variant as usize) else {
                             return false;
                         };
@@ -3764,17 +4253,10 @@ impl Analysis {
                 let Some(parent) = self.node_of(*base) else {
                     return false;
                 };
-                let NodeLayout::Single {
-                    variant: parent_variant,
-                    ..
-                } = self.nodes[parent].layout
-                else {
+                let Some(slot) = self.nodes[parent].slot_of(*variant, *field) else {
                     return false;
                 };
-                if variant.unwrap_or(parent_variant) != parent_variant {
-                    return false;
-                }
-                match self.nested_get(parent, *field) {
+                match self.nested_get(parent, slot as u32) {
                     Some(child) if self.nodes[child].shape == Shape::of(func, result) => {
                         self.node_of[result] = Some(child);
                         true
@@ -3840,22 +4322,22 @@ impl Analysis {
                 path,
                 ..
             } => {
-                let (view, parent_link) = if let Some(node) = self.node_of(*root) {
-                    match self.resolve_view_path(node, path) {
+                let (view, parent_links) = if let Some(node) = self.node_of(*root) {
+                    match self.resolve_view_path(node, path, table, &cx.const_uints) {
                         Some(found) => found,
                         None => return false,
                     }
                 } else if let Some(target) = self.view_of(*root) {
                     match (target, path.split_first()) {
-                        // Through a view of the whole object, the path names the field (depth 1 or 2).
+                        // Through a view of the whole object, the path names a field/nested child.
                         (ViewTarget::Whole(node), Some((Proj::Deref, rest))) => {
-                            match self.resolve_view_path(node, rest) {
+                            match self.resolve_view_path(node, rest, table, &cx.const_uints) {
                                 Some(found) => found,
                                 None => return false,
                             }
                         }
                         // A reborrow of a view of one field names the same field.
-                        (ViewTarget::Field { .. }, Some((Proj::Deref, []))) => (target, None),
+                        (ViewTarget::Field { .. }, Some((Proj::Deref, []))) => (target, Vec::new()),
                         _ => return false,
                     }
                 } else {
@@ -3866,9 +4348,7 @@ impl Analysis {
                         return false;
                     }
                 }
-                if let Some(parent) = parent_link {
-                    self.view_parent_links.push((view.node(), parent));
-                }
+                self.view_parent_links.extend(parent_links);
                 self.record_view(result, view);
                 true
             }
@@ -3936,40 +4416,45 @@ impl Analysis {
     }
 
     /// Resolves a `BorrowView` projection path rooted at `start_node`, supporting depth-0 (`[]`),
-    /// depth-1 (`[Field]` / `[Downcast, Field]`), and depth-2 paths stepping through a single
-    /// `self.nested` edge into a child node.
+    /// depth-1 (`[Field]` / `[Downcast, Field]` / constant array index), and up to 3 nested
+    /// `self.nested` hops (e.g. `Chain -> Option -> Rev -> Range -> start`).
     fn resolve_view_path(
         &self,
         start_node: NodeId,
         path: &[Proj],
-    ) -> Option<(ViewTarget, Option<NodeId>)> {
-        if let Some(target) = tracked_view(start_node, path, &self.nodes[start_node]) {
-            if let ViewTarget::Field { field: f, .. } = target {
-                if self.nodes[start_node].enum_info().is_none() {
-                    if let Some(child) = self.nested_get(start_node, f) {
-                        return Some((ViewTarget::Whole(child), Some(start_node)));
+        table: &TypeTable,
+        const_uints: &LookupMap<ValueId, u64>,
+    ) -> Option<(ViewTarget, Vec<(NodeId, NodeId)>)> {
+        let mut cur_node = start_node;
+        let mut rest = path;
+        let mut links: Vec<(NodeId, NodeId)> = Vec::new();
+        for hop in 0..4 {
+            if rest.is_empty() {
+                return Some((ViewTarget::Whole(cur_node), links));
+            }
+            let (slot, tail) = step_node_proj(&self.nodes[cur_node], rest, table, const_uints)?;
+            if hop < 3 {
+                if let Some(child) = self.nested_get(cur_node, slot as u32) {
+                    if child != cur_node {
+                        links.push((child, cur_node));
+                        cur_node = child;
+                        rest = tail;
+                        continue;
                     }
                 }
             }
-            return Some((target, None));
-        }
-        let NodeLayout::Single { variant, .. } = self.nodes[start_node].layout else {
+            if tail.is_empty() {
+                return Some((
+                    ViewTarget::Field {
+                        node: cur_node,
+                        field: slot as u32,
+                    },
+                    links,
+                ));
+            }
             return None;
-        };
-        let (first_field, rest) = match path {
-            [Proj::Field { field, .. }, rest @ ..] if variant == 0 && !rest.is_empty() => {
-                (*field, rest)
-            }
-            [Proj::Downcast { variant: k }, Proj::Field { field, .. }, rest @ ..]
-                if *k == variant && !rest.is_empty() =>
-            {
-                (*field, rest)
-            }
-            _ => return None,
-        };
-        let child = self.nested_get(start_node, first_field)?;
-        let child_view = tracked_view(child, rest, &self.nodes[child])?;
-        Some((child_view, Some(start_node)))
+        }
+        None
     }
 
     fn add_node(
@@ -4003,7 +4488,7 @@ impl Analysis {
         ty: TypeId,
         info: EnumInfo,
         origin: NodeOrigin,
-    ) {
+    ) -> NodeId {
         let id = self.nodes.len();
         self.nodes.push(Node {
             shape: Shape::baseline(ty),
@@ -4013,6 +4498,7 @@ impl Analysis {
             origin,
         });
         self.node_of[value] = Some(id);
+        id
     }
 
     /// Walks every use, seeds the nodes that need a real object, and closes the implications over
@@ -4021,20 +4507,29 @@ impl Analysis {
         &mut self,
         func: &Func,
         table: &TypeTable,
-        incoming: &IndexVec<RBlockId, Vec<&[ValueId]>>,
+        incoming: &IndexVec<RBlockId, Vec<(RBlockId, &[ValueId])>>,
         cfg: &Cfg,
     ) {
         let n_nodes = self.nodes.len();
-        self.mutated_nodes = vec![false; n_nodes];
+        self.mutated_fields = vec![0u64; n_nodes];
+        self.mut_borrowed_nodes = vec![false; n_nodes];
+        self.unpackable_header_params = vec![false; n_nodes];
         self.collect_mutated_nodes(func);
         let mut constraints = EscapeConstraints::new(n_nodes, self.has_nested);
         let loop_headers = collect_loop_headers(func, &cfg.doms);
-        let invoke_bwd_live =
-            self.seed_op_and_term_escapes(func, table, cfg, &loop_headers, &mut constraints);
+        let loop_depths = compute_loop_depths(func, cfg, &loop_headers);
+        let invoke_bwd_live = self.seed_op_and_term_escapes(
+            func,
+            table,
+            cfg,
+            &loop_headers,
+            &loop_depths,
+            &mut constraints,
+        );
         if self.has_nested {
             self.unpin_merges_and_loops(func, table, cfg, &loop_headers, &mut constraints);
         }
-        self.add_param_and_copy_implications(func, table, incoming, &mut constraints);
+        self.add_param_and_copy_implications(func, table, cfg, incoming, &mut constraints);
         let edges = constraints.build_edges(n_nodes);
         constraints.close_worklist(&edges);
         if !constraints.deferred_unpinned.is_empty() {
@@ -4049,14 +4544,54 @@ impl Analysis {
         for block in &func.blocks {
             for op in block.all_ops() {
                 match &op.kind {
-                    OpKind::SetField { base, .. } | OpKind::SetDiscriminant { base, .. } => {
+                    OpKind::SetField {
+                        base,
+                        variant,
+                        field,
+                        ..
+                    } => {
                         if let Some(node) = self.node_of(*base) {
-                            self.mutated_nodes[node] = true;
+                            match self.nodes[node].slot_of(*variant, *field) {
+                                Some(slot) => self.mark_node_slot_mutated(node, slot),
+                                None => self.mutated_fields[node] = u64::MAX,
+                            }
                         }
                     }
-                    OpKind::StoreThrough { ptr, .. } => {
-                        if let Some(view) = self.view_of(*ptr) {
-                            self.mutated_nodes[view.node()] = true;
+                    OpKind::SetDiscriminant { base, .. } => {
+                        if let Some(node) = self.node_of(*base) {
+                            if self.nodes[node].enum_info().is_some() {
+                                self.mark_node_slot_mutated(node, 0);
+                            } else {
+                                self.mutated_fields[node] = u64::MAX;
+                            }
+                        }
+                    }
+                    OpKind::StoreThrough { ptr, v } => match self.view_of(*ptr) {
+                        Some(ViewTarget::Field { node, field }) => {
+                            self.mark_node_slot_mutated(node, field as usize);
+                        }
+                        Some(ViewTarget::Whole(node)) => {
+                            if self.fieldless_store_variant(func, node, *v).is_some() {
+                                self.mark_node_slot_mutated(node, 0);
+                            } else {
+                                self.mutated_fields[node] = u64::MAX;
+                            }
+                        }
+                        None => {}
+                    },
+                    OpKind::BorrowView {
+                        root: Root::Value(v),
+                        mutable: true,
+                        ..
+                    }
+                    | OpKind::RawView {
+                        root: Root::Value(v),
+                        ..
+                    } => {
+                        if let Some(node) = self.node_of(*v) {
+                            self.mut_borrowed_nodes[node] = true;
+                        } else if let Some(view) = self.view_of(*v) {
+                            self.mut_borrowed_nodes[view.node()] = true;
                         }
                     }
                     _ => {}
@@ -4066,9 +4601,9 @@ impl Analysis {
     }
 
     /// Whether `child` is exclusively owned by `parent`'s defining `Aggregate` (with optional
-    /// `Move` chain) and has no direct reads/borrows outside `parent`. Required before allowing
-    /// in-place mutations on `child` through a depth-2 `BorrowView` rooted at `parent` so value
-    /// semantics (`mires-interp`) and JS object semantics agree.
+    /// `Move` chain) and has no pre-parent reads/borrows outside `parent`. Values projected *from*
+    /// `parent` (`OpKind::Field(parent, ..)` or `Deref` of a view through `parent`) access `child`
+    /// through `parent` and do not create an independent alias outside `parent`.
     fn child_exclusively_owned_by_parent(
         &self,
         func: &Func,
@@ -4087,11 +4622,29 @@ impl Analysis {
         if nest_count != 1 {
             return false;
         }
+        let child_def = self.nodes[child].def;
         let parent_def = self.nodes[parent].def;
+        let mut pre_parent: BTreeSet<ValueId> = BTreeSet::new();
+        pre_parent.insert(child_def);
+        loop {
+            let mut grew = false;
+            for block in &func.blocks {
+                for op in block.all_ops() {
+                    if let (Some(res), OpKind::Move(src)) = (op.result, &op.kind) {
+                        if pre_parent.contains(src) && pre_parent.insert(res) {
+                            grew = true;
+                        }
+                    }
+                }
+            }
+            if !grew {
+                break;
+            }
+        }
         for block in &func.blocks {
             let mut bad = false;
             block.term.for_each_use(|v| {
-                if self.node_of(v) == Some(child) {
+                if pre_parent.contains(&v) {
                     bad = true;
                 }
             });
@@ -4101,7 +4654,7 @@ impl Analysis {
             for op in block.all_ops() {
                 let mut uses_child = 0usize;
                 op.kind.for_each_use(|v| {
-                    if self.node_of(v) == Some(child) {
+                    if pre_parent.contains(&v) {
                         uses_child += 1;
                     }
                 });
@@ -4110,9 +4663,13 @@ impl Analysis {
                 }
                 let allowed = match &op.kind {
                     OpKind::Move(_) if uses_child == 1 => {
-                        op.result.and_then(|r| self.node_of(r)) == Some(child)
+                        op.result.is_some_and(|r| pre_parent.contains(&r))
                     }
                     OpKind::Aggregate { .. } if uses_child == 1 => op.result == Some(parent_def),
+                    OpKind::Drop {
+                        glue: DropGlue::None,
+                        ..
+                    } if uses_child == 1 => true,
                     _ => false,
                 };
                 if !allowed {
@@ -4152,6 +4709,7 @@ impl Analysis {
         table: &TypeTable,
         cfg: &Cfg,
         loop_headers: &[RBlockId],
+        loop_depths: &IndexVec<RBlockId, u32>,
         constraints: &mut EscapeConstraints,
     ) -> Option<NodeBitMatrix> {
         if self.has_views && constraints.track_unpinned {
@@ -4161,14 +4719,33 @@ impl Analysis {
                 }
             }
         }
-        for &(child, parent) in &self.view_parent_links {
-            constraints.implications.push((child, parent));
-            constraints.implications.push((parent, child));
-            if self.mutated_nodes[child]
-                && !self.child_exclusively_owned_by_parent(func, child, parent)
-            {
-                constraints.seed_node(child);
-                constraints.seed_node(parent);
+        if !self.view_parent_links.is_empty() {
+            // Propagate mutations upward across nested links so mutating a depth-2/3 leaf
+            // verifies exclusive ownership at every ancestor link along the chain.
+            let mut mutated_in_subtree: Vec<bool> = (0..self.nodes.len())
+                .map(|n| self.is_node_mutated(n))
+                .collect();
+            for _ in 0..4 {
+                let mut changed = false;
+                for &(child, parent) in &self.view_parent_links {
+                    if mutated_in_subtree[child] && !mutated_in_subtree[parent] {
+                        mutated_in_subtree[parent] = true;
+                        changed = true;
+                    }
+                }
+                if !changed {
+                    break;
+                }
+            }
+            for &(child, parent) in &self.view_parent_links {
+                constraints.implications.push((child, parent));
+                constraints.implications.push((parent, child));
+                if mutated_in_subtree[child]
+                    && !self.child_exclusively_owned_by_parent(func, child, parent)
+                {
+                    constraints.seed_node(child);
+                    constraints.seed_node(parent);
+                }
             }
         }
         for node in &self.nodes {
@@ -4222,7 +4799,15 @@ impl Analysis {
                 }
                 if let OpKind::StoreThrough { ptr, v } = &op.kind {
                     if let Some(ViewTarget::Whole(target_node)) = self.view_of(*ptr) {
-                        if let Some(src_node) = self.node_of(*v) {
+                        if self
+                            .fieldless_store_variant(func, target_node, *v)
+                            .is_some()
+                        {
+                            constraints.unpin_slot(target_node, 0);
+                            if let Some(src_node) = self.node_of(*v) {
+                                constraints.implications.push((target_node, src_node));
+                            }
+                        } else if let Some(src_node) = self.node_of(*v) {
                             if self.same_shape(target_node, src_node) {
                                 if self.nodes[src_node]
                                     .slots()
@@ -4243,8 +4828,15 @@ impl Analysis {
                         }
                     }
                 }
-                let mut allowed =
-                    self.allowed_uses(op, (bb, op_idx < plain_len), func, table, cfg, loop_headers);
+                let mut allowed = self.allowed_uses(
+                    op,
+                    (bb, op_idx < plain_len),
+                    func,
+                    table,
+                    cfg,
+                    loop_headers,
+                    loop_depths,
+                );
                 if let OpKind::Aggregate { fields, .. } = &op.kind {
                     if op.result.and_then(|r| self.node_of(r)).is_none() {
                         for v in fields {
@@ -4259,12 +4851,13 @@ impl Analysis {
                     if let OpKind::Call { args, .. } = &op.kind {
                         for v in args {
                             if let Some(child) = self.node_of(*v) {
-                                if self.can_late_materialize_closure_at_call(
+                                if self.can_late_materialize_at_call(
                                     child,
                                     bb,
                                     table,
                                     cfg,
                                     loop_headers,
+                                    loop_depths,
                                 ) {
                                     constraints.unpin_all(child, self.arity(child));
                                 }
@@ -4335,16 +4928,21 @@ impl Analysis {
             }
         }
 
-        // A merge cannot carry a nested node, and a loop header merges everything live at it, so
-        // a node whose block dominates a header — and so is live there — unpins its fields.
+        // A merge cannot carry a nested node, and a loop header merges every mutated slot live at
+        // it, so a node whose block strictly dominates a header unpins only its mutated slots —
+        // keeping immutable nested-child slots pinned across the loop header.
         if !headers.is_empty() {
             for (index, node) in self.nodes.iter().enumerate() {
-                if self.mutated_nodes[index]
+                if self.is_node_mutated(index)
                     && headers
                         .iter()
                         .any(|&header| node.block != header && doms.dominates(node.block, header))
                 {
-                    constraints.unpin_all(index, node.slots().len());
+                    for slot in 0..node.slots().len() {
+                        if self.is_slot_mutated(index, slot) {
+                            constraints.unpin_slot(index, slot as u32);
+                        }
+                    }
                 }
             }
         }
@@ -4371,11 +4969,104 @@ impl Analysis {
         }
     }
 
-    fn add_param_and_copy_implications(
+    /// Whether loop-header parameter `p` (at `block_id`, parameter slot `position`) is eligible
+    /// for preheader virtual unpacking via `OpKind::Field`:
+    /// - `block_id` is a loop header with at least one preheader edge and at least one backedge.
+    /// - `p` is a small (`1..=4` fields), single-variant, non-union, non-pinned, `!needs_drop`,
+    ///   unmutated, un-mutably-borrowed baseline aggregate whose fields are all `!needs_clone` and
+    ///   resolvable by `OpKind::Field`.
+    /// - Every backedge passes a same-shape virtual node (with at least one backedge `a != p`).
+    /// - Every preheader edge either passes a same-shape node or terminates in a non-`Invoke`
+    ///   terminator passing a matching-shape real value (unpackable via `OpKind::Field` at the end
+    ///   of that preheader block).
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "loop-header virtual unpacking check needs CFG, type table, and incoming edge slices"
+    )]
+    fn can_unpack_loop_header_param(
         &self,
         func: &Func,
         table: &TypeTable,
-        incoming: &IndexVec<RBlockId, Vec<&[ValueId]>>,
+        cfg: &Cfg,
+        block_id: RBlockId,
+        position: usize,
+        p: NodeId,
+        edges: &[(RBlockId, &[ValueId])],
+    ) -> bool {
+        if self.is_node_mutated(p) || self.mut_borrowed_nodes[p] {
+            return false;
+        }
+        let info = &self.nodes[p];
+        if info.shape.carrier != Carrier::Baseline {
+            return false;
+        }
+        let NodeLayout::Single { variant, fields } = &info.layout else {
+            return false;
+        };
+        if !(1..=4).contains(&fields.len()) {
+            return false;
+        }
+        let ty = info.shape.ty;
+        let Some(desc) = table.get(ty) else {
+            return false;
+        };
+        if table.variant_count(ty) > 1
+            || table.crosses_transparent_union(ty)
+            || desc.layout.needs_drop()
+            || desc.boundary() != PinnedBoundary::None
+            || desc.boundary_kind() != BoundaryKind::None
+            || desc.abi() == NominalAbi::C
+            || desc.candidate().is_special_repr()
+            || desc.js.transparent.is_some()
+            || !candidates::field_reads_resolve(table, ty, *variant, fields.len())
+            || fields
+                .iter()
+                .any(|f| f.carrier != Carrier::Baseline || table.needs_clone(f.ty))
+        {
+            return false;
+        }
+
+        let mut has_preheader = false;
+        let mut has_varying_backedge = false;
+        for &(pred, args) in edges {
+            let Some(&arg) = args.get(position) else {
+                return false;
+            };
+            let is_backedge = cfg.doms.dominates(block_id, pred);
+            let arg_node = self.node_of(arg);
+            if is_backedge {
+                let Some(a) = arg_node else {
+                    return false;
+                };
+                if !self.same_shape(p, a) {
+                    return false;
+                }
+                if a != p {
+                    has_varying_backedge = true;
+                }
+            } else {
+                has_preheader = true;
+                if Shape::of(func, arg) != info.shape {
+                    return false;
+                }
+                if matches!(func.blocks[pred].term, RTerm::Invoke { .. }) {
+                    // Never emit `OpKind::Field` into an `Invoke` preheader: only accept an
+                    // `Invoke` preheader when it already passes a same-shape node.
+                    if !arg_node.is_some_and(|a| self.same_shape(p, a)) {
+                        return false;
+                    }
+                }
+            }
+        }
+        has_preheader && has_varying_backedge
+    }
+
+    fn add_param_and_copy_implications(
+        &mut self,
+        func: &Func,
+        table: &TypeTable,
+        cfg: &Cfg,
+        incoming: &IndexVec<RBlockId, Vec<(RBlockId, &[ValueId])>>,
         constraints: &mut EscapeConstraints,
     ) {
         // A parameter follows its incoming arguments into escape, never the reverse: an escaped
@@ -4384,6 +5075,10 @@ impl Analysis {
         // node at all — is *materialized on that edge* by the rewrite instead of escaping
         // everywhere. A parameter whose incoming values disagree in shape can only be a real
         // object, so it is seeded; its virtual arguments stay virtual.
+        //
+        // Exception: a small non-mutated loop-header parameter receiving real/escaped values on
+        // non-`Invoke` preheader edge(s) and same-shape virtual nodes on backedge(s) unpacks its
+        // preheader incoming values via `OpKind::Field` into scalar loop-carried parameters.
         if !incoming.is_empty() {
             for (block_id, block) in func.blocks.iter_enumerated() {
                 if block.params.is_empty() || incoming[block_id].is_empty() {
@@ -4391,17 +5086,43 @@ impl Analysis {
                 }
                 for (position, param) in block.params.iter().enumerate() {
                     let param_node = self.node_of(*param);
-                    for args in &incoming[block_id] {
+                    let unpack_header = param_node.is_some_and(|p| {
+                        self.can_unpack_loop_header_param(
+                            func,
+                            table,
+                            cfg,
+                            block_id,
+                            position,
+                            p,
+                            &incoming[block_id],
+                        )
+                    });
+                    if unpack_header {
+                        if let Some(p) = param_node {
+                            self.unpackable_header_params[p] = true;
+                        }
+                    }
+                    for &(pred, args) in &incoming[block_id] {
                         let arg_node = args.get(position).and_then(|arg| self.node_of(*arg));
                         match (param_node, arg_node) {
                             (Some(p), Some(a)) if self.same_shape(p, a) => {
-                                constraints.implications.push((a, p));
+                                let unpackable_preheader = unpack_header
+                                    && !cfg.doms.dominates(block_id, pred)
+                                    && !matches!(func.blocks[pred].term, RTerm::Invoke { .. });
+                                if !unpackable_preheader {
+                                    constraints.implications.push((a, p));
+                                }
                                 if self.nodes[a].enum_info().is_some() {
                                     constraints.implications.push((p, a));
                                 }
                             }
                             (Some(p), _) => {
-                                constraints.seed_node(p);
+                                let unpackable_preheader = unpack_header
+                                    && !cfg.doms.dominates(block_id, pred)
+                                    && !matches!(func.blocks[pred].term, RTerm::Invoke { .. });
+                                if !unpackable_preheader {
+                                    constraints.seed_node(p);
+                                }
                             }
                             (None, Some(a)) if self.nodes[a].enum_info().is_some() => {
                                 constraints.seed_node(a);
@@ -4578,6 +5299,13 @@ impl Analysis {
                 }
                 let mut edge_materialized = vec![false; n_nodes];
                 for block in &func.blocks {
+                    if let RTerm::Return(Some(ret_v)) = block.term {
+                        if let Some(ret_node) = self.node_of(ret_v) {
+                            if is_candidate[ret_node] {
+                                edge_materialized[ret_node] = true;
+                            }
+                        }
+                    }
                     for (target, args) in block.term.edges() {
                         let target_params = &func.blocks[target].params;
                         for (pos, arg) in args.iter().enumerate() {
@@ -4643,6 +5371,10 @@ impl Analysis {
     ///
     /// Anything not listed here escapes, which is the point: a use this pass has never heard of
     /// falls through to the default arm and the object stays an object.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "PEA allowed-use audit needs op location, CFG, loop depths, and type table"
+    )]
     fn allowed_uses(
         &self,
         op: &Op,
@@ -4651,6 +5383,7 @@ impl Analysis {
         table: &TypeTable,
         cfg: &Cfg,
         loop_headers: &[RBlockId],
+        loop_depths: &IndexVec<RBlockId, u32>,
     ) -> AllowedUses {
         let shape_of = |v| Shape::of(func, v);
         // A virtual field has one physical shape. Unsupported reads or writes leave the object
@@ -4748,7 +5481,16 @@ impl Analysis {
                     AllowedUses::single(*ptr, ok)
                 }
                 Some(ViewTarget::Whole(target_node)) => {
-                    if let Some(src_node) = self.node_of(*v) {
+                    if self
+                        .fieldless_store_variant(func, target_node, *v)
+                        .is_some()
+                    {
+                        if self.node_of(*v).is_some() {
+                            AllowedUses::Two(*ptr, *v)
+                        } else {
+                            AllowedUses::One(*ptr)
+                        }
+                    } else if let Some(src_node) = self.node_of(*v) {
                         if self.same_shape(target_node, src_node)
                             && !self.nodes[src_node]
                                 .slots()
@@ -4771,7 +5513,9 @@ impl Analysis {
             // If the outer `Aggregate` is not a tracked node (e.g. a `[Word; 8]` array built
             // after an 80-round loop), an immutable scalar `Copy` struct can be materialized
             // right at this aggregate site without escaping its defining loop.
-            OpKind::Aggregate { fields, .. } => {
+            OpKind::Aggregate {
+                variant, fields, ..
+            } => {
                 let mut out = AllowedUses::None;
                 let push_allowed = |out: &mut AllowedUses, v: ValueId| match out {
                     AllowedUses::None => *out = AllowedUses::One(v),
@@ -4784,11 +5528,15 @@ impl Analysis {
                         for (index, v) in fields.iter().enumerate() {
                             // `None == None` would let a *view* sit here unnoticed, and the
                             // rewrite has no value to put in its place.
-                            if matches!(
-                                self.nested_get(parent, index as u32),
-                                Some(child) if self.node_of(*v) == Some(child)
-                            ) {
-                                push_allowed(&mut out, *v);
+                            if let Some(slot) =
+                                self.nodes[parent].slot_of(Some(*variant), index as u32)
+                            {
+                                if matches!(
+                                    self.nested_get(parent, slot as u32),
+                                    Some(child) if self.node_of(*v) == Some(child)
+                                ) {
+                                    push_allowed(&mut out, *v);
+                                }
                             }
                         }
                     }
@@ -4833,12 +5581,13 @@ impl Analysis {
                 let mut out = AllowedUses::None;
                 for &v in args {
                     if self.node_of(v).is_some_and(|child| {
-                        self.can_late_materialize_closure_at_call(
+                        self.can_late_materialize_at_call(
                             child,
                             bb,
                             table,
                             cfg,
                             loop_headers,
+                            loop_depths,
                         )
                     }) {
                         match &mut out {
@@ -4875,36 +5624,110 @@ fn collect_loop_headers(func: &Func, doms: &crate::jir::repr::Dominators) -> Vec
     headers
 }
 
-/// The target a tracked view's path names: `[]` is the whole object, `[Field]` is one field
-/// (behind the node's `Downcast` when it has one), and anything else is not tracked.
-fn tracked_view(node_id: NodeId, path: &[Proj], node: &Node) -> Option<ViewTarget> {
-    match path {
-        [] => Some(ViewTarget::Whole(node_id)),
-        [Proj::Field { field, .. }] => match &node.layout {
-            NodeLayout::MultiEnum(_) => node.slot_of(None, *field).map(|slot| ViewTarget::Field {
-                node: node_id,
-                field: slot as u32,
-            }),
-            NodeLayout::Single { variant: 0, .. } => Some(ViewTarget::Field {
-                node: node_id,
-                field: *field,
-            }),
-            NodeLayout::Single { .. } => None,
-        },
-        [Proj::Downcast { variant: k }, Proj::Field { field, .. }] => match &node.layout {
-            NodeLayout::MultiEnum(_) => {
-                node.slot_of(Some(*k), *field)
-                    .map(|slot| ViewTarget::Field {
-                        node: node_id,
-                        field: slot as u32,
-                    })
+/// Computes each block's natural-loop nesting depth across `loop_headers`.
+fn compute_loop_depths(
+    func: &Func,
+    cfg: &Cfg,
+    loop_headers: &[RBlockId],
+) -> IndexVec<RBlockId, u32> {
+    let n = func.blocks.len();
+    let mut depths: IndexVec<RBlockId, u32> = IndexVec::from_elem(0, n);
+    if loop_headers.is_empty() {
+        return depths;
+    }
+    let mut in_loop: BitSet<RBlockId> = BitSet::with_capacity(n);
+    let mut stack: Vec<RBlockId> = Vec::new();
+    for &header in loop_headers {
+        in_loop.clear();
+        stack.clear();
+        in_loop.insert(header);
+        for pred in cfg.reachable_preds(header) {
+            if cfg.doms.dominates(header, pred) && in_loop.insert(pred) {
+                stack.push(pred);
             }
-            NodeLayout::Single { variant, .. } if *k == *variant => Some(ViewTarget::Field {
-                node: node_id,
-                field: *field,
-            }),
+        }
+        while let Some(bb) = stack.pop() {
+            for pred in cfg.reachable_preds(bb) {
+                if in_loop.insert(pred) {
+                    stack.push(pred);
+                }
+            }
+        }
+        for bb in in_loop.iter() {
+            depths[bb] = depths[bb].saturating_add(1);
+        }
+    }
+    depths
+}
+
+/// Consumes one leading projection step (`Field`, `[Downcast, Field]`, or constant array
+/// `ConstantIndex`/`Index`) on `node`, returning `(slot_index, remaining_path)`.
+fn step_node_proj<'p>(
+    node: &Node,
+    path: &'p [Proj],
+    table: &TypeTable,
+    const_uints: &LookupMap<ValueId, u64>,
+) -> Option<(usize, &'p [Proj])> {
+    match path {
+        [Proj::Field { field, .. }, tail @ ..] => match &node.layout {
+            NodeLayout::MultiEnum(_) => node.slot_of(None, *field).map(|slot| (slot, tail)),
+            NodeLayout::Single { variant: 0, fields } if (*field as usize) < fields.len() => {
+                Some((*field as usize, tail))
+            }
             NodeLayout::Single { .. } => None,
         },
+        [Proj::Downcast { variant: k }, Proj::Field { field, .. }, tail @ ..] => {
+            match &node.layout {
+                NodeLayout::MultiEnum(_) => node.slot_of(Some(*k), *field).map(|slot| (slot, tail)),
+                NodeLayout::Single { variant, fields }
+                    if *k == *variant && (*field as usize) < fields.len() =>
+                {
+                    Some((*field as usize, tail))
+                }
+                NodeLayout::Single { .. } => None,
+            }
+        }
+        [Proj::ConstantIndex {
+            offset, from_end, ..
+        }, tail @ ..] => {
+            let NodeLayout::Single { variant: 0, fields } = &node.layout else {
+                return None;
+            };
+            let Some(TypeKind::Array { length, .. }) =
+                peeled_desc(table, node.shape.ty).map(|d| &d.kind)
+            else {
+                return None;
+            };
+            let idx = if *from_end {
+                if *offset == 0 {
+                    return None;
+                }
+                length.checked_sub(*offset)?
+            } else {
+                *offset
+            };
+            if idx < *length && (idx as usize) < fields.len() {
+                Some((idx as usize, tail))
+            } else {
+                None
+            }
+        }
+        [Proj::Index(idx_val), tail @ ..] => {
+            let NodeLayout::Single { variant: 0, fields } = &node.layout else {
+                return None;
+            };
+            let Some(TypeKind::Array { length, .. }) =
+                peeled_desc(table, node.shape.ty).map(|d| &d.kind)
+            else {
+                return None;
+            };
+            let &idx = const_uints.get(idx_val)?;
+            if idx < *length && (idx as usize) < fields.len() {
+                Some((idx as usize, tail))
+            } else {
+                None
+            }
+        }
         _ => None,
     }
 }
@@ -4955,6 +5778,8 @@ fn rewrite(func: &Func, table: &TypeTable, analysis: &Analysis, cfg: &Cfg) -> Op
         live_in: live_nodes(func, analysis, cfg),
         constants: LookupMap::new(),
         materialized: LookupMap::new(),
+        unpacked: LookupMap::new(),
+        unpacked_header_field_params: BTreeSet::new(),
         invoke_ops,
         params_added: 0,
     };
@@ -4974,6 +5799,11 @@ fn rewrite(func: &Func, table: &TypeTable, analysis: &Analysis, cfg: &Cfg) -> Op
             }
         }
     }
+    if !rewriter.unpacked_header_field_params.is_empty()
+        && collapse_invariant_unpacked_params(&mut built, &rewriter.unpacked_header_field_params)
+    {
+        crate::opt::dce::cleanup::compact_values(&mut built);
+    }
     let input_policy = func
         .values
         .iter()
@@ -4982,6 +5812,128 @@ fn rewrite(func: &Func, table: &TypeTable, analysis: &Analysis, cfg: &Cfg) -> Op
         });
     built.verify_carriers(table, input_policy).ok()?;
     Some((built, rewriter.params_added))
+}
+
+/// Collapses loop-invariant field parameters introduced by loop-header real-argument unpacking
+/// (where every incoming edge passes either `param` itself or the exact same strictly-dominating
+/// preheader value `v`, such as `schema: &Schema` in `ContentMatch`) directly to `v`.
+///
+/// Unlike general `dce` trivial-parameter elimination, this runs even when `v` is a single-use
+/// preheader `OpKind::Field` so `opt::licm` immediately sees `v` as loop-invariant and hoists
+/// downstream `Freeze` loads out of the loop.
+fn collapse_invariant_unpacked_params(
+    func: &mut Func,
+    unpacked_params: &BTreeSet<(RBlockId, ValueId)>,
+) -> bool {
+    let cfg = Cfg::of(func);
+    let mut def_block: IndexVec<ValueId, Option<RBlockId>> =
+        IndexVec::from_elem(None, func.values.len());
+    let mut moved: BitSet<ValueId> = BitSet::with_capacity(func.values.len());
+    for (bb, block) in func.blocks.iter_enumerated() {
+        for &p in &block.params {
+            def_block[p] = Some(bb);
+        }
+        for op in block.all_ops() {
+            if let Some(res) = op.result {
+                def_block[res] = Some(bb);
+            }
+            if let Some(m) = op.kind.moved() {
+                moved.insert(m);
+            }
+        }
+    }
+
+    let mut target_blocks: BTreeSet<RBlockId> = BTreeSet::new();
+    for &(bb, _) in unpacked_params {
+        target_blocks.insert(bb);
+    }
+
+    let mut removals: BTreeMap<RBlockId, Vec<usize>> = BTreeMap::new();
+    let mut replacements: Vec<(ValueId, ValueId)> = Vec::new();
+
+    for &bb in &target_blocks {
+        let mut incoming: Vec<Vec<ValueId>> = Vec::new();
+        for block in &func.blocks {
+            for (target, args) in block.term.edges() {
+                if target == bb {
+                    incoming.push(args.to_vec());
+                }
+            }
+        }
+        if incoming.is_empty() {
+            continue;
+        }
+        for (pos, &param) in func.blocks[bb].params.iter().enumerate() {
+            if !unpacked_params.contains(&(bb, param)) || moved.contains(param) {
+                continue;
+            }
+            let mut single: Option<ValueId> = None;
+            let mut ok = true;
+            for args in &incoming {
+                let Some(&arg) = args.get(pos) else {
+                    ok = false;
+                    break;
+                };
+                if arg == param {
+                    continue;
+                }
+                match single {
+                    None => single = Some(arg),
+                    Some(prev) if prev == arg => {}
+                    Some(_) => {
+                        ok = false;
+                        break;
+                    }
+                }
+            }
+            if !ok {
+                continue;
+            }
+            let Some(val) = single else {
+                continue;
+            };
+            if val == param
+                || moved.contains(val)
+                || func.values[val].ty != func.values[param].ty
+                || func.values[val].carrier != func.values[param].carrier
+            {
+                continue;
+            }
+            let Some(val_bb) = def_block[val] else {
+                continue;
+            };
+            if val_bb == bb || !cfg.doms.dominates(val_bb, bb) {
+                continue;
+            }
+            replacements.push((param, val));
+            removals.entry(bb).or_default().push(pos);
+        }
+    }
+
+    if replacements.is_empty() {
+        return false;
+    }
+
+    substitute_dense(func, &replacements);
+    for (bb, mut positions) in removals {
+        positions.sort_unstable();
+        positions.dedup();
+        for &pos in positions.iter().rev() {
+            func.blocks[bb].params.remove(pos);
+        }
+        for block in &mut func.blocks {
+            block.term.for_each_target_mut(|target| {
+                if target.block == bb {
+                    for &pos in positions.iter().rev() {
+                        if pos < target.args.len() {
+                            target.args.remove(pos);
+                        }
+                    }
+                }
+            });
+        }
+    }
+    true
 }
 
 /// Backward node liveness over `active` nodes: `live_in[b]` contains every `node ∈ active`
@@ -5147,6 +6099,13 @@ struct Rewriter<'a> {
     /// Per predecessor block, the real object built for a virtual node one of its edges passes
     /// into a real parameter — one `Aggregate` per block however many edges share it (lookup-only).
     materialized: LookupMap<(RBlockId, NodeId), ValueId>,
+    /// Per preheader block, the unpacked scalar `OpKind::Field` values read out of a real incoming
+    /// struct/tuple value for an unpackable loop-header parameter (lookup-only).
+    unpacked: LookupMap<(RBlockId, ValueId, Option<u32>), Vec<ValueId>>,
+    /// `(header_bb, field_param)` pairs created for unpackable loop-header parameters so
+    /// loop-invariant unpacked fields (e.g. `schema: &Schema`) collapse straight to their
+    /// preheader value for LICM.
+    unpacked_header_field_params: BTreeSet<(RBlockId, ValueId)>,
     /// Remapped protected ops for `RTerm::Invoke` blocks, prepared during the RPO op walk so
     /// their result values are mapped before `normal` successors run.
     invoke_ops: IndexVec<RBlockId, Option<InvokeOp>>,
@@ -5304,7 +6263,7 @@ impl Rewriter<'_> {
         for node in live_nodes {
             let vi = self.virt_idx[node];
             let arity = analysis.arity(node);
-            if processed.len() == 1 && (!header || !analysis.mutated_nodes[node]) {
+            if processed.len() == 1 && (!header || !analysis.is_node_mutated(node)) {
                 let pred_vals = self.exit_get(processed[0], vi)?;
                 if pred_vals.len() < arity {
                     return None;
@@ -5313,11 +6272,11 @@ impl Rewriter<'_> {
                 continue;
             }
             let origin = old.values[analysis.nodes[node].def].origin;
-            let force_param = header && analysis.mutated_nodes[node];
             let mut passed_fields: Vec<u32> = Vec::new();
             let mut values = Vec::with_capacity(arity);
             for field in 0..arity {
                 let first = *self.exit_get(processed[0], vi)?.get(field)?;
+                let force_param = header && analysis.is_slot_mutated(node, field);
                 let mut all_same = !force_param;
                 let mut all_values = first.value().is_some();
                 for &pred in &processed[1..] {
@@ -5370,10 +6329,20 @@ impl Rewriter<'_> {
     /// One block parameter per field of `node`.
     fn fresh_params(&mut self, id: RBlockId, node: NodeId, origin: OriginId) -> Vec<FieldVal> {
         let fields = self.analysis.nodes[node].slots();
+        let track_unpacked = self
+            .analysis
+            .unpackable_header_params
+            .get(node)
+            .copied()
+            .unwrap_or(false);
         self.params_added += fields.len() as u32;
         let mut out = Vec::with_capacity(fields.len());
         for &shape in fields {
-            out.push(FieldVal::Value(self.field_param(id, shape, origin)));
+            let p = self.field_param(id, shape, origin);
+            if track_unpacked {
+                self.unpacked_header_field_params.insert((id, p));
+            }
+            out.push(FieldVal::Value(p));
         }
         out
     }
@@ -5576,7 +6545,7 @@ impl Rewriter<'_> {
         id: RBlockId,
         info: &EnumInfo,
         active_variant: u32,
-        active_values: &[ValueId],
+        active_values: &[FieldVal],
         origin: OriginId,
     ) -> Option<Vec<FieldVal>> {
         let active = active_variant as usize;
@@ -5598,7 +6567,7 @@ impl Rewriter<'_> {
         )));
         for (idx, variant) in info.variants.iter().enumerate() {
             if idx == active {
-                out.extend(active_values.iter().copied().map(FieldVal::Value));
+                out.extend_from_slice(active_values);
             } else {
                 for &field_ty in &variant.fields {
                     let default_tree = default_const_tree(self.table, field_ty)?;
@@ -5633,10 +6602,19 @@ impl Rewriter<'_> {
                 variant, fields, ..
             } => {
                 if let Some(info) = enum_info {
-                    let mapped = fields
+                    let mapped: Vec<FieldVal> = fields
                         .iter()
-                        .map(|f| self.value(*f))
-                        .collect::<Option<Vec<_>>>()?;
+                        .enumerate()
+                        .map(|(index, field)| {
+                            let slot = node_info.slot_of(Some(*variant), index as u32)?;
+                            match analysis.nested_get(node, slot as u32) {
+                                Some(child) if analysis.live_node(*field) == Some(child) => {
+                                    Some(FieldVal::Node(child))
+                                }
+                                _ => self.value(*field).map(FieldVal::Value),
+                            }
+                        })
+                        .collect::<Option<_>>()?;
                     self.define_enum_slots(id, info, *variant, &mapped, origin)?
                 } else {
                     fields
@@ -5665,10 +6643,10 @@ impl Rewriter<'_> {
                     if trees.len() != vinfo.fields.len() {
                         return None;
                     }
-                    let active_values: Vec<ValueId> = trees
+                    let active_values: Vec<FieldVal> = trees
                         .iter()
                         .zip(&vinfo.fields)
-                        .map(|(t, &ty)| self.emit_const(id, t.clone(), ty, origin))
+                        .map(|(t, &ty)| FieldVal::Value(self.emit_const(id, t.clone(), ty, origin)))
                         .collect();
                     self.define_enum_slots(id, info, variant, &active_values, origin)?
                 } else {
@@ -5717,10 +6695,15 @@ impl Rewriter<'_> {
             // A move renames, a deref of a whole-object view reads it, and a `Field` naming a
             // nested node names the node: either way it is already in the state under this id.
             OpKind::Move(_) | OpKind::Deref(_) => return Some(true),
-            OpKind::Field { base, field, .. } => {
+            OpKind::Field {
+                base,
+                variant,
+                field,
+            } => {
                 let base = analysis.live_node(*base)?;
-                let slot = *state.get(self.virt_idx[base])?.get(*field as usize)?;
-                return (slot == FieldVal::Node(node)).then_some(true);
+                let slot = analysis.nodes[base].slot_of(*variant, *field)?;
+                let slot_val = *state.get(self.virt_idx[base])?.get(slot)?;
+                return (slot_val == FieldVal::Node(node)).then_some(true);
             }
             _ => return Some(false),
         };
@@ -5787,7 +6770,17 @@ impl Rewriter<'_> {
                         .get_mut(field as usize)? = value;
                 }
                 Some(ViewTarget::Whole(target_node)) => {
-                    if let Some(src_node) = analysis.live_node(*v) {
+                    if let Some(fv) = analysis.fieldless_store_variant(self.old, target_node, *v) {
+                        let info = analysis.nodes[target_node].enum_info()?;
+                        let discr = info.variants.get(fv as usize)?.logical_discr;
+                        let tag_tree = ConstTree::Scalar {
+                            bits: mask(discr as u128, info.discr_bytes),
+                            width: IntWidth::from_bytes(info.discr_bytes)?,
+                        };
+                        let new_tag = self.emit_const(id, tag_tree, info.discr_ty, op.origin);
+                        *state.get_mut(self.virt_idx[target_node])?.get_mut(0)? =
+                            FieldVal::Value(new_tag);
+                    } else if let Some(src_node) = analysis.live_node(*v) {
                         if !analysis.same_shape(target_node, src_node) {
                             return Some(false);
                         }
@@ -6066,14 +7059,21 @@ impl Rewriter<'_> {
         for (position, &param) in old.blocks[to].params.iter().enumerate() {
             let arg = *args.get(position)?;
             match analysis.live_node(param) {
-                Some(target) => {
-                    let node = analysis.live_node(arg)?;
-                    if !analysis.same_shape(node, target) {
-                        return None;
+                Some(target) => match analysis.live_node(arg) {
+                    Some(node) => {
+                        if !analysis.same_shape(node, target) {
+                            return None;
+                        }
+                        let values = self.exit_get(from, self.virt_idx[node])?;
+                        out.extend(self.field_values_from(node, values)?);
                     }
-                    let values = self.exit_get(from, self.virt_idx[node])?;
-                    out.extend(self.field_values_from(node, values)?);
-                }
+                    None => {
+                        if !analysis.can_unpack_on_edge(target, from, to, old, self.cfg) {
+                            return None;
+                        }
+                        out.extend(self.unpack_real_arg(from, arg, target)?);
+                    }
+                },
                 None => match analysis.live_node(arg) {
                     Some(node) => {
                         if analysis.nodes[node].shape != Shape::of(old, param) {
@@ -6096,6 +7096,44 @@ impl Rewriter<'_> {
                 out.push(value);
             }
         }
+        Some(out)
+    }
+
+    /// Unpacks a real incoming struct/tuple argument on a non-`Invoke` loop-preheader edge via
+    /// `OpKind::Field`, caching once per `(from, base, downcast)` in `from`.
+    fn unpack_real_arg(
+        &mut self,
+        from: RBlockId,
+        old_arg: ValueId,
+        target_node: NodeId,
+    ) -> Option<Vec<ValueId>> {
+        let base = self.value(old_arg)?;
+        let info = &self.analysis.nodes[target_node];
+        if info.shape.carrier != Carrier::Baseline || self.shape(base) != info.shape {
+            return None;
+        }
+        let downcast = info.downcast();
+        let cache_key = (from, base, downcast);
+        if let Some(cached) = self.unpacked.get(&cache_key) {
+            return Some(cached.clone());
+        }
+        let fields = info.slots();
+        let origin = self.old.values[old_arg].origin;
+        let mut out = Vec::with_capacity(fields.len());
+        for (field, shape) in fields.iter().enumerate() {
+            let read = self.builder.op(
+                from,
+                OpKind::Field {
+                    base,
+                    variant: downcast,
+                    field: field as u32,
+                },
+                shape.ty,
+                origin,
+            );
+            out.push(read);
+        }
+        self.unpacked.insert(cache_key, out.clone());
         Some(out)
     }
 
@@ -6652,6 +7690,1729 @@ mod guard_tests {
                 .iter()
                 .any(|op| matches!(op.kind, OpKind::Drop { .. })),
             "live DropGlue::Direct must escape and remain intact"
+        );
+    }
+
+    fn make_content_match_interns() -> (Interns, crate::jir::interns::StrId) {
+        use crate::jir::types::{EnumMeta, VariantDescriptor};
+
+        const BOOL: TypeId = TypeId(20);
+        const STATES_VEC: TypeId = TypeId(21);
+        const SCHEMA: TypeId = TypeId(22);
+        const REF_SCHEMA: TypeId = TypeId(23);
+        const CONTENT_MATCH: TypeId = TypeId(24);
+        const OPT_CM: TypeId = TypeId(25);
+
+        let mut interns = Interns::new();
+        let align4 = NonZeroU64::new(4).unwrap();
+        let align8 = NonZeroU64::new(8).unwrap();
+
+        let mut u32_js = base_js(U32);
+        u32_js.shape = JsShape::Int(IntFacts {
+            signed: false,
+            width: IntWidth::W32,
+        });
+        u32_js.is_freeze = true;
+        interns.intern_type(TypeDescriptor {
+            id: U32,
+            name: None,
+            kind: TypeKind::Integer {
+                signed: false,
+                width: IntWidth::W32,
+            },
+            layout: LayoutFacts::sized(4, align4),
+            js: u32_js,
+        });
+        let mut bool_js = base_js(BOOL);
+        bool_js.is_freeze = true;
+        interns.intern_type(TypeDescriptor {
+            id: BOOL,
+            name: None,
+            kind: TypeKind::Bool,
+            layout: LayoutFacts::sized(1, NonZeroU64::MIN),
+            js: bool_js,
+        });
+
+        let s_buf = interns.intern_str("buf");
+        let s_len = interns.intern_str("len");
+        let s_states = interns.intern_str("states");
+        let s_schema = interns.intern_str("schema");
+        let s_id = interns.intern_str("id");
+        let s_none = interns.intern_str("None");
+        let s_some = interns.intern_str("Some");
+        let s_f0 = interns.intern_str("0");
+        let s_sv = interns.intern_str("StatesVec");
+        let s_sc = interns.intern_str("Schema");
+        let s_cm = interns.intern_str("ContentMatch");
+        let s_opaque = interns.intern_str("opaque_step");
+
+        let mut sv_js = base_js(STATES_VEC);
+        sv_js.is_indirect = true;
+        sv_js.needs_clone = true;
+        sv_js.is_freeze = true;
+        interns.intern_type(TypeDescriptor {
+            id: STATES_VEC,
+            name: None,
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 21,
+                },
+                args: Vec::new(),
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: s_sv,
+                    fields: IndexVec::from(vec![
+                        FieldDescriptor {
+                            key: FieldKey::Name(s_buf),
+                            ty: U32,
+                            offset: 0,
+                        },
+                        FieldDescriptor {
+                            key: FieldKey::Name(s_len),
+                            ty: U32,
+                            offset: 4,
+                        },
+                    ]),
+                    meta: StructMeta::default(),
+                },
+            },
+            layout: LayoutFacts::sized(8, align4),
+            js: sv_js,
+        });
+
+        let mut schema_js = base_js(SCHEMA);
+        schema_js.is_indirect = true;
+        schema_js.needs_clone = true;
+        schema_js.is_freeze = true;
+        interns.intern_type(TypeDescriptor {
+            id: SCHEMA,
+            name: None,
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 22,
+                },
+                args: Vec::new(),
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: s_sc,
+                    fields: IndexVec::from(vec![FieldDescriptor {
+                        key: FieldKey::Name(s_states),
+                        ty: STATES_VEC,
+                        offset: 0,
+                    }]),
+                    meta: StructMeta::default(),
+                },
+            },
+            layout: LayoutFacts::sized(8, align4),
+            js: schema_js,
+        });
+
+        let mut ref_schema_js = base_js(REF_SCHEMA);
+        ref_schema_js.shape = JsShape::Pointer(PointerForm::Thin);
+        ref_schema_js.is_freeze = true;
+        interns.intern_type(TypeDescriptor {
+            id: REF_SCHEMA,
+            name: None,
+            kind: TypeKind::Reference {
+                pointee: SCHEMA,
+                mutable: false,
+            },
+            layout: LayoutFacts::sized(8, align8),
+            js: ref_schema_js,
+        });
+
+        let mut cm_js = base_js(CONTENT_MATCH);
+        cm_js.is_indirect = true;
+        cm_js.needs_clone = true;
+        cm_js.is_freeze = true;
+        interns.intern_type(TypeDescriptor {
+            id: CONTENT_MATCH,
+            name: None,
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 24,
+                },
+                args: Vec::new(),
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: s_cm,
+                    fields: IndexVec::from(vec![
+                        FieldDescriptor {
+                            key: FieldKey::Name(s_schema),
+                            ty: REF_SCHEMA,
+                            offset: 0,
+                        },
+                        FieldDescriptor {
+                            key: FieldKey::Name(s_id),
+                            ty: U32,
+                            offset: 8,
+                        },
+                    ]),
+                    meta: StructMeta::default(),
+                },
+            },
+            layout: LayoutFacts::sized(16, align8),
+            js: cm_js,
+        });
+
+        let mut opt_js = base_js(OPT_CM);
+        opt_js.is_indirect = true;
+        opt_js.needs_clone = true;
+        opt_js.shape = JsShape::Enum(WireEnumRepr::Tag { fieldless: false });
+        interns.intern_type(TypeDescriptor {
+            id: OPT_CM,
+            name: None,
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 25,
+                },
+                args: Vec::new(),
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Enum {
+                    variants: IndexVec::from(vec![
+                        VariantDescriptor {
+                            name: s_none,
+                            logical_discr: 0,
+                            fields: IndexVec::new(),
+                        },
+                        VariantDescriptor {
+                            name: s_some,
+                            logical_discr: 1,
+                            fields: IndexVec::from(vec![FieldDescriptor {
+                                key: FieldKey::Name(s_f0),
+                                ty: CONTENT_MATCH,
+                                offset: 0,
+                            }]),
+                        },
+                    ]),
+                    tag_layout: mires_object::jir::types::EnumTagLayout::None,
+                    result_ok_variant: None,
+                    tag_key: None,
+                    meta: EnumMeta::default(),
+                },
+            },
+            layout: LayoutFacts::sized(24, align8),
+            js: opt_js,
+        });
+        (interns, s_opaque)
+    }
+
+    #[test]
+    fn loop_header_real_param_unpacking_collapses_invariant_field_and_enables_licm() {
+        use crate::jir::origin::CallerLocation;
+        use crate::jir::semantic::{CallSemantic, DirectItemRef};
+
+        const BOOL: TypeId = TypeId(20);
+        const STATES_VEC: TypeId = TypeId(21);
+        const SCHEMA: TypeId = TypeId(22);
+        const REF_SCHEMA: TypeId = TypeId(23);
+        const CONTENT_MATCH: TypeId = TypeId(24);
+        const OPT_CM: TypeId = TypeId(25);
+
+        let (interns, s_opaque) = make_content_match_interns();
+
+        let mut b = make_builder(vec![CONTENT_MATCH, U32], OPT_CM);
+        let entry = FuncBuilder::ENTRY;
+        let header = b.block();
+        let body = b.block();
+        let exit = b.block();
+
+        let self_cm = b.param(CONTENT_MATCH, O);
+        let limit = b.param(U32, O);
+        let c0 = b.op(
+            entry,
+            OpKind::Const(ConstTree::Scalar {
+                bits: 0,
+                width: IntWidth::W32,
+            }),
+            U32,
+            O,
+        );
+        let d = b.block_param(header, CONTENT_MATCH, O);
+        let i = b.block_param(header, U32, O);
+        b.terminate(
+            entry,
+            RTerm::Goto(BlockTarget::new(header, vec![self_cm, c0])),
+        );
+
+        let cond = b.op(
+            header,
+            OpKind::Binary {
+                op: BinaryOp::Lt,
+                l: i,
+                r: limit,
+                ty: U32,
+            },
+            BOOL,
+            O,
+        );
+        b.terminate(
+            header,
+            RTerm::Switch {
+                scrut: cond,
+                scrut_ty: BOOL,
+                cases: vec![SwitchCase::bare(1, body)],
+                default: BlockTarget::bare(exit),
+            },
+        );
+
+        let schema_ref = b.op(
+            body,
+            OpKind::Field {
+                base: d,
+                variant: None,
+                field: 0,
+            },
+            REF_SCHEMA,
+            O,
+        );
+        let cur_id = b.op(
+            body,
+            OpKind::Field {
+                base: d,
+                variant: None,
+                field: 1,
+            },
+            U32,
+            O,
+        );
+        let schema_val = b.op(body, OpKind::Deref(schema_ref), SCHEMA, O);
+        let states_val = b.op(
+            body,
+            OpKind::Field {
+                base: schema_val,
+                variant: None,
+                field: 0,
+            },
+            STATES_VEC,
+            O,
+        );
+        let states_len = b.op(
+            body,
+            OpKind::Field {
+                base: states_val,
+                variant: None,
+                field: 1,
+            },
+            U32,
+            O,
+        );
+        let next_id = b.op(
+            body,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: DirectItemRef {
+                        item: ItemId {
+                            definition: DefinitionId {
+                                crate_id: 1,
+                                local_hash: 26,
+                            },
+                            instantiation: 0,
+                        },
+                        link_name: s_opaque,
+                    }
+                    .item,
+                    link_name: s_opaque,
+                },
+                args: vec![cur_id, states_len],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Ordinary,
+            },
+            U32,
+            O,
+        );
+        let next_cm = b.op(
+            body,
+            OpKind::Aggregate {
+                ty: CONTENT_MATCH,
+                variant: 0,
+                active_field: None,
+                fields: vec![schema_ref, next_id],
+            },
+            CONTENT_MATCH,
+            O,
+        );
+        let c1 = b.op(
+            body,
+            OpKind::Const(ConstTree::Scalar {
+                bits: 1,
+                width: IntWidth::W32,
+            }),
+            U32,
+            O,
+        );
+        let next_i = b.op(
+            body,
+            OpKind::Binary {
+                op: BinaryOp::Add,
+                l: i,
+                r: c1,
+                ty: U32,
+            },
+            U32,
+            O,
+        );
+        b.terminate(
+            body,
+            RTerm::Goto(BlockTarget::new(header, vec![next_cm, next_i])),
+        );
+
+        let opt_ret = b.op(
+            exit,
+            OpKind::Aggregate {
+                ty: OPT_CM,
+                variant: 1,
+                active_field: None,
+                fields: vec![d],
+            },
+            OPT_CM,
+            O,
+        );
+        b.terminate(exit, RTerm::Return(Some(opt_ret)));
+
+        let mut func = b.finish();
+        func.verify(&interns.types).expect("pre-PEA verifies");
+
+        let stats = run(&mut func, &interns.types);
+        func.verify(&interns.types).expect("post-PEA verifies");
+        assert!(
+            stats.scalarized >= 2,
+            "loop-header ContentMatch and backedge Aggregate must both scalarize, got {stats:?}"
+        );
+        // Zero `ContentMatch` allocations inside the loop!
+        assert!(
+            !func.blocks[body]
+                .plain_ops
+                .iter()
+                .any(|op| matches!(op.kind, OpKind::Aggregate { .. })),
+            "loop body must contain ZERO Aggregate allocations after PEA unpacking"
+        );
+        // Materialized ONLY in `exit`!
+        assert!(
+            func.blocks[exit].plain_ops.iter().any(|op| matches!(
+                op.kind,
+                OpKind::Aggregate {
+                    ty,
+                    ..
+                } if ty == CONTENT_MATCH
+            )),
+            "exit block must materialize ContentMatch once for Return(Some(d))"
+        );
+
+        // Run DCE: trivial loop-invariant `schema` param collapses directly to preheader `Field(self_cm, 0)`.
+        let mut witnesses = Vec::new();
+        crate::opt::dce::run_with(
+            &mut func,
+            &interns.types,
+            &crate::opt::dce::Options::default(),
+            &mut witnesses,
+        );
+        func.verify(&interns.types).expect("post-DCE verifies");
+        assert_eq!(
+            func.blocks[header].params.len(),
+            2,
+            "loop-invariant schema field param must collapse, leaving only (id, i)"
+        );
+
+        // Run LICM: `Deref(schema)`, `Field(states)`, and `Field(len)` all hoist to preheader!
+        assert!(
+            crate::opt::licm::run(&mut func, &interns.types, Some(&interns), None),
+            "LICM must hoist schema.states.len out of loop across opaque call"
+        );
+        func.verify(&interns.types).expect("post-LICM verifies");
+        assert!(
+            !func.blocks[body]
+                .plain_ops
+                .iter()
+                .any(|op| matches!(op.kind, OpKind::Deref(_) | OpKind::Field { .. })),
+            "Deref(schema), Field(states), and Field(len) must all hoist out of loop body"
+        );
+    }
+
+    #[test]
+    fn loop_header_unpacking_fails_closed_on_mutation_escape_and_wide_or_cloning_struct() {
+        use crate::jir::origin::CallerLocation;
+        use crate::jir::semantic::CallSemantic;
+
+        const BOOL: TypeId = TypeId(30);
+        const PAIR: TypeId = TypeId(31);
+        const WIDE5: TypeId = TypeId(32);
+        const CLONE_WRAP: TypeId = TypeId(33);
+
+        let mut table = make_table();
+        let align4 = NonZeroU64::new(4).unwrap();
+        let bool_js = base_js(BOOL);
+        table.insert(TypeDescriptor {
+            id: BOOL,
+            name: None,
+            kind: TypeKind::Bool,
+            layout: LayoutFacts::sized(1, NonZeroU64::MIN),
+            js: bool_js,
+        });
+
+        let add_struct = |table: &mut TypeTable, id: TypeId, hash: u64, field_tys: Vec<TypeId>| {
+            let fields = IndexVec::from(
+                field_tys
+                    .iter()
+                    .enumerate()
+                    .map(|(i, &ty)| FieldDescriptor {
+                        key: FieldKey::Name(StrId(100 + i as u32)),
+                        ty,
+                        offset: (i * 4) as u64,
+                    })
+                    .collect::<Vec<_>>(),
+            );
+            let mut js = base_js(id);
+            js.is_indirect = true;
+            js.needs_clone = true;
+            table.insert(TypeDescriptor {
+                id,
+                name: None,
+                kind: TypeKind::Adt {
+                    def: DefinitionId {
+                        crate_id: 1,
+                        local_hash: hash,
+                    },
+                    args: Vec::new(),
+                    abi: NominalAbi::Rust,
+                    boundary: PinnedBoundary::None,
+                    kind: AdtKind::Struct {
+                        name: StrId(hash as u32),
+                        fields,
+                        meta: StructMeta::default(),
+                    },
+                },
+                layout: LayoutFacts::sized((field_tys.len() * 4) as u64, align4),
+                js,
+            });
+        };
+        add_struct(&mut table, PAIR, 31, vec![U32, U32]);
+        add_struct(&mut table, WIDE5, 32, vec![U32, U32, U32, U32, U32]);
+        add_struct(&mut table, CLONE_WRAP, 33, vec![INNER, U32]);
+
+        #[derive(Clone, Copy)]
+        enum Neg {
+            MutatedInLoop,
+            MutBorrowInLoop,
+            EscapesInLoopCall,
+            Wide5Fields,
+            CloningField,
+        }
+
+        for neg in [
+            Neg::MutatedInLoop,
+            Neg::MutBorrowInLoop,
+            Neg::EscapesInLoopCall,
+            Neg::Wide5Fields,
+            Neg::CloningField,
+        ] {
+            let sty = match neg {
+                Neg::Wide5Fields => WIDE5,
+                Neg::CloningField => CLONE_WRAP,
+                _ => PAIR,
+            };
+            let arity = match neg {
+                Neg::Wide5Fields => 5,
+                _ => 2,
+            };
+            let mut b = make_builder(vec![sty, BOOL], U32);
+            let entry = FuncBuilder::ENTRY;
+            let header = b.block();
+            let body = b.block();
+            let exit = b.block();
+            let p_init = b.param(sty, O);
+            let p_cond = b.param(BOOL, O);
+            let d = b.block_param(header, sty, O);
+
+            b.terminate(entry, RTerm::Goto(BlockTarget::new(header, vec![p_init])));
+
+            b.terminate(
+                header,
+                RTerm::Switch {
+                    scrut: p_cond,
+                    scrut_ty: BOOL,
+                    cases: vec![SwitchCase::bare(1, body)],
+                    default: BlockTarget::bare(exit),
+                },
+            );
+
+            let mut fields_out = Vec::with_capacity(arity);
+            for fi in 0..arity {
+                let fty = if matches!(neg, Neg::CloningField) && fi == 0 {
+                    INNER
+                } else {
+                    U32
+                };
+                let fv = b.op(
+                    body,
+                    OpKind::Field {
+                        base: d,
+                        variant: None,
+                        field: fi as u32,
+                    },
+                    fty,
+                    O,
+                );
+                fields_out.push(fv);
+            }
+            if matches!(neg, Neg::MutatedInLoop) {
+                b.effect(
+                    body,
+                    OpKind::SetField {
+                        base: d,
+                        variant: None,
+                        field: 0,
+                        v: fields_out[1],
+                    },
+                    O,
+                );
+            } else if matches!(neg, Neg::MutBorrowInLoop) {
+                let mv = b.op(
+                    body,
+                    OpKind::BorrowView {
+                        root: Root::Value(d),
+                        path: vec![Proj::Field { field: 0, ty: U32 }],
+                        mutable: true,
+                    },
+                    MUT_REF_U32,
+                    O,
+                );
+                let _ = b.op(body, OpKind::Deref(mv), U32, O);
+            } else if matches!(neg, Neg::EscapesInLoopCall) {
+                let _ = b.op(
+                    body,
+                    OpKind::Call {
+                        callee: RCallee::Direct {
+                            item: ItemId {
+                                definition: DefinitionId {
+                                    crate_id: 1,
+                                    local_hash: 500,
+                                },
+                                instantiation: 0,
+                            },
+                            link_name: StrId(50),
+                        },
+                        args: vec![d],
+                        track_caller: CallerLocation::None,
+                        semantic: CallSemantic::Ordinary,
+                    },
+                    U32,
+                    O,
+                );
+            }
+            let next = b.op(
+                body,
+                OpKind::Aggregate {
+                    ty: sty,
+                    variant: 0,
+                    active_field: None,
+                    fields: fields_out,
+                },
+                sty,
+                O,
+            );
+            b.terminate(body, RTerm::Goto(BlockTarget::new(header, vec![next])));
+            let out_v = b.op(
+                exit,
+                OpKind::Field {
+                    base: d,
+                    variant: None,
+                    field: 1,
+                },
+                U32,
+                O,
+            );
+            b.terminate(exit, RTerm::Return(Some(out_v)));
+
+            let mut func = b.finish();
+            func.verify(&table).expect("pre verify");
+            let _stats = run(&mut func, &table);
+            func.verify(&table).expect("post verify");
+            assert!(
+                func.blocks[header].params.len() == 1
+                    && func.values[func.blocks[header].params[0]].ty == sty,
+                "negative loop-header unpacking case must stay escaped and NOT unpack param"
+            );
+        }
+    }
+
+    fn make_chain_option_range_table() -> TypeTable {
+        use crate::jir::types::{EnumMeta, VariantDescriptor};
+
+        const BOOL: TypeId = TypeId(40);
+        const I32: TypeId = TypeId(41);
+        const RANGE: TypeId = TypeId(42);
+        const OPT_RANGE: TypeId = TypeId(43);
+        const CHAIN: TypeId = TypeId(44);
+        const MUT_REF_CHAIN: TypeId = TypeId(45);
+        const MUT_REF_OPT: TypeId = TypeId(46);
+
+        let mut table = make_table();
+        let align4 = NonZeroU64::new(4).unwrap();
+        let bool_js = base_js(BOOL);
+        table.insert(TypeDescriptor {
+            id: BOOL,
+            name: None,
+            kind: TypeKind::Bool,
+            layout: LayoutFacts::sized(1, NonZeroU64::MIN),
+            js: bool_js,
+        });
+        let mut i32_js = base_js(I32);
+        i32_js.shape = JsShape::Int(IntFacts {
+            signed: true,
+            width: IntWidth::W32,
+        });
+        table.insert(TypeDescriptor {
+            id: I32,
+            name: None,
+            kind: TypeKind::Integer {
+                signed: true,
+                width: IntWidth::W32,
+            },
+            layout: LayoutFacts::sized(4, align4),
+            js: i32_js,
+        });
+
+        let mut range_js = base_js(RANGE);
+        range_js.is_indirect = true;
+        range_js.needs_clone = true;
+        table.insert(TypeDescriptor {
+            id: RANGE,
+            name: None,
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 42,
+                },
+                args: Vec::new(),
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: StrId(42),
+                    fields: IndexVec::from(vec![
+                        FieldDescriptor {
+                            key: FieldKey::Name(StrId(420)),
+                            ty: U32,
+                            offset: 0,
+                        },
+                        FieldDescriptor {
+                            key: FieldKey::Name(StrId(421)),
+                            ty: U32,
+                            offset: 4,
+                        },
+                    ]),
+                    meta: StructMeta::default(),
+                },
+            },
+            layout: LayoutFacts::sized(8, align4),
+            js: range_js,
+        });
+
+        let mut opt_js = base_js(OPT_RANGE);
+        opt_js.is_indirect = false; // NullNiche specialized representation!
+        opt_js.needs_clone = true; // payload Range has needs_clone = true!
+        opt_js.shape = JsShape::Enum(WireEnumRepr::Tag { fieldless: false });
+        table.insert(TypeDescriptor {
+            id: OPT_RANGE,
+            name: None,
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 43,
+                },
+                args: Vec::new(),
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Enum {
+                    variants: IndexVec::from(vec![
+                        VariantDescriptor {
+                            name: StrId(430),
+                            logical_discr: 0,
+                            fields: IndexVec::new(),
+                        },
+                        VariantDescriptor {
+                            name: StrId(431),
+                            logical_discr: 1,
+                            fields: IndexVec::from(vec![FieldDescriptor {
+                                key: FieldKey::Name(StrId(432)),
+                                ty: RANGE,
+                                offset: 0,
+                            }]),
+                        },
+                    ]),
+                    tag_layout: mires_object::jir::types::EnumTagLayout::None,
+                    result_ok_variant: None,
+                    tag_key: None,
+                    meta: EnumMeta::default(),
+                },
+            },
+            layout: LayoutFacts::sized(12, align4),
+            js: opt_js,
+        });
+        table.set_specialized_enum_repr(
+            OPT_RANGE,
+            SpecializedEnumRepr::NullNiche {
+                none_variant: VariantIdx(0),
+                some_variant: VariantIdx(1),
+            },
+        );
+
+        let mut chain_js = base_js(CHAIN);
+        chain_js.is_indirect = true;
+        chain_js.needs_clone = true;
+        table.insert(TypeDescriptor {
+            id: CHAIN,
+            name: None,
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 44,
+                },
+                args: Vec::new(),
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: StrId(44),
+                    fields: IndexVec::from(vec![
+                        FieldDescriptor {
+                            key: FieldKey::Name(StrId(440)),
+                            ty: OPT_RANGE,
+                            offset: 0,
+                        },
+                        FieldDescriptor {
+                            key: FieldKey::Name(StrId(441)),
+                            ty: OPT_RANGE,
+                            offset: 12,
+                        },
+                    ]),
+                    meta: StructMeta::default(),
+                },
+            },
+            layout: LayoutFacts::sized(24, align4),
+            js: chain_js,
+        });
+
+        let mut ref_chain_js = base_js(MUT_REF_CHAIN);
+        ref_chain_js.shape = JsShape::Pointer(PointerForm::Thin);
+        table.insert(TypeDescriptor {
+            id: MUT_REF_CHAIN,
+            name: None,
+            kind: TypeKind::Reference {
+                pointee: CHAIN,
+                mutable: true,
+            },
+            layout: LayoutFacts::sized(4, align4),
+            js: ref_chain_js,
+        });
+        let mut ref_opt_js = base_js(MUT_REF_OPT);
+        ref_opt_js.shape = JsShape::Pointer(PointerForm::Slot);
+        table.insert(TypeDescriptor {
+            id: MUT_REF_OPT,
+            name: None,
+            kind: TypeKind::Reference {
+                pointee: OPT_RANGE,
+                mutable: true,
+            },
+            layout: LayoutFacts::sized(4, align4),
+            js: ref_opt_js,
+        });
+        table
+    }
+
+    fn emit_chain_option_range_cell(
+        b: &mut FuncBuilder,
+        entry: RBlockId,
+        (range_ty, opt_ty, chain_ty): (TypeId, TypeId, TypeId),
+        (end_a, end_b): (ValueId, ValueId),
+    ) -> (CellId, ValueId, ValueId) {
+        let c0 = b.op(
+            entry,
+            OpKind::Const(ConstTree::Scalar {
+                bits: 0,
+                width: IntWidth::W32,
+            }),
+            U32,
+            O,
+        );
+        let c1 = b.op(
+            entry,
+            OpKind::Const(ConstTree::Scalar {
+                bits: 1,
+                width: IntWidth::W32,
+            }),
+            U32,
+            O,
+        );
+        let r_a = b.op(
+            entry,
+            OpKind::Aggregate {
+                ty: range_ty,
+                variant: 0,
+                active_field: None,
+                fields: vec![c0, end_a],
+            },
+            range_ty,
+            O,
+        );
+        let r_b = b.op(
+            entry,
+            OpKind::Aggregate {
+                ty: range_ty,
+                variant: 0,
+                active_field: None,
+                fields: vec![c0, end_b],
+            },
+            range_ty,
+            O,
+        );
+        let opt_a = b.op(
+            entry,
+            OpKind::Aggregate {
+                ty: opt_ty,
+                variant: 1,
+                active_field: None,
+                fields: vec![r_a],
+            },
+            opt_ty,
+            O,
+        );
+        let opt_b = b.op(
+            entry,
+            OpKind::Aggregate {
+                ty: opt_ty,
+                variant: 1,
+                active_field: None,
+                fields: vec![r_b],
+            },
+            opt_ty,
+            O,
+        );
+        let chain_agg = b.op(
+            entry,
+            OpKind::Aggregate {
+                ty: chain_ty,
+                variant: 0,
+                active_field: None,
+                fields: vec![opt_a, opt_b],
+            },
+            chain_ty,
+            O,
+        );
+        let cell_c = b.cell(chain_ty, true, O);
+        b.effect(entry, OpKind::CellAlloc(cell_c), O);
+        b.effect(
+            entry,
+            OpKind::CellStore {
+                cell: cell_c,
+                v: chain_agg,
+            },
+            O,
+        );
+        (cell_c, c0, c1)
+    }
+
+    #[test]
+    fn nested_chain_null_niche_option_range_in_single_store_cell_scalarizes_completely() {
+        const BOOL: TypeId = TypeId(40);
+        const I32: TypeId = TypeId(41);
+        const RANGE: TypeId = TypeId(42);
+        const OPT_RANGE: TypeId = TypeId(43);
+        const CHAIN: TypeId = TypeId(44);
+        const MUT_REF_CHAIN: TypeId = TypeId(45);
+        const MUT_REF_OPT: TypeId = TypeId(46);
+
+        let table = make_chain_option_range_table();
+
+        // Build `let mut chain = Chain { a: Some(Range { start: 0, end: n }), b: Some(Range { start: 0, end: m }) };`
+        // inside a single-store `Cell`, and iterate via `&mut chain` mutating `a.Some.start += 1`
+        // and clearing `*(&mut chain.a) = None` when exhausted!
+        let mut b = make_builder(vec![U32, U32], U32);
+        let entry = FuncBuilder::ENTRY;
+        let header = b.block();
+        let step_a = b.block();
+        let clear_a = b.block();
+        let exit = b.block();
+
+        let end_a = b.param(U32, O);
+        let end_b = b.param(U32, O);
+        let (cell_c, c0, c1) =
+            emit_chain_option_range_cell(&mut b, entry, (RANGE, OPT_RANGE, CHAIN), (end_a, end_b));
+        let acc = b.block_param(header, U32, O);
+        b.terminate(entry, RTerm::Goto(BlockTarget::new(header, vec![c0])));
+
+        let chain_mut = b.op(
+            header,
+            OpKind::BorrowView {
+                root: Root::Cell(cell_c),
+                path: vec![],
+                mutable: true,
+            },
+            MUT_REF_CHAIN,
+            O,
+        );
+        let a_ref = b.op(
+            header,
+            OpKind::BorrowView {
+                root: Root::Value(chain_mut),
+                path: vec![
+                    Proj::Deref,
+                    Proj::Field {
+                        field: 0,
+                        ty: OPT_RANGE,
+                    },
+                ],
+                mutable: true,
+            },
+            MUT_REF_OPT,
+            O,
+        );
+        let a_tag_val = b.op(header, OpKind::Deref(chain_mut), CHAIN, O);
+        let a_field = b.op(
+            header,
+            OpKind::Field {
+                base: a_tag_val,
+                variant: None,
+                field: 0,
+            },
+            OPT_RANGE,
+            O,
+        );
+        let discr = b.op(header, OpKind::Discriminant(a_field), I32, O);
+        b.terminate(
+            header,
+            RTerm::Switch {
+                scrut: discr,
+                scrut_ty: I32,
+                cases: vec![SwitchCase::bare(1, step_a)],
+                default: BlockTarget::bare(exit),
+            },
+        );
+
+        let start_ptr = b.op(
+            step_a,
+            OpKind::BorrowView {
+                root: Root::Value(a_ref),
+                path: vec![
+                    Proj::Deref,
+                    Proj::Downcast { variant: 1 },
+                    Proj::Field {
+                        field: 0,
+                        ty: RANGE,
+                    },
+                    Proj::Field { field: 0, ty: U32 },
+                ],
+                mutable: true,
+            },
+            MUT_REF_U32,
+            O,
+        );
+        let end_ptr = b.op(
+            step_a,
+            OpKind::BorrowView {
+                root: Root::Value(a_ref),
+                path: vec![
+                    Proj::Deref,
+                    Proj::Downcast { variant: 1 },
+                    Proj::Field {
+                        field: 0,
+                        ty: RANGE,
+                    },
+                    Proj::Field { field: 1, ty: U32 },
+                ],
+                mutable: false,
+            },
+            MUT_REF_U32,
+            O,
+        );
+        let cur_start = b.op(step_a, OpKind::Deref(start_ptr), U32, O);
+        let cur_end = b.op(step_a, OpKind::Deref(end_ptr), U32, O);
+        let has_more = b.op(
+            step_a,
+            OpKind::Binary {
+                op: BinaryOp::Lt,
+                l: cur_start,
+                r: cur_end,
+                ty: U32,
+            },
+            BOOL,
+            O,
+        );
+        let next_start = b.op(
+            step_a,
+            OpKind::Binary {
+                op: BinaryOp::Add,
+                l: cur_start,
+                r: c1,
+                ty: U32,
+            },
+            U32,
+            O,
+        );
+        b.effect(
+            step_a,
+            OpKind::StoreThrough {
+                ptr: start_ptr,
+                v: next_start,
+            },
+            O,
+        );
+        let next_acc = b.op(
+            step_a,
+            OpKind::Binary {
+                op: BinaryOp::Add,
+                l: acc,
+                r: cur_start,
+                ty: U32,
+            },
+            U32,
+            O,
+        );
+        b.terminate(
+            step_a,
+            RTerm::Switch {
+                scrut: has_more,
+                scrut_ty: BOOL,
+                cases: vec![SwitchCase::new(1, BlockTarget::new(header, vec![next_acc]))],
+                default: BlockTarget::bare(clear_a),
+            },
+        );
+
+        let none_const = b.op(
+            clear_a,
+            OpKind::Const(ConstTree::Variant {
+                variant: VariantIdx(0),
+                fields: vec![],
+            }),
+            OPT_RANGE,
+            O,
+        );
+        b.effect(
+            clear_a,
+            OpKind::StoreThrough {
+                ptr: a_ref,
+                v: none_const,
+            },
+            O,
+        );
+        b.terminate(clear_a, RTerm::Goto(BlockTarget::new(header, vec![acc])));
+        b.terminate(exit, RTerm::Return(Some(acc)));
+
+        let mut func = b.finish();
+        func.verify(&table).expect("pre-PEA Chain verifies");
+        let stats = run(&mut func, &table);
+        func.verify(&table).expect("post-PEA Chain verifies");
+        assert!(
+            stats.scalarized >= 5,
+            "Chain, both NullNiche Options, and both Ranges must all scalarize, got {stats:?}"
+        );
+        assert!(
+            !func.blocks.iter().any(|blk| blk.plain_ops.iter().any(|op| matches!(
+                op.kind,
+                OpKind::Aggregate { .. }
+                    | OpKind::StoreThrough { .. }
+                    | OpKind::CellAlloc(_)
+                    | OpKind::CellStore { .. }
+            ))),
+            "ZERO Aggregates, StoreThroughs, or CellAlloc/CellStore may survive after 2-level Chain SROA"
+        );
+    }
+
+    #[test]
+    fn closure_capturing_mut_cells_through_loop_params_unboxes_and_fails_closed_on_realloc() {
+        const BOOL: TypeId = TypeId(50);
+        const CLOSURE_Y: TypeId = TypeId(51);
+        const MUT_REF_Y: TypeId = TypeId(52);
+
+        let mut table = make_table();
+        let align4 = NonZeroU64::new(4).unwrap();
+        let bool_js = base_js(BOOL);
+        table.insert(TypeDescriptor {
+            id: BOOL,
+            name: None,
+            kind: TypeKind::Bool,
+            layout: LayoutFacts::sized(1, NonZeroU64::MIN),
+            js: bool_js,
+        });
+        let mut cl_js = base_js(CLOSURE_Y);
+        cl_js.is_indirect = true;
+        cl_js.needs_clone = true;
+        cl_js.shape = JsShape::PositionalFields(IndexVec::from(vec![
+            FieldDescriptor {
+                key: FieldKey::Index(0),
+                ty: MUT_REF_U32,
+                offset: 0,
+            },
+            FieldDescriptor {
+                key: FieldKey::Index(1),
+                ty: MUT_REF_U32,
+                offset: 4,
+            },
+        ]));
+        table.insert(TypeDescriptor {
+            id: CLOSURE_Y,
+            name: None,
+            kind: TypeKind::Closure {
+                def: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 51,
+                },
+                upvars: vec![MUT_REF_U32, MUT_REF_U32],
+                fn_pointer_shim: None,
+            },
+            layout: LayoutFacts::sized(8, align4),
+            js: cl_js,
+        });
+        let mut ref_y_js = base_js(MUT_REF_Y);
+        ref_y_js.shape = JsShape::Pointer(PointerForm::Thin);
+        table.insert(TypeDescriptor {
+            id: MUT_REF_Y,
+            name: None,
+            kind: TypeKind::Reference {
+                pointee: CLOSURE_Y,
+                mutable: true,
+            },
+            layout: LayoutFacts::sized(4, align4),
+            js: ref_y_js,
+        });
+
+        let build = |realloc_q_in_loop: bool| {
+            let mut b = make_builder(vec![U32, U32], U32);
+            let entry = FuncBuilder::ENTRY;
+            let header = b.block();
+            let body = b.block();
+            let exit = b.block();
+
+            let n = b.param(U32, O);
+            let init_r = b.param(U32, O);
+            let c0 = b.op(
+                entry,
+                OpKind::Const(ConstTree::Scalar {
+                    bits: 0,
+                    width: IntWidth::W32,
+                }),
+                U32,
+                O,
+            );
+            let c1 = b.op(
+                entry,
+                OpKind::Const(ConstTree::Scalar {
+                    bits: 1,
+                    width: IntWidth::W32,
+                }),
+                U32,
+                O,
+            );
+            let q = b.cell(U32, true, O);
+            let r = b.cell(U32, true, O);
+            let c_y = b.cell(CLOSURE_Y, true, O);
+            b.effect(entry, OpKind::CellAlloc(q), O);
+            b.effect(entry, OpKind::CellStore { cell: q, v: c0 }, O);
+            b.effect(entry, OpKind::CellAlloc(r), O);
+            b.effect(entry, OpKind::CellStore { cell: r, v: init_r }, O);
+
+            let q_mut = b.op(
+                entry,
+                OpKind::BorrowView {
+                    root: Root::Cell(q),
+                    path: vec![],
+                    mutable: true,
+                },
+                MUT_REF_U32,
+                O,
+            );
+            let r_mut = b.op(
+                entry,
+                OpKind::BorrowView {
+                    root: Root::Cell(r),
+                    path: vec![],
+                    mutable: true,
+                },
+                MUT_REF_U32,
+                O,
+            );
+            let y_agg = b.op(
+                entry,
+                OpKind::Aggregate {
+                    ty: CLOSURE_Y,
+                    variant: 0,
+                    active_field: None,
+                    fields: vec![q_mut, r_mut],
+                },
+                CLOSURE_Y,
+                O,
+            );
+            b.effect(entry, OpKind::CellAlloc(c_y), O);
+            b.effect(
+                entry,
+                OpKind::CellStore {
+                    cell: c_y,
+                    v: y_agg,
+                },
+                O,
+            );
+            let y_ref = b.op(
+                entry,
+                OpKind::BorrowView {
+                    root: Root::Cell(c_y),
+                    path: vec![],
+                    mutable: true,
+                },
+                MUT_REF_Y,
+                O,
+            );
+            let y_val = b.op(entry, OpKind::Deref(y_ref), CLOSURE_Y, O);
+            let y_q = b.op(
+                entry,
+                OpKind::Field {
+                    base: y_val,
+                    variant: None,
+                    field: 0,
+                },
+                MUT_REF_U32,
+                O,
+            );
+            let y_r = b.op(
+                entry,
+                OpKind::Field {
+                    base: y_val,
+                    variant: None,
+                    field: 1,
+                },
+                MUT_REF_U32,
+                O,
+            );
+
+            let i = b.block_param(header, U32, O);
+            let pq = b.block_param(header, MUT_REF_U32, O);
+            let pr = b.block_param(header, MUT_REF_U32, O);
+            b.terminate(
+                entry,
+                RTerm::Goto(BlockTarget::new(header, vec![c0, y_q, y_r])),
+            );
+
+            let cond = b.op(
+                header,
+                OpKind::Binary {
+                    op: BinaryOp::Lt,
+                    l: i,
+                    r: n,
+                    ty: U32,
+                },
+                BOOL,
+                O,
+            );
+            b.terminate(
+                header,
+                RTerm::Switch {
+                    scrut: cond,
+                    scrut_ty: BOOL,
+                    cases: vec![SwitchCase::bare(1, body)],
+                    default: BlockTarget::bare(exit),
+                },
+            );
+
+            let qv = b.op(body, OpKind::Deref(pq), U32, O);
+            let rv = b.op(body, OpKind::Deref(pr), U32, O);
+            let sum = b.op(
+                body,
+                OpKind::Binary {
+                    op: BinaryOp::Add,
+                    l: qv,
+                    r: rv,
+                    ty: U32,
+                },
+                U32,
+                O,
+            );
+            b.effect(body, OpKind::StoreThrough { ptr: pq, v: sum }, O);
+            b.effect(body, OpKind::StoreThrough { ptr: pr, v: qv }, O);
+            if realloc_q_in_loop {
+                b.effect(body, OpKind::CellAlloc(q), O);
+            }
+            let next_i = b.op(
+                body,
+                OpKind::Binary {
+                    op: BinaryOp::Add,
+                    l: i,
+                    r: c1,
+                    ty: U32,
+                },
+                U32,
+                O,
+            );
+            b.terminate(
+                body,
+                RTerm::Goto(BlockTarget::new(header, vec![next_i, pq, pr])),
+            );
+
+            let res_q = b.op(exit, OpKind::CellLoad(q), U32, O);
+            b.terminate(exit, RTerm::Return(Some(res_q)));
+            (b.finish(), q, r)
+        };
+
+        // Positive: Y promotes + scalarizes, and Q & R both promote through loop-header params
+        // and unbox!
+        let (mut f_ok, q_ok, r_ok) = build(false);
+        f_ok.verify(&table).expect("pre verify ok");
+        let stats = run(&mut f_ok, &table);
+        f_ok.verify(&table).expect("post verify ok");
+        assert!(stats.scalarized >= 1, "closure Y must scalarize");
+        assert!(
+            !f_ok.cells[q_ok].boxed,
+            "cell Q must unbox after loop-param StoreThrough promotion"
+        );
+        assert!(
+            !f_ok.cells[r_ok].boxed,
+            "cell R must unbox after loop-param StoreThrough promotion"
+        );
+
+        // Negative: CellAlloc(Q) inside the loop must keep Q boxed (fail closed)!
+        let (mut f_bad, q_bad, r_bad) = build(true);
+        f_bad.verify(&table).expect("pre verify bad");
+        let _ = run(&mut f_bad, &table);
+        f_bad.verify(&table).expect("post verify bad");
+        assert!(
+            f_bad.cells[q_bad].boxed,
+            "cell Q with CellAlloc inside loop must remain boxed (fail closed)"
+        );
+        assert!(
+            !f_bad.cells[r_bad].boxed,
+            "unrelated cell R without realloc may still unbox"
+        );
+    }
+
+    #[test]
+    fn constant_indexed_array_scalarizes_in_pea() {
+        const ARR3: TypeId = TypeId(60);
+        let mut table = make_table();
+        let align4 = NonZeroU64::new(4).unwrap();
+        let mut arr_js = base_js(ARR3);
+        arr_js.is_indirect = true;
+        arr_js.needs_clone = true;
+        table.insert(TypeDescriptor {
+            id: ARR3,
+            name: None,
+            kind: TypeKind::Array {
+                element: U32,
+                length: 3,
+            },
+            layout: LayoutFacts::sized(12, align4),
+            js: arr_js,
+        });
+
+        let mut b = make_builder(vec![U32, U32, U32], U32);
+        let entry = FuncBuilder::ENTRY;
+        let a0 = b.param(U32, O);
+        let a1 = b.param(U32, O);
+        let a2 = b.param(U32, O);
+        let arr = b.op(
+            entry,
+            OpKind::Aggregate {
+                ty: ARR3,
+                variant: 0,
+                active_field: None,
+                fields: vec![a0, a1, a2],
+            },
+            ARR3,
+            O,
+        );
+        let r0 = b.op(
+            entry,
+            OpKind::BorrowView {
+                root: Root::Value(arr),
+                path: vec![Proj::ConstantIndex {
+                    offset: 0,
+                    min_length: 3,
+                    from_end: false,
+                }],
+                mutable: false,
+            },
+            MUT_REF_U32,
+            O,
+        );
+        let c2 = b.op(
+            entry,
+            OpKind::Const(ConstTree::Scalar {
+                bits: 2,
+                width: IntWidth::W32,
+            }),
+            U32,
+            O,
+        );
+        let r2 = b.op(
+            entry,
+            OpKind::BorrowView {
+                root: Root::Value(arr),
+                path: vec![Proj::Index(c2)],
+                mutable: false,
+            },
+            MUT_REF_U32,
+            O,
+        );
+        let v0 = b.op(entry, OpKind::Deref(r0), U32, O);
+        let v2 = b.op(entry, OpKind::Deref(r2), U32, O);
+        let sum = b.op(
+            entry,
+            OpKind::Binary {
+                op: BinaryOp::Add,
+                l: v0,
+                r: v2,
+                ty: U32,
+            },
+            U32,
+            O,
+        );
+        b.terminate(entry, RTerm::Return(Some(sum)));
+        let mut func = b.finish();
+        func.verify(&table).expect("pre verify");
+        let stats = run(&mut func, &table);
+        func.verify(&table).expect("post verify");
+        assert_eq!(
+            stats.scalarized, 1,
+            "constant-indexed array must scalarize in PEA"
+        );
+        assert!(
+            !func.blocks[entry]
+                .plain_ops
+                .iter()
+                .any(|op| matches!(op.kind, OpKind::Aggregate { .. } | OpKind::Deref(_))),
+            "constant-indexed array Aggregate and Derefs must disappear"
+        );
+    }
+
+    #[test]
+    fn loop_header_unpacking_supports_multi_preheader_nested_loops_and_exit_call() {
+        use crate::jir::origin::CallerLocation;
+        use crate::jir::semantic::CallSemantic;
+
+        const BOOL: TypeId = TypeId(70);
+        const PAIR: TypeId = TypeId(71);
+
+        let mut table = make_table();
+        let align4 = NonZeroU64::new(4).unwrap();
+        table.insert(TypeDescriptor {
+            id: BOOL,
+            name: None,
+            kind: TypeKind::Bool,
+            layout: LayoutFacts::sized(1, NonZeroU64::MIN),
+            js: base_js(BOOL),
+        });
+        let mut pair_js = base_js(PAIR);
+        pair_js.is_indirect = true;
+        pair_js.needs_clone = true;
+        table.insert(TypeDescriptor {
+            id: PAIR,
+            name: None,
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 71,
+                },
+                args: Vec::new(),
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: StrId(71),
+                    fields: IndexVec::from(vec![
+                        FieldDescriptor {
+                            key: FieldKey::Name(StrId(710)),
+                            ty: U32,
+                            offset: 0,
+                        },
+                        FieldDescriptor {
+                            key: FieldKey::Name(StrId(711)),
+                            ty: U32,
+                            offset: 4,
+                        },
+                    ]),
+                    meta: StructMeta::default(),
+                },
+            },
+            layout: LayoutFacts::sized(8, align4),
+            js: pair_js,
+        });
+
+        // Multi-preheader (`pre_real` passes real entry param `p_real`, `pre_virt` passes virtual
+        // `Aggregate`), entering `outer_hdr` -> `inner_hdr` (nested loop!) -> `exit_bb` calling
+        // `finish(d)` at shallower loop depth.
+        let mut b = make_builder(vec![PAIR, BOOL, U32], U32);
+        let entry = FuncBuilder::ENTRY;
+        let pre_real = b.block();
+        let pre_virt = b.block();
+        let outer_hdr = b.block();
+        let inner_hdr = b.block();
+        let inner_body = b.block();
+        let outer_latch = b.block();
+        let exit_bb = b.block();
+
+        let p_real = b.param(PAIR, O);
+        let p_cond = b.param(BOOL, O);
+        let p_n = b.param(U32, O);
+
+        b.terminate(
+            entry,
+            RTerm::Switch {
+                scrut: p_cond,
+                scrut_ty: BOOL,
+                cases: vec![SwitchCase::bare(1, pre_real)],
+                default: BlockTarget::bare(pre_virt),
+            },
+        );
+
+        let d_out = b.block_param(outer_hdr, PAIR, O);
+        let c0 = b.op(
+            pre_virt,
+            OpKind::Const(ConstTree::Scalar {
+                bits: 0,
+                width: IntWidth::W32,
+            }),
+            U32,
+            O,
+        );
+        let virt_init = b.op(
+            pre_virt,
+            OpKind::Aggregate {
+                ty: PAIR,
+                variant: 0,
+                active_field: None,
+                fields: vec![c0, p_n],
+            },
+            PAIR,
+            O,
+        );
+        b.terminate(
+            pre_real,
+            RTerm::Goto(BlockTarget::new(outer_hdr, vec![p_real])),
+        );
+        b.terminate(
+            pre_virt,
+            RTerm::Goto(BlockTarget::new(outer_hdr, vec![virt_init])),
+        );
+
+        let d_in = b.block_param(inner_hdr, PAIR, O);
+        b.terminate(
+            outer_hdr,
+            RTerm::Switch {
+                scrut: p_cond,
+                scrut_ty: BOOL,
+                cases: vec![SwitchCase::new(1, BlockTarget::new(inner_hdr, vec![d_out]))],
+                default: BlockTarget::bare(exit_bb),
+            },
+        );
+        b.terminate(
+            inner_hdr,
+            RTerm::Switch {
+                scrut: p_cond,
+                scrut_ty: BOOL,
+                cases: vec![SwitchCase::bare(1, inner_body)],
+                default: BlockTarget::bare(outer_latch),
+            },
+        );
+
+        let in_a = b.op(
+            inner_body,
+            OpKind::Field {
+                base: d_in,
+                variant: None,
+                field: 0,
+            },
+            U32,
+            O,
+        );
+        let in_b = b.op(
+            inner_body,
+            OpKind::Field {
+                base: d_in,
+                variant: None,
+                field: 1,
+            },
+            U32,
+            O,
+        );
+        let sum = b.op(
+            inner_body,
+            OpKind::Binary {
+                op: BinaryOp::Add,
+                l: in_a,
+                r: in_b,
+                ty: U32,
+            },
+            U32,
+            O,
+        );
+        let next_in = b.op(
+            inner_body,
+            OpKind::Aggregate {
+                ty: PAIR,
+                variant: 0,
+                active_field: None,
+                fields: vec![in_a, sum],
+            },
+            PAIR,
+            O,
+        );
+        b.terminate(
+            inner_body,
+            RTerm::Goto(BlockTarget::new(inner_hdr, vec![next_in])),
+        );
+        b.terminate(
+            outer_latch,
+            RTerm::Goto(BlockTarget::new(outer_hdr, vec![d_in])),
+        );
+
+        let finished = b.op(
+            exit_bb,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: ItemId {
+                        definition: DefinitionId {
+                            crate_id: 1,
+                            local_hash: 72,
+                        },
+                        instantiation: 0,
+                    },
+                    link_name: StrId(72),
+                },
+                args: vec![d_out],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Ordinary,
+            },
+            U32,
+            O,
+        );
+        b.terminate(exit_bb, RTerm::Return(Some(finished)));
+
+        let mut func = b.finish();
+        func.verify(&table).expect("pre verify nested");
+        let stats = run(&mut func, &table);
+        func.verify(&table).expect("post verify nested");
+        assert!(
+            stats.scalarized >= 4,
+            "multi-preheader outer + nested inner loop params & Aggregates must all scalarize, got {stats:?}"
+        );
+        for loop_bb in [outer_hdr, inner_hdr, inner_body, outer_latch] {
+            assert!(
+                !func.blocks[loop_bb]
+                    .plain_ops
+                    .iter()
+                    .any(|op| matches!(op.kind, OpKind::Aggregate { .. })),
+                "ZERO Aggregate allocations inside outer or inner loops"
+            );
+        }
+        assert!(
+            func.blocks[exit_bb]
+                .plain_ops
+                .iter()
+                .any(|op| matches!(op.kind, OpKind::Aggregate { ty, .. } if ty == PAIR)),
+            "exit_bb must late-materialize PAIR once right before finish(d_out)"
         );
     }
 }

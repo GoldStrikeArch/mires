@@ -343,18 +343,27 @@ fn is_eligible_direct_ref_copy_cast(
 
 #[derive(Default)]
 pub(super) struct DirectRefZstErasure {
-    /// `&T -> *const/mut T` casts/RawViews whose single use feeds a `*const/mut ZST` erasure,
-    /// mapped to the target ZST key.
+    /// Indirect `&T -> *const/mut T` casts/RawViews whose single use feeds a `*const/mut ZST`
+    /// erasure, mapped to the target ZST key.
     pub(super) ref_casts: BTreeMap<ValueId, ZstKey>,
-    /// Inputs to `*const/mut T -> *const/mut ZST` casts proven to come exclusively from a local `&T`.
+    /// Inputs to indirect `*const/mut T -> *const/mut ZST` casts proven to come exclusively from
+    /// a local `&T`.
     pub(super) erased_inputs: BTreeSet<ValueId>,
+    /// Direct sized `&T -> *const/mut T` casts/RawViews (e.g. `&&T`, `&usize`, `&&str` in
+    /// `core::fmt::rt::Argument::new_display`) whose single use feeds a `*const/mut ZST` erasure.
+    /// Kept separate from `ref_casts` so ONLY verified `ArgumentType::Placeholder` sinks skip
+    /// direct-slot observation while escaping direct erasures remain fail-closed.
+    pub(super) direct_ref_casts: BTreeMap<ValueId, ZstKey>,
+    /// Inputs to direct sized `*const/mut T -> *const/mut ZST` casts proven to come exclusively
+    /// from a local `&T`.
+    pub(super) direct_erased_inputs: BTreeSet<ValueId>,
 }
 
 /// Identifies 2-step `&T -> *const/mut T -> *const/mut ZST` chains (e.g.
 /// `NonNull::from(&x).cast::<Opaque>()` in `core::fmt::rt::Argument::new_display`) where the
 /// intermediate raw pointer has a single use consumed exclusively by ZST type-erasure.
 pub(super) fn direct_ref_zst_erasure_casts(func: &Func, table: &TypeTable) -> DirectRefZstErasure {
-    let is_ref_to_same_raw = |op: &mires_jir_ssa::repr::Op| -> Option<(ValueId, TypeId)> {
+    let is_ref_to_same_raw = |op: &mires_jir_ssa::repr::Op| -> Option<(ValueId, TypeId, bool)> {
         let res = op.result?;
         let (from_ty, to_ty) = if let OpKind::Cast {
             kind: CastKind::PtrToPtr | CastKind::PointerCoercion | CastKind::Transmute,
@@ -384,20 +393,19 @@ pub(super) fn direct_ref_zst_erasure_casts(func: &Func, table: &TypeTable) -> Di
         let to_pt = value::pointee_of(table, to_ty)?;
         let peeled = table.peeled(from_pt);
         if peeled != table.peeled(to_pt)
-            || !table.is_indirect(peeled)
             || !value::is_slot_pointee(table, peeled)
             || table.unsized_tail(peeled).is_some()
         {
             return None;
         }
-        Some((res, peeled))
+        Some((res, peeled, table.is_indirect(peeled)))
     };
 
-    let mut starts: Vec<(ValueId, TypeId)> = Vec::new();
+    let mut starts: Vec<(ValueId, TypeId, bool)> = Vec::new();
     for block in &func.blocks {
         for op in block.all_ops() {
-            if let Some(pair) = is_ref_to_same_raw(op) {
-                starts.push(pair);
+            if let Some(triple) = is_ref_to_same_raw(op) {
+                starts.push(triple);
             }
         }
     }
@@ -434,9 +442,9 @@ pub(super) fn direct_ref_zst_erasure_casts(func: &Func, table: &TypeTable) -> Di
     }
 
     let mut out = DirectRefZstErasure::default();
-    for (start, peeled) in starts {
+    for (start, peeled, is_indirect) in starts {
         let mut cur = start;
-        for _ in 0..6 {
+        for _ in 0..16 {
             let idx = cur.0 as usize;
             if use_counts[idx] != 1 || term_used[idx] {
                 break;
@@ -451,7 +459,10 @@ pub(super) fn direct_ref_zst_erasure_casts(func: &Func, table: &TypeTable) -> Di
                 OpKind::Cast { kind, v, from, to } => {
                     if !matches!(
                         kind,
-                        CastKind::PtrToPtr | CastKind::PointerCoercion | CastKind::Transmute
+                        CastKind::PtrToPtr
+                            | CastKind::PointerCoercion
+                            | CastKind::Transmute
+                            | CastKind::Subtype
                     ) || *v != cur
                     {
                         break;
@@ -460,8 +471,14 @@ pub(super) fn direct_ref_zst_erasure_casts(func: &Func, table: &TypeTable) -> Di
                         break;
                     };
                     if value::is_raw(table, *to) && table.is_zst(to_pt) {
-                        out.ref_casts.insert(start, zst_key_of(table, to_pt));
-                        out.erased_inputs.insert(cur);
+                        let zkey = zst_key_of(table, to_pt);
+                        if is_indirect {
+                            out.ref_casts.insert(start, zkey);
+                            out.erased_inputs.insert(cur);
+                        } else {
+                            out.direct_ref_casts.insert(start, zkey);
+                            out.direct_erased_inputs.insert(cur);
+                        }
                         break;
                     }
                     if value::is_raw(table, *from)

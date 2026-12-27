@@ -433,7 +433,9 @@ impl<'a> BoxFuncScanner<'a> {
         let is_zst_erasure_cast =
             (cast.from_is_ref && !cast.to_is_ref && cast.to_pt.is_some_and(|tp| table.is_zst(tp)))
                 || self.zst_erasure.ref_casts.contains_key(&res)
-                || (self.zst_erasure.erased_inputs.contains(&cast.v)
+                || self.zst_erasure.direct_ref_casts.contains_key(&res)
+                || ((self.zst_erasure.erased_inputs.contains(&cast.v)
+                    || self.zst_erasure.direct_erased_inputs.contains(&cast.v))
                     && cast.to_pt.is_some_and(|tp| table.is_zst(tp)));
         if !is_zst_erasure_cast {
             return false;
@@ -1151,6 +1153,10 @@ impl<'a> BoxFuncScanner<'a> {
                 } else if is_direct_slot_pointee(table, res_pt)
                     && !raw_view_in_place_only
                     && path_may_yield_field_slot(func, table, root, path)
+                    && !op.result.is_some_and(|r| {
+                        self.zst_erasure.direct_ref_casts.contains_key(&r)
+                            && self.val_only_flows_to_fmt_placeholder(r)
+                    })
                 {
                     self.acc
                         .ref_to_raw_slot_ptrs
