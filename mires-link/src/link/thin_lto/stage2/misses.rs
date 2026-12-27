@@ -544,20 +544,22 @@ fn populate_pre_abi_cache<'a>(
         let (base_header, direct_call_boundary_tys) =
             build_cached_evicted_fn_header(fn_body, Some(interns.as_ref()));
         let jir_link_deps = crate::link::collect_jir_link_dependencies(&item.jir);
-        let origins = if load_origins {
-            item.jir.origins().map(|o| Arc::new(o.clone()))
-        } else if key.requires_origins() {
+        let origins = if load_origins || key.requires_origins() {
             if let Some(o) = item.jir.origins() {
                 Some(Arc::new(o.clone()))
-            } else if let (Some(obj), Some(summary)) =
-                (partition::backing_object(&item.jir), item.jir.summary())
-            {
-                match obj.origins(summary) {
-                    Ok(Some(origin_table)) => Some(Arc::new(origin_table)),
-                    Ok(None) | Err(_) => continue,
+            } else if key.requires_origins() {
+                if let (Some(obj), Some(summary)) =
+                    (partition::backing_object(&item.jir), item.jir.summary())
+                {
+                    match obj.origins(summary) {
+                        Ok(Some(origin_table)) => Some(Arc::new(origin_table)),
+                        Ok(None) | Err(_) => continue,
+                    }
+                } else {
+                    continue;
                 }
             } else {
-                continue;
+                None
             }
         } else {
             None
@@ -747,7 +749,9 @@ impl<'a> ThinLtoMissRunner<'a> {
 
         // When scoped indexing runs (`!allow_skip_s3_decode`), `build_scoped_indexes_inner`
         // inspects `item.jir.body()` on `build_list`. Re-decode any `EvictedFn` items from Stage 1
-        // inside `build_list` while keeping their cached `VerifiedFunc<PreAbi>` in `prebuilt_funcs`.
+        // inside `build_list` and drop their stale `prebuilt_funcs` / `specialized_items` /
+        // `pre_abi_hits` entries so rebuilt SSA is paired with the freshly decoded CGU `Interns`
+        // rather than a stale `PreAbiFuncMemCache` entry's `StrId`/`BytesId`/`SourceFactId`s.
         if !allow_skip_s3_decode {
             let mut redecode_scoped: Vec<JsName> = Vec::new();
             for name in &build_list {
@@ -765,6 +769,7 @@ impl<'a> ThinLtoMissRunner<'a> {
                             };
                             pre_abi_hits.remove(name);
                             self.plan.specialized_items.remove(name);
+                            self.plan.prebuilt_funcs.remove(name);
                             redecode_scoped.push(name.clone());
                         }
                     }
@@ -6014,7 +6019,10 @@ fn specialize_miss_enum_repr(
         {
             if let Some(item) = table.get(name) {
                 for dep in &item.refs {
-                    if table.get(dep).is_some_and(|it| it.jir.interns().is_some()) {
+                    if table
+                        .get(dep)
+                        .is_some_and(|it| it.jir.has_body_or_header() && it.jir.interns().is_some())
+                    {
                         specialize_names.insert(dep.clone());
                     }
                 }
@@ -6022,14 +6030,20 @@ fn specialize_miss_enum_repr(
         }
         for &idx in scope.miss_indices {
             for dep in &scope.partitions[idx].slice.external_deps {
-                if table.get(dep).is_some_and(|it| it.jir.interns().is_some()) {
+                if table
+                    .get(dep)
+                    .is_some_and(|it| it.jir.has_body_or_header() && it.jir.interns().is_some())
+                {
                     specialize_names.insert(dep.clone());
                 }
             }
         }
         if let Some(all_reach) = scope.whole_program_reachable {
             for name in all_reach {
-                if table.get(name).is_some_and(|it| it.jir.interns().is_some()) {
+                if table
+                    .get(name)
+                    .is_some_and(|it| it.jir.has_body_or_header() && it.jir.interns().is_some())
+                {
                     specialize_names.insert(name.clone());
                 }
             }

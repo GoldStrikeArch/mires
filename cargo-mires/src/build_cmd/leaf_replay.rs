@@ -11,6 +11,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::env;
+use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -28,22 +29,234 @@ use crate::metadata::{
 };
 use crate::sysroot::ToolchainInfo;
 use crate::toolchain;
-use crate::util::{append_ext, canonicalize_clean, write_file_atomic};
+use crate::util::{
+    append_ext, canonicalize_clean, generate_env_digest_salt, hash_env_entry, update_hasher_os_str,
+    write_file_atomic,
+};
 use crate::wrapper::{
-    self, leaf_capture_multi_marker, ProgramOutputPaths, WrapperLeafCapture, ENV_LEAF_PLAN_OUT,
-    ENV_WRAPPER_ACTIVE, ENV_WRAPPER_CONFIG,
+    self, is_secret_cargo_env_key, leaf_capture_multi_marker, ProgramOutputPaths,
+    WrapperLeafCapture, ENV_LEAF_PLAN_OUT, ENV_WRAPPER_ACTIVE, ENV_WRAPPER_CONFIG,
 };
 
 /// Environment variable disabling the direct `rustc` leaf replay fast path (`1` / `true`).
 pub(crate) const ENV_NO_LEAF_FASTPATH: &str = "MIRES_NO_LEAF_FASTPATH";
 
-const LEAF_PLAN_SCHEMA: u32 = 3;
+const LEAF_PLAN_SCHEMA: u32 = 4;
 const LEAF_CACHE_DIR_NAME: &str = "mires-leaf-cache";
+const CARGO_LOCK_FILE_NAME: &str = ".cargo-lock";
 const RACY_MTIME_WINDOW: Duration = Duration::from_secs(2);
 
-/// Returns `true` when `MIRES_NO_LEAF_FASTPATH` is set to a truthy value.
+/// Returns `true` when `MIRES_NO_LEAF_FASTPATH` is set to a truthy (or non-UTF-8) value.
 pub(crate) fn is_leaf_fastpath_disabled() -> bool {
-    is_leaf_fastpath_disabled_value(env::var(ENV_NO_LEAF_FASTPATH).ok().as_deref())
+    match env::var_os(ENV_NO_LEAF_FASTPATH) {
+        None => false,
+        Some(raw) => match raw.to_str() {
+            Some(s) => is_leaf_fastpath_disabled_value(Some(s)),
+            // Fail closed: non-UTF-8 disable knob disables the fast path.
+            None => true,
+        },
+    }
+}
+
+/// RAII exclusive advisory lock on `<target_dir>/.cargo-lock` matching Cargo's build directory
+/// lock so concurrent `cargo-mires` and `cargo` builds sharing a `target_dir` never clobber
+/// artifacts or leaf plans.
+struct TargetDirLock {
+    file: fs::File,
+}
+
+impl TargetDirLock {
+    fn acquire(target_dir: &Path) -> std::io::Result<Self> {
+        fs::create_dir_all(target_dir)?;
+        let lock_path = target_dir.join(CARGO_LOCK_FILE_NAME);
+        let file = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(lock_path)?;
+        file.lock()?;
+        Ok(Self { file })
+    }
+}
+
+impl Drop for TargetDirLock {
+    fn drop(&mut self) {
+        if self.file.unlock().is_err() {
+            // Closing the file handle also releases the lock on Unix and Windows.
+        }
+    }
+}
+
+/// Pre-build snapshot of input file/directory stamps and auto-target layout captured **before**
+/// spawning `cargo rustc` or direct `rustc`, used to detect mid-build saves (TOCTOU) and refuse
+/// recording or refreshing a stale plan.
+pub(crate) struct PreBuildInputSnapshot {
+    pub(crate) started_at: SystemTime,
+    /// Stamps that MUST remain unchanged from start to end of the compile (verified in full after
+    /// direct `rustc` replay).
+    tracked_stamps: BTreeMap<PathBuf, LeafPathStamp>,
+    /// Additional pre-build stamps (such as leaf `src/` files) consulted whenever a path appears
+    /// in `.d` or manifest stamps so even same-tick mid-build edits are detected.
+    lookup_stamps: BTreeMap<PathBuf, LeafPathStamp>,
+    leaf_src_targets: Option<Vec<String>>,
+}
+
+impl PreBuildInputSnapshot {
+    /// Capture input file timestamps and racy digests right **before** invoking `cargo rustc`.
+    pub(crate) fn capture_before_cargo(id: &LeafReplayIdentity<'_>, plan_path: &Path) -> Self {
+        let started_at = SystemTime::now();
+        let leaf_crate_dir = canonicalize_clean(&id.ctx.package.manifest_dir);
+        let ws_canon = canonicalize_clean(&id.ctx.workspace_root);
+        let target_dir_canon = canonicalize_clean(id.target_dir);
+        let leaf_src_targets =
+            scan_src_auto_targets(&leaf_crate_dir.join("src")).map(|t| t.to_sorted_paths());
+
+        let mut candidate_paths: BTreeSet<PathBuf> = BTreeSet::new();
+        candidate_paths.insert(canonicalize_clean(&id.ctx.package.manifest_path));
+        candidate_paths.insert(leaf_crate_dir.join("build.rs"));
+        candidate_paths.insert(ws_canon.join("Cargo.toml"));
+        candidate_paths.insert(ws_canon.join("Cargo.lock"));
+
+        let cwd = env::current_dir().ok();
+        collect_cargo_config_candidate_paths(
+            &leaf_crate_dir,
+            &ws_canon,
+            cwd.as_deref(),
+            &mut candidate_paths,
+        );
+        collect_tree_files_iterative(&leaf_crate_dir.join("src"), &mut candidate_paths);
+
+        for dep in &id.ctx.dep_files {
+            let canon = canonicalize_clean(dep);
+            if canon.file_name().and_then(|n| n.to_str()) == Some("Cargo.toml") {
+                if let Some(parent) = canon.parent() {
+                    candidate_paths.insert(parent.join("build.rs"));
+                }
+            }
+            candidate_paths.insert(canon);
+        }
+
+        if let Ok(raw) = fs::read(plan_path) {
+            if let Ok(old_plan) = serde_json::from_slice::<LeafCompilePlan>(&raw) {
+                for stamp in old_plan
+                    .manifest_stamps
+                    .iter()
+                    .chain(old_plan.leaf_dep_stamps.iter())
+                    .chain(old_plan.non_leaf_dep_stamps.iter())
+                {
+                    if !stamp.path.starts_with(&target_dir_canon) {
+                        candidate_paths.insert(stamp.path.clone());
+                    }
+                }
+            }
+        }
+
+        let mut lookup_stamps = BTreeMap::new();
+        for path in candidate_paths {
+            if let Some(stamp) = capture_path_any_stamp(&path, started_at) {
+                lookup_stamps.insert(path, stamp);
+            }
+        }
+
+        Self {
+            started_at,
+            tracked_stamps: BTreeMap::new(),
+            lookup_stamps,
+            leaf_src_targets,
+        }
+    }
+
+    /// Capture all tracked input stamps right **before** spawning direct `rustc` in `try_replay`.
+    fn capture_before_replay(plan: &LeafCompilePlan, started_at: SystemTime) -> Option<Self> {
+        let leaf_crate_dir = canonicalize_clean(&plan.leaf_crate_dir);
+        let leaf_src_targets =
+            scan_src_auto_targets(&leaf_crate_dir.join("src")).map(|t| t.to_sorted_paths())?;
+
+        let mut tracked_stamps = BTreeMap::new();
+        for stamp in plan
+            .manifest_stamps
+            .iter()
+            .chain(plan.extern_stamps.iter())
+            .chain(plan.non_leaf_dep_stamps.iter())
+            .chain(plan.leaf_dep_stamps.iter())
+        {
+            let captured = capture_path_any_stamp(&stamp.path, started_at)?;
+            tracked_stamps.insert(stamp.path.clone(), captured);
+        }
+
+        let mut extra_paths = BTreeSet::new();
+        collect_tree_files_iterative(&leaf_crate_dir.join("src"), &mut extra_paths);
+        if let Some(extra_dir) = plan.leaf_extra_src_dir.as_deref() {
+            collect_tree_files_iterative(extra_dir, &mut extra_paths);
+        }
+        let mut lookup_stamps = tracked_stamps.clone();
+        for path in extra_paths {
+            if let std::collections::btree_map::Entry::Vacant(slot) = lookup_stamps.entry(path) {
+                if let Some(stamp) = capture_path_any_stamp(slot.key(), started_at) {
+                    slot.insert(stamp);
+                }
+            }
+        }
+
+        Some(Self {
+            started_at,
+            tracked_stamps,
+            lookup_stamps,
+            leaf_src_targets: Some(leaf_src_targets),
+        })
+    }
+
+    fn lookup(&self, path: &Path) -> Option<&LeafPathStamp> {
+        self.lookup_stamps.get(path)
+    }
+
+    /// Verify that every pre-build tracked input stamp still matches the filesystem identically.
+    fn verify_tracked_unchanged(&self) -> bool {
+        for (path, expected) in &self.tracked_stamps {
+            if !stamp_matches_pre_build(path, expected, self.started_at) {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+#[derive(Clone, Copy)]
+struct RecordTiming<'a> {
+    pre_build_now: SystemTime,
+    post_build_now: SystemTime,
+    pre_snapshot: Option<&'a PreBuildInputSnapshot>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+enum LiveEnvValue {
+    Unset,
+    Utf8(String),
+    NonUtf8(OsString),
+}
+
+#[derive(Clone, Copy)]
+enum LiveEnvSource<'a> {
+    Process(std::marker::PhantomData<&'a ()>),
+    #[cfg(test)]
+    Utf8(&'a BTreeMap<String, String>),
+    #[cfg(test)]
+    Os(&'a BTreeMap<OsString, OsString>),
+}
+
+impl LiveEnvSource<'static> {
+    const fn process() -> Self {
+        Self::Process(std::marker::PhantomData)
+    }
+}
+
+fn remove_plan_file_best_effort(plan_path: &Path) {
+    if let Err(err) = fs::remove_file(plan_path) {
+        if err.kind() != std::io::ErrorKind::NotFound {
+            // Best-effort cleanup when refusing/invalidating a stale leaf plan.
+        }
+    }
 }
 
 pub(crate) fn is_leaf_fastpath_disabled_value(raw: Option<&str>) -> bool {
@@ -138,6 +351,16 @@ pub(crate) struct LeafCompilePlan {
     pub(crate) env_deps: BTreeMap<String, Option<String>>,
     #[serde(default)]
     pub(crate) non_leaf_env_deps: BTreeMap<String, Option<String>>,
+    /// Per-plan salt used to hash outer shell values for Cargo-injected `[env]` keys.
+    #[serde(default)]
+    pub(crate) outer_env_salt: String,
+    /// Salted hash of the outer environment's value (`None` if unset) for every Cargo-injected
+    /// `[env]` key at record time; never stores plaintext outer environment values on disk.
+    #[serde(default)]
+    pub(crate) cargo_injected_outer_env: BTreeMap<String, Option<String>>,
+    /// `true` when any stamped `.cargo/config(.toml)` file defined an `[env]` table at record time.
+    #[serde(default)]
+    pub(crate) has_cargo_config_env: bool,
     pub(crate) output_stamps: Vec<LeafPathStamp>,
     pub(crate) has_parts_dir: bool,
 }
@@ -160,36 +383,58 @@ pub(crate) fn compute_plan_key_and_path(id: &LeafReplayIdentity<'_>) -> (String,
     (key.as_str().to_owned(), path)
 }
 
-fn collect_key_affecting_env() -> BTreeMap<String, String> {
+fn collect_key_affecting_env() -> BTreeMap<OsString, OsString> {
+    collect_key_affecting_env_from(env::vars_os())
+}
+
+fn collect_key_affecting_env_from<I>(vars: I) -> BTreeMap<OsString, OsString>
+where
+    I: IntoIterator<Item = (OsString, OsString)>,
+{
     let mut out = BTreeMap::new();
-    for (k, v) in env::vars() {
+    for (k, v) in vars {
         if v.is_empty() {
             continue;
         }
-        if matches!(
-            k.as_str(),
-            "CARGO_MAKEFLAGS"
-                | "RUSTC_WRAPPER"
-                | "RUSTC_WORKSPACE_WRAPPER"
-                | ENV_WRAPPER_ACTIVE
-                | ENV_WRAPPER_CONFIG
-                | ENV_LEAF_PLAN_OUT
-                | ENV_NO_LEAF_FASTPATH
-                | ENV_DAEMON_SOCK
-                | wrapper::ENV_LINK_WRAPPER
-                | wrapper::ENV_REAL_JSC_LINK
-                | wrapper::ENV_TEST_CRATE_NAME
-        ) {
-            continue;
-        }
-        if k.starts_with("CARGO_")
-            || k.starts_with("RUSTC_")
-            || k.starts_with("MIRES_")
-            || k == "RUSTFLAGS"
-            || k == "RUSTUP_TOOLCHAIN"
-            || k == "RUSTC"
-        {
-            out.insert(k, v);
+        if let Some(ks) = k.to_str() {
+            if matches!(
+                ks,
+                "CARGO_MAKEFLAGS"
+                    | "RUSTC_WRAPPER"
+                    | "RUSTC_WORKSPACE_WRAPPER"
+                    | ENV_WRAPPER_ACTIVE
+                    | ENV_WRAPPER_CONFIG
+                    | ENV_LEAF_PLAN_OUT
+                    | ENV_NO_LEAF_FASTPATH
+                    | ENV_DAEMON_SOCK
+                    | wrapper::ENV_LINK_WRAPPER
+                    | wrapper::ENV_REAL_JSC_LINK
+                    | wrapper::ENV_TEST_CRATE_NAME
+            ) || is_secret_cargo_env_key(ks)
+            {
+                continue;
+            }
+            if ks.starts_with("CARGO_")
+                || ks.starts_with("RUSTC_")
+                || ks.starts_with("MIRES_")
+                || ks == "RUSTFLAGS"
+                || ks == "RUSTUP_TOOLCHAIN"
+                || ks == "RUSTC"
+            {
+                out.insert(k, v);
+            }
+        } else {
+            #[cfg(unix)]
+            {
+                use std::os::unix::ffi::OsStrExt;
+                let bytes = k.as_bytes();
+                if bytes.starts_with(b"CARGO_")
+                    || bytes.starts_with(b"RUSTC_")
+                    || bytes.starts_with(b"MIRES_")
+                {
+                    out.insert(k, v);
+                }
+            }
         }
     }
     out
@@ -197,7 +442,7 @@ fn collect_key_affecting_env() -> BTreeMap<String, String> {
 
 fn compute_leaf_cache_key(
     id: &LeafReplayIdentity<'_>,
-    env_map: &BTreeMap<String, String>,
+    env_map: &BTreeMap<OsString, OsString>,
 ) -> Sha256Hex {
     let mut hasher = Sha256::new();
     let manifest_canon = canonicalize_clean(&id.ctx.package.manifest_path);
@@ -208,7 +453,7 @@ fn compute_leaf_cache_key(
     };
 
     for part in [
-        "mires-leaf-replay-v1",
+        "mires-leaf-replay-v2",
         &manifest_canon.to_string_lossy(),
         &id.ctx.package.id,
         &id.ctx.package.name,
@@ -251,9 +496,9 @@ fn compute_leaf_cache_key(
     }
     hasher.update((env_map.len() as u64).to_le_bytes());
     for (k, v) in env_map {
-        hasher.update(k.as_bytes());
+        update_hasher_os_str(&mut hasher, k);
         hasher.update(b"=");
-        hasher.update(v.as_bytes());
+        update_hasher_os_str(&mut hasher, v);
         hasher.update([0u8]);
     }
     let digest: [u8; 32] = hasher.finalize().into();
@@ -262,6 +507,9 @@ fn compute_leaf_cache_key(
 
 /// Attempt to satisfy this build via Direct `rustc` Leaf Replay (or instant zero-change hit)
 /// without spawning Cargo. Always fails closed to [`LeafReplayOutcome::Miss`] on any ambiguity.
+///
+/// Acquires `<target_dir>/.cargo-lock` across validation, direct `rustc`, uplift, and plan
+/// refresh, and always drops the lock before returning so Cargo fallback never deadlocks.
 pub(crate) fn try_replay(
     id: &LeafReplayIdentity<'_>,
     cache_key: &str,
@@ -271,16 +519,26 @@ pub(crate) fn try_replay(
     if is_leaf_fastpath_disabled() {
         return LeafReplayOutcome::Miss("disabled via MIRES_NO_LEAF_FASTPATH");
     }
-    try_replay_at(
+    if id.ctx.package.has_build_script || id.ctx.package.manifest_dir.join("build.rs").is_file() {
+        return LeafReplayOutcome::Miss("leaf crate has build.rs");
+    }
+    if !plan_path.is_file() {
+        return LeafReplayOutcome::Miss("no cached leaf plan");
+    }
+    let Ok(_lock) = TargetDirLock::acquire(id.target_dir) else {
+        return LeafReplayOutcome::Miss("failed to acquire target_dir .cargo-lock");
+    };
+    try_replay_locked(
         id,
         cache_key,
         plan_path,
         daemon_sock,
         SystemTime::now(),
-        None,
+        LiveEnvSource::process(),
     )
 }
 
+#[cfg(test)]
 pub(crate) fn try_replay_at(
     id: &LeafReplayIdentity<'_>,
     cache_key: &str,
@@ -289,10 +547,42 @@ pub(crate) fn try_replay_at(
     now: SystemTime,
     live_env_override: Option<&BTreeMap<String, String>>,
 ) -> LeafReplayOutcome {
+    let env_source = match live_env_override {
+        Some(map) => LiveEnvSource::Utf8(map),
+        None => LiveEnvSource::process(),
+    };
+    try_replay_with_env_source(id, cache_key, plan_path, daemon_sock, now, env_source)
+}
+
+#[cfg(test)]
+fn try_replay_with_env_source(
+    id: &LeafReplayIdentity<'_>,
+    cache_key: &str,
+    plan_path: &Path,
+    daemon_sock: Option<&Path>,
+    now: SystemTime,
+    live_env: LiveEnvSource<'_>,
+) -> LeafReplayOutcome {
     if id.ctx.package.has_build_script || id.ctx.package.manifest_dir.join("build.rs").is_file() {
         return LeafReplayOutcome::Miss("leaf crate has build.rs");
     }
+    if !plan_path.is_file() {
+        return LeafReplayOutcome::Miss("no cached leaf plan");
+    }
+    let Ok(_lock) = TargetDirLock::acquire(id.target_dir) else {
+        return LeafReplayOutcome::Miss("failed to acquire target_dir .cargo-lock");
+    };
+    try_replay_locked(id, cache_key, plan_path, daemon_sock, now, live_env)
+}
 
+fn try_replay_locked(
+    id: &LeafReplayIdentity<'_>,
+    cache_key: &str,
+    plan_path: &Path,
+    daemon_sock: Option<&Path>,
+    now: SystemTime,
+    live_env: LiveEnvSource<'_>,
+) -> LeafReplayOutcome {
     let Ok(raw) = fs::read(plan_path) else {
         return LeafReplayOutcome::Miss("no cached leaf plan");
     };
@@ -300,11 +590,11 @@ pub(crate) fn try_replay_at(
         return LeafReplayOutcome::Miss("corrupt leaf plan JSON");
     };
 
-    if let Err(reason) = validate_plan_for_replay(&plan, id, cache_key, now, live_env_override) {
+    if let Err(reason) = validate_plan_for_replay(&plan, id, cache_key, now, live_env) {
         return LeafReplayOutcome::Miss(reason);
     }
 
-    if can_skip_rustc_unchanged(&plan, now, live_env_override) {
+    if can_skip_rustc_unchanged(&plan, now, live_env) {
         if id.verbose {
             eprintln!(
                 "cargo-mires (leaf-replay): zero-change hit for `{}` ({})",
@@ -318,6 +608,10 @@ pub(crate) fn try_replay_at(
         };
     }
 
+    // Snapshot all tracked inputs right BEFORE spawning direct `rustc` so any mid-replay save
+    // invalidates the plan rather than stamping post-compile inputs onto stale JS output.
+    let pre_replay_snapshot = PreBuildInputSnapshot::capture_before_replay(&plan, now);
+
     if id.verbose {
         eprintln!(
             "cargo-mires (leaf-replay): direct rustc replay for `{}` via {}",
@@ -326,7 +620,7 @@ pub(crate) fn try_replay_at(
         );
     }
 
-    match execute_direct_rustc(&plan, daemon_sock, live_env_override) {
+    match execute_direct_rustc(&plan, daemon_sock, live_env) {
         DirectRustcResult::Success => {}
         DirectRustcResult::CompileFailed(err) => return LeafReplayOutcome::CompileFailed(err),
         DirectRustcResult::SpawnFailed => {
@@ -348,16 +642,23 @@ pub(crate) fn try_replay_at(
         return LeafReplayOutcome::Miss("failed to uplift direct rustc output");
     }
 
-    // Refresh `.d`-derived stamps and output stamps after a successful direct replay so newly
-    // added `mod` files, `include_str!` external files, and `# env-dep:` variables are tracked
-    // on the next build.
-    let after_now = SystemTime::now();
-    if refresh_plan_after_replay(&mut plan, after_now) {
+    // Refresh `.d`-derived stamps and output stamps ONLY if zero tracked inputs changed during
+    // direct `rustc` and no newly discovered `.d` input has `mtime >= pre_replay_now`. Otherwise
+    // delete the plan file so the very next build MUST recompile the newly saved edit.
+    let post_replay_now = SystemTime::now().max(now);
+    let refreshed = pre_replay_snapshot
+        .as_ref()
+        .is_some_and(|pre| refresh_plan_after_replay(&mut plan, now, post_replay_now, pre));
+    if refreshed {
         if let Ok(serialized) = serde_json::to_vec(&plan) {
             if write_file_atomic(plan_path, &serialized).is_err() {
-                // Best-effort refresh; existing plan stays valid or safely re-runs rustc.
+                remove_plan_file_best_effort(plan_path);
             }
+        } else {
+            remove_plan_file_best_effort(plan_path);
         }
+    } else {
+        remove_plan_file_best_effort(plan_path);
     }
 
     LeafReplayOutcome::Hit {
@@ -371,7 +672,7 @@ fn validate_plan_for_replay(
     id: &LeafReplayIdentity<'_>,
     expected_key: &str,
     now: SystemTime,
-    live_env_override: Option<&BTreeMap<String, String>>,
+    live_env: LiveEnvSource<'_>,
 ) -> std::result::Result<(), &'static str> {
     if plan.schema != LEAF_PLAN_SCHEMA {
         return Err("leaf plan schema mismatch");
@@ -409,7 +710,17 @@ fn validate_plan_for_replay(
     if !validate_leaf_stamps(&plan.non_leaf_dep_stamps, now, false) {
         return Err("non-leaf dependency or external .d file changed");
     }
-    if !non_leaf_env_deps_still_match(&plan.non_leaf_env_deps, live_env_override) {
+    if !cargo_injected_outer_env_still_matches(
+        &plan.outer_env_salt,
+        &plan.cargo_injected_outer_env,
+        live_env,
+    ) {
+        return Err("outer env changed for Cargo-injected [env] variable");
+    }
+    if plan.has_cargo_config_env && !env_deps_still_match(&plan.env_deps, &plan.env, live_env) {
+        return Err("env-dep changed while .cargo/config [env] is present");
+    }
+    if !non_leaf_env_deps_still_match(&plan.non_leaf_env_deps, live_env) {
         return Err("non-leaf dependency env var changed");
     }
 
@@ -454,7 +765,7 @@ fn validate_plan_for_replay(
 fn can_skip_rustc_unchanged(
     plan: &LeafCompilePlan,
     now: SystemTime,
-    live_env_override: Option<&BTreeMap<String, String>>,
+    live_env: LiveEnvSource<'_>,
 ) -> bool {
     if plan.leaf_dep_stamps.is_empty() || plan.output_stamps.is_empty() {
         return false;
@@ -476,27 +787,74 @@ fn can_skip_rustc_unchanged(
     if !validate_leaf_stamps(&plan.leaf_dep_stamps, now, true) {
         return false;
     }
-    env_deps_still_match(&plan.env_deps, &plan.env, live_env_override)
+    env_deps_still_match(&plan.env_deps, &plan.env, live_env)
 }
 
-fn read_live_env_var(
-    key: &str,
-    live_env_override: Option<&BTreeMap<String, String>>,
-) -> Option<String> {
-    if let Some(overrides) = live_env_override {
-        overrides.get(key).cloned()
-    } else {
-        env::var(key).ok()
+fn read_live_env_value(key: &str, live_env: LiveEnvSource<'_>) -> LiveEnvValue {
+    match live_env {
+        LiveEnvSource::Process(_) => match env::var_os(key) {
+            None => LiveEnvValue::Unset,
+            Some(os) => match os.into_string() {
+                Ok(s) => LiveEnvValue::Utf8(s),
+                Err(non_utf8) => LiveEnvValue::NonUtf8(non_utf8),
+            },
+        },
+        #[cfg(test)]
+        LiveEnvSource::Utf8(overrides) => match overrides.get(key) {
+            Some(s) => LiveEnvValue::Utf8(s.clone()),
+            None => LiveEnvValue::Unset,
+        },
+        #[cfg(test)]
+        LiveEnvSource::Os(overrides) => match overrides.get(OsStr::new(key)) {
+            None => LiveEnvValue::Unset,
+            Some(os) => match os.to_str() {
+                Some(s) => LiveEnvValue::Utf8(s.to_owned()),
+                None => LiveEnvValue::NonUtf8(os.clone()),
+            },
+        },
     }
+}
+
+fn live_env_matches_expected(actual: &LiveEnvValue, expected: Option<&str>) -> bool {
+    match (actual, expected) {
+        (LiveEnvValue::Unset, None) => true,
+        (LiveEnvValue::Utf8(v), Some(exp)) => v == exp,
+        // Non-UTF-8 on any referenced `# env-dep:` key always fails closed.
+        (LiveEnvValue::NonUtf8(_), _)
+        | (LiveEnvValue::Unset, Some(_))
+        | (LiveEnvValue::Utf8(_), None) => false,
+    }
+}
+
+fn hash_live_outer_env(salt: &str, key: &str, live_env: LiveEnvSource<'_>) -> Option<String> {
+    match read_live_env_value(key, live_env) {
+        LiveEnvValue::Unset => None,
+        LiveEnvValue::Utf8(s) => Some(hash_env_entry(salt, OsStr::new(key), OsStr::new(&s))),
+        LiveEnvValue::NonUtf8(os) => Some(hash_env_entry(salt, OsStr::new(key), &os)),
+    }
+}
+
+fn cargo_injected_outer_env_still_matches(
+    salt: &str,
+    expected_map: &BTreeMap<String, Option<String>>,
+    live_env: LiveEnvSource<'_>,
+) -> bool {
+    for (key, expected_hash) in expected_map {
+        let actual_hash = hash_live_outer_env(salt, key, live_env);
+        if actual_hash != *expected_hash {
+            return false;
+        }
+    }
+    true
 }
 
 fn non_leaf_env_deps_still_match(
     non_leaf_env_deps: &BTreeMap<String, Option<String>>,
-    live_env_override: Option<&BTreeMap<String, String>>,
+    live_env: LiveEnvSource<'_>,
 ) -> bool {
     for (key, expected) in non_leaf_env_deps {
-        let actual = read_live_env_var(key, live_env_override);
-        if actual.as_ref() != expected.as_ref() {
+        let actual = read_live_env_value(key, live_env);
+        if !live_env_matches_expected(&actual, expected.as_deref()) {
             return false;
         }
     }
@@ -506,15 +864,15 @@ fn non_leaf_env_deps_still_match(
 fn env_deps_still_match(
     env_deps: &BTreeMap<String, Option<String>>,
     plan_env: &BTreeMap<String, String>,
-    live_env_override: Option<&BTreeMap<String, String>>,
+    live_env: LiveEnvSource<'_>,
 ) -> bool {
     for (key, expected) in env_deps {
-        let effective = if let Some(val) = plan_env.get(key) {
-            Some(val.clone())
+        let actual = if let Some(val) = plan_env.get(key) {
+            LiveEnvValue::Utf8(val.clone())
         } else {
-            read_live_env_var(key, live_env_override)
+            read_live_env_value(key, live_env)
         };
-        if effective.as_ref() != expected.as_ref() {
+        if !live_env_matches_expected(&actual, expected.as_deref()) {
             return false;
         }
     }
@@ -530,7 +888,7 @@ enum DirectRustcResult {
 fn execute_direct_rustc(
     plan: &LeafCompilePlan,
     daemon_sock: Option<&Path>,
-    live_env_override: Option<&BTreeMap<String, String>>,
+    live_env: LiveEnvSource<'_>,
 ) -> DirectRustcResult {
     let direct_args = rewrite_argv_for_direct_rustc(&plan.argv);
     let mut cmd = Command::new(&plan.rustc_bin);
@@ -545,9 +903,19 @@ fn execute_direct_rustc(
         .stdout(Stdio::null())
         .stderr(Stdio::inherit());
 
-    if let Some(overrides) = live_env_override {
-        for (k, v) in overrides {
-            cmd.env(k, v);
+    match live_env {
+        LiveEnvSource::Process(_) => {}
+        #[cfg(test)]
+        LiveEnvSource::Utf8(overrides) => {
+            for (k, v) in overrides {
+                cmd.env(k, v);
+            }
+        }
+        #[cfg(test)]
+        LiveEnvSource::Os(overrides) => {
+            for (k, v) in overrides {
+                cmd.env(k, v);
+            }
         }
     }
     for (k, v) in &plan.env {
@@ -598,30 +966,38 @@ pub(crate) fn rewrite_argv_for_direct_rustc(argv: &[String]) -> Vec<String> {
 
 /// Finalize and atomically persist a [`LeafCompilePlan`] after a successful `cargo rustc` run.
 ///
-/// Silently declines (fail-closed, returning `false`) if any recording invariant cannot be
-/// proven (e.g., `build.rs` present, multiple program targets invoked, missing/malformed `.d`,
-/// missing `--extern` artifact, or unreadable non-leaf dependency).
+/// Acquires `<target_dir>/.cargo-lock` so concurrent builds never race on plan writes or
+/// invalidations. Fails closed (deleting any stale plan file and returning `false`) if any
+/// recording invariant cannot be proven or if any input file changed during the build.
 pub(crate) fn record_leaf_plan(
     id: &LeafReplayIdentity<'_>,
     cache_key: &str,
     plan_path: &Path,
     capture_path: &Path,
     uplifted_artifact_path: &Path,
+    pre_snapshot: Option<&PreBuildInputSnapshot>,
 ) -> bool {
     if is_leaf_fastpath_disabled() {
         return false;
     }
-    record_leaf_plan_at(
+    let pre_build_now = pre_snapshot.map_or_else(SystemTime::now, |s| s.started_at);
+    record_leaf_plan_inner(
         id,
         cache_key,
         plan_path,
         capture_path,
         uplifted_artifact_path,
         None,
-        SystemTime::now(),
+        RecordTiming {
+            pre_build_now,
+            post_build_now: SystemTime::now().max(pre_build_now),
+            pre_snapshot,
+        },
+        LiveEnvSource::process(),
     )
 }
 
+#[cfg(test)]
 pub(crate) fn record_leaf_plan_at(
     id: &LeafReplayIdentity<'_>,
     cache_key: &str,
@@ -643,6 +1019,7 @@ pub(crate) fn record_leaf_plan_at(
     )
 }
 
+#[cfg(test)]
 #[expect(
     clippy::too_many_arguments,
     reason = "internal testable recording entry point threading explicit time, dep_files, and live env overrides"
@@ -657,83 +1034,150 @@ fn record_leaf_plan_with_env(
     now: SystemTime,
     live_env_override: Option<&BTreeMap<String, String>>,
 ) -> bool {
-    if id.ctx.package.has_build_script || id.ctx.package.manifest_dir.join("build.rs").is_file() {
+    let env_source = match live_env_override {
+        Some(map) => LiveEnvSource::Utf8(map),
+        None => LiveEnvSource::process(),
+    };
+    record_leaf_plan_inner(
+        id,
+        cache_key,
+        plan_path,
+        capture_path,
+        uplifted_artifact_path,
+        dep_files_override,
+        RecordTiming {
+            pre_build_now: now,
+            post_build_now: SystemTime::now().max(now),
+            pre_snapshot: None,
+        },
+        env_source,
+    )
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "fail-closed recording core threading identity, paths, pre-build snapshot timing, and live env source"
+)]
+fn record_leaf_plan_inner(
+    id: &LeafReplayIdentity<'_>,
+    cache_key: &str,
+    plan_path: &Path,
+    capture_path: &Path,
+    uplifted_artifact_path: &Path,
+    dep_files_override: Option<&[PathBuf]>,
+    timing: RecordTiming<'_>,
+    live_env: LiveEnvSource<'_>,
+) -> bool {
+    let Ok(_lock) = TargetDirLock::acquire(id.target_dir) else {
+        remove_plan_file_best_effort(plan_path);
         return false;
+    };
+
+    let Some(plan) = build_leaf_compile_plan(
+        id,
+        cache_key,
+        capture_path,
+        uplifted_artifact_path,
+        dep_files_override,
+        timing,
+        live_env,
+    ) else {
+        remove_plan_file_best_effort(plan_path);
+        return false;
+    };
+
+    let Ok(serialized) = serde_json::to_vec(&plan) else {
+        remove_plan_file_best_effort(plan_path);
+        return false;
+    };
+    if write_file_atomic(plan_path, &serialized).is_err() {
+        remove_plan_file_best_effort(plan_path);
+        return false;
+    }
+    true
+}
+
+fn build_leaf_compile_plan(
+    id: &LeafReplayIdentity<'_>,
+    cache_key: &str,
+    capture_path: &Path,
+    uplifted_artifact_path: &Path,
+    dep_files_override: Option<&[PathBuf]>,
+    timing: RecordTiming<'_>,
+    live_env: LiveEnvSource<'_>,
+) -> Option<LeafCompilePlan> {
+    if id.ctx.package.has_build_script || id.ctx.package.manifest_dir.join("build.rs").is_file() {
+        return None;
     }
     if leaf_capture_multi_marker(capture_path).exists() {
-        return false;
+        return None;
     }
 
-    let Ok(capture_bytes) = fs::read(capture_path) else {
-        return false;
-    };
-    let Ok(capture) = serde_json::from_slice::<WrapperLeafCapture>(&capture_bytes) else {
-        return false;
-    };
+    let capture_bytes = fs::read(capture_path).ok()?;
+    let capture = serde_json::from_slice::<WrapperLeafCapture>(&capture_bytes).ok()?;
 
-    let Some(dep_info_path) = capture.dep_info_path else {
-        return false;
-    };
+    // Defense in depth: refuse to persist any capture that somehow carried a secret Cargo key.
+    if capture.env.keys().any(|k| is_secret_cargo_env_key(k)) {
+        return None;
+    }
+
+    let dep_info_path = capture.dep_info_path?;
     let dep_info_abs = resolve_against_base(&dep_info_path, &capture.cwd);
-    let Ok(dep_text) = fs::read_to_string(&dep_info_abs) else {
-        return false;
-    };
-    let Some(parsed_dep) = parse_dep_info_content(&dep_text) else {
-        return false;
-    };
+    let dep_text = fs::read_to_string(&dep_info_abs).ok()?;
+    let parsed_dep = parse_dep_info_content(&dep_text)?;
+    if parsed_dep
+        .env_deps
+        .keys()
+        .any(|k| is_secret_cargo_env_key(k))
+    {
+        return None;
+    }
 
     let rustc_bin = resolve_direct_rustc_bin(&capture.rustc_bin, &id.toolchain.channel);
     if !rustc_bin.is_file() {
-        return false;
+        return None;
     }
 
-    let Some(mut externs) = collect_extern_and_search_stamps(
+    let mut externs = collect_extern_and_search_stamps(
         &capture.argv,
         &capture.cwd,
         &id.toolchain.sysroot_dir,
-        now,
-    ) else {
-        return false;
-    };
+        timing.post_build_now,
+    )?;
 
     let leaf_crate_dir = canonicalize_clean(&id.ctx.package.manifest_dir);
-    let Some(leaf_src_targets) =
-        scan_src_auto_targets(&leaf_crate_dir.join("src")).map(|t| t.to_sorted_paths())
-    else {
-        return false;
-    };
+    let leaf_src_targets =
+        scan_src_auto_targets(&leaf_crate_dir.join("src")).map(|t| t.to_sorted_paths())?;
+    if let Some(pre) = timing.pre_snapshot {
+        if pre.leaf_src_targets.as_ref() != Some(&leaf_src_targets) {
+            return None;
+        }
+    }
 
     let dep_files: Vec<PathBuf> = match dep_files_override {
         Some(explicit) => explicit.to_vec(),
-        None => {
-            let Some(collected) = metadata::collect_dep_files_cached(id.ctx, id.cargo) else {
-                return false;
-            };
-            collected
-        }
+        None => metadata::collect_dep_files_cached(id.ctx, id.cargo)?,
     };
 
-    let Some(local_dep_pkgs) =
-        collect_local_dep_packages(&dep_files, &leaf_crate_dir, &id.ctx.workspace_root)
-    else {
-        return false;
-    };
+    let local_dep_pkgs =
+        collect_local_dep_packages(&dep_files, &leaf_crate_dir, &id.ctx.workspace_root)?;
 
-    let Some(manifest_stamps) = collect_manifest_stamps(
+    let (manifest_stamps, has_cargo_config_env) = collect_manifest_stamps(
         &id.ctx.package.manifest_path,
         &leaf_crate_dir,
         &id.ctx.workspace_root,
         &capture.cwd,
         &dep_files,
-        now,
-    ) else {
-        return false;
-    };
+        timing,
+    )?;
     let manifest_paths: BTreeSet<PathBuf> =
         manifest_stamps.iter().map(|s| s.path.clone()).collect();
     let target_dir_canon = canonicalize_clean(id.target_dir);
 
-    let Some(local_dep_info) = collect_local_dep_info_stamps(
+    let LocalDepInfoSnapshot {
+        stamps: local_dep_info_stamps,
+        env_deps: non_leaf_env_deps,
+    } = collect_local_dep_info_stamps(
         &local_dep_pkgs,
         &mut externs,
         &capture.cwd,
@@ -741,15 +1185,9 @@ fn record_leaf_plan_with_env(
         &target_dir_canon,
         id.ctx.config.cargo_release(),
         &manifest_paths,
-        now,
-        live_env_override,
-    ) else {
-        return false;
-    };
-    let LocalDepInfoSnapshot {
-        stamps: local_dep_info_stamps,
-        env_deps: non_leaf_env_deps,
-    } = local_dep_info;
+        timing,
+        live_env,
+    )?;
 
     let (leaf_extra_src_root, leaf_extra_src_dir) = resolve_external_leaf_src_scope(
         &capture.argv,
@@ -766,16 +1204,14 @@ fn record_leaf_plan_with_env(
         extra_src_root: leaf_extra_src_root.as_deref(),
         extra_src_dir: leaf_extra_src_dir.as_deref(),
     };
-    let Some((mut non_leaf_dep_stamps, leaf_dep_stamps)) = collect_dep_stamps(
+    let (mut non_leaf_dep_stamps, leaf_dep_stamps) = collect_dep_stamps(
         leaf_scope,
         &capture.cwd,
         &dep_files,
         &parsed_dep.paths,
         &manifest_paths,
-        now,
-    ) else {
-        return false;
-    };
+        timing,
+    )?;
     if !local_dep_info_stamps.is_empty() {
         let mut merged: BTreeMap<PathBuf, LeafPathStamp> = non_leaf_dep_stamps
             .into_iter()
@@ -788,13 +1224,21 @@ fn record_leaf_plan_with_env(
     let raw_output_path = resolve_against_base(&capture.raw_output_path, &capture.cwd);
     let cargo_expected_path = resolve_against_base(&capture.cargo_expected_path, &capture.cwd);
     let uplifted_path = canonicalize_clean(uplifted_artifact_path);
-    let Some((output_stamps, has_parts_dir)) =
-        collect_output_stamps(&raw_output_path, &uplifted_path, now)
-    else {
-        return false;
-    };
+    let (output_stamps, has_parts_dir) =
+        collect_output_stamps(&raw_output_path, &uplifted_path, timing.post_build_now)?;
 
-    let plan = LeafCompilePlan {
+    let outer_env_salt = if capture.cargo_injected_keys.is_empty() {
+        String::new()
+    } else {
+        generate_env_digest_salt()
+    };
+    let mut cargo_injected_outer_env = BTreeMap::new();
+    for key in &capture.cargo_injected_keys {
+        let outer_hash = hash_live_outer_env(&outer_env_salt, key, live_env);
+        cargo_injected_outer_env.insert(key.clone(), outer_hash);
+    }
+
+    Some(LeafCompilePlan {
         schema: LEAF_PLAN_SCHEMA,
         cache_key: cache_key.to_owned(),
         build_fp: id.build_fp.to_owned(),
@@ -820,14 +1264,12 @@ fn record_leaf_plan_with_env(
         leaf_dep_stamps,
         env_deps: parsed_dep.env_deps,
         non_leaf_env_deps,
+        outer_env_salt,
+        cargo_injected_outer_env,
+        has_cargo_config_env,
         output_stamps,
         has_parts_dir,
-    };
-
-    let Ok(serialized) = serde_json::to_vec(&plan) else {
-        return false;
-    };
-    write_file_atomic(plan_path, &serialized).is_ok()
+    })
 }
 
 fn resolve_direct_rustc_bin(captured: &Path, channel: &str) -> PathBuf {
@@ -839,15 +1281,43 @@ fn resolve_direct_rustc_bin(captured: &Path, channel: &str) -> PathBuf {
     captured.to_path_buf()
 }
 
-fn refresh_plan_after_replay(plan: &mut LeafCompilePlan, now: SystemTime) -> bool {
+fn refresh_plan_after_replay(
+    plan: &mut LeafCompilePlan,
+    pre_replay_now: SystemTime,
+    post_replay_now: SystemTime,
+    pre_replay_snapshot: &PreBuildInputSnapshot,
+) -> bool {
+    // 1. Every input tracked before `rustc` started MUST still be completely unchanged.
+    if !pre_replay_snapshot.verify_tracked_unchanged() {
+        return false;
+    }
+
+    let leaf_dir_canon = canonicalize_clean(&plan.leaf_crate_dir);
+    let Some(current_targets) =
+        scan_src_auto_targets(&leaf_dir_canon.join("src")).map(|t| t.to_sorted_paths())
+    else {
+        return false;
+    };
+    if current_targets != plan.leaf_src_targets
+        || pre_replay_snapshot.leaf_src_targets.as_ref() != Some(&current_targets)
+    {
+        return false;
+    }
+
     let Ok(dep_text) = fs::read_to_string(&plan.dep_info_path) else {
         return false;
     };
     let Some(parsed_dep) = parse_dep_info_content(&dep_text) else {
         return false;
     };
+    if parsed_dep
+        .env_deps
+        .keys()
+        .any(|k| is_secret_cargo_env_key(k))
+    {
+        return false;
+    }
 
-    let leaf_dir_canon = canonicalize_clean(&plan.leaf_crate_dir);
     let manifest_paths: BTreeSet<PathBuf> = plan
         .manifest_stamps
         .iter()
@@ -866,10 +1336,14 @@ fn refresh_plan_after_replay(plan: &mut LeafCompilePlan, now: SystemTime) -> boo
         extra_src_dir: plan.leaf_extra_src_dir.as_deref(),
     };
 
+    // 2. Every input listed in the fresh `.d` must match its pre-replay snapshot (or, if newly
+    //    discovered, have `mtime < pre_replay_now`).
     for raw_dep in &parsed_dep.paths {
         let resolved = resolve_against_base(raw_dep, &plan.cwd);
         let canon = canonicalize_clean(&resolved);
-        let Some(stamp) = capture_file_stamp(&canon, now) else {
+        let Some(stamp) =
+            capture_verified_input_file_stamp(&canon, pre_replay_now, Some(pre_replay_snapshot))
+        else {
             return false;
         };
         if leaf_scope.owns(&canon) {
@@ -879,9 +1353,11 @@ fn refresh_plan_after_replay(plan: &mut LeafCompilePlan, now: SystemTime) -> boo
         }
     }
 
-    let Some((output_stamps, has_parts_dir)) =
-        collect_output_stamps(&plan.raw_output_path, &plan.uplifted_artifact_path, now)
-    else {
+    let Some((output_stamps, has_parts_dir)) = collect_output_stamps(
+        &plan.raw_output_path,
+        &plan.uplifted_artifact_path,
+        post_replay_now,
+    ) else {
         return false;
     };
 
@@ -1516,7 +1992,7 @@ struct LocalDepInfoSnapshot {
 /// unparseable, references a missing file, uses `OUT_DIR`, or conflicts with the live environment.
 #[expect(
     clippy::too_many_arguments,
-    reason = "fail-closed local path dependency dep-info collector threading workspace, target, and env context"
+    reason = "fail-closed local path dependency dep-info collector threading workspace, target, timing, and env context"
 )]
 fn collect_local_dep_info_stamps(
     local_dep_pkgs: &[LocalDepPackage],
@@ -1526,8 +2002,8 @@ fn collect_local_dep_info_stamps(
     target_dir_canon: &Path,
     cargo_release: bool,
     manifest_paths: &BTreeSet<PathBuf>,
-    now: SystemTime,
-    live_env_override: Option<&BTreeMap<String, String>>,
+    timing: RecordTiming<'_>,
+    live_env: LiveEnvSource<'_>,
 ) -> Option<LocalDepInfoSnapshot> {
     let mut extra_stamps: BTreeMap<PathBuf, LeafPathStamp> = BTreeMap::new();
     let mut non_leaf_env_deps: BTreeMap<String, Option<String>> = BTreeMap::new();
@@ -1572,7 +2048,7 @@ fn collect_local_dep_info_stamps(
                 if let std::collections::btree_map::Entry::Vacant(slot) =
                     externs.stamps.entry(art.clone())
                 {
-                    let stamp = capture_file_stamp(slot.key(), now)?;
+                    let stamp = capture_file_stamp(slot.key(), timing.post_build_now)?;
                     slot.insert(stamp);
                 }
                 matched.push(art.clone());
@@ -1594,26 +2070,31 @@ fn collect_local_dep_info_stamps(
             }
             let dep_text = fs::read_to_string(&dep_info).ok()?;
             let parsed = parse_dep_info_content(&dep_text)?;
-            let dep_info_stamp = capture_file_stamp(&dep_info, now)?;
+            // The `.d` file itself is generated under `target_dir` during `cargo rustc`.
+            let dep_info_stamp = capture_file_stamp(&dep_info, timing.post_build_now)?;
             extra_stamps.insert(dep_info, dep_info_stamp);
 
             for raw_dep in &parsed.paths {
                 let resolved = resolve_dep_info_entry(raw_dep, cwd, workspace_root, &pkg.pkg_dir)?;
                 if !manifest_paths.contains(&resolved) {
-                    let stamp = capture_file_stamp(&resolved, now)?;
+                    let stamp = capture_verified_input_file_stamp(
+                        &resolved,
+                        timing.pre_build_now,
+                        timing.pre_snapshot,
+                    )?;
                     extra_stamps.insert(resolved, stamp);
                 }
             }
 
             for (env_key, expected_val) in parsed.env_deps {
-                if env_key == "OUT_DIR" {
+                if env_key == "OUT_DIR" || is_secret_cargo_env_key(&env_key) {
                     return None;
                 }
                 if is_cargo_package_env_var(&env_key) {
                     continue;
                 }
-                let live_val = read_live_env_var(&env_key, live_env_override);
-                if live_val != expected_val {
+                let live_val = read_live_env_value(&env_key, live_env);
+                if !live_env_matches_expected(&live_val, expected_val.as_deref()) {
                     return None;
                 }
                 if let Some(prev) = non_leaf_env_deps.get(&env_key) {
@@ -1632,16 +2113,70 @@ fn collect_local_dep_info_stamps(
     })
 }
 
+fn collect_cargo_config_candidate_paths(
+    leaf_crate_dir: &Path,
+    ws_canon: &Path,
+    cwd: Option<&Path>,
+    out: &mut BTreeSet<PathBuf>,
+) {
+    let mut add_cargo_configs = |start: &Path| {
+        let mut cursor = canonicalize_clean(start);
+        loop {
+            let cargo_dir = cursor.join(".cargo");
+            out.insert(cargo_dir.join("config.toml"));
+            out.insert(cargo_dir.join("config"));
+            if !cursor.pop() {
+                break;
+            }
+        }
+    };
+    add_cargo_configs(leaf_crate_dir);
+    add_cargo_configs(ws_canon);
+    if let Some(cwd_dir) = cwd {
+        add_cargo_configs(cwd_dir);
+    }
+
+    if let Some(cargo_home) = env::var_os("CARGO_HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .or_else(default_cargo_home_dir)
+    {
+        let home_clean = canonicalize_clean(&cargo_home);
+        out.insert(home_clean.join("config.toml"));
+        out.insert(home_clean.join("config"));
+    }
+}
+
+fn toml_text_may_define_env_section(text: &str) -> bool {
+    for raw_line in text.lines() {
+        let trimmed = strip_toml_comment(raw_line).trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if trimmed == "[env]"
+            || trimmed.starts_with("[env]")
+            || trimmed.starts_with("[env.")
+            || trimmed.starts_with("env.")
+            || trimmed.starts_with("env =")
+            || trimmed.starts_with("env=")
+        {
+            return true;
+        }
+    }
+    false
+}
+
 fn collect_manifest_stamps(
     leaf_manifest: &Path,
     leaf_crate_dir: &Path,
     workspace_root: &Path,
     cwd: &Path,
     dep_files: &[PathBuf],
-    now: SystemTime,
-) -> Option<Vec<LeafPathStamp>> {
+    timing: RecordTiming<'_>,
+) -> Option<(Vec<LeafPathStamp>, bool)> {
     let mut required_files: BTreeSet<PathBuf> = BTreeSet::new();
     let mut optional_files: BTreeSet<PathBuf> = BTreeSet::new();
+    let mut cargo_config_files: BTreeSet<PathBuf> = BTreeSet::new();
 
     let leaf_manifest_canon = canonicalize_clean(leaf_manifest);
     required_files.insert(leaf_manifest_canon);
@@ -1657,28 +2192,13 @@ fn collect_manifest_stamps(
     }
     optional_files.insert(ws_canon.join("Cargo.lock"));
 
-    let mut add_cargo_configs = |start: &Path| {
-        let mut cursor = canonicalize_clean(start);
-        loop {
-            let cargo_dir = cursor.join(".cargo");
-            optional_files.insert(cargo_dir.join("config.toml"));
-            optional_files.insert(cargo_dir.join("config"));
-            if !cursor.pop() {
-                break;
-            }
-        }
-    };
-    add_cargo_configs(leaf_crate_dir);
-    add_cargo_configs(cwd);
-
-    if let Some(cargo_home) = env::var_os("CARGO_HOME")
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
-        .or_else(default_cargo_home_dir)
-    {
-        optional_files.insert(cargo_home.join("config.toml"));
-        optional_files.insert(cargo_home.join("config"));
-    }
+    collect_cargo_config_candidate_paths(
+        leaf_crate_dir,
+        &ws_canon,
+        Some(cwd),
+        &mut cargo_config_files,
+    );
+    optional_files.extend(cargo_config_files.iter().cloned());
 
     // Track non-leaf local path dependency manifests & build scripts as manifest stamps.
     for dep in dep_files {
@@ -1699,17 +2219,45 @@ fn collect_manifest_stamps(
 
     let mut stamps = BTreeMap::new();
     for path in required_files {
-        let stamp = capture_file_stamp(&path, now)?;
+        let stamp =
+            capture_verified_input_file_stamp(&path, timing.pre_build_now, timing.pre_snapshot)?;
         stamps.insert(path, stamp);
     }
     for path in optional_files {
         if stamps.contains_key(&path) {
             continue;
         }
-        let stamp = capture_file_or_absent_stamp(&path, now)?;
+        let stamp = capture_verified_input_file_or_absent_stamp(
+            &path,
+            timing.pre_build_now,
+            timing.pre_snapshot,
+        )?;
         stamps.insert(path, stamp);
     }
-    Some(stamps.into_values().collect())
+
+    let mut has_cargo_config_env = false;
+    for cfg_path in &cargo_config_files {
+        if matches!(
+            stamps.get(cfg_path).map(|s| &s.kind),
+            Some(LeafStampKind::File { .. })
+        ) {
+            match fs::read_to_string(cfg_path) {
+                Ok(text) => {
+                    if toml_text_may_define_env_section(&text) {
+                        has_cargo_config_env = true;
+                        break;
+                    }
+                }
+                // Fail closed if an existing Cargo config cannot be inspected.
+                Err(_) => {
+                    has_cargo_config_env = true;
+                    break;
+                }
+            }
+        }
+    }
+
+    Some((stamps.into_values().collect(), has_cargo_config_env))
 }
 
 fn is_rustc_two_token_option(arg: &str) -> bool {
@@ -1880,7 +2428,7 @@ fn collect_dep_stamps(
     dep_files: &[PathBuf],
     dep_info_paths: &[PathBuf],
     manifest_paths: &BTreeSet<PathBuf>,
-    now: SystemTime,
+    timing: RecordTiming<'_>,
 ) -> Option<(Vec<LeafPathStamp>, Vec<LeafPathStamp>)> {
     let mut non_leaf: BTreeMap<PathBuf, LeafPathStamp> = BTreeMap::new();
     let mut leaf: BTreeMap<PathBuf, LeafPathStamp> = BTreeMap::new();
@@ -1892,9 +2440,9 @@ fn collect_dep_stamps(
         }
         let meta = fs::metadata(&canon).ok()?;
         let stamp = if meta.is_file() {
-            capture_file_stamp(&canon, now)?
+            capture_verified_input_file_stamp(&canon, timing.pre_build_now, timing.pre_snapshot)?
         } else if meta.is_dir() {
-            capture_dir_stamp(&canon, now)?
+            capture_verified_input_dir_stamp(&canon, timing.pre_build_now, timing.pre_snapshot)?
         } else {
             return None;
         };
@@ -1904,7 +2452,8 @@ fn collect_dep_stamps(
     for raw_dep in dep_info_paths {
         let resolved = resolve_against_base(raw_dep, cwd);
         let canon = canonicalize_clean(&resolved);
-        let stamp = capture_file_stamp(&canon, now)?;
+        let stamp =
+            capture_verified_input_file_stamp(&canon, timing.pre_build_now, timing.pre_snapshot)?;
         if leaf_scope.owns(&canon) {
             leaf.insert(canon, stamp);
         } else if !manifest_paths.contains(&canon) {
@@ -1982,9 +2531,10 @@ fn capture_file_stamp(path: &Path, now: SystemTime) -> Option<LeafPathStamp> {
     })
 }
 
-fn capture_file_or_absent_stamp(path: &Path, now: SystemTime) -> Option<LeafPathStamp> {
+fn capture_path_any_stamp(path: &Path, now: SystemTime) -> Option<LeafPathStamp> {
     match fs::metadata(path) {
         Ok(meta) if meta.is_file() => capture_file_stamp(path, now),
+        Ok(meta) if meta.is_dir() => capture_dir_stamp(path, now),
         Ok(_) => None,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => Some(LeafPathStamp {
             path: path.to_path_buf(),
@@ -1992,6 +2542,217 @@ fn capture_file_or_absent_stamp(path: &Path, now: SystemTime) -> Option<LeafPath
         }),
         Err(_) => None,
     }
+}
+
+fn collect_tree_files_iterative(root: &Path, out: &mut BTreeSet<PathBuf>) {
+    if !root.is_dir() {
+        return;
+    }
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let name = entry.file_name();
+            if name
+                .to_str()
+                .is_some_and(|n| n.starts_with('.') || n == "target")
+            {
+                continue;
+            }
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            if ft.is_dir() {
+                stack.push(path);
+            } else if ft.is_file() {
+                out.insert(canonicalize_clean(&path));
+            }
+        }
+    }
+}
+
+fn stamp_matches_pre_build(path: &Path, pre: &LeafPathStamp, pre_build_now: SystemTime) -> bool {
+    match &pre.kind {
+        LeafStampKind::Absent => matches!(
+            fs::metadata(path),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound
+        ),
+        LeafStampKind::File {
+            len,
+            mtime_secs,
+            mtime_nanos,
+            racy_sha256,
+        } => {
+            let Ok(meta) = fs::metadata(path) else {
+                return false;
+            };
+            if !meta.is_file() || meta.len() != *len {
+                return false;
+            }
+            let Ok(modified) = meta.modified() else {
+                return false;
+            };
+            if pre_build_now.duration_since(modified).is_err() {
+                return false;
+            }
+            let Ok(since_epoch) = modified.duration_since(UNIX_EPOCH) else {
+                return false;
+            };
+            if since_epoch.as_secs() != *mtime_secs || since_epoch.subsec_nanos() != *mtime_nanos {
+                return false;
+            }
+            if let Some(expected_sha) = racy_sha256 {
+                let Ok(actual_sha) = mires_config::sha256_file(path) else {
+                    return false;
+                };
+                if actual_sha.as_str() != expected_sha.as_str() {
+                    return false;
+                }
+            }
+            true
+        }
+        LeafStampKind::Dir {
+            mtime_secs,
+            mtime_nanos,
+            racy_entries,
+        } => {
+            let Ok(meta) = fs::metadata(path) else {
+                return false;
+            };
+            if !meta.is_dir() {
+                return false;
+            }
+            let Ok(modified) = meta.modified() else {
+                return false;
+            };
+            if pre_build_now.duration_since(modified).is_err() {
+                return false;
+            }
+            let Ok(since_epoch) = modified.duration_since(UNIX_EPOCH) else {
+                return false;
+            };
+            if since_epoch.as_secs() != *mtime_secs || since_epoch.subsec_nanos() != *mtime_nanos {
+                return false;
+            }
+            if let Some(expected_entries) = racy_entries {
+                let Some(actual_entries) = read_sorted_dir_entries(path) else {
+                    return false;
+                };
+                if actual_entries != *expected_entries {
+                    return false;
+                }
+            }
+            true
+        }
+    }
+}
+
+/// Capture an input file's stamp anchored to `pre_build_now` and verify it was NOT modified
+/// during the build (fail-closed TOCTOU protection).
+///
+/// - If `path` was snapshotted before the build, it must still match the pre-build snapshot
+///   (exact `len`, `mtime`, and `racy_sha256` when within `RACY_MTIME_WINDOW`) with
+///   `mtime <= pre_build_now`.
+/// - If `path` was not in the pre-build snapshot, its `mtime` must be strictly earlier than
+///   `pre_build_now` (`mtime < pre_build_now`).
+fn capture_verified_input_file_stamp(
+    path: &Path,
+    pre_build_now: SystemTime,
+    pre_snapshot: Option<&PreBuildInputSnapshot>,
+) -> Option<LeafPathStamp> {
+    if let Some(pre) = pre_snapshot.and_then(|snap| snap.lookup(path)) {
+        if !matches!(pre.kind, LeafStampKind::File { .. }) {
+            return None;
+        }
+        return stamp_matches_pre_build(path, pre, pre_build_now).then(|| pre.clone());
+    }
+    let meta = fs::metadata(path).ok()?;
+    if !meta.is_file() {
+        return None;
+    }
+    let modified = meta.modified().ok()?;
+    let age = pre_build_now.duration_since(modified).ok()?;
+    if age.is_zero() {
+        return None;
+    }
+    let since_epoch = modified.duration_since(UNIX_EPOCH).ok()?;
+    let is_settled = age >= RACY_MTIME_WINDOW;
+    let racy_sha256 = if is_settled {
+        None
+    } else {
+        Some(mires_config::sha256_file(path).ok()?.as_str().to_owned())
+    };
+    Some(LeafPathStamp {
+        path: path.to_path_buf(),
+        kind: LeafStampKind::File {
+            len: meta.len(),
+            mtime_secs: since_epoch.as_secs(),
+            mtime_nanos: since_epoch.subsec_nanos(),
+            racy_sha256,
+        },
+    })
+}
+
+fn capture_verified_input_file_or_absent_stamp(
+    path: &Path,
+    pre_build_now: SystemTime,
+    pre_snapshot: Option<&PreBuildInputSnapshot>,
+) -> Option<LeafPathStamp> {
+    if let Some(pre) = pre_snapshot.and_then(|snap| snap.lookup(path)) {
+        if matches!(pre.kind, LeafStampKind::Dir { .. }) {
+            return None;
+        }
+        return stamp_matches_pre_build(path, pre, pre_build_now).then(|| pre.clone());
+    }
+    match fs::metadata(path) {
+        Ok(meta) if meta.is_file() => capture_verified_input_file_stamp(path, pre_build_now, None),
+        Ok(_) => None,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Some(LeafPathStamp {
+            path: path.to_path_buf(),
+            kind: LeafStampKind::Absent,
+        }),
+        Err(_) => None,
+    }
+}
+
+fn capture_verified_input_dir_stamp(
+    path: &Path,
+    pre_build_now: SystemTime,
+    pre_snapshot: Option<&PreBuildInputSnapshot>,
+) -> Option<LeafPathStamp> {
+    if let Some(pre) = pre_snapshot.and_then(|snap| snap.lookup(path)) {
+        if !matches!(pre.kind, LeafStampKind::Dir { .. }) {
+            return None;
+        }
+        return stamp_matches_pre_build(path, pre, pre_build_now).then(|| pre.clone());
+    }
+    let meta = fs::metadata(path).ok()?;
+    if !meta.is_dir() {
+        return None;
+    }
+    let modified = meta.modified().ok()?;
+    let age = pre_build_now.duration_since(modified).ok()?;
+    if age.is_zero() {
+        return None;
+    }
+    let since_epoch = modified.duration_since(UNIX_EPOCH).ok()?;
+    let is_settled = age >= RACY_MTIME_WINDOW;
+    let racy_entries = if is_settled {
+        None
+    } else {
+        Some(read_sorted_dir_entries(path)?)
+    };
+    Some(LeafPathStamp {
+        path: path.to_path_buf(),
+        kind: LeafStampKind::Dir {
+            mtime_secs: since_epoch.as_secs(),
+            mtime_nanos: since_epoch.subsec_nanos(),
+            racy_entries,
+        },
+    })
 }
 
 fn capture_dir_stamp(path: &Path, now: SystemTime) -> Option<LeafPathStamp> {
@@ -2443,6 +3204,7 @@ C:\\Users\\dev\\my\\ proj\\inc.txt:
                 "crates/app/src/lib.rs".to_owned(),
             ],
             env: BTreeMap::from([("CARGO_PKG_NAME".to_owned(), "app".to_owned())]),
+            cargo_injected_keys: Vec::new(),
             raw_output_path: raw_output.clone(),
             cargo_expected_path: deps_dir.join("app-aaaa.wasm"),
             dep_info_path: Some(dep_info),
@@ -2776,6 +3538,7 @@ C:\\Users\\dev\\my\\ proj\\inc.txt:
                 "crates/app/src/lib.rs".to_owned(),
             ],
             env: BTreeMap::new(),
+            cargo_injected_keys: Vec::new(),
             raw_output_path: raw_output.clone(),
             cargo_expected_path: deps_dir.join("app-aaaa.wasm"),
             dep_info_path: Some(dep_info.clone()),
@@ -2921,6 +3684,7 @@ C:\\Users\\dev\\my\\ proj\\inc.txt:
             cwd: root.to_path_buf(),
             argv,
             env: BTreeMap::new(),
+            cargo_injected_keys: Vec::new(),
             raw_output_path: raw_output,
             cargo_expected_path: out_dir.join("app_e2e"),
             dep_info_path: Some(dep_info),
@@ -3043,6 +3807,7 @@ C:\\Users\\dev\\my\\ proj\\inc.txt:
                 "../../entries/marked.rs".to_owned(),
             ],
             env: BTreeMap::new(),
+            cargo_injected_keys: Vec::new(),
             raw_output_path: raw_output,
             cargo_expected_path: deps_dir.join("marked-aaaa.js"),
             dep_info_path: Some(dep_info),
@@ -3336,6 +4101,7 @@ C:\\Users\\dev\\my\\ proj\\inc.txt:
                 "crates/app/src/lib.rs".to_owned(),
             ],
             env: BTreeMap::new(),
+            cargo_injected_keys: Vec::new(),
             raw_output_path: raw_output.clone(),
             cargo_expected_path: deps_dir.join("app-aaaa.wasm"),
             dep_info_path: Some(dep_info),
@@ -3408,5 +4174,566 @@ C:\\Users\\dev\\my\\ proj\\inc.txt:
             "local path dep with custom package.build script must refuse leaf replay recording"
         );
         assert!(!plan_path.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn mid_build_file_save_toctou_refuses_recording_and_deletes_stale_plan() {
+        let fx = setup_mock_replay_fixture("cargo-mires-toctou-record");
+        let id = LeafReplayIdentity {
+            ctx: &fx.ctx,
+            cargo: &fx.cargo,
+            toolchain: &fx.toolchain,
+            target_dir: &fx.ctx.target_directory,
+            build_fp: "buildfp-1",
+            link_fp: "linkfp-1",
+            react_report: false,
+            verbose: false,
+        };
+        let (key, plan_path) = compute_plan_key_and_path(&id);
+        let lib_rs = fx.ctx.package.manifest_dir.join("src").join("lib.rs");
+
+        // 1. Seed a valid cached plan first so we can verify mid-build saves delete stale plans.
+        assert!(record_leaf_plan_at(
+            &id,
+            &key,
+            &plan_path,
+            &fx.capture_path,
+            &fx.uplifted,
+            Some(&fx.ctx.dep_files),
+            SystemTime::now(),
+        ));
+        assert!(plan_path.is_file());
+
+        // 2. Capture pre-build snapshot BEFORE a simulated `cargo rustc`, then save `src/lib.rs`
+        //    mid-build (same length, new mtime >= pre_build_now, different contents).
+        let pre_snapshot = PreBuildInputSnapshot::capture_before_cargo(&id, &plan_path);
+        std::thread::sleep(Duration::from_millis(20));
+        fs::write(&lib_rs, "pub fn answer() -> i32 { 9 }\n").unwrap();
+
+        let recorded = record_leaf_plan_inner(
+            &id,
+            &key,
+            &plan_path,
+            &fx.capture_path,
+            &fx.uplifted,
+            Some(&fx.ctx.dep_files),
+            RecordTiming {
+                pre_build_now: pre_snapshot.started_at,
+                post_build_now: SystemTime::now(),
+                pre_snapshot: Some(&pre_snapshot),
+            },
+            LiveEnvSource::process(),
+        );
+        assert!(
+            !recorded,
+            "mid-build edit during cargo rustc must refuse recording a leaf plan"
+        );
+        assert!(
+            !plan_path.exists(),
+            "refusing to record after a mid-build save must delete any stale plan file"
+        );
+
+        // 3. Even without a pre-build snapshot, an input file with `mtime >= pre_build_now`
+        //    must refuse recording and delete any existing plan.
+        assert!(record_leaf_plan_at(
+            &id,
+            &key,
+            &plan_path,
+            &fx.capture_path,
+            &fx.uplifted,
+            Some(&fx.ctx.dep_files),
+            SystemTime::now(),
+        ));
+        assert!(plan_path.is_file());
+        let pre_now = SystemTime::now();
+        std::thread::sleep(Duration::from_millis(20));
+        fs::write(&lib_rs, "pub fn answer() -> i32 { 7 }\n").unwrap();
+        assert!(
+            !record_leaf_plan_at(
+                &id,
+                &key,
+                &plan_path,
+                &fx.capture_path,
+                &fx.uplifted,
+                Some(&fx.ctx.dep_files),
+                pre_now,
+            ),
+            "input modified at or after pre_build_now must refuse recording"
+        );
+        assert!(
+            !plan_path.exists(),
+            "refusing to record when mtime >= pre_build_now must delete existing plan"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn mid_replay_file_save_toctou_invalidates_plan_so_next_build_must_recompile() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let fx = setup_mock_replay_fixture("cargo-mires-toctou-replay");
+        let lib_rs = fx.ctx.package.manifest_dir.join("src").join("lib.rs");
+        let raw_output = fx
+            .ctx
+            .target_directory
+            .join("mires32-unwind")
+            .join("debug")
+            .join("deps")
+            .join("app-aaaa");
+        let dep_info = raw_output.parent().unwrap().join("app-aaaa.d");
+
+        // Custom mock rustc that writes stale v2 JS while mutating `src/lib.rs` to v3 mid-compile.
+        let racy_rustc = fx.root.join("racy-mock-rustc.sh");
+        let script = format!(
+            "#!/bin/sh\n\
+             sleep 0.02\n\
+             printf 'pub fn answer() -> i32 {{ 3 }}\\n' > '{}'\n\
+             printf 'export const compiled = stale_v2;\\n' > '{}'\n\
+             printf '%s: crates/app/src/lib.rs {}\\n\\n# env-dep:APP_MODE=dev\\n' '{}' > '{}'\n",
+            lib_rs.display(),
+            raw_output.display(),
+            fx.outside_inc.display(),
+            dep_info.display(),
+            dep_info.display(),
+        );
+        fs::write(&racy_rustc, script).unwrap();
+        fs::set_permissions(&racy_rustc, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let mut capture: WrapperLeafCapture =
+            serde_json::from_slice(&fs::read(&fx.capture_path).unwrap()).unwrap();
+        capture.rustc_bin = racy_rustc;
+        fs::remove_file(&fx.capture_path).unwrap();
+        wrapper::write_wrapper_leaf_capture(&fx.capture_path, &capture);
+
+        let id = LeafReplayIdentity {
+            ctx: &fx.ctx,
+            cargo: &fx.cargo,
+            toolchain: &fx.toolchain,
+            target_dir: &fx.ctx.target_directory,
+            build_fp: "buildfp-1",
+            link_fp: "linkfp-1",
+            react_report: false,
+            verbose: false,
+        };
+        let (key, plan_path) = compute_plan_key_and_path(&id);
+        let live_env = BTreeMap::from([("APP_MODE".to_owned(), "dev".to_owned())]);
+
+        assert!(record_leaf_plan_at(
+            &id,
+            &key,
+            &plan_path,
+            &fx.capture_path,
+            &fx.uplifted,
+            Some(&fx.ctx.dep_files),
+            SystemTime::now(),
+        ));
+
+        // Trigger direct rustc replay by editing `src/lib.rs` to v2; during `racy-mock-rustc.sh`,
+        // `src/lib.rs` is overwritten with v3 while JS stays stale_v2.
+        std::thread::sleep(Duration::from_millis(20));
+        fs::write(&lib_rs, "pub fn answer() -> i32 { 2 }\n").unwrap();
+        let replay_outcome = try_replay_at(
+            &id,
+            &key,
+            &plan_path,
+            None,
+            SystemTime::now(),
+            Some(&live_env),
+        );
+        assert!(matches!(replay_outcome, LeafReplayOutcome::Hit { .. }));
+        assert!(
+            !plan_path.exists(),
+            "mid-replay input edit must remove plan rather than refreshing with post-compile stamps"
+        );
+
+        // Next build MUST miss (cannot falsely serve stale_v2 as a zero-change hit!).
+        let next = try_replay_at(
+            &id,
+            &key,
+            &plan_path,
+            None,
+            SystemTime::now(),
+            Some(&live_env),
+        );
+        assert!(
+            matches!(next, LeafReplayOutcome::Miss(_)),
+            "next build after mid-replay save must miss and recompile v3, got {next:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cargo_config_env_replays_invalidates_on_config_or_outer_change_and_never_leaks_secrets() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let fx = setup_mock_replay_fixture("cargo-mires-config-env");
+        let cargo_dir = fx.root.join(".cargo");
+        fs::create_dir_all(&cargo_dir).unwrap();
+        let config_toml = cargo_dir.join("config.toml");
+        fs::write(
+            &config_toml,
+            "[env]\nAPI_BASE = \"https://cfg.example\"\nFORCED_KEY = { value = \"forced_v1\", force = true }\n",
+        )
+        .unwrap();
+
+        let raw_output = fx
+            .ctx
+            .target_directory
+            .join("mires32-unwind")
+            .join("debug")
+            .join("deps")
+            .join("app-aaaa");
+        let dep_info = raw_output.parent().unwrap().join("app-aaaa.d");
+
+        // Mock rustc echoes API_BASE and FORCED_KEY into the output JS.
+        let env_rustc = fx.root.join("env-mock-rustc.sh");
+        let script = format!(
+            "#!/bin/sh\n\
+             printf 'export const env = \"%s|%s\";\\n' \"${{API_BASE:-UNSET}}\" \"${{FORCED_KEY:-UNSET}}\" > '{}'\n\
+             printf '%s: crates/app/src/lib.rs {}\\n\\n# env-dep:APP_MODE=dev\\n# env-dep:API_BASE=%s\\n# env-dep:FORCED_KEY=%s\\n' '{}' \"${{API_BASE:-}}\" \"${{FORCED_KEY:-}}\" > '{}'\n",
+            raw_output.display(),
+            fx.outside_inc.display(),
+            dep_info.display(),
+            dep_info.display(),
+        );
+        fs::write(&env_rustc, script).unwrap();
+        fs::set_permissions(&env_rustc, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::write(
+            &dep_info,
+            format!(
+                "{}: crates/app/src/lib.rs {}\n\n# env-dep:APP_MODE=dev\n# env-dep:API_BASE=https://cfg.example\n# env-dep:FORCED_KEY=forced_v1\n",
+                dep_info.display(),
+                fx.outside_inc.display()
+            ),
+        )
+        .unwrap();
+
+        // Simulate wrapper capturing env with secrets in outer shell + `[env]` injected by Cargo.
+        let parent_snap = wrapper::ParentEnvSnapshot::from_os_vars(
+            "cfg-env-salt".to_owned(),
+            vec![
+                (
+                    OsString::from("CARGO_REGISTRY_TOKEN"),
+                    OsString::from("leak-check-token-1"),
+                ),
+                (
+                    OsString::from("CARGO_REGISTRIES_PRIVATE_TOKEN"),
+                    OsString::from("leak-check-token-2"),
+                ),
+                (OsString::from("FORCED_KEY"), OsString::from("outer_orig")),
+                (OsString::from("APP_MODE"), OsString::from("dev")),
+            ],
+        );
+        let captured_env = wrapper::collect_captured_rustc_env_from(
+            Path::new("/bin/mires-link"),
+            Some(&parent_snap),
+            vec![
+                (
+                    OsString::from("CARGO_REGISTRY_TOKEN"),
+                    OsString::from("leak-check-token-1"),
+                ),
+                (
+                    OsString::from("CARGO_REGISTRIES_PRIVATE_TOKEN"),
+                    OsString::from("leak-check-token-2"),
+                ),
+                (OsString::from("CARGO_PKG_NAME"), OsString::from("app")),
+                (OsString::from("APP_MODE"), OsString::from("dev")),
+                (
+                    OsString::from("API_BASE"),
+                    OsString::from("https://cfg.example"),
+                ),
+                (OsString::from("FORCED_KEY"), OsString::from("forced_v1")),
+            ],
+        )
+        .expect("wrapper env capture should succeed");
+
+        let mut capture: WrapperLeafCapture =
+            serde_json::from_slice(&fs::read(&fx.capture_path).unwrap()).unwrap();
+        capture.rustc_bin = env_rustc;
+        capture.env = captured_env.env;
+        capture.cargo_injected_keys = captured_env.cargo_injected_keys;
+        fs::remove_file(&fx.capture_path).unwrap();
+        wrapper::write_wrapper_leaf_capture(&fx.capture_path, &capture);
+
+        let id = LeafReplayIdentity {
+            ctx: &fx.ctx,
+            cargo: &fx.cargo,
+            toolchain: &fx.toolchain,
+            target_dir: &fx.ctx.target_directory,
+            build_fp: "buildfp-1",
+            link_fp: "linkfp-1",
+            react_report: false,
+            verbose: false,
+        };
+        let (key, plan_path) = compute_plan_key_and_path(&id);
+
+        let mut live_env = BTreeMap::from([
+            ("APP_MODE".to_owned(), "dev".to_owned()),
+            ("FORCED_KEY".to_owned(), "outer_orig".to_owned()),
+        ]);
+        assert!(record_leaf_plan_with_env(
+            &id,
+            &key,
+            &plan_path,
+            &fx.capture_path,
+            &fx.uplifted,
+            Some(&fx.ctx.dep_files),
+            SystemTime::now(),
+            Some(&live_env),
+        ));
+
+        // Verify ZERO secret tokens or plaintext outer values appear in capture or plan JSON!
+        let capture_json = fs::read_to_string(&fx.capture_path).unwrap();
+        let plan_json = fs::read_to_string(&plan_path).unwrap();
+        for secret in [
+            "CARGO_REGISTRY_TOKEN",
+            "CARGO_REGISTRIES_PRIVATE_TOKEN",
+            "leak-check-token-1",
+            "leak-check-token-2",
+            "outer_orig",
+        ] {
+            assert!(
+                !capture_json.contains(secret),
+                "WrapperLeafCapture leaked `{secret}`: {capture_json}"
+            );
+            assert!(
+                !plan_json.contains(secret),
+                "LeafCompilePlan leaked `{secret}`: {plan_json}"
+            );
+        }
+
+        // 1. Leaf edit replays directly and passes `.cargo/config.toml` `[env]` vars to `rustc`!
+        fs::write(
+            fx.ctx.package.manifest_dir.join("src").join("lib.rs"),
+            "pub fn answer() -> i32 { 10 }\n",
+        )
+        .unwrap();
+        let hit = try_replay_at(
+            &id,
+            &key,
+            &plan_path,
+            None,
+            SystemTime::now(),
+            Some(&live_env),
+        );
+        assert!(matches!(hit, LeafReplayOutcome::Hit { .. }));
+        assert_eq!(
+            fs::read_to_string(&fx.uplifted).unwrap().trim(),
+            "export const env = \"https://cfg.example|forced_v1\";"
+        );
+
+        // 2. Setting `API_BASE` in the outer shell invalidates replay (falls back to Cargo for `[env]` precedence).
+        live_env.insert("API_BASE".to_owned(), "https://override.example".to_owned());
+        assert!(matches!(
+            try_replay_at(
+                &id,
+                &key,
+                &plan_path,
+                None,
+                SystemTime::now(),
+                Some(&live_env),
+            ),
+            LeafReplayOutcome::Miss(_)
+        ));
+        live_env.remove("API_BASE");
+
+        // 3. Changing `FORCED_KEY` in the outer shell also invalidates replay (falls back to Cargo).
+        live_env.insert("FORCED_KEY".to_owned(), "outer_changed".to_owned());
+        assert!(matches!(
+            try_replay_at(
+                &id,
+                &key,
+                &plan_path,
+                None,
+                SystemTime::now(),
+                Some(&live_env),
+            ),
+            LeafReplayOutcome::Miss(_)
+        ));
+        live_env.insert("FORCED_KEY".to_owned(), "outer_orig".to_owned());
+
+        // 4. Changing `APP_MODE` while `.cargo/config.toml` defines `[env]` falls back to Cargo
+        //    (handles non-force `[env]` fallback when outer shell variable changes/unsets).
+        live_env.remove("APP_MODE");
+        assert!(matches!(
+            try_replay_at(
+                &id,
+                &key,
+                &plan_path,
+                None,
+                SystemTime::now(),
+                Some(&live_env),
+            ),
+            LeafReplayOutcome::Miss(_)
+        ));
+        live_env.insert("APP_MODE".to_owned(), "dev".to_owned());
+
+        // 5. Editing `.cargo/config.toml` immediately invalidates replay!
+        fs::write(
+            &config_toml,
+            "[env]\nAPI_BASE = \"https://cfg-v2.example\"\nFORCED_KEY = { value = \"forced_v1\", force = true }\n",
+        )
+        .unwrap();
+        assert!(matches!(
+            try_replay_at(
+                &id,
+                &key,
+                &plan_path,
+                None,
+                SystemTime::now(),
+                Some(&live_env),
+            ),
+            LeafReplayOutcome::Miss(_)
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn leaf_replay_handles_non_utf8_env_vars_without_panicking_and_fails_closed_on_env_dep() {
+        use std::os::unix::ffi::OsStrExt;
+
+        let bad_val = OsStr::from_bytes(b"raw-\xff-bytes").to_os_string();
+        let bad_key = OsStr::from_bytes(b"UNRELATED_\xfe").to_os_string();
+
+        // 1. Key-affecting env collection ignores unrelated non-UTF-8 vars and secrets safely.
+        let collected = collect_key_affecting_env_from([
+            (OsString::from("BAD_VAR"), bad_val.clone()),
+            (bad_key, OsString::from("ignored")),
+            (
+                OsString::from("CARGO_REGISTRY_TOKEN"),
+                OsString::from("secret-ignored"),
+            ),
+            (OsString::from("CARGO_CUSTOM_RAW"), bad_val.clone()),
+            (OsString::from("RUSTFLAGS"), OsString::from("-Copt-level=2")),
+        ]);
+        assert!(!collected.contains_key(OsStr::new("BAD_VAR")));
+        assert!(!collected.contains_key(OsStr::new("CARGO_REGISTRY_TOKEN")));
+        assert_eq!(
+            collected.get(OsStr::new("CARGO_CUSTOM_RAW")),
+            Some(&bad_val)
+        );
+        assert_eq!(
+            collected.get(OsStr::new("RUSTFLAGS")),
+            Some(&OsString::from("-Copt-level=2"))
+        );
+
+        // 2. Non-UTF-8 value on an unrelated env var does not break zero-change replay, while a
+        //    non-UTF-8 value on a referenced `# env-dep:` fails closed instead of matching Unset.
+        let fx = setup_mock_replay_fixture("cargo-mires-non-utf8-env-dep");
+        let deps_dir = fx.shared_rlib.parent().unwrap();
+        let dep_info = deps_dir.join("app-aaaa.d");
+        fs::write(
+            &dep_info,
+            format!(
+                "{}: crates/app/src/lib.rs {}\n\n# env-dep:UNSET_FLAG\n",
+                dep_info.display(),
+                fx.outside_inc.display()
+            ),
+        )
+        .unwrap();
+
+        let id = LeafReplayIdentity {
+            ctx: &fx.ctx,
+            cargo: &fx.cargo,
+            toolchain: &fx.toolchain,
+            target_dir: &fx.ctx.target_directory,
+            build_fp: "buildfp-1",
+            link_fp: "linkfp-1",
+            react_report: false,
+            verbose: false,
+        };
+        let (key, plan_path) = compute_plan_key_and_path(&id);
+        let t0 = SystemTime::now();
+        assert!(record_leaf_plan_at(
+            &id,
+            &key,
+            &plan_path,
+            &fx.capture_path,
+            &fx.uplifted,
+            Some(&fx.ctx.dep_files),
+            t0,
+        ));
+
+        let mut os_env = BTreeMap::from([(OsString::from("BAD_VAR"), bad_val.clone())]);
+        let hit =
+            try_replay_with_env_source(&id, &key, &plan_path, None, t0, LiveEnvSource::Os(&os_env));
+        assert!(matches!(hit, LeafReplayOutcome::Hit { .. }));
+        assert!(
+            !fx.log.exists(),
+            "unrelated non-UTF-8 env var should still hit zero-change replay"
+        );
+
+        // Setting the referenced `# env-dep:UNSET_FLAG` to non-UTF-8 MUST NOT match Unset!
+        os_env.insert(OsString::from("UNSET_FLAG"), bad_val);
+        let mut plan: LeafCompilePlan =
+            serde_json::from_slice(&fs::read(&plan_path).unwrap()).unwrap();
+        assert!(
+            !can_skip_rustc_unchanged(&plan, t0, LiveEnvSource::Os(&os_env)),
+            "non-UTF-8 value on `# env-dep:UNSET_FLAG` must fail closed rather than matching Unset"
+        );
+        plan.non_leaf_env_deps.insert("UNSET_FLAG".to_owned(), None);
+        assert!(
+            !non_leaf_env_deps_still_match(&plan.non_leaf_env_deps, LiveEnvSource::Os(&os_env)),
+            "non-UTF-8 value on non-leaf `# env-dep:` must fail closed"
+        );
+    }
+
+    #[test]
+    fn target_dir_cargo_lock_serializes_concurrent_acquirers_and_releases_on_miss() {
+        use std::sync::{Arc, Barrier};
+
+        let guard =
+            TempDirGuard::create_unique(&env::temp_dir(), "cargo-mires-cargo-lock").unwrap();
+        let target_dir = guard.path().join("target");
+
+        // 1. Holding TargetDirLock blocks a second acquirer on another thread until dropped.
+        let lock1 = TargetDirLock::acquire(&target_dir).expect("acquire initial .cargo-lock");
+        assert!(target_dir.join(CARGO_LOCK_FILE_NAME).is_file());
+
+        let ready = Arc::new(Barrier::new(2));
+        let ready_bg = Arc::clone(&ready);
+        let handle = std::thread::spawn(move || {
+            ready_bg.wait();
+            let started = std::time::Instant::now();
+            let _lock2 = TargetDirLock::acquire(&target_dir).expect("acquire second .cargo-lock");
+            started.elapsed()
+        });
+
+        ready.wait();
+        std::thread::sleep(Duration::from_millis(80));
+        drop(lock1);
+
+        let waited = handle.join().expect("lock acquirer thread panicked");
+        assert!(
+            waited >= Duration::from_millis(50),
+            "second acquirer should have blocked on .cargo-lock until first dropped (waited {waited:?})"
+        );
+
+        // 2. A `try_replay_at` Miss drops `.cargo-lock` before returning so Cargo fallback cannot deadlock.
+        let (ctx, toolchain, _shared_rlib, _raw_output, _uplifted) =
+            sample_workspace_fixture(guard.path(), false);
+        let cargo = CargoSelection::default();
+        let id = LeafReplayIdentity {
+            ctx: &ctx,
+            cargo: &cargo,
+            toolchain: &toolchain,
+            target_dir: &ctx.target_directory,
+            build_fp: "b1",
+            link_fp: "l1",
+            react_report: false,
+            verbose: false,
+        };
+        let (key, plan_path) = compute_plan_key_and_path(&id);
+        fs::create_dir_all(plan_path.parent().unwrap()).unwrap();
+        fs::write(&plan_path, b"corrupt-plan-triggers-miss").unwrap();
+
+        let outcome = try_replay_at(&id, &key, &plan_path, None, SystemTime::now(), None);
+        assert!(matches!(outcome, LeafReplayOutcome::Miss(_)));
+
+        // Lock must be immediately re-acquirable (no leaked lock handle).
+        let reacquired =
+            TargetDirLock::acquire(&ctx.target_directory).expect("re-acquire lock after Miss");
+        drop(reacquired);
     }
 }

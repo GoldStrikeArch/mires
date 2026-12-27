@@ -1299,7 +1299,8 @@ fn metadata_cache_hits_and_invalidates_on_manifest_lock_target_dir_and_flag_chan
         .into_bytes()
     };
 
-    let no_env: std::collections::BTreeMap<String, String> = std::collections::BTreeMap::new();
+    let no_env: std::collections::BTreeMap<std::ffi::OsString, std::ffi::OsString> =
+        std::collections::BTreeMap::new();
     let default_home = guard.path().join("default-cargo-home");
     let flags_no_deps = vec!["--no-deps".to_owned()];
     let req = MetadataCacheRequest {
@@ -1601,7 +1602,10 @@ fn metadata_cache_invalidates_on_cwd_default_cargo_home_sub_targets_and_env() {
     assert_eq!(calls, 4);
 
     let mut env_with_tc = no_env;
-    env_with_tc.insert("RUSTUP_TOOLCHAIN".to_owned(), "nightly".to_owned());
+    env_with_tc.insert(
+        std::ffi::OsString::from("RUSTUP_TOOLCHAIN"),
+        std::ffi::OsString::from("nightly"),
+    );
     let _ = load_or_run_cargo_metadata_with(
         &req,
         Some(ws),
@@ -1821,4 +1825,135 @@ fn metadata_cache_survives_atomic_saves_in_src_and_invalidates_on_auto_target_ch
     )
     .unwrap();
     assert_eq!(calls, 5);
+}
+
+#[cfg(unix)]
+#[test]
+fn metadata_cache_handles_non_utf8_env_vars_without_panicking() {
+    use std::ffi::{OsStr, OsString};
+    use std::os::unix::ffi::OsStrExt;
+    use std::time::SystemTime;
+
+    use super::cache::{
+        collect_metadata_env_from, load_or_run_cargo_metadata_with, MetadataCacheRequest,
+    };
+
+    let bad_val = OsStr::from_bytes(b"val-\xff-non-utf8").to_os_string();
+    let bad_key = OsStr::from_bytes(b"UNRELATED_\xfe").to_os_string();
+    let non_utf8_cargo_val = OsStr::from_bytes(b"/tmp/cargo-\xff").to_os_string();
+
+    let collected = collect_metadata_env_from([
+        (OsString::from("BAD_VAR"), bad_val),
+        (bad_key, OsString::from("ignored")),
+        (
+            OsString::from("CARGO_CUSTOM_RAW"),
+            non_utf8_cargo_val.clone(),
+        ),
+        (
+            OsString::from("RUSTUP_TOOLCHAIN"),
+            OsString::from("nightly"),
+        ),
+    ]);
+    assert!(
+        !collected.contains_key(OsStr::new("BAD_VAR")),
+        "unrelated non-UTF-8 env vars must be ignored without panicking"
+    );
+    assert_eq!(
+        collected.get(OsStr::new("CARGO_CUSTOM_RAW")),
+        Some(&non_utf8_cargo_val)
+    );
+    assert_eq!(
+        collected.get(OsStr::new("RUSTUP_TOOLCHAIN")),
+        Some(&OsString::from("nightly"))
+    );
+
+    let guard = crate::util::TempDirGuard::create_unique(
+        &std::env::temp_dir(),
+        "cargo-mires-meta-non-utf8",
+    )
+    .unwrap();
+    let ws = guard.path();
+    fs::create_dir_all(ws.join("src")).unwrap();
+    let toml = ws.join("Cargo.toml");
+    fs::write(
+        &toml,
+        "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    fs::write(ws.join("src").join("lib.rs"), "pub fn hi() {}\n").unwrap();
+    let target_dir = ws.join("target");
+    let make_json = |tag: &str| {
+        serde_json::json!({
+            "packages": [{
+                "id": format!("app 0.1.0 ({tag})"),
+                "name": "app",
+                "version": "0.1.0",
+                "edition": "2021",
+                "manifest_path": toml,
+                "targets": [{ "name": "app", "kind": ["lib"], "crate_types": ["lib"] }],
+                "metadata": {}
+            }],
+            "workspace_members": [format!("app 0.1.0 ({tag})")],
+            "workspace_default_members": [format!("app 0.1.0 ({tag})")],
+            "target_directory": target_dir,
+            "workspace_root": ws
+        })
+        .to_string()
+        .into_bytes()
+    };
+
+    let flags = vec!["--no-deps".to_owned()];
+    let req = MetadataCacheRequest {
+        manifest_path: Some(&toml),
+        target_dir_override: None,
+        flags: &flags,
+        need_dep_graph: false,
+        allow_create_target_dir: true,
+    };
+
+    let mut calls = 0usize;
+    let first = load_or_run_cargo_metadata_with(
+        &req,
+        Some(ws),
+        &collected,
+        None,
+        SystemTime::now(),
+        || {
+            calls += 1;
+            Ok(make_json("v1"))
+        },
+    )
+    .unwrap();
+    assert_eq!(calls, 1);
+
+    // Identical non-UTF-8 env hits cache.
+    let second = load_or_run_cargo_metadata_with(
+        &req,
+        Some(ws),
+        &collected,
+        None,
+        SystemTime::now(),
+        || {
+            calls += 1;
+            Ok(make_json("should-not-run"))
+        },
+    )
+    .unwrap();
+    assert_eq!(calls, 1);
+    assert_eq!(first, second);
+
+    // Distinct non-UTF-8 bytes in CARGO_* produce a distinct cache key.
+    let mut mutated = collected;
+    mutated.insert(
+        OsString::from("CARGO_CUSTOM_RAW"),
+        OsStr::from_bytes(b"/tmp/cargo-\xfe").to_os_string(),
+    );
+    let third =
+        load_or_run_cargo_metadata_with(&req, Some(ws), &mutated, None, SystemTime::now(), || {
+            calls += 1;
+            Ok(make_json("v2"))
+        })
+        .unwrap();
+    assert_eq!(calls, 2);
+    assert!(String::from_utf8(third).unwrap().contains("v2"));
 }

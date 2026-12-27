@@ -1,6 +1,7 @@
 //! Shared pure-Rust utilities used across `build`, `compile`, `link`, `test_cmd`, `toolchain`,
 //! and `sysroot_build`.
 
+use std::ffi::OsStr;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -129,6 +130,107 @@ pub fn fingerprint(parts: &[&str]) -> String {
     }
     let hex = format!("{:x}", hasher.finalize());
     hex[..16].to_owned()
+}
+
+/// Feed raw OS-native bytes of `s` into a SHA-256 hasher without requiring valid UTF-8.
+pub(crate) fn update_hasher_os_str(hasher: &mut Sha256, s: &OsStr) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        let bytes = s.as_bytes();
+        hasher.update((bytes.len() as u64).to_le_bytes());
+        hasher.update(bytes);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        let wide: Vec<u16> = s.encode_wide().collect();
+        hasher.update((wide.len() as u64).to_le_bytes());
+        for unit in wide {
+            hasher.update(unit.to_le_bytes());
+        }
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let lossy = s.to_string_lossy();
+        let bytes = lossy.as_bytes();
+        hasher.update((bytes.len() as u64).to_le_bytes());
+        hasher.update(bytes);
+    }
+}
+
+/// Generate a fresh per-invocation 128-bit hex salt for keyed environment digests.
+pub(crate) fn generate_env_digest_salt() -> String {
+    static SALT_SEQ: AtomicU64 = AtomicU64::new(0);
+    let mut hasher = Sha256::new();
+    hasher.update(b"mires-env-salt-v1\0");
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    hasher.update(nanos.to_le_bytes());
+    hasher.update(std::process::id().to_le_bytes());
+    let seq = SALT_SEQ.fetch_add(1, Ordering::Relaxed);
+    hasher.update(seq.to_le_bytes());
+    let stack_addr = (&seq as *const u64) as usize;
+    hasher.update(stack_addr.to_le_bytes());
+    #[cfg(unix)]
+    {
+        use std::io::Read;
+        if let Ok(mut urandom) = fs::File::open("/dev/urandom") {
+            let mut buf = [0u8; 16];
+            if urandom.read_exact(&mut buf).is_ok() {
+                hasher.update(buf);
+            }
+        }
+    }
+    let digest = hasher.finalize();
+    hex_prefix_128(&digest)
+}
+
+/// Compute a keyed 128-bit hex digest over `(salt, key, value)` for environment comparison
+/// without persisting plaintext environment values.
+pub(crate) fn hash_env_entry(salt: &str, key: &OsStr, value: &OsStr) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(b"mires-env-entry-v1\0");
+    hasher.update((salt.len() as u64).to_le_bytes());
+    hasher.update(salt.as_bytes());
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        // Environment variable names are case-insensitive on Windows.
+        let wide: Vec<u16> = key
+            .encode_wide()
+            .map(|u| {
+                if u <= u16::from(u8::MAX) {
+                    u16::from((u as u8).to_ascii_uppercase())
+                } else {
+                    u
+                }
+            })
+            .collect();
+        hasher.update((wide.len() as u64).to_le_bytes());
+        for unit in wide {
+            hasher.update(unit.to_le_bytes());
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        update_hasher_os_str(&mut hasher, key);
+    }
+    update_hasher_os_str(&mut hasher, value);
+    let digest = hasher.finalize();
+    hex_prefix_128(&digest)
+}
+
+fn hex_prefix_128(digest: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(32);
+    for &b in &digest[..16] {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    out
 }
 
 /// Append `suffix` verbatim to `path` without replacing an existing extension.

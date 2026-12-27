@@ -353,6 +353,7 @@ fn compile_mires_tests(
         panic,
         cfgs: effective,
         verbose: opts.verbose,
+        parent_env: None,
     }
     .to_env_json()?;
 

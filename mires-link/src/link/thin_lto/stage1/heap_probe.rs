@@ -1280,7 +1280,9 @@ pub(super) fn finish_heap_facts_with_misses(
         }
         for name in &miss.item_names {
             if !prebuilt.specialized_items.contains(name)
-                && table.get(name).is_some_and(|it| it.jir.interns().is_some())
+                && table
+                    .get(name)
+                    .is_some_and(|it| it.jir.has_body_or_header() && it.jir.interns().is_some())
             {
                 spec_names.push(name.clone());
             }
@@ -1326,7 +1328,9 @@ pub(super) fn finish_heap_facts_with_misses(
             let mut covered_objs: LookupSet<ObjSectionKey> = LookupSet::new();
             for name in &miss.item_names {
                 if let Some(item) = table.get(name) {
-                    if item.jir.interns().is_some() {
+                    if matches!(item.jir, crate::item::LinkJir::Decoded { .. })
+                        && item.jir.interns().is_some()
+                    {
                         if let Some(obj) = backing_object(&item.jir) {
                             covered_objs.insert((
                                 object_section_checksum(obj, SectionId::Interns),
@@ -1340,7 +1344,7 @@ pub(super) fn finish_heap_facts_with_misses(
                 let Some(item) = table.get(name) else {
                     continue;
                 };
-                if item.jir.interns().is_some() || !item.jir.has_body() {
+                if item.jir.has_body_or_header() {
                     continue;
                 }
                 if let crate::item::LinkJir::Encoded {
@@ -2452,7 +2456,7 @@ pub(super) fn solve_stage1_erased_cast_facts_with_table(
                         .filter(|c| {
                             table
                                 .get(*c)
-                                .is_some_and(|it| it.jir.has_body() && it.jir.body().is_none())
+                                .is_some_and(|it| it.jir.has_body() && !it.jir.has_body_or_header())
                         })
                         .cloned()
                         .collect();

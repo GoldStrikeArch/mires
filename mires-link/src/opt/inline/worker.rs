@@ -266,9 +266,9 @@ impl ProbeDceState {
         &mut self.fresh_cache
     }
 
-    fn scope_for_probe(&self, facts: SplicedDceFacts, release_fast: bool) -> DceScope {
+    fn scope_for_probe(&self, facts: SplicedDceFacts) -> DceScope {
         DceScope {
-            max_rounds: Some(if release_fast { 1 } else { 2 }),
+            max_rounds: Some(2),
             skip_copy_elide: self.caller_copy_elide_clean && !facts.has_copy,
             skip_payload_merge: self.caller_payload_merge_clean && !facts.may_payload_merge,
         }
@@ -913,14 +913,7 @@ where
         // Ensure the baseline probe candidate is post-`clean_candidate` before calling
         // `measure`, matching all post-splice calls (`measure_inline_item_precleaned`).
         let caller_interns = self.backend.caller_interns(current_metadata);
-        let baseline_scope = if self.config.profile == Some(crate::opts::Profile::ReleaseFast) {
-            DceScope {
-                max_rounds: Some(1),
-                ..DceScope::default()
-            }
-        } else {
-            DceScope::default()
-        };
+        let baseline_scope = DceScope::default();
         let cleaned = clean_candidate_scoped(
             func.as_func().clone(),
             caller_interns,
@@ -1438,8 +1431,7 @@ where
         {
             return None;
         }
-        let release_fast = self.config.profile == Some(crate::opts::Profile::ReleaseFast);
-        let scope = probe.dce.scope_for_probe(spec.batch_facts, release_fast);
+        let scope = probe.dce.scope_for_probe(spec.batch_facts);
         let cleaned = crate::profile::time("inline.clean_candidate", || {
             clean_candidate_scoped(
                 trial_spliced,
@@ -3692,8 +3684,7 @@ where
                 return None;
             }
             let current_blocks = spliced.blocks.len();
-            let release_fast = self.config.profile == Some(crate::opts::Profile::ReleaseFast);
-            let scope = probe.dce.scope_for_probe(spliced_facts, release_fast);
+            let scope = probe.dce.scope_for_probe(spliced_facts);
             // Clean by value (avoiding a full caller clone) and replay `splice_owned` in place
             // onto `state.ir` only when the probe is accepted and more sites remain.
             // In release builds without eager pre-clean verify, lazily re-splice on the rare
@@ -4005,8 +3996,7 @@ where
         {
             return Err(InlineDecline::SpliceInvalid);
         }
-        let release_fast = self.config.profile == Some(crate::opts::Profile::ReleaseFast);
-        let scope = dce.scope_for_probe(batch_facts, release_fast);
+        let scope = dce.scope_for_probe(batch_facts);
         let cleaned = match clean_candidate_scoped(
             trial_func,
             caller_interns,

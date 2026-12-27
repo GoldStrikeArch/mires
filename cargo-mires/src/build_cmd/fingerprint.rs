@@ -170,7 +170,7 @@ pub(crate) const ENV_CARGO_INCREMENTAL: &str = "CARGO_INCREMENTAL";
 pub(crate) const ENV_CACHE_DIR: &str = EnvKnob::CacheDir.name();
 pub(crate) const ENV_CACHE_DISABLE: &str = EnvKnob::CacheDisable.name();
 pub(crate) const DEFAULT_DEV_CODEGEN_UNITS: u32 = 16;
-pub(crate) const DEFAULT_RELEASE_CODEGEN_UNITS: u32 = 8;
+pub(crate) const DEFAULT_RELEASE_CODEGEN_UNITS: u32 = 1;
 const MAX_CODEGEN_UNITS: u32 = 256;
 const DEFAULT_CACHE_DIR_NAME: &str = "mires-cache";
 

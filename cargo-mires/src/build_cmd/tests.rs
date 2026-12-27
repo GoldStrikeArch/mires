@@ -863,10 +863,10 @@ fn codegen_units_defaults_by_profile_and_honors_env_override() {
         resolve_codegen_units_with_override(Profile::ReleaseSpeed, None),
         DEFAULT_RELEASE_CODEGEN_UNITS
     );
-    assert_eq!(DEFAULT_RELEASE_CODEGEN_UNITS, 8);
+    assert_eq!(DEFAULT_RELEASE_CODEGEN_UNITS, 1);
     assert_eq!(
         resolve_codegen_units_with_override(Profile::ReleaseSize, None),
-        8
+        1
     );
 
     assert_eq!(
@@ -878,8 +878,12 @@ fn codegen_units_defaults_by_profile_and_honors_env_override() {
         4
     );
     assert_eq!(
-        resolve_codegen_units_with_override(Profile::ReleaseSpeed, Some(" 1 ")),
-        1
+        resolve_codegen_units_with_override(Profile::ReleaseSpeed, Some(" 8 ")),
+        8
+    );
+    assert_eq!(
+        resolve_codegen_units_with_override(Profile::ReleaseSize, Some("4")),
+        4
     );
     assert_eq!(
         resolve_codegen_units_with_override(Profile::Dev, Some("1")),
@@ -903,8 +907,13 @@ fn codegen_units_defaults_by_profile_and_honors_env_override() {
         );
         assert_eq!(
             resolve_codegen_units_with_override(Profile::ReleaseSpeed, Some(invalid)),
-            8,
-            "invalid override `{invalid}` should fall back to release multi-CGU default"
+            1,
+            "invalid override `{invalid}` should fall back to release single-CGU default"
+        );
+        assert_eq!(
+            resolve_codegen_units_with_override(Profile::ReleaseSize, Some(invalid)),
+            1,
+            "invalid override `{invalid}` should fall back to release-size single-CGU default"
         );
     }
 }

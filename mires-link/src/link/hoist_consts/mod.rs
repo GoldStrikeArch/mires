@@ -4748,9 +4748,7 @@ impl<'a> PartitionSynthPool<'a> {
         if needs_bstr_rewrite {
             crate::lower::bstr::rewrite(&mut decl, opts);
         }
-        if !crate::opt::pass_config::PassConfig::from_opts(opts).release_fast {
-            let _ = compact_const_stmt(&mut decl, opts.ecma_target(), allow_hex_u8);
-        }
+        let _ = compact_const_stmt(&mut decl, opts.ecma_target(), allow_hex_u8);
         let canonical_js = render_canonical_body(&decl, ItemKind::Const, debug_path, opts);
         if let Some(existing) =
             self.by_body

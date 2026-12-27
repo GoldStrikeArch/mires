@@ -182,21 +182,14 @@ pub fn run(opts: &BuildCliOptions) -> Result<()> {
         }
 
         if manifest_changed || structure_changed {
-            match metadata::load_package_context(opts) {
-                Ok(reloaded) => {
-                    watch_state = WatchState::from_context(&reloaded);
-                    ctx = reloaded;
-                    last_snapshot = watch_state.snapshot();
-                }
-                Err(err) => {
-                    if opts.compile.verbose {
-                        eprintln!(
-                            "cargo-mires (watch): keeping previous watch roots after metadata reload error: {err}"
-                        );
-                    }
-                    last_snapshot = current;
-                }
-            }
+            let mut stderr = std::io::stderr();
+            last_snapshot = apply_metadata_reload(
+                metadata::load_package_context(opts),
+                &mut ctx,
+                &mut watch_state,
+                current,
+                &mut stderr,
+            );
         } else {
             last_snapshot = current;
         }
@@ -221,6 +214,35 @@ pub fn run(opts: &BuildCliOptions) -> Result<()> {
             guard.restart_if_exited(opts.compile.verbose);
         }
         run_once_warm(opts, &ctx, &mut retained_toolchain);
+    }
+}
+
+/// Apply a metadata reload result in `cargo mires watch`, unconditionally writing reload errors
+/// to `err_out` (never gated on `--verbose`) while keeping previous watch roots intact.
+fn apply_metadata_reload(
+    reload_result: Result<metadata::PackageContext>,
+    ctx: &mut metadata::PackageContext,
+    watch_state: &mut WatchState,
+    current_snapshot: Snapshot,
+    err_out: &mut impl std::io::Write,
+) -> Snapshot {
+    match reload_result {
+        Ok(reloaded) => {
+            *watch_state = WatchState::from_context(&reloaded);
+            *ctx = reloaded;
+            watch_state.snapshot()
+        }
+        Err(err) => {
+            if writeln!(
+                err_out,
+                "cargo-mires (watch): keeping previous watch roots after metadata reload error: {err}"
+            )
+            .is_err()
+            {
+                // Best-effort diagnostic output; keep watching even if stderr is closed.
+            }
+            current_snapshot
+        }
     }
 }
 
@@ -939,5 +961,96 @@ mod tests {
             prev_env,
             "DaemonGuard::drop should restore previous MIRES_DAEMON_SOCK"
         );
+    }
+
+    #[test]
+    fn metadata_reload_error_is_always_reported_without_verbose_and_preserves_roots() {
+        use crate::cli::{
+            DiscoverChunks, EcmaTarget, MessageFormat, OutputFormat, RuntimeDelivery,
+        };
+        use crate::error::MiresError;
+        use crate::metadata::{
+            BuildMode, ChunkPlan, PackageContext, PackageInfo, ResolvedBuildConfig, SelectedTarget,
+        };
+
+        let guard =
+            crate::util::TempDirGuard::create_unique(&env::temp_dir(), "cargo-mires-reload-err")
+                .unwrap();
+        let root = guard.path().to_path_buf();
+        fs::create_dir_all(root.join("src")).unwrap();
+        let lib_rs = root.join("src").join("lib.rs");
+        fs::write(&lib_rs, "pub fn hi() {}\n").unwrap();
+
+        let mut ctx = PackageContext {
+            workspace_root: root.clone(),
+            target_directory: root.join("target"),
+            package: PackageInfo {
+                id: "app 0.1.0".to_owned(),
+                name: "app".to_owned(),
+                version: "0.1.0".to_owned(),
+                description: None,
+                license: None,
+                repository: None,
+                homepage: None,
+                keywords: Vec::new(),
+                readme: None,
+                edition: "2021".to_owned(),
+                manifest_path: root.join("Cargo.toml"),
+                manifest_dir: root.clone(),
+                has_build_script: false,
+            },
+            target: SelectedTarget::Lib {
+                name: "app".to_owned(),
+            },
+            config: ResolvedBuildConfig {
+                mode: BuildMode::Dev {
+                    cargo_release: false,
+                    dev_esm: false,
+                },
+                ecma_target: EcmaTarget::Latest,
+                format: OutputFormat::Esm,
+                runtime: RuntimeDelivery::Inline,
+                dts: true,
+                source_map: true,
+                boundary_checks: true,
+                use_client: false,
+                npm: None,
+                panic: PanicMode::Abort,
+                panic_fmt: PanicFmt::Full,
+                out_dir: root.join("dist"),
+                chunks: ChunkPlan::Enabled {
+                    chunks: Vec::new(),
+                    discover: DiscoverChunks::Auto,
+                    shared_chunk: None,
+                },
+                cfgs: Vec::new(),
+                reexport: Vec::new(),
+                message_format: MessageFormat::Human,
+            },
+            js_dir: None,
+            dep_files: Vec::new(),
+        };
+        let mut watch_state = WatchState::from_context(&ctx);
+        let current_snapshot = watch_state.snapshot();
+        let mut err_buf = Vec::new();
+
+        let next_snapshot = apply_metadata_reload(
+            Err(MiresError::Config(
+                "failed to parse broken Cargo.toml".to_owned(),
+            )),
+            &mut ctx,
+            &mut watch_state,
+            current_snapshot.clone(),
+            &mut err_buf,
+        );
+
+        let err_text = String::from_utf8(err_buf).expect("UTF-8 watch diagnostic");
+        assert!(
+            err_text.contains("metadata reload error")
+                && err_text.contains("failed to parse broken Cargo.toml"),
+            "expected reload error to be reported unconditionally, got: {err_text:?}"
+        );
+        assert_eq!(next_snapshot, current_snapshot);
+        assert_eq!(ctx.package.name, "app");
     }
 }

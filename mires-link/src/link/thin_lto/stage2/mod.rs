@@ -599,56 +599,38 @@ pub(crate) fn run_thin_lto_with_cgu(
     };
 
     if crate::env::knob_enabled(crate::env::EnvKnob::ThinLtoDebug) {
-        let mut misses: Vec<(usize, &str, u32, usize)> = spliced
-            .miss_indices
-            .iter()
-            .map(|&i| {
-                let p = &partitions[i];
-                (
-                    p.offered_items.len(),
-                    p.slice.partition.crate_name.as_str(),
-                    p.slice.partition.bucket,
-                    p.slice.inline_imports.len(),
-                )
-            })
-            .collect();
-        misses.sort_by_key(|a| std::cmp::Reverse(a.0));
-        let miss_items: usize = misses.iter().map(|m| m.0).sum();
-        eprintln!(
-            "[thin-lto] parts={} misses={} miss_offered={} extra_miss={}",
-            partitions.len(),
-            misses.len(),
-            miss_items,
-            extra_miss_offered.len()
-        );
-        for (cnt, krate, bucket, imps) in misses.into_iter().take(20) {
-            eprintln!("  miss: crate={krate} bucket={bucket:#010x} offered={cnt} imports={imps}");
-        }
+        dump_thin_lto_miss_debug(&partitions, &spliced.miss_indices, extra_miss_offered.len());
     }
 
     let had_misses = !spliced.miss_indices.is_empty() || !extra_miss_offered.is_empty();
     let ram_caches = caches.filter(|_| crate::daemon::ram_ir_cache_enabled(opts));
-    let miss_reachable = had_misses.then(|| {
-        run_thin_lto_misses(
-            ThinLtoMissCtx {
-                dcx,
-                table,
-                reachable,
-                extra_reachable: &extra_reachable,
-                extra_live: &extra_live,
-                partitions: &partitions,
-                plan: &mut plan,
-                opts,
-                runner,
-                cache: cache.as_ref(),
-                ram_caches,
-                bigint_names: bigint_names.as_ref(),
-            },
+    let hit_pre_splice_refs = std::mem::take(&mut spliced.hit_pre_splice_refs);
+    let miss_reachable = if had_misses {
+        let hit_refs_guard = PreSpliceHitRefsGuard::enter(table, hit_pre_splice_refs);
+        let ctx = ThinLtoMissCtx {
+            dcx,
+            table: hit_refs_guard.table,
+            reachable,
+            extra_reachable: &extra_reachable,
+            extra_live: &extra_live,
+            partitions: &partitions,
+            plan: &mut plan,
+            opts,
+            runner,
+            cache: cache.as_ref(),
+            ram_caches,
+            bigint_names: bigint_names.as_ref(),
+        };
+        Some(run_thin_lto_misses(
+            ctx,
             extra_miss_offered,
             &mut spliced,
             &mut stats,
-        )
-    });
+        ))
+    } else {
+        PreSpliceHitRefsGuard::discard(hit_pre_splice_refs);
+        None
+    };
 
     // Step 4: Stage 3 splice (global ES2018 BigInts on 100%-hit runs, `i64_pair`, and
     // minimal `core` / `Location::caller` decode for export facades).
@@ -722,6 +704,80 @@ pub(crate) fn run_thin_lto_with_cgu(
             react_report: stats.react_report,
         }
     })
+}
+
+fn dump_thin_lto_miss_debug(
+    partitions: &IndexVec<PartIdx, PartitionWork>,
+    miss_indices: &[PartIdx],
+    extra_miss_count: usize,
+) {
+    let mut misses: Vec<(usize, &str, u32, usize)> = miss_indices
+        .iter()
+        .map(|&i| {
+            let p = &partitions[i];
+            (
+                p.offered_items.len(),
+                p.slice.partition.crate_name.as_str(),
+                p.slice.partition.bucket,
+                p.slice.inline_imports.len(),
+            )
+        })
+        .collect();
+    misses.sort_by_key(|a| std::cmp::Reverse(a.0));
+    let miss_items: usize = misses.iter().map(|m| m.0).sum();
+    eprintln!(
+        "[thin-lto] parts={} misses={} miss_offered={} extra_miss={}",
+        partitions.len(),
+        misses.len(),
+        miss_items,
+        extra_miss_count
+    );
+    for (cnt, krate, bucket, imps) in misses.into_iter().take(20) {
+        eprintln!("  miss: crate={krate} bucket={bucket:#010x} offered={cnt} imports={imps}");
+    }
+}
+
+/// RAII guard restoring pre-splice S2 `LinkItem::refs` on cache-hit items for the duration of
+/// `run_thin_lto_misses`, then swapping post-lowering cached JS `refs` back into `table` on drop.
+struct PreSpliceHitRefsGuard<'a> {
+    table: &'a mut BTreeMap<JsName, LinkItem>,
+    swapped: Vec<(JsName, BTreeSet<JsName>)>,
+}
+
+impl<'a> PreSpliceHitRefsGuard<'a> {
+    fn enter(
+        table: &'a mut BTreeMap<JsName, LinkItem>,
+        mut saved: Vec<(JsName, BTreeSet<JsName>)>,
+    ) -> Self {
+        for (name, refs) in &mut saved {
+            if let Some(item) = table.get_mut(name) {
+                std::mem::swap(&mut item.refs, refs);
+            }
+        }
+        Self {
+            table,
+            swapped: saved,
+        }
+    }
+
+    fn discard(mut saved: Vec<(JsName, BTreeSet<JsName>)>) {
+        if saved.len() > 256 && crate::par::num_threads() > 1 {
+            crate::par::for_each_mut(&mut saved, |(_, refs)| refs.clear());
+        }
+    }
+}
+
+impl Drop for PreSpliceHitRefsGuard<'_> {
+    fn drop(&mut self) {
+        for (name, refs) in &mut self.swapped {
+            if let Some(item) = self.table.get_mut(name) {
+                std::mem::swap(&mut item.refs, refs);
+            }
+        }
+        if self.swapped.len() > 256 && crate::par::num_threads() > 1 {
+            crate::par::for_each_mut(&mut self.swapped, |(_, refs)| refs.clear());
+        }
+    }
 }
 
 pub(super) fn prepare_partitions(
@@ -1178,7 +1234,7 @@ pub(super) fn compute_pre_abi_fn_key(
     let fold_runtime_checks = PassConfig::from_opts(opts).fold_runtime_checks();
 
     let mut hasher = Hasher128::new();
-    hasher.write(b"mires.daemon.pre_abi_fn.v1\0");
+    hasher.write(b"mires.daemon.pre_abi_fn.v2\0");
     hasher.write(&exe_fingerprint().to_bytes());
     hash_str_lp(&mut hasher, item.name.as_str());
     let key_bytes =
@@ -1196,6 +1252,7 @@ pub(super) fn compute_pre_abi_fn_key(
             u8::from(opts.minify().is_enabled()),
         ]);
         hasher.write(&thin.origin_full_hash.to_bytes());
+        requires_origins = summary.origin_blob().is_some();
     } else if thin.flags.contains(ThinFlags::MAY_READ_ORIGIN_SPANS) {
         // `thin.origin_full_hash` canonically pins every resolved origin span/inline-stack entry;
         // `CachedPreAbiFn.origins` carries this item's own CGU-matched `OriginTable` so CGU-wide

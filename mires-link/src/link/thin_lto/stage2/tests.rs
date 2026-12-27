@@ -4211,8 +4211,9 @@ fn release_fast_persists_stage2_cache_with_native_type_candidate_and_hits_on_reb
     assert_eq!(warm_table["entry_a"].js, cold_table["entry_a"].js);
     assert_eq!(warm_table["entry_b"].js, cold_table["entry_b"].js);
 
-    // 3. 1-partition edit: unchanged `entry_a` hits Stage-2 cache (never decoded!), edited
-    //    `entry_b` recompiles cleanly.
+    // 3. 1-partition edit: with a `Vec` native-type candidate, `ReleaseFast` enters `WholeProgram`
+    //    B1 just like `ReleaseSpeed`/`ReleaseSize`, rebuilding cleanly and matching a fresh cold
+    //    v2 build bit-for-bit.
     let dcx_edit = Sink::new();
     let (mut edit_table, edit_reach) = read_items_table(&[&p1_bytes, &p2_v2_bytes]);
     for item in edit_table.values_mut() {
@@ -4220,11 +4221,20 @@ fn release_fast_persists_stage2_cache_with_native_type_candidate_and_hits_on_reb
     }
     let _edit_run = crate::link::compile::run(&dcx_edit, &mut edit_table, &edit_reach, &opts);
     assert_eq!(dcx_edit.errors(), 0);
-    assert!(
-        edit_table["entry_a"].jir.body().is_none(),
-        "unchanged partition `entry_a` must hit Stage-2 cache on 1-line edit in ReleaseFast"
+    let dcx_cold_v2 = Sink::new();
+    let (mut cold_v2_table, cold_v2_reach) = read_items_table(&[&p1_bytes, &p2_v2_bytes]);
+    for item in cold_v2_table.values_mut() {
+        item.allocator_provider = AllocatorProvider::Default;
+    }
+    let _cold_v2_run = crate::link::compile::run(
+        &dcx_cold_v2,
+        &mut cold_v2_table,
+        &cold_v2_reach,
+        &release_fast_opts(None),
     );
-    assert_eq!(edit_table["entry_a"].js, cold_table["entry_a"].js);
+    assert_eq!(dcx_cold_v2.errors(), 0);
+    assert_eq!(edit_table["entry_a"].js, cold_v2_table["entry_a"].js);
+    assert_eq!(edit_table["entry_b"].js, cold_v2_table["entry_b"].js);
     assert_ne!(edit_table["entry_b"].js, cold_table["entry_b"].js);
 
     let _ = std::fs::remove_dir_all(&dir);
@@ -6187,5 +6197,1189 @@ fn daemon_wave2c_caches_whole_program_b1_hits_opt_streamed_retained_prepare_appl
         );
 
         fs::remove_dir_all(&dir).expect("clean temp dir");
+    }
+}
+
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "end-to-end incremental test constructing >1024 padding items to trigger !allow_skip_s3_decode and shifted CGU StrIds"
+)]
+fn scoped_redecode_of_evicted_fn_removes_stale_prebuilt_func_and_matches_cold_across_str_id_shift()
+{
+    use crate::daemon::LinkCaches;
+
+    let dir = temp_dir("scoped_redecode_evicted");
+    let cache_dir = dir.join("cache");
+    let pad_o = dir.join("pad.o");
+    let leaf_o = dir.join("leaf.o");
+    let app_o = dir.join("app.o");
+
+    // 1,050 tiny exported functions in `crate_pad` guarantee `table.len() > 1024` AND
+    // `approx_work_count * 8 < table.len()` when only `crate_app` (2 items) misses in
+    // `PartitionOnly` mode, forcing `!allow_skip_s3_decode` to run in Stage 2!
+    let pad_bytes = {
+        let mut interns = Interns::new();
+        interns.intern_type(u32_desc());
+        let mut items = Vec::with_capacity(1_050);
+        for i in 0..1_050u64 {
+            let sym = format!("pad_fn_{i:04}$h1");
+            let path = format!("crate_pad::pad_fn_{i:04}");
+            let path_id = interns.intern_str(&path);
+            let body = Body::Function(FnBody {
+                item: fn_item_id(30, i + 1),
+                locals: IndexVec::from(vec![
+                    Local {
+                        role: LocalRole::Return,
+                        ty: U32,
+                    },
+                    Local {
+                        role: LocalRole::Argument,
+                        ty: U32,
+                    },
+                ]),
+                blocks: IndexVec::from(vec![BasicBlock {
+                    cleanup: false,
+                    statements: vec![Statement {
+                        kind: StatementKind::Assign {
+                            destination: Place {
+                                local: LocalId(0),
+                                projection: Vec::new(),
+                                ty: U32,
+                            },
+                            value: Rvalue::Binary {
+                                op: BinaryOp::Add,
+                                left: copy_local(1),
+                                right: const_u32(i as u32),
+                            },
+                        },
+                    }],
+                    terminator: Terminator::Return,
+                }]),
+                semantic: BodySemantic::Ordinary,
+                signature: Signature {
+                    arguments: vec![U32],
+                    result: U32,
+                    abi: AbiSignature {
+                        parameters: 1,
+                        spread: None,
+                        caller_location: false,
+                        inline: InlineHint::Never,
+                    },
+                },
+            });
+            let origins = make_origins(path_id, &body);
+            let name = JsName::new(sym);
+            items.push(mires_object::item::JsItem::new_jir(
+                name.clone(),
+                ItemKind::Fn,
+                BTreeSet::new(),
+                Vec::new(),
+                Linkage::exported(name),
+                path,
+                mires_object::item::JsItemPayload::encoded(JirItem { body, origins }),
+            ));
+        }
+        write_object(
+            &items,
+            "crate_pad",
+            &ObjectIdentity::default(),
+            interns,
+            &BTreeMap::new(),
+        )
+    };
+    fs::write(&pad_o, pad_bytes).expect("write pad.o");
+
+    // Two distinct non-inlined callees in `crate_leaf`: `target_a$h1` (+111) and `target_b$h1` (+222).
+    let leaf_bytes = {
+        let mut interns = Interns::new();
+        interns.intern_type(u32_desc());
+        let mk_target = |local_hash: u64, sym: &str, add: u32, ins: &mut Interns| {
+            let path = format!("crate_leaf::{sym}");
+            let path_id = ins.intern_str(&path);
+            let body = Body::Function(FnBody {
+                item: fn_item_id(31, local_hash),
+                locals: IndexVec::from(vec![
+                    Local {
+                        role: LocalRole::Return,
+                        ty: U32,
+                    },
+                    Local {
+                        role: LocalRole::Argument,
+                        ty: U32,
+                    },
+                ]),
+                blocks: IndexVec::from(vec![BasicBlock {
+                    cleanup: false,
+                    statements: vec![Statement {
+                        kind: StatementKind::Assign {
+                            destination: Place {
+                                local: LocalId(0),
+                                projection: Vec::new(),
+                                ty: U32,
+                            },
+                            value: Rvalue::Binary {
+                                op: BinaryOp::Add,
+                                left: copy_local(1),
+                                right: const_u32(add),
+                            },
+                        },
+                    }],
+                    terminator: Terminator::Return,
+                }]),
+                semantic: BodySemantic::Ordinary,
+                signature: Signature {
+                    arguments: vec![U32],
+                    result: U32,
+                    abi: AbiSignature {
+                        parameters: 1,
+                        spread: None,
+                        caller_location: false,
+                        inline: InlineHint::Never,
+                    },
+                },
+            });
+            let origins = make_origins(path_id, &body);
+            let name = JsName::new(sym.to_owned());
+            mires_object::item::JsItem::new_jir(
+                name.clone(),
+                ItemKind::Fn,
+                BTreeSet::new(),
+                Vec::new(),
+                Linkage::exported(name),
+                path,
+                mires_object::item::JsItemPayload::encoded(JirItem { body, origins }),
+            )
+        };
+        let a = mk_target(1, "target_a$h1", 111, &mut interns);
+        let b = mk_target(2, "target_b$h1", 222, &mut interns);
+        write_object(
+            &[a, b],
+            "crate_leaf",
+            &ObjectIdentity::default(),
+            interns,
+            &BTreeMap::new(),
+        )
+    };
+    fs::write(&leaf_o, leaf_bytes).expect("write leaf.o");
+
+    // `crate_app` holds TWO functions in the same CGU:
+    // - `untouched_caller$h1` ALWAYS calls `target_a$h1`.
+    // - `edited_sibling$h1` changes from v1 -> v2, AND in v2 we swap the interning order of
+    //   `"target_b$h1"` vs `"target_a$h1"` so `target_a$h1`'s old `StrId` now points to
+    //   `"target_b$h1"`! If `!allow_skip_s3_decode` failed to remove `untouched_caller$h1` from
+    //   `prebuilt_funcs`, the stale v1 `VerifiedFunc<PreAbi>` would emit a call to `target_b$h1`!
+    let build_app = |sibling_add: u32, swap_str_ids: bool| -> Vec<u8> {
+        let mut interns = Interns::new();
+        interns.intern_type(u32_desc());
+        let (target_a_sym, target_b_sym) = if swap_str_ids {
+            let b = interns.intern_str("target_b$h1");
+            let a = interns.intern_str("target_a$h1");
+            (a, b)
+        } else {
+            let a = interns.intern_str("target_a$h1");
+            let b = interns.intern_str("target_b$h1");
+            (a, b)
+        };
+        let _ = target_b_sym;
+
+        let untouched_path = interns.intern_str("crate_app::untouched_caller");
+        let untouched_body = Body::Function(FnBody {
+            item: fn_item_id(32, 1),
+            locals: IndexVec::from(vec![
+                Local {
+                    role: LocalRole::Return,
+                    ty: U32,
+                },
+                Local {
+                    role: LocalRole::Argument,
+                    ty: U32,
+                },
+            ]),
+            blocks: IndexVec::from(vec![
+                BasicBlock {
+                    cleanup: false,
+                    statements: Vec::new(),
+                    terminator: Terminator::Call(Call {
+                        callee: Callee::Direct(DirectItemRef {
+                            item: fn_item_id(31, 1),
+                            link_name: target_a_sym,
+                        }),
+                        arguments: vec![copy_local(1)],
+                        destination: Place {
+                            local: LocalId(0),
+                            projection: Vec::new(),
+                            ty: U32,
+                        },
+                        target: Some(BlockId(1)),
+                        unwind: Unwind::Continue,
+                        track_caller: CallerLocation::None,
+                        semantic: CallSemantic::Ordinary,
+                    }),
+                },
+                BasicBlock {
+                    cleanup: false,
+                    statements: Vec::new(),
+                    terminator: Terminator::Return,
+                },
+            ]),
+            semantic: BodySemantic::Ordinary,
+            signature: Signature {
+                arguments: vec![U32],
+                result: U32,
+                abi: AbiSignature {
+                    parameters: 1,
+                    spread: None,
+                    caller_location: false,
+                    inline: InlineHint::Never,
+                },
+            },
+        });
+        let untouched_origins = make_origins(untouched_path, &untouched_body);
+        let untouched_name = JsName::new("untouched_caller$h1".to_owned());
+        let untouched_item = mires_object::item::JsItem::new_jir(
+            untouched_name.clone(),
+            ItemKind::Fn,
+            BTreeSet::from([JsName::new("target_a$h1".to_owned())]),
+            Vec::new(),
+            Linkage::exported(untouched_name),
+            "crate_app::untouched_caller".to_owned(),
+            mires_object::item::JsItemPayload::encoded(JirItem {
+                body: untouched_body,
+                origins: untouched_origins,
+            }),
+        );
+
+        let edited_path = interns.intern_str("crate_app::edited_sibling");
+        let edited_body = Body::Function(FnBody {
+            item: fn_item_id(32, 2),
+            locals: IndexVec::from(vec![
+                Local {
+                    role: LocalRole::Return,
+                    ty: U32,
+                },
+                Local {
+                    role: LocalRole::Argument,
+                    ty: U32,
+                },
+            ]),
+            blocks: IndexVec::from(vec![BasicBlock {
+                cleanup: false,
+                statements: vec![Statement {
+                    kind: StatementKind::Assign {
+                        destination: Place {
+                            local: LocalId(0),
+                            projection: Vec::new(),
+                            ty: U32,
+                        },
+                        value: Rvalue::Binary {
+                            op: BinaryOp::Add,
+                            left: copy_local(1),
+                            right: const_u32(sibling_add),
+                        },
+                    },
+                }],
+                terminator: Terminator::Return,
+            }]),
+            semantic: BodySemantic::Ordinary,
+            signature: Signature {
+                arguments: vec![U32],
+                result: U32,
+                abi: AbiSignature {
+                    parameters: 1,
+                    spread: None,
+                    caller_location: false,
+                    inline: InlineHint::Never,
+                },
+            },
+        });
+        let edited_origins = make_origins(edited_path, &edited_body);
+        let edited_name = JsName::new("edited_sibling$h1".to_owned());
+        let edited_item = mires_object::item::JsItem::new_jir(
+            edited_name.clone(),
+            ItemKind::Fn,
+            BTreeSet::new(),
+            Vec::new(),
+            Linkage::exported(edited_name),
+            "crate_app::edited_sibling".to_owned(),
+            mires_object::item::JsItemPayload::encoded(JirItem {
+                body: edited_body,
+                origins: edited_origins,
+            }),
+        );
+
+        // Include 8 extra untouched sibling functions in `crate_app` so `crate_app` has >= 8 items
+        // (engaging Stage 1a `REPR_MICRO_SHARD_MIN_ITEMS`), keeping `untouched_caller$h1` in an
+        // untouched micro-shard so Stage 1a leaves it `LinkJir::Encoded` and Stage 1c hydrates it
+        // from `PreAbiFuncMemCache` into `LinkJir::EvictedFn` + `prebuilt_funcs`!
+        let mut app_items = vec![untouched_item, edited_item];
+        for i in 0..8u64 {
+            let sym = format!("app_pad_{i}$h1");
+            let path = format!("crate_app::app_pad_{i}");
+            let path_id = interns.intern_str(&path);
+            let body = Body::Function(FnBody {
+                item: fn_item_id(32, 100 + i),
+                locals: IndexVec::from(vec![
+                    Local {
+                        role: LocalRole::Return,
+                        ty: U32,
+                    },
+                    Local {
+                        role: LocalRole::Argument,
+                        ty: U32,
+                    },
+                ]),
+                blocks: IndexVec::from(vec![BasicBlock {
+                    cleanup: false,
+                    statements: vec![Statement {
+                        kind: StatementKind::Assign {
+                            destination: Place {
+                                local: LocalId(0),
+                                projection: Vec::new(),
+                                ty: U32,
+                            },
+                            value: Rvalue::Binary {
+                                op: BinaryOp::Add,
+                                left: copy_local(1),
+                                right: const_u32(i as u32 + 1),
+                            },
+                        },
+                    }],
+                    terminator: Terminator::Return,
+                }]),
+                semantic: BodySemantic::Ordinary,
+                signature: Signature {
+                    arguments: vec![U32],
+                    result: U32,
+                    abi: AbiSignature {
+                        parameters: 1,
+                        spread: None,
+                        caller_location: false,
+                        inline: InlineHint::Never,
+                    },
+                },
+            });
+            let origins = make_origins(path_id, &body);
+            let name = JsName::new(sym);
+            app_items.push(mires_object::item::JsItem::new_jir(
+                name.clone(),
+                ItemKind::Fn,
+                BTreeSet::new(),
+                Vec::new(),
+                Linkage::exported(name),
+                path,
+                mires_object::item::JsItemPayload::encoded(JirItem { body, origins }),
+            ));
+        }
+
+        write_object(
+            &app_items,
+            "crate_app",
+            &ObjectIdentity::default(),
+            interns,
+            &BTreeMap::new(),
+        )
+    };
+
+    let make_opts = |cdir: Option<PathBuf>| {
+        let mut raw = RawOpts::default();
+        raw.apply_profile(Profile::ReleaseFast);
+        raw.runtime = mires_object::opts::RuntimeMode::None;
+        raw.cache_dir = cdir;
+        raw.validate().expect("valid ReleaseFast opts")
+    };
+    let warm_opts = make_opts(Some(cache_dir.clone()));
+    let cold_opts = make_opts(None);
+    let link_with = |out_name: &str, o: &Opts, caches: Option<&LinkCaches>| -> String {
+        let out_js = dir.join(out_name);
+        let manifest = Manifest {
+            version: MANIFEST_VERSION,
+            crate_name: "crate_app".to_owned(),
+            objects: vec![pad_o.clone(), leaf_o.clone(), app_o.clone()],
+            sources: Vec::new(),
+            crate_type: "cdylib".to_owned(),
+            output: Some(out_js.clone()),
+            rlibs: Vec::new(),
+            opts: o.clone(),
+        };
+        assert_eq!(crate::link::run_with_caches(&manifest, None, caches), 0);
+        fs::read_to_string(&out_js).expect("read js")
+    };
+
+    let caches = LinkCaches::new();
+    // 1. Cold v1 populates disk `.part` cache for all 3 crates + daemon `pre_abi_fns` RAM cache.
+    fs::write(&app_o, build_app(5, false)).expect("write app v1");
+    let warm_v1 = link_with("warm_v1.js", &warm_opts, Some(&caches));
+    let cold_v1 = link_with("cold_v1.js", &cold_opts, None);
+    assert_eq!(warm_v1, cold_v1);
+    assert!(
+        caches.pre_abi_fns.len() > 0,
+        "Run 1 must populate PreAbiFuncMemCache"
+    );
+
+    // Ensure `untouched_caller$h1` and `edited_sibling$h1` lie in distinct Stage 1a repr
+    // micro-shards (`Hash128::of(name) & 63`).
+    assert_ne!(
+        mires_object::jir::hash::Hash128::of(b"untouched_caller$h1").lo & 63,
+        mires_object::jir::hash::Hash128::of(b"edited_sibling$h1").lo & 63,
+        "fixture requires untouched_caller and edited_sibling in distinct repr micro-shards"
+    );
+
+    // 2. Warm v2 edits `edited_sibling$h1` and swaps `StrId`s for `target_a$h1`/`target_b$h1`.
+    //    Clear `item_heap_facts` while retaining `phase_c_analyses` (Stage 1a repr micro-shards)
+    //    and `pre_abi_fns` so Stage 1c hydrates `untouched_caller$h1` directly into
+    //    `LinkJir::EvictedFn` + `prebuilt_funcs` (carrying v1's old `StrId`s!). Then Stage 2
+    //    hits `crate_pad` (1,050 items) and `crate_leaf` from disk cache, misses ONLY `crate_app`
+    //    (10 items -> `10 * 8 < 1062` -> `!allow_skip_s3_decode`!), re-decodes
+    //    `untouched_caller$h1` with v2's shifted `Interns`, and MUST remove its stale entry from
+    //    `prebuilt_funcs` so it calls `target_a$h1` and matches cold v2 bit-for-bit!
+    caches.item_heap_facts.clear();
+    let app_v2 = build_app(9, true);
+    // Non-vacuity proof: verify Stage 1 leaves `untouched_caller$h1` hydrated as
+    // `LinkJir::EvictedFn` with a cached entry in `plan.prebuilt_funcs` (carrying v1's `StrId`s)!
+    {
+        let pad_bytes_check = fs::read(&pad_o).expect("read pad.o");
+        let leaf_bytes_check = fs::read(&leaf_o).expect("read leaf.o");
+        let dcx_s1 = Sink::new();
+        let (mut s1_table, s1_reach) =
+            read_items_table(&[&pad_bytes_check, &leaf_bytes_check, &app_v2]);
+        let part_cache = crate::link::partition::cache::PartitionCache::new(cache_dir);
+        let plan = crate::link::thin_lto::stage1::solve_stage1_with_cgu(
+            &mut s1_table,
+            crate::link::thin_lto::stage1::Stage1RunInput {
+                dcx: &dcx_s1,
+                reachable: &s1_reach,
+                opts: &warm_opts,
+                bigint_prefix: None,
+                cgu_map: &crate::link::partition::CguPartitionMap::default(),
+                cache: Some(&part_cache),
+                ram_caches: Some(&caches),
+            },
+            &NoopStage1Lowerer,
+        );
+        assert!(
+            matches!(
+                s1_table["untouched_caller$h1"].jir,
+                crate::item::LinkJir::EvictedFn { .. }
+            ),
+            "Stage 1c must hydrate untouched_caller$h1 into LinkJir::EvictedFn from PreAbiFuncMemCache"
+        );
+        assert!(
+            plan.prebuilt_funcs.contains_key("untouched_caller$h1"),
+            "Stage 1c must populate plan.prebuilt_funcs for EvictedFn untouched_caller$h1"
+        );
+        assert_eq!(
+            plan.b1_plan,
+            crate::link::thin_lto::stage1::ThinLtoB1Plan::PartitionOnly,
+            "fixture must stay in PartitionOnly so Stage 2 runs !allow_skip_s3_decode"
+        );
+        // Re-clear `item_heap_facts` so the real end-to-end Run 2 below exercises the exact same
+        // Stage 1c `EvictedFn` hydration path!
+        caches.item_heap_facts.clear();
+    }
+    fs::write(&app_o, &app_v2).expect("write app v2");
+    let warm_v2 = link_with("warm_v2.js", &warm_opts, Some(&caches));
+    let cold_v2 = link_with("cold_v2.js", &cold_opts, None);
+    assert_eq!(
+        warm_v2, cold_v2,
+        "scoped re-decode of EvictedFn across shifted StrIds must match cold v2 bit-for-bit"
+    );
+    // Double-check `untouched_caller$h1` actually calls `target_a$h1` (not swapped `target_b$h1`)!
+    assert!(
+        warm_v2.contains("target_a$h1"),
+        "re-decoded untouched_caller must still call target_a$h1"
+    );
+
+    fs::remove_dir_all(&dir).expect("clean temp dir");
+}
+
+#[test]
+fn partition_only_partial_hit_preserves_pre_splice_s2_refs_for_hit_inline_imports_and_matches_cold()
+{
+    let dir = temp_dir("part_only_pre_splice_refs");
+    let cache_dir = dir.join("cache");
+    let leaf_o = dir.join("leaf.o");
+    let mid_o = dir.join("mid.o");
+    let app_o = dir.join("app.o");
+
+    // `crate_leaf`: tiny `InlineHint::Always` leaf (`x + 7`).
+    let leaf_bytes = make_add_const_obj(
+        TestFnSpec {
+            crate_name: "crate_leaf",
+            crate_id: 40,
+            local_hash: 1,
+            sym: "leaf_callee$h1",
+            debug_path: "crate_leaf::leaf_callee",
+        },
+        7,
+        InlineHint::Always,
+        Linkage::exported(JsName::new("leaf_callee$h1".to_owned())),
+    );
+    fs::write(&leaf_o, &leaf_bytes).expect("write leaf.o");
+
+    // `crate_mid`: `InlineHint::Always` wrapper calling `leaf_callee$h1` and adding 10.
+    // When `crate_mid` is lowered on Run 1, `leaf_callee$h1` is inlined into `mid_inline$h1`,
+    // so `crate_mid`'s cached `item_cache.refs` DROPS `leaf_callee$h1`!
+    let mid_bytes = {
+        let mut interns = Interns::new();
+        interns.intern_type(u32_desc());
+        let leaf_sym = interns.intern_str("leaf_callee$h1");
+        let path_id = interns.intern_str("crate_mid::mid_inline");
+        let body = Body::Function(FnBody {
+            item: fn_item_id(41, 1),
+            locals: IndexVec::from(vec![
+                Local {
+                    role: LocalRole::Return,
+                    ty: U32,
+                },
+                Local {
+                    role: LocalRole::Argument,
+                    ty: U32,
+                },
+                Local {
+                    role: LocalRole::Temporary,
+                    ty: U32,
+                },
+            ]),
+            blocks: IndexVec::from(vec![
+                BasicBlock {
+                    cleanup: false,
+                    statements: Vec::new(),
+                    terminator: Terminator::Call(Call {
+                        callee: Callee::Direct(DirectItemRef {
+                            item: fn_item_id(40, 1),
+                            link_name: leaf_sym,
+                        }),
+                        arguments: vec![copy_local(1)],
+                        destination: Place {
+                            local: LocalId(2),
+                            projection: Vec::new(),
+                            ty: U32,
+                        },
+                        target: Some(BlockId(1)),
+                        unwind: Unwind::Continue,
+                        track_caller: CallerLocation::None,
+                        semantic: CallSemantic::Ordinary,
+                    }),
+                },
+                BasicBlock {
+                    cleanup: false,
+                    statements: vec![Statement {
+                        kind: StatementKind::Assign {
+                            destination: Place {
+                                local: LocalId(0),
+                                projection: Vec::new(),
+                                ty: U32,
+                            },
+                            value: Rvalue::Binary {
+                                op: BinaryOp::Add,
+                                left: copy_local(2),
+                                right: const_u32(10),
+                            },
+                        },
+                    }],
+                    terminator: Terminator::Return,
+                },
+            ]),
+            semantic: BodySemantic::Ordinary,
+            signature: Signature {
+                arguments: vec![U32],
+                result: U32,
+                abi: AbiSignature {
+                    parameters: 1,
+                    spread: None,
+                    caller_location: false,
+                    inline: InlineHint::Always,
+                },
+            },
+        });
+        let origins = make_origins(path_id, &body);
+        let name = JsName::new("mid_inline$h1".to_owned());
+        let js_item = mires_object::item::JsItem::new_jir(
+            name.clone(),
+            ItemKind::Fn,
+            BTreeSet::from([JsName::new("leaf_callee$h1".to_owned())]),
+            Vec::new(),
+            Linkage::exported(name),
+            "crate_mid::mid_inline".to_owned(),
+            mires_object::item::JsItemPayload::encoded(JirItem { body, origins }),
+        );
+        write_object(
+            &[js_item],
+            "crate_mid",
+            &ObjectIdentity::default(),
+            interns,
+            &BTreeMap::new(),
+        )
+    };
+    fs::write(&mid_o, &mid_bytes).expect("write mid.o");
+
+    let build_app = |extra_add: u32| -> Vec<u8> {
+        let mut interns = Interns::new();
+        interns.intern_type(u32_desc());
+        let mid_sym = interns.intern_str("mid_inline$h1");
+        let path_id = interns.intern_str("crate_app::app_entry");
+        let body = Body::Function(FnBody {
+            item: fn_item_id(42, 1),
+            locals: IndexVec::from(vec![
+                Local {
+                    role: LocalRole::Return,
+                    ty: U32,
+                },
+                Local {
+                    role: LocalRole::Argument,
+                    ty: U32,
+                },
+                Local {
+                    role: LocalRole::Temporary,
+                    ty: U32,
+                },
+            ]),
+            blocks: IndexVec::from(vec![
+                BasicBlock {
+                    cleanup: false,
+                    statements: Vec::new(),
+                    terminator: Terminator::Call(Call {
+                        callee: Callee::Direct(DirectItemRef {
+                            item: fn_item_id(41, 1),
+                            link_name: mid_sym,
+                        }),
+                        arguments: vec![copy_local(1)],
+                        destination: Place {
+                            local: LocalId(2),
+                            projection: Vec::new(),
+                            ty: U32,
+                        },
+                        target: Some(BlockId(1)),
+                        unwind: Unwind::Continue,
+                        track_caller: CallerLocation::None,
+                        semantic: CallSemantic::Ordinary,
+                    }),
+                },
+                BasicBlock {
+                    cleanup: false,
+                    statements: vec![Statement {
+                        kind: StatementKind::Assign {
+                            destination: Place {
+                                local: LocalId(0),
+                                projection: Vec::new(),
+                                ty: U32,
+                            },
+                            value: Rvalue::Binary {
+                                op: BinaryOp::Add,
+                                left: copy_local(2),
+                                right: const_u32(extra_add),
+                            },
+                        },
+                    }],
+                    terminator: Terminator::Return,
+                },
+            ]),
+            semantic: BodySemantic::Ordinary,
+            signature: Signature {
+                arguments: vec![U32],
+                result: U32,
+                abi: AbiSignature {
+                    parameters: 1,
+                    spread: None,
+                    caller_location: false,
+                    inline: InlineHint::None,
+                },
+            },
+        });
+        let origins = make_origins(path_id, &body);
+        let name = JsName::new("app_entry$h1".to_owned());
+        let js_item = mires_object::item::JsItem::new_jir(
+            name.clone(),
+            ItemKind::Fn,
+            BTreeSet::from([JsName::new("mid_inline$h1".to_owned())]),
+            Vec::new(),
+            Linkage::exported(name),
+            "crate_app::app_entry".to_owned(),
+            mires_object::item::JsItemPayload::encoded(JirItem { body, origins }),
+        );
+        write_object(
+            &[js_item],
+            "crate_app",
+            &ObjectIdentity::default(),
+            interns,
+            &BTreeMap::new(),
+        )
+    };
+
+    let make_opts = |cdir: Option<PathBuf>| {
+        let mut raw = RawOpts::default();
+        raw.apply_profile(Profile::ReleaseFast);
+        raw.runtime = mires_object::opts::RuntimeMode::None;
+        raw.cache_dir = cdir;
+        raw.validate().expect("valid ReleaseFast opts")
+    };
+    let warm_opts = make_opts(Some(cache_dir));
+    let cold_opts = make_opts(None);
+    let link_with = |out_name: &str, o: &Opts| -> String {
+        let out_js = dir.join(out_name);
+        let manifest = Manifest {
+            version: MANIFEST_VERSION,
+            crate_name: "crate_app".to_owned(),
+            objects: vec![leaf_o.clone(), mid_o.clone(), app_o.clone()],
+            sources: Vec::new(),
+            crate_type: "cdylib".to_owned(),
+            output: Some(out_js.clone()),
+            rlibs: Vec::new(),
+            opts: o.clone(),
+        };
+        assert_eq!(crate::link::run_with_caches(&manifest, None, None), 0);
+        fs::read_to_string(&out_js).expect("read js")
+    };
+
+    // 1. Cold v1 populates `.part` cache for all 3 crates.
+    let app_v1 = build_app(1);
+    fs::write(&app_o, &app_v1).expect("write app v1");
+    let warm_v1 = link_with("warm_v1.js", &warm_opts);
+    let cold_v1 = link_with("cold_v1.js", &cold_opts);
+    assert_eq!(warm_v1, cold_v1);
+
+    // 2. Warm v2 edits ONLY `crate_app`: `crate_mid` hits `.part` cache (post-lowering
+    //    `item_cache.refs` dropped `leaf_callee$h1`!) while `crate_app` misses and imports
+    //    `mid_inline$h1`. `PreSpliceHitRefsGuard` restores pre-splice S2 refs during miss
+    //    lowering so `leaf_callee$h1` is still decoded/indexed, then restores post-lowering refs.
+    let app_v2 = build_app(99);
+    fs::write(&app_o, &app_v2).expect("write app v2");
+    let warm_v2 = link_with("warm_v2.js", &warm_opts);
+    let cold_v2 = link_with("cold_v2.js", &cold_opts);
+    assert_eq!(
+        warm_v2, cold_v2,
+        "PartitionOnly partial hit must match cold v2 bit-for-bit"
+    );
+
+    // Verify post-compile table state directly: `mid_inline$h1` hit cache AND its post-lowering
+    // `refs` were restored on guard drop (without leaking pre-splice `leaf_callee$h1`).
+    let dcx_check = Sink::new();
+    let (mut warm_table, warm_reach) = read_items_table(&[&leaf_bytes, &mid_bytes, &app_v2]);
+    let _run = crate::link::compile::run(&dcx_check, &mut warm_table, &warm_reach, &warm_opts);
+    assert_eq!(dcx_check.errors(), 0);
+    assert!(
+        !warm_table["mid_inline$h1"].refs.contains("leaf_callee$h1"),
+        "PreSpliceHitRefsGuard must swap post-lowering cached refs back onto hit items after miss lowering"
+    );
+
+    fs::remove_dir_all(&dir).expect("clean temp dir");
+}
+
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "end-to-end 2-run incremental Static newtype-erasure test hitting Stage 1a repr and Stage 1c item_heap_facts"
+)]
+fn incremental_rebuild_with_cached_stage1_static_newtype_aggregate_specializes_and_matches_cold() {
+    use crate::daemon::LinkCaches;
+    use mires_object::jir::semantic::{ConstTree, StaticBody};
+    use mires_object::jir::types::{
+        AdtKind, FieldDescriptor, FieldKey, NominalAbi, PinnedBoundary, StructMeta,
+    };
+
+    const WRAP_TY: TypeId = TypeId(20);
+
+    let dir = temp_dir("static_newtype_agg");
+    let cache_dir = dir.join("cache");
+    let app_o = dir.join("app.o");
+
+    // Build a crate CGU with:
+    // - `struct Wrap(u32)` (erased by `enum_repr.newtype_erasures` to `Integer(u32)`),
+    // - an untouched `Static` `MY_WRAP_STATIC` initialized with `ConstTree::Aggregate([Scalar(42)])`,
+    // - an exported `app_entry$h1` referencing `MY_WRAP_STATIC` whose return constant changes v1 -> v2.
+    let build_app = |entry_add: u32| -> Vec<u8> {
+        let mut interns = Interns::new();
+        interns.intern_type(u32_desc());
+        let wrap_name = interns.intern_str("Wrap");
+        let f0_name = interns.intern_str("0");
+        let mut wrap_js = JsFacts::plain(WRAP_TY);
+        wrap_js.is_indirect = true;
+        wrap_js.needs_clone = true;
+        interns.intern_type(TypeDescriptor {
+            id: WRAP_TY,
+            name: Some(wrap_name),
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 50,
+                    local_hash: 100,
+                },
+                kind: AdtKind::Struct {
+                    name: wrap_name,
+                    fields: IndexVec::from(vec![FieldDescriptor {
+                        key: FieldKey::Name(f0_name),
+                        ty: U32,
+                        offset: 0,
+                    }]),
+                    meta: StructMeta::default(),
+                },
+                args: Vec::new(),
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+            },
+            layout: LayoutFacts::sized(4, NonZeroU64::new(4).expect("non-zero")),
+            js: wrap_js,
+        });
+
+        let static_path = interns.intern_str("crate_app::MY_WRAP_STATIC");
+        let static_body = Body::Static(StaticBody {
+            item: fn_item_id(50, 1),
+            ty: WRAP_TY,
+            init: ConstTree::Aggregate(vec![ConstTree::Scalar {
+                bits: 42,
+                width: IntWidth::W32,
+            }]),
+            mutable: false,
+        });
+        let static_origins = OriginTable::empty(static_path);
+        let static_name = JsName::new("MY_WRAP_STATIC$h1".to_owned());
+        let static_item = mires_object::item::JsItem::new_jir(
+            static_name,
+            ItemKind::Static,
+            BTreeSet::new(),
+            Vec::new(),
+            Linkage::internal(),
+            "crate_app::MY_WRAP_STATIC".to_owned(),
+            mires_object::item::JsItemPayload::encoded(JirItem {
+                body: static_body,
+                origins: static_origins,
+            }),
+        );
+
+        let entry_path = interns.intern_str("crate_app::app_entry");
+        let entry_body = Body::Function(FnBody {
+            item: fn_item_id(50, 2),
+            locals: IndexVec::from(vec![
+                Local {
+                    role: LocalRole::Return,
+                    ty: U32,
+                },
+                Local {
+                    role: LocalRole::Argument,
+                    ty: U32,
+                },
+            ]),
+            blocks: IndexVec::from(vec![BasicBlock {
+                cleanup: false,
+                statements: vec![Statement {
+                    kind: StatementKind::Assign {
+                        destination: Place {
+                            local: LocalId(0),
+                            projection: Vec::new(),
+                            ty: U32,
+                        },
+                        value: Rvalue::Binary {
+                            op: BinaryOp::Add,
+                            left: copy_local(1),
+                            right: const_u32(entry_add),
+                        },
+                    },
+                }],
+                terminator: Terminator::Return,
+            }]),
+            semantic: BodySemantic::Ordinary,
+            signature: Signature {
+                arguments: vec![U32],
+                result: U32,
+                abi: AbiSignature {
+                    parameters: 1,
+                    spread: None,
+                    caller_location: false,
+                    inline: InlineHint::None,
+                },
+            },
+        });
+        let entry_origins = make_origins(entry_path, &entry_body);
+        let entry_name = JsName::new("app_entry$h1".to_owned());
+        let entry_item = mires_object::item::JsItem::new_jir(
+            entry_name.clone(),
+            ItemKind::Fn,
+            BTreeSet::from([JsName::new("MY_WRAP_STATIC$h1".to_owned())]),
+            Vec::new(),
+            Linkage::exported(entry_name),
+            "crate_app::app_entry".to_owned(),
+            mires_object::item::JsItemPayload::encoded(JirItem {
+                body: entry_body,
+                origins: entry_origins,
+            }),
+        );
+
+        // Include 8 extra untouched helper functions in `crate_app` so `crate_app` has >= 8 items
+        // (engaging Stage 1a `REPR_MICRO_SHARD_MIN_ITEMS`), keeping `MY_WRAP_STATIC$h1` in an
+        // untouched Stage 1a micro-shard AND hitting Stage 1c `item_heap_facts` so it stays
+        // `LinkJir::Encoded { linked_interns: None }` through ALL of Stage 1 on Run 2!
+        let mut items = vec![static_item, entry_item];
+        for i in 0..8u64 {
+            let sym = format!("static_pad_{i}$h1");
+            let path = format!("crate_app::static_pad_{i}");
+            let path_id = interns.intern_str(&path);
+            let body = Body::Function(FnBody {
+                item: fn_item_id(50, 200 + i),
+                locals: IndexVec::from(vec![
+                    Local {
+                        role: LocalRole::Return,
+                        ty: U32,
+                    },
+                    Local {
+                        role: LocalRole::Argument,
+                        ty: U32,
+                    },
+                ]),
+                blocks: IndexVec::from(vec![BasicBlock {
+                    cleanup: false,
+                    statements: vec![Statement {
+                        kind: StatementKind::Assign {
+                            destination: Place {
+                                local: LocalId(0),
+                                projection: Vec::new(),
+                                ty: U32,
+                            },
+                            value: Rvalue::Binary {
+                                op: BinaryOp::Add,
+                                left: copy_local(1),
+                                right: const_u32(i as u32 + 1),
+                            },
+                        },
+                    }],
+                    terminator: Terminator::Return,
+                }]),
+                semantic: BodySemantic::Ordinary,
+                signature: Signature {
+                    arguments: vec![U32],
+                    result: U32,
+                    abi: AbiSignature {
+                        parameters: 1,
+                        spread: None,
+                        caller_location: false,
+                        inline: InlineHint::Never,
+                    },
+                },
+            });
+            let origins = make_origins(path_id, &body);
+            let name = JsName::new(sym);
+            items.push(mires_object::item::JsItem::new_jir(
+                name.clone(),
+                ItemKind::Fn,
+                BTreeSet::new(),
+                Vec::new(),
+                Linkage::exported(name),
+                path,
+                mires_object::item::JsItemPayload::encoded(JirItem { body, origins }),
+            ));
+        }
+
+        write_object(
+            &items,
+            "crate_app",
+            &ObjectIdentity::default(),
+            interns,
+            &BTreeMap::new(),
+        )
+    };
+
+    let make_opts = |cdir: Option<PathBuf>| {
+        let mut raw = RawOpts::default();
+        raw.apply_profile(Profile::ReleaseFast);
+        raw.runtime = mires_object::opts::RuntimeMode::None;
+        raw.cache_dir = cdir;
+        raw.validate().expect("valid ReleaseFast opts")
+    };
+    let warm_opts = make_opts(Some(cache_dir.clone()));
+    let cold_opts = make_opts(None);
+    let link_with = |out_name: &str, o: &Opts, caches: Option<&LinkCaches>| -> String {
+        let out_js = dir.join(out_name);
+        let manifest = Manifest {
+            version: MANIFEST_VERSION,
+            crate_name: "crate_app".to_owned(),
+            objects: vec![app_o.clone()],
+            sources: Vec::new(),
+            crate_type: "cdylib".to_owned(),
+            output: Some(out_js.clone()),
+            rlibs: Vec::new(),
+            opts: o.clone(),
+        };
+        assert_eq!(
+            crate::link::run_with_caches(&manifest, None, caches),
+            0,
+            "link `{out_name}` must succeed without constant aggregate/Integer type mismatch"
+        );
+        fs::read_to_string(&out_js).expect("read js")
+    };
+
+    let caches = LinkCaches::new();
+
+    // 1. Cold v1: erases `Wrap(u32)` -> `Integer(u32)` and populates BOTH Stage 1a repr cache
+    //    and Stage 1c `item_heap_facts` cache for `MY_WRAP_STATIC$h1`.
+    let v1_bytes = build_app(10);
+    fs::write(&app_o, &v1_bytes).expect("write app v1");
+    let warm_v1 = link_with("warm_v1.js", &warm_opts, Some(&caches));
+    let cold_v1 = link_with("cold_v1.js", &cold_opts, None);
+    assert_eq!(warm_v1, cold_v1);
+    assert!(
+        caches.item_heap_facts.len() > 0,
+        "Run 1 must populate item_heap_facts RAM cache"
+    );
+
+    // Confirm Stage 1 actually erased `Wrap(u32)` into `enum_repr.newtype_erasures` and that
+    // `MY_WRAP_STATIC$h1` lowered to a plain integer scalar (`42`) rather than an aggregate object!
+    {
+        let dcx = Sink::new();
+        let (mut check_table, check_reach) = read_items_table(&[&v1_bytes]);
+        let _ = crate::link::compile::run(&dcx, &mut check_table, &check_reach, &cold_opts);
+        assert_eq!(dcx.errors(), 0);
+        let static_js = &check_table["MY_WRAP_STATIC$h1"].js;
+        assert!(
+            static_js.contains("42") && !static_js.contains('{'),
+            "Wrap(u32) must be newtype-erased so MY_WRAP_STATIC$h1 lowers to scalar 42, got: {static_js}"
+        );
+    }
+
+    // Ensure `MY_WRAP_STATIC$h1` and `app_entry$h1` sit in distinct Stage 1a repr micro-shards!
+    assert_ne!(
+        mires_object::jir::hash::Hash128::of(b"MY_WRAP_STATIC$h1").lo & 63,
+        mires_object::jir::hash::Hash128::of(b"app_entry$h1").lo & 63,
+        "fixture requires MY_WRAP_STATIC and app_entry in distinct repr micro-shards"
+    );
+
+    // 2. Warm v2: edit ONLY `app_entry$h1` (`10 -> 20`). `MY_WRAP_STATIC$h1` hits BOTH Stage 1a
+    //    repr micro-shard AND Stage 1c `item_heap_facts`, staying `LinkJir::Encoded` throughout
+    //    Stage 1. Stage 1c MUST NOT specialize or insert it into `specialized_items`; Stage 2
+    //    MUST decode and specialize BOTH its `linked_interns` AND its `ConstTree::Aggregate`,
+    //    lowering cleanly and matching cold v2 bit-for-bit!
+    let v2_bytes = build_app(20);
+    // Non-vacuity proof: run Stage 1 directly against warm `caches` and assert `MY_WRAP_STATIC$h1`
+    // stayed `LinkJir::Encoded { linked_interns: None }` AND was NOT added to `specialized_items`!
+    {
+        let dcx_s1 = Sink::new();
+        let (mut s1_table, s1_reach) = read_items_table(&[&v2_bytes]);
+        let part_cache = crate::link::partition::cache::PartitionCache::new(cache_dir.clone());
+        let plan = crate::link::thin_lto::stage1::solve_stage1_with_cgu(
+            &mut s1_table,
+            crate::link::thin_lto::stage1::Stage1RunInput {
+                dcx: &dcx_s1,
+                reachable: &s1_reach,
+                opts: &warm_opts,
+                bigint_prefix: None,
+                cgu_map: &crate::link::partition::CguPartitionMap::default(),
+                cache: Some(&part_cache),
+                ram_caches: Some(&caches),
+            },
+            &NoopStage1Lowerer,
+        );
+        assert!(
+            plan.enum_repr.newtype_erasures.contains_key(&WRAP_TY),
+            "Stage 1 must erase Wrap(u32) -> u32"
+        );
+        assert!(
+            matches!(
+                s1_table["MY_WRAP_STATIC$h1"].jir,
+                crate::item::LinkJir::Encoded {
+                    linked_interns: None,
+                    ..
+                }
+            ),
+            "MY_WRAP_STATIC$h1 must stay undecoded LinkJir::Encoded {{ linked_interns: None }} after Stage 1"
+        );
+        assert!(
+            !plan.specialized_items.contains("MY_WRAP_STATIC$h1"),
+            "undecoded LinkJir::Encoded Static MUST NOT be inserted into specialized_items in Stage 1"
+        );
+    }
+    fs::write(&app_o, &v2_bytes).expect("write app v2");
+    let warm_v2 = link_with("warm_v2.js", &warm_opts, Some(&caches));
+    let cold_v2 = link_with("cold_v2.js", &cold_opts, None);
+    assert_eq!(
+        warm_v2, cold_v2,
+        "incremental Static newtype-erased rebuild must match cold v2 bit-for-bit"
+    );
+
+    // Also verify on a direct table run with warm `caches` that `MY_WRAP_STATIC$h1` lowers with
+    // zero errors and matches cold `MY_WRAP_STATIC$h1` JS!
+    {
+        let dcx_w = Sink::new();
+        let (mut w_table, w_reach) = read_items_table(&[&v2_bytes]);
+        let _ = crate::link::compile::run_thin_lto_lane(
+            &dcx_w,
+            &mut w_table,
+            &w_reach,
+            &warm_opts,
+            Some(&cache_dir),
+            &crate::link::partition::CguPartitionMap::default(),
+            Some(&caches),
+        );
+        assert_eq!(dcx_w.errors(), 0);
+        assert!(
+            w_table["MY_WRAP_STATIC$h1"].js.contains("42")
+                && !w_table["MY_WRAP_STATIC$h1"].js.contains('{'),
+            "warm MY_WRAP_STATIC$h1 must lower to scalar 42, got: {}",
+            w_table["MY_WRAP_STATIC$h1"].js
+        );
+    }
+
+    fs::remove_dir_all(&dir).expect("clean temp dir");
+}
+
+struct NoopStage1Lowerer;
+
+impl super::ThinLtoLowerer for NoopStage1Lowerer {
+    fn probe_stage1_fat_str(
+        &self,
+        _input: super::ThinLtoStrProvProbeInput<'_>,
+    ) -> Option<Vec<BTreeSet<JsName>>> {
+        None
+    }
+
+    fn analyze_stage1_fat_str(
+        &self,
+        _table: &BTreeMap<JsName, LinkItem>,
+        _live: &BTreeSet<JsName>,
+        _offered_names: &[JsName],
+        _fold_unused_panic_hook: bool,
+        _opts: &Opts,
+        _prebuilt_funcs: &mut super::PreAbiFuncMap,
+    ) -> super::ThinLtoStrProvAnalysis {
+        super::ThinLtoStrProvAnalysis {
+            fat_str: false,
+            string_provenance_observed: false,
+            witnesses: Vec::new(),
+        }
+    }
+
+    fn build_indexes(
+        &self,
+        _input: super::ThinLtoIndexInput<'_>,
+    ) -> (
+        crate::lower::js::host::ItemIndex,
+        crate::lower::js::host::DropGlueIndex,
+        crate::lower::js::unsize::VtableIndex,
+        crate::lower::js::host::VecOobAssertIndex,
+    ) {
+        unreachable!("NoopStage1Lowerer is only used for Stage 1 probes")
+    }
+
+    fn build_funcs(
+        &self,
+        _table: &BTreeMap<JsName, LinkItem>,
+        _names: &[JsName],
+        _env: &super::ThinLtoLowerEnv<'_>,
+    ) -> super::PreAbiFuncMap {
+        unreachable!("NoopStage1Lowerer is only used for Stage 1 probes")
+    }
+
+    fn screen_partition_abi(
+        &self,
+        _table: &BTreeMap<JsName, LinkItem>,
+        _funcs: &super::PreAbiFuncMap,
+        _env: &super::ThinLtoLowerEnv<'_>,
+        _candidate: &crate::plan::abi_flat::AbiPlan,
+    ) -> crate::plan::abi_flat::AbiPlan {
+        unreachable!("NoopStage1Lowerer is only used for Stage 1 probes")
+    }
+
+    fn lower_miss_batch(
+        &self,
+        _input: super::ThinLtoLowerBatchInput<'_>,
+    ) -> super::ThinLtoLowerBatchOutput {
+        unreachable!("NoopStage1Lowerer is only used for Stage 1 probes")
     }
 }

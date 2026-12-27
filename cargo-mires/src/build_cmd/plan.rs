@@ -262,6 +262,7 @@ impl CheckPlan {
             panic: self.ctx.config.panic,
             cfgs: effective,
             verbose: self.verbose,
+            parent_env: None,
         }
         .to_env_json()?;
 

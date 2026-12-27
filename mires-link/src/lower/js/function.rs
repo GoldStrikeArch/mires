@@ -1312,9 +1312,7 @@ pub(super) fn finish(
         }
         let is_size_profile =
             input.opts.profile() == Some(mires_object::opts::Profile::ReleaseSize);
-        let post_opt_mode = if passes.release_fast {
-            super::post_opt::PostOptMode::Fast
-        } else if is_size_profile {
+        let post_opt_mode = if is_size_profile {
             super::post_opt::PostOptMode::SizeFirst
         } else {
             super::post_opt::PostOptMode::SpeedFirst
@@ -1359,12 +1357,7 @@ pub(super) fn finish(
                 fn_opt::run_post_speed_cleanup_if_changed(params, body, post_opt_changed);
             }
         }
-        if passes.post_opt()
-            && phase.is_final()
-            && input.opts.is_optimized()
-            && !is_size_profile
-            && !passes.release_fast
-        {
+        if passes.post_opt() && phase.is_final() && input.opts.is_optimized() && !is_size_profile {
             crate::profile::time("post_opt.outline_switch", || {
                 super::post_opt::outline_large_switch_arms_with_spills(
                     &mut decl,

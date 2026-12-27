@@ -88,7 +88,7 @@ pub(crate) use self::repr_probe::specialize_enum_subset_once;
 pub(crate) use self::summary::GlobalDecisionFlags;
 
 /// Domain-separation tag for Stage 2 ThinLTO partition cache keys.
-pub(crate) const THIN_LTO_CACHE_TAG: &[u8] = b"mires.thin_lto.slice.v27\0";
+pub(crate) const THIN_LTO_CACHE_TAG: &[u8] = b"mires.thin_lto.slice.v28\0";
 
 /// Soft item cap per partition before oversized CGU partitions are deterministically sub-split
 /// into balanced module-aligned sub-partitions for multi-core scaling.
@@ -164,7 +164,6 @@ impl ThinLtoB1Plan {
         matches!(self, Self::WholeProgram { passes, .. } if passes.native_types)
     }
 
-    #[cfg(test)]
     #[inline]
     pub(crate) const fn may_run_fat_region(self) -> bool {
         matches!(self, Self::WholeProgram { passes, .. } if passes.may_run_fat_region())
@@ -1106,14 +1105,6 @@ fn select_stage1_b1_plan(
     b1_eligible: bool,
 ) -> ThinLtoB1Plan {
     let has_react_imports = entries.iter().any(|&(_, item)| is_react_import_item(item));
-    // `Profile::ReleaseFast` is the fast incremental `-O1` tier: stay in `PartitionOnly` for
-    // non-React programs so Stage 2 never enters speculative whole-program B1 regions and always
-    // persists clean `.part` cache entries across rebuilds. Programs importing React (`react`,
-    // `react/*`, `react-dom`, `react-dom/*`) enter bounded `WholeProgram` so `opt::react_memo`
-    // preserves full memoization parity across all release profiles.
-    if matches!(opts.profile(), Some(crate::opts::Profile::ReleaseFast)) && !has_react_imports {
-        return ThinLtoB1Plan::PartitionOnly;
-    }
     let passes = PassConfig::from_opts(opts);
     let may_run_native_types = passes.native_representations()
         && part_heap_facts.is_some_and(|facts| facts.iter().any(|f| f.has_native_type_candidate));
@@ -1281,6 +1272,26 @@ pub(super) fn solve_stage1_full_with_mode(
         runner,
     );
 
+    let b1_eligible = layout.entries_len <= max_full_strprov_items
+        && input.opts.is_optimized()
+        && !layout.has_missing_table_item
+        && !scan.flags.any_missing_summary();
+
+    // Fail closed: `StrProvState::FatDecoupled` allows `NativeString` (`{ s, cap }`) to coexist
+    // with `fat_str = true` ONLY when Stage 2 runs whole-program `FatRegion` to separate fat-str
+    // callers from primitive-str `String` items and bridge boundaries. Whenever Stage 2 cannot
+    // run `FatRegion` (e.g., `!b1_eligible` above `max_full_strprov_items`, unoptimized builds,
+    // or `MIRES_DISABLE_PASSES=bstr_opt`), promote `FatDecoupled -> FatObserved` BEFORE
+    // `solve_globals` and Stage 1c `HeapPlan` so `NativeString` is cleanly disabled instead of
+    // pairing `NativeString` with uniform `fat_str = true`.
+    let resolved_str_prov = resolved_str_prov.map(|state| {
+        if state.is_fat_decoupled() && !(b1_eligible && passes.bstr_opt()) {
+            StrProvState::FatObserved
+        } else {
+            state
+        }
+    });
+
     let mut globals = crate::profile::time("thin_lto.stage1.globals", || {
         let entries = collect_entries_from_sorted(table, &sorted_names);
         assert_eq!(
@@ -1346,10 +1357,6 @@ pub(super) fn solve_stage1_full_with_mode(
             layout.entries_len,
             "invariant: Stage 1c decoding must not alter reachable table key set"
         );
-        let b1_eligible = layout.entries_len <= max_full_strprov_items
-            && input.opts.is_optimized()
-            && !layout.has_missing_table_item
-            && !scan.flags.any_missing_summary();
         let b1_plan = select_stage1_b1_plan(
             &entries,
             &layout,
@@ -1361,6 +1368,14 @@ pub(super) fn solve_stage1_full_with_mode(
         );
         (entries, b1_plan)
     });
+    if !b1_plan.may_run_fat_region() && globals.str_prov.is_fat_decoupled() {
+        globals.str_prov = StrProvState::FatObserved;
+        globals.heap.disable_native_string();
+    }
+    debug_assert!(
+        !globals.str_prov.is_fat_decoupled() || b1_plan.may_run_fat_region(),
+        "invariant: StrProvState::FatDecoupled requires WholeProgram FatRegion in Stage 2"
+    );
 
     let finalize_input = Stage1FinalizeInput {
         table,
@@ -1879,7 +1894,7 @@ pub(crate) fn thin_lto_opts_hash(opts: &Opts) -> Hash128 {
 /// snapshot.
 pub(crate) fn thin_lto_opts_hash_with_env(opts: &Opts, env: &crate::env::LinkEnv) -> Hash128 {
     let mut hasher = Hasher128::new();
-    hasher.write(b"mires.thin_lto.opts.v7\0");
+    hasher.write(b"mires.thin_lto.opts.v8\0");
     hasher.write(&partition::opts_hash_with_env(opts, env).to_bytes());
     let ecma_tag = match opts.ecma_target() {
         EcmaTarget::Es2018 => 0u8,
@@ -1887,11 +1902,7 @@ pub(crate) fn thin_lto_opts_hash_with_env(opts: &Opts, env: &crate::env::LinkEnv
         EcmaTarget::Latest => 2u8,
     };
     hasher.write(&[ecma_tag]);
-    let opt_tuple = (
-        opts.flat_abi(),
-        opts.thin_lto(),
-        PassConfig::from_opts(opts).release_fast,
-    );
+    let opt_tuple = (opts.flat_abi(), opts.thin_lto());
     let opt_bytes = postcard::to_allocvec(&opt_tuple)
         .expect("postcard serialization of ThinLTO opts is infallible");
     hash_bytes(&mut hasher, &opt_bytes);

@@ -885,3 +885,27 @@ cfgs = ["from_meta", 'mode="ssr"']
         ]
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn collect_forwarded_test_env_skips_non_utf8_vars_without_panicking() {
+    use std::ffi::OsString;
+    use std::os::unix::ffi::OsStrExt;
+
+    let host = vec![
+        (OsString::from("VALID_KEY"), OsString::from("ok")),
+        (
+            OsString::from("BAD_VAL"),
+            OsStr::from_bytes(b"broken-\xff-val").to_os_string(),
+        ),
+        (
+            OsStr::from_bytes(b"BAD_KEY_\xfe").to_os_string(),
+            OsString::from("val"),
+        ),
+    ];
+
+    let env_map = collect_forwarded_test_env(None, host);
+    assert_eq!(env_map.get("VALID_KEY").map(String::as_str), Some("ok"));
+    assert!(!env_map.contains_key("BAD_VAL"));
+    assert_eq!(env_map.len(), 1);
+}

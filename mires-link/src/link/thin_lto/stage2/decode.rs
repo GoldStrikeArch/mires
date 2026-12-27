@@ -702,10 +702,10 @@ fn decode_vec_oob_assert_hops(
         }
         for hop in &dep_item.refs {
             if let Some(hop_item) = table.get(hop) {
-                let needs_hop = item_needs_decode(hop_item, load_origins)
-                    || (op == StandardOperation::VecInsert
-                        && matches!(hop_item.jir, LinkJir::EvictedFn { .. }));
-                if needs_hop {
+                // Only decode still-`Encoded`/needs-origins hops here; any `LinkJir::EvictedFn`
+                // hop is undone cleanly by `undo_evicted_vec_oob_helpers` right after (which
+                // clears stale `linked_interns`/`specialized_items`/`prebuilt_funcs` before decode).
+                if item_needs_decode(hop_item, load_origins) {
                     vec_oob_to_decode.insert(hop.clone());
                 }
                 if op == StandardOperation::VecInsert {

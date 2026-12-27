@@ -7,6 +7,7 @@
 
 use std::collections::BTreeMap;
 use std::env;
+use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -16,7 +17,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::error::Result;
-use crate::util::{canonicalize_clean, write_file_atomic};
+use crate::util::{canonicalize_clean, update_hasher_os_str, write_file_atomic};
 
 const META_CACHE_SCHEMA: u32 = 3;
 const META_CACHE_DIR_NAME: &str = "mires-meta-cache";
@@ -132,17 +133,39 @@ pub(crate) fn scan_src_auto_targets(src_dir: &Path) -> Option<SrcAutoTargets> {
     })
 }
 
-fn collect_metadata_env() -> BTreeMap<String, String> {
+fn collect_metadata_env() -> BTreeMap<OsString, OsString> {
+    collect_metadata_env_from(env::vars_os())
+}
+
+pub(super) fn collect_metadata_env_from<I>(vars: I) -> BTreeMap<OsString, OsString>
+where
+    I: IntoIterator<Item = (OsString, OsString)>,
+{
     let mut out = BTreeMap::new();
-    for (k, v) in env::vars() {
+    for (k, v) in vars {
         if v.is_empty() {
             continue;
         }
-        if k.starts_with("CARGO_") || k == "RUSTUP_TOOLCHAIN" || k == "RUSTC" {
+        if is_metadata_env_key(&k) {
             out.insert(k, v);
         }
     }
     out
+}
+
+fn is_metadata_env_key(key: &OsStr) -> bool {
+    if let Some(s) = key.to_str() {
+        return s.starts_with("CARGO_") || s == "RUSTUP_TOOLCHAIN" || s == "RUSTC";
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        key.as_bytes().starts_with(b"CARGO_")
+    }
+    #[cfg(not(unix))]
+    {
+        false
+    }
 }
 
 pub(crate) fn default_cargo_home_dir() -> Option<PathBuf> {
@@ -254,7 +277,7 @@ where
 pub(super) fn load_or_run_cargo_metadata_with<F>(
     req: &MetadataCacheRequest<'_>,
     cwd: Option<&Path>,
-    env_map: &BTreeMap<String, String>,
+    env_map: &BTreeMap<OsString, OsString>,
     default_cargo_home: Option<&Path>,
     now: SystemTime,
     run_fn: F,
@@ -271,7 +294,7 @@ where
         .target_dir_override
         .map(|dir| resolve_against_cwd(dir, cwd));
     let cargo_home = env_map
-        .get("CARGO_HOME")
+        .get(OsStr::new("CARGO_HOME"))
         .filter(|v| !v.is_empty())
         .map(PathBuf::from)
         .or_else(|| default_cargo_home.map(Path::to_path_buf));
@@ -390,15 +413,15 @@ fn compute_cache_key(
     flags: &[String],
     target_dir_override: Option<&Path>,
     cargo_home: Option<&Path>,
-    env_map: &BTreeMap<String, String>,
+    env_map: &BTreeMap<OsString, OsString>,
 ) -> Sha256Hex {
     let mut hasher = Sha256::new();
-    hasher.update(b"mires-cargo-meta-cache-v3\0");
-    hasher.update(manifest_canon.to_string_lossy().as_bytes());
+    hasher.update(b"mires-cargo-meta-cache-v4\0");
+    update_hasher_os_str(&mut hasher, manifest_canon.as_os_str());
     hasher.update([0u8]);
     if let Some(cwd) = cwd_canon {
         hasher.update(b"cwd=");
-        hasher.update(cwd.to_string_lossy().as_bytes());
+        update_hasher_os_str(&mut hasher, cwd.as_os_str());
     }
     hasher.update([0u8]);
     hasher.update((flags.len() as u64).to_le_bytes());
@@ -408,19 +431,20 @@ fn compute_cache_key(
     }
     if let Some(dir) = target_dir_override {
         hasher.update(b"target-override=");
-        hasher.update(canonicalize_clean(dir).to_string_lossy().as_bytes());
+        let canon = canonicalize_clean(dir);
+        update_hasher_os_str(&mut hasher, canon.as_os_str());
     }
     hasher.update([0u8]);
     if let Some(home) = cargo_home {
         hasher.update(b"cargo-home=");
-        hasher.update(home.to_string_lossy().as_bytes());
+        update_hasher_os_str(&mut hasher, home.as_os_str());
     }
     hasher.update([0u8]);
     hasher.update((env_map.len() as u64).to_le_bytes());
     for (name, val) in env_map {
-        hasher.update(name.as_bytes());
+        update_hasher_os_str(&mut hasher, name);
         hasher.update(b"=");
-        hasher.update(val.as_bytes());
+        update_hasher_os_str(&mut hasher, val);
         hasher.update([0u8]);
     }
     let digest: [u8; 32] = hasher.finalize().into();
@@ -431,16 +455,15 @@ fn collect_candidate_target_dirs(
     manifest_canon: &Path,
     target_dir_override: Option<&Path>,
     cwd: Option<&Path>,
-    env_map: &BTreeMap<String, String>,
+    env_map: &BTreeMap<OsString, OsString>,
 ) -> Vec<PathBuf> {
     if let Some(dir) = target_dir_override {
         return vec![dir.to_path_buf()];
     }
     // `CARGO_TARGET_DIR` takes precedence over `CARGO_BUILD_TARGET_DIR`.
     if let Some(dir) = env_map
-        .get("CARGO_TARGET_DIR")
-        .or_else(|| env_map.get("CARGO_BUILD_TARGET_DIR"))
-        .map(String::as_str)
+        .get(OsStr::new("CARGO_TARGET_DIR"))
+        .or_else(|| env_map.get(OsStr::new("CARGO_BUILD_TARGET_DIR")))
     {
         return vec![resolve_against_cwd(Path::new(dir), cwd)];
     }

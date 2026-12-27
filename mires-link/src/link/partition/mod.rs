@@ -103,10 +103,6 @@ pub(crate) const DEV_PARTITION_BUCKETS: u32 = 64;
 /// bit 31 clear).
 pub(crate) const DEV_ESM_PARTITION_BUCKETS: u32 = 32;
 
-/// Number of edit-stable item-name hash buckets per crate for `release-fast` ThinLTO partitions
-/// (`0..32`, bit 31 clear).
-pub(crate) const RELEASE_FAST_PARTITION_BUCKETS: u32 = 32;
-
 /// Computes a deterministic, edit-stable partition bucket in `0..num_buckets` (bit 31 clear)
 /// solely from `(crate_name, item_name)`, independent of rustc CGU numbering or total item count.
 pub(crate) fn stable_item_bucket(crate_name: &str, item_name: &str, num_buckets: u32) -> u32 {

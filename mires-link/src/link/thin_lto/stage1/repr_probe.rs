@@ -1496,11 +1496,15 @@ pub(crate) fn specialize_enum_subset_once(
     let todo: Vec<JsName> = candidates
         .iter()
         .filter(|name| {
+            // Never specialize or mark undecoded `LinkJir::Encoded` items as specialized:
+            // `LinkJir::Encoded::interns()` returns `Some(object.interns())` before decoding, so
+            // specializing it would install enum-specialized `linked_interns` while skipping
+            // `ConstTree` rewriting on its undecoded body (`Body::Static` / `Body::Function`).
             seen.insert(*name)
                 && !specialized_items.contains(*name)
                 && table
                     .get(*name)
-                    .is_some_and(|it| it.jir.interns().is_some())
+                    .is_some_and(|it| it.jir.has_body_or_header() && it.jir.interns().is_some())
         })
         .cloned()
         .collect();
@@ -1639,6 +1643,10 @@ pub(super) fn hydrate_stage1_pre_abi_hits(
             still_to_decode.push(name.clone());
             continue;
         };
+        if key.requires_origins() && cached.origins.is_none() {
+            still_to_decode.push(name.clone());
+            continue;
+        }
         if is_vec_oob_assert_semantic(cached.base_header.semantic) {
             still_to_decode.push(name.clone());
             continue;
@@ -1768,15 +1776,10 @@ pub(super) fn populate_stage1_pre_abi_cache(
         let (base_header, direct_call_boundary_tys) =
             build_cached_evicted_fn_header(fn_body, Some(interns.as_ref()));
         let jir_link_deps = crate::link::collect_jir_link_dependencies(&item.jir);
-        let may_read_spans = item
-            .jir
-            .summary()
-            .and_then(ItemSummary::thin)
-            .is_none_or(|t| t.flags.contains(ThinFlags::MAY_READ_ORIGIN_SPANS));
-        let origins = if load_origins || may_read_spans {
+        let origins = if load_origins || key.requires_origins() {
             if let Some(o) = item.jir.origins() {
                 Some(Arc::new(o.clone()))
-            } else if !load_origins {
+            } else if key.requires_origins() {
                 let Some(summary) = item.jir.summary() else {
                     continue;
                 };
@@ -1785,8 +1788,7 @@ pub(super) fn populate_stage1_pre_abi_cache(
                 };
                 match obj.origins(summary) {
                     Ok(Some(origin_table)) => Some(Arc::new(origin_table)),
-                    Ok(None) => None,
-                    Err(_) => continue,
+                    Ok(None) | Err(_) => continue,
                 }
             } else {
                 None

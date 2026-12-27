@@ -14,7 +14,7 @@ use crate::metadata::SelectedTarget;
 use crate::sysroot::ToolchainInfo;
 use crate::toolchain;
 use crate::util::{target_rustflags_env_name, TempFileGuard};
-use crate::wrapper::{self, CodegenConfig, WrapperConfig, WrapperMode};
+use crate::wrapper::{self, CodegenConfig, ParentEnvSnapshot, WrapperConfig, WrapperMode};
 
 use super::fingerprint::{
     apply_default_cargo_env, build_target_rustflags, collect_link_env_overrides, compute_build_fp,
@@ -22,7 +22,7 @@ use super::fingerprint::{
 };
 use super::leaf_replay::{
     compute_plan_key_and_path, is_leaf_fastpath_disabled, record_leaf_plan, try_replay,
-    LeafReplayIdentity, LeafReplayOutcome,
+    LeafReplayIdentity, LeafReplayOutcome, PreBuildInputSnapshot,
 };
 use super::plan::BuildPlan;
 
@@ -146,29 +146,6 @@ pub(super) fn run_cargo_rustc(
     let target_rustflags =
         build_target_rustflags(existing_rustflags.as_deref(), Some(&build_fp), &effective);
 
-    let dev_checks = !ctx.config.mode.is_release();
-    let wrapper_config_json = WrapperConfig {
-        mode: WrapperMode::Build {
-            codegen: CodegenConfig {
-                backend: toolchain.dylib_path.clone(),
-                producer: toolchain.dylib_sha256.clone(),
-                overflow_checks: dev_checks,
-                debug_assertions: dev_checks,
-                codegen_units,
-                emit_args: emit_args.to_vec(),
-                link_args: link_args.to_vec(),
-                mires_link: toolchain.mires_link_path.clone(),
-            },
-            record_file: Some(record_file.path().to_path_buf()),
-        },
-        target: toolchain.target.clone(),
-        sysroot: toolchain.sysroot_dir.clone(),
-        panic: ctx.config.panic,
-        cfgs: effective,
-        verbose: plan.verbose,
-    }
-    .to_env_json()?;
-
     let mut cmd = toolchain::cargo_command_for_channel(&toolchain.channel);
     cmd.arg("rustc");
     if toolchain.target.is_json() {
@@ -199,7 +176,6 @@ pub(super) fn run_cargo_rustc(
     cmd.env("RUSTC_WRAPPER", &wrapper_exe)
         .env(&rustflags_env, &target_rustflags)
         .env(wrapper::ENV_WRAPPER_ACTIVE, "1")
-        .env(wrapper::ENV_WRAPPER_CONFIG, &wrapper_config_json)
         .stdout(Stdio::piped())
         .stderr(Stdio::inherit());
     if let Some((ref capture_guard, _)) = leaf_capture_guards {
@@ -215,6 +191,44 @@ pub(super) fn run_cargo_rustc(
     if let Some(ref sock) = daemon_sock {
         cmd.env(crate::daemon_client::ENV_DAEMON_SOCK, sock);
     }
+
+    // Snapshot the salted parent + command environment before spawning Cargo so the wrapper can
+    // identify Cargo-injected `.cargo/config.toml` `[env]` variables without persisting plaintext
+    // outer env values.
+    let parent_env = leaf_plan_slot
+        .as_ref()
+        .map(|_| ParentEnvSnapshot::capture_for_command(&cmd));
+
+    let dev_checks = !ctx.config.mode.is_release();
+    let wrapper_config_json = WrapperConfig {
+        mode: WrapperMode::Build {
+            codegen: CodegenConfig {
+                backend: toolchain.dylib_path.clone(),
+                producer: toolchain.dylib_sha256.clone(),
+                overflow_checks: dev_checks,
+                debug_assertions: dev_checks,
+                codegen_units,
+                emit_args: emit_args.to_vec(),
+                link_args: link_args.to_vec(),
+                mires_link: toolchain.mires_link_path.clone(),
+            },
+            record_file: Some(record_file.path().to_path_buf()),
+        },
+        target: toolchain.target.clone(),
+        sysroot: toolchain.sysroot_dir.clone(),
+        panic: ctx.config.panic,
+        cfgs: effective,
+        verbose: plan.verbose,
+        parent_env,
+    }
+    .to_env_json()?;
+    cmd.env(wrapper::ENV_WRAPPER_CONFIG, &wrapper_config_json);
+
+    // Capture pre-build timestamps and input file stamps BEFORE spawning `cargo rustc` so any
+    // mid-build edit refuses recording (fail-closed TOCTOU protection).
+    let pre_build_snapshot = leaf_plan_slot.as_ref().map(|(_, plan_path)| {
+        PreBuildInputSnapshot::capture_before_cargo(&leaf_identity, plan_path)
+    });
 
     let output = cmd
         .output()
@@ -251,6 +265,7 @@ pub(super) fn run_cargo_rustc(
             leaf_plan_path,
             capture_guard.path(),
             &artifact_path,
+            pre_build_snapshot.as_ref(),
         );
         if plan.verbose && recorded {
             eprintln!(

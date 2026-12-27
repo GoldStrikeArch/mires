@@ -172,7 +172,22 @@ impl<'a, F: Borrow<Func>> PartitionFactsScanner<'a, F> {
 
     fn record_item_metadata(&mut self, name: &JsName, item: &'a LinkItem) {
         self.allocator_provider = self.allocator_provider.merge(item.allocator_provider);
-        if let Some(interns) = item.jir.interns() {
+        // Skip raw unspecialized `object.interns()` on undecoded `LinkJir::Encoded { linked_interns: None }`
+        // items: Stage 1c supplies enum-specialized `linked_interns` on decoded/evicted items or
+        // temporary object representatives (`temp_interns_items`), so skipping unspecialized backing
+        // interns prevents mixing raw and specialized `TypeTable`s into `PartitionHeapFacts`.
+        let interns_for_types = if matches!(
+            item.jir,
+            crate::item::LinkJir::Encoded {
+                linked_interns: None,
+                ..
+            }
+        ) {
+            None
+        } else {
+            item.jir.interns()
+        };
+        if let Some(interns) = interns_for_types {
             if self.seen_interns.insert(InternsKey::of(interns)) {
                 collect_partition_referenced_types(
                     interns,
@@ -1334,7 +1349,18 @@ pub(crate) fn scan_partition_heap_facts_with_cache<F: Borrow<Func> + Sync>(
 
     for &(name, item) in &present_items {
         allocator_provider = allocator_provider.merge(item.allocator_provider);
-        if let Some(interns) = item.jir.interns() {
+        let interns_for_types = if matches!(
+            item.jir,
+            crate::item::LinkJir::Encoded {
+                linked_interns: None,
+                ..
+            }
+        ) {
+            None
+        } else {
+            item.jir.interns()
+        };
+        if let Some(interns) = interns_for_types {
             if seen_interns.insert(InternsKey::of(interns)) {
                 collect_partition_referenced_types(
                     interns,

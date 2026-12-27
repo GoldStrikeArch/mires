@@ -7,39 +7,24 @@ use mires_object::jir::hash::{Hash128, Hasher128};
 
 use crate::fast_hash::LookupMap;
 use crate::item::{ItemKind, JsName, LinkItem};
-use crate::link::partition::{
-    backing_object, stable_item_bucket, CguPartitionMap, PartitionId,
-    RELEASE_FAST_PARTITION_BUCKETS,
-};
-use crate::opts::{Opts, Profile};
+use crate::link::partition::{backing_object, CguPartitionMap, PartitionId};
+use crate::opts::Opts;
 
 use super::keys::hash_str;
 use super::MAX_PARTITION_ITEMS;
 
-/// Profile-driven Stage 1 partitioning strategy.
+/// Stage 1 partitioning strategy: coalesce all CGUs of each crate into one crate-level partition
+/// (`bucket = 0`), preserving CGU buckets for standalone single-crate multi-CGU programs and
+/// sub-splitting by module prefix when a crate exceeds [`MAX_PARTITION_ITEMS`].
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum Stage1BucketStrategy {
-    /// `Profile::ReleaseFast` (`PartitionOnly`): fixed 32 edit-stable item-name hash buckets per
-    /// crate (`0..32`, bit 31 clear), completely independent of rustc CGU boundaries and total
-    /// item count so adding items never shifts existing items across buckets.
-    StableItemName { num_buckets: u32 },
-    /// `Profile::ReleaseSpeed` / `Profile::ReleaseSize` (and non-`ReleaseFast` optimized builds):
-    /// coalesce all CGUs of a crate into one crate-level partition (`bucket = 0`), sub-splitting
-    /// by module prefix only when a crate exceeds [`MAX_PARTITION_ITEMS`].
     CrateCoalesced,
 }
 
 impl Stage1BucketStrategy {
     #[inline]
-    pub(super) fn for_opts(opts: &Opts) -> Self {
-        match opts.profile() {
-            Some(Profile::ReleaseFast) => Self::StableItemName {
-                num_buckets: RELEASE_FAST_PARTITION_BUCKETS,
-            },
-            Some(Profile::ReleaseSpeed | Profile::ReleaseSize | Profile::Dev) | None => {
-                Self::CrateCoalesced
-            }
-        }
+    pub(super) fn for_opts(_opts: &Opts) -> Self {
+        Self::CrateCoalesced
     }
 }
 
@@ -47,9 +32,6 @@ impl Stage1BucketStrategy {
 #[inline]
 fn stage1_partition_key_for(item: &LinkItem, strategy: Stage1BucketStrategy) -> (&str, u32) {
     let bucket = match strategy {
-        Stage1BucketStrategy::StableItemName { num_buckets } => {
-            stable_item_bucket(&item.crate_name, item.name.as_str(), num_buckets)
-        }
         Stage1BucketStrategy::CrateCoalesced => 0,
     };
     (item.crate_name.as_str(), bucket)
@@ -319,9 +301,8 @@ pub(super) fn alloc_sub_partition_id(
 /// Prefers structured `SynthesizedItem::ExternImport { module, .. }` metadata when present,
 /// falling back to `debug_path` only when `synthesized` is `None`.
 ///
-/// Used by Stage 1 to keep `Profile::ReleaseFast` in `PartitionOnly` for non-React programs while
-/// admitting React programs to bounded `WholeProgram` B1 so `opt::react_memo` maintains full
-/// memoization parity across all release profiles.
+/// Used by Stage 1 to admit React programs to bounded `WholeProgram` B1 so `opt::react_memo`
+/// maintains full memoization parity across all release profiles.
 #[inline]
 pub(super) fn is_react_import_item(item: &LinkItem) -> bool {
     if item.kind != ItemKind::Import {
@@ -350,20 +331,9 @@ pub(super) fn partition_dense_entries_with_limit(
     entries: &[(&JsName, &LinkItem)],
     opts: &Opts,
     cgu_map: &CguPartitionMap,
-    max_full_strprov_items: usize,
+    _max_full_strprov_items: usize,
 ) -> (Vec<PartitionId>, Vec<Vec<u32>>, Vec<u32>) {
-    // Only collapse `ReleaseFast` `StableItemName` buckets into `CrateCoalesced` for React apps
-    // when the program is within `max_full_strprov_items` (otherwise `b1_eligible` is `false`
-    // and whole-program B1 cannot engage anyway).
-    let strategy = match Stage1BucketStrategy::for_opts(opts) {
-        Stage1BucketStrategy::StableItemName { .. }
-            if entries.len() <= max_full_strprov_items
-                && entries.iter().any(|&(_, item)| is_react_import_item(item)) =>
-        {
-            Stage1BucketStrategy::CrateCoalesced
-        }
-        other => other,
-    };
+    let strategy = Stage1BucketStrategy::for_opts(opts);
     let n = entries.len();
     let n_threads = crate::par::num_threads();
     let grouped_borrowed: BTreeMap<(&str, u32), Vec<u32>> = if n >= 1024 && n_threads > 1 {
@@ -472,15 +442,12 @@ pub(super) fn partition_dense_entries_with_limit(
         grouped
     };
 
-    // Under `CrateCoalesced` (`release-speed` / `release-size`), deterministically sub-split
-    // oversized crate partitions (> MAX_PARTITION_ITEMS) by module prefix (and by item name hash
-    // if any module bucket still exceeds 2x the cap) so giant crates scale cleanly across cores.
-    // Under `StableItemName` (`release-fast`), keep fixed item-name buckets independent of total
-    // item count so adding items never shifts existing items across buckets.
-    let any_oversized = matches!(strategy, Stage1BucketStrategy::CrateCoalesced)
-        && grouped
-            .values()
-            .any(|idxs| idxs.len() > MAX_PARTITION_ITEMS);
+    // Deterministically sub-split oversized crate partitions (> MAX_PARTITION_ITEMS) by module
+    // prefix (and by item name hash if any module bucket still exceeds 2x the cap) so giant
+    // crates scale cleanly across cores.
+    let any_oversized = grouped
+        .values()
+        .any(|idxs| idxs.len() > MAX_PARTITION_ITEMS);
     let final_grouped: BTreeMap<PartitionId, Vec<u32>> = if any_oversized {
         let mut split_map: BTreeMap<PartitionId, Vec<u32>> = BTreeMap::new();
         for (pid, idxs) in grouped {

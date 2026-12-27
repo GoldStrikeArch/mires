@@ -171,37 +171,6 @@ fn same_bucket_name_in_crate(
         .expect("matching bucket exists within 512 candidates")
 }
 
-fn distinct_name_in_crate(
-    crate_name: &str,
-    existing_name: &str,
-    prefix: &str,
-    opts: &Opts,
-) -> String {
-    let probe = fn_item(
-        existing_name,
-        crate_name,
-        &format!("{crate_name}::m::{existing_name}"),
-        &[],
-        b"a",
-        Some(base_thin(32)),
-    );
-    let existing_pid = stage1_partition_id_for(&probe, opts);
-    (0..64)
-        .map(|i| format!("{prefix}_{i}"))
-        .find(|cand| {
-            let other = fn_item(
-                cand,
-                crate_name,
-                &format!("{crate_name}::m::{cand}"),
-                &[],
-                b"b",
-                Some(base_thin(32)),
-            );
-            stage1_partition_id_for(&other, opts) != existing_pid
-        })
-        .expect("distinct bucket exists within 64 candidates")
-}
-
 #[test]
 fn stage1_solves_without_decoding_any_jir_body() {
     // Build a real encoded JIR-S object so items start in `LinkJir::Encoded`.
@@ -820,10 +789,10 @@ fn cross_partition_inline_imports_respects_cap_and_priority() {
 #[test]
 fn narrow_cache_key_ignores_unrelated_partitions_and_invalidates_on_relevant_edits() {
     let opts = Opts::for_profile(Profile::ReleaseFast);
-    let mod_p = "app::alpha";
-    let mod_q = "app::beta";
-    let q_name = distinct_name_in_crate("app", "p_entry", "q_entry", &opts);
-    let q_extra_name = same_bucket_name_in_crate("app", &q_name, "q_extra", &opts);
+    let mod_p = "app_p::alpha";
+    let mod_q = "app_q::beta";
+    let q_name = "q_entry".to_owned();
+    let q_extra_name = same_bucket_name_in_crate("app_q", &q_name, "q_extra", &opts);
 
     let mut p_thin = base_thin(120);
     fn_thin_mut(&mut p_thin).call_edges.push(ThinCallEdge {
@@ -834,7 +803,7 @@ fn narrow_cache_key_ignores_unrelated_partitions_and_invalidates_on_relevant_edi
     });
     let mut p_item = fn_item(
         "p_entry",
-        "app",
+        "app_p",
         &format!("{mod_p}::run"),
         &["shared_big"],
         b"p-v1",
@@ -844,7 +813,7 @@ fn narrow_cache_key_ignores_unrelated_partitions_and_invalidates_on_relevant_edi
 
     let mut q_item = fn_item(
         &q_name,
-        "app",
+        "app_q",
         &format!("{mod_q}::run"),
         &["shared_big"],
         b"q-v1",
@@ -886,7 +855,7 @@ fn narrow_cache_key_ignores_unrelated_partitions_and_invalidates_on_relevant_edi
     let mut table_edit_q = table_before.clone();
     let mut q_edited = fn_item(
         &q_name,
-        "app",
+        "app_q",
         &format!("{mod_q}::run"),
         &["shared_big", &q_extra_name],
         b"q-v2-edited",
@@ -895,7 +864,7 @@ fn narrow_cache_key_ignores_unrelated_partitions_and_invalidates_on_relevant_edi
     q_edited.linkage = Linkage::exported(q_edited.name.clone());
     let q_extra = fn_item(
         &q_extra_name,
-        "app",
+        "app_q",
         &format!("{mod_q}::extra"),
         &[],
         b"q-extra",
@@ -2033,7 +2002,7 @@ fn non_offered_item_ignores_unrelated_cgu_interns_and_origins_churn() {
     let opts = Opts::for_profile(Profile::ReleaseFast);
     let mod_alloc = "crate_x::alloc_mod";
     let mod_fn = "crate_x::fn_mod";
-    let sibling_sym = distinct_name_in_crate("crate_x", "alloc_shim", "sibling_fn", &opts);
+    let sibling_sym = "sibling_fn".to_owned();
 
     let build_cgu = |extra_intern: &str, alloc_body: AllocShimBody, unit_name: Option<&str>| {
         let mut interns = Interns::default();
@@ -2098,7 +2067,12 @@ fn non_offered_item_ignores_unrelated_cgu_interns_and_origins_churn() {
         );
         let items = encode_crate_items("crate_x", &[js_fn, js_alloc], interns);
         let mut table = BTreeMap::new();
-        for item in items {
+        for mut item in items {
+            // Keep both items backed by the same CGU `Object` while placing `alloc_shim` in a
+            // separate `CrateCoalesced` partition so we test per-partition key isolation directly.
+            if item.name.as_str() == "alloc_shim" {
+                item.crate_name = "crate_x_alloc".to_owned();
+            }
             table.insert(item.name.clone(), item);
         }
         table
@@ -4731,8 +4705,9 @@ fn stage1_fat_decoupled_relative_str_offset_caches_state_hint_and_keeps_native_s
         "<=25k optimized build must run exact analyze_stage1_fat_str directly without imprecise probe"
     );
 
-    // `ReleaseFast` with the exact same `FatDecoupled` program must ALWAYS remain in
-    // `ThinLtoB1Plan::PartitionOnly` so Stage 2 persists partition cache entries.
+    // `ReleaseFast` with the exact same `FatDecoupled` program must enter `WholeProgram` B1 with
+    // `may_run_fat_region() == true` (full `main` parity with `ReleaseSpeed`), so `NativeString`
+    // is never paired with uniform `fat_str = true`.
     let fast_opts = Opts::for_profile(Profile::ReleaseFast);
     let (mut fast_table, fast_reach) = load_lazy_table(&[&relative_offset_bytes]);
     for item in fast_table.values_mut() {
@@ -4754,9 +4729,10 @@ fn stage1_fat_decoupled_relative_str_offset_caches_state_hint_and_keeps_native_s
         &fast_runner,
     );
     assert_eq!(fast_plan.str_prov, StrProvState::FatDecoupled);
+    assert!(fast_plan.heap.native_string_enabled());
     assert!(
-        !fast_plan.b1_plan.is_whole_program(),
-        "ReleaseFast must ALWAYS stay in PartitionOnly even when FatDecoupled is active"
+        fast_plan.b1_plan.may_run_fat_region() && fast_plan.b1_plan.is_whole_program(),
+        "ReleaseFast with FatDecoupled must enter WholeProgram B1 FatRegion"
     );
 
     // Warm build on fresh lazy table: hits cached `strprov/*.state` + `repr/` + `heap/`
@@ -5988,7 +5964,7 @@ fn weak_getrandom_stub_preserves_thin_summary_and_cha_completeness() {
 }
 
 #[test]
-fn release_fast_uses_32_stable_buckets_while_release_speed_and_size_coalesce_crate_cgus() {
+fn all_release_profiles_coalesce_crate_cgus_into_bucket_zero() {
     let opts_fast = Opts::for_profile(Profile::ReleaseFast);
     let opts_speed = Opts::for_profile(Profile::ReleaseSpeed);
     let opts_size = Opts::for_profile(Profile::ReleaseSize);
@@ -6007,25 +5983,14 @@ fn release_fast_uses_32_stable_buckets_while_release_speed_and_size_coalesce_cra
         })
         .collect();
 
-    // `ReleaseFast`: fixed 32 edit-stable item-name hash buckets (bit 31 clear, < 32),
-    // invariant to adding unrelated items.
-    let mut fast_buckets = BTreeSet::new();
+    // `ReleaseFast`, `ReleaseSpeed`, and `ReleaseSize` all coalesce items of `leaf_crate` into
+    // bucket 0 (`CrateCoalesced`).
     for item in &items {
-        let pid = stage1_partition_id_for(item, &opts_fast);
-        assert_eq!(pid.crate_name, "leaf_crate");
-        assert!(pid.bucket < 32);
-        assert_eq!(pid.bucket & 0x8000_0000, 0);
-        fast_buckets.insert(pid.bucket);
-    }
-    assert!(
-        fast_buckets.len() > 8,
-        "64 items in ReleaseFast should spread across multiple of the 32 item buckets"
-    );
-
-    // `ReleaseSpeed` and `ReleaseSize`: coalesce all items of `leaf_crate` into bucket 0.
-    for item in &items {
+        let pid_fast = stage1_partition_id_for(item, &opts_fast);
         let pid_speed = stage1_partition_id_for(item, &opts_speed);
         let pid_size = stage1_partition_id_for(item, &opts_size);
+        assert_eq!(pid_fast.crate_name, "leaf_crate");
+        assert_eq!(pid_fast.bucket, 0);
         assert_eq!(pid_speed.bucket, 0);
         assert_eq!(pid_size.bucket, 0);
     }
@@ -6803,24 +6768,10 @@ fn stage1_warm_heap_probe_hydrates_undecoded_fn_ptr_target_and_filters_unimporte
         )
     };
 
-    // Pick an `untouched_helper` symbol name that hashes into the exact same `ReleaseFast`
-    // bucket as `caller_fn` so we directly exercise un-imported sibling filtering inside one
+    // Under `CrateCoalesced`, `caller_fn` and `untouched_helper_0` in `crate_mid` share the
+    // exact same partition (`bucket: 0`), exercising un-imported sibling filtering inside one
     // shared `imp_part`.
-    let caller_bucket = crate::link::partition::stable_item_bucket(
-        "crate_mid",
-        "caller_fn",
-        crate::link::partition::RELEASE_FAST_PARTITION_BUCKETS,
-    );
-    let helper_sym_name: String = (0u32..512)
-        .map(|i| format!("untouched_helper_{i}"))
-        .find(|cand| {
-            crate::link::partition::stable_item_bucket(
-                "crate_mid",
-                cand,
-                crate::link::partition::RELEASE_FAST_PARTITION_BUCKETS,
-            ) == caller_bucket
-        })
-        .expect("pigeonhole guarantees a colliding bucket in 32 slots");
+    let helper_sym_name = "untouched_helper_0".to_owned();
 
     // Crate 2 (`crate_mid`): holds TWO sibling functions in the same bucket:
     // - `caller_fn` (edited v1 -> v2) coerces `coerced_target` in `crate_target` to a `FnPtr`.
@@ -8845,8 +8796,8 @@ fn stage1_p2_3_react_import_detection_item_cap_and_single_cgu_bucket_count() {
     assert!(is_react_import_item(&fallback_react));
     assert!(!is_react_import_item(&fallback_other));
 
-    // 2. `partition_dense_entries_with_limit`: under `ReleaseFast`, do NOT collapse
-    //    `StableItemName` to `CrateCoalesced` when `entries.len() > max_full_strprov_items`.
+    // 2. `partition_dense_entries_with_limit`: under `ReleaseFast`, all items of `app` coalesce
+    //    into `CrateCoalesced` (`bucket: 0`) both within and above `max_full_strprov_items`.
     let mut table = BTreeMap::new();
     table.insert(ext_react.name.clone(), ext_react);
     for idx in 0..8 {
@@ -8864,37 +8815,21 @@ fn stage1_p2_3_react_import_detection_item_cap_and_single_cgu_bucket_count() {
     let reach: Vec<JsName> = table.keys().cloned().collect();
     let (entries, _, _) = build_reachable_index(&table, &reach);
     let rf_opts = Opts::for_profile(Profile::ReleaseFast);
-    let (coalesced_pids, _, _) = buckets::partition_dense_entries_with_limit(
-        &entries,
-        &rf_opts,
-        &CguPartitionMap::default(),
-        16,
-    );
-    let coalesced_app: Vec<&PartitionId> = coalesced_pids
-        .iter()
-        .filter(|p| p.crate_name == "app")
-        .collect();
-    assert_eq!(
-        coalesced_app.len(),
-        1,
-        "within max_full_strprov_items, React ReleaseFast collapses to CrateCoalesced"
-    );
-    assert_eq!(coalesced_app[0].bucket, 0);
-
-    let (stable_pids, _, _) = buckets::partition_dense_entries_with_limit(
-        &entries,
-        &rf_opts,
-        &CguPartitionMap::default(),
-        4,
-    );
-    let stable_app: Vec<&PartitionId> = stable_pids
-        .iter()
-        .filter(|p| p.crate_name == "app")
-        .collect();
-    assert!(
-        stable_app.len() > 1,
-        "above max_full_strprov_items, ReleaseFast must stay in StableItemName buckets: {stable_app:?}"
-    );
+    for limit in [16usize, 4usize] {
+        let (pids, _, _) = buckets::partition_dense_entries_with_limit(
+            &entries,
+            &rf_opts,
+            &CguPartitionMap::default(),
+            limit,
+        );
+        let app_pids: Vec<&PartitionId> = pids.iter().filter(|p| p.crate_name == "app").collect();
+        assert_eq!(
+            app_pids.len(),
+            1,
+            "ReleaseFast must coalesce `app` into one CrateCoalesced partition (limit={limit})"
+        );
+        assert_eq!(app_pids[0].bucket, 0);
+    }
 
     // 3. `single_object_crate`: 1 object-backed CGU + 1 fallback (`None`) item in the SAME crate
     //    must NOT split into 2 partitions; >= 2 distinct bit-31 CGU buckets are required.
@@ -8952,4 +8887,84 @@ fn stage1_p2_3_react_import_detection_item_cap_and_single_cgu_bucket_count() {
         "single CGU + None-object fallback item must NOT falsely trigger 2-CGU split: {solo_pids:?}"
     );
     assert_eq!(solo_pids[0].bucket, 0);
+}
+
+#[test]
+fn partition_only_fat_decoupled_promotes_to_fat_observed_and_disables_native_string() {
+    use mires_object::item::AllocatorProvider;
+
+    let cache_dir = temp_cache_dir("part_only_fat_decoupled");
+    let cache = PartitionCache::new(cache_dir.clone());
+    let dcx = Sink::new();
+    let cgu = CguPartitionMap::default();
+    let opts = Opts::for_profile(Profile::ReleaseFast);
+
+    let dec_bytes = make_fat_decoupled_obj("crate_dec", "rel_offset");
+
+    // 1. Bounded run (`<= MAX_FULL_STRPROV_ITEMS`): resolves `StrProvState::FatDecoupled`,
+    //    caches `strprov/*.state`, activates `WholeProgram` `FatRegion`, and preserves
+    //    `NativeString`.
+    let (mut t1, r1) = load_lazy_table(&[&dec_bytes]);
+    for item in t1.values_mut() {
+        item.allocator_provider = AllocatorProvider::Default;
+    }
+    let runner_b1 = CountingStrProvLowerer::new();
+    let plan_b1 = solve_stage1_full_with_mode(
+        &mut t1,
+        Stage1RunInput {
+            dcx: &dcx,
+            reachable: &r1,
+            opts: &opts,
+            bigint_prefix: None,
+            cgu_map: &cgu,
+            cache: Some(&cache),
+            ram_caches: None,
+        },
+        StrProvenanceMode::Auto,
+        &runner_b1,
+        MAX_FULL_STRPROV_ITEMS,
+    );
+    assert_eq!(plan_b1.str_prov, StrProvState::FatDecoupled);
+    assert!(plan_b1.b1_plan.may_run_fat_region());
+    assert!(plan_b1.heap.native_string_enabled());
+
+    // 2. Above `max_full_strprov_items` (`!b1_eligible` -> `ThinLtoB1Plan::PartitionOnly`):
+    //    even though `strprov/*.state` hits with `StrProvState::FatDecoupled`, Stage 1 MUST
+    //    fail closed by promoting `FatDecoupled -> FatObserved` BEFORE `solve_globals` and
+    //    Stage 1c `HeapPlan` so `PartitionOnly` NEVER pairs `NativeString` with uniform
+    //    `fat_str = true`.
+    let (mut t2, r2) = load_lazy_table(&[&dec_bytes]);
+    for item in t2.values_mut() {
+        item.allocator_provider = AllocatorProvider::Default;
+    }
+    let runner_po = CountingStrProvLowerer::new();
+    let plan_po = solve_stage1_full_with_mode(
+        &mut t2,
+        Stage1RunInput {
+            dcx: &dcx,
+            reachable: &r2,
+            opts: &opts,
+            bigint_prefix: None,
+            cgu_map: &cgu,
+            cache: Some(&cache),
+            ram_caches: None,
+        },
+        StrProvenanceMode::Auto,
+        &runner_po,
+        0,
+    );
+    assert_eq!(plan_po.b1_plan, ThinLtoB1Plan::PartitionOnly);
+    assert!(!plan_po.b1_plan.may_run_fat_region());
+    assert_eq!(
+        plan_po.str_prov,
+        StrProvState::FatObserved,
+        "PartitionOnly must promote FatDecoupled -> FatObserved fail-closed"
+    );
+    assert!(plan_po.fat_str());
+    assert!(
+        !plan_po.heap.native_string_enabled(),
+        "PartitionOnly with fat_str=true must disable NativeString"
+    );
+
+    std::fs::remove_dir_all(&cache_dir).expect("clean temp cache dir");
 }

@@ -65,6 +65,8 @@ pub(crate) struct HitSpliceState<O> {
     pub(crate) hit_synth_names: BTreeSet<JsName>,
     pub(crate) hit_hoist_synth_names: BTreeSet<JsName>,
     pub(crate) hit_extra_refs: Vec<JsName>,
+    /// Pre-splice S2 `LinkItem::refs` displaced by cache-hit `item_cache.refs` when misses exist.
+    pub(crate) hit_pre_splice_refs: Vec<(JsName, BTreeSet<JsName>)>,
     pub(crate) miss_indices: Vec<PartIdx>,
     pub(crate) witnesses_recorded: u64,
     pub(crate) max_spills: u32,
@@ -213,6 +215,7 @@ pub(crate) fn splice_hit_partitions<L: PartitionLane>(
         hit_synth_names: BTreeSet::new(),
         hit_hoist_synth_names: BTreeSet::new(),
         hit_extra_refs: Vec::new(),
+        hit_pre_splice_refs: Vec::new(),
         miss_indices: Vec::new(),
         witnesses_recorded: 0,
         max_spills: 0,
@@ -270,7 +273,8 @@ pub(crate) fn splice_hit_partitions<L: PartitionLane>(
         });
 
         let mut seen_non_live: HashSet<JsName> = HashSet::new();
-        let mut old_refs_to_drop: Vec<BTreeSet<JsName>> = Vec::with_capacity(sorted_hits.len());
+        let mut hit_pre_splice_refs: Vec<(JsName, BTreeSet<JsName>)> =
+            Vec::with_capacity(sorted_hits.len());
         let mut outcomes_vec: Vec<(JsName, L::ItemOutcome)> = Vec::with_capacity(sorted_hits.len());
         let mut lex_facts_vec: Vec<(JsName, ItemLexFacts)> = Vec::with_capacity(sorted_hits.len());
         let mut hit_cursor = 0usize;
@@ -303,9 +307,7 @@ pub(crate) fn splice_hit_partitions<L: PartitionLane>(
                         }
                         item.js = item_cache.js;
                         let old_refs = std::mem::replace(&mut item.refs, item_cache.refs);
-                        if !old_refs.is_empty() {
-                            old_refs_to_drop.push(old_refs);
-                        }
+                        hit_pre_splice_refs.push((item_cache.name.clone(), old_refs));
                         item.map = item_cache.map;
                         if item_cache.dts.is_some() {
                             item.dts = item_cache.dts;
@@ -329,8 +331,12 @@ pub(crate) fn splice_hit_partitions<L: PartitionLane>(
         state.outcomes = outcomes_vec.into_iter().collect();
         state.lex_facts = lex_facts_vec.into_iter().collect();
 
-        if old_refs_to_drop.len() > 256 && crate::par::num_threads() > 1 {
-            crate::par::for_each_mut(&mut old_refs_to_drop, BTreeSet::clear);
+        if state.miss_indices.is_empty() && state.hit_extra_refs.is_empty() {
+            if hit_pre_splice_refs.len() > 256 && crate::par::num_threads() > 1 {
+                crate::par::for_each_mut(&mut hit_pre_splice_refs, |(_, refs)| refs.clear());
+            }
+        } else {
+            state.hit_pre_splice_refs = hit_pre_splice_refs;
         }
     }
 

@@ -691,7 +691,7 @@ pub(super) fn fold_constants_and_switches_with_slices(
     )
 }
 
-pub(super) fn fold_constants_and_switches_with_slices_bounded(
+fn fold_constants_and_switches_with_slices_bounded(
     body: &mut Vec<Stmt>,
     uninit_locals: &HashSet<String>,
     local_names: &HashSet<String>,
