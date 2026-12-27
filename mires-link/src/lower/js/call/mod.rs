@@ -29,7 +29,7 @@ pub(super) mod native_rc;
 mod native_string;
 mod native_vec;
 mod slice_ops;
-mod str_ops;
+pub(crate) mod str_ops;
 mod typed_heap;
 
 #[cfg(test)]
@@ -371,6 +371,10 @@ impl JsCx<'_> {
         if let Some(lowered) =
             self.try_lower_standard_semantic_call(op, callee, args, track_caller, semantic)?
         {
+            return Ok(Some(lowered));
+        }
+
+        if let Some(lowered) = self.try_lower_core_slice_is_ascii(op, callee, args, track_caller)? {
             return Ok(Some(lowered));
         }
 
@@ -1593,7 +1597,9 @@ impl JsCx<'_> {
             }
         }
 
-        if operation.is_str() && self.str_repr.is_js_string() {
+        if operation.is_str()
+            && (self.str_repr.is_js_string() || *operation == StandardOperation::SliceIsAscii)
+        {
             if let Some(lowered) =
                 self.lower_str_call(op, *operation, callee, args, track_caller)?
             {

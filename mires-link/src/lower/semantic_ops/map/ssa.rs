@@ -143,7 +143,7 @@ fn emit_ssa_lookup_key(
             }
             if q_desc.kind == TypeKind::Str {
                 Some(NativeMapKey::StrRef { val: arg_val })
-            } else if q_ty == k_desc.id
+            } else if (pointee == k_desc.id || q_ty == k_desc.id || q_ty == table.peeled(k_desc.id))
                 && !k_desc.js.is_indirect
                 && (committed_rcfree.contains(&k_desc.id)
                     || committed_rcfree.contains(&table.peeled(k_desc.id)))
@@ -316,7 +316,11 @@ fn emit_ssa_owned_key(
 ) -> Option<NativeMapKey> {
     let k_desc = validated.k_desc;
     let k_kind = validated.k_kind;
-    if table.peeled(arg.ty) != k_desc.id {
+    let peeled_arg = table.peeled(arg.ty);
+    if arg.ty != k_desc.id
+        && peeled_arg != k_desc.id
+        && !(k_kind == KeyKind::RcStr && peeled_arg == table.peeled(k_desc.id))
+    {
         return None;
     }
     let preserve_orig = arg.preserve.then_some(arg.val);

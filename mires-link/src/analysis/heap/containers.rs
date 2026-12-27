@@ -1347,9 +1347,8 @@ pub(super) fn ty_effectively_needs_drop_for_heap_with_rc_plan(
                 true
             }
             Some(TypeKind::Dynamic {
-                principal: Some(def),
-                ..
-            }) => heap.is_noop_drop_dyn_principal(*def),
+                principal: Some(_), ..
+            }) => heap.is_noop_drop_dyn_ty(table, inner),
             // Auto-trait-only `dyn` (`principal: None`), custom DSTs, and opaque/foreign types
             // must fail closed.
             _ => false,
@@ -1475,11 +1474,10 @@ pub(super) fn ty_effectively_needs_drop_for_heap_with_rc_plan(
         // Check `TypeKind::Dynamic` before `has_own_drop()` because trait objects may carry
         // `DropKind::Own`; closed-world CHA proves every concrete vtable's drop is a no-op.
         if let TypeKind::Dynamic {
-            principal: Some(def),
-            ..
+            principal: Some(_), ..
         } = &desc.kind
         {
-            if !heap.is_noop_drop_dyn_principal(*def) {
+            if !heap.is_noop_drop_dyn_ty(table, cur) {
                 return true;
             }
             continue;
@@ -1549,6 +1547,8 @@ pub(super) struct VtableDropDeps {
     pub(super) req_native_vecs: Vec<TypeId>,
     pub(super) req_unobserved_native_rcs: Vec<TypeId>,
     pub(super) req_noop_dyn_principals: Vec<DefinitionId>,
+    /// Monomorphized `(dyn_ty, principal_def)` dependencies for per-signature CHA solving.
+    pub(super) req_noop_dyn_tys: Vec<(TypeId, DefinitionId)>,
 }
 
 /// Per-item `dyn Trait` drop-freeness hazard facts scanned from one reachable function or static.
@@ -1557,18 +1557,39 @@ pub(super) struct DynDropFuncFacts {
     pub(super) fail_closed_all: bool,
     pub(super) disqualified: Vec<DefinitionId>,
     pub(super) upcast_edges: Vec<(DefinitionId, DefinitionId)>,
+    /// Specific monomorphized `dyn Trait<Args>` `TypeId`s disqualified by boundary/forging hazards.
+    pub(super) disqualified_dyn_tys: Vec<TypeId>,
+    /// Observed concrete-to-`dyn` unsize edges `(dyn_ty, principal_def, concrete_ty)` from
+    /// `CastKind::PointerCoercion` and `ConstTree::Dyn`.
+    pub(super) unsize_edges: Vec<(TypeId, DefinitionId, TypeId)>,
+    /// Monomorphized `DynUpcast` edges `((from_dyn_ty, from_def), (to_dyn_ty, to_def))`.
+    pub(super) dyn_ty_upcast_edges: Vec<((TypeId, DefinitionId), (TypeId, DefinitionId))>,
+    /// Principals whose `dyn` coercions had an unresolvable target shape (fail closed for all
+    /// monomorphizations of that principal).
+    pub(super) opaque_unsize_principals: Vec<DefinitionId>,
 }
 
 impl DynDropFuncFacts {
     #[inline]
     pub(super) fn is_empty(&self) -> bool {
-        !self.fail_closed_all && self.disqualified.is_empty() && self.upcast_edges.is_empty()
+        !self.fail_closed_all
+            && self.disqualified.is_empty()
+            && self.upcast_edges.is_empty()
+            && self.disqualified_dyn_tys.is_empty()
+            && self.unsize_edges.is_empty()
+            && self.dyn_ty_upcast_edges.is_empty()
+            && self.opaque_unsize_principals.is_empty()
     }
 
     pub(super) fn merge(&mut self, other: Self) {
         self.fail_closed_all |= other.fail_closed_all;
         self.disqualified.extend(other.disqualified);
         self.upcast_edges.extend(other.upcast_edges);
+        self.disqualified_dyn_tys.extend(other.disqualified_dyn_tys);
+        self.unsize_edges.extend(other.unsize_edges);
+        self.dyn_ty_upcast_edges.extend(other.dyn_ty_upcast_edges);
+        self.opaque_unsize_principals
+            .extend(other.opaque_unsize_principals);
     }
 }
 
@@ -1576,6 +1597,7 @@ impl DynDropFuncFacts {
 /// (`JsName` in Monolithic, `u32` string-pool index in ThinLTO).
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub(super) struct DynDropVtableFact<N> {
+    pub(super) concrete: Option<TypeId>,
     pub(super) trait_ref: Option<DefinitionId>,
     pub(super) opaque: bool,
     pub(super) drop_deps: VtableDropDeps,
@@ -1612,6 +1634,7 @@ pub(super) fn extract_vtable_drop_deps(table: &TypeTable, concrete_ty: TypeId) -
                 ..
             }) => {
                 deps.req_noop_dyn_principals.push(*def);
+                deps.req_noop_dyn_tys.push((inner, *def));
                 true
             }
             _ => false,
@@ -1750,6 +1773,7 @@ pub(super) fn extract_vtable_drop_deps(table: &TypeTable, concrete_ty: TypeId) -
         } = &desc.kind
         {
             deps.req_noop_dyn_principals.push(*def);
+            deps.req_noop_dyn_tys.push((table.peeled(cur), *def));
             continue;
         }
         if desc.layout.has_own_drop() {
@@ -1809,6 +1833,8 @@ pub(super) fn extract_vtable_drop_deps(table: &TypeTable, concrete_ty: TypeId) -
     deps.req_unobserved_native_rcs.dedup();
     deps.req_noop_dyn_principals.sort_unstable();
     deps.req_noop_dyn_principals.dedup();
+    deps.req_noop_dyn_tys.sort_unstable();
+    deps.req_noop_dyn_tys.dedup();
     deps
 }
 
@@ -1819,13 +1845,15 @@ pub(super) fn scan_vtable_dyn_drop_fact(item: &LinkItem) -> DynDropVtableFact<Js
         item.jir.body().and_then(Body::as_vtable),
         item.jir.interns(),
     ) else {
-        let trait_ref = item
+        let thin_vt = item
             .jir
             .summary()
             .and_then(|s| s.thin())
-            .and_then(mires_object::jir::summary::ThinSummary::as_vtable)
-            .and_then(|v| v.trait_ref);
+            .and_then(mires_object::jir::summary::ThinSummary::as_vtable);
+        let trait_ref = thin_vt.and_then(|v| v.trait_ref);
+        let concrete = thin_vt.map(|v| v.concrete);
         return DynDropVtableFact {
+            concrete,
             trait_ref,
             opaque: true,
             drop_deps: VtableDropDeps {
@@ -1848,6 +1876,7 @@ pub(super) fn scan_vtable_dyn_drop_fact(item: &LinkItem) -> DynDropVtableFact<Js
     }
     let drop_deps = extract_vtable_drop_deps(&interns.types, vt.concrete);
     DynDropVtableFact {
+        concrete: Some(vt.concrete),
         trait_ref: vt.trait_ref,
         opaque,
         drop_deps,
@@ -1860,6 +1889,7 @@ fn collect_dyn_principals_in_types(
     interns: &Interns,
     roots: impl IntoIterator<Item = TypeId>,
     disqualified: &mut BTreeSet<DefinitionId>,
+    disqualified_dyn_tys: &mut BTreeSet<TypeId>,
 ) -> bool {
     let mut visited = BTreeSet::new();
     let mut stack: Vec<TypeId> = roots.into_iter().collect();
@@ -1881,6 +1911,7 @@ fn collect_dyn_principals_in_types(
             TypeKind::Dynamic { principal, .. } => match principal {
                 Some(def) => {
                     disqualified.insert(*def);
+                    disqualified_dyn_tys.insert(types.peeled(ty));
                 }
                 None => {
                     ok = false;
@@ -1939,12 +1970,20 @@ fn collect_dyn_principals_in_types(
     ok
 }
 
-fn direct_dyn_principal(types: &TypeTable, mut ty: TypeId) -> Option<DefinitionId> {
+fn direct_dyn_ty_and_principal(
+    types: &TypeTable,
+    mut ty: TypeId,
+) -> Option<(TypeId, DefinitionId)> {
     let mut seen = BTreeSet::new();
     while seen.insert(ty) {
         let peeled = types.peeled(ty);
         let desc = types.get(peeled)?;
-        if desc.candidate() == RepresentationCandidate::Box {
+        if matches!(
+            desc.candidate(),
+            RepresentationCandidate::Box
+                | RepresentationCandidate::Rc
+                | RepresentationCandidate::Arc
+        ) {
             if let TypeKind::Adt { args, .. } = &desc.kind {
                 ty = *args.first()?;
                 continue;
@@ -1955,11 +1994,320 @@ fn direct_dyn_principal(types: &TypeTable, mut ty: TypeId) -> Option<DefinitionI
             TypeKind::Reference { pointee, .. } | TypeKind::RawPointer { pointee, .. } => {
                 ty = *pointee;
             }
-            TypeKind::Dynamic { principal, .. } => return *principal,
-            _ => return None,
+            TypeKind::Pattern(base) => {
+                ty = *base;
+            }
+            TypeKind::Dynamic {
+                principal: Some(def),
+                ..
+            } => return Some((peeled, *def)),
+            _ => {
+                if let Some(tail) = types.unsized_tail(peeled) {
+                    ty = tail.ty;
+                    continue;
+                }
+                return None;
+            }
         }
     }
     None
+}
+
+type DynTyUpcastEdge = ((TypeId, DefinitionId), (TypeId, DefinitionId));
+
+struct DynUnsizeAcc<'a> {
+    unsize_edges: &'a mut BTreeSet<(TypeId, DefinitionId, TypeId)>,
+    dyn_ty_upcast_edges: &'a mut BTreeSet<DynTyUpcastEdge>,
+    upcast_edges: &'a mut BTreeSet<(DefinitionId, DefinitionId)>,
+    opaque_unsize_principals: &'a mut BTreeSet<DefinitionId>,
+}
+
+/// Extracts monomorphized `(dyn_ty, principal_def, concrete_ty)` edges from a
+/// `CastKind::PointerCoercion` (mirroring `collect_unsize_vtables_with` across `&`/`*`,
+/// smart pointers `Box`/`Rc`/`Arc`, `CoerceUnsized` wrappers, and unsized DST tails).
+fn collect_dyn_unsize_edges(
+    types: &TypeTable,
+    src_ty: TypeId,
+    dst_ty: TypeId,
+    acc: &mut DynUnsizeAcc<'_>,
+    depth: u32,
+) -> bool {
+    if depth >= 8 || src_ty == dst_ty {
+        return false;
+    }
+    let check_pointee = |concrete: TypeId, target: TypeId, acc: &mut DynUnsizeAcc<'_>| -> bool {
+        let dst_peeled = types.peeled(target);
+        let Some(TypeKind::Dynamic {
+            principal: Some(def),
+            ..
+        }) = types.get(dst_peeled).map(|d| &d.kind)
+        else {
+            return false;
+        };
+        let conc_peeled = types.peeled(concrete);
+        if conc_peeled == dst_peeled {
+            return true;
+        }
+        match types.get(conc_peeled).map(|d| &d.kind) {
+            Some(TypeKind::Dynamic {
+                principal: Some(from_def),
+                ..
+            }) => {
+                acc.upcast_edges.insert((*from_def, *def));
+                acc.dyn_ty_upcast_edges
+                    .insert(((conc_peeled, *from_def), (dst_peeled, *def)));
+            }
+            Some(TypeKind::Dynamic {
+                principal: None, ..
+            })
+            | None => {
+                acc.opaque_unsize_principals.insert(*def);
+            }
+            Some(_) => {
+                acc.unsize_edges.insert((dst_peeled, *def, concrete));
+            }
+        }
+        true
+    };
+
+    if let (Some(src_pt), Some(dst_pt)) = (
+        value::pointee_of(types, src_ty),
+        value::pointee_of(types, dst_ty),
+    ) {
+        let mut matched = false;
+        let (mut source, mut target) = (src_pt, dst_pt);
+        for _ in 0..16 {
+            if check_pointee(source, target, acc) {
+                matched = true;
+            }
+            let step_pair = |a_id: TypeId, b_id: TypeId| -> Option<(TypeId, TypeId)> {
+                let (a, b) = (types.get(a_id)?, types.get(b_id)?);
+                match (&a.kind, &b.kind) {
+                    (
+                        TypeKind::Adt {
+                            def: def_a,
+                            kind: AdtKind::Struct { fields: fa, .. },
+                            ..
+                        },
+                        TypeKind::Adt {
+                            def: def_b,
+                            kind: AdtKind::Struct { fields: fb, .. },
+                            ..
+                        },
+                    ) if def_a == def_b => Some((fa.last()?.ty, fb.last()?.ty)),
+                    (TypeKind::Tuple(ta), TypeKind::Tuple(tb)) if ta.len() == tb.len() => {
+                        Some((*ta.last()?, *tb.last()?))
+                    }
+                    _ => None,
+                }
+            };
+            if let Some((ns, nt)) = step_pair(source, target) {
+                source = ns;
+                target = nt;
+                continue;
+            }
+            let (ps, pt) = (types.peeled(source), types.peeled(target));
+            if let Some((ns, nt)) = step_pair(ps, pt) {
+                source = ns;
+                target = nt;
+                continue;
+            }
+            break;
+        }
+        if let (Some(st), Some(dt)) = (types.unsized_tail(src_pt), types.unsized_tail(dst_pt)) {
+            if check_pointee(st.ty, dt.ty, acc) {
+                matched = true;
+            }
+        }
+        return matched;
+    }
+
+    let s_peeled = types.peeled(src_ty);
+    let d_peeled = types.peeled(dst_ty);
+    if let (Some(s_fields), Some(d_fields)) =
+        (types.struct_fields(s_peeled), types.struct_fields(d_peeled))
+    {
+        if !s_fields.is_empty() && s_fields.len() == d_fields.len() {
+            let mut matched = false;
+            for (sf, df) in s_fields.iter().zip(d_fields.iter()) {
+                if sf.ty != df.ty && collect_dyn_unsize_edges(types, sf.ty, df.ty, acc, depth + 1) {
+                    matched = true;
+                }
+            }
+            if matched {
+                return true;
+            }
+        }
+    }
+    // Synthetic/opaque-field smart-pointer coercions (`Box<C> -> Box<dyn Tr>`, `Rc<C> -> Rc<dyn Tr>`).
+    if let (Some(sd), Some(dd)) = (types.get(s_peeled), types.get(d_peeled)) {
+        if sd.candidate() == dd.candidate()
+            && matches!(
+                sd.candidate(),
+                RepresentationCandidate::Box
+                    | RepresentationCandidate::Rc
+                    | RepresentationCandidate::Arc
+            )
+        {
+            if let (TypeKind::Adt { args: sa, .. }, TypeKind::Adt { args: da, .. }) =
+                (&sd.kind, &dd.kind)
+            {
+                if let (Some(&s0), Some(&d0)) = (sa.first(), da.first()) {
+                    if check_pointee(s0, d0, acc) {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Scans a `ConstTree` alongside its expected `TypeId` (when known) for `ConstTree::Dyn` sites,
+/// recording exact `(dyn_ty, principal_def, concrete)` edges or failing closed when the target
+/// `dyn` type cannot be resolved.
+fn scan_const_tree_dyn_facts(
+    types: &TypeTable,
+    interns: &Interns,
+    root: &ConstTree,
+    root_ty: Option<TypeId>,
+    unsize_edges: &mut BTreeSet<(TypeId, DefinitionId, TypeId)>,
+    opaque_unsize_principals: &mut BTreeSet<DefinitionId>,
+    fail_closed_all: &mut bool,
+) {
+    let mut stack: Vec<(&ConstTree, Option<TypeId>)> = vec![(root, root_ty)];
+    while let Some((node, ty_opt)) = stack.pop() {
+        match node {
+            ConstTree::Dyn {
+                data,
+                concrete,
+                vtable,
+            } => {
+                if interns.str(*vtable).is_none() {
+                    *fail_closed_all = true;
+                } else if let Some((dyn_ty, def)) =
+                    ty_opt.and_then(|t| direct_dyn_ty_and_principal(types, t))
+                {
+                    unsize_edges.insert((dyn_ty, def, *concrete));
+                } else {
+                    *fail_closed_all = true;
+                }
+                stack.push((data, Some(*concrete)));
+            }
+            ConstTree::Aggregate(fs) => {
+                let mut pushed = false;
+                if let Some(ty) = ty_opt {
+                    let peeled = types.peeled(ty);
+                    for check_ty in [ty, peeled] {
+                        let Some(desc) = types.get(check_ty) else {
+                            continue;
+                        };
+                        match &desc.kind {
+                            TypeKind::Adt {
+                                kind: AdtKind::Struct { fields, .. },
+                                ..
+                            } if fields.len() == fs.len() => {
+                                for (f_node, f_desc) in fs.iter().zip(fields) {
+                                    stack.push((f_node, Some(f_desc.ty)));
+                                }
+                                pushed = true;
+                                break;
+                            }
+                            TypeKind::Tuple(elems) if elems.len() == fs.len() => {
+                                for (f_node, &e_ty) in fs.iter().zip(elems) {
+                                    stack.push((f_node, Some(e_ty)));
+                                }
+                                pushed = true;
+                                break;
+                            }
+                            TypeKind::Array { element, .. } => {
+                                for f_node in fs {
+                                    stack.push((f_node, Some(*element)));
+                                }
+                                pushed = true;
+                                break;
+                            }
+                            TypeKind::Closure { upvars, .. }
+                            | TypeKind::CoroutineClosure { upvars, .. }
+                                if upvars.len() == fs.len() =>
+                            {
+                                for (f_node, &u_ty) in fs.iter().zip(upvars) {
+                                    stack.push((f_node, Some(u_ty)));
+                                }
+                                pushed = true;
+                                break;
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                if !pushed {
+                    for f_node in fs {
+                        stack.push((f_node, None));
+                    }
+                }
+            }
+            ConstTree::Variant { variant, fields } => {
+                let mut pushed = false;
+                if let Some(ty) = ty_opt {
+                    if let Some(TypeKind::Adt {
+                        kind: AdtKind::Enum { variants, .. },
+                        ..
+                    }) = types.get(types.peeled(ty)).map(|d| &d.kind)
+                    {
+                        if let Some(v) = variants.get(*variant) {
+                            if v.fields.len() == fields.len() {
+                                for (f_node, f_desc) in fields.iter().zip(&v.fields) {
+                                    stack.push((f_node, Some(f_desc.ty)));
+                                }
+                                pushed = true;
+                            }
+                        }
+                    }
+                }
+                if !pushed {
+                    for f_node in fields {
+                        stack.push((f_node, None));
+                    }
+                }
+            }
+            ConstTree::Slice(fs) => {
+                let elem_ty =
+                    ty_opt.and_then(|ty| match types.get(types.peeled(ty)).map(|d| &d.kind) {
+                        Some(TypeKind::Slice(e) | TypeKind::Array { element: e, .. }) => Some(*e),
+                        _ => None,
+                    });
+                for f_node in fs {
+                    stack.push((f_node, elem_ty));
+                }
+            }
+            ConstTree::ConstSlot { elements, .. } => {
+                let elem_ty = ty_opt.and_then(|ty| {
+                    let pt = value::pointee_of(types, ty)?;
+                    match types.get(types.peeled(pt)).map(|d| &d.kind) {
+                        Some(TypeKind::Slice(e) | TypeKind::Array { element: e, .. }) => Some(*e),
+                        _ => Some(pt),
+                    }
+                });
+                for f_node in elements {
+                    stack.push((f_node, elem_ty));
+                }
+            }
+            ConstTree::Reference(inner) => {
+                let pt = ty_opt.and_then(|ty| value::pointee_of(types, ty));
+                stack.push((inner, pt));
+            }
+            ConstTree::Unit
+            | ConstTree::Scalar { .. }
+            | ConstTree::Str(_)
+            | ConstTree::Address(_)
+            | ConstTree::SliceAddress { .. }
+            | ConstTree::Global { .. }
+            | ConstTree::StaticField { .. }
+            | ConstTree::StaticSlice { .. } => {}
+        }
+    }
+    let _ = opaque_unsize_principals;
 }
 
 fn same_dyn_pointee_pointer(types: &TypeTable, from: TypeId, to: TypeId) -> bool {
@@ -2064,30 +2412,60 @@ fn host_payload_cannot_forge_dyn(interns: &Interns, payload: &HostPayload) -> bo
     }
 }
 
-/// Scans one `ItemKind::Static` item for boundary `dyn Trait` exposure.
+/// Scans one `ItemKind::Static` item for boundary `dyn Trait` exposure and `ConstTree::Dyn`
+/// concrete-to-`dyn` coercions.
 pub(super) fn scan_static_dyn_drop_facts(item: &LinkItem) -> DynDropFuncFacts {
-    if !(item.linkage.is_root() || item.linkage.is_exported()) {
-        return DynDropFuncFacts::default();
-    }
+    let is_boundary = item.linkage.is_root() || item.linkage.is_exported();
     let (Some(st), Some(interns)) = (
         item.jir.body().and_then(Body::as_static),
         item.jir.interns(),
     ) else {
-        return DynDropFuncFacts {
-            fail_closed_all: true,
-            ..DynDropFuncFacts::default()
-        };
+        if is_boundary || !item.js.is_empty() {
+            return DynDropFuncFacts {
+                fail_closed_all: true,
+                ..DynDropFuncFacts::default()
+            };
+        }
+        return DynDropFuncFacts::default();
     };
     let mut disq = BTreeSet::new();
-    let ok = collect_dyn_principals_in_types(&interns.types, interns, [st.ty], &mut disq);
+    let mut disq_tys = BTreeSet::new();
+    let mut unsize_edges = BTreeSet::new();
+    let mut opaque_unsize_principals = BTreeSet::new();
+    let mut fail_closed_all = false;
+    if is_boundary
+        && !collect_dyn_principals_in_types(
+            &interns.types,
+            interns,
+            [st.ty],
+            &mut disq,
+            &mut disq_tys,
+        )
+    {
+        fail_closed_all = true;
+    }
+    scan_const_tree_dyn_facts(
+        &interns.types,
+        interns,
+        &st.init,
+        Some(st.ty),
+        &mut unsize_edges,
+        &mut opaque_unsize_principals,
+        &mut fail_closed_all,
+    );
     DynDropFuncFacts {
-        fail_closed_all: !ok,
+        fail_closed_all,
         disqualified: disq.into_iter().collect(),
         upcast_edges: Vec::new(),
+        disqualified_dyn_tys: disq_tys.into_iter().collect(),
+        unsize_edges: unsize_edges.into_iter().collect(),
+        dyn_ty_upcast_edges: Vec::new(),
+        opaque_unsize_principals: opaque_unsize_principals.into_iter().collect(),
     }
 }
 
-/// Scans one lowered JIR function for `dyn Trait` forging/boundary hazards and `DynUpcast` edges.
+/// Scans one lowered JIR function for `dyn Trait` forging/boundary hazards, concrete unsize edges,
+/// and `DynUpcast` edges.
 pub(super) fn scan_func_dyn_drop_facts(
     item: &LinkItem,
     func: &Func,
@@ -2095,7 +2473,11 @@ pub(super) fn scan_func_dyn_drop_facts(
 ) -> DynDropFuncFacts {
     let types = &interns.types;
     let mut disq = BTreeSet::new();
+    let mut disq_tys = BTreeSet::new();
     let mut upcast_edges = BTreeSet::new();
+    let mut unsize_edges = BTreeSet::new();
+    let mut dyn_ty_upcast_edges = BTreeSet::new();
+    let mut opaque_unsize_principals = BTreeSet::new();
     let mut fail_closed_all = false;
 
     if item.linkage.is_root() || item.linkage.is_exported() {
@@ -2105,7 +2487,7 @@ pub(super) fn scan_func_dyn_drop_facts(
             .iter()
             .copied()
             .chain(std::iter::once(func.sig.result));
-        if !collect_dyn_principals_in_types(types, interns, sig_tys, &mut disq) {
+        if !collect_dyn_principals_in_types(types, interns, sig_tys, &mut disq, &mut disq_tys) {
             fail_closed_all = true;
         }
     }
@@ -2119,7 +2501,13 @@ pub(super) fn scan_func_dyn_drop_facts(
                             .iter()
                             .filter_map(|v| func.ty(*v))
                             .chain(op.result.and_then(|r| func.ty(r)));
-                        if !collect_dyn_principals_in_types(types, interns, tys, &mut disq) {
+                        if !collect_dyn_principals_in_types(
+                            types,
+                            interns,
+                            tys,
+                            &mut disq,
+                            &mut disq_tys,
+                        ) {
                             fail_closed_all = true;
                         }
                     }
@@ -2136,7 +2524,13 @@ pub(super) fn scan_func_dyn_drop_facts(
                                 .iter()
                                 .filter_map(|v| func.ty(*v))
                                 .chain(op.result.and_then(|r| func.ty(r)));
-                            if !collect_dyn_principals_in_types(types, interns, tys, &mut disq) {
+                            if !collect_dyn_principals_in_types(
+                                types,
+                                interns,
+                                tys,
+                                &mut disq,
+                                &mut disq_tys,
+                            ) {
                                 fail_closed_all = true;
                             }
                         }
@@ -2147,12 +2541,32 @@ pub(super) fn scan_func_dyn_drop_facts(
                             .iter()
                             .filter_map(|v| func.ty(*v))
                             .chain(op.result.and_then(|r| func.ty(r)));
-                        if !collect_dyn_principals_in_types(types, interns, tys, &mut disq) {
+                        if !collect_dyn_principals_in_types(
+                            types,
+                            interns,
+                            tys,
+                            &mut disq,
+                            &mut disq_tys,
+                        ) {
                             fail_closed_all = true;
                         }
                     }
                 }
                 OpKind::Cast { kind, from, to, .. } => match kind {
+                    CastKind::PointerCoercion => {
+                        let mut acc = DynUnsizeAcc {
+                            unsize_edges: &mut unsize_edges,
+                            dyn_ty_upcast_edges: &mut dyn_ty_upcast_edges,
+                            upcast_edges: &mut upcast_edges,
+                            opaque_unsize_principals: &mut opaque_unsize_principals,
+                        };
+                        let matched = collect_dyn_unsize_edges(types, *from, *to, &mut acc, 0);
+                        if !matched && !same_dyn_pointee_pointer(types, *from, *to) {
+                            if let Some((_, def)) = direct_dyn_ty_and_principal(types, *to) {
+                                opaque_unsize_principals.insert(def);
+                            }
+                        }
+                    }
                     CastKind::Transmute => {
                         if !same_dyn_pointee_pointer(types, *from, *to)
                             && !collect_dyn_principals_in_types(
@@ -2160,32 +2574,45 @@ pub(super) fn scan_func_dyn_drop_facts(
                                 interns,
                                 [*from, *to],
                                 &mut disq,
+                                &mut disq_tys,
                             )
                         {
                             fail_closed_all = true;
                         }
                     }
                     CastKind::PointerWithExposedProvenance => {
-                        if !collect_dyn_principals_in_types(types, interns, [*from, *to], &mut disq)
-                        {
+                        if !collect_dyn_principals_in_types(
+                            types,
+                            interns,
+                            [*from, *to],
+                            &mut disq,
+                            &mut disq_tys,
+                        ) {
                             fail_closed_all = true;
                         }
                     }
                     CastKind::PtrToPtr => {
-                        let from_p = direct_dyn_principal(types, *from);
-                        let to_p = direct_dyn_principal(types, *to);
+                        let from_p = direct_dyn_ty_and_principal(types, *from);
+                        let to_p = direct_dyn_ty_and_principal(types, *to);
                         if (to_p.is_none() || from_p != to_p)
-                            && !collect_dyn_principals_in_types(types, interns, [*to], &mut disq)
+                            && !collect_dyn_principals_in_types(
+                                types,
+                                interns,
+                                [*to],
+                                &mut disq,
+                                &mut disq_tys,
+                            )
                         {
                             fail_closed_all = true;
                         }
                     }
                     CastKind::DynUpcast { .. } => match (
-                        direct_dyn_principal(types, *from),
-                        direct_dyn_principal(types, *to),
+                        direct_dyn_ty_and_principal(types, *from),
+                        direct_dyn_ty_and_principal(types, *to),
                     ) {
-                        (Some(f), Some(t)) => {
-                            upcast_edges.insert((f, t));
+                        (Some((ft, fd)), Some((tt, td))) => {
+                            upcast_edges.insert((fd, td));
+                            dyn_ty_upcast_edges.insert(((ft, fd), (tt, td)));
                         }
                         _ => {
                             if !collect_dyn_principals_in_types(
@@ -2193,6 +2620,7 @@ pub(super) fn scan_func_dyn_drop_facts(
                                 interns,
                                 [*from, *to],
                                 &mut disq,
+                                &mut disq_tys,
                             ) {
                                 fail_closed_all = true;
                             }
@@ -2215,38 +2643,27 @@ pub(super) fn scan_func_dyn_drop_facts(
                             .filter_map(|v| func.ty(*v))
                             .chain(op.result.and_then(|r| func.ty(r)))
                             .chain(ity.iter().copied());
-                        if !collect_dyn_principals_in_types(types, interns, tys, &mut disq) {
+                        if !collect_dyn_principals_in_types(
+                            types,
+                            interns,
+                            tys,
+                            &mut disq,
+                            &mut disq_tys,
+                        ) {
                             fail_closed_all = true;
                         }
                     }
                 }
                 OpKind::Const(tree) => {
-                    let mut stack = vec![tree];
-                    while let Some(node) = stack.pop() {
-                        match node {
-                            ConstTree::Dyn { data, vtable, .. } => {
-                                if interns.str(*vtable).is_none() {
-                                    fail_closed_all = true;
-                                }
-                                stack.push(data);
-                            }
-                            ConstTree::Aggregate(fs)
-                            | ConstTree::Variant { fields: fs, .. }
-                            | ConstTree::Slice(fs)
-                            | ConstTree::ConstSlot { elements: fs, .. } => {
-                                stack.extend(fs.iter());
-                            }
-                            ConstTree::Reference(inner) => stack.push(inner),
-                            ConstTree::Unit
-                            | ConstTree::Scalar { .. }
-                            | ConstTree::Str(_)
-                            | ConstTree::Address(_)
-                            | ConstTree::SliceAddress { .. }
-                            | ConstTree::Global { .. }
-                            | ConstTree::StaticField { .. }
-                            | ConstTree::StaticSlice { .. } => {}
-                        }
-                    }
+                    scan_const_tree_dyn_facts(
+                        types,
+                        interns,
+                        tree,
+                        op.result.and_then(|r| func.ty(r)),
+                        &mut unsize_edges,
+                        &mut opaque_unsize_principals,
+                        &mut fail_closed_all,
+                    );
                 }
                 _ => {}
             }
@@ -2257,6 +2674,10 @@ pub(super) fn scan_func_dyn_drop_facts(
         fail_closed_all,
         disqualified: disq.into_iter().collect(),
         upcast_edges: upcast_edges.into_iter().collect(),
+        disqualified_dyn_tys: disq_tys.into_iter().collect(),
+        unsize_edges: unsize_edges.into_iter().collect(),
+        dyn_ty_upcast_edges: dyn_ty_upcast_edges.into_iter().collect(),
+        opaque_unsize_principals: opaque_unsize_principals.into_iter().collect(),
     }
 }
 
@@ -2278,56 +2699,129 @@ pub(super) struct DynDropSolveEnv<'a> {
     pub(super) fat_str: bool,
 }
 
-/// Solves the greatest fixpoint of `dyn Trait` principal `DefinitionId`s whose every reachable
-/// concrete vtable has zero observable drop side effects under `env`.
+/// Solves the joint greatest fixpoint of:
+/// 1. bare `dyn Trait` principal `DefinitionId`s (`noop_drop_dyn_principals`), and
+/// 2. exact monomorphized `dyn Trait<Args> + Auto` `TypeId`s (`noop_drop_dyn_tys`)
+///    whose every reachable concrete implementor has zero observable drop side effects under `env`.
 ///
-/// Fails closed (`BTreeSet::new()`) on `has_fallback_fn`, any principal-less `dyn` hazard, any
-/// opaque vtable without a principal, or any unresolved `TraitVPtr` supertrait target of a
-/// non-noop vtable.
+/// Fails closed on `has_fallback_fn`, any principal-less `dyn` hazard, any opaque vtable without a
+/// principal, any unresolved `TraitVPtr` supertrait target of a non-noop vtable, or any
+/// unaccounted droppable vtable for a trait principal.
 pub(super) fn solve_noop_drop_dyn_principals<N: Ord>(
     env: &DynDropSolveEnv<'_>,
     func_facts: &[&DynDropFuncFacts],
     vtables: &[(N, &DynDropVtableFact<N>)],
-) -> BTreeSet<DefinitionId> {
+) -> (BTreeSet<DefinitionId>, BTreeSet<TypeId>) {
     if env.has_fallback_fn || vtables.is_empty() {
-        return BTreeSet::new();
+        return (BTreeSet::new(), BTreeSet::new());
     }
-    let mut disqualified: BTreeSet<DefinitionId> = BTreeSet::new();
+    let mut disqualified_defs: BTreeSet<DefinitionId> = BTreeSet::new();
     let mut upcast_edges: Vec<(DefinitionId, DefinitionId)> = Vec::new();
+    let mut disqualified_dyn_tys: BTreeSet<TypeId> = BTreeSet::new();
+    let mut unsize_edges: Vec<(TypeId, DefinitionId, TypeId)> = Vec::new();
+    let mut dyn_ty_upcast_edges: Vec<((TypeId, DefinitionId), (TypeId, DefinitionId))> = Vec::new();
+    let mut opaque_unsize_principals: BTreeSet<DefinitionId> = BTreeSet::new();
     for ff in func_facts {
         if ff.fail_closed_all {
-            return BTreeSet::new();
+            return (BTreeSet::new(), BTreeSet::new());
         }
-        disqualified.extend(ff.disqualified.iter().copied());
+        disqualified_defs.extend(ff.disqualified.iter().copied());
         upcast_edges.extend(ff.upcast_edges.iter().copied());
+        disqualified_dyn_tys.extend(ff.disqualified_dyn_tys.iter().copied());
+        unsize_edges.extend(ff.unsize_edges.iter().copied());
+        dyn_ty_upcast_edges.extend(ff.dyn_ty_upcast_edges.iter().copied());
+        opaque_unsize_principals.extend(ff.opaque_unsize_principals.iter().copied());
     }
 
+    let mut vtable_idx_by_name: BTreeMap<&N, usize> = BTreeMap::new();
     let mut vtable_trait_by_name: BTreeMap<&N, Option<DefinitionId>> = BTreeMap::new();
+    let mut vtable_by_key: BTreeMap<(TypeId, DefinitionId), Vec<usize>> = BTreeMap::new();
     let mut seen_principals: BTreeSet<DefinitionId> = BTreeSet::new();
-    for (name, vt) in vtables {
+    for (idx, (name, vt)) in vtables.iter().enumerate() {
+        vtable_idx_by_name.insert(name, idx);
         vtable_trait_by_name.insert(name, vt.trait_ref);
         if let Some(def) = vt.trait_ref {
             seen_principals.insert(def);
+            if let Some(conc) = vt.concrete {
+                vtable_by_key.entry((conc, def)).or_default().push(idx);
+            }
         }
         if vt.opaque {
             match vt.trait_ref {
                 Some(def) => {
-                    disqualified.insert(def);
+                    disqualified_defs.insert(def);
+                    opaque_unsize_principals.insert(def);
                 }
-                None => return BTreeSet::new(),
+                None => return (BTreeSet::new(), BTreeSet::new()),
             }
         }
     }
 
-    let mut candidates: BTreeSet<DefinitionId> = seen_principals
-        .into_iter()
-        .filter(|def| !disqualified.contains(def))
-        .collect();
-    if candidates.is_empty() {
-        return BTreeSet::new();
+    // Map each observed monomorphized `dyn_ty` to its principal and its concrete vtables, and mark
+    // every vtable accounted for by an observed `unsize_edge` (plus its transitive `TraitVPtr`
+    // supertrait vtables, which are only reachable via `CastKind::DynUpcast`).
+    let mut dyn_ty_principal: BTreeMap<TypeId, DefinitionId> = BTreeMap::new();
+    let mut dyn_ty_vtables: BTreeMap<TypeId, Vec<usize>> = BTreeMap::new();
+    let mut accounted_vtables = vec![false; vtables.len()];
+    let mut account_queue: Vec<usize> = Vec::new();
+    for &(dyn_ty, def, concrete) in &unsize_edges {
+        dyn_ty_principal.insert(dyn_ty, def);
+        match vtable_by_key.get(&(concrete, def)) {
+            Some(indices) if !indices.is_empty() => {
+                let entry = dyn_ty_vtables.entry(dyn_ty).or_default();
+                for &vi in indices {
+                    entry.push(vi);
+                    if !accounted_vtables[vi] {
+                        accounted_vtables[vi] = true;
+                        account_queue.push(vi);
+                    }
+                }
+            }
+            _ => {
+                // Concrete vtable missing from reachable vtables: fail closed for `dyn_ty`.
+                disqualified_dyn_tys.insert(dyn_ty);
+            }
+        }
+    }
+    for &((ft, fd), (tt, td)) in &dyn_ty_upcast_edges {
+        dyn_ty_principal.insert(ft, fd);
+        dyn_ty_principal.insert(tt, td);
+    }
+    while let Some(vi) = account_queue.pop() {
+        for super_name in &vtables[vi].1.super_vtables {
+            if let Some(&sup_idx) = vtable_idx_by_name.get(super_name) {
+                if !accounted_vtables[sup_idx] {
+                    accounted_vtables[sup_idx] = true;
+                    account_queue.push(sup_idx);
+                }
+            }
+        }
     }
 
-    let vtable_needs_drop = |vt: &DynDropVtableFact<N>, cands: &BTreeSet<DefinitionId>| -> bool {
+    let mut cand_defs: BTreeSet<DefinitionId> = seen_principals
+        .into_iter()
+        .filter(|def| !disqualified_defs.contains(def))
+        .collect();
+    let mut cand_tys: BTreeSet<TypeId> = dyn_ty_principal
+        .iter()
+        .filter(|&(&dyn_ty, def)| {
+            !disqualified_dyn_tys.contains(&dyn_ty) && !opaque_unsize_principals.contains(def)
+        })
+        .map(|(&dyn_ty, _)| dyn_ty)
+        .collect();
+    if cand_defs.is_empty() && cand_tys.is_empty() {
+        return (BTreeSet::new(), BTreeSet::new());
+    }
+
+    let mut dyn_tys_by_principal: BTreeMap<DefinitionId, Vec<TypeId>> = BTreeMap::new();
+    for (&dyn_ty, &def) in &dyn_ty_principal {
+        dyn_tys_by_principal.entry(def).or_default().push(dyn_ty);
+    }
+
+    let vtable_needs_drop = |vt: &DynDropVtableFact<N>,
+                             c_defs: &BTreeSet<DefinitionId>,
+                             c_tys: &BTreeSet<TypeId>|
+     -> bool {
         if vt.opaque || vt.drop_deps.always_needs_drop {
             return true;
         }
@@ -2356,9 +2850,17 @@ pub(super) fn solve_noop_drop_dyn_principals<N: Ord>(
                 return true;
             }
         }
-        for &dep_def in &vt.drop_deps.req_noop_dyn_principals {
-            if !cands.contains(&dep_def) {
-                return true;
+        if !vt.drop_deps.req_noop_dyn_tys.is_empty() {
+            for &(dep_ty, dep_def) in &vt.drop_deps.req_noop_dyn_tys {
+                if !c_tys.contains(&dep_ty) && !c_defs.contains(&dep_def) {
+                    return true;
+                }
+            }
+        } else {
+            for &dep_def in &vt.drop_deps.req_noop_dyn_principals {
+                if !c_defs.contains(&dep_def) {
+                    return true;
+                }
             }
         }
         false
@@ -2366,35 +2868,69 @@ pub(super) fn solve_noop_drop_dyn_principals<N: Ord>(
 
     loop {
         let mut changed = false;
-        for (_, vt) in vtables {
-            if vtable_needs_drop(vt, &candidates) {
+        let mut vt_needs_drop = vec![false; vtables.len()];
+        for (vi, (_, vt)) in vtables.iter().enumerate() {
+            let needs = vtable_needs_drop(vt, &cand_defs, &cand_tys);
+            vt_needs_drop[vi] = needs;
+            if needs {
                 if let Some(def) = vt.trait_ref {
-                    if candidates.remove(&def) {
+                    if cand_defs.remove(&def) {
                         changed = true;
                     }
+                    if !accounted_vtables[vi] {
+                        if let Some(tys) = dyn_tys_by_principal.get(&def) {
+                            for &t in tys {
+                                if cand_tys.remove(&t) {
+                                    changed = true;
+                                }
+                            }
+                        }
+                    }
+                } else if !accounted_vtables[vi] {
+                    return (BTreeSet::new(), BTreeSet::new());
                 }
                 for super_name in &vt.super_vtables {
                     match vtable_trait_by_name.get(super_name).copied().flatten() {
                         Some(sup_def) => {
-                            if candidates.remove(&sup_def) {
+                            if cand_defs.remove(&sup_def) {
                                 changed = true;
                             }
                         }
-                        None => return BTreeSet::new(),
+                        None => return (BTreeSet::new(), BTreeSet::new()),
                     }
                 }
             }
         }
         for &(from_def, to_def) in &upcast_edges {
-            if !candidates.contains(&from_def) && candidates.remove(&to_def) {
+            if !cand_defs.contains(&from_def) && cand_defs.remove(&to_def) {
                 changed = true;
+            }
+        }
+        if !cand_tys.is_empty() {
+            let mut drop_tys = Vec::new();
+            for &dyn_ty in &cand_tys {
+                if let Some(v_indices) = dyn_ty_vtables.get(&dyn_ty) {
+                    if v_indices.iter().any(|&vi| vt_needs_drop[vi]) {
+                        drop_tys.push(dyn_ty);
+                    }
+                }
+            }
+            for t in drop_tys {
+                if cand_tys.remove(&t) {
+                    changed = true;
+                }
+            }
+            for &((from_ty, _), (to_ty, _)) in &dyn_ty_upcast_edges {
+                if !cand_tys.contains(&from_ty) && cand_tys.remove(&to_ty) {
+                    changed = true;
+                }
             }
         }
         if !changed {
             break;
         }
     }
-    candidates
+    (cand_defs, cand_tys)
 }
 
 pub fn is_global_vec_drop_glue(item: Option<&LinkItem>) -> bool {

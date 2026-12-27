@@ -2157,6 +2157,7 @@ impl CollectionEmitter<'_, '_> {
                 _ => "entries",
             }
         };
+        let is_snapshot = self.iter.is_snapshot_for_op(self.kind, op);
         if self.adaptive_str {
             let obj_fn = if self.is_set() {
                 "keys"
@@ -2172,7 +2173,7 @@ impl CollectionEmitter<'_, '_> {
                 obj_fn,
                 vec![jsast::member(map_expr.clone(), "d")],
             );
-            if self.iter.is_snapshot() {
+            if is_snapshot {
                 let arr = jsast::cond(
                     jsast::binary(
                         BinOp::StrictEq,
@@ -2219,7 +2220,7 @@ impl CollectionEmitter<'_, '_> {
             }
             return Ok(stmts);
         }
-        if self.iter.is_snapshot() {
+        if is_snapshot {
             let arr = jsast::cond(
                 jsast::binary(
                     BinOp::StrictEq,
@@ -2705,8 +2706,8 @@ impl CollectionEmitter<'_, '_> {
     fn emit_tier2_iter_meta(&self, aux_op: HashAuxOp) -> Result<Vec<Stmt>, SemanticDecline> {
         let cx = self.cx;
         let e = receiver();
-        let rem_expr = |e: Expr| {
-            if self.iter.is_snapshot() {
+        let rem_expr = |e: Expr, family: HashIterFamily| {
+            if self.iter.is_snapshot_for(family) {
                 jsast::binary(
                     BinOp::Sub,
                     jsast::member(jsast::member(e.clone(), "a"), "length"),
@@ -2717,20 +2718,20 @@ impl CollectionEmitter<'_, '_> {
             }
         };
         match aux_op {
-            HashAuxOp::IterSizeHint(_) => {
+            HashAuxOp::IterSizeHint(family) => {
                 let (hi_ty, some_idx, some_field) = size_hint_layout(cx)?;
                 let hi_some = some_expr_for(cx, hi_ty, some_idx, some_field, jsast::id("$nl"))?;
                 Ok(vec![
-                    jsast::const_("$nl", rem_expr(e)),
+                    jsast::const_("$nl", rem_expr(e, family)),
                     jsast::ret(jsast::array(vec![jsast::id("$nl"), hi_some])),
                 ])
             }
-            HashAuxOp::IterLen(_) => {
+            HashAuxOp::IterLen(family) => {
                 check_usize_return(cx)?;
-                Ok(vec![jsast::ret(rem_expr(e))])
+                Ok(vec![jsast::ret(rem_expr(e, family))])
             }
-            HashAuxOp::IterClone(_) => {
-                if !self.iter.is_snapshot() {
+            HashAuxOp::IterClone(family) => {
+                if !self.iter.is_snapshot_for(family) {
                     return Err(SemanticDecline::WrongCarrier(SignatureSlot::Argument(0)));
                 }
                 Ok(vec![jsast::ret(jsast::object_of(vec![
@@ -2738,8 +2739,8 @@ impl CollectionEmitter<'_, '_> {
                     ("i", jsast::member(e, "i")),
                 ]))])
             }
-            HashAuxOp::IterDefault(_) => {
-                if self.iter.is_snapshot() {
+            HashAuxOp::IterDefault(family) => {
+                if self.iter.is_snapshot_for(family) {
                     Ok(vec![jsast::ret(jsast::object_of(vec![
                         ("a", jsast::array(vec![])),
                         ("i", jsast::num(0)),
@@ -2786,7 +2787,7 @@ impl CollectionEmitter<'_, '_> {
         let unboxed_values = self.values.is_unboxed();
         let is_val_only = family == HashIterFamily::MapIntoValues || preserve_key;
         let mut stmts = Vec::new();
-        if self.iter.is_snapshot() {
+        if self.iter.is_snapshot_for(family) {
             stmts.push(jsast::const_("$nma", jsast::member(e.clone(), "a")));
             stmts.push(jsast::let_("$nmi", jsast::member(e, "i")));
         } else {
@@ -2855,7 +2856,8 @@ impl CollectionEmitter<'_, '_> {
         let (none_idx, some_idx, some_field) = option_layout(cx, expected)?;
         let e = receiver();
         let mut stmts = Vec::new();
-        let direct_snapshot_key_slot = self.iter.is_snapshot()
+        let is_snapshot = self.iter.is_snapshot_for(family);
+        let direct_snapshot_key_slot = is_snapshot
             && !self.cfg.preserve_key
             && self.validated.k_kind == KeyKind::Primitive
             && !self.validated.k_outer_desc.js.is_indirect
@@ -2863,7 +2865,7 @@ impl CollectionEmitter<'_, '_> {
                 family,
                 HashIterFamily::HostKeys | HashIterFamily::MapKeys | HashIterFamily::SetIter
             );
-        let raw_item = if self.iter.is_snapshot() {
+        let raw_item = if is_snapshot {
             stmts.push(jsast::const_("$ni", jsast::member(e.clone(), "i")));
             stmts.push(jsast::const_("$na", jsast::member(e.clone(), "a")));
             stmts.push(jsast::if_(
@@ -3006,7 +3008,7 @@ impl CollectionEmitter<'_, '_> {
                 // When `iter == JsMapIterMode::Live`, `$ne` is a fresh unshared `[key, val]` pair
                 // from `Map.prototype.entries().next()`. If `K::Class` is `str` (direct JS string)
                 // and `V` is indirect, `$ne` is already `[&str, &V]` / `[&str, &mut V]`.
-                if is_host_str_key && v_desc.js.is_indirect && !iter.is_snapshot() {
+                if is_host_str_key && v_desc.js.is_indirect && !iter.is_snapshot_for(family) {
                     raw_item
                 } else {
                     let k_raw = jsast::index(raw_item.clone(), jsast::num(0));
@@ -4009,7 +4011,7 @@ impl<'a, 'b> NestedStrEmitter<'a, 'b> {
         let (recv, recv_is_ident) = receiver_access(self.cx)?;
         let mut stmts = Vec::new();
         let m = bind_receiver(recv, recv_is_ident, &mut stmts);
-        if self.iter.is_snapshot() {
+        if self.iter.is_snapshot_for_op(self.kind, op) {
             stmts.push(jsast::const_("$a", jsast::array(vec![])));
             let inner_loop = if self.is_set() {
                 for_each_js_iter(
@@ -4262,9 +4264,9 @@ impl<'a, 'b> NestedStrEmitter<'a, 'b> {
                 Ok(stmts)
             }
             HashAuxOp::VacantDrop => Ok(vec![jsast::ret_void()]),
-            HashAuxOp::IterSizeHint(_) => {
+            HashAuxOp::IterSizeHint(family) => {
                 let (hi_ty, some_idx, some_field) = size_hint_layout(cx)?;
-                let rem = if self.iter.is_snapshot() {
+                let rem = if self.iter.is_snapshot_for(family) {
                     jsast::binary(
                         BinOp::Sub,
                         jsast::member(jsast::member(e.clone(), "a"), "length"),
@@ -4279,9 +4281,9 @@ impl<'a, 'b> NestedStrEmitter<'a, 'b> {
                     jsast::ret(jsast::array(vec![jsast::id("$nl"), hi_some])),
                 ])
             }
-            HashAuxOp::IterLen(_) => {
+            HashAuxOp::IterLen(family) => {
                 check_usize_return(cx)?;
-                let rem = if self.iter.is_snapshot() {
+                let rem = if self.iter.is_snapshot_for(family) {
                     jsast::binary(
                         BinOp::Sub,
                         jsast::member(jsast::member(e.clone(), "a"), "length"),
@@ -4292,8 +4294,8 @@ impl<'a, 'b> NestedStrEmitter<'a, 'b> {
                 };
                 Ok(vec![jsast::ret(rem)])
             }
-            HashAuxOp::IterClone(_) => {
-                if !self.iter.is_snapshot() {
+            HashAuxOp::IterClone(family) => {
+                if !self.iter.is_snapshot_for(family) {
                     return Err(SemanticDecline::WrongCarrier(SignatureSlot::Argument(0)));
                 }
                 Ok(vec![jsast::ret(jsast::object_of(vec![
@@ -4301,8 +4303,8 @@ impl<'a, 'b> NestedStrEmitter<'a, 'b> {
                     ("i", jsast::member(e, "i")),
                 ]))])
             }
-            HashAuxOp::IterDefault(_) => {
-                if self.iter.is_snapshot() {
+            HashAuxOp::IterDefault(family) => {
+                if self.iter.is_snapshot_for(family) {
                     Ok(vec![jsast::ret(jsast::object_of(vec![
                         ("a", jsast::array(vec![])),
                         ("i", jsast::num(0)),
@@ -4348,8 +4350,9 @@ impl<'a, 'b> NestedStrEmitter<'a, 'b> {
         let preserve_key = self.cfg.preserve_key;
         let unboxed_values = self.values.is_unboxed();
         let val_only_snap = family == HashIterFamily::MapIntoValues || preserve_key;
+        let is_snapshot = self.iter.is_snapshot_for(family);
         let mut stmts = Vec::new();
-        if self.iter.is_snapshot() {
+        if is_snapshot {
             stmts.push(jsast::const_("$nma", jsast::member(e.clone(), "a")));
             stmts.push(jsast::let_("$nmi", jsast::member(e, "i")));
         } else {
@@ -4401,7 +4404,7 @@ impl<'a, 'b> NestedStrEmitter<'a, 'b> {
             stmts.push(jsast::let_("$nmi", jsast::num(0)));
         }
         let make_loop = || {
-            let raw = if !self.iter.is_snapshot() || val_only_snap {
+            let raw = if !is_snapshot || val_only_snap {
                 jsast::id("$nmr")
             } else {
                 jsast::index(jsast::id("$nmr"), jsast::num(2))
@@ -4498,7 +4501,7 @@ impl<'a, 'b> NestedStrEmitter<'a, 'b> {
         let (none_idx, some_idx, some_field) = option_layout(cx, expected)?;
         let e = receiver();
         let mut stmts = Vec::new();
-        let (k0_expr, k1_expr, v_entry_expr) = if self.iter.is_snapshot() {
+        let (k0_expr, k1_expr, v_entry_expr) = if self.iter.is_snapshot_for(family) {
             stmts.push(jsast::const_("$ni", jsast::member(e.clone(), "i")));
             stmts.push(jsast::const_("$na", jsast::member(e.clone(), "a")));
             stmts.push(jsast::if_(

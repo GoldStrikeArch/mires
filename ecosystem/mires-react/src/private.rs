@@ -345,6 +345,26 @@ pub fn props_assign_obj(target: &mires::JsObject, source: mires::JsObject) {
     let _ = js_object_assign(target.as_value(), source.as_value());
 }
 
+/// By-value variant of [`props_assign_obj`] used by generated `#[component]` spread builders so
+/// callers never allocate a temporary `&JsObject` stack reference before `Object.assign`.
+#[inline(always)]
+pub fn props_assign_obj_val(target: mires::JsObject, source: mires::JsObject) {
+    let _ = js_object_assign(target.as_value(), source.as_value());
+}
+
+/// Assigns a pre-erased prop value onto a [`RestProps`] bag by value without borrowing `&self`.
+#[inline(always)]
+pub fn props_set_rest(props: RestProps, name: &str, value: mires::JsValue) {
+    #[cfg(mires)]
+    {
+        mires::js_prop_set(props.as_value(), name, value);
+    }
+    #[cfg(not(mires))]
+    {
+        let _ = (props, name, value);
+    }
+}
+
 /// Autoref probe for single-spread elements (`<div {...rest} />`), passing known non-null
 /// object bags (`RestProps`, `&RestProps`, `JsObject`, `&JsObject`) directly to `react/jsx-runtime`
 /// (`jsx` copies own properties into the element's fresh `props` object) without allocating an

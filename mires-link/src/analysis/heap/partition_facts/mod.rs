@@ -119,7 +119,39 @@ impl Hash for HashFieldSlotKey {
             FieldSlotKey::PtrStr => state.write_u8(6),
             FieldSlotKey::PtrSlice => state.write_u8(7),
             FieldSlotKey::PtrDyn => state.write_u8(8),
-            FieldSlotKey::PtrOther => state.write_u8(9),
+            FieldSlotKey::PtrAdt(d) => {
+                state.write_u8(9);
+                d.hash(state);
+            }
+            FieldSlotKey::PtrInt(w, signed) => {
+                state.write_u8(if signed { 15 } else { 14 });
+                state.write_u32(encode_int_width(w));
+            }
+            FieldSlotKey::PtrFloat(w) => {
+                state.write_u8(16);
+                state.write_u32(encode_float_width(w));
+            }
+            FieldSlotKey::PtrBool => state.write_u8(17),
+            FieldSlotKey::PtrChar => state.write_u8(18),
+            FieldSlotKey::PtrFn => state.write_u8(19),
+            FieldSlotKey::PtrTuple(n) => {
+                state.write_u8(20);
+                state.write_usize(n);
+            }
+            FieldSlotKey::PtrArray(len) => {
+                state.write_u8(21);
+                state.write_u64(len);
+            }
+            FieldSlotKey::PtrPtr => state.write_u8(22),
+            FieldSlotKey::PtrClosure(d) => {
+                state.write_u8(23);
+                d.hash(state);
+            }
+            FieldSlotKey::PtrForeign(d) => {
+                state.write_u8(24);
+                d.hash(state);
+            }
+            FieldSlotKey::PtrOpaque => state.write_u8(25),
             FieldSlotKey::FnPtr => state.write_u8(10),
             FieldSlotKey::Tuple(n) => {
                 state.write_u8(11);
@@ -144,7 +176,7 @@ fn try_map_vec<T, U>(src: Vec<T>, mut f: impl FnMut(T) -> Option<U>) -> Option<V
 }
 
 /// Wire schema version embedded in [`PartitionHeapFacts::to_wire_bytes`].
-pub const PARTITION_HEAP_FACTS_SCHEMA: u32 = 20;
+pub const PARTITION_HEAP_FACTS_SCHEMA: u32 = 21;
 
 // Bitflags packed into `ItemHeapFact::flags`.
 const FLAG_IS_ROOT: u64 = 1 << 0;
@@ -331,6 +363,8 @@ struct CompactBoxScanAcc {
     ref_to_raw_slot_ptrs: Vec<FieldSlotKey>,
     needs_weakmap_box: Vec<DefinitionId>,
     raw_field_projected: CompactBoxedSet,
+    adt_inline_embeds_known: Vec<(DefinitionId, Vec<DefinitionId>)>,
+    adt_inline_embeds_opaque: Vec<DefinitionId>,
 }
 
 impl CompactBoxScanAcc {
@@ -394,6 +428,13 @@ impl CompactBoxScanAcc {
             ref_to_raw_slot_ptrs: acc.ref_to_raw_slot_ptrs.iter().copied().collect(),
             needs_weakmap_box: acc.needs_weakmap_box.iter().copied().collect(),
             raw_field_projected: CompactBoxedSet::from_boxed_set(&acc.raw_field_projected),
+            adt_inline_embeds_known: acc
+                .adt_inline_embeds
+                .known
+                .iter()
+                .map(|(&d, s)| (d, s.iter().copied().collect()))
+                .collect(),
+            adt_inline_embeds_opaque: acc.adt_inline_embeds.opaque.iter().copied().collect(),
         }
     }
 
@@ -443,6 +484,14 @@ impl CompactBoxScanAcc {
             ref_to_raw_slot_ptrs: self.ref_to_raw_slot_ptrs.iter().copied().collect(),
             needs_weakmap_box: self.needs_weakmap_box.iter().copied().collect(),
             raw_field_projected: self.raw_field_projected.to_boxed_set(),
+            adt_inline_embeds: super::boxes::AdtInlineEmbeds {
+                known: self
+                    .adt_inline_embeds_known
+                    .iter()
+                    .map(|(d, s)| (*d, s.iter().copied().collect()))
+                    .collect(),
+                opaque: self.adt_inline_embeds_opaque.iter().copied().collect(),
+            },
         }
     }
 }
@@ -779,6 +828,9 @@ pub struct PartitionHeapFacts {
     /// Trait-object principal `DefinitionId`s referenced anywhere in this partition's `TypeTable`s
     /// (for narrow Stage 2 cache hashing of `HeapPlanExt::noop_drop_dyn_principals`).
     pub referenced_dyn_principals: Vec<DefinitionId>,
+    /// Monomorphized `TypeKind::Dynamic` `TypeId`s referenced anywhere in this partition's
+    /// `TypeTable`s (for narrow Stage 2 cache hashing of `HeapPlanExt::noop_drop_dyn_tys`).
+    pub referenced_dyn_tys: Vec<TypeId>,
     /// Per-item closed-world `dyn Trait` drop-freeness hazard facts for JIR functions and statics.
     dyn_drop_funcs: BTreeMap<u32, DynDropFuncFacts>,
     /// Per-item closed-world `dyn Trait` vtable drop dependencies and supertrait vtable names

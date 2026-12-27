@@ -2468,7 +2468,7 @@ impl JsCx<'_> {
         reason = "iterative value/cell equivalence-class audit for local EncodeUtf16 interception"
     )]
     fn encode_utf16_is_local_intercepted(&self, seed: ValueId) -> bool {
-        use mires_jir_ssa::repr::{CellId, OpKind, Proj, RBlockId, RTerm, Root};
+        use mires_jir_ssa::repr::{CellId, OpKind, RBlockId, RTerm, Root};
         use mires_object::jir::semantic::{CallSemantic, CastKind, DropGlue};
         use std::collections::BTreeSet;
 
@@ -2571,15 +2571,51 @@ impl JsCx<'_> {
                             } => val_queue.push(*src),
                             OpKind::CellLoad(c) => cell_queue.push(*c),
                             OpKind::BorrowView { root, path, .. } => match root {
-                                Root::Cell(c) if path.is_empty() => cell_queue.push(*c),
+                                Root::Cell(c)
+                                    if path.is_empty()
+                                        || crate::analysis::utf16_str::is_safe_encode_utf16_borrow_path(
+                                            self.table,
+                                            self.interns,
+                                            self.func.cells[*c].ty,
+                                            path,
+                                        ) =>
+                                {
+                                    cell_queue.push(*c);
+                                }
                                 Root::Value(src)
                                     if path.is_empty()
-                                        || matches!(path.as_slice(), [Proj::Deref]) =>
+                                        || crate::analysis::utf16_str::is_safe_encode_utf16_borrow_path(
+                                            self.table,
+                                            self.interns,
+                                            self.func.values[*src].ty,
+                                            path,
+                                        ) =>
                                 {
                                     val_queue.push(*src);
                                 }
                                 _ => return false,
                             },
+                            OpKind::Field {
+                                base,
+                                variant,
+                                field,
+                            } if matches!(
+                                crate::analysis::utf16_str::classify_encode_utf16_wrapper_field(
+                                    self.table,
+                                    self.interns,
+                                    self.func.values[*base].ty,
+                                    *variant,
+                                    *field,
+                                ),
+                                Some(
+                                    crate::analysis::utf16_str::EncodeUtf16WrapperFieldKind::TransparentInner(
+                                        _
+                                    )
+                                )
+                            ) =>
+                            {
+                                val_queue.push(*base);
+                            }
                             OpKind::Call {
                                 callee,
                                 args,
@@ -2591,18 +2627,34 @@ impl JsCx<'_> {
                             OpKind::Aggregate {
                                 ty,
                                 variant,
+                                active_field,
                                 fields,
-                                ..
-                            } if crate::analysis::utf16_str::match_func_str_encode_utf16_aggregate(
-                                self.func,
-                                self.interns,
-                                *ty,
-                                *variant,
-                                fields,
-                            )
-                            .is_some() =>
-                            {
-                                saw_producer = true;
+                            } => {
+                                if let Some(inner_v) =
+                                    crate::analysis::utf16_str::match_encode_utf16_wrapper_aggregate(
+                                        self.func,
+                                        self.table,
+                                        self.interns,
+                                        *ty,
+                                        *variant,
+                                        *active_field,
+                                        fields,
+                                    )
+                                {
+                                    val_queue.push(inner_v);
+                                } else if crate::analysis::utf16_str::match_func_str_encode_utf16_aggregate(
+                                    self.func,
+                                    self.interns,
+                                    *ty,
+                                    *variant,
+                                    fields,
+                                )
+                                .is_some()
+                                {
+                                    saw_producer = true;
+                                } else {
+                                    return false;
+                                }
                             }
                             _ => return false,
                         }
@@ -2652,10 +2704,77 @@ impl JsCx<'_> {
                             path,
                             ..
                         } if *rv == v
-                            && (path.is_empty() || matches!(path.as_slice(), [Proj::Deref])) =>
+                            && (path.is_empty()
+                                || crate::analysis::utf16_str::is_safe_encode_utf16_borrow_path(
+                                    self.table,
+                                    self.interns,
+                                    self.func.values[*rv].ty,
+                                    path,
+                                )) =>
+                        {
+                            if let Some(res) = op.result {
+                                let res_is_enc = self
+                                    .ty_of(res)
+                                    .ok()
+                                    .and_then(|t| self.peel_ref_pointee(t).ok())
+                                    .is_some_and(|pt| {
+                                        crate::analysis::utf16_str::is_encode_utf16_struct_ty(
+                                            self.table,
+                                            self.interns,
+                                            pt,
+                                        )
+                                    });
+                                if res_is_enc {
+                                    val_queue.push(res);
+                                }
+                            }
+                        }
+                        OpKind::Aggregate {
+                            ty,
+                            variant,
+                            active_field,
+                            fields,
+                        } if crate::analysis::utf16_str::match_encode_utf16_wrapper_aggregate(
+                            self.func,
+                            self.table,
+                            self.interns,
+                            *ty,
+                            *variant,
+                            *active_field,
+                            fields,
+                        ) == Some(v) =>
                         {
                             if let Some(res) = op.result {
                                 val_queue.push(res);
+                            }
+                        }
+                        OpKind::Field {
+                            base,
+                            variant,
+                            field,
+                        } if *base == v => {
+                            match crate::analysis::utf16_str::classify_encode_utf16_wrapper_field(
+                                self.table,
+                                self.interns,
+                                self.func.values[*base].ty,
+                                *variant,
+                                *field,
+                            ) {
+                                Some(
+                                    crate::analysis::utf16_str::EncodeUtf16WrapperFieldKind::TransparentInner(
+                                        _,
+                                    ),
+                                ) => {
+                                    if let Some(res) = op.result {
+                                        val_queue.push(res);
+                                    }
+                                }
+                                Some(
+                                    crate::analysis::utf16_str::EncodeUtf16WrapperFieldKind::SiblingZst(
+                                        _,
+                                    ),
+                                ) => {}
+                                None => return false,
                             }
                         }
                         OpKind::Drop {
@@ -2740,9 +2859,29 @@ impl JsCx<'_> {
                             root: Root::Cell(_),
                             path,
                             ..
-                        } if path.is_empty() => {
+                        } if path.is_empty()
+                            || crate::analysis::utf16_str::is_safe_encode_utf16_borrow_path(
+                                self.table,
+                                self.interns,
+                                self.func.cells[c].ty,
+                                path,
+                            ) =>
+                        {
                             if let Some(res) = op.result {
-                                val_queue.push(res);
+                                let res_is_enc = self
+                                    .ty_of(res)
+                                    .ok()
+                                    .and_then(|t| self.peel_ref_pointee(t).ok())
+                                    .is_some_and(|pt| {
+                                        crate::analysis::utf16_str::is_encode_utf16_struct_ty(
+                                            self.table,
+                                            self.interns,
+                                            pt,
+                                        )
+                                    });
+                                if res_is_enc {
+                                    val_queue.push(res);
+                                }
                             }
                         }
                         OpKind::Drop {
@@ -6340,6 +6479,496 @@ mod tests {
         assert!(
             node.status.success(),
             "node failed:\nstderr: {}\njs_dyn:\n{js_dyn}",
+            String::from_utf8_lossy(&node.stderr)
+        );
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "lowers Map<EncodeUtf16, ZstClosure> in HostUtf16 and Bytes modes and runs in Node"
+    )]
+    fn map_encode_utf16_transparent_wrapper_lowers_and_runs_in_node() {
+        use crate::opts::{OptimizerConfig, Opts, Profile};
+        use mires_jir_ssa::repr::{FuncBuilder, OpKind, Proj, RCallee, RTerm, Root};
+        use mires_jsast::jsast;
+        use mires_object::index_vec::IndexVec;
+        use mires_object::jir::interns::Interns;
+        use mires_object::jir::origin::{CallerLocation, OriginId};
+        use mires_object::jir::semantic::{
+            AbiSignature, Body, BodySemantic, CallSemantic, ConstTree, DefinitionId, FnBody,
+            ItemId, Signature, StandardOperation,
+        };
+        use mires_object::jir::types::{
+            AdtKind, EnumBoundaryKind, EnumMeta, EnumTagLayout, FieldDescriptor, FieldIdx,
+            FieldKey, IntFacts, IntWidth, JsFacts, JsShape, LayoutFacts, NominalAbi,
+            PinnedBoundary, PointerForm, StructMeta, TransparentField, TypeDescriptor, TypeId,
+            TypeKind, VariantDescriptor,
+        };
+
+        const RUNTIME: &str = include_str!("../../../../../runtime/shim.js");
+
+        let mut interns = Interns::new();
+        let sym_enc = interns.intern_str("EncodeUtf16");
+        let sym_map = interns.intern_str("Map");
+        let sym_chars = interns.intern_str("chars");
+        let sym_extra = interns.intern_str("extra");
+        let sym_iter = interns.intern_str("iter");
+        let sym_f = interns.intern_str("f");
+        let sym_s = interns.intern_str("s");
+        let sym_start = interns.intern_str("start");
+        let sym_end = interns.intern_str("end");
+        let sym_none = interns.intern_str("None");
+        let sym_some = interns.intern_str("Some");
+        let sym_f0 = interns.intern_str("_0");
+        let sym_str_enc = interns.intern_str("core$str$encode_utf16");
+        let sym_enc_next = interns.intern_str("core$str$EncodeUtf16$next");
+
+        let mk_td = |id: TypeId, kind: TypeKind, indirect: bool, zst: bool| TypeDescriptor {
+            id,
+            name: None,
+            kind,
+            layout: if zst {
+                LayoutFacts::sized(0, std::num::NonZeroU64::new(1).unwrap())
+            } else {
+                LayoutFacts::sized(8, std::num::NonZeroU64::new(8).unwrap())
+            },
+            js: JsFacts {
+                is_indirect: indirect,
+                ..JsFacts::plain(id)
+            },
+        };
+
+        let t_str = TypeId(1);
+        let t_ref_str = TypeId(2);
+        let t_u16 = TypeId(3);
+        let t_usize = TypeId(4);
+        let t_chars = TypeId(5);
+        let t_enc = TypeId(6);
+        let t_zst = TypeId(7);
+        let t_map = TypeId(8);
+        let t_mut_map = TypeId(9);
+        let t_mut_enc = TypeId(10);
+        let t_opt_u16 = TypeId(11);
+
+        interns.intern_type(mk_td(t_str, TypeKind::Str, true, false));
+        let mut d_ref_str = mk_td(
+            t_ref_str,
+            TypeKind::Reference {
+                pointee: t_str,
+                mutable: false,
+            },
+            false,
+            false,
+        );
+        d_ref_str.js.shape = JsShape::Pointer(PointerForm::Str);
+        interns.intern_type(d_ref_str);
+        let mut d_u16 = mk_td(
+            t_u16,
+            TypeKind::Integer {
+                signed: false,
+                width: IntWidth::W16,
+            },
+            false,
+            false,
+        );
+        d_u16.js.shape = JsShape::Int(IntFacts {
+            signed: false,
+            width: IntWidth::W16,
+        });
+        interns.intern_type(d_u16);
+        let mut d_usize = mk_td(
+            t_usize,
+            TypeKind::Integer {
+                signed: false,
+                width: IntWidth::W32,
+            },
+            false,
+            false,
+        );
+        d_usize.js.shape = JsShape::Int(IntFacts {
+            signed: false,
+            width: IntWidth::W32,
+        });
+        interns.intern_type(d_usize);
+
+        interns.intern_type(mk_td(
+            t_chars,
+            TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 10,
+                },
+                args: Vec::new(),
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: sym_chars,
+                    fields: IndexVec::from(vec![
+                        FieldDescriptor {
+                            key: FieldKey::Name(sym_s),
+                            ty: t_ref_str,
+                            offset: 0,
+                        },
+                        FieldDescriptor {
+                            key: FieldKey::Name(sym_start),
+                            ty: t_usize,
+                            offset: 8,
+                        },
+                        FieldDescriptor {
+                            key: FieldKey::Name(sym_end),
+                            ty: t_usize,
+                            offset: 12,
+                        },
+                    ]),
+                    meta: StructMeta::default(),
+                },
+            },
+            true,
+            false,
+        ));
+        interns.intern_type(mk_td(
+            t_enc,
+            TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 11,
+                },
+                args: Vec::new(),
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: sym_enc,
+                    fields: IndexVec::from(vec![
+                        FieldDescriptor {
+                            key: FieldKey::Name(sym_chars),
+                            ty: t_chars,
+                            offset: 0,
+                        },
+                        FieldDescriptor {
+                            key: FieldKey::Name(sym_extra),
+                            ty: t_u16,
+                            offset: 16,
+                        },
+                    ]),
+                    meta: StructMeta::default(),
+                },
+            },
+            true,
+            false,
+        ));
+        interns.intern_type(mk_td(t_zst, TypeKind::Tuple(Vec::new()), false, true));
+        let mut d_map = mk_td(
+            t_map,
+            TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 12,
+                },
+                args: vec![t_enc, t_zst],
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: sym_map,
+                    fields: IndexVec::from(vec![
+                        FieldDescriptor {
+                            key: FieldKey::Name(sym_iter),
+                            ty: t_enc,
+                            offset: 0,
+                        },
+                        FieldDescriptor {
+                            key: FieldKey::Name(sym_f),
+                            ty: t_zst,
+                            offset: 20,
+                        },
+                    ]),
+                    meta: StructMeta::default(),
+                },
+            },
+            true,
+            false,
+        );
+        d_map.js.peeled = t_enc;
+        d_map.js.transparent = Some(TransparentField {
+            field: FieldIdx(0),
+            ty: t_enc,
+        });
+        interns.intern_type(d_map);
+        let mut d_mut_map = mk_td(
+            t_mut_map,
+            TypeKind::Reference {
+                pointee: t_map,
+                mutable: true,
+            },
+            false,
+            false,
+        );
+        d_mut_map.js.shape = JsShape::Pointer(PointerForm::Thin);
+        interns.intern_type(d_mut_map);
+        let mut d_mut_enc = mk_td(
+            t_mut_enc,
+            TypeKind::Reference {
+                pointee: t_enc,
+                mutable: true,
+            },
+            false,
+            false,
+        );
+        d_mut_enc.js.shape = JsShape::Pointer(PointerForm::Thin);
+        interns.intern_type(d_mut_enc);
+        let mut d_opt_u16 = mk_td(
+            t_opt_u16,
+            TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 13,
+                },
+                args: vec![t_u16],
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Enum {
+                    variants: IndexVec::from(vec![
+                        VariantDescriptor {
+                            name: sym_none,
+                            logical_discr: 0,
+                            fields: IndexVec::new(),
+                        },
+                        VariantDescriptor {
+                            name: sym_some,
+                            logical_discr: 1,
+                            fields: IndexVec::from(vec![FieldDescriptor {
+                                key: FieldKey::Name(sym_f0),
+                                ty: t_u16,
+                                offset: 0,
+                            }]),
+                        },
+                    ]),
+                    tag_layout: EnumTagLayout::None,
+                    result_ok_variant: None,
+                    tag_key: None,
+                    meta: EnumMeta {
+                        boundary_kind: EnumBoundaryKind::Option,
+                        ..EnumMeta::default()
+                    },
+                },
+            },
+            true,
+            false,
+        );
+        d_opt_u16.js.shape =
+            JsShape::Enum(mires_object::jir::types::WireEnumRepr::Tag { fieldless: false });
+        interns.intern_type(d_opt_u16);
+
+        let mut b = FuncBuilder::new(
+            ItemId {
+                definition: DefinitionId {
+                    crate_id: 9,
+                    local_hash: 201,
+                },
+                instantiation: 0,
+            },
+            Signature {
+                arguments: vec![t_ref_str],
+                result: t_opt_u16,
+                abi: AbiSignature {
+                    parameters: 1,
+                    ..AbiSignature::default()
+                },
+            },
+        );
+        let p_s = b.param(t_ref_str, OriginId(0));
+        let e = FuncBuilder::ENTRY;
+        let enc = b.op(
+            e,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: ItemId {
+                        definition: DefinitionId {
+                            crate_id: 1,
+                            local_hash: 50,
+                        },
+                        instantiation: 0,
+                    },
+                    link_name: sym_str_enc,
+                },
+                args: vec![p_s],
+                semantic: CallSemantic::Standard(StandardOperation::StrEncodeUtf16),
+                track_caller: CallerLocation::None,
+            },
+            t_enc,
+            OriginId(0),
+        );
+        let zst = b.op(e, OpKind::Const(ConstTree::Unit), t_zst, OriginId(0));
+        let map_v = b.op(
+            e,
+            OpKind::Aggregate {
+                ty: t_map,
+                variant: 0,
+                active_field: None,
+                fields: vec![enc, zst],
+            },
+            t_map,
+            OriginId(0),
+        );
+        let c_map = b.cell(t_map, false, OriginId(0));
+        b.effect(e, OpKind::CellAlloc(c_map), OriginId(0));
+        b.effect(
+            e,
+            OpKind::CellStore {
+                cell: c_map,
+                v: map_v,
+            },
+            OriginId(0),
+        );
+        let ref_map = b.op(
+            e,
+            OpKind::BorrowView {
+                root: Root::Cell(c_map),
+                path: Vec::new(),
+                mutable: true,
+            },
+            t_mut_map,
+            OriginId(0),
+        );
+        let ref_enc = b.op(
+            e,
+            OpKind::BorrowView {
+                root: Root::Value(ref_map),
+                path: vec![
+                    Proj::Deref,
+                    Proj::Field {
+                        field: 0,
+                        ty: t_enc,
+                    },
+                ],
+                mutable: true,
+            },
+            t_mut_enc,
+            OriginId(0),
+        );
+        let _u0 = b.op(
+            e,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: ItemId {
+                        definition: DefinitionId {
+                            crate_id: 1,
+                            local_hash: 51,
+                        },
+                        instantiation: 0,
+                    },
+                    link_name: sym_enc_next,
+                },
+                args: vec![ref_enc],
+                semantic: CallSemantic::Standard(StandardOperation::EncodeUtf16Next),
+                track_caller: CallerLocation::None,
+            },
+            t_opt_u16,
+            OriginId(0),
+        );
+        let u1 = b.op(
+            e,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: ItemId {
+                        definition: DefinitionId {
+                            crate_id: 1,
+                            local_hash: 51,
+                        },
+                        instantiation: 0,
+                    },
+                    link_name: sym_enc_next,
+                },
+                args: vec![ref_enc],
+                semantic: CallSemantic::Standard(StandardOperation::EncodeUtf16Next),
+                track_caller: CallerLocation::None,
+            },
+            t_opt_u16,
+            OriginId(0),
+        );
+        b.terminate(e, RTerm::Return(Some(u1)));
+        let func = b.finish();
+
+        let lower_one = |name: &str, str_repr: crate::lower::StrWireRepr| {
+            let body = Body::Function(FnBody {
+                item: func.item,
+                locals: IndexVec::new(),
+                blocks: IndexVec::new(),
+                semantic: BodySemantic::Ordinary,
+                signature: func.sig.clone(),
+            });
+            let js_name = crate::item::JsName::new(name.to_owned());
+            let summary =
+                crate::jir::summary::ItemSummary::synthetic_available(js_name.clone(), None);
+            let opts = Opts::default()
+                .with_optimizer(OptimizerConfig::on())
+                .with_profile(Some(Profile::ReleaseSpeed));
+            let items = crate::lower::js::host::ItemIndex::new();
+            let vtables = crate::lower::js::unsize::VtableIndex::new();
+            let heap = crate::analysis::heap::HeapPlan::default().with_native_string(true);
+            let plans = crate::lower::WholeProgramPlans {
+                items: &items,
+                drop_glue: crate::lower::js::host::EMPTY_DROP_GLUE,
+                vtables: &vtables,
+                heap: &heap,
+                ..crate::lower::WholeProgramPlans::default()
+            };
+            let input = crate::lower::LowerInput {
+                name: &js_name,
+                summary: &summary,
+                body: crate::item::BodyRef::Decoded(&body),
+                origins: None,
+                interns: &interns,
+                table: &interns.types,
+                opts: &opts,
+                call_retargets: crate::lower::EMPTY_CALL_RETARGETS,
+                str_repr,
+                origin_object: None,
+                plans: &plans,
+                ascii: None,
+            };
+            let verified = func
+                .clone()
+                .into_verified::<crate::jir::repr::AnyStage>(input.table)
+                .expect("valid func");
+            jsast::stmt_to_string(
+                &crate::lower::lower_func_probe(&input, &verified)
+                    .expect("lower")
+                    .decl,
+            )
+        };
+
+        let js_host = lower_one("second_u16_host", crate::lower::StrWireRepr::HostUtf16);
+        let js_bytes = lower_one("second_u16_bytes", crate::lower::StrWireRepr::Bytes);
+        for (label, js) in [("HostUtf16", &js_host), ("Bytes", &js_bytes)] {
+            assert!(
+                js.contains("charCodeAt") && !js.contains("core$str$encode_utf16"),
+                "{label} Map<EncodeUtf16, ZST> must intercept via charCodeAt:\n{js}"
+            );
+        }
+
+        let script = format!(
+            "{RUNTIME}\n\
+             {js_host}\n\
+             {js_bytes}\n\
+             const h_ab = second_u16_host('ab');\n\
+             if (h_ab.TAG !== 'Some' || h_ab._0 !== 0x62) throw new Error('host ab: ' + JSON.stringify(h_ab));\n\
+             const h_em = second_u16_host('😀');\n\
+             if (h_em.TAG !== 'Some' || h_em._0 !== 0xDE00) throw new Error('host emoji low surrogate: ' + JSON.stringify(h_em));\n\
+             const h_one = second_u16_host('€');\n\
+             if (h_one.TAG !== 'None') throw new Error('host single bmp: ' + JSON.stringify(h_one));\n\
+             const b_em = second_u16_bytes(__rt.bstr_in('😀'));\n\
+             if (b_em.TAG !== 'Some' || b_em._0 !== 0xDE00) throw new Error('bytes emoji low surrogate: ' + JSON.stringify(b_em));\n\
+             console.log('ok');\n"
+        );
+        let node = std::process::Command::new("node")
+            .arg("-e")
+            .arg(&script)
+            .output()
+            .expect("node execution");
+        assert!(
+            node.status.success(),
+            "node failed:\nstderr: {}\njs_host:\n{js_host}\njs_bytes:\n{js_bytes}",
             String::from_utf8_lossy(&node.stderr)
         );
     }

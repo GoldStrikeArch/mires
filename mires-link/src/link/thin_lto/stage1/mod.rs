@@ -186,6 +186,7 @@ pub(super) struct ImportThresholds {
     pub(super) cleanup_general_max_bytes: u64,
     pub(super) drop_glue_max_bytes: u64,
     pub(super) deep_hop_small_max_bytes: u64,
+    pub(super) deep_hop_sole_caller_max_bytes: u64,
     pub(super) max_imports_per_partition: usize,
     pub(super) max_deep_hop_imports_per_partition: usize,
 }
@@ -205,6 +206,7 @@ impl ImportThresholds {
         cleanup_general_max_bytes: 256,
         drop_glue_max_bytes: 768,
         deep_hop_small_max_bytes: 512,
+        deep_hop_sole_caller_max_bytes: 2_048,
         max_imports_per_partition: 2_048,
         max_deep_hop_imports_per_partition: 512,
     };
@@ -223,6 +225,7 @@ impl ImportThresholds {
         cleanup_general_max_bytes: IMPORT_CLEANUP_SMALL_MAX_BYTES,
         drop_glue_max_bytes: IMPORT_CLEANUP_SMALL_MAX_BYTES,
         deep_hop_small_max_bytes: 256,
+        deep_hop_sole_caller_max_bytes: 384,
         max_imports_per_partition: 256,
         max_deep_hop_imports_per_partition: 64,
     };

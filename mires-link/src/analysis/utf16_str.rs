@@ -835,6 +835,279 @@ pub fn is_encode_utf16_struct_ty(table: &TypeTable, interns: &Interns, ty: TypeI
     false
 }
 
+/// Classification of a field access on a non-union transparent single-non-ZST-field wrapper
+/// around `EncodeUtf16<'_>` (e.g. `core::iter::Map<EncodeUtf16<'_>, ZstClosure>`).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum EncodeUtf16WrapperFieldKind {
+    /// Stepping through the sole non-ZST transparent field toward `EncodeUtf16<'_>`.
+    TransparentInner(TypeId),
+    /// Accessing a sibling ZST field (such as a non-capturing closure `self.f`).
+    SiblingZst(TypeId),
+}
+
+/// If `ty` is a non-union transparent single-non-ZST-field wrapper struct/tuple whose peeled type
+/// is `EncodeUtf16<'_>` (e.g. `Map<EncodeUtf16<'_>, ZstClosure>`), returns its sole non-ZST
+/// transparent field descriptor.
+///
+/// Fails closed (`None`) on raw `EncodeUtf16<'_>` itself (`table.peeled(ty) == ty`), transparent
+/// unions (`MaybeUninit<EncodeUtf16<'_>>`), enums, and multi-non-ZST structs.
+pub(crate) fn transparent_encode_utf16_wrapper_field(
+    table: &TypeTable,
+    interns: &Interns,
+    ty: TypeId,
+) -> Option<mires_object::jir::types::TransparentField> {
+    if table.peeled(ty) == ty || table.crosses_transparent_union(ty) {
+        return None;
+    }
+    let desc = table.get(ty)?;
+    let tf = desc.js.transparent?;
+    if !is_encode_utf16_struct_ty(table, interns, tf.ty) || table.crosses_transparent_union(tf.ty) {
+        return None;
+    }
+    let sole_non_zst_ok = match &desc.kind {
+        TypeKind::Adt {
+            kind: AdtKind::Struct { fields, .. },
+            ..
+        } => {
+            tf.field.as_usize() < fields.len()
+                && fields.iter().enumerate().all(|(i, f)| {
+                    if i == tf.field.as_usize() {
+                        f.ty == tf.ty
+                    } else {
+                        table.is_zst(f.ty)
+                    }
+                })
+        }
+        TypeKind::Tuple(elems) => {
+            tf.field.as_usize() < elems.len()
+                && elems.iter().enumerate().all(|(i, &elem_ty)| {
+                    if i == tf.field.as_usize() {
+                        elem_ty == tf.ty
+                    } else {
+                        table.is_zst(elem_ty)
+                    }
+                })
+        }
+        TypeKind::Adt {
+            kind: AdtKind::Enum { .. } | AdtKind::Union { .. } | AdtKind::Opaque,
+            ..
+        }
+        | TypeKind::Never
+        | TypeKind::Bool
+        | TypeKind::Char
+        | TypeKind::Integer { .. }
+        | TypeKind::Float(_)
+        | TypeKind::Str
+        | TypeKind::Slice(_)
+        | TypeKind::Array { .. }
+        | TypeKind::Reference { .. }
+        | TypeKind::RawPointer { .. }
+        | TypeKind::FnPtr { .. }
+        | TypeKind::FnDef { .. }
+        | TypeKind::Closure { .. }
+        | TypeKind::CoroutineClosure { .. }
+        | TypeKind::Coroutine(_)
+        | TypeKind::Dynamic { .. }
+        | TypeKind::Foreign(_)
+        | TypeKind::Opaque
+        | TypeKind::Pattern { .. } => false,
+    };
+    sole_non_zst_ok.then_some(tf)
+}
+
+/// Matches an `OpKind::Aggregate` constructing a non-union transparent single-non-ZST-field
+/// wrapper around `EncodeUtf16<'_>` (e.g. `Map { iter: encode_utf16, f: zst_closure }`),
+/// returning the wrapped `EncodeUtf16` `ValueId`.
+///
+/// Fails closed on raw `EncodeUtf16`, unions, non-zero variants, `active_field.is_some()`, or
+/// any non-ZST sibling field.
+pub(crate) fn match_encode_utf16_wrapper_aggregate(
+    func: &Func,
+    table: &TypeTable,
+    interns: &Interns,
+    ty: TypeId,
+    variant: u32,
+    active_field: Option<u32>,
+    fields: &[ValueId],
+) -> Option<ValueId> {
+    if variant != 0 || active_field.is_some() {
+        return None;
+    }
+    let tf = transparent_encode_utf16_wrapper_field(table, interns, ty)?;
+    let expected_len = match &table.get(ty)?.kind {
+        TypeKind::Adt {
+            kind:
+                AdtKind::Struct {
+                    fields: desc_fields,
+                    ..
+                },
+            ..
+        } => desc_fields.len(),
+        TypeKind::Tuple(elems) => elems.len(),
+        TypeKind::Adt {
+            kind: AdtKind::Enum { .. } | AdtKind::Union { .. } | AdtKind::Opaque,
+            ..
+        }
+        | TypeKind::Never
+        | TypeKind::Bool
+        | TypeKind::Char
+        | TypeKind::Integer { .. }
+        | TypeKind::Float(_)
+        | TypeKind::Str
+        | TypeKind::Slice(_)
+        | TypeKind::Array { .. }
+        | TypeKind::Reference { .. }
+        | TypeKind::RawPointer { .. }
+        | TypeKind::FnPtr { .. }
+        | TypeKind::FnDef { .. }
+        | TypeKind::Closure { .. }
+        | TypeKind::CoroutineClosure { .. }
+        | TypeKind::Coroutine(_)
+        | TypeKind::Dynamic { .. }
+        | TypeKind::Foreign(_)
+        | TypeKind::Opaque
+        | TypeKind::Pattern { .. } => return None,
+    };
+    if fields.len() != expected_len {
+        return None;
+    }
+    let inner_idx = tf.field.as_usize();
+    let inner_v = *fields.get(inner_idx)?;
+    let inner_ty = func.values[inner_v].ty;
+    if !is_encode_utf16_struct_ty(table, interns, inner_ty)
+        || table.crosses_transparent_union(inner_ty)
+    {
+        return None;
+    }
+    if !fields
+        .iter()
+        .enumerate()
+        .all(|(i, &fv)| i == inner_idx || table.is_zst(func.values[fv].ty))
+    {
+        return None;
+    }
+    Some(inner_v)
+}
+
+/// Classifies a field projection (`variant`, `field`) on a non-union transparent wrapper around
+/// `EncodeUtf16<'_>`, returning `None` (failing closed) on raw `EncodeUtf16`, unions, enums, or
+/// any non-transparent / non-ZST field.
+pub(crate) fn classify_encode_utf16_wrapper_field(
+    table: &TypeTable,
+    interns: &Interns,
+    base_ty: TypeId,
+    variant: Option<u32>,
+    field: u32,
+) -> Option<EncodeUtf16WrapperFieldKind> {
+    if variant.is_some() {
+        return None;
+    }
+    let tf = transparent_encode_utf16_wrapper_field(table, interns, base_ty)?;
+    if field == tf.field.as_u32() {
+        return Some(EncodeUtf16WrapperFieldKind::TransparentInner(tf.ty));
+    }
+    let sibling_ty = match &table.get(base_ty)?.kind {
+        TypeKind::Adt {
+            kind: AdtKind::Struct { fields, .. },
+            ..
+        } => fields.get(FieldIdx(field)).map(|f| f.ty)?,
+        TypeKind::Tuple(elems) => *elems.get(field as usize)?,
+        TypeKind::Adt {
+            kind: AdtKind::Enum { .. } | AdtKind::Union { .. } | AdtKind::Opaque,
+            ..
+        }
+        | TypeKind::Never
+        | TypeKind::Bool
+        | TypeKind::Char
+        | TypeKind::Integer { .. }
+        | TypeKind::Float(_)
+        | TypeKind::Str
+        | TypeKind::Slice(_)
+        | TypeKind::Array { .. }
+        | TypeKind::Reference { .. }
+        | TypeKind::RawPointer { .. }
+        | TypeKind::FnPtr { .. }
+        | TypeKind::FnDef { .. }
+        | TypeKind::Closure { .. }
+        | TypeKind::CoroutineClosure { .. }
+        | TypeKind::Coroutine(_)
+        | TypeKind::Dynamic { .. }
+        | TypeKind::Foreign(_)
+        | TypeKind::Opaque
+        | TypeKind::Pattern { .. } => return None,
+    };
+    table
+        .is_zst(sibling_ty)
+        .then_some(EncodeUtf16WrapperFieldKind::SiblingZst(sibling_ty))
+}
+
+/// Whether a non-empty `BorrowView` projection `path` on `root_ty` stays outside `EncodeUtf16`'s
+/// internal `.chars`/`.extra` fields:
+/// - `&EncodeUtf16` / `&mut EncodeUtf16` (or ref to a non-union transparent wrapper around it)
+///   with `[Proj::Deref]` followed by zero or more transparent-wrapper `Proj::Field` steps down
+///   to `EncodeUtf16` (or terminating in a sibling ZST field);
+/// - A by-value non-union transparent wrapper around `EncodeUtf16` with one or more
+///   transparent-wrapper `Proj::Field` steps down to `EncodeUtf16` (or terminating in a sibling
+///   ZST field).
+///
+/// Fails closed on raw pointers, unions (`MaybeUninit`), multi-non-ZST structs, and any field
+/// projection into raw `EncodeUtf16` itself.
+pub(crate) fn is_safe_encode_utf16_borrow_path(
+    table: &TypeTable,
+    interns: &Interns,
+    root_ty: TypeId,
+    path: &[Proj],
+) -> bool {
+    if path.is_empty() {
+        return true;
+    }
+    let (mut cur_ty, rest) = if let Some(TypeKind::Reference { pointee, .. }) =
+        table.get(table.peeled(root_ty)).map(|d| &d.kind)
+    {
+        if !is_encode_utf16_struct_ty(table, interns, *pointee)
+            || table.crosses_transparent_union(*pointee)
+        {
+            return false;
+        }
+        let [Proj::Deref, tail @ ..] = path else {
+            return false;
+        };
+        (*pointee, tail)
+    } else if transparent_encode_utf16_wrapper_field(table, interns, root_ty).is_some() {
+        (root_ty, path)
+    } else {
+        return false;
+    };
+
+    for (idx, step) in rest.iter().enumerate() {
+        let Proj::Field { field, ty } = step else {
+            return false;
+        };
+        match classify_encode_utf16_wrapper_field(table, interns, cur_ty, None, *field) {
+            Some(EncodeUtf16WrapperFieldKind::TransparentInner(next_ty))
+                if table.peeled(next_ty) == table.peeled(*ty)
+                    && !table.crosses_transparent_union(*ty) =>
+            {
+                cur_ty = next_ty;
+            }
+            Some(EncodeUtf16WrapperFieldKind::SiblingZst(_))
+                if table.is_zst(*ty)
+                    && rest[idx + 1..].iter().all(
+                        |s| matches!(s, Proj::Field { ty: sub_ty, .. } if table.is_zst(*sub_ty)),
+                    ) =>
+            {
+                return true;
+            }
+            Some(
+                EncodeUtf16WrapperFieldKind::TransparentInner(_)
+                | EncodeUtf16WrapperFieldKind::SiblingZst(_),
+            )
+            | None => return false,
+        }
+    }
+    true
+}
+
 /// Peels local `Copy` / `Move` / `Cast(Subtype)` hops to the root SSA value using `def_of`.
 fn peel_local_copy_move_with<'a>(
     mut v: ValueId,
@@ -911,7 +1184,11 @@ fn match_encode_utf16_aggregate_with<'a>(
     def_of: &impl Fn(ValueId) -> Option<&'a mires_jir_ssa::repr::Op>,
 ) -> Option<(ValueId, ValueId)> {
     let table = &interns.types;
-    if variant != 0 || fields.len() != 2 || !is_encode_utf16_struct_ty(table, interns, ty) {
+    if variant != 0
+        || fields.len() != 2
+        || table.peeled(ty) != ty
+        || !is_encode_utf16_struct_ty(table, interns, ty)
+    {
         return None;
     }
     let TypeKind::Adt {
@@ -2067,7 +2344,10 @@ impl<'a> Utf16FuncChainAnalyzer<'a> {
         if root_is_u16_carrier && mutable {
             return self.fail("mutable BorrowView of [u16] carrier");
         }
-        if is_encode_utf16_struct_ty(self.table, self.interns, root_ty) && !path.is_empty() {
+        if is_encode_utf16_struct_ty(self.table, self.interns, root_ty)
+            && !path.is_empty()
+            && !is_safe_encode_utf16_borrow_path(self.table, self.interns, root_ty, path)
+        {
             return self.fail("BorrowView into EncodeUtf16 internal field");
         }
         if is_direct_u16_vec_ty(self.table, root_ty) && !path.is_empty() {
@@ -2102,7 +2382,16 @@ impl<'a> Utf16FuncChainAnalyzer<'a> {
                     }
                 }
                 Proj::Field { field, ty } => {
-                    if is_encode_utf16_struct_ty(self.table, self.interns, cur_ty) {
+                    if is_encode_utf16_struct_ty(self.table, self.interns, cur_ty)
+                        && classify_encode_utf16_wrapper_field(
+                            self.table,
+                            self.interns,
+                            cur_ty,
+                            None,
+                            *field,
+                        )
+                        .is_none()
+                    {
                         return self.fail("nested BorrowView into EncodeUtf16 internal field");
                     }
                     if is_direct_u16_vec_ty(self.table, cur_ty)
@@ -4899,9 +5188,25 @@ impl<'a> Utf16FuncChainAnalyzer<'a> {
                     return self.fail("StoreThrough into u16 slice/element");
                 }
             }
-            OpKind::SetField { base, field, .. } => {
+            OpKind::SetField {
+                base,
+                variant,
+                field,
+                ..
+            } => {
                 let bty = self.func.values[*base].ty;
-                if is_encode_utf16_struct_ty(self.table, self.interns, bty) {
+                if is_encode_utf16_struct_ty(self.table, self.interns, bty)
+                    && !matches!(
+                        classify_encode_utf16_wrapper_field(
+                            self.table,
+                            self.interns,
+                            bty,
+                            *variant,
+                            *field,
+                        ),
+                        Some(EncodeUtf16WrapperFieldKind::SiblingZst(_))
+                    )
+                {
                     return self.fail("SetField on EncodeUtf16");
                 }
                 if (is_direct_u16_vec_ty(self.table, bty)
@@ -4926,9 +5231,22 @@ impl<'a> Utf16FuncChainAnalyzer<'a> {
                 path,
                 mutable,
             } => return self.audit_raw_view(*root, path, *mutable, op.result),
-            OpKind::Field { base, field, .. } => {
+            OpKind::Field {
+                base,
+                variant,
+                field,
+            } => {
                 let bty = self.func.values[*base].ty;
-                if is_encode_utf16_struct_ty(self.table, self.interns, bty) {
+                if is_encode_utf16_struct_ty(self.table, self.interns, bty)
+                    && classify_encode_utf16_wrapper_field(
+                        self.table,
+                        self.interns,
+                        bty,
+                        *variant,
+                        *field,
+                    )
+                    .is_none()
+                {
                     return self.fail("Field access on EncodeUtf16");
                 }
                 if is_direct_u16_vec_ty(self.table, bty)
@@ -4953,7 +5271,7 @@ impl<'a> Utf16FuncChainAnalyzer<'a> {
             OpKind::Aggregate {
                 ty,
                 variant,
-                active_field: _,
+                active_field,
                 fields,
             } => {
                 if let Some(res) = op.result {
@@ -4974,7 +5292,18 @@ impl<'a> Utf16FuncChainAnalyzer<'a> {
                             return true;
                         }
                         if is_encode_utf16_struct_ty(self.table, self.interns, rty)
-                            && self.try_accept_encode_utf16_aggregate(res, rty, *variant, fields)
+                            && (match_encode_utf16_wrapper_aggregate(
+                                self.func,
+                                self.table,
+                                self.interns,
+                                rty,
+                                *variant,
+                                *active_field,
+                                fields,
+                            )
+                            .is_some()
+                                || self
+                                    .try_accept_encode_utf16_aggregate(res, rty, *variant, fields))
                         {
                             return true;
                         }
@@ -15852,6 +16181,549 @@ mod tests {
         assert!(
             !opaque.contains(&t_ref_slice_u16) && !opaque.contains(&t_vec_u16),
             "collect_encode_utf16_abi_opaque_types must not mark &[u16] or Vec<u16> opaque"
+        );
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "constructs Map<EncodeUtf16, ZST>, MaybeUninit<EncodeUtf16>, and multi-field negative cases"
+    )]
+    fn transparent_map_encode_utf16_wrapper_accepted_and_adversarial_rejected() {
+        use mires_jir_ssa::repr::FuncBuilder;
+        use mires_object::index_vec::IndexVec;
+        use mires_object::jir::origin::{CallerLocation, OriginId};
+        use mires_object::jir::semantic::{AbiSignature, Signature};
+        use mires_object::jir::types::{
+            AdtKind, FieldDescriptor, FieldKey, IntFacts, IntWidth, JsFacts, JsShape, LayoutFacts,
+            NominalAbi, PinnedBoundary, PointerForm, StructMeta, TransparentField, TypeDescriptor,
+            TypeKind,
+        };
+
+        let mut interns = Interns::new();
+        let sym_enc = interns.intern_str("EncodeUtf16");
+        let sym_map = interns.intern_str("Map");
+        let sym_mu = interns.intern_str("MaybeUninit");
+        let sym_chars = interns.intern_str("chars");
+        let sym_extra = interns.intern_str("extra");
+        let sym_iter = interns.intern_str("iter");
+        let sym_f = interns.intern_str("f");
+        let sym_str_enc = interns.intern_str("core::str::encode_utf16");
+        let sym_enc_next = interns.intern_str("EncodeUtf16::next");
+        let sym_none = interns.intern_str("None");
+        let sym_some = interns.intern_str("Some");
+        let sym_f0 = interns.intern_str("_0");
+
+        let mk_td = |id: TypeId, kind: TypeKind, indirect: bool, zst: bool| TypeDescriptor {
+            id,
+            name: None,
+            kind,
+            layout: if zst {
+                LayoutFacts::sized(0, std::num::NonZeroU64::new(1).unwrap())
+            } else {
+                LayoutFacts::sized(8, std::num::NonZeroU64::new(8).unwrap())
+            },
+            js: JsFacts {
+                is_indirect: indirect,
+                ..JsFacts::plain(id)
+            },
+        };
+
+        let t_str = TypeId(1);
+        let t_ref_str = TypeId(2);
+        let t_u16 = TypeId(3);
+        let t_chars = TypeId(4);
+        let t_enc = TypeId(5);
+        let t_zst = TypeId(6);
+        let t_map = TypeId(7);
+        let t_mut_map = TypeId(8);
+        let t_mut_enc = TypeId(9);
+        let t_mut_zst = TypeId(10);
+        let t_mut_chars = TypeId(11);
+        let t_opt_u16 = TypeId(12);
+        let t_mu_enc = TypeId(13);
+        let t_mut_mu = TypeId(14);
+
+        interns.intern_type(mk_td(t_str, TypeKind::Str, true, false));
+        let mut d_ref_str = mk_td(
+            t_ref_str,
+            TypeKind::Reference {
+                pointee: t_str,
+                mutable: false,
+            },
+            false,
+            false,
+        );
+        d_ref_str.js.shape = JsShape::Pointer(PointerForm::Str);
+        interns.intern_type(d_ref_str);
+
+        let mut d_u16 = mk_td(
+            t_u16,
+            TypeKind::Integer {
+                signed: false,
+                width: IntWidth::W16,
+            },
+            false,
+            false,
+        );
+        d_u16.js.shape = JsShape::Int(IntFacts {
+            signed: false,
+            width: IntWidth::W16,
+        });
+        interns.intern_type(d_u16);
+        interns.intern_type(mk_td(
+            t_chars,
+            TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 10,
+                },
+                args: Vec::new(),
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: sym_chars,
+                    fields: IndexVec::new(),
+                    meta: StructMeta::default(),
+                },
+            },
+            true,
+            false,
+        ));
+        interns.intern_type(mk_td(
+            t_enc,
+            TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 11,
+                },
+                args: Vec::new(),
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: sym_enc,
+                    fields: IndexVec::from(vec![
+                        FieldDescriptor {
+                            key: FieldKey::Name(sym_chars),
+                            ty: t_chars,
+                            offset: 0,
+                        },
+                        FieldDescriptor {
+                            key: FieldKey::Name(sym_extra),
+                            ty: t_u16,
+                            offset: 8,
+                        },
+                    ]),
+                    meta: StructMeta::default(),
+                },
+            },
+            true,
+            false,
+        ));
+        interns.intern_type(mk_td(t_zst, TypeKind::Tuple(Vec::new()), false, true));
+
+        // Transparent wrapper `Map<EncodeUtf16<'_>, ZstClosure>` peeling to `t_enc`.
+        let mut d_map = mk_td(
+            t_map,
+            TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 12,
+                },
+                args: vec![t_enc, t_zst],
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: sym_map,
+                    fields: IndexVec::from(vec![
+                        FieldDescriptor {
+                            key: FieldKey::Name(sym_iter),
+                            ty: t_enc,
+                            offset: 0,
+                        },
+                        FieldDescriptor {
+                            key: FieldKey::Name(sym_f),
+                            ty: t_zst,
+                            offset: 16,
+                        },
+                    ]),
+                    meta: StructMeta::default(),
+                },
+            },
+            true,
+            false,
+        );
+        d_map.js.peeled = t_enc;
+        d_map.js.transparent = Some(TransparentField {
+            field: FieldIdx(0),
+            ty: t_enc,
+        });
+        interns.intern_type(d_map);
+
+        let mut d_mut_map = mk_td(
+            t_mut_map,
+            TypeKind::Reference {
+                pointee: t_map,
+                mutable: true,
+            },
+            false,
+            false,
+        );
+        d_mut_map.js.shape = JsShape::Pointer(PointerForm::Thin);
+        interns.intern_type(d_mut_map);
+
+        let mut d_mut_enc = mk_td(
+            t_mut_enc,
+            TypeKind::Reference {
+                pointee: t_enc,
+                mutable: true,
+            },
+            false,
+            false,
+        );
+        d_mut_enc.js.shape = JsShape::Pointer(PointerForm::Thin);
+        interns.intern_type(d_mut_enc);
+
+        let mut d_mut_zst = mk_td(
+            t_mut_zst,
+            TypeKind::Reference {
+                pointee: t_zst,
+                mutable: true,
+            },
+            false,
+            false,
+        );
+        d_mut_zst.js.shape = JsShape::Pointer(PointerForm::Thin);
+        interns.intern_type(d_mut_zst);
+
+        let mut d_mut_chars = mk_td(
+            t_mut_chars,
+            TypeKind::Reference {
+                pointee: t_chars,
+                mutable: true,
+            },
+            false,
+            false,
+        );
+        d_mut_chars.js.shape = JsShape::Pointer(PointerForm::Thin);
+        interns.intern_type(d_mut_chars);
+
+        interns.intern_type(mk_td(
+            t_opt_u16,
+            TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 13,
+                },
+                args: vec![t_u16],
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Enum {
+                    variants: IndexVec::from(vec![
+                        mires_object::jir::types::VariantDescriptor {
+                            name: sym_none,
+                            logical_discr: 0,
+                            fields: IndexVec::new(),
+                        },
+                        mires_object::jir::types::VariantDescriptor {
+                            name: sym_some,
+                            logical_discr: 1,
+                            fields: IndexVec::from(vec![FieldDescriptor {
+                                key: FieldKey::Name(sym_f0),
+                                ty: t_u16,
+                                offset: 0,
+                            }]),
+                        },
+                    ]),
+                    tag_layout: mires_object::jir::types::EnumTagLayout::Direct(IntWidth::W8),
+                    result_ok_variant: None,
+                    tag_key: None,
+                    meta: mires_object::jir::types::EnumMeta {
+                        boundary_kind: mires_object::jir::types::EnumBoundaryKind::Option,
+                        ..mires_object::jir::types::EnumMeta::default()
+                    },
+                },
+            },
+            true,
+            false,
+        ));
+
+        // Transparent union `MaybeUninit<EncodeUtf16<'_>>` MUST fail closed.
+        let mut d_mu = mk_td(
+            t_mu_enc,
+            TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 14,
+                },
+                args: vec![t_enc],
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Union {
+                    name: sym_mu,
+                    fields: IndexVec::from(vec![
+                        FieldDescriptor {
+                            key: FieldKey::Name(sym_f),
+                            ty: t_zst,
+                            offset: 0,
+                        },
+                        FieldDescriptor {
+                            key: FieldKey::Name(sym_iter),
+                            ty: t_enc,
+                            offset: 0,
+                        },
+                    ]),
+                    opaque: false,
+                },
+            },
+            true,
+            false,
+        );
+        d_mu.js.peeled = t_enc;
+        d_mu.js.transparent = Some(TransparentField {
+            field: FieldIdx(1),
+            ty: t_enc,
+        });
+        d_mu.js.crosses_transparent_union = true;
+        interns.intern_type(d_mu);
+
+        let mut d_mut_mu = mk_td(
+            t_mut_mu,
+            TypeKind::Reference {
+                pointee: t_mu_enc,
+                mutable: true,
+            },
+            false,
+            false,
+        );
+        d_mut_mu.js.shape = JsShape::Pointer(PointerForm::Thin);
+        interns.intern_type(d_mut_mu);
+
+        // Positive: `Map<EncodeUtf16, ZstClosure>` Aggregate + `[Deref, Field(0)]` + `[Deref, Field(1)]`.
+        let f_ok = {
+            let mut fb = FuncBuilder::new(
+                ItemId {
+                    definition: DefinitionId {
+                        crate_id: 3,
+                        local_hash: 100,
+                    },
+                    instantiation: 0,
+                },
+                Signature {
+                    arguments: vec![t_ref_str],
+                    result: t_opt_u16,
+                    abi: AbiSignature::default(),
+                },
+            );
+            let p_s = fb.param(t_ref_str, OriginId(0));
+            let e = FuncBuilder::ENTRY;
+            let enc = fb.op(
+                e,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: ItemId {
+                            definition: DefinitionId {
+                                crate_id: 1,
+                                local_hash: 50,
+                            },
+                            instantiation: 0,
+                        },
+                        link_name: sym_str_enc,
+                    },
+                    args: vec![p_s],
+                    semantic: CallSemantic::Standard(StandardOperation::StrEncodeUtf16),
+                    track_caller: CallerLocation::None,
+                },
+                t_enc,
+                OriginId(0),
+            );
+            let zst = fb.op(e, OpKind::Const(ConstTree::Unit), t_zst, OriginId(0));
+            let map_v = fb.op(
+                e,
+                OpKind::Aggregate {
+                    ty: t_map,
+                    variant: 0,
+                    active_field: None,
+                    fields: vec![enc, zst],
+                },
+                t_map,
+                OriginId(0),
+            );
+            let c_map = fb.cell(t_map, false, OriginId(0));
+            fb.effect(e, OpKind::CellAlloc(c_map), OriginId(0));
+            fb.effect(
+                e,
+                OpKind::CellStore {
+                    cell: c_map,
+                    v: map_v,
+                },
+                OriginId(0),
+            );
+            let ref_map = fb.op(
+                e,
+                OpKind::BorrowView {
+                    root: Root::Cell(c_map),
+                    path: Vec::new(),
+                    mutable: true,
+                },
+                t_mut_map,
+                OriginId(0),
+            );
+            let ref_enc = fb.op(
+                e,
+                OpKind::BorrowView {
+                    root: Root::Value(ref_map),
+                    path: vec![
+                        Proj::Deref,
+                        Proj::Field {
+                            field: 0,
+                            ty: t_enc,
+                        },
+                    ],
+                    mutable: true,
+                },
+                t_mut_enc,
+                OriginId(0),
+            );
+            let _ref_zst = fb.op(
+                e,
+                OpKind::BorrowView {
+                    root: Root::Value(ref_map),
+                    path: vec![
+                        Proj::Deref,
+                        Proj::Field {
+                            field: 1,
+                            ty: t_zst,
+                        },
+                    ],
+                    mutable: true,
+                },
+                t_mut_zst,
+                OriginId(0),
+            );
+            let next_v = fb.op(
+                e,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: ItemId {
+                            definition: DefinitionId {
+                                crate_id: 1,
+                                local_hash: 51,
+                            },
+                            instantiation: 0,
+                        },
+                        link_name: sym_enc_next,
+                    },
+                    args: vec![ref_enc],
+                    semantic: CallSemantic::Standard(StandardOperation::EncodeUtf16Next),
+                    track_caller: CallerLocation::None,
+                },
+                t_opt_u16,
+                OriginId(0),
+            );
+            fb.terminate(e, RTerm::Return(Some(next_v)));
+            fb.finish()
+        };
+        let chains_ok = analyze_func_utf16_chains(&f_ok, &interns.types, &interns);
+        assert!(
+            chains_ok.illegal_reason.is_none(),
+            "Map<EncodeUtf16, ZST> wrapper Aggregate + transparent field borrows must succeed, got {:?}",
+            chains_ok.illegal_reason
+        );
+
+        // Negative 1: stepping past `Map.iter` into `EncodeUtf16.chars` MUST fail closed.
+        assert!(!is_safe_encode_utf16_borrow_path(
+            &interns.types,
+            &interns,
+            t_mut_map,
+            &[
+                Proj::Deref,
+                Proj::Field {
+                    field: 0,
+                    ty: t_enc,
+                },
+                Proj::Field {
+                    field: 0,
+                    ty: t_chars,
+                },
+            ],
+        ));
+        // Negative 2: raw `&mut EncodeUtf16` field borrow MUST fail closed.
+        assert!(!is_safe_encode_utf16_borrow_path(
+            &interns.types,
+            &interns,
+            t_mut_enc,
+            &[
+                Proj::Deref,
+                Proj::Field {
+                    field: 0,
+                    ty: t_chars,
+                },
+            ],
+        ));
+        // Negative 3: transparent union `MaybeUninit<EncodeUtf16>` MUST fail closed.
+        assert!(
+            transparent_encode_utf16_wrapper_field(&interns.types, &interns, t_mu_enc).is_none()
+        );
+        assert!(!is_safe_encode_utf16_borrow_path(
+            &interns.types,
+            &interns,
+            t_mut_mu,
+            &[
+                Proj::Deref,
+                Proj::Field {
+                    field: 1,
+                    ty: t_enc,
+                },
+            ],
+        ));
+
+        // Negative 4: full chain audit rejects nested BorrowView into `EncodeUtf16.chars`.
+        let f_bad_chars = {
+            let mut fb = FuncBuilder::new(
+                ItemId {
+                    definition: DefinitionId {
+                        crate_id: 3,
+                        local_hash: 101,
+                    },
+                    instantiation: 0,
+                },
+                Signature {
+                    arguments: vec![t_mut_map],
+                    result: t_zst,
+                    abi: AbiSignature::default(),
+                },
+            );
+            let p_map = fb.param(t_mut_map, OriginId(0));
+            let e = FuncBuilder::ENTRY;
+            let _bad = fb.op(
+                e,
+                OpKind::BorrowView {
+                    root: Root::Value(p_map),
+                    path: vec![
+                        Proj::Deref,
+                        Proj::Field {
+                            field: 0,
+                            ty: t_enc,
+                        },
+                        Proj::Field {
+                            field: 0,
+                            ty: t_chars,
+                        },
+                    ],
+                    mutable: true,
+                },
+                t_mut_chars,
+                OriginId(0),
+            );
+            let unit = fb.op(e, OpKind::Const(ConstTree::Unit), t_zst, OriginId(0));
+            fb.terminate(e, RTerm::Return(Some(unit)));
+            fb.finish()
+        };
+        let chains_bad = analyze_func_utf16_chains(&f_bad_chars, &interns.types, &interns);
+        assert!(
+            chains_bad.illegal_reason.is_some(),
+            "BorrowView into EncodeUtf16.chars through Map wrapper MUST fail closed"
         );
     }
 }

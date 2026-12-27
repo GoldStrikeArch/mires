@@ -4454,3 +4454,825 @@ fn identity_only_from_ref_keeps_boxed_defs_empty_and_plain_box_only_false() {
         );
     }
 }
+
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "verifies 1-level pointee splitting of FieldSlotKey::Ptr* and fail-closed PtrOpaque wildcard matching"
+)]
+fn field_slot_key_splits_ptr_by_pointee_and_ptr_opaque_fails_closed() {
+    use mires_jir_ssa::repr::{FuncBuilder, OpKind, Proj, RTerm, Root};
+    use mires_object::index_vec::IndexVec;
+    use mires_object::jir::origin::OriginId;
+    use mires_object::jir::semantic::{AbiSignature, CastKind, ItemId, Signature};
+    use mires_object::jir::types::{
+        AdtKind, FieldDescriptor, FieldKey, IntWidth, JsFacts, JsShape, LayoutFacts, NominalAbi,
+        PinnedBoundary, PointerForm, StructMeta, TypeDescriptor, TypeKind,
+    };
+    use std::num::NonZeroU64;
+
+    let mut interns = Interns::new();
+    let o0 = OriginId(0);
+    let nz4 = NonZeroU64::new(4).unwrap();
+    let mk_desc =
+        |id: TypeId, kind: TypeKind, size: u64, indirect: bool, ptr_form: Option<PointerForm>| {
+            TypeDescriptor {
+                id,
+                name: None,
+                kind,
+                layout: if size == 0 {
+                    LayoutFacts::zst()
+                } else {
+                    LayoutFacts::sized(size, nz4)
+                },
+                js: JsFacts {
+                    is_indirect: indirect,
+                    needs_clone: indirect,
+                    shape: ptr_form.map_or(JsShape::Plain, JsShape::Pointer),
+                    ..JsFacts::plain(id)
+                },
+            }
+        };
+
+    let unit_ty = TypeId(1);
+    let u32_ty = TypeId(2);
+    let a_ty = TypeId(3);
+    let b_ty = TypeId(4);
+    let opaque_ty = TypeId(5);
+    let ref_a_ty = TypeId(6);
+    let raw_a_ty = TypeId(7);
+    let ref_b_ty = TypeId(8);
+    let ref_u32_ty = TypeId(9);
+    let raw_opaque_ty = TypeId(10);
+    let box_a_ty = TypeId(11);
+    let box_b_ty = TypeId(12);
+    let box_u32_ty = TypeId(13);
+    let ref_box_a_ty = TypeId(14);
+    let ref_box_b_ty = TypeId(15);
+    let ref_box_u32_ty = TypeId(16);
+    let raw_ref_a_ty = TypeId(17);
+    let raw_ref_b_ty = TypeId(18);
+    let raw_ref_u32_ty = TypeId(19);
+
+    let def_a = DefinitionId {
+        crate_id: 9,
+        local_hash: 1,
+    };
+    let def_b = DefinitionId {
+        crate_id: 9,
+        local_hash: 2,
+    };
+    let def_box_a = DefinitionId {
+        crate_id: 9,
+        local_hash: 3,
+    };
+    let def_box_b = DefinitionId {
+        crate_id: 9,
+        local_hash: 4,
+    };
+    let def_box_u32 = DefinitionId {
+        crate_id: 9,
+        local_hash: 5,
+    };
+
+    let s_a = interns.intern_str("A");
+    let s_b = interns.intern_str("B");
+    let s_ba = interns.intern_str("BoxA");
+    let s_bb = interns.intern_str("BoxB");
+    let s_bu = interns.intern_str("BoxU32");
+    let s_f = interns.intern_str("f");
+
+    interns
+        .types
+        .insert(mk_desc(unit_ty, TypeKind::Tuple(vec![]), 0, false, None));
+    interns.types.insert(mk_desc(
+        u32_ty,
+        TypeKind::Integer {
+            signed: false,
+            width: IntWidth::W32,
+        },
+        4,
+        false,
+        None,
+    ));
+    let mk_struct = |id: TypeId, def: DefinitionId, name, field_ty: TypeId| {
+        let mut fields = IndexVec::new();
+        fields.push(FieldDescriptor {
+            key: FieldKey::Name(s_f),
+            ty: field_ty,
+            offset: 0,
+        });
+        mk_desc(
+            id,
+            TypeKind::Adt {
+                def,
+                args: vec![],
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name,
+                    fields,
+                    meta: StructMeta::default(),
+                },
+            },
+            4,
+            true,
+            None,
+        )
+    };
+    interns.types.insert(mk_struct(a_ty, def_a, s_a, u32_ty));
+    interns.types.insert(mk_struct(b_ty, def_b, s_b, u32_ty));
+    interns
+        .types
+        .insert(mk_desc(opaque_ty, TypeKind::Opaque, 0, false, None));
+    interns.types.insert(mk_desc(
+        ref_a_ty,
+        TypeKind::Reference {
+            pointee: a_ty,
+            mutable: false,
+        },
+        4,
+        false,
+        Some(PointerForm::Thin),
+    ));
+    interns.types.insert(mk_desc(
+        raw_a_ty,
+        TypeKind::RawPointer {
+            pointee: a_ty,
+            mutable: false,
+        },
+        4,
+        false,
+        Some(PointerForm::Slot),
+    ));
+    interns.types.insert(mk_desc(
+        ref_b_ty,
+        TypeKind::Reference {
+            pointee: b_ty,
+            mutable: false,
+        },
+        4,
+        false,
+        Some(PointerForm::Thin),
+    ));
+    interns.types.insert(mk_desc(
+        ref_u32_ty,
+        TypeKind::Reference {
+            pointee: u32_ty,
+            mutable: false,
+        },
+        4,
+        false,
+        Some(PointerForm::Slot),
+    ));
+    interns.types.insert(mk_desc(
+        raw_opaque_ty,
+        TypeKind::RawPointer {
+            pointee: opaque_ty,
+            mutable: false,
+        },
+        4,
+        false,
+        Some(PointerForm::Slot),
+    ));
+    interns
+        .types
+        .insert(mk_struct(box_a_ty, def_box_a, s_ba, ref_a_ty));
+    interns
+        .types
+        .insert(mk_struct(box_b_ty, def_box_b, s_bb, ref_b_ty));
+    interns
+        .types
+        .insert(mk_struct(box_u32_ty, def_box_u32, s_bu, ref_u32_ty));
+    interns.types.insert(mk_desc(
+        ref_box_a_ty,
+        TypeKind::Reference {
+            pointee: box_a_ty,
+            mutable: false,
+        },
+        4,
+        false,
+        Some(PointerForm::Thin),
+    ));
+    interns.types.insert(mk_desc(
+        ref_box_b_ty,
+        TypeKind::Reference {
+            pointee: box_b_ty,
+            mutable: false,
+        },
+        4,
+        false,
+        Some(PointerForm::Thin),
+    ));
+    interns.types.insert(mk_desc(
+        ref_box_u32_ty,
+        TypeKind::Reference {
+            pointee: box_u32_ty,
+            mutable: false,
+        },
+        4,
+        false,
+        Some(PointerForm::Thin),
+    ));
+    interns.types.insert(mk_desc(
+        raw_ref_a_ty,
+        TypeKind::RawPointer {
+            pointee: ref_a_ty,
+            mutable: false,
+        },
+        4,
+        false,
+        Some(PointerForm::Slot),
+    ));
+    interns.types.insert(mk_desc(
+        raw_ref_b_ty,
+        TypeKind::RawPointer {
+            pointee: ref_b_ty,
+            mutable: false,
+        },
+        4,
+        false,
+        Some(PointerForm::Slot),
+    ));
+    interns.types.insert(mk_desc(
+        raw_ref_u32_ty,
+        TypeKind::RawPointer {
+            pointee: ref_u32_ty,
+            mutable: false,
+        },
+        4,
+        false,
+        Some(PointerForm::Slot),
+    ));
+
+    // Build a function that takes `&BoxA`, `&BoxB`, `&BoxU32` (recording all 3 field-slot
+    // containers) and exposes a raw pointer ONLY to `BoxA.f` (`&&A` -> `*const &A`).
+    let build_base_acc = || -> BoxScanAcc {
+        let mut fb = FuncBuilder::new(
+            ItemId {
+                definition: DefinitionId {
+                    crate_id: 9,
+                    local_hash: 100,
+                },
+                instantiation: 0,
+            },
+            Signature {
+                arguments: vec![ref_box_a_ty, ref_box_b_ty, ref_box_u32_ty],
+                result: unit_ty,
+                abi: AbiSignature::default(),
+            },
+        );
+        let e = FuncBuilder::ENTRY;
+        let p_ba = fb.param(ref_box_a_ty, o0);
+        let p_bb = fb.param(ref_box_b_ty, o0);
+        let p_bu = fb.param(ref_box_u32_ty, o0);
+
+        let _r_a = fb.op(
+            e,
+            OpKind::BorrowView {
+                root: Root::Value(p_ba),
+                path: vec![
+                    Proj::Deref,
+                    Proj::Field {
+                        field: 0,
+                        ty: ref_a_ty,
+                    },
+                ],
+                mutable: false,
+            },
+            raw_a_ty,
+            o0,
+        );
+        let _r_b = fb.op(
+            e,
+            OpKind::BorrowView {
+                root: Root::Value(p_bb),
+                path: vec![
+                    Proj::Deref,
+                    Proj::Field {
+                        field: 0,
+                        ty: ref_b_ty,
+                    },
+                ],
+                mutable: false,
+            },
+            ref_b_ty,
+            o0,
+        );
+        let _r_u = fb.op(
+            e,
+            OpKind::BorrowView {
+                root: Root::Value(p_bu),
+                path: vec![
+                    Proj::Deref,
+                    Proj::Field {
+                        field: 0,
+                        ty: ref_u32_ty,
+                    },
+                ],
+                mutable: false,
+            },
+            ref_u32_ty,
+            o0,
+        );
+        // Take non-observed raw views of `BoxB.f` and `BoxU32.f` as well (recording
+        // `PtrAdt(def_b)` and `PtrInt(W32, false)` in `ref_to_raw_slot_ptrs`), while ONLY
+        // exposing `BoxA.f`'s address (`PtrAdt(def_a)` in `observed_slot_ptrs`).
+        let _raw_fb = fb.op(
+            e,
+            OpKind::RawView {
+                root: Root::Value(p_bb),
+                path: vec![
+                    Proj::Deref,
+                    Proj::Field {
+                        field: 0,
+                        ty: ref_b_ty,
+                    },
+                ],
+                mutable: false,
+            },
+            raw_ref_b_ty,
+            o0,
+        );
+        let _raw_fu = fb.op(
+            e,
+            OpKind::RawView {
+                root: Root::Value(p_bu),
+                path: vec![
+                    Proj::Deref,
+                    Proj::Field {
+                        field: 0,
+                        ty: ref_u32_ty,
+                    },
+                ],
+                mutable: false,
+            },
+            raw_ref_u32_ty,
+            o0,
+        );
+        // Observe `FieldSlotKey::PtrAdt(def_a)` via a raw pointer `*const (&A)` to `BoxA.f`.
+        let raw_fa = fb.op(
+            e,
+            OpKind::RawView {
+                root: Root::Value(p_ba),
+                path: vec![
+                    Proj::Deref,
+                    Proj::Field {
+                        field: 0,
+                        ty: ref_a_ty,
+                    },
+                ],
+                mutable: false,
+            },
+            raw_ref_a_ty,
+            o0,
+        );
+        let _addr = fb.op(
+            e,
+            OpKind::Cast {
+                kind: CastKind::PointerExposeProvenance,
+                v: raw_fa,
+                from: raw_ref_a_ty,
+                to: u32_ty,
+            },
+            u32_ty,
+            o0,
+        );
+        fb.terminate(e, RTerm::Return(None));
+        let func = fb.finish();
+        let mut acc = BoxScanAcc::default();
+        scan_func_for_boxes(&func, &interns.types, &interns, false, &mut acc);
+        acc
+    };
+
+    let mk_ctx = || BoxFinalizeCtx {
+        typed_heap_enabled: true,
+        raw_alloc_reach: RawAllocReach::None,
+        byte_views: ByteViewPlan::proxy_free_elide_scalar(),
+        has_fallback_fn: false,
+    };
+
+    // 1. Positive isolation: observing `PtrAdt(def_a)` boxes ONLY `BoxA`, leaving `BoxB` and
+    //    `BoxU32` completely unboxed!
+    let base = build_base_acc();
+    let plan_iso = base.clone().finalize(mk_ctx());
+    assert!(
+        plan_iso.boxed_defs.contains(&def_box_a),
+        "BoxA holding &A MUST be boxed when PtrAdt(def_a) is observed"
+    );
+    assert!(
+        !plan_iso.boxed_defs.contains(&def_box_b),
+        "BoxB holding &B must NOT be poisoned by PtrAdt(def_a)"
+    );
+    assert!(
+        !plan_iso.boxed_defs.contains(&def_box_u32),
+        "BoxU32 holding &u32 must NOT be poisoned by PtrAdt(def_a)"
+    );
+
+    // 2. Fail-closed: directly observing `PtrOpaque` must wildcard-match EVERY `Ptr*` container.
+    let mut acc_opaque = base.clone();
+    acc_opaque
+        .observed_slot_ptrs
+        .insert(FieldSlotKey::PtrOpaque);
+    let plan_opaque = acc_opaque.finalize(mk_ctx());
+    assert!(
+        plan_opaque.boxed_defs.contains(&def_box_a)
+            && plan_opaque.boxed_defs.contains(&def_box_b)
+            && plan_opaque.boxed_defs.contains(&def_box_u32),
+        "PtrOpaque observed MUST fail closed and box all Ptr* containers: {:?}",
+        plan_opaque.boxed_defs
+    );
+
+    // 3. Fail-closed: `slot_ptr_edges` containing `(PtrOpaque, PtrAdt(def_a))` with `PtrAdt(def_a)`
+    //    observed propagates backward to `PtrOpaque` and wildcard-boxes `BoxB` and `BoxU32`.
+    let mut acc_edge = base;
+    acc_edge
+        .slot_ptr_edges
+        .insert((FieldSlotKey::PtrOpaque, FieldSlotKey::PtrAdt(def_a)));
+    let plan_edge = acc_edge.finalize(mk_ctx());
+    assert!(
+        plan_edge.boxed_defs.contains(&def_box_b) && plan_edge.boxed_defs.contains(&def_box_u32),
+        "slot_ptr_edges(PtrOpaque, PtrAdt(def_a)) with observed PtrAdt(def_a) MUST fail closed and box BoxB & BoxU32"
+    );
+}
+
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "verifies CallSemantic::RawParts, OpKind::NativeMap direct key, and narrowed sole_adt_only embedding checks"
+)]
+fn identity_only_raw_parts_native_map_and_narrowed_sole_adt_only() {
+    use mires_jir_ssa::repr::{
+        FuncBuilder, NativeMapAction, NativeMapKey, NativeMapMeta, NativeMapOp, NativeMapStorage,
+        OpKind, Proj, RCallee, RTerm, Root,
+    };
+    use mires_object::index_vec::IndexVec;
+    use mires_object::jir::origin::{CallerLocation, OriginId};
+    use mires_object::jir::semantic::{AbiSignature, CallSemantic, ItemId, Signature};
+    use mires_object::jir::types::{
+        AdtKind, FieldDescriptor, FieldKey, IntWidth, JsFacts, JsShape, LayoutFacts, NominalAbi,
+        PinnedBoundary, PointerForm, StructBoundaryKind, StructMeta, TypeDescriptor, TypeKind,
+    };
+    use std::num::NonZeroU64;
+
+    let mut interns = Interns::new();
+    let o0 = OriginId(0);
+    let nz4 = NonZeroU64::new(4).unwrap();
+    let mk_desc =
+        |id: TypeId, kind: TypeKind, size: u64, indirect: bool, ptr_form: Option<PointerForm>| {
+            TypeDescriptor {
+                id,
+                name: None,
+                kind,
+                layout: LayoutFacts::sized(size, nz4),
+                js: JsFacts {
+                    is_indirect: indirect,
+                    needs_clone: indirect,
+                    shape: ptr_form.map_or(JsShape::Plain, JsShape::Pointer),
+                    ..JsFacts::plain(id)
+                },
+            }
+        };
+
+    let u32_ty = TypeId(1);
+    let bool_ty = TypeId(2);
+    let schema_ty = TypeId(3);
+    let ref_schema_ty = TypeId(4);
+    let raw_schema_ty = TypeId(5);
+    let map_ty = TypeId(6);
+    let ref_map_ty = TypeId(7);
+    let other_ty = TypeId(8);
+    let wrap_ty = TypeId(9);
+
+    let schema_def = DefinitionId {
+        crate_id: 7,
+        local_hash: 1,
+    };
+    let map_def = DefinitionId {
+        crate_id: 7,
+        local_hash: 2,
+    };
+    let other_def = DefinitionId {
+        crate_id: 7,
+        local_hash: 3,
+    };
+    let wrap_def = DefinitionId {
+        crate_id: 7,
+        local_hash: 4,
+    };
+    let dyn_def = DefinitionId {
+        crate_id: 7,
+        local_hash: 5,
+    };
+
+    let s_schema = interns.intern_str("Schema");
+    let s_map = interns.intern_str("HashMap");
+    let s_other = interns.intern_str("Other");
+    let s_wrap = interns.intern_str("Wrap");
+    let s_f = interns.intern_str("f");
+    let s_entry_fn = interns.intern_str("hashmap_entry");
+
+    interns.types.insert(mk_desc(
+        u32_ty,
+        TypeKind::Integer {
+            signed: false,
+            width: IntWidth::W32,
+        },
+        4,
+        false,
+        None,
+    ));
+    interns
+        .types
+        .insert(mk_desc(bool_ty, TypeKind::Bool, 1, false, None));
+    let mk_struct = |id: TypeId, def: DefinitionId, name, fty: TypeId| {
+        let mut fields = IndexVec::new();
+        fields.push(FieldDescriptor {
+            key: FieldKey::Name(s_f),
+            ty: fty,
+            offset: 0,
+        });
+        mk_desc(
+            id,
+            TypeKind::Adt {
+                def,
+                args: vec![],
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name,
+                    fields,
+                    meta: StructMeta::default(),
+                },
+            },
+            8,
+            true,
+            None,
+        )
+    };
+    interns
+        .types
+        .insert(mk_struct(schema_ty, schema_def, s_schema, u32_ty));
+    interns
+        .types
+        .insert(mk_struct(other_ty, other_def, s_other, u32_ty));
+    interns
+        .types
+        .insert(mk_struct(wrap_ty, wrap_def, s_wrap, schema_ty));
+    interns.types.insert(mk_desc(
+        ref_schema_ty,
+        TypeKind::Reference {
+            pointee: schema_ty,
+            mutable: false,
+        },
+        4,
+        false,
+        Some(PointerForm::Thin),
+    ));
+    interns.types.insert(mk_desc(
+        raw_schema_ty,
+        TypeKind::RawPointer {
+            pointee: schema_ty,
+            mutable: false,
+        },
+        4,
+        false,
+        Some(PointerForm::Slot),
+    ));
+    interns.types.insert(mk_desc(
+        map_ty,
+        TypeKind::Adt {
+            def: map_def,
+            args: vec![raw_schema_ty, u32_ty],
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
+            kind: AdtKind::Struct {
+                name: s_map,
+                fields: IndexVec::new(),
+                meta: StructMeta {
+                    boundary_kind: StructBoundaryKind::StdHashMap,
+                    ..StructMeta::default()
+                },
+            },
+        },
+        8,
+        true,
+        None,
+    ));
+    interns.types.insert(mk_desc(
+        ref_map_ty,
+        TypeKind::Reference {
+            pointee: map_ty,
+            mutable: false,
+        },
+        4,
+        false,
+        Some(PointerForm::Thin),
+    ));
+
+    #[derive(Clone, Copy)]
+    enum Mode {
+        RawPartsEntry,
+        NativeMapDirectKey,
+        FailNativeMapValSlot,
+    }
+    let scan_mode = |mode: Mode| -> BoxScanAcc {
+        let mut fb = FuncBuilder::new(
+            ItemId {
+                definition: DefinitionId {
+                    crate_id: 7,
+                    local_hash: 99,
+                },
+                instantiation: 0,
+            },
+            Signature {
+                arguments: vec![ref_schema_ty, ref_map_ty, u32_ty],
+                result: bool_ty,
+                abi: AbiSignature::default(),
+            },
+        );
+        let e = FuncBuilder::ENTRY;
+        let p_s = fb.param(ref_schema_ty, o0);
+        let p_m = fb.param(ref_map_ty, o0);
+        let p_k = fb.param(u32_ty, o0);
+        let raw_s = fb.op(
+            e,
+            OpKind::RawView {
+                root: Root::Value(p_s),
+                path: vec![Proj::Deref],
+                mutable: false,
+            },
+            raw_schema_ty,
+            o0,
+        );
+        match mode {
+            Mode::RawPartsEntry => {
+                let _ = fb.op(
+                    e,
+                    OpKind::Call {
+                        callee: RCallee::Direct {
+                            item: ItemId {
+                                definition: DefinitionId {
+                                    crate_id: 7,
+                                    local_hash: 100,
+                                },
+                                instantiation: 0,
+                            },
+                            link_name: s_entry_fn,
+                        },
+                        args: vec![p_m, raw_s],
+                        semantic: CallSemantic::RawParts,
+                        track_caller: CallerLocation::None,
+                    },
+                    bool_ty,
+                    o0,
+                );
+            }
+            Mode::NativeMapDirectKey => {
+                let _ = fb.op(
+                    e,
+                    OpKind::NativeMap(Box::new(NativeMapOp {
+                        meta: NativeMapMeta {
+                            map_ty,
+                            key_ty: raw_schema_ty,
+                            storage: NativeMapStorage::JsSet,
+                            checks_hash_capacity: false,
+                        },
+                        action: NativeMapAction::Has {
+                            map: p_m,
+                            key: NativeMapKey::Direct {
+                                val: raw_s,
+                                is_bool: false,
+                            },
+                        },
+                    })),
+                    bool_ty,
+                    o0,
+                );
+            }
+            Mode::FailNativeMapValSlot => {
+                fb.effect(
+                    e,
+                    OpKind::NativeMap(Box::new(NativeMapOp {
+                        meta: NativeMapMeta {
+                            map_ty,
+                            key_ty: u32_ty,
+                            storage: NativeMapStorage::JsMap {
+                                val_ty: raw_schema_ty,
+                                unboxed_values: false,
+                                preserve_key: false,
+                                is_btree_str: false,
+                            },
+                            checks_hash_capacity: false,
+                        },
+                        action: NativeMapAction::Insert {
+                            map: p_m,
+                            key: NativeMapKey::Direct {
+                                val: p_k,
+                                is_bool: false,
+                            },
+                            val: raw_s,
+                        },
+                    })),
+                    o0,
+                );
+            }
+        }
+        fb.terminate(e, RTerm::Return(None));
+        let func = fb.finish();
+        let mut acc = BoxScanAcc::default();
+        scan_func_for_boxes(&func, &interns.types, &interns, false, &mut acc);
+        acc
+    };
+
+    let mk_ctx = || BoxFinalizeCtx {
+        typed_heap_enabled: true,
+        raw_alloc_reach: RawAllocReach::None,
+        byte_views: ByteViewPlan::proxy_free_elide_scalar(),
+        has_fallback_fn: false,
+    };
+
+    // 1. Positive: `CallSemantic::RawParts` and `OpKind::NativeMap` direct key classify as
+    //    `identity_map_key_ptrs` and stay unboxed with `plain_box_only == false`.
+    for (label, mode) in [
+        ("CallSemantic::RawParts", Mode::RawPartsEntry),
+        ("OpKind::NativeMap direct key", Mode::NativeMapDirectKey),
+    ] {
+        let acc = scan_mode(mode);
+        let plan = acc.clone().finalize(mk_ctx());
+        assert!(
+            acc.identity_map_key_ptrs.boxed_defs.contains(&schema_def),
+            "{label}: must classify Schema into identity_map_key_ptrs"
+        );
+        assert!(
+            !plan.boxed_defs.contains(&schema_def),
+            "{label}: Schema must stay unboxed"
+        );
+        assert!(
+            !plan.plain_box_only,
+            "{label}: plain_box_only MUST stay false for _boxed identity caching"
+        );
+    }
+
+    // 2. Negative: `OpKind::NativeMap` using raw ptr as VALUE slot MUST fail closed.
+    let acc_val = scan_mode(Mode::FailNativeMapValSlot);
+    assert!(
+        !acc_val
+            .identity_map_key_ptrs
+            .boxed_defs
+            .contains(&schema_def)
+            && (acc_val.boxed.boxed_defs.contains(&schema_def)
+                || acc_val.copy_one_boxed.boxed_defs.contains(&schema_def)),
+        "NativeMap value-slot raw ptr MUST fail closed and box Schema"
+    );
+
+    // 3. Narrowed `sole_adt_only`: unrelated `dyn_unref_principals` + unrelated non-embedding
+    //    boxed `Other` must NOT force `Schema` into `boxed_defs` (still keeps `plain_box_only=false`).
+    let mut acc_unrelated = scan_mode(Mode::RawPartsEntry);
+    acc_unrelated.dyn_unref_principals.insert(dyn_def);
+    acc_unrelated.needs_weakmap_box.insert(other_def);
+    acc_unrelated.boxed.record(
+        &interns.types,
+        None,
+        other_ty,
+        &mut acc_unrelated.adt_inline_embeds,
+    );
+    let plan_unrelated = acc_unrelated.finalize(mk_ctx());
+    assert!(
+        plan_unrelated.boxed_defs.contains(&other_def),
+        "Other must remain boxed so narrowed sole_adt_only is exercised against a non-empty boxed_defs"
+    );
+    assert!(
+        !plan_unrelated.boxed_defs.contains(&schema_def),
+        "unrelated dyn_unref_principals and non-embedding boxed Other must not box Schema"
+    );
+    assert!(
+        !plan_unrelated.plain_box_only,
+        "elided identity_map_key_ptrs MUST keep plain_box_only = false"
+    );
+
+    // 4. Fail-closed `sole_adt_only`: when a boxed `Wrap { f: Schema }` inline-embeds `Schema`,
+    //    `Schema` MUST merge into `boxed_defs`!
+    let mut acc_embed = scan_mode(Mode::RawPartsEntry);
+    acc_embed.needs_weakmap_box.insert(wrap_def);
+    acc_embed.boxed.record(
+        &interns.types,
+        None,
+        wrap_ty,
+        &mut acc_embed.adt_inline_embeds,
+    );
+    let plan_embed = acc_embed.finalize(mk_ctx());
+    assert!(
+        plan_embed.boxed_defs.contains(&schema_def),
+        "boxed Wrap inline-embedding Schema MUST force Schema into boxed_defs"
+    );
+
+    // 5. Fail-closed `sole_adt_only`: `Schema` in `needs_weakmap_box` MUST merge into `boxed_defs`.
+    let mut acc_wm = scan_mode(Mode::RawPartsEntry);
+    acc_wm.needs_weakmap_box.insert(schema_def);
+    let plan_wm = acc_wm.finalize(mk_ctx());
+    assert!(
+        plan_wm.boxed_defs.contains(&schema_def),
+        "Schema in needs_weakmap_box MUST force Schema into boxed_defs"
+    );
+}

@@ -544,7 +544,11 @@ fn emit_spread_and_mixin_methods(bctx: &PropsBuilderCtx<'_>) -> Vec<TokenStream>
                 __mires_key: &str,
                 __mires_val: ::mires_react::__private::mires::JsValue,
             ) -> Self {
-                self.#rest_ident.set(__mires_key, __mires_val);
+                ::mires_react::__private::props_set_rest(
+                    self.#rest_ident,
+                    __mires_key,
+                    __mires_val,
+                );
                 self
             }
         });
@@ -644,8 +648,8 @@ fn emit_single_optional_setter(p: &ComponentParam) -> Option<TokenStream> {
                 if let ::core::option::Option::Some(__mires_in) =
                     ::core::convert::Into::into(__mires_value)
                 {
-                    ::mires_react::__private::props_assign_obj(
-                        &self.#field_ident.as_object(),
+                    ::mires_react::__private::props_assign_obj_val(
+                        self.#field_ident.as_object(),
                         __mires_in.as_object(),
                     );
                 }
@@ -844,8 +848,8 @@ pub(super) fn emit_spread_trait_and_impls(bctx: &PropsBuilderCtx<'_>) -> TokenSt
 
             #[inline(always)]
             fn __mires_apply_spread(self, __mires_builder: #builder_ty) -> Self::Output {
-                ::mires_react::__private::props_assign_obj(
-                    &__mires_builder.#rest_ident.as_object(),
+                ::mires_react::__private::props_assign_obj_val(
+                    __mires_builder.#rest_ident.as_object(),
                     self.as_object(),
                 );
                 __mires_builder
@@ -862,8 +866,8 @@ pub(super) fn emit_spread_trait_and_impls(bctx: &PropsBuilderCtx<'_>) -> TokenSt
 
             #[inline(always)]
             fn __mires_apply_spread(self, __mires_builder: #builder_ty) -> Self::Output {
-                ::mires_react::__private::props_assign_obj(
-                    &__mires_builder.#rest_ident.as_object(),
+                ::mires_react::__private::props_assign_obj_val(
+                    __mires_builder.#rest_ident.as_object(),
                     self,
                 );
                 __mires_builder
@@ -901,8 +905,8 @@ pub(super) fn emit_spread_trait_and_impls(bctx: &PropsBuilderCtx<'_>) -> TokenSt
 
             #[inline(always)]
             fn __mires_apply_spread(self, __mires_builder: #builder_ty) -> Self::Output {
-                ::mires_react::__private::props_assign_obj(
-                    &__mires_builder.#rest_ident.as_object(),
+                ::mires_react::__private::props_assign_obj_val(
+                    __mires_builder.#rest_ident.as_object(),
                     (*self).as_object(),
                 );
                 __mires_builder
@@ -940,8 +944,8 @@ pub(super) fn emit_spread_trait_and_impls(bctx: &PropsBuilderCtx<'_>) -> TokenSt
             #[inline(always)]
             fn __mires_apply_spread(self, __mires_builder: #builder_ty) -> Self::Output {
                 let __mires_p = self;
-                ::mires_react::__private::props_assign_obj(
-                    &__mires_builder.#rest_ident.as_object(),
+                ::mires_react::__private::props_assign_obj_val(
+                    __mires_builder.#rest_ident.as_object(),
                     __mires_p.#rest_ident.as_object(),
                 );
                 #builder_ident {

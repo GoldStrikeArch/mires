@@ -766,19 +766,19 @@ pub(super) fn callee_has_entry_early_exit(callee: &Func) -> bool {
     false
 }
 
-/// Whether `callee` is an acyclic, non-diverging helper with a branching `ENTRY` block that has a
-/// compact fast-exit path (`<= 6` blocks, no non-noop `Invoke`) to `RTerm::Return(_)` containing
-/// either zero non-leaf calls (cache hit) or a single direct call (fast-path closure invocation).
+/// Whether `callee` is an acyclic, non-diverging helper containing a branch that has a compact
+/// fast-exit path (`<= 8` blocks, no non-noop `Invoke`) from `ENTRY` to `RTerm::Return(_)`
+/// containing either zero non-leaf calls (cache hit) or a single direct call (fast-path closure
+/// invocation, e.g. `State::Detached => base(payload, ctx)`).
 pub(super) fn callee_has_fast_exit_closure_path(callee: &Func) -> bool {
     if callee.blocks.len() < 2 || callee_always_diverges(callee) || callee_has_loop(callee) {
         return false;
     }
-    let entry_succs: BTreeSet<RBlockId> = callee.blocks[RBlockId(0)]
-        .term
-        .successors()
-        .into_iter()
-        .collect();
-    if entry_succs.len() < 2 {
+    let has_branch = callee.blocks.iter().any(|block| {
+        let succs: BTreeSet<RBlockId> = block.term.successors().into_iter().collect();
+        succs.len() >= 2
+    });
+    if !has_branch {
         return false;
     }
     // Track minimum non-leaf calls seen reaching each block (`u8::MAX` = unvisited).
@@ -808,7 +808,7 @@ pub(super) fn callee_has_fast_exit_closure_path(callee: &Func) -> bool {
         if matches!(block.term, RTerm::Return(_)) {
             return true;
         }
-        if depth >= 6 {
+        if depth >= 8 {
             continue;
         }
         for succ in block.term.successors() {
@@ -821,32 +821,247 @@ pub(super) fn callee_has_fast_exit_closure_path(callee: &Func) -> bool {
     false
 }
 
-/// Whether `callee` takes a mutable reference (`&mut Struct` / `&mut Tuple`) to a non-ZST,
-/// non-union aggregate parameter (such as an iterator adapter state machine `&mut Self`), where
-/// inlining exposes partial escape analysis (PEA) scalarization of the mutable state struct.
+/// Whether `callee` takes either:
+/// - a mutable reference (`&mut Struct` / `&mut Tuple`) to a non-ZST, non-union aggregate
+///   parameter (such as `Iterator::next(&mut self)` or `Iterator::try_fold(&mut self, ...)`), OR
+/// - a by-value indirect `Struct` / `Tuple` parameter (non-ZST, non-union, non-special-repr,
+///   non-boundary) on a closure-taking or `#[inline]` helper (such as
+///   `FlattenCompat::iter_try_fold(mut self, acc, fold)` or `Iterator::fold(self, init, f)`),
+///
+/// where inlining exposes partial escape analysis (PEA) scalarization of the iterator state.
 pub(super) fn callee_has_mut_struct_param(callee: &Func, table: &TypeTable) -> bool {
+    let allow_by_value_struct =
+        callee.sig.abi.inline.wants_inline() || callee_takes_closure_param(callee, table);
     callee.sig.arguments.iter().any(|&arg_ty| {
-        let Some(TypeKind::Reference {
-            pointee,
-            mutable: true,
-        }) = table.get(table.peeled(arg_ty)).map(|d| &d.kind)
-        else {
+        let peeled_arg = table.peeled(arg_ty);
+        let Some(arg_desc) = table.get(peeled_arg) else {
             return false;
         };
-        let peeled_pt = table.peeled(*pointee);
-        if table.is_zst(peeled_pt) || table.crosses_transparent_union(peeled_pt) {
-            return false;
+        match &arg_desc.kind {
+            TypeKind::Reference {
+                pointee,
+                mutable: true,
+            } => {
+                let peeled_pt = table.peeled(*pointee);
+                if table.is_zst(peeled_pt) || table.crosses_transparent_union(peeled_pt) {
+                    return false;
+                }
+                matches!(
+                    table.get(peeled_pt).map(|d| &d.kind),
+                    Some(
+                        TypeKind::Adt {
+                            kind: AdtKind::Struct { .. },
+                            ..
+                        } | TypeKind::Tuple(_)
+                    )
+                )
+            }
+            TypeKind::Adt {
+                kind: AdtKind::Struct { .. },
+                ..
+            }
+            | TypeKind::Tuple(_)
+                if allow_by_value_struct =>
+            {
+                arg_desc.layout.is_sized()
+                    && !arg_desc.layout.is_zst()
+                    && arg_desc.js.is_indirect
+                    && !table.crosses_transparent_union(peeled_arg)
+                    && !arg_desc.candidate().is_special_repr()
+                    && arg_desc.boundary_kind() == mires_object::jir::types::BoundaryKind::None
+            }
+            _ => false,
         }
-        matches!(
-            table.get(peeled_pt).map(|d| &d.kind),
-            Some(
-                TypeKind::Adt {
-                    kind: AdtKind::Struct { .. },
-                    ..
-                } | TypeKind::Tuple(_)
-            )
-        )
     })
+}
+
+/// Whether `callee` returns a non-ZST, PEA-eligible aggregate (an indirect struct/tuple with
+/// `1..=8` live fields, or a 2-variant enum whose live payload is an indirect struct/tuple — e.g.
+/// iterator adapters such as `FlatMap`, `FilterMap`, `Map`, `Chain`, `Zip`, or `Option<Iter>`).
+pub(super) fn callee_returns_pea_aggregate(callee: &Func, table: &TypeTable) -> bool {
+    use mires_object::jir::types::BoundaryKind;
+
+    let peeled = table.peeled(callee.sig.result);
+    let Some(desc) = table.get(peeled) else {
+        return false;
+    };
+    if !desc.layout.is_sized()
+        || desc.layout.is_zst()
+        || table.crosses_transparent_union(peeled)
+        || desc.candidate().is_special_repr()
+    {
+        return false;
+    }
+    let boundary_ok = matches!(
+        desc.boundary_kind(),
+        BoundaryKind::None | BoundaryKind::Option
+    );
+    if !boundary_ok {
+        return false;
+    }
+    match &desc.kind {
+        TypeKind::Tuple(elems) if desc.js.is_indirect => {
+            let live = elems.iter().filter(|&&t| !table.is_zst(t)).count();
+            (1..=super::SPEED_REPR_SOLE_MAX_STRUCT_FIELDS).contains(&live)
+        }
+        TypeKind::Adt {
+            kind: AdtKind::Struct { fields, .. },
+            ..
+        } if desc.js.is_indirect => {
+            let live = fields.iter().filter(|f| !table.is_zst(f.ty)).count();
+            (1..=super::SPEED_REPR_SOLE_MAX_STRUCT_FIELDS).contains(&live)
+        }
+        TypeKind::Adt {
+            kind: AdtKind::Enum { variants, .. },
+            ..
+        } if variants.len() <= 2 => variants.iter().any(|v| {
+            let live_tys: Vec<TypeId> = v
+                .fields
+                .iter()
+                .map(|f| f.ty)
+                .filter(|&ty| !table.is_zst(ty))
+                .collect();
+            if !(1..=super::SPEED_REPR_SOLE_MAX_STRUCT_FIELDS).contains(&live_tys.len()) {
+                return false;
+            }
+            desc.js.is_indirect
+                || live_tys.iter().any(|&fty| {
+                    let pf = table.peeled(fty);
+                    table.get(pf).is_some_and(|fd| {
+                        fd.js.is_indirect
+                            && !fd.candidate().is_special_repr()
+                            && matches!(
+                                fd.kind,
+                                TypeKind::Adt {
+                                    kind: AdtKind::Struct { .. },
+                                    ..
+                                } | TypeKind::Tuple(_)
+                            )
+                    })
+                })
+        }),
+        _ => false,
+    }
+}
+
+/// Whether the return value of `site` flows (directly, through SSA forwarding/projections/
+/// aggregates/block arguments, or through a local `Cell`) into at least one looping block of
+/// `caller`, meaning inlining this constructor exposes its fields to loop-level PEA/DCE/GVN.
+pub(super) fn site_result_consumed_in_loop(
+    caller: &Func,
+    site: &Site,
+    looping: &IndexVec<RBlockId, bool>,
+) -> bool {
+    if !looping.iter().any(|&l| l) {
+        return false;
+    }
+    let Some(res) = caller
+        .blocks
+        .get(site.block)
+        .and_then(|b| b.op(site.op))
+        .and_then(|op| op.result)
+    else {
+        return false;
+    };
+    let mut tracked_vals: BTreeSet<ValueId> = BTreeSet::from([res]);
+    let mut tracked_cells: BTreeSet<crate::jir::repr::CellId> = BTreeSet::new();
+    let mut changed = true;
+    let mut rounds = 0usize;
+    while changed && rounds < 8 {
+        changed = false;
+        rounds += 1;
+        for (bid, block) in caller.blocks.iter_enumerated() {
+            let in_loop = looping.get(bid).copied().unwrap_or(false);
+            for op in block.all_ops() {
+                let mut uses_tracked_val = false;
+                op.kind.for_each_use(|v| {
+                    if tracked_vals.contains(&v) {
+                        uses_tracked_val = true;
+                    }
+                });
+                let uses_tracked_cell = match &op.kind {
+                    OpKind::CellLoad(c)
+                    | OpKind::CellStore { cell: c, .. }
+                    | OpKind::BorrowView {
+                        root: crate::jir::repr::Root::Cell(c),
+                        ..
+                    }
+                    | OpKind::RawView {
+                        root: crate::jir::repr::Root::Cell(c),
+                        ..
+                    } => tracked_cells.contains(c),
+                    _ => false,
+                };
+                if in_loop && (uses_tracked_val || uses_tracked_cell) {
+                    return true;
+                }
+                if uses_tracked_val {
+                    if let OpKind::CellStore { cell, .. } = op.kind {
+                        if tracked_cells.len() < 16 && tracked_cells.insert(cell) {
+                            changed = true;
+                        }
+                    }
+                    if let Some(out) = op.result {
+                        let propagates = matches!(
+                            op.kind,
+                            OpKind::Copy(_)
+                                | OpKind::Move(_)
+                                | OpKind::Field { .. }
+                                | OpKind::Aggregate { .. }
+                                | OpKind::Cast { .. }
+                                | OpKind::BorrowView { .. }
+                                | OpKind::RawView { .. }
+                                | OpKind::SetField { .. }
+                        );
+                        if propagates && tracked_vals.len() < 64 && tracked_vals.insert(out) {
+                            changed = true;
+                        }
+                    }
+                }
+                if uses_tracked_cell {
+                    if let Some(out) = op.result {
+                        let propagates = matches!(
+                            op.kind,
+                            OpKind::CellLoad(_)
+                                | OpKind::BorrowView { .. }
+                                | OpKind::RawView { .. }
+                        );
+                        if propagates && tracked_vals.len() < 64 && tracked_vals.insert(out) {
+                            changed = true;
+                        }
+                    }
+                }
+            }
+            if in_loop {
+                let mut term_uses_tracked = false;
+                block.term.for_each_use(|v| {
+                    if tracked_vals.contains(&v) {
+                        term_uses_tracked = true;
+                    }
+                });
+                if term_uses_tracked {
+                    return true;
+                }
+            }
+            for (target, args) in block.term.edges() {
+                let target_in_loop = looping.get(target).copied().unwrap_or(false);
+                let target_params = &caller.blocks[target].params;
+                for (pos, &arg) in args.iter().enumerate() {
+                    if tracked_vals.contains(&arg) {
+                        if in_loop || target_in_loop {
+                            return true;
+                        }
+                        if let Some(&param) = target_params.get(pos) {
+                            if tracked_vals.len() < 64 && tracked_vals.insert(param) {
+                                changed = true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    false
 }
 
 fn is_closure_ty(mut ty: TypeId, table: &TypeTable) -> bool {

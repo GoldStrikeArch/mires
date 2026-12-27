@@ -54,9 +54,10 @@ pub(super) struct TypeAudit {
     /// `HostHashMap` TypeIds observed through inlined raw `mires.map.*` ops (`new`/`len`/`has`),
     /// which assume JS `Map` representation and therefore must stay on Tier-2 (never Tier-1).
     pub(super) maps_with_inlined_raw_map: BTreeSet<TypeId>,
-    /// Map TypeIds whose native iterator appears in `OpKind::Deref` or a multi-use `OpKind::Copy`,
-    /// requiring snapshot `{ a, i }` iterators so shallow copies remain independent cursors.
-    pub(super) maps_with_iter_copy: BTreeSet<TypeId>,
+    /// Active auxiliary iterator `TypeId`s appearing in an aliased `OpKind::Deref`, a same-path
+    /// multi-use `OpKind::Copy`, or `NativeMapAction::SlotReadVal`, requiring snapshot `{ a, i }`
+    /// cursors for that specific iterator family so shallow copies remain independent.
+    pub(super) copied_iter_types: BTreeSet<TypeId>,
     /// `NativeMapMeta` already baked into reachable caller functions by an earlier pre-Phase-O
     /// `plan_and_commit` + Phase O inlining pass (`None` marks conflicting metas for the same map).
     pub(super) baked_native_map_meta: BTreeMap<TypeId, Option<mires_jir_ssa::repr::NativeMapMeta>>,
@@ -95,6 +96,7 @@ pub(super) struct AuditTypeMemo<'a> {
     raw_view_maps: HashMap<TypeTableKey<'a>, HashSet<TypeId>>,
     all_boxes: HashMap<TypeTableKey<'a>, HashSet<TypeId>>,
     iter_maps_by_value: HashMap<TypeTableKey<'a>, HashSet<TypeId>>,
+    copied_iter_by_value: HashMap<TypeTableKey<'a>, HashSet<TypeId>>,
     iter_maps_with_adt_args: HashMap<TypeTableKey<'a>, HashSet<TypeId>>,
     contains_iter_by_value: HashMap<TypeTableKey<'a>, HashMap<TypeId, bool>>,
 }
@@ -565,6 +567,34 @@ impl<'a> AuditTypeMemo<'a> {
             &mut |current| {
                 if let Some((_, owners)) = lookup_active_iter(table, current, active_iter_types) {
                     out.extend(owners.iter().copied());
+                }
+            },
+        );
+    }
+
+    pub(super) fn collect_copied_iter_types(
+        &mut self,
+        table: &'a TypeTable,
+        ty: TypeId,
+        active_iter_types: &BTreeMap<TypeId, BTreeSet<TypeId>>,
+        out: &mut BTreeSet<TypeId>,
+    ) {
+        if active_iter_types.is_empty() {
+            return;
+        }
+        let visited = self
+            .copied_iter_by_value
+            .entry(TypeTableKey::of(table))
+            .or_default();
+        visit_types_with_memo(
+            table,
+            ty,
+            TypeWalk::ByValue,
+            ZstPolicy::Traverse,
+            visited,
+            &mut |current| {
+                if let Some((iter_ty, _)) = lookup_active_iter(table, current, active_iter_types) {
+                    out.insert(iter_ty);
                 }
             },
         );
@@ -1087,15 +1117,385 @@ fn const_tree_is_map_free(
                 depth + 1,
             )
         }
-        // Fail closed on addresses, non-empty slice addresses, non-zero/type globals, static
-        // projections, const slots, and trait-object consts.
-        ConstTree::Address(_)
-        | ConstTree::SliceAddress { .. }
+        ConstTree::Address(_) => match types.get(peeled).map(|d| &d.kind) {
+            Some(TypeKind::Integer { .. }) => true,
+            Some(TypeKind::Reference { pointee, .. } | TypeKind::RawPointer { pointee, .. }) => {
+                !is_direct_map_or_iter(types, *pointee, active_iter_types)
+            }
+            _ => false,
+        },
+        // Fail closed on non-empty slice addresses, non-zero/type globals, static projections,
+        // const slots, and trait-object consts.
+        ConstTree::SliceAddress { .. }
         | ConstTree::Global { .. }
         | ConstTree::StaticField { .. }
         | ConstTree::StaticSlice { .. }
         | ConstTree::ConstSlot { .. }
         | ConstTree::Dyn { .. } => false,
+    }
+}
+
+/// Walks a `ConstTree` initializer structurally and disqualifies ONLY collection/iterator types
+/// that are actually constructed as live runtime values inside `tree` (or inside subtrees that
+/// cannot be proven map-free).
+///
+/// Crucially, empty containers (`Vec::new()` / `VecDeque::new()` with dangling
+/// `ConstTree::Address`, `Option::None`, `MaybeUninit::uninit()`, `UnsafeCell`, `PhantomData`)
+/// construct zero collection instances and do NOT poison unrelated collections mentioned only in
+/// type parameters.
+#[expect(
+    clippy::too_many_arguments,
+    clippy::too_many_lines,
+    reason = "structural ConstTree walker handles unpeeled transparent wrappers, unions, and all ConstTree variants fail-closed"
+)]
+fn collect_const_tree_disqualified_maps<'a>(
+    tree: &ConstTree,
+    types: &'a TypeTable,
+    interns: &'a Interns,
+    ty: TypeId,
+    table: &'a BTreeMap<JsName, LinkItem>,
+    active_iter_types: &BTreeMap<TypeId, BTreeSet<TypeId>>,
+    memo: &mut AuditTypeMemo<'a>,
+    out: &mut BTreeSet<TypeId>,
+    depth: u32,
+) {
+    let mut disqualify_ty = |t: TypeId| {
+        memo.collect_collections(types, t, out);
+        memo.collect_iter_maps_with_adt_args(types, t, active_iter_types, out);
+    };
+    if depth >= 16 {
+        disqualify_ty(ty);
+        return;
+    }
+    let unpeeled_kind = types.get(ty).map(|d| &d.kind);
+    if matches!(tree, ConstTree::Unit)
+        && (types.is_zst(ty)
+            || types.crosses_transparent_union(ty)
+            || matches!(
+                unpeeled_kind,
+                Some(TypeKind::Adt {
+                    kind: AdtKind::Union { .. },
+                    ..
+                })
+            ))
+    {
+        return;
+    }
+    if is_unpeeled_direct_map_or_iter(types, ty, active_iter_types) {
+        disqualify_ty(ty);
+        return;
+    }
+    if let ConstTree::Aggregate(fields) = tree {
+        if let Some(TypeKind::Adt {
+            kind: AdtKind::Union { .. },
+            ..
+        }) = unpeeled_kind
+        {
+            if fields.is_empty() {
+                return;
+            }
+            if fields.len() == 1 {
+                if let Some(inner_ty) = single_non_zst_union_field(types, ty) {
+                    collect_const_tree_disqualified_maps(
+                        &fields[0],
+                        types,
+                        interns,
+                        inner_ty,
+                        table,
+                        active_iter_types,
+                        memo,
+                        out,
+                        depth + 1,
+                    );
+                    return;
+                }
+            }
+            disqualify_ty(ty);
+            return;
+        }
+        if let Some(TypeKind::Adt {
+            kind: AdtKind::Struct {
+                fields: sfields, ..
+            },
+            ..
+        }) = unpeeled_kind
+        {
+            if sfields.len() == fields.len() {
+                for (f_tree, f_desc) in fields.iter().zip(sfields) {
+                    collect_const_tree_disqualified_maps(
+                        f_tree,
+                        types,
+                        interns,
+                        f_desc.ty,
+                        table,
+                        active_iter_types,
+                        memo,
+                        out,
+                        depth + 1,
+                    );
+                }
+                return;
+            }
+        }
+    } else if let ConstTree::Variant { variant, fields } = tree {
+        if let Some(TypeKind::Adt {
+            kind: AdtKind::Enum { variants, .. },
+            ..
+        }) = unpeeled_kind
+        {
+            if fields.is_empty() {
+                return;
+            }
+            let Some(vdesc) = variants.get(*variant) else {
+                disqualify_ty(ty);
+                return;
+            };
+            if vdesc.fields.len() != fields.len() {
+                disqualify_ty(ty);
+                return;
+            }
+            for (f_tree, f_desc) in fields.iter().zip(&vdesc.fields) {
+                collect_const_tree_disqualified_maps(
+                    f_tree,
+                    types,
+                    interns,
+                    f_desc.ty,
+                    table,
+                    active_iter_types,
+                    memo,
+                    out,
+                    depth + 1,
+                );
+            }
+            return;
+        }
+    }
+    if is_direct_map_or_iter(types, ty, active_iter_types) {
+        disqualify_ty(ty);
+        return;
+    }
+    let peeled = types.peeled(ty);
+    match tree {
+        ConstTree::Unit | ConstTree::Scalar { .. } | ConstTree::Str(_) => {}
+        ConstTree::SliceAddress { length: 0, .. } => {}
+        ConstTree::Address(_) => match types.get(peeled).map(|d| &d.kind) {
+            Some(TypeKind::Integer { .. }) => {}
+            Some(TypeKind::Reference { pointee, .. } | TypeKind::RawPointer { pointee, .. }) => {
+                if is_direct_map_or_iter(types, *pointee, active_iter_types) {
+                    disqualify_ty(*pointee);
+                }
+            }
+            _ => disqualify_ty(ty),
+        },
+        ConstTree::Variant { variant, fields } => {
+            if fields.is_empty() {
+                return;
+            }
+            let Some(TypeKind::Adt {
+                kind: AdtKind::Enum { variants, .. },
+                ..
+            }) = types.get(peeled).map(|d| &d.kind)
+            else {
+                disqualify_ty(ty);
+                return;
+            };
+            let Some(vdesc) = variants.get(*variant) else {
+                disqualify_ty(ty);
+                return;
+            };
+            if vdesc.fields.len() != fields.len() {
+                disqualify_ty(ty);
+                return;
+            }
+            for (f_tree, f_desc) in fields.iter().zip(&vdesc.fields) {
+                collect_const_tree_disqualified_maps(
+                    f_tree,
+                    types,
+                    interns,
+                    f_desc.ty,
+                    table,
+                    active_iter_types,
+                    memo,
+                    out,
+                    depth + 1,
+                );
+            }
+        }
+        ConstTree::Aggregate(fields) => {
+            if fields.is_empty() {
+                return;
+            }
+            match types.get(peeled).map(|d| &d.kind) {
+                Some(TypeKind::Tuple(elems)) if elems.len() == fields.len() => {
+                    for (f_tree, &elem_ty) in fields.iter().zip(elems) {
+                        collect_const_tree_disqualified_maps(
+                            f_tree,
+                            types,
+                            interns,
+                            elem_ty,
+                            table,
+                            active_iter_types,
+                            memo,
+                            out,
+                            depth + 1,
+                        );
+                    }
+                }
+                Some(TypeKind::Array { element, .. }) => {
+                    for f_tree in fields {
+                        collect_const_tree_disqualified_maps(
+                            f_tree,
+                            types,
+                            interns,
+                            *element,
+                            table,
+                            active_iter_types,
+                            memo,
+                            out,
+                            depth + 1,
+                        );
+                    }
+                }
+                Some(TypeKind::Adt {
+                    kind:
+                        AdtKind::Struct {
+                            fields: sfields, ..
+                        },
+                    ..
+                }) if sfields.len() == fields.len() => {
+                    for (f_tree, f_desc) in fields.iter().zip(sfields) {
+                        collect_const_tree_disqualified_maps(
+                            f_tree,
+                            types,
+                            interns,
+                            f_desc.ty,
+                            table,
+                            active_iter_types,
+                            memo,
+                            out,
+                            depth + 1,
+                        );
+                    }
+                }
+                _ => disqualify_ty(ty),
+            }
+        }
+        ConstTree::Slice(elems) => {
+            if elems.is_empty() {
+                return;
+            }
+            let elem_ty = match types.get(peeled).map(|d| &d.kind) {
+                Some(TypeKind::Slice(e)) => Some(*e),
+                Some(
+                    TypeKind::Reference { pointee, .. } | TypeKind::RawPointer { pointee, .. },
+                ) => match types.get(types.peeled(*pointee)).map(|d| &d.kind) {
+                    Some(TypeKind::Slice(e)) => Some(*e),
+                    _ => None,
+                },
+                _ => None,
+            };
+            let Some(elem_ty) = elem_ty else {
+                disqualify_ty(ty);
+                return;
+            };
+            for e_tree in elems {
+                collect_const_tree_disqualified_maps(
+                    e_tree,
+                    types,
+                    interns,
+                    elem_ty,
+                    table,
+                    active_iter_types,
+                    memo,
+                    out,
+                    depth + 1,
+                );
+            }
+        }
+        ConstTree::Reference(inner) => {
+            let Some(TypeKind::Reference { pointee, .. } | TypeKind::RawPointer { pointee, .. }) =
+                types.get(peeled).map(|d| &d.kind)
+            else {
+                disqualify_ty(ty);
+                return;
+            };
+            collect_const_tree_disqualified_maps(
+                inner,
+                types,
+                interns,
+                *pointee,
+                table,
+                active_iter_types,
+                memo,
+                out,
+                depth + 1,
+            );
+        }
+        ConstTree::ConstSlot { elements, .. } => {
+            let Some(TypeKind::Reference { pointee, .. } | TypeKind::RawPointer { pointee, .. }) =
+                types.get(peeled).map(|d| &d.kind)
+            else {
+                disqualify_ty(ty);
+                return;
+            };
+            for e_tree in elements {
+                collect_const_tree_disqualified_maps(
+                    e_tree,
+                    types,
+                    interns,
+                    *pointee,
+                    table,
+                    active_iter_types,
+                    memo,
+                    out,
+                    depth + 1,
+                );
+            }
+        }
+        ConstTree::Global {
+            target: GlobalReference::Function(_),
+            offset: 0,
+        } => {}
+        ConstTree::Global {
+            target: GlobalReference::Static(stat),
+            offset: 0,
+        } => {
+            let Some(static_str) = interns.str(stat.link_name) else {
+                disqualify_ty(ty);
+                return;
+            };
+            let Some(static_item) = table.get(static_str) else {
+                disqualify_ty(ty);
+                return;
+            };
+            let (Some(static_body), Some(static_interns)) = (
+                static_item.jir.body().and_then(Body::as_static),
+                static_item.jir.interns(),
+            ) else {
+                disqualify_ty(ty);
+                return;
+            };
+            if static_body.mutable {
+                disqualify_ty(ty);
+                return;
+            }
+            collect_const_tree_disqualified_maps(
+                &static_body.init,
+                &static_interns.types,
+                static_interns,
+                static_body.ty,
+                table,
+                active_iter_types,
+                memo,
+                out,
+                depth + 1,
+            );
+        }
+        ConstTree::SliceAddress { .. }
+        | ConstTree::Global { .. }
+        | ConstTree::StaticField { .. }
+        | ConstTree::StaticSlice { .. }
+        | ConstTree::Dyn { .. } => disqualify_ty(ty),
     }
 }
 
@@ -4394,17 +4794,73 @@ fn ty_mentions_ref_or_ptr_to(types: &TypeTable, root_ty: TypeId, v_peeled: TypeI
     false
 }
 
-/// True when `ty` is directly `&v_peeled`, `&&v_peeled`, `*const v_peeled`, or `*mut v_peeled`.
-fn is_direct_ref_or_ptr_to(types: &TypeTable, ty: TypeId, v_peeled: TypeId) -> bool {
+/// True when `ty` transitively contains a Rust reference `&v_peeled` or `&mut v_peeled`
+/// (including behind raw pointers such as `*const &v_peeled`, but NOT bare `*const v_peeled` /
+/// `*mut v_peeled` buffer pointers inside `Vec<V>` / `RawVec<V>` / `slice::Iter<V>`).
+fn ty_mentions_ref_to(types: &TypeTable, root_ty: TypeId, v_peeled: TypeId) -> bool {
+    let mut seen = BTreeSet::new();
+    let mut stack = vec![root_ty];
+    while let Some(ty) = stack.pop() {
+        if !seen.insert(ty) {
+            continue;
+        }
+        let peeled = types.peeled(ty);
+        let Some(desc) = types.get(peeled) else {
+            return true;
+        };
+        match &desc.kind {
+            TypeKind::Reference { pointee, .. } => {
+                if types.peeled(*pointee) == v_peeled {
+                    return true;
+                }
+                if !seen.contains(pointee) {
+                    stack.push(*pointee);
+                }
+            }
+            TypeKind::RawPointer { pointee, .. } => {
+                if !seen.contains(pointee) {
+                    stack.push(*pointee);
+                }
+            }
+            TypeKind::Opaque
+            | TypeKind::Adt {
+                kind: AdtKind::Opaque,
+                ..
+            } => return true,
+            TypeKind::Bool
+            | TypeKind::Char
+            | TypeKind::Integer { .. }
+            | TypeKind::Float(_)
+            | TypeKind::Str
+            | TypeKind::Never
+            | TypeKind::Tuple(_)
+            | TypeKind::Array { .. }
+            | TypeKind::Slice(_)
+            | TypeKind::Adt { .. }
+            | TypeKind::Pattern(_)
+            | TypeKind::FnDef { .. }
+            | TypeKind::FnPtr { .. }
+            | TypeKind::Dynamic { .. }
+            | TypeKind::Closure { .. }
+            | TypeKind::Coroutine(_)
+            | TypeKind::CoroutineClosure { .. }
+            | TypeKind::Foreign(_) => {
+                for_each_walk_child(desc, TypeWalk::WithAdtArgs, |child| {
+                    if !seen.contains(&child) {
+                        stack.push(child);
+                    }
+                });
+            }
+        }
+    }
+    false
+}
+
+/// True when `ty` is directly `&v_peeled`, `&mut v_peeled`, or `&&v_peeled`.
+fn is_direct_ref_to(types: &TypeTable, ty: TypeId, v_peeled: TypeId) -> bool {
     let peeled = types.peeled(ty);
     match types.get(peeled).map(|d| &d.kind) {
-        Some(
-            TypeKind::Reference {
-                pointee,
-                mutable: false,
-            }
-            | TypeKind::RawPointer { pointee, .. },
-        ) => {
+        Some(TypeKind::Reference { pointee, .. }) => {
             let pt = types.peeled(*pointee);
             if pt == v_peeled {
                 return true;
@@ -4412,16 +4868,49 @@ fn is_direct_ref_or_ptr_to(types: &TypeTable, ty: TypeId, v_peeled: TypeId) -> b
             matches!(
                 types.get(pt).map(|d| &d.kind),
                 Some(
-                    TypeKind::Reference {
-                        pointee: inner,
-                        mutable: false,
-                    }
-                    | TypeKind::RawPointer { pointee: inner, .. }
+                    TypeKind::Reference { pointee: inner, .. }
+                        | TypeKind::RawPointer { pointee: inner, .. }
                 ) if types.peeled(*inner) == v_peeled
             )
         }
         _ => false,
     }
+}
+
+/// True when `item` is an internal non-exported stdlib `Vec`/`RawVec`/`slice::iter`/`alloc::slice`
+/// buffer or iterator helper whose pointer operations only manage contiguous container buffers
+/// and never observe the slot identity of an element `&V` stored inside `Vec<(&V, &V)>`.
+///
+/// Strictly excludes `from_ref`/`from_mut`/`as_ptr`/`as_mut_ptr`/`align_to`/`from_raw_parts`/
+/// `core::ptr::eq` so any address observation or `&V -> *const V` conversion fails closed.
+fn is_stdlib_buf_or_iter_internal(item: &LinkItem, interns: &Interns) -> bool {
+    if item.linkage.is_exported() || item.kind == ItemKind::Import || item.dts.is_some() {
+        return false;
+    }
+    let (_, path) = semantic_ops::item_origin_info(item, interns);
+    let is_std = path.starts_with("core::")
+        || path.starts_with("<core::")
+        || path.starts_with("alloc::")
+        || path.starts_with("<alloc::")
+        || path.starts_with("std::")
+        || path.starts_with("<std::");
+    if !is_std {
+        return false;
+    }
+    let is_buf_or_iter = path.contains("core::slice::iter::")
+        || path.contains("alloc::raw_vec::")
+        || path.contains("alloc::vec::")
+        || path.contains("alloc::slice::");
+    if !is_buf_or_iter {
+        return false;
+    }
+    !(path.contains("::from_ref")
+        || path.contains("::from_mut")
+        || path.contains("::as_ptr")
+        || path.contains("::as_mut_ptr")
+        || path.contains("::align_to")
+        || path.contains("::from_raw_parts")
+        || path.contains("ptr::eq"))
 }
 
 fn is_ref_slot_identity_free_std_op(op: StandardOperation) -> bool {
@@ -4562,6 +5051,7 @@ fn refine_maps_with_get_identity_closed_world<F: std::borrow::Borrow<Func>>(
         if crate::analysis::heap::is_dead_native_hook_item(heap, item)
             || is_intercepted_blk_box_new_item(heap, item)
             || crate::analysis::heap::native_vec_drop_glue_elem(heap, item).is_some()
+            || is_stdlib_buf_or_iter_internal(item, interns)
             || item.jir.semantic().is_some_and(|sem| {
                 matches!(
                     sem,
@@ -4575,7 +5065,7 @@ fn refine_maps_with_get_identity_closed_world<F: std::borrow::Borrow<Func>>(
             if let Some(Body::Vtable(vt)) = item.jir.body() {
                 let mut hit = Vec::new();
                 for &vp in &unique_vs {
-                    if ty_mentions_ref_or_ptr_to(types, vt.concrete, vp) {
+                    if ty_mentions_ref_to(types, vt.concrete, vp) {
                         hit.push(vp);
                     }
                 }
@@ -4604,9 +5094,27 @@ fn refine_maps_with_get_identity_closed_world<F: std::borrow::Borrow<Func>>(
                         .arguments
                         .iter()
                         .chain(std::iter::once(&f.signature.result))
-                        .any(|&t| ty_mentions_ref_or_ptr_to(types, t, vp)),
-                    Some(Body::Static(s)) => ty_mentions_ref_or_ptr_to(types, s.ty, vp),
-                    Some(Body::Vtable(vt)) => ty_mentions_ref_or_ptr_to(types, vt.concrete, vp),
+                        .any(|&t| {
+                            if boundary_exposed {
+                                ty_mentions_ref_or_ptr_to(types, t, vp)
+                            } else {
+                                ty_mentions_ref_to(types, t, vp)
+                            }
+                        }),
+                    Some(Body::Static(s)) => {
+                        if boundary_exposed || s.mutable {
+                            ty_mentions_ref_or_ptr_to(types, s.ty, vp)
+                        } else {
+                            ty_mentions_ref_to(types, s.ty, vp)
+                        }
+                    }
+                    Some(Body::Vtable(vt)) => {
+                        if boundary_exposed {
+                            ty_mentions_ref_or_ptr_to(types, vt.concrete, vp)
+                        } else {
+                            ty_mentions_ref_to(types, vt.concrete, vp)
+                        }
+                    }
                     None => true,
                 };
                 if mentions {
@@ -4639,24 +5147,26 @@ fn refine_maps_with_get_identity_closed_world<F: std::borrow::Borrow<Func>>(
                 for op in block.all_ops() {
                     let res_ty = op.result.and_then(|v| func.values.get(v)).map(|d| d.ty);
                     match &op.kind {
-                        OpKind::RawView { root, path, .. } => {
+                        OpKind::RawView { root, .. } => {
                             let root_ty = func.root_ty(*root);
-                            let res_hits = res_ty.is_some_and(|rt| {
-                                ptr_pointee_unpeeled(types, rt)
-                                    .is_some_and(|pt| types.peeled(pt) == vp)
-                                    || ty_mentions_ref_or_ptr_to(types, rt, vp)
-                            });
-                            let root_hits = path.len() <= 1
-                                && root_ty.is_some_and(|rt| is_direct_ref_or_ptr_to(types, rt, vp));
+                            // Only a `RawView` rooted at a type containing `&V` (e.g. `&raw const *r`
+                            // or `&raw const r.f`) or producing a raw pointer to `&V` can expose a
+                            // `Map::get` `&V` reference's slot identity; `RawView` on `&Vec<V>` or
+                            // `&[V]` producing `*const V` / `*mut V` cannot inherit `&V` provenance
+                            // unless `&V` entered raw-pointer space elsewhere (caught below).
+                            let res_hits =
+                                res_ty.is_some_and(|rt| ty_mentions_ref_to(types, rt, vp));
+                            let root_hits =
+                                root_ty.is_some_and(|rt| ty_mentions_ref_to(types, rt, vp));
                             if res_hits || root_hits {
                                 fn_observes = true;
                                 break 'scan;
                             }
                         }
                         OpKind::Cast { from, to, .. } => {
-                            if is_direct_ref_or_ptr_to(types, *from, vp)
-                                || is_direct_ref_or_ptr_to(types, *to, vp)
-                                || res_ty.is_some_and(|rt| is_direct_ref_or_ptr_to(types, rt, vp))
+                            if ty_mentions_ref_to(types, *from, vp)
+                                || ty_mentions_ref_to(types, *to, vp)
+                                || res_ty.is_some_and(|rt| ty_mentions_ref_to(types, rt, vp))
                             {
                                 fn_observes = true;
                                 break 'scan;
@@ -4678,11 +5188,11 @@ fn refine_maps_with_get_identity_closed_world<F: std::borrow::Borrow<Func>>(
                             let l_hit = func
                                 .values
                                 .get(*l)
-                                .is_some_and(|d| is_direct_ref_or_ptr_to(types, d.ty, vp));
+                                .is_some_and(|d| is_direct_ref_to(types, d.ty, vp));
                             let r_hit = func
                                 .values
                                 .get(*r)
-                                .is_some_and(|d| is_direct_ref_or_ptr_to(types, d.ty, vp));
+                                .is_some_and(|d| is_direct_ref_to(types, d.ty, vp));
                             if l_hit || r_hit {
                                 fn_observes = true;
                                 break 'scan;
@@ -4692,10 +5202,10 @@ fn refine_maps_with_get_identity_closed_world<F: std::borrow::Borrow<Func>>(
                             let any_arg = args.iter().any(|&a| {
                                 func.values
                                     .get(a)
-                                    .is_some_and(|d| ty_mentions_ref_or_ptr_to(types, d.ty, vp))
+                                    .is_some_and(|d| ty_mentions_ref_to(types, d.ty, vp))
                             });
                             let res_hit =
-                                res_ty.is_some_and(|rt| ty_mentions_ref_or_ptr_to(types, rt, vp));
+                                res_ty.is_some_and(|rt| ty_mentions_ref_to(types, rt, vp));
                             if any_arg || res_hit {
                                 fn_observes = true;
                                 break 'scan;
@@ -4706,10 +5216,10 @@ fn refine_maps_with_get_identity_closed_world<F: std::borrow::Borrow<Func>>(
                                 let any_arg = args.iter().any(|&a| {
                                     func.values
                                         .get(a)
-                                        .is_some_and(|d| ty_mentions_ref_or_ptr_to(types, d.ty, vp))
+                                        .is_some_and(|d| ty_mentions_ref_to(types, d.ty, vp))
                                 });
-                                let res_hit = res_ty
-                                    .is_some_and(|rt| ty_mentions_ref_or_ptr_to(types, rt, vp));
+                                let res_hit =
+                                    res_ty.is_some_and(|rt| ty_mentions_ref_to(types, rt, vp));
                                 if any_arg || res_hit {
                                     fn_observes = true;
                                     break 'scan;
@@ -4752,10 +5262,10 @@ fn refine_maps_with_get_identity_closed_world<F: std::borrow::Borrow<Func>>(
                                 let any_arg = args.iter().any(|&a| {
                                     func.values
                                         .get(a)
-                                        .is_some_and(|d| ty_mentions_ref_or_ptr_to(types, d.ty, vp))
+                                        .is_some_and(|d| ty_mentions_ref_to(types, d.ty, vp))
                                 });
-                                let res_hit = res_ty
-                                    .is_some_and(|rt| ty_mentions_ref_or_ptr_to(types, rt, vp));
+                                let res_hit =
+                                    res_ty.is_some_and(|rt| ty_mentions_ref_to(types, rt, vp));
                                 if any_arg || res_hit {
                                     fn_observes = true;
                                     break 'scan;
@@ -4767,7 +5277,7 @@ fn refine_maps_with_get_identity_closed_world<F: std::borrow::Borrow<Func>>(
                             DropGlue::Dynamic => {
                                 if func
                                     .root_ty(*root)
-                                    .is_some_and(|rt| ty_mentions_ref_or_ptr_to(types, rt, vp))
+                                    .is_some_and(|rt| ty_mentions_ref_to(types, rt, vp))
                                 {
                                     fn_observes = true;
                                     break 'scan;
@@ -4787,7 +5297,7 @@ fn refine_maps_with_get_identity_closed_world<F: std::borrow::Borrow<Func>>(
                                 if !safe_drop
                                     && func
                                         .root_ty(*root)
-                                        .is_some_and(|rt| ty_mentions_ref_or_ptr_to(types, rt, vp))
+                                        .is_some_and(|rt| ty_mentions_ref_to(types, rt, vp))
                                 {
                                     fn_observes = true;
                                     break 'scan;
@@ -7670,26 +8180,34 @@ impl<'a, F: std::borrow::Borrow<Func>> AuditReachContext<'a, F> {
             return;
         };
         let types = &interns.types;
+        let before = if repr_debug() {
+            audit.disqualified_maps.clone()
+        } else {
+            BTreeSet::new()
+        };
         if let Body::Static(static_body) = body {
-            if !static_body.mutable
-                && const_tree_is_map_free(
+            if !static_body.mutable && !item.linkage.is_exported() && !item.linkage.is_root() {
+                collect_const_tree_disqualified_maps(
                     &static_body.init,
                     types,
                     interns,
                     static_body.ty,
                     self.table,
                     self.active_iter_types,
+                    memo,
+                    &mut audit.disqualified_maps,
                     0,
-                )
-            {
+                );
+                log_disqualify(
+                    "non-func-or-vtable",
+                    name.as_str(),
+                    &before,
+                    audit,
+                    self.active_maps,
+                );
                 return;
             }
         }
-        let before = if repr_debug() {
-            audit.disqualified_maps.clone()
-        } else {
-            BTreeSet::new()
-        };
         let mut disqualify_ty = |ty: TypeId| {
             memo.collect_collections(types, ty, &mut audit.disqualified_maps);
             memo.collect_iter_maps_with_adt_args(
@@ -9603,13 +10121,13 @@ fn ty_contains_active_iter(
 /// [`raw_view_only_feeds_safe_typed_value_ops`] so un-inlined typed pointer helpers (such as
 /// `core::ptr::{replace,read,write,swap,swap_nonoverlapping}`) can be verified directly from their
 /// SSA bodies.
-struct TypedValuePtrCx<'a> {
-    table: &'a BTreeMap<JsName, LinkItem>,
-    supported_map_items: &'a BTreeMap<JsName, SupportedMapItem>,
-    pure_ptr_helpers: &'a BTreeMap<JsName, PurePtrHelper>,
-    active_iter_types: &'a BTreeMap<TypeId, BTreeSet<TypeId>>,
-    is_audited_fn: &'a dyn Fn(&str) -> bool,
-    lookup_func: &'a dyn Fn(&str) -> Option<&'a Func>,
+pub(super) struct TypedValuePtrCx<'a> {
+    pub(super) table: &'a BTreeMap<JsName, LinkItem>,
+    pub(super) supported_map_items: &'a BTreeMap<JsName, SupportedMapItem>,
+    pub(super) pure_ptr_helpers: &'a BTreeMap<JsName, PurePtrHelper>,
+    pub(super) active_iter_types: &'a BTreeMap<TypeId, BTreeSet<TypeId>>,
+    pub(super) is_audited_fn: &'a dyn Fn(&str) -> bool,
+    pub(super) lookup_func: &'a dyn Fn(&str) -> Option<&'a Func>,
 }
 
 /// True when `root_val` (a raw pointer to a plain non-map/non-iter container `Outer` whose JS
@@ -10392,7 +10910,7 @@ fn ref_to_ptr_only_feeds_ptr_identity_ops(
         OpKind::Call {
             callee: RCallee::Direct { link_name, .. },
             args,
-            semantic: CallSemantic::Ordinary | CallSemantic::Standard(_),
+            semantic: CallSemantic::Ordinary | CallSemantic::Standard(_) | CallSemantic::RawParts,
             ..
         } => {
             if is_const_ptr_map_key_call(cx, types, interns, *link_name, args, v, true) {
@@ -10505,7 +11023,7 @@ fn ref_to_ptr_only_feeds_ptr_identity_ops(
     clippy::too_many_lines,
     reason = "use-def walk checks all pointer-identity operations across cells, casts, calls, and NativeMap ops"
 )]
-fn raw_ptr_only_feeds_ptr_identity_ops(
+pub(super) fn raw_ptr_only_feeds_ptr_identity_ops(
     cx: &TypedValuePtrCx<'_>,
     func: &Func,
     types: &TypeTable,
@@ -10691,7 +11209,8 @@ fn raw_ptr_only_feeds_ptr_identity_ops(
         OpKind::Call {
             callee: RCallee::Direct { link_name, .. },
             args,
-            semantic: CallSemantic::Ordinary | CallSemantic::Standard(_),
+            semantic:
+                CallSemantic::Ordinary | CallSemantic::Standard(_) | CallSemantic::RawParts,
             ..
         } => {
             if let Some(helper) = interns
@@ -11199,7 +11718,9 @@ impl<'a, 'b> NativeTypeAuditor<'a, 'b> {
         let res_ty = op.result.and_then(|v| self.val_ty(v));
         match &op.kind {
             OpKind::Const(tree) => self.audit_const(tree, res_ty),
-            OpKind::Copy(src) | OpKind::Deref(src) => self.audit_copy_or_deref(op, *src, res_ty),
+            OpKind::Copy(src) | OpKind::Deref(src) => {
+                self.audit_copy_or_deref(b_id, op_idx, op, *src, res_ty);
+            }
             OpKind::Repeat { v, .. } => self.audit_repeat(*v, res_ty),
             OpKind::Aggregate { ty, fields, .. } => self.audit_aggregate(*ty, fields),
             OpKind::Field { base, .. } => self.audit_field(op, *base, res_ty),
@@ -11309,12 +11830,20 @@ impl<'a, 'b> NativeTypeAuditor<'a, 'b> {
         }
     }
 
-    fn audit_copy_or_deref(&mut self, op: &Op, src: ValueId, res_ty: Option<TypeId>) {
+    fn audit_copy_or_deref(
+        &mut self,
+        b_id: RBlockId,
+        op_idx: usize,
+        op: &Op,
+        src: ValueId,
+        res_ty: Option<TypeId>,
+    ) {
         // `value::clone_struct_inline` clones committed native iterators via `shallow_clone`
-        // (`Object.assign({}, v)`). Single-use `OpKind::Copy` (ignoring no-op `DropGlue::None`)
-        // and unique-move `OpKind::Deref` out of a single-read cell/value are move-equivalent
-        // transfers safe for live `{ it, n }` iterators; genuine multi-use copies or aliased
-        // derefs force snapshot `{ a, i }` iterators so cursors remain independent.
+        // (`Object.assign({}, v)`). Single-use `OpKind::Copy` (ignoring no-op `DropGlue::None`
+        // and mutually-exclusive CFG branches) and unique-move `OpKind::Deref` out of a
+        // non-aliased cell/value are move-equivalent transfers safe for live `{ it, n }`
+        // iterators; genuine same-path multi-use copies or aliased derefs force snapshot
+        // `{ a, i }` iterators for that specific iterator type so cursors remain independent.
         let count_real_uses = |u: &FuncUses<'_>, v: ValueId| -> usize {
             let op_count = u.op_uses.get(v.0 as usize).map_or(0, |list| {
                 list.iter()
@@ -11332,71 +11861,96 @@ impl<'a, 'b> NativeTypeAuditor<'a, 'b> {
             let term_count = u.term_uses.get(v.0 as usize).map_or(0, Vec::len);
             op_count + term_count
         };
+        let cfg_reaches = |func: &Func, start: RBlockId, targets: &BTreeSet<RBlockId>| -> bool {
+            let mut visited = BTreeSet::new();
+            let mut queue = VecDeque::new();
+            for succ in func.blocks[start].term.successors() {
+                if visited.insert(succ) {
+                    queue.push_back(succ);
+                }
+            }
+            while let Some(cur) = queue.pop_front() {
+                if targets.contains(&cur) {
+                    return true;
+                }
+                for succ in func.blocks[cur].term.successors() {
+                    if visited.insert(succ) {
+                        queue.push_back(succ);
+                    }
+                }
+            }
+            false
+        };
         let needs_snapshot = if matches!(op.kind, OpKind::Deref(_)) {
             self.ensure_uses();
             let u = self.uses();
-            let unique_move_deref = match self.def_map.get(src.0 as usize).copied().flatten() {
+            let mut root_src = src;
+            for _ in 0..8 {
+                match self.def_map.get(root_src.0 as usize).copied().flatten() {
+                    Some(OpKind::Copy(inner) | OpKind::Move(inner))
+                        if count_real_uses(u, root_src) <= 1 =>
+                    {
+                        root_src = *inner;
+                    }
+                    _ => break,
+                }
+            }
+            let unique_move_deref = match self.def_map.get(root_src.0 as usize).copied().flatten() {
                 Some(OpKind::BorrowView {
                     root: Root::Value(v),
                     path,
                     ..
                 }) if path.is_empty() => {
-                    count_real_uses(u, src) <= 1 && count_real_uses(u, *v) <= 1
+                    count_real_uses(u, root_src) <= 1 && count_real_uses(u, *v) <= 1
                 }
                 Some(OpKind::BorrowView {
                     root: Root::Cell(c),
                     path,
                     ..
                 }) if path.is_empty() => {
-                    if count_real_uses(u, src) > 1 {
+                    if count_real_uses(u, root_src) > 1 {
                         false
                     } else {
                         let mut cell_reads = 0usize;
-                        for block in &self.func.blocks {
-                            for bop in block.all_ops() {
-                                match &bop.kind {
-                                    OpKind::CellLoad(lc) if lc == c => cell_reads += 1,
+                        let mut read_after_in_same_block = false;
+                        let mut other_read_blocks = BTreeSet::new();
+                        for (bi, block) in self.func.blocks.iter().enumerate() {
+                            let cur_b = RBlockId(bi as u32);
+                            for (oi, bop) in block.all_ops().enumerate() {
+                                let is_cell_read = matches!(
+                                    &bop.kind,
+                                    OpKind::CellLoad(lc) if lc == c
+                                ) || matches!(
+                                    &bop.kind,
                                     OpKind::BorrowView {
                                         root: Root::Cell(bc),
                                         ..
-                                    }
-                                    | OpKind::RawView {
+                                    } | OpKind::RawView {
                                         root: Root::Cell(bc),
                                         ..
-                                    } if bc == c => cell_reads += 1,
-                                    OpKind::Const(_)
-                                    | OpKind::Copy(_)
-                                    | OpKind::Move(_)
-                                    | OpKind::Aggregate { .. }
-                                    | OpKind::Repeat { .. }
-                                    | OpKind::Field { .. }
-                                    | OpKind::SetField { .. }
-                                    | OpKind::Discriminant(_)
-                                    | OpKind::SetDiscriminant { .. }
-                                    | OpKind::CellAlloc(_)
-                                    | OpKind::CellLoad(_)
-                                    | OpKind::CellStore { .. }
-                                    | OpKind::BorrowView { .. }
-                                    | OpKind::RawView { .. }
-                                    | OpKind::SliceView { .. }
-                                    | OpKind::Deref(_)
-                                    | OpKind::StoreThrough { .. }
-                                    | OpKind::Binary { .. }
-                                    | OpKind::Unary { .. }
-                                    | OpKind::Cast { .. }
-                                    | OpKind::Call { .. }
-                                    | OpKind::Intrinsic { .. }
-                                    | OpKind::Host { .. }
-                                    | OpKind::Drop { .. }
-                                    | OpKind::Assert { .. }
-                                    | OpKind::SpillRead(_)
-                                    | OpKind::SpillWrite { .. }
-                                    | OpKind::NativeMap(_)
-                                    | OpKind::VtableEq { .. } => {}
+                                    } if bc == c
+                                );
+                                if is_cell_read {
+                                    cell_reads += 1;
+                                    if cur_b == b_id {
+                                        if oi > op_idx {
+                                            read_after_in_same_block = true;
+                                        }
+                                    } else {
+                                        other_read_blocks.insert(cur_b);
+                                    }
                                 }
                             }
                         }
-                        cell_reads <= 1
+                        if cell_reads <= 1 {
+                            true
+                        } else if read_after_in_same_block {
+                            false
+                        } else {
+                            // Also reject if `b_id` itself can loop back to re-execute the cell read.
+                            other_read_blocks.insert(b_id);
+                            !cfg_reaches(self.func, b_id, &other_read_blocks)
+                        }
                     }
                 }
                 _ => false,
@@ -11404,25 +11958,61 @@ impl<'a, 'b> NativeTypeAuditor<'a, 'b> {
             !unique_move_deref
         } else {
             self.ensure_uses();
-            count_real_uses(self.uses(), src) > 1
+            let u = self.uses();
+            if count_real_uses(u, src) <= 1 {
+                false
+            } else {
+                // Collect every block carrying a real use of `src`. If two real uses appear in the
+                // same block or any use block can reach any use block in the CFG, two dynamic uses
+                // may execute and snapshot semantics are required.
+                let mut use_blocks = BTreeSet::new();
+                let mut same_block_dup = false;
+                for &(ub, _, use_op) in u.op_uses.get(src.0 as usize).into_iter().flatten() {
+                    if matches!(
+                        use_op.kind,
+                        OpKind::Drop {
+                            glue: DropGlue::None,
+                            ..
+                        }
+                    ) {
+                        continue;
+                    }
+                    if !use_blocks.insert(ub) {
+                        same_block_dup = true;
+                        break;
+                    }
+                }
+                if !same_block_dup {
+                    for &ub in u.term_uses.get(src.0 as usize).into_iter().flatten() {
+                        if !use_blocks.insert(ub) {
+                            same_block_dup = true;
+                            break;
+                        }
+                    }
+                }
+                same_block_dup
+                    || use_blocks
+                        .iter()
+                        .any(|&ub| cfg_reaches(self.func, ub, &use_blocks))
+            }
         };
         if needs_snapshot {
             if let Some(ty) = self.val_ty(src) {
                 if matches!(op.kind, OpKind::Copy(_)) {
-                    self.memo.collect_iter_maps_by_value(
+                    self.memo.collect_copied_iter_types(
                         self.types,
                         ty,
                         self.shared.active_iter_types,
-                        &mut self.audit.maps_with_iter_copy,
+                        &mut self.audit.copied_iter_types,
                     );
                 }
             }
             if let Some(ty) = res_ty {
-                self.memo.collect_iter_maps_by_value(
+                self.memo.collect_copied_iter_types(
                     self.types,
                     ty,
                     self.shared.active_iter_types,
-                    &mut self.audit.maps_with_iter_copy,
+                    &mut self.audit.copied_iter_types,
                 );
             }
         }
@@ -12951,11 +13541,11 @@ impl<'a, 'b> NativeTypeAuditor<'a, 'b> {
             }
             NativeMapAction::SlotReadVal { .. } => {
                 if let Some(ty) = res_ty {
-                    self.memo.collect_iter_maps_by_value(
+                    self.memo.collect_copied_iter_types(
                         self.types,
                         ty,
                         self.shared.active_iter_types,
-                        &mut self.audit.maps_with_iter_copy,
+                        &mut self.audit.copied_iter_types,
                     );
                 }
             }

@@ -5,16 +5,16 @@ use std::borrow::Borrow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 
 use mires_jir_ssa::repr::{
-    BlockTarget, CellId, Func, Op, OpKind, PreAbi, Proj, RBlockId, RCallee, RTerm, Root, ValueId,
-    VerifiedFunc,
+    BlockTarget, CellId, Func, NativeMapAction, NativeMapKey, Op, OpKind, PreAbi, Proj, RBlockId,
+    RCallee, RTerm, Root, ValueId, VerifiedFunc,
 };
 use mires_marker_abi::descriptor::{BindingRoot, Descriptor, JsOp, MemberRoot, ReturnKind};
 use mires_marker_abi::host::{HostIntrinsic, MapIntrinsic};
 use mires_object::index_vec::{Idx, IndexVec};
 use mires_object::jir::interns::Interns;
 use mires_object::jir::semantic::{
-    Body, BodySemantic, CallSemantic, CastKind, ConstTree, DefinitionId, DropGlue, GlobalReference,
-    HostPayload, StandardOperation, UnaryOp, VtableMethod,
+    BinaryOp, Body, BodySemantic, CallSemantic, CastKind, ConstTree, DefinitionId, DropGlue,
+    GlobalReference, HostPayload, StandardOperation, UnaryOp, VtableMethod,
 };
 use mires_object::jir::types::{
     AdtKind, AllocatorIdentity, BoundaryKind, EnumBoundaryKind, FieldKey, RepresentationCandidate,
@@ -31,7 +31,7 @@ use crate::plan::native_types::{NativeBody, ReprCx};
 use crate::ptr_key::TypeTableKey;
 
 use super::discover::{deref_peeled, deref_unpeeled, Discovery};
-use super::{CellOpKind, RcMakeMutClone, RcOpKind, RcPayloadKind, RcPlanState, RcTier};
+use super::{CellKind, CellOpKind, RcMakeMutClone, RcOpKind, RcPayloadKind, RcPlanState, RcTier};
 
 fn collect_const_tree_links<'a>(
     tree: &ConstTree,
@@ -103,6 +103,9 @@ pub(super) struct AuditDisqualifications {
     /// Reachable `Rc<str>::ptr_eq` / `Arc<str>::ptr_eq` items observed at >= 1 verified
     /// `PartialEq` identity shortcut call site in this iteration.
     pub(super) verified_rc_str_ptr_eq_items: BTreeSet<JsName>,
+    /// Reachable `Rc<T>::as_ptr` / `Arc<T>::as_ptr` items observed at >= 1 verified
+    /// identity-only call site in this iteration.
+    pub(super) verified_rc_as_ptr_items: BTreeSet<JsName>,
 }
 
 /// Shared read-only tables and active candidate state for reachability, vtable indexing, and
@@ -878,6 +881,18 @@ impl<'a> RcCellTypeMemo<'a> {
                     disq_cell.insert(owner);
                 }
             }
+            if let Some(&owner) = discovery.guard_both_result_to_cell.get(&ty) {
+                if active_cell.contains(&owner) {
+                    disq_cell.insert(owner);
+                }
+            }
+            if let Some(&owners) = discovery.guard_mixed_result_to_cell.get(&ty) {
+                for owner in owners.into_iter().flatten() {
+                    if active_cell.contains(&owner) {
+                        disq_cell.insert(owner);
+                    }
+                }
+            }
             let Some(desc) = types.get(ty) else {
                 continue;
             };
@@ -1016,6 +1031,18 @@ impl<'a> RcCellTypeMemo<'a> {
                     disq_cell.insert(owner);
                 }
             }
+            if let Some(&owner) = discovery.guard_both_result_to_cell.get(&ty) {
+                if active_cell.contains(&owner) {
+                    disq_cell.insert(owner);
+                }
+            }
+            if let Some(&owners) = discovery.guard_mixed_result_to_cell.get(&ty) {
+                for owner in owners.into_iter().flatten() {
+                    if active_cell.contains(&owner) {
+                        disq_cell.insert(owner);
+                    }
+                }
+            }
             let Some(desc) = types.get(ty) else {
                 continue;
             };
@@ -1105,13 +1132,227 @@ impl<'a> RcCellTypeMemo<'a> {
     }
 }
 
+fn disq_guard_maps_for_ty(
+    discovery: &Discovery,
+    active_cell: &BTreeSet<TypeId>,
+    ty: TypeId,
+    disq_cell: &mut BTreeSet<TypeId>,
+) -> bool {
+    let mut hit = false;
+    for map in [
+        &discovery.guard_to_cell,
+        &discovery.guard_result_to_cell,
+        &discovery.guard_err_to_cell,
+        &discovery.guard_both_result_to_cell,
+    ] {
+        if let Some(&owner) = map.get(&ty) {
+            if active_cell.contains(&owner) {
+                disq_cell.insert(owner);
+                hit = true;
+            }
+        }
+    }
+    if let Some(&(owner, _)) = discovery.guard_option_to_cell.get(&ty) {
+        if active_cell.contains(&owner) {
+            disq_cell.insert(owner);
+            hit = true;
+        }
+    }
+    if let Some(&owners) = discovery.guard_mixed_result_to_cell.get(&ty) {
+        for owner in owners.into_iter().flatten() {
+            if active_cell.contains(&owner) {
+                disq_cell.insert(owner);
+                hit = true;
+            }
+        }
+    }
+    hit
+}
+
+fn is_any_guard_ty(discovery: &Discovery, ty: TypeId) -> bool {
+    discovery.guard_to_cell.contains_key(&ty)
+        || discovery.guard_result_to_cell.contains_key(&ty)
+        || discovery.guard_option_to_cell.contains_key(&ty)
+        || discovery.guard_both_result_to_cell.contains_key(&ty)
+        || discovery.guard_mixed_result_to_cell.contains_key(&ty)
+        || discovery.guard_err_to_cell.contains_key(&ty)
+}
+
+fn const_tree_is_zero_int(mut node: &ConstTree) -> bool {
+    for _ in 0..8 {
+        match node {
+            ConstTree::Scalar { bits: 0, .. } => return true,
+            ConstTree::Aggregate(fields) if fields.len() == 1 => node = &fields[0],
+            ConstTree::Unit
+            | ConstTree::Scalar { .. }
+            | ConstTree::Str(_)
+            | ConstTree::Aggregate(_)
+            | ConstTree::Variant { .. }
+            | ConstTree::Reference(_)
+            | ConstTree::Slice(_)
+            | ConstTree::Global { .. }
+            | ConstTree::Address(_)
+            | ConstTree::Dyn { .. }
+            | ConstTree::SliceAddress { .. }
+            | ConstTree::StaticField { .. }
+            | ConstTree::StaticSlice { .. }
+            | ConstTree::ConstSlot { .. } => return false,
+        }
+    }
+    false
+}
+
+fn const_tree_is_none_or_zero(mut node: &ConstTree) -> bool {
+    for _ in 0..8 {
+        match node {
+            ConstTree::Unit | ConstTree::Scalar { bits: 0, .. } => return true,
+            ConstTree::Variant { fields, .. } if fields.is_empty() => return true,
+            ConstTree::Aggregate(fields) if fields.len() == 1 => node = &fields[0],
+            ConstTree::Scalar { .. }
+            | ConstTree::Str(_)
+            | ConstTree::Aggregate(_)
+            | ConstTree::Variant { .. }
+            | ConstTree::Reference(_)
+            | ConstTree::Slice(_)
+            | ConstTree::Global { .. }
+            | ConstTree::Address(_)
+            | ConstTree::Dyn { .. }
+            | ConstTree::SliceAddress { .. }
+            | ConstTree::StaticField { .. }
+            | ConstTree::StaticSlice { .. }
+            | ConstTree::ConstSlot { .. } => return false,
+        }
+    }
+    false
+}
+
+/// True when `ty != peeled` is a transparent wrapper struct (e.g. `__ConstLocalStorage<RefCell<T>>`
+/// or `UnsafeCell<RefCell<T>>`) whose encoded `ConstTree::Aggregate` has `fields_len` matching its
+/// own unpeeled struct fields rather than the peeled inner `RefCell<T>` fields.
+fn is_transparent_wrapper_aggregate(
+    types: &TypeTable,
+    ty: TypeId,
+    peeled: TypeId,
+    fields_len: usize,
+) -> bool {
+    if ty == peeled {
+        return false;
+    }
+    let Some(desc) = types.get(ty) else {
+        return false;
+    };
+    if desc.js.transparent.is_none() {
+        return false;
+    }
+    matches!(
+        &desc.kind,
+        TypeKind::Adt {
+            kind: AdtKind::Struct { fields: sfields, .. },
+            ..
+        } if sfields.len() == fields_len
+    )
+}
+
+/// True when `ConstTree::Aggregate(fields)` inside a `Body::Static` constructs an unborrowed
+/// non-ZST `RefCell<T>` whose JS constant lowering (`{ borrow: 0, value: <lowered T> }`) is
+/// layout-compatible with `cell_form`'s `.value` property accesses.
+///
+/// Fails closed on `Mutex`/`RwLock` (different field name `"data"`), transparent / ZST `RefCell<()>`
+/// (lowered as bare `0`), non-zero borrow flags, or unexpected field layouts.
+fn is_safe_const_refcell_aggregate(
+    types: &TypeTable,
+    interns: &Interns,
+    peeled: TypeId,
+    fields: &[ConstTree],
+    discovery: &Discovery,
+) -> bool {
+    let Some(cand) = discovery.cell_candidates.get(&peeled) else {
+        return false;
+    };
+    if cand.kind != CellKind::RefCell || types.is_zst(cand.payload_ty) {
+        return false;
+    }
+    let Some(desc) = types.get(peeled) else {
+        return false;
+    };
+    if desc.js.transparent.is_some() {
+        return false;
+    }
+    let TypeKind::Adt {
+        kind: AdtKind::Struct {
+            fields: sfields, ..
+        },
+        ..
+    } = &desc.kind
+    else {
+        return false;
+    };
+    if sfields.len() != fields.len() {
+        return false;
+    }
+    let expected_payload = types.peeled(cand.payload_ty);
+    let mut saw_value = false;
+    for (f_desc, f_node) in sfields.iter().zip(fields) {
+        if types.is_zst(f_desc.ty) {
+            let zst_ok = match f_node {
+                ConstTree::Unit => true,
+                ConstTree::Aggregate(xs) => xs.is_empty(),
+                ConstTree::Scalar { .. }
+                | ConstTree::Str(_)
+                | ConstTree::Variant { .. }
+                | ConstTree::Reference(_)
+                | ConstTree::Slice(_)
+                | ConstTree::Global { .. }
+                | ConstTree::Address(_)
+                | ConstTree::Dyn { .. }
+                | ConstTree::SliceAddress { .. }
+                | ConstTree::StaticField { .. }
+                | ConstTree::StaticSlice { .. }
+                | ConstTree::ConstSlot { .. } => false,
+            };
+            if !zst_ok {
+                return false;
+            }
+            continue;
+        }
+        let FieldKey::Name(key_id) = f_desc.key else {
+            return false;
+        };
+        match interns.str(key_id) {
+            Some("value") => {
+                if saw_value || types.peeled(f_desc.ty) != expected_payload {
+                    return false;
+                }
+                saw_value = true;
+            }
+            Some("borrow") => {
+                if !matches!(
+                    types.get(types.peeled(f_desc.ty)).map(|d| &d.kind),
+                    Some(TypeKind::Integer { .. })
+                ) || !const_tree_is_zero_int(f_node)
+                {
+                    return false;
+                }
+            }
+            Some("borrowed_at") => {
+                if !const_tree_is_none_or_zero(f_node) {
+                    return false;
+                }
+            }
+            _ => return false,
+        }
+    }
+    saw_value
+}
+
 /// Type-directed audit of a materialized `ConstTree`: only disqualifies active `Rc`/cell/guard
 /// types that are actually populated in `tree` (so uninitialized `MaybeUninit<RwLock<T>>` /
-/// `OnceLock::new()` with `ConstTree::Unit` or `Option::<Rc<T>>::None` with empty variant fields
-/// do not falsely disqualify the wrapped type).
+/// `OnceLock::new()` with `ConstTree::Unit`, `Option::<Rc<T>>::None` with empty variant fields,
+/// or a `Body::Static` `thread_local!` `RefCell<T>` initialized with `borrow == 0` and an empty
+/// container do not falsely disqualify the wrapped type).
 #[expect(
-    clippy::too_many_lines,
-    reason = "exhaustive type-directed ConstTree audit covering Rc, RefCell, guards, and Rc<str>::ptr_eq escapes"
+    clippy::too_many_arguments,
+    reason = "exhaustive type-directed ConstTree audit covering Rc, RefCell, guards, and Rc<str>::ptr_eq / Rc::as_ptr escapes"
 )]
 pub(super) fn audit_const_tree<'a>(
     tree: &ConstTree,
@@ -1119,6 +1360,7 @@ pub(super) fn audit_const_tree<'a>(
     interns: &'a Interns,
     reachable: &BTreeSet<JsName>,
     view: ActivePlanView<'_>,
+    is_static_item: bool,
     type_memo: &mut RcCellTypeMemo<'a>,
     disq: &mut AuditDisqualifications,
 ) {
@@ -1147,32 +1389,20 @@ pub(super) fn audit_const_tree<'a>(
                 if active_cell.contains(&peeled) {
                     disq.cell.insert(peeled);
                 }
-                for map in [
-                    &discovery.guard_to_cell,
-                    &discovery.guard_result_to_cell,
-                    &discovery.guard_err_to_cell,
-                ] {
-                    if let Some(&owner) = map.get(&ty) {
-                        if active_cell.contains(&owner) {
-                            disq.cell.insert(owner);
-                        }
-                    }
-                }
-                if let Some(&(owner, _)) = discovery.guard_option_to_cell.get(&ty) {
-                    if active_cell.contains(&owner) {
-                        disq.cell.insert(owner);
-                    }
-                }
+                disq_guard_maps_for_ty(discovery, active_cell, ty, &mut disq.cell);
                 continue;
             }
             ConstTree::Global { target, .. } => {
                 // Function pointers (`LocalKey<RefCell<T>>` init fns, `FnDef` items) and
                 // references to already-audited statics do not materialize a cell/Rc here;
                 // the referenced function or static item is audited independently.
-                // Fail closed if a function pointer captures an `Rc<str>::ptr_eq` item.
+                // Fail closed if a function pointer captures an `Rc<str>::ptr_eq` or
+                // `Rc::as_ptr` item.
                 if let mires_object::jir::semantic::GlobalReference::Function(r) = target {
                     if let Some(s) = interns.str(r.link_name) {
-                        if discovery.rc_str_ptr_eq_items.contains(s) {
+                        if discovery.rc_str_ptr_eq_items.contains(s)
+                            || discovery.rc_as_ptr_items.contains(s)
+                        {
                             if let Some(info) = discovery.supported_rc_items.get(s) {
                                 if active_rc.contains(&info.rc_ty) {
                                     disq.rc.insert(info.rc_ty);
@@ -1224,7 +1454,7 @@ pub(super) fn audit_const_tree<'a>(
                 if elements.is_empty() {
                     continue;
                 }
-                let peeled = types.peeled(ty);
+                let peeled = peel_pattern_ty(types, ty);
                 if let Some(
                     TypeKind::Reference { pointee, .. } | TypeKind::RawPointer { pointee, .. },
                 ) = types.get(peeled).map(|d| &d.kind)
@@ -1251,22 +1481,7 @@ pub(super) fn audit_const_tree<'a>(
                 if active_cell.contains(&peeled) {
                     disq.cell.insert(peeled);
                 }
-                for map in [
-                    &discovery.guard_to_cell,
-                    &discovery.guard_result_to_cell,
-                    &discovery.guard_err_to_cell,
-                ] {
-                    if let Some(&owner) = map.get(&ty) {
-                        if active_cell.contains(&owner) {
-                            disq.cell.insert(owner);
-                        }
-                    }
-                }
-                if let Some(&(owner, _)) = discovery.guard_option_to_cell.get(&ty) {
-                    if active_cell.contains(&owner) {
-                        disq.cell.insert(owner);
-                    }
-                }
+                disq_guard_maps_for_ty(discovery, active_cell, ty, &mut disq.cell);
                 if let Some(TypeKind::Adt {
                     kind: AdtKind::Enum { variants, .. },
                     ..
@@ -1289,27 +1504,19 @@ pub(super) fn audit_const_tree<'a>(
                     disq.rc.insert(peeled);
                 }
                 if active_cell.contains(&peeled) {
-                    disq.cell.insert(peeled);
-                }
-                for map in [
-                    &discovery.guard_to_cell,
-                    &discovery.guard_result_to_cell,
-                    &discovery.guard_err_to_cell,
-                ] {
-                    if let Some(&owner) = map.get(&ty) {
-                        if active_cell.contains(&owner) {
-                            disq.cell.insert(owner);
-                        }
+                    let safe_static_cell = is_static_item
+                        && (is_transparent_wrapper_aggregate(types, ty, peeled, fields.len())
+                            || is_safe_const_refcell_aggregate(
+                                types, interns, peeled, fields, discovery,
+                            ));
+                    if !safe_static_cell {
+                        disq.cell.insert(peeled);
                     }
                 }
-                if let Some(&(owner, _)) = discovery.guard_option_to_cell.get(&ty) {
-                    if active_cell.contains(&owner) {
-                        disq.cell.insert(owner);
-                    }
-                }
+                disq_guard_maps_for_ty(discovery, active_cell, ty, &mut disq.cell);
                 // Check unpeeled `ty` first so transparent single-field structs (e.g.
-                // `LocalKey<RefCell<T>> { inner: fn() }`) match their struct fields rather than
-                // their peeled inner type.
+                // `LocalKey<RefCell<T>> { inner: fn() }` or `__ConstLocalStorage<RefCell<T>>`)
+                // match their struct fields rather than their peeled inner type.
                 let mut matched = false;
                 for check_ty in [ty, peeled] {
                     let Some(desc) = types.get(check_ty) else {
@@ -1324,6 +1531,20 @@ pub(super) fn audit_const_tree<'a>(
                             ..
                         } if sfields.len() == fields.len() => {
                             for (f_node, f_desc) in fields.iter().zip(sfields) {
+                                stack.push((f_node, f_desc.ty));
+                            }
+                            matched = true;
+                            break;
+                        }
+                        TypeKind::Adt {
+                            kind: AdtKind::Enum { variants, .. },
+                            ..
+                        } if variants.len() == 1
+                            && variants[VariantIdx(0)].fields.len() == fields.len() =>
+                        {
+                            for (f_node, f_desc) in
+                                fields.iter().zip(&variants[VariantIdx(0)].fields)
+                            {
                                 stack.push((f_node, f_desc.ty));
                             }
                             matched = true;
@@ -1346,6 +1567,16 @@ pub(super) fn audit_const_tree<'a>(
                         TypeKind::Array { element, .. } => {
                             for f_node in fields {
                                 stack.push((f_node, *element));
+                            }
+                            matched = true;
+                            break;
+                        }
+                        TypeKind::Closure { upvars, .. }
+                        | TypeKind::CoroutineClosure { upvars, .. }
+                            if upvars.len() == fields.len() =>
+                        {
+                            for (f_node, &u_ty) in fields.iter().zip(upvars) {
+                                stack.push((f_node, u_ty));
                             }
                             matched = true;
                             break;
@@ -1381,7 +1612,7 @@ pub(super) fn audit_const_tree<'a>(
             ConstTree::Reference(inner) => {
                 if let Some(
                     TypeKind::Reference { pointee, .. } | TypeKind::RawPointer { pointee, .. },
-                ) = types.get(types.peeled(ty)).map(|d| &d.kind)
+                ) = types.get(peel_pattern_ty(types, ty)).map(|d| &d.kind)
                 {
                     stack.push((inner, *pointee));
                     continue;
@@ -1844,12 +2075,7 @@ fn is_harmless_rc_cell_cast(
         ptr_or_niche_option_elem(types, to),
     ) {
         if ea == eb || (a_raw && b_raw && same_struct_up_to_maybe_uninit(types, ea, eb)) {
-            if active_rc.contains(&ea)
-                || active_rc.contains(&eb)
-                || discovery.guard_to_cell.contains_key(&ea)
-                || discovery.guard_result_to_cell.contains_key(&ea)
-                || discovery.guard_option_to_cell.contains_key(&ea)
-                || discovery.guard_err_to_cell.contains_key(&ea)
+            if active_rc.contains(&ea) || active_rc.contains(&eb) || is_any_guard_ty(discovery, ea)
             {
                 return false;
             }
@@ -1869,10 +2095,7 @@ fn is_harmless_rc_cell_cast(
             && types.is_zst(eb)
             && !types.is_zst(ea)
             && !active_rc.contains(&ea)
-            && !discovery.guard_to_cell.contains_key(&ea)
-            && !discovery.guard_result_to_cell.contains_key(&ea)
-            && !discovery.guard_option_to_cell.contains_key(&ea)
-            && !discovery.guard_err_to_cell.contains_key(&ea)
+            && !is_any_guard_ty(discovery, ea)
         {
             return true;
         }
@@ -1884,10 +2107,7 @@ fn is_harmless_rc_cell_cast(
             if types.byte_element(eb)
                 && !types.byte_element(ea)
                 && !active_rc.contains(&ea)
-                && !discovery.guard_to_cell.contains_key(&ea)
-                && !discovery.guard_result_to_cell.contains_key(&ea)
-                && !discovery.guard_option_to_cell.contains_key(&ea)
-                && !discovery.guard_err_to_cell.contains_key(&ea)
+                && !is_any_guard_ty(discovery, ea)
                 && (alloc_non_zeroed || u8_ptr_only_flows_to_dealloc(func, interns, op_result))
             {
                 return true;
@@ -1896,10 +2116,7 @@ fn is_harmless_rc_cell_cast(
                 && types.byte_element(ea)
                 && !types.byte_element(eb)
                 && !active_rc.contains(&eb)
-                && !discovery.guard_to_cell.contains_key(&eb)
-                && !discovery.guard_result_to_cell.contains_key(&eb)
-                && !discovery.guard_option_to_cell.contains_key(&eb)
-                && !discovery.guard_err_to_cell.contains_key(&eb)
+                && !is_any_guard_ty(discovery, eb)
             {
                 return true;
             }
@@ -1914,12 +2131,7 @@ fn is_harmless_rc_cell_cast(
             Some(TypeKind::Integer { signed: false, .. })
         )
         && ptr_or_niche_option_elem(types, from).is_some_and(|(ea, is_raw)| {
-            is_raw
-                && !active_rc.contains(&ea)
-                && !discovery.guard_to_cell.contains_key(&ea)
-                && !discovery.guard_result_to_cell.contains_key(&ea)
-                && !discovery.guard_option_to_cell.contains_key(&ea)
-                && !discovery.guard_err_to_cell.contains_key(&ea)
+            is_raw && !active_rc.contains(&ea) && !is_any_guard_ty(discovery, ea)
         })
     {
         return true;
@@ -1939,10 +2151,7 @@ fn is_harmless_rc_cell_cast(
             is_raw
                 && !active_rc.contains(&eb)
                 && !active_cell.contains(&eb)
-                && !discovery.guard_to_cell.contains_key(&eb)
-                && !discovery.guard_result_to_cell.contains_key(&eb)
-                && !discovery.guard_option_to_cell.contains_key(&eb)
-                && !discovery.guard_err_to_cell.contains_key(&eb)
+                && !is_any_guard_ty(discovery, eb)
         })
     {
         return true;
@@ -2717,6 +2926,8 @@ enum GuardValClass {
     GuardRef(TypeId),
     GuardResult(TypeId),
     GuardOption(TypeId, u32),
+    GuardBothResult(TypeId),
+    GuardMixedResult([Option<TypeId>; 2]),
     GuardErr(TypeId),
     GuardErrRef(TypeId),
 }
@@ -2745,6 +2956,18 @@ fn classify_guard_ty(
     if let Some(&(owner, some_v)) = discovery.guard_option_to_cell.get(&ty) {
         if active_cell.contains(&owner) {
             return GuardValClass::GuardOption(owner, some_v);
+        }
+    }
+    if let Some(&owner) = discovery.guard_both_result_to_cell.get(&ty) {
+        if active_cell.contains(&owner) {
+            return GuardValClass::GuardBothResult(owner);
+        }
+    }
+    if let Some(&[o0, o1]) = discovery.guard_mixed_result_to_cell.get(&ty) {
+        let a0 = o0.filter(|c| active_cell.contains(c));
+        let a1 = o1.filter(|c| active_cell.contains(c));
+        if a0.is_some() || a1.is_some() {
+            return GuardValClass::GuardMixedResult([a0, a1]);
         }
     }
     if let Some(&owner) = discovery.guard_err_to_cell.get(&ty) {
@@ -4691,6 +4914,7 @@ fn is_pure_non_borrowing_intrinsic(name: &str) -> bool {
         | IntrinsicId::OverflowingArith(_)
         | IntrinsicId::SelectUnpredictable
         | IntrinsicId::FloatOp(_)
+        | IntrinsicId::SliceGetUnchecked
         | IntrinsicId::VolatileLoad
         | IntrinsicId::VolatileStore
         | IntrinsicId::VolatileMemOp
@@ -4705,7 +4929,6 @@ fn is_pure_non_borrowing_intrinsic(name: &str) -> bool {
         | IntrinsicId::PtrMetadata
         | IntrinsicId::PtrMask
         | IntrinsicId::AggregateRawPtr
-        | IntrinsicId::SliceGetUnchecked
         | IntrinsicId::AtomicLoad
         | IntrinsicId::AtomicStore
         | IntrinsicId::AtomicRmw(_)
@@ -6685,6 +6908,9 @@ pub(super) struct RcCellAuditCx<'a> {
     pub(super) table: &'a BTreeMap<JsName, LinkItem>,
     pub(super) reachable: &'a BTreeSet<JsName>,
     pub(super) audited_ssa_fns: &'a BTreeSet<JsName>,
+    pub(super) committed_map_bodies: &'a BTreeMap<JsName, NativeBody>,
+    pub(super) committed_map_proofs:
+        &'a BTreeMap<TypeId, crate::lower::semantic_ops::map::MapProofs>,
     pub(super) heap: &'a crate::analysis::heap::HeapPlan,
     pub(super) drop_glue: &'a BTreeMap<TypeId, String>,
     pub(super) has_custom_panic_hook: bool,
@@ -6781,9 +7007,15 @@ impl<'a, 'b> RcCellAuditor<'a, 'b> {
             | GuardValClass::GuardRef(c)
             | GuardValClass::GuardResult(c)
             | GuardValClass::GuardOption(c, _)
+            | GuardValClass::GuardBothResult(c)
             | GuardValClass::GuardErr(c)
             | GuardValClass::GuardErrRef(c) => {
                 self.disq.cell.insert(c);
+            }
+            GuardValClass::GuardMixedResult(owners) => {
+                for c in owners.into_iter().flatten() {
+                    self.disq.cell.insert(c);
+                }
             }
             GuardValClass::None => {}
         }
@@ -6820,6 +7052,14 @@ impl<'a, 'b> RcCellAuditor<'a, 'b> {
     }
 
     pub(super) fn run(mut self) {
+        // 0. Verified `DropGlue(Result<Ref/RefMut<U>, Ref/RefMut<T>>)` for a mixed guard Result
+        //    only switches on the discriminant and invokes each variant's `Ref`/`RefMut` drop glue
+        //    (keeping the real MIR body so any non-committed variant still releases its borrow
+        //    flag). When exhaustively verified, skip `sig_guards` and normal op checks.
+        if self.is_pure_mixed_guard_result_drop_glue() {
+            return;
+        }
+
         // 1. Signature guard non-escape.
         self.audit_signature_guards();
 
@@ -6889,6 +7129,7 @@ impl<'a, 'b> RcCellAuditor<'a, 'b> {
                         self.interns,
                         self.cx.reachable,
                         self.cx.view,
+                        false,
                         self.type_memo,
                         self.disq,
                     );
@@ -6945,7 +7186,7 @@ impl<'a, 'b> RcCellAuditor<'a, 'b> {
             }
             OpKind::CellStore { cell, v } => self.audit_cell_store(*cell, *v),
             OpKind::BorrowView { root, path, .. } => self.audit_borrow_view(root, path),
-            OpKind::RawView { root, path, .. } => self.audit_raw_view(root, path),
+            OpKind::RawView { root, path, .. } => self.audit_raw_view(op.result, root, path),
             OpKind::Cast { kind, v, from, to } => self.audit_cast(op, kind, *v, *from, *to),
             OpKind::Call {
                 callee,
@@ -6968,14 +7209,18 @@ impl<'a, 'b> RcCellAuditor<'a, 'b> {
     fn audit_field(&mut self, base: ValueId, variant: Option<u32>, field: u32) {
         self.disq_direct_base_ty(base);
         match self.val_guard(base) {
-            GuardValClass::GuardResult(c) => {
+            GuardValClass::GuardResult(c)
+            | GuardValClass::GuardOption(c, _)
+            | GuardValClass::GuardBothResult(c) => {
                 if !matches!((variant, field), (Some(0 | 1), 0)) {
                     self.disq.cell.insert(c);
                 }
             }
-            GuardValClass::GuardOption(c, some_v) => {
-                if variant != Some(some_v) || field != 0 {
-                    self.disq.cell.insert(c);
+            GuardValClass::GuardMixedResult(owners) => {
+                if !matches!((variant, field), (Some(0 | 1), 0)) {
+                    for c in owners.into_iter().flatten() {
+                        self.disq.cell.insert(c);
+                    }
                 }
             }
             GuardValClass::GuardErr(c) => {
@@ -6999,6 +7244,8 @@ impl<'a, 'b> RcCellAuditor<'a, 'b> {
         match self.val_guard(base) {
             GuardValClass::GuardResult(_)
             | GuardValClass::GuardOption(_, _)
+            | GuardValClass::GuardBothResult(_)
+            | GuardValClass::GuardMixedResult(_)
             | GuardValClass::GuardErr(_) => {}
             GuardValClass::Guard(c)
             | GuardValClass::GuardRef(c)
@@ -7012,18 +7259,57 @@ impl<'a, 'b> RcCellAuditor<'a, 'b> {
     fn audit_aggregate(&mut self, ty: TypeId, variant: u32, fields: &[ValueId]) {
         // Constructing `Rc`/`Arc`/cell/guard/lock-result/lock-err directly via an `Aggregate`
         // outside supported ops produces a baseline representation and must disqualify it.
-        // Local `Option<Guard>` (`None` / `Some(guard)`) construction is allowed when it wraps a
-        // guard of the matching cell (never crossing non-drop-glue function signatures).
+        // Local `Option<Guard>` / `Result<Guard, ...>` construction is allowed when each variant
+        // matches its declared guard/non-guard payload (never crossing non-drop-glue signatures).
         let view = self.cx.view;
         if let Some(&(owner, some_v)) = view.discovery.guard_option_to_cell.get(&ty) {
             if view.active_cell.contains(&owner) {
                 let valid = if variant == some_v {
                     fields.len() == 1 && self.val_guard(fields[0]) == GuardValClass::Guard(owner)
                 } else {
-                    fields.is_empty()
+                    fields
+                        .iter()
+                        .all(|&f| self.val_guard(f) == GuardValClass::None)
                 };
                 if !valid {
                     self.disq.cell.insert(owner);
+                    for &f in fields {
+                        self.disq_any_guard(self.val_guard(f));
+                    }
+                }
+                return;
+            }
+        }
+        if let Some(&owner) = view.discovery.guard_both_result_to_cell.get(&ty) {
+            if view.active_cell.contains(&owner) {
+                let valid = matches!(variant, 0 | 1)
+                    && fields.len() == 1
+                    && self.val_guard(fields[0]) == GuardValClass::Guard(owner);
+                if !valid {
+                    self.disq.cell.insert(owner);
+                    for &f in fields {
+                        self.disq_any_guard(self.val_guard(f));
+                    }
+                }
+                return;
+            }
+        }
+        if let Some(&[o0, o1]) = view.discovery.guard_mixed_result_to_cell.get(&ty) {
+            let owners = [
+                o0.filter(|c| view.active_cell.contains(c)),
+                o1.filter(|c| view.active_cell.contains(c)),
+            ];
+            if owners[0].is_some() || owners[1].is_some() {
+                let valid = (variant as usize) < 2
+                    && fields.len() == 1
+                    && match owners[variant as usize] {
+                        Some(c) => self.val_guard(fields[0]) == GuardValClass::Guard(c),
+                        None => self.val_guard(fields[0]) == GuardValClass::None,
+                    };
+                if !valid {
+                    for c in owners.into_iter().flatten() {
+                        self.disq.cell.insert(c);
+                    }
                     for &f in fields {
                         self.disq_any_guard(self.val_guard(f));
                     }
@@ -7037,17 +7323,7 @@ impl<'a, 'b> RcCellAuditor<'a, 'b> {
         if view.active_cell.contains(&ty) {
             self.disq.cell.insert(ty);
         }
-        for map in [
-            &view.discovery.guard_to_cell,
-            &view.discovery.guard_result_to_cell,
-            &view.discovery.guard_err_to_cell,
-        ] {
-            if let Some(&owner) = map.get(&ty) {
-                if view.active_cell.contains(&owner) {
-                    self.disq.cell.insert(owner);
-                }
-            }
-        }
+        disq_guard_maps_for_ty(view.discovery, view.active_cell, ty, &mut self.disq.cell);
         for &f in fields {
             self.disq_any_guard(self.val_guard(f));
         }
@@ -7061,8 +7337,14 @@ impl<'a, 'b> RcCellAuditor<'a, 'b> {
             | GuardValClass::GuardRef(c)
             | GuardValClass::GuardResult(c)
             | GuardValClass::GuardOption(c, _)
+            | GuardValClass::GuardBothResult(c)
             | GuardValClass::GuardErr(c) => {
                 self.disq.cell.insert(c);
+            }
+            GuardValClass::GuardMixedResult(owners) => {
+                for c in owners.into_iter().flatten() {
+                    self.disq.cell.insert(c);
+                }
             }
         }
     }
@@ -7072,6 +7354,9 @@ impl<'a, 'b> RcCellAuditor<'a, 'b> {
             (GuardValClass::Guard(c1), GuardValClass::Guard(c2)) if c1 == c2 => {}
             (GuardValClass::GuardResult(c1), GuardValClass::GuardResult(c2)) if c1 == c2 => {}
             (GuardValClass::GuardOption(c1, _), GuardValClass::GuardOption(c2, _)) if c1 == c2 => {}
+            (GuardValClass::GuardBothResult(c1), GuardValClass::GuardBothResult(c2))
+                if c1 == c2 => {}
+            (GuardValClass::GuardMixedResult(a), GuardValClass::GuardMixedResult(b)) if a == b => {}
             (GuardValClass::GuardErr(c1), GuardValClass::GuardErr(c2)) if c1 == c2 => {}
             (GuardValClass::None, GuardValClass::None) => {}
             (g1, g2) => {
@@ -7102,7 +7387,9 @@ impl<'a, 'b> RcCellAuditor<'a, 'b> {
                     self.disq.cell.insert(c);
                 }
             }
-            GuardValClass::GuardResult(c) => {
+            GuardValClass::GuardResult(c)
+            | GuardValClass::GuardOption(c, _)
+            | GuardValClass::GuardBothResult(c) => {
                 if !matches!(
                     path,
                     [
@@ -7113,13 +7400,17 @@ impl<'a, 'b> RcCellAuditor<'a, 'b> {
                     self.disq.cell.insert(c);
                 }
             }
-            GuardValClass::GuardOption(c, some_v) => {
+            GuardValClass::GuardMixedResult(owners) => {
                 if !matches!(
                     path,
-                    [Proj::Downcast { variant }, Proj::Field { field: 0, .. }]
-                        if *variant == some_v
+                    [
+                        Proj::Downcast { variant: 0 | 1 },
+                        Proj::Field { field: 0, .. }
+                    ]
                 ) {
-                    self.disq.cell.insert(c);
+                    for c in owners.into_iter().flatten() {
+                        self.disq.cell.insert(c);
+                    }
                 }
             }
             GuardValClass::GuardErr(c) => {
@@ -7141,7 +7432,7 @@ impl<'a, 'b> RcCellAuditor<'a, 'b> {
         }
     }
 
-    fn audit_raw_view(&mut self, root: &Root, path: &[Proj]) {
+    fn audit_raw_view(&mut self, op_result: Option<ValueId>, root: &Root, path: &[Proj]) {
         let Some(rty) = root_ty_of(self.func, root) else {
             return;
         };
@@ -7155,27 +7446,18 @@ impl<'a, 'b> RcCellAuditor<'a, 'b> {
             view.discovery,
         ));
         if let Some(ft) = final_ty {
-            for map in [
-                &view.discovery.guard_to_cell,
-                &view.discovery.guard_result_to_cell,
-                &view.discovery.guard_err_to_cell,
-            ] {
-                if let Some(&owner) = map.get(&ft) {
-                    if view.active_cell.contains(&owner) {
-                        self.disq.cell.insert(owner);
-                    }
-                }
-            }
-            if let Some(&(owner, _)) = view.discovery.guard_option_to_cell.get(&ft) {
-                if view.active_cell.contains(&owner) {
-                    self.disq.cell.insert(owner);
-                }
-            }
+            disq_guard_maps_for_ty(view.discovery, view.active_cell, ft, &mut self.disq.cell);
             // Taking a raw pointer directly to a cell (e.g. `as_ptr` or layout-offset observation)
-            // disqualifies it.
+            // disqualifies it, EXCEPT when it flows exclusively into an immediate shared reborrow
+            // `&*unsafe_cell.get()` (as in `thread_local!` `__ConstLocalStorage<RefCell<T>>::get`).
             let fp = types.peeled(ft);
             if view.active_cell.contains(&fp) {
-                self.disq.cell.insert(fp);
+                let safe_reborrow = op_result.is_some_and(|res| {
+                    raw_cell_ptr_only_reborrows_shared(self.func, types, res, fp)
+                });
+                if !safe_reborrow {
+                    self.disq.cell.insert(fp);
+                }
             }
         }
     }
@@ -7197,14 +7479,16 @@ impl<'a, 'b> RcCellAuditor<'a, 'b> {
             | CastKind::IntToFloat => {}
             CastKind::PointerCoercion => {
                 if is_fn_item_to_fn_ptr_coercion(types, from, to) {
-                    // Fail closed if `Rc<str>::ptr_eq` escapes as a function pointer.
+                    // Fail closed if `Rc<str>::ptr_eq` or `Rc::as_ptr` escapes as a fn pointer.
                     if let Some(TypeKind::FnDef {
                         instance: Some(inst),
                         ..
                     }) = types.get(types.peeled(from)).map(|d| &d.kind)
                     {
                         if let Some(s) = self.interns.str(inst.link_name) {
-                            if view.discovery.rc_str_ptr_eq_items.contains(s) {
+                            if view.discovery.rc_str_ptr_eq_items.contains(s)
+                                || view.discovery.rc_as_ptr_items.contains(s)
+                            {
                                 if let Some(info) = view.discovery.supported_rc_items.get(s) {
                                     if view.active_rc.contains(&info.rc_ty) {
                                         self.disq.rc.insert(info.rc_ty);
@@ -7234,18 +7518,15 @@ impl<'a, 'b> RcCellAuditor<'a, 'b> {
                                     self.disq.rc.insert(p);
                                 }
                                 for check_ty in [ty, raw_p] {
-                                    if let Some(&owner) =
-                                        view.discovery.guard_to_cell.get(&check_ty)
-                                    {
-                                        if view.active_cell.contains(&owner) {
-                                            self.disq.cell.insert(owner);
-                                        }
-                                    }
-                                    if let Some(&owner) =
-                                        view.discovery.guard_result_to_cell.get(&check_ty)
-                                    {
-                                        if view.active_cell.contains(&owner) {
-                                            self.disq.cell.insert(owner);
+                                    for map in [
+                                        &view.discovery.guard_to_cell,
+                                        &view.discovery.guard_result_to_cell,
+                                        &view.discovery.guard_both_result_to_cell,
+                                    ] {
+                                        if let Some(&owner) = map.get(&check_ty) {
+                                            if view.active_cell.contains(&owner) {
+                                                self.disq.cell.insert(owner);
+                                            }
                                         }
                                     }
                                     if let Some(&(owner, _)) =
@@ -7253,6 +7534,15 @@ impl<'a, 'b> RcCellAuditor<'a, 'b> {
                                     {
                                         if view.active_cell.contains(&owner) {
                                             self.disq.cell.insert(owner);
+                                        }
+                                    }
+                                    if let Some(&owners) =
+                                        view.discovery.guard_mixed_result_to_cell.get(&check_ty)
+                                    {
+                                        for owner in owners.into_iter().flatten() {
+                                            if view.active_cell.contains(&owner) {
+                                                self.disq.cell.insert(owner);
+                                            }
                                         }
                                     }
                                     if !allow_guard_err_unsize {
@@ -7274,11 +7564,11 @@ impl<'a, 'b> RcCellAuditor<'a, 'b> {
                             // Coupled `rcfree` `Rc<Concrete> -> Rc<dyn Trait>` (`Arc` likewise):
                             // allow ONLY when BOTH `from` and `to` are active `RcTier::Free`
                             // (never `Counted`), share the same `Rc`/`Arc` container, `from` has
-                            // a sized payload, `to` has a CHA-verified drop-free `dyn_principal`,
-                            // and `from_pointee` (plus transparent wrappers) is not an active
-                            // `Rc`/cell/guard. If EITHER side is not active `RcTier::Free` (or
-                            // drops out on any fixpoint iteration), disqualify BOTH sides so
-                            // representations never mix.
+                            // a sized payload, `to` has a CHA-verified drop-free monomorphized
+                            // `dyn` trait object, and `from_pointee` (plus transparent wrappers)
+                            // is not an active `Rc`/cell/guard. If EITHER side is not active
+                            // `RcTier::Free` (or drops out on any fixpoint iteration), disqualify
+                            // BOTH sides so representations never mix.
                             let mut pointee_is_active_target = false;
                             for pointee in [from_pointee, to_pointee] {
                                 let mut cur = pointee;
@@ -7291,25 +7581,13 @@ impl<'a, 'b> RcCellAuditor<'a, 'b> {
                                         self.disq.cell.insert(cur);
                                         pointee_is_active_target = true;
                                     }
-                                    for map in [
-                                        &view.discovery.guard_to_cell,
-                                        &view.discovery.guard_result_to_cell,
-                                        &view.discovery.guard_err_to_cell,
-                                    ] {
-                                        if let Some(&owner) = map.get(&cur) {
-                                            if view.active_cell.contains(&owner) {
-                                                self.disq.cell.insert(owner);
-                                                pointee_is_active_target = true;
-                                            }
-                                        }
-                                    }
-                                    if let Some(&(owner, _)) =
-                                        view.discovery.guard_option_to_cell.get(&cur)
-                                    {
-                                        if view.active_cell.contains(&owner) {
-                                            self.disq.cell.insert(owner);
-                                            pointee_is_active_target = true;
-                                        }
+                                    if disq_guard_maps_for_ty(
+                                        view.discovery,
+                                        view.active_cell,
+                                        cur,
+                                        &mut self.disq.cell,
+                                    ) {
+                                        pointee_is_active_target = true;
                                     }
                                     let Some(next) = types
                                         .get(cur)
@@ -7341,9 +7619,11 @@ impl<'a, 'b> RcCellAuditor<'a, 'b> {
                                                 fc.payload_kind,
                                                 RcPayloadKind::Sized { .. }
                                             )
-                                            && tc.dyn_principal.is_some_and(|p| {
-                                                self.cx.heap.is_noop_drop_dyn_principal(p)
-                                            })
+                                            && tc.dyn_principal.is_some()
+                                            && self
+                                                .cx
+                                                .heap
+                                                .is_noop_drop_dyn_ty(types, tc.payload_ty)
                                     });
                             if !coupled_rcfree_dyn {
                                 for outer_ty in [from, to] {
@@ -7363,6 +7643,10 @@ impl<'a, 'b> RcCellAuditor<'a, 'b> {
                     // into `core::fmt::rt::ArgumentType::Placeholder` with a concrete, reachable,
                     // SSA-audited formatter (e.g. `<Rc<str> as Display>::fmt`) whose parameter 0
                     // matches `&T`.
+                } else if self.is_safe_cell_ref_to_raw_reborrow(op, from, to) {
+                    // Safe `&UnsafeCell<RefCell<T>> -> *const UnsafeCell<RefCell<T>>` coercion
+                    // inside `thread_local!` `__ConstLocalStorage<RefCell<T>>::get` whose raw
+                    // pointer flows exclusively into `&*ptr` producing `&RefCell<T>`.
                 } else {
                     // Structural `CoerceUnsized` (e.g. `Rc<RefCell<[T; N]>> -> Rc<RefCell<[T]>>`,
                     // `Box<Mutex<Concrete>> -> Box<Mutex<dyn Tr>>`) or `&T -> *const T` can change
@@ -7386,12 +7670,10 @@ impl<'a, 'b> RcCellAuditor<'a, 'b> {
                             fc.is_arc == tc.is_arc
                                 && fc.state == RcPlanState::Active(RcTier::Free)
                                 && tc.state == RcPlanState::Active(RcTier::Free)
-                                && fc
-                                    .dyn_principal
-                                    .is_some_and(|p| self.cx.heap.is_noop_drop_dyn_principal(p))
-                                && tc
-                                    .dyn_principal
-                                    .is_some_and(|p| self.cx.heap.is_noop_drop_dyn_principal(p))
+                                && fc.dyn_principal.is_some()
+                                && tc.dyn_principal.is_some()
+                                && self.cx.heap.is_noop_drop_dyn_ty(types, fc.payload_ty)
+                                && self.cx.heap.is_noop_drop_dyn_ty(types, tc.payload_ty)
                         });
                 if !coupled_rcfree_upcast {
                     for ty in [from, to] {
@@ -7634,6 +7916,40 @@ impl<'a, 'b> RcCellAuditor<'a, 'b> {
                         }
                     }
                 }
+                if let Some(ap_name) = view.discovery.rc_as_ptr_items.get(s) {
+                    if let Some(info) = view.discovery.supported_rc_items.get(ap_name) {
+                        if view.active_rc.contains(&info.rc_ty) {
+                            let is_rcfree_unique_obj = view
+                                .discovery
+                                .rc_candidates
+                                .get(&info.rc_ty)
+                                .is_some_and(|cand| {
+                                    cand.state == RcPlanState::Active(RcTier::Free)
+                                        && cand.dyn_principal.is_none()
+                                        && matches!(
+                                            cand.payload_kind,
+                                            RcPayloadKind::Sized {
+                                                indirect: true,
+                                                zst: false,
+                                            }
+                                        )
+                                        && is_verified_rc_as_ptr_identity_only_use(
+                                            self.func,
+                                            self.interns,
+                                            op,
+                                            cand.payload_ty,
+                                            self.cx.committed_map_bodies,
+                                            self.cx.committed_map_proofs,
+                                        )
+                                });
+                            if is_rcfree_unique_obj {
+                                self.disq.verified_rc_as_ptr_items.insert(ap_name.clone());
+                            } else {
+                                self.disq.rc.insert(info.rc_ty);
+                            }
+                        }
+                    }
+                }
             }
         }
         let cell_info = if let RCallee::Direct { link_name, .. } = callee {
@@ -7661,8 +7977,14 @@ impl<'a, 'b> RcCellAuditor<'a, 'b> {
             match self.val_guard(arg) {
                 GuardValClass::Guard(c)
                 | GuardValClass::GuardResult(c)
-                | GuardValClass::GuardOption(c, _) => {
+                | GuardValClass::GuardOption(c, _)
+                | GuardValClass::GuardBothResult(c) => {
                     self.disq.cell.insert(c);
+                }
+                GuardValClass::GuardMixedResult(owners) => {
+                    for c in owners.into_iter().flatten() {
+                        self.disq.cell.insert(c);
+                    }
                 }
                 GuardValClass::GuardRef(c) => {
                     let ok = idx == 0
@@ -7728,9 +8050,15 @@ impl<'a, 'b> RcCellAuditor<'a, 'b> {
                 }
                 GuardValClass::GuardRef(c)
                 | GuardValClass::GuardOption(c, _)
+                | GuardValClass::GuardBothResult(c)
                 | GuardValClass::GuardErr(c)
                 | GuardValClass::GuardErrRef(c) => {
                     self.disq.cell.insert(c);
+                }
+                GuardValClass::GuardMixedResult(owners) => {
+                    for c in owners.into_iter().flatten() {
+                        self.disq.cell.insert(c);
+                    }
                 }
                 GuardValClass::None => {}
             }
@@ -7771,7 +8099,8 @@ impl<'a, 'b> RcCellAuditor<'a, 'b> {
             | IntrinsicId::AssertInhabited
             | IntrinsicId::AssertMemUninitializedValid
             | IntrinsicId::BlackBox
-            | IntrinsicId::Forget => true,
+            | IntrinsicId::Forget
+            | IntrinsicId::SliceGetUnchecked => true,
             // Fail closed on transmutes, byte comparisons/writes, volatile/atomic ops,
             // pointer-metadata/mask/aggregate ops, and arbitrary callbacks.
             IntrinsicId::SubPtr
@@ -7781,7 +8110,6 @@ impl<'a, 'b> RcCellAuditor<'a, 'b> {
             | IntrinsicId::PtrMetadata
             | IntrinsicId::PtrMask
             | IntrinsicId::AggregateRawPtr
-            | IntrinsicId::SliceGetUnchecked
             | IntrinsicId::WriteBytes
             | IntrinsicId::VolatileLoad
             | IntrinsicId::VolatileStore
@@ -7941,6 +8269,49 @@ impl<'a, 'b> RcCellAuditor<'a, 'b> {
                     self.disq.cell.insert(c);
                 }
             }
+            GuardValClass::GuardBothResult(c) => {
+                let ok = (path.is_empty() && is_cell_drop(c, CellOpKind::GuardResultDropGlue))
+                    || (matches!(
+                        path,
+                        [
+                            Proj::Downcast { variant: 0 | 1 },
+                            Proj::Field { field: 0, .. }
+                        ]
+                    ) && is_cell_drop(c, CellOpKind::GuardDropGlue));
+                if !ok {
+                    self.disq.cell.insert(c);
+                }
+            }
+            GuardValClass::GuardMixedResult(owners) => {
+                let is_mixed_whole_drop = path.is_empty()
+                    && matches!(glue, DropGlue::Direct(d) if self
+                        .interns
+                        .str(d.link_name)
+                        .and_then(|s| view.discovery.mixed_guard_result_drop_glues.get(s))
+                        .is_some_and(|&(res_ty, _)| res_ty == rty));
+                let is_variant_drop = match path {
+                    [Proj::Downcast { variant }, Proj::Field { field: 0, .. }]
+                        if (*variant as usize) < 2 =>
+                    {
+                        match owners[*variant as usize] {
+                            Some(c) => is_cell_drop(c, CellOpKind::GuardDropGlue),
+                            None => {
+                                matches!(glue, DropGlue::None | DropGlue::Direct(_))
+                                    && !owners
+                                        .into_iter()
+                                        .flatten()
+                                        .any(|c| is_cell_drop(c, CellOpKind::GuardDropGlue))
+                            }
+                        }
+                    }
+                    _ => false,
+                };
+                if !is_mixed_whole_drop && !is_variant_drop {
+                    for c in owners.into_iter().flatten() {
+                        self.disq.cell.insert(c);
+                    }
+                }
+            }
             GuardValClass::GuardErr(c) => {
                 let ok = (path.is_empty() && is_cell_drop(c, CellOpKind::GuardResultDropGlue))
                     || (matches!(
@@ -7958,6 +8329,352 @@ impl<'a, 'b> RcCellAuditor<'a, 'b> {
             }
             GuardValClass::None => {}
         }
+    }
+
+    fn is_safe_cell_ref_to_raw_reborrow(&self, op: &Op, from: TypeId, to: TypeId) -> bool {
+        let Some(res) = op.result else {
+            return false;
+        };
+        let types = self.types();
+        let (Some((from_pt, false, false)), Some((to_pt, true, _))) = (
+            ptr_pointee_unpeeled(types, from),
+            ptr_pointee_unpeeled(types, to),
+        ) else {
+            return false;
+        };
+        let fp = types.peeled(from_pt);
+        fp == types.peeled(to_pt)
+            && self.cx.view.active_cell.contains(&fp)
+            && raw_cell_ptr_only_reborrows_shared(self.func, types, res, fp)
+    }
+
+    /// Exhaustively verifies that `self.func` is a pure compiler-generated `DropGlue` for a
+    /// `guard_mixed_result_to_cell` `Result<Ref/RefMut<U>, Ref/RefMut<T>>` that only switches on
+    /// the discriminant and drops each variant via its own `Ref`/`RefMut` drop glue (never
+    /// escaping either guard or calling user code).
+    #[expect(
+        clippy::too_many_lines,
+        reason = "exhaustive SSA drop-glue verifier over aliases, projections, drop targets, and terminators"
+    )]
+    fn is_pure_mixed_guard_result_drop_glue(&self) -> bool {
+        let view = self.cx.view;
+        let Some(&(res_ty, raw_owners)) = view
+            .discovery
+            .mixed_guard_result_drop_glues
+            .get(self.func_name)
+        else {
+            return false;
+        };
+        let active_owners = [
+            raw_owners[0].filter(|c| view.active_cell.contains(c)),
+            raw_owners[1].filter(|c| view.active_cell.contains(c)),
+        ];
+        if active_owners[0].is_none() && active_owners[1].is_none() {
+            return false;
+        }
+        // Must genuinely be the `BodySemantic::DropGlue { ty: res_ty, .. }` item.
+        if !matches!(
+            self.cx
+                .table
+                .get(self.func_name)
+                .and_then(|item| item.jir.semantic()),
+            Some(BodySemantic::DropGlue { ty, .. }) if ty == res_ty
+        ) {
+            return false;
+        }
+        let types = self.types();
+        if self.func.sig.arguments.len() != 1 || !types.is_zst(self.func.sig.result) {
+            return false;
+        }
+        let arg0_ty = self.func.sig.arguments[0];
+        let arg0_ok = matches!(
+            types.get(arg0_ty).map(|d| &d.kind),
+            Some(TypeKind::RawPointer { pointee, .. } | TypeKind::Reference { pointee, .. })
+                if *pointee == res_ty
+        );
+        if !arg0_ok {
+            return false;
+        }
+        let Some(TypeKind::Adt {
+            kind: AdtKind::Enum { variants, .. },
+            ..
+        }) = types.get(res_ty).map(|d| &d.kind)
+        else {
+            return false;
+        };
+        if variants.len() != 2 {
+            return false;
+        }
+        let variant_guard_ty = |v_idx: usize| -> Option<TypeId> {
+            let mut non_zst = variants[VariantIdx(v_idx as u32)]
+                .fields
+                .iter()
+                .filter(|f| !types.is_zst(f.ty));
+            let first = non_zst.next()?;
+            if non_zst.next().is_some() {
+                return None;
+            }
+            Some(first.ty)
+        };
+        let (Some(v0_ty), Some(v1_ty)) = (variant_guard_ty(0), variant_guard_ty(1)) else {
+            return false;
+        };
+        let v_tys = [v0_ty, v1_ty];
+        let Some(&entry_arg0) = self.func.params().first() else {
+            return false;
+        };
+        let is_valid_variant_drop_callee = |variant: u32, sym: &str| -> bool {
+            let vi = variant as usize;
+            if vi >= 2 {
+                return false;
+            }
+            if let Some(c) = active_owners[vi] {
+                view.discovery
+                    .supported_cell_items
+                    .get(sym)
+                    .is_some_and(|info| info.cell_ty == c && info.op == CellOpKind::GuardDropGlue)
+            } else {
+                matches!(
+                    self.cx
+                        .table
+                        .get(sym)
+                        .and_then(|item| item.jir.semantic()),
+                    Some(BodySemantic::DropGlue { ty, .. }) if ty == v_tys[vi]
+                )
+            }
+        };
+
+        let mut arg_aliases: BTreeSet<ValueId> = BTreeSet::from([entry_arg0]);
+        let mut deref_aliases: BTreeSet<ValueId> = BTreeSet::new();
+        let mut field_ptr_variant: HashMap<ValueId, u32> = HashMap::new();
+        let mut pure_scalar_vals: BTreeSet<ValueId> = BTreeSet::new();
+
+        // Collect aliases first in a bounded pass so out-of-order block indices still verify.
+        for _ in 0..4 {
+            for block in &self.func.blocks {
+                for op in block.all_ops() {
+                    let Some(res) = op.result else {
+                        continue;
+                    };
+                    match &op.kind {
+                        OpKind::Copy(s)
+                        | OpKind::Move(s)
+                        | OpKind::Cast {
+                            kind: CastKind::Subtype,
+                            v: s,
+                            ..
+                        } => {
+                            if arg_aliases.contains(s) {
+                                arg_aliases.insert(res);
+                            }
+                            if deref_aliases.contains(s) {
+                                deref_aliases.insert(res);
+                            }
+                            if let Some(&v) = field_ptr_variant.get(s) {
+                                field_ptr_variant.insert(res, v);
+                            }
+                            if pure_scalar_vals.contains(s) {
+                                pure_scalar_vals.insert(res);
+                            }
+                        }
+                        OpKind::Deref(s) if arg_aliases.contains(s) => {
+                            deref_aliases.insert(res);
+                        }
+                        OpKind::Discriminant(s) if deref_aliases.contains(s) => {
+                            pure_scalar_vals.insert(res);
+                        }
+                        OpKind::BorrowView {
+                            root: Root::Value(s),
+                            path,
+                            ..
+                        }
+                        | OpKind::RawView {
+                            root: Root::Value(s),
+                            path,
+                            ..
+                        } => {
+                            if arg_aliases.contains(s) {
+                                if let [Proj::Deref, Proj::Downcast { variant }, Proj::Field { field: 0, .. }] =
+                                    path.as_slice()
+                                {
+                                    field_ptr_variant.insert(res, *variant);
+                                }
+                            } else if deref_aliases.contains(s) {
+                                if let [Proj::Downcast { variant }, Proj::Field { field: 0, .. }] =
+                                    path.as_slice()
+                                {
+                                    field_ptr_variant.insert(res, *variant);
+                                }
+                            }
+                        }
+                        OpKind::Const(_)
+                        | OpKind::Aggregate { .. }
+                        | OpKind::Repeat { .. }
+                        | OpKind::Field { .. }
+                        | OpKind::SetField { .. }
+                        | OpKind::Discriminant(_)
+                        | OpKind::SetDiscriminant { .. }
+                        | OpKind::CellAlloc(_)
+                        | OpKind::CellLoad(_)
+                        | OpKind::CellStore { .. }
+                        | OpKind::BorrowView { .. }
+                        | OpKind::RawView { .. }
+                        | OpKind::SliceView { .. }
+                        | OpKind::Deref(_)
+                        | OpKind::StoreThrough { .. }
+                        | OpKind::Binary { .. }
+                        | OpKind::Unary { .. }
+                        | OpKind::Cast { .. }
+                        | OpKind::Call { .. }
+                        | OpKind::Intrinsic { .. }
+                        | OpKind::Host { .. }
+                        | OpKind::Drop { .. }
+                        | OpKind::Assert { .. }
+                        | OpKind::SpillRead(_)
+                        | OpKind::SpillWrite { .. }
+                        | OpKind::NativeMap(_)
+                        | OpKind::VtableEq { .. } => {}
+                    }
+                }
+            }
+        }
+
+        // Verify every op and terminator strictly belongs to the pure drop-glue skeleton.
+        for block in &self.func.blocks {
+            if !block.params.is_empty() && block != &self.func.blocks[RBlockId::new(0)] {
+                return false;
+            }
+            for op in block.all_ops() {
+                let ok = match &op.kind {
+                    OpKind::Const(ConstTree::Unit | ConstTree::Scalar { .. }) => true,
+                    OpKind::Copy(s)
+                    | OpKind::Move(s)
+                    | OpKind::Cast {
+                        kind: CastKind::Subtype,
+                        v: s,
+                        ..
+                    } => {
+                        arg_aliases.contains(s)
+                            || deref_aliases.contains(s)
+                            || field_ptr_variant.contains_key(s)
+                            || pure_scalar_vals.contains(s)
+                    }
+                    OpKind::Deref(s) => arg_aliases.contains(s),
+                    OpKind::Discriminant(s) => deref_aliases.contains(s),
+                    OpKind::BorrowView {
+                        root: Root::Value(s),
+                        path,
+                        ..
+                    }
+                    | OpKind::RawView {
+                        root: Root::Value(s),
+                        path,
+                        ..
+                    } => {
+                        (arg_aliases.contains(s)
+                            && matches!(
+                                path.as_slice(),
+                                [
+                                    Proj::Deref,
+                                    Proj::Downcast { variant: 0 | 1 },
+                                    Proj::Field { field: 0, .. }
+                                ]
+                            ))
+                            || (deref_aliases.contains(s)
+                                && matches!(
+                                    path.as_slice(),
+                                    [
+                                        Proj::Downcast { variant: 0 | 1 },
+                                        Proj::Field { field: 0, .. }
+                                    ]
+                                ))
+                    }
+                    OpKind::Drop { root, path, glue } => match glue {
+                        DropGlue::None => true,
+                        DropGlue::Direct(d) => {
+                            let Some(sym) = self.interns.str(d.link_name) else {
+                                return false;
+                            };
+                            let variant_opt = match (root, path.as_slice()) {
+                                (
+                                    Root::Value(s),
+                                    [Proj::Deref, Proj::Downcast { variant }, Proj::Field { field: 0, .. }],
+                                ) if arg_aliases.contains(s) => Some(*variant),
+                                (
+                                    Root::Value(s),
+                                    [Proj::Downcast { variant }, Proj::Field { field: 0, .. }],
+                                ) if deref_aliases.contains(s) => Some(*variant),
+                                _ => None,
+                            };
+                            variant_opt.is_some_and(|v| is_valid_variant_drop_callee(v, sym))
+                        }
+                        DropGlue::Dynamic => false,
+                    },
+                    OpKind::Call {
+                        callee: RCallee::Direct { link_name, .. },
+                        args,
+                        ..
+                    } if args.len() == 1 => {
+                        let Some(sym) = self.interns.str(*link_name) else {
+                            return false;
+                        };
+                        field_ptr_variant
+                            .get(&args[0])
+                            .is_some_and(|&v| is_valid_variant_drop_callee(v, sym))
+                    }
+                    OpKind::Const(_)
+                    | OpKind::Aggregate { .. }
+                    | OpKind::Repeat { .. }
+                    | OpKind::Field { .. }
+                    | OpKind::SetField { .. }
+                    | OpKind::SetDiscriminant { .. }
+                    | OpKind::CellAlloc(_)
+                    | OpKind::CellLoad(_)
+                    | OpKind::CellStore { .. }
+                    | OpKind::BorrowView { .. }
+                    | OpKind::RawView { .. }
+                    | OpKind::SliceView { .. }
+                    | OpKind::StoreThrough { .. }
+                    | OpKind::Binary { .. }
+                    | OpKind::Unary { .. }
+                    | OpKind::Cast { .. }
+                    | OpKind::Call { .. }
+                    | OpKind::Intrinsic { .. }
+                    | OpKind::Host { .. }
+                    | OpKind::Assert { .. }
+                    | OpKind::SpillRead(_)
+                    | OpKind::SpillWrite { .. }
+                    | OpKind::NativeMap(_)
+                    | OpKind::VtableEq { .. } => false,
+                };
+                if !ok {
+                    return false;
+                }
+            }
+            let term_ok = match &block.term {
+                RTerm::Goto(t) => t.args.is_empty(),
+                RTerm::Switch {
+                    scrut,
+                    cases,
+                    default,
+                    ..
+                } => {
+                    pure_scalar_vals.contains(scrut)
+                        && cases.iter().all(|c| c.target.args.is_empty())
+                        && default.args.is_empty()
+                }
+                RTerm::Invoke { normal, unwind, .. } => {
+                    normal.args.is_empty() && unwind.args.is_empty()
+                }
+                RTerm::Return(None) | RTerm::Unreachable => true,
+                RTerm::Return(Some(v)) => self.func.ty(*v).is_some_and(|t| types.is_zst(t)),
+                RTerm::Throw(_) => false,
+            };
+            if !term_ok {
+                return false;
+            }
+        }
+        true
     }
 
     fn audit_term(&mut self, term: &RTerm) {
@@ -8668,17 +9385,44 @@ impl<'a, 'b> GuardOverlapChecker<'a, 'b> {
                 ..
             } => {
                 if let Some(res) = op.result {
-                    if let GuardValClass::GuardOption(_, some_v) = classify_guard_ty(
+                    match classify_guard_ty(
                         &self.interns.types,
                         *ty,
                         view.active_cell,
                         view.discovery,
                     ) {
-                        if *variant == some_v && fields.len() == 1 {
+                        GuardValClass::GuardOption(_, some_v)
+                            if *variant == some_v && fields.len() == 1 =>
+                        {
                             if let Some(&st) = state.roots.get(&GuardLoc::Value(fields[0])) {
                                 state.roots.insert(GuardLoc::Value(res), st);
                             }
                         }
+                        GuardValClass::GuardBothResult(_)
+                            if matches!(*variant, 0 | 1) && fields.len() == 1 =>
+                        {
+                            if let Some(&st) = state.roots.get(&GuardLoc::Value(fields[0])) {
+                                state.roots.insert(GuardLoc::Value(res), st);
+                            }
+                        }
+                        GuardValClass::GuardMixedResult(owners)
+                            if (*variant as usize) < 2
+                                && fields.len() == 1
+                                && owners[*variant as usize].is_some() =>
+                        {
+                            if let Some(&st) = state.roots.get(&GuardLoc::Value(fields[0])) {
+                                state.roots.insert(GuardLoc::Value(res), st);
+                            }
+                        }
+                        GuardValClass::None
+                        | GuardValClass::Guard(_)
+                        | GuardValClass::GuardRef(_)
+                        | GuardValClass::GuardResult(_)
+                        | GuardValClass::GuardOption(_, _)
+                        | GuardValClass::GuardBothResult(_)
+                        | GuardValClass::GuardMixedResult(_)
+                        | GuardValClass::GuardErr(_)
+                        | GuardValClass::GuardErrRef(_) => {}
                     }
                 }
             }
@@ -8696,6 +9440,10 @@ impl<'a, 'b> GuardOverlapChecker<'a, 'b> {
                     ) {
                         GuardValClass::GuardResult(_) => *var == 0,
                         GuardValClass::GuardOption(_, some_v) => *var == some_v,
+                        GuardValClass::GuardBothResult(_) => matches!(*var, 0 | 1),
+                        GuardValClass::GuardMixedResult(owners) => {
+                            (*var as usize) < 2 && owners[*var as usize].is_some()
+                        }
                         GuardValClass::None
                         | GuardValClass::Guard(_)
                         | GuardValClass::GuardRef(_)
@@ -8784,15 +9532,46 @@ impl<'a, 'b> GuardOverlapChecker<'a, 'b> {
                 path,
                 glue: DropGlue::Direct(d),
             } => {
-                let info = self
-                    .interns
-                    .str(d.link_name)
+                let sym = self.interns.str(d.link_name);
+                let info = sym
                     .and_then(|s| view.discovery.supported_cell_items.get(s))
                     .filter(|info| view.active_cell.contains(&info.cell_ty));
                 let root_guard_class =
                     root_ty_of(self.func, root).map_or(GuardValClass::None, |ty| {
                         classify_guard_ty(&self.interns.types, ty, view.active_cell, view.discovery)
                     });
+                let is_mixed_whole_drop = path.is_empty()
+                    && matches!(root_guard_class, GuardValClass::GuardMixedResult(_))
+                    && sym
+                        .and_then(|s| view.discovery.mixed_guard_result_drop_glues.get(s))
+                        .is_some_and(|&(res_ty, _)| root_ty_of(self.func, root) == Some(res_ty));
+                if is_mixed_whole_drop {
+                    if let GuardValClass::GuardMixedResult(owners) = root_guard_class {
+                        let loc = match root {
+                            Root::Value(v) => GuardLoc::Value(*v),
+                            Root::Cell(c) => GuardLoc::Cell(*c),
+                        };
+                        match state.roots.get(&loc).copied() {
+                            Some(RootTokenState::One(tok))
+                                if owners.contains(&Some(tok.cell_ty)) =>
+                            {
+                                state.active.remove(&tok);
+                                state.must_be_true.remove(&tok);
+                                state.roots.remove(&loc);
+                            }
+                            None if owners[0].is_none() || owners[1].is_none() => {
+                                // Pure non-owned-variant path (e.g. `Ok(Ref<str>)`).
+                            }
+                            _ if check_disq => {
+                                for c in owners.into_iter().flatten() {
+                                    self.disq_cell.insert(c);
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    return;
+                }
                 let releases_guard = info.is_some_and(|info| {
                     (path.is_empty()
                         && matches!(
@@ -8805,6 +9584,19 @@ impl<'a, 'b> GuardOverlapChecker<'a, 'b> {
                                     path.as_slice(),
                                     [Proj::Downcast { variant }, Proj::Field { field: 0, .. }]
                                         if *variant == some_v
+                                ),
+                                GuardValClass::GuardBothResult(_) => matches!(
+                                    path.as_slice(),
+                                    [
+                                        Proj::Downcast { variant: 0 | 1 },
+                                        Proj::Field { field: 0, .. }
+                                    ]
+                                ),
+                                GuardValClass::GuardMixedResult(owners) => matches!(
+                                    path.as_slice(),
+                                    [Proj::Downcast { variant }, Proj::Field { field: 0, .. }]
+                                        if (*variant as usize) < 2
+                                            && owners[*variant as usize] == Some(info.cell_ty)
                                 ),
                                 GuardValClass::None
                                 | GuardValClass::Guard(_)
@@ -8834,7 +9626,7 @@ impl<'a, 'b> GuardOverlapChecker<'a, 'b> {
                             }
                         }
                         None if is_guard_option_whole_drop => {
-                            // Pure `Option::None` path: dropping `Option<Guard>` releases nothing.
+                            // Pure `Option::None` / non-guard `Result` path: dropping releases nothing.
                         }
                         _ if check_disq => {
                             self.disq_cell.insert(info.cell_ty);
@@ -9132,9 +9924,29 @@ fn collect_guard_option_discriminants(
                 }
                 OpKind::Discriminant(base) => {
                     if let (Some(res), Some(base_ty)) = (op.result, func.ty(*base)) {
-                        if let GuardValClass::GuardOption(cell_ty, some_v) =
-                            classify_guard_ty(types, base_ty, view.active_cell, view.discovery)
-                        {
+                        let opt_info = match classify_guard_ty(
+                            types,
+                            base_ty,
+                            view.active_cell,
+                            view.discovery,
+                        ) {
+                            GuardValClass::GuardOption(cell_ty, some_v) => Some((cell_ty, some_v)),
+                            GuardValClass::GuardMixedResult([Some(cell_ty), None]) => {
+                                Some((cell_ty, 0))
+                            }
+                            GuardValClass::GuardMixedResult([None, Some(cell_ty)]) => {
+                                Some((cell_ty, 1))
+                            }
+                            GuardValClass::None
+                            | GuardValClass::Guard(_)
+                            | GuardValClass::GuardRef(_)
+                            | GuardValClass::GuardResult(_)
+                            | GuardValClass::GuardBothResult(_)
+                            | GuardValClass::GuardMixedResult(_)
+                            | GuardValClass::GuardErr(_)
+                            | GuardValClass::GuardErrRef(_) => None,
+                        };
+                        if let Some((cell_ty, some_v)) = opt_info {
                             let loc = val_cell_origin
                                 .get(base)
                                 .copied()
@@ -9184,7 +9996,9 @@ fn collect_guard_option_discriminants(
 
 /// Verifies that a direct call `call_op` to `Rc<str>::ptr_eq(a, b)` / `Arc<str>::ptr_eq(a, b)` is
 /// strictly a pure `PartialEq` identity shortcut (`ptr_eq(a, b) || *a == *b`,
-/// `!ptr_eq(a, b) && *a != *b`, or the jump-threaded equivalent `if ptr_eq(a, b) || *a == *b`).
+/// `!ptr_eq(a, b) && *a != *b`, or the jump-threaded equivalent `if ptr_eq(a, b) || *a == *b`),
+/// including across bounded linear single-predecessor `Goto`/`Invoke` chains
+/// (e.g. `bb_eq (RcSameAlloc) -> bb_a (NativeRcDeref) -> bb_b (NativeRcDeref) -> bb_cmp (StrEq) -> join`).
 ///
 /// Soundness: under baseline Rust, `ptr_eq(a, b) || (*a == *b)` is mathematically equal to
 /// `*a == *b` (and `!ptr_eq(a, b) && (*a != *b)` is mathematically equal to `*a != *b`). Under
@@ -9206,6 +10020,10 @@ fn is_verified_rc_str_partial_eq_shortcut(
     args: &[ValueId],
     rc_ty: TypeId,
 ) -> bool {
+    const MAX_SWITCH_CHAIN: usize = 4;
+    const MAX_SLOW_CHAIN: usize = 8;
+    const MAX_FAST_CHAIN: usize = 4;
+
     let Some(res_v) = call_op.result else {
         return false;
     };
@@ -9213,14 +10031,38 @@ fn is_verified_rc_str_partial_eq_shortcut(
         return false;
     }
 
-    // Build simple same-function Copy/Move/Subtype/reborrow alias resolution.
+    // Count CFG predecessors for every block so linear single-predecessor chain hops cannot be
+    // entered from unrelated paths.
+    let mut pred_count: IndexVec<RBlockId, u32> = IndexVec::from_elem(0, func.blocks.len());
+    for block in &func.blocks {
+        match &block.term {
+            RTerm::Goto(t) => pred_count[t.block] += 1,
+            RTerm::Switch { cases, default, .. } => {
+                for c in cases {
+                    pred_count[c.target.block] += 1;
+                }
+                pred_count[default.block] += 1;
+            }
+            RTerm::Invoke { normal, unwind, .. } => {
+                pred_count[normal.block] += 1;
+                pred_count[unwind.block] += 1;
+            }
+            RTerm::Return(_) | RTerm::Throw(_) | RTerm::Unreachable => {}
+        }
+    }
+
+    // Build simple same-function Copy/Move/Subtype/reborrow alias resolution and locate `call_op`.
+    enum CallLoc<'a> {
+        Plain(RBlockId, usize),
+        Invoke(RBlockId, &'a BlockTarget),
+    }
     let mut alias_of: HashMap<ValueId, ValueId> = HashMap::new();
     let mut const_bool_of: HashMap<ValueId, bool> = HashMap::new();
-    let mut call_loc: Option<(RBlockId, usize)> = None;
+    let mut call_loc: Option<CallLoc<'_>> = None;
     for (bi, block) in func.blocks.iter_enumerated() {
         for (oi, op) in block.plain_ops.iter().enumerate() {
             if op.result == Some(res_v) {
-                call_loc = Some((bi, oi));
+                call_loc = Some(CallLoc::Plain(bi, oi));
             }
             match &op.kind {
                 OpKind::Copy(s)
@@ -9283,87 +10125,162 @@ fn is_verified_rc_str_partial_eq_shortcut(
                 | OpKind::VtableEq { .. } => {}
             }
         }
+        if let RTerm::Invoke { op, normal, .. } = &block.term {
+            if op.as_op().result == Some(res_v) {
+                call_loc = Some(CallLoc::Invoke(bi, normal));
+            }
+        }
     }
-    let Some((call_bb, call_oi)) = call_loc else {
+    let Some(call_loc) = call_loc else {
         return false;
     };
-    let resolve = |mut v: ValueId| -> ValueId {
+    let resolve_with = |aliases: &HashMap<ValueId, ValueId>, mut v: ValueId| -> ValueId {
         for _ in 0..16 {
-            match alias_of.get(&v) {
+            match aliases.get(&v) {
                 Some(&prev) if prev != v => v = prev,
                 _ => break,
             }
         }
         v
     };
-    let resolve_bool = |v: ValueId| -> Option<bool> { const_bool_of.get(&resolve(v)).copied() };
-    let arg_a = resolve(args[0]);
-    let arg_b = resolve(args[1]);
+    let resolve_bool_with = |aliases: &HashMap<ValueId, ValueId>,
+                             bools: &HashMap<ValueId, bool>,
+                             v: ValueId|
+     -> Option<bool> { bools.get(&resolve_with(aliases, v)).copied() };
+    let arg_a = resolve_with(&alias_of, args[0]);
+    let arg_b = resolve_with(&alias_of, args[1]);
 
-    // 1. Track `res_v` within `call_bb` ONLY (optional `Copy`/`Move`/`Unary(Not)`) directly into
-    //    `call_bb`'s `RTerm::Switch`, with zero side-effecting ops after `call_oi` and zero uses
-    //    of `res_v` (or its derived bools) anywhere else in `func`.
+    // 1. Track `res_v` from `call_loc` through 0..=MAX_SWITCH_CHAIN pure single-predecessor `Goto`
+    //    hops (optional `Copy`/`Move`/`Unary(Not)`) directly into `switch_bb`'s `RTerm::Switch`,
+    //    with zero side-effecting ops along the chain and zero uses of `res_v` (or derived bools)
+    //    anywhere outside `switch_chain_blocks`.
     let mut tracked_bools: HashMap<ValueId, bool> = HashMap::from([(res_v, false)]);
     let mut final_scrut = res_v;
     let mut final_inv = false;
-    let cblock = &func.blocks[call_bb];
-    for op in &cblock.plain_ops[call_oi + 1..] {
-        match &op.kind {
-            OpKind::Copy(s) | OpKind::Move(s) => {
-                if let (Some(r), Some(&inv)) = (op.result, tracked_bools.get(s)) {
-                    tracked_bools.insert(r, inv);
-                    final_scrut = r;
+    let mut switch_chain_blocks: BTreeSet<RBlockId> = BTreeSet::new();
+    let (call_bb, call_plain_oi, mut cur_sw_bb, mut cur_sw_start_oi) = match call_loc {
+        CallLoc::Plain(bb, oi) => (bb, Some(oi), bb, oi + 1),
+        CallLoc::Invoke(bb, normal) => {
+            if pred_count[normal.block] != 1 {
+                return false;
+            }
+            let next_params = &func.blocks[normal.block].params;
+            if normal.args.len() != next_params.len() {
+                return false;
+            }
+            for (&arg, &param) in normal.args.iter().zip(next_params) {
+                if let Some(&inv) = tracked_bools.get(&arg) {
+                    tracked_bools.insert(param, inv);
+                    final_scrut = param;
                     final_inv = inv;
                 }
             }
-            OpKind::Unary {
-                op: UnaryOp::Not,
-                v: s,
-                ..
-            } => {
-                if let (Some(r), Some(&inv)) = (op.result, tracked_bools.get(s)) {
-                    tracked_bools.insert(r, !inv);
-                    final_scrut = r;
-                    final_inv = !inv;
+            switch_chain_blocks.insert(bb);
+            (bb, None, normal.block, 0)
+        }
+    };
+    let mut switch_bb_opt: Option<RBlockId> = None;
+    for _ in 0..=MAX_SWITCH_CHAIN {
+        if !switch_chain_blocks.insert(cur_sw_bb) {
+            return false;
+        }
+        let block = &func.blocks[cur_sw_bb];
+        for op in &block.plain_ops[cur_sw_start_oi..] {
+            match &op.kind {
+                OpKind::Copy(s)
+                | OpKind::Move(s)
+                | OpKind::Cast {
+                    kind: CastKind::Subtype,
+                    v: s,
+                    ..
+                } => {
+                    if let (Some(r), Some(&inv)) = (op.result, tracked_bools.get(s)) {
+                        tracked_bools.insert(r, inv);
+                        final_scrut = r;
+                        final_inv = inv;
+                    }
                 }
+                OpKind::Unary {
+                    op: UnaryOp::Not,
+                    v: s,
+                    ..
+                } => {
+                    if let (Some(r), Some(&inv)) = (op.result, tracked_bools.get(s)) {
+                        tracked_bools.insert(r, !inv);
+                        final_scrut = r;
+                        final_inv = !inv;
+                    }
+                }
+                OpKind::Const(_)
+                | OpKind::Drop {
+                    glue: DropGlue::None,
+                    ..
+                } => {}
+                OpKind::Aggregate { .. }
+                | OpKind::Repeat { .. }
+                | OpKind::Field { .. }
+                | OpKind::SetField { .. }
+                | OpKind::Discriminant(_)
+                | OpKind::SetDiscriminant { .. }
+                | OpKind::CellAlloc(_)
+                | OpKind::CellLoad(_)
+                | OpKind::CellStore { .. }
+                | OpKind::BorrowView { .. }
+                | OpKind::RawView { .. }
+                | OpKind::SliceView { .. }
+                | OpKind::Deref(_)
+                | OpKind::StoreThrough { .. }
+                | OpKind::Binary { .. }
+                | OpKind::Unary { .. }
+                | OpKind::Cast { .. }
+                | OpKind::Call { .. }
+                | OpKind::Intrinsic { .. }
+                | OpKind::Host { .. }
+                | OpKind::Drop { .. }
+                | OpKind::Assert { .. }
+                | OpKind::SpillRead(_)
+                | OpKind::SpillWrite { .. }
+                | OpKind::NativeMap(_)
+                | OpKind::VtableEq { .. } => return false,
             }
-            OpKind::Const(_)
-            | OpKind::Drop {
-                glue: DropGlue::None,
-                ..
-            } => {}
-            OpKind::Aggregate { .. }
-            | OpKind::Repeat { .. }
-            | OpKind::Field { .. }
-            | OpKind::SetField { .. }
-            | OpKind::Discriminant(_)
-            | OpKind::SetDiscriminant { .. }
-            | OpKind::CellAlloc(_)
-            | OpKind::CellLoad(_)
-            | OpKind::CellStore { .. }
-            | OpKind::BorrowView { .. }
-            | OpKind::RawView { .. }
-            | OpKind::SliceView { .. }
-            | OpKind::Deref(_)
-            | OpKind::StoreThrough { .. }
-            | OpKind::Binary { .. }
-            | OpKind::Unary { .. }
-            | OpKind::Cast { .. }
-            | OpKind::Call { .. }
-            | OpKind::Intrinsic { .. }
-            | OpKind::Host { .. }
-            | OpKind::Drop { .. }
-            | OpKind::Assert { .. }
-            | OpKind::SpillRead(_)
-            | OpKind::SpillWrite { .. }
-            | OpKind::NativeMap(_)
-            | OpKind::VtableEq { .. } => return false,
+        }
+        match &block.term {
+            RTerm::Switch { .. } => {
+                switch_bb_opt = Some(cur_sw_bb);
+                break;
+            }
+            RTerm::Goto(next) => {
+                if pred_count[next.block] != 1 {
+                    return false;
+                }
+                let next_params = &func.blocks[next.block].params;
+                if next.args.len() != next_params.len() {
+                    return false;
+                }
+                for (&arg, &param) in next.args.iter().zip(next_params) {
+                    if let Some(&inv) = tracked_bools.get(&arg) {
+                        tracked_bools.insert(param, inv);
+                        final_scrut = param;
+                        final_inv = inv;
+                    }
+                }
+                cur_sw_bb = next.block;
+                cur_sw_start_oi = 0;
+            }
+            RTerm::Return(_) | RTerm::Throw(_) | RTerm::Unreachable | RTerm::Invoke { .. } => {
+                return false;
+            }
         }
     }
-    // Verify no tracked bool escapes `call_bb` or is used anywhere except inside `call_bb`.
+    let Some(switch_bb) = switch_bb_opt else {
+        return false;
+    };
+
+    // Verify no tracked bool escapes `switch_chain_blocks` or is used anywhere outside it.
     for (bi, block) in func.blocks.iter_enumerated() {
+        let in_chain = switch_chain_blocks.contains(&bi);
         for (oi, op) in block.plain_ops.iter().enumerate() {
-            if bi == call_bb && oi > call_oi {
+            if in_chain && (bi != call_bb || call_plain_oi.is_some_and(|coi| oi > coi)) {
                 continue;
             }
             let mut leaked = false;
@@ -9376,7 +10293,7 @@ fn is_verified_rc_str_partial_eq_shortcut(
                 return false;
             }
         }
-        if bi != call_bb {
+        if !in_chain {
             let mut leaked = false;
             block.term.for_each_use(|u| {
                 if tracked_bools.contains_key(&u) {
@@ -9386,6 +10303,10 @@ fn is_verified_rc_str_partial_eq_shortcut(
             if leaked {
                 return false;
             }
+        } else if let RTerm::Invoke { unwind, .. } = &block.term {
+            if unwind.args.iter().any(|u| tracked_bools.contains_key(u)) {
+                return false;
+            }
         }
     }
     let RTerm::Switch {
@@ -9393,7 +10314,7 @@ fn is_verified_rc_str_partial_eq_shortcut(
         cases,
         default,
         ..
-    } = &cblock.term
+    } = &func.blocks[switch_bb].term
     else {
         return false;
     };
@@ -9422,12 +10343,9 @@ fn is_verified_rc_str_partial_eq_shortcut(
         return false;
     }
 
-    // 2. Inspect `slow_bb = false_target.block`: must contain ONLY pure `RcDeref(a)`,
-    //    `RcDeref(b)`, a stdlib `&str == &str` call on `(sa, sb)`, and optional `Unary(Not)`.
-    let slow_bb = &func.blocks[false_target.block];
-    if !false_target.args.is_empty() || !slow_bb.params.is_empty() {
-        return false;
-    }
+    // 2. Walk a bounded linear single-predecessor chain from `false_target.block` (up to
+    //    `MAX_SLOW_CHAIN` blocks): must contain ONLY pure `RcDeref(a)`, `RcDeref(b)`, a stdlib
+    //    `&str == &str` call on `(sa, sb)`, and optional `Unary(Not)` / `Copy` / `Move`.
     let is_rc_deref_call = |callee: &RCallee, semantic: &CallSemantic| -> bool {
         if matches!(
             semantic,
@@ -9506,9 +10424,24 @@ fn is_verified_rc_str_partial_eq_shortcut(
         }
     };
 
+    let mut slow_alias = alias_of.clone();
     let mut deref_of: HashMap<ValueId, ValueId> = HashMap::new(); // &str val -> resolved Rc ref
     let mut str_cmp_vals: HashMap<ValueId, bool> = HashMap::new(); // bool val -> is_negated (ne)
-    for op in &slow_bb.plain_ops {
+
+    // Bind initial edge args (if any) on `false_target`.
+    let init_slow_params = &func.blocks[false_target.block].params;
+    if false_target.args.len() != init_slow_params.len() {
+        return false;
+    }
+    for (&arg, &param) in false_target.args.iter().zip(init_slow_params) {
+        slow_alias.insert(param, resolve_with(&slow_alias, arg));
+    }
+
+    let step_slow_op = |op: &Op,
+                        slow_alias: &mut HashMap<ValueId, ValueId>,
+                        deref_of: &mut HashMap<ValueId, ValueId>,
+                        str_cmp_vals: &mut HashMap<ValueId, bool>|
+     -> bool {
         match &op.kind {
             OpKind::Copy(s)
             | OpKind::Move(s)
@@ -9518,6 +10451,7 @@ fn is_verified_rc_str_partial_eq_shortcut(
                 ..
             } => {
                 if let Some(r) = op.result {
+                    slow_alias.insert(r, *s);
                     if let Some(&src_rc) = deref_of.get(s) {
                         deref_of.insert(r, src_rc);
                     }
@@ -9525,21 +10459,26 @@ fn is_verified_rc_str_partial_eq_shortcut(
                         str_cmp_vals.insert(r, neg);
                     }
                 }
+                true
             }
             OpKind::BorrowView {
                 root: Root::Value(s),
                 path,
                 mutable: false,
             } if matches!(path.as_slice(), [Proj::Deref]) => {
-                if let (Some(r), Some(&src_rc)) = (op.result, deref_of.get(s)) {
-                    deref_of.insert(r, src_rc);
+                if let Some(r) = op.result {
+                    slow_alias.insert(r, *s);
+                    if let Some(&src_rc) = deref_of.get(s) {
+                        deref_of.insert(r, src_rc);
+                    }
                 }
+                true
             }
             OpKind::Const(_)
             | OpKind::Drop {
                 glue: DropGlue::None,
                 ..
-            } => {}
+            } => true,
             OpKind::Unary {
                 op: UnaryOp::Not,
                 v: s,
@@ -9547,8 +10486,9 @@ fn is_verified_rc_str_partial_eq_shortcut(
             } => {
                 if let (Some(r), Some(&neg)) = (op.result, str_cmp_vals.get(s)) {
                     str_cmp_vals.insert(r, !neg);
+                    true
                 } else {
-                    return false;
+                    false
                 }
             }
             OpKind::Call {
@@ -9558,7 +10498,7 @@ fn is_verified_rc_str_partial_eq_shortcut(
                 ..
             } => {
                 if cargs.len() == 1 && is_rc_deref_call(callee, semantic) {
-                    let src = resolve(cargs[0]);
+                    let src = resolve_with(slow_alias, cargs[0]);
                     if src != arg_a && src != arg_b {
                         return false;
                     }
@@ -9566,12 +10506,19 @@ fn is_verified_rc_str_partial_eq_shortcut(
                         return false;
                     };
                     deref_of.insert(r, src);
+                    true
                 } else if cargs.len() == 2 {
                     let Some(is_ne) = is_str_eq_call(callee, semantic) else {
                         return false;
                     };
-                    let (Some(&ra), Some(&rb)) = (deref_of.get(&cargs[0]), deref_of.get(&cargs[1]))
-                    else {
+                    let (Some(&ra), Some(&rb)) = (
+                        deref_of
+                            .get(&cargs[0])
+                            .or_else(|| deref_of.get(&resolve_with(slow_alias, cargs[0]))),
+                        deref_of
+                            .get(&cargs[1])
+                            .or_else(|| deref_of.get(&resolve_with(slow_alias, cargs[1]))),
+                    ) else {
                         return false;
                     };
                     let pair_ok = (ra == arg_a && rb == arg_b) || (ra == arg_b && rb == arg_a);
@@ -9582,8 +10529,9 @@ fn is_verified_rc_str_partial_eq_shortcut(
                         return false;
                     };
                     str_cmp_vals.insert(r, is_ne);
+                    true
                 } else {
-                    return false;
+                    false
                 }
             }
             OpKind::Aggregate { .. }
@@ -9610,97 +10558,719 @@ fn is_verified_rc_str_partial_eq_shortcut(
             | OpKind::SpillRead(_)
             | OpKind::SpillWrite { .. }
             | OpKind::NativeMap(_)
-            | OpKind::VtableEq { .. } => return false,
+            | OpKind::VtableEq { .. } => false,
         }
-    }
+    };
 
-    // 3. Verify that `slow_bb.term` and `true_target` form either:
-    //    - Form 1a: both return bool (`true` vs `str_eq`, or `false` vs `!str_eq`),
-    //    - Form 1b: both goto the same join block differing only in the bool slot, or
-    //    - Form 2: `slow_bb` switches on `str_eq` and jumps to the exact same `true_target`!
-    let fast_bb = &func.blocks[true_target.block];
-    let fast_bb_pure = fast_bb.plain_ops.iter().all(|op| {
-        matches!(
-            op.kind,
-            OpKind::Const(_)
-                | OpKind::Copy(_)
-                | OpKind::Move(_)
-                | OpKind::Drop {
-                    glue: DropGlue::None,
-                    ..
-                }
-        )
-    });
-    match &slow_bb.term {
-        RTerm::Return(Some(slow_ret)) => {
-            let Some(&slow_neg) = str_cmp_vals.get(slow_ret) else {
-                return false;
-            };
-            if !fast_bb_pure || !true_target.args.is_empty() {
+    let is_pure_fast_block = |bb: RBlockId| -> bool {
+        func.blocks[bb].plain_ops.iter().all(|op| {
+            matches!(
+                op.kind,
+                OpKind::Const(_)
+                    | OpKind::Copy(_)
+                    | OpKind::Move(_)
+                    | OpKind::Cast {
+                        kind: CastKind::Subtype,
+                        ..
+                    }
+                    | OpKind::Drop {
+                        glue: DropGlue::None,
+                        ..
+                    }
+            )
+        })
+    };
+
+    // Helper for Form 1b: check whether `true_target` (or 1..=MAX_FAST_CHAIN pure Goto hops from
+    // `true_target`) reaches `slow_join.block` differing ONLY in a single bool slot (`!slow_neg`
+    // vs `slow_neg`).
+    let matches_fast_join = |slow_join: &BlockTarget,
+                             slow_alias: &HashMap<ValueId, ValueId>,
+                             str_cmp_vals: &HashMap<ValueId, bool>|
+     -> bool {
+        let mut fast_alias = alias_of.clone();
+        let mut fast_bools = const_bool_of.clone();
+        let mut cur_fast = true_target;
+        let mut visited_fast: BTreeSet<RBlockId> = BTreeSet::new();
+        let mut matched_fast_join: Option<&BlockTarget> = None;
+        for _ in 0..=MAX_FAST_CHAIN {
+            if cur_fast.block == slow_join.block {
+                matched_fast_join = Some(cur_fast);
+                break;
+            }
+            if !visited_fast.insert(cur_fast.block) || !is_pure_fast_block(cur_fast.block) {
                 return false;
             }
-            matches!(
-                fast_bb.term,
-                RTerm::Return(Some(fast_ret)) if resolve_bool(fast_ret) == Some(!slow_neg)
-            )
-        }
-        RTerm::Goto(slow_join) => {
-            let fast_join = if true_target.block == slow_join.block {
-                true_target
-            } else {
-                if !fast_bb_pure || !true_target.args.is_empty() {
-                    return false;
+            let fblock = &func.blocks[cur_fast.block];
+            if cur_fast.args.len() != fblock.params.len() {
+                return false;
+            }
+            for (&arg, &param) in cur_fast.args.iter().zip(&fblock.params) {
+                fast_alias.insert(param, resolve_with(&fast_alias, arg));
+                if let Some(b) = resolve_bool_with(&fast_alias, &fast_bools, arg) {
+                    fast_bools.insert(param, b);
                 }
-                let RTerm::Goto(fj) = &fast_bb.term else {
+            }
+            let RTerm::Goto(next_f) = &fblock.term else {
+                return false;
+            };
+            cur_fast = next_f;
+        }
+        let Some(fast_join) = matched_fast_join else {
+            return false;
+        };
+        if fast_join.args.len() != slow_join.args.len() {
+            return false;
+        }
+        let mut matched_bool_slot = false;
+        for (&fa, &sa) in fast_join.args.iter().zip(&slow_join.args) {
+            if resolve_with(&fast_alias, fa) == resolve_with(slow_alias, sa) {
+                continue;
+            }
+            if matched_bool_slot {
+                return false;
+            }
+            let Some(&slow_neg) = str_cmp_vals.get(&sa) else {
+                return false;
+            };
+            if resolve_bool_with(&fast_alias, &fast_bools, fa) != Some(!slow_neg) {
+                return false;
+            }
+            matched_bool_slot = true;
+        }
+        matched_bool_slot
+    };
+
+    // Helper for Form 1a: check whether `true_target` (or 0..=MAX_FAST_CHAIN pure Goto hops) ends
+    // in `RTerm::Return(Some(fast_ret))` with constant bool `!slow_neg`.
+    let matches_fast_return = |expected_bool: bool| -> bool {
+        let mut fast_alias = alias_of.clone();
+        let mut fast_bools = const_bool_of.clone();
+        let mut cur_fast = true_target;
+        let mut visited_fast: BTreeSet<RBlockId> = BTreeSet::new();
+        for _ in 0..=MAX_FAST_CHAIN {
+            if !visited_fast.insert(cur_fast.block) || !is_pure_fast_block(cur_fast.block) {
+                return false;
+            }
+            let fblock = &func.blocks[cur_fast.block];
+            if cur_fast.args.len() != fblock.params.len() {
+                return false;
+            }
+            for (&arg, &param) in cur_fast.args.iter().zip(&fblock.params) {
+                fast_alias.insert(param, resolve_with(&fast_alias, arg));
+                if let Some(b) = resolve_bool_with(&fast_alias, &fast_bools, arg) {
+                    fast_bools.insert(param, b);
+                }
+            }
+            match &fblock.term {
+                RTerm::Return(Some(fast_ret)) => {
+                    return resolve_bool_with(&fast_alias, &fast_bools, *fast_ret)
+                        == Some(expected_bool);
+                }
+                RTerm::Goto(next_f) => cur_fast = next_f,
+                RTerm::Return(None)
+                | RTerm::Switch { .. }
+                | RTerm::Invoke { .. }
+                | RTerm::Throw(_)
+                | RTerm::Unreachable => return false,
+            }
+        }
+        false
+    };
+
+    let propagate_slow_edge = |target: &BlockTarget,
+                               slow_alias: &mut HashMap<ValueId, ValueId>,
+                               deref_of: &mut HashMap<ValueId, ValueId>,
+                               str_cmp_vals: &mut HashMap<ValueId, bool>|
+     -> bool {
+        let next_params = &func.blocks[target.block].params;
+        if target.args.len() != next_params.len() {
+            return false;
+        }
+        let mut new_alias = Vec::new();
+        let mut new_deref = Vec::new();
+        let mut new_cmp = Vec::new();
+        for (&arg, &param) in target.args.iter().zip(next_params) {
+            new_alias.push((param, resolve_with(slow_alias, arg)));
+            if let Some(&src_rc) = deref_of.get(&arg) {
+                new_deref.push((param, src_rc));
+            }
+            if let Some(&neg) = str_cmp_vals.get(&arg) {
+                new_cmp.push((param, neg));
+            }
+        }
+        for (p, v) in new_alias {
+            slow_alias.insert(p, v);
+        }
+        for (p, v) in new_deref {
+            deref_of.insert(p, v);
+        }
+        for (p, v) in new_cmp {
+            str_cmp_vals.insert(p, v);
+        }
+        true
+    };
+
+    let mut cur_slow_bb = false_target.block;
+    let mut visited_slow: BTreeSet<RBlockId> = BTreeSet::new();
+    for step in 0..MAX_SLOW_CHAIN {
+        if !visited_slow.insert(cur_slow_bb) {
+            return false;
+        }
+        if step > 0 && pred_count[cur_slow_bb] != 1 {
+            return false;
+        }
+        let slow_block = &func.blocks[cur_slow_bb];
+        for op in &slow_block.plain_ops {
+            if !step_slow_op(op, &mut slow_alias, &mut deref_of, &mut str_cmp_vals) {
+                return false;
+            }
+        }
+        // 3. Check whether this block terminates the shortcut (Form 1a / 1b / 2) or advances to
+        //    the next single-predecessor block in the linear chain (`Goto` / `Invoke`).
+        match &slow_block.term {
+            RTerm::Return(Some(slow_ret)) => {
+                let Some(&slow_neg) = str_cmp_vals.get(slow_ret) else {
                     return false;
                 };
-                fj
-            };
-            if fast_join.block != slow_join.block || fast_join.args.len() != slow_join.args.len() {
-                return false;
+                return matches_fast_return(!slow_neg);
             }
-            let mut matched_bool_slot = false;
-            for (&fa, &sa) in fast_join.args.iter().zip(&slow_join.args) {
-                if resolve(fa) == resolve(sa) {
+            RTerm::Goto(slow_next) => {
+                if !str_cmp_vals.is_empty()
+                    && matches_fast_join(slow_next, &slow_alias, &str_cmp_vals)
+                {
+                    return true;
+                }
+                if pred_count[slow_next.block] != 1
+                    || !propagate_slow_edge(
+                        slow_next,
+                        &mut slow_alias,
+                        &mut deref_of,
+                        &mut str_cmp_vals,
+                    )
+                {
+                    return false;
+                }
+                cur_slow_bb = slow_next.block;
+            }
+            RTerm::Invoke { op, normal, .. } => {
+                if !step_slow_op(
+                    op.as_op(),
+                    &mut slow_alias,
+                    &mut deref_of,
+                    &mut str_cmp_vals,
+                ) {
+                    return false;
+                }
+                if pred_count[normal.block] != 1
+                    || !propagate_slow_edge(
+                        normal,
+                        &mut slow_alias,
+                        &mut deref_of,
+                        &mut str_cmp_vals,
+                    )
+                {
+                    return false;
+                }
+                cur_slow_bb = normal.block;
+            }
+            RTerm::Switch {
+                scrut: slow_scrut,
+                cases: slow_cases,
+                default: slow_default,
+                ..
+            } => {
+                let Some(&slow_neg) = str_cmp_vals.get(slow_scrut) else {
+                    return false;
+                };
+                let eq_branch_val = if slow_neg { 0u128 } else { 1u128 };
+                let slow_eq_target = slow_cases
+                    .iter()
+                    .find(|c| c.value == eq_branch_val)
+                    .map_or(slow_default, |c| &c.target);
+                return slow_eq_target.block == true_target.block
+                    && slow_eq_target.args.len() == true_target.args.len()
+                    && slow_eq_target
+                        .args
+                        .iter()
+                        .zip(&true_target.args)
+                        .all(|(&a, &b)| {
+                            resolve_with(&slow_alias, a) == resolve_with(&alias_of, b)
+                        });
+            }
+            RTerm::Return(None) | RTerm::Unreachable | RTerm::Throw(_) => return false,
+        }
+    }
+    false
+}
+
+/// Returns `true` when raw pointer `start` (pointing to an active `RefCell`/`UnsafeCell<RefCell>`
+/// whose peeled pointee is `cell_ty`) flows exclusively through same-pointee pointer copies/casts
+/// into immutable `&*ptr` reborrows producing `&cell_ty` (the exact MIR shape of
+/// `thread_local!` `__ConstLocalStorage<RefCell<T>>::get`), with zero escapes, writes, derefs,
+/// calls, or address observations.
+fn raw_cell_ptr_only_reborrows_shared(
+    func: &Func,
+    types: &TypeTable,
+    start: ValueId,
+    cell_ty: TypeId,
+) -> bool {
+    let mut tracked: BTreeSet<ValueId> = BTreeSet::from([start]);
+    let mut worklist: Vec<ValueId> = vec![start];
+    let mut saw_reborrow = false;
+    while let Some(cur) = worklist.pop() {
+        if tracked.len() > 16 {
+            return false;
+        }
+        for block in &func.blocks {
+            for op in block.all_ops() {
+                let mut uses_cur = false;
+                op.kind.for_each_use(|u| {
+                    if u == cur {
+                        uses_cur = true;
+                    }
+                });
+                if !uses_cur {
                     continue;
                 }
-                if matched_bool_slot {
-                    return false;
+                match &op.kind {
+                    OpKind::Copy(_) | OpKind::Move(_) => {
+                        let Some(res) = op.result else {
+                            return false;
+                        };
+                        if tracked.insert(res) {
+                            worklist.push(res);
+                        }
+                    }
+                    OpKind::Cast {
+                        kind: CastKind::Subtype | CastKind::PtrToPtr | CastKind::PointerCoercion,
+                        to,
+                        ..
+                    } => {
+                        let Some((to_pt, true, _)) = ptr_pointee_unpeeled(types, *to) else {
+                            return false;
+                        };
+                        if types.peeled(to_pt) != cell_ty {
+                            return false;
+                        }
+                        let Some(res) = op.result else {
+                            return false;
+                        };
+                        if tracked.insert(res) {
+                            worklist.push(res);
+                        }
+                    }
+                    OpKind::BorrowView {
+                        root: Root::Value(r),
+                        path,
+                        mutable: false,
+                    } if *r == cur && matches!(path.as_slice(), [Proj::Deref]) => {
+                        let Some(res_ty) = op.result.and_then(|r| func.ty(r)) else {
+                            return false;
+                        };
+                        let Some((pt, false, false)) = ptr_pointee_unpeeled(types, res_ty) else {
+                            return false;
+                        };
+                        if types.peeled(pt) != cell_ty {
+                            return false;
+                        }
+                        saw_reborrow = true;
+                    }
+                    OpKind::Drop {
+                        glue: DropGlue::None,
+                        ..
+                    } => {}
+                    OpKind::Const(_)
+                    | OpKind::Aggregate { .. }
+                    | OpKind::Repeat { .. }
+                    | OpKind::Field { .. }
+                    | OpKind::SetField { .. }
+                    | OpKind::Discriminant(_)
+                    | OpKind::SetDiscriminant { .. }
+                    | OpKind::CellAlloc(_)
+                    | OpKind::CellLoad(_)
+                    | OpKind::CellStore { .. }
+                    | OpKind::BorrowView { .. }
+                    | OpKind::RawView { .. }
+                    | OpKind::SliceView { .. }
+                    | OpKind::Deref(_)
+                    | OpKind::StoreThrough { .. }
+                    | OpKind::Binary { .. }
+                    | OpKind::Unary { .. }
+                    | OpKind::Cast { .. }
+                    | OpKind::Call { .. }
+                    | OpKind::Intrinsic { .. }
+                    | OpKind::Host { .. }
+                    | OpKind::Drop { .. }
+                    | OpKind::Assert { .. }
+                    | OpKind::SpillRead(_)
+                    | OpKind::SpillWrite { .. }
+                    | OpKind::NativeMap(_)
+                    | OpKind::VtableEq { .. } => return false,
                 }
-                let Some(&slow_neg) = str_cmp_vals.get(&sa) else {
-                    return false;
-                };
-                if resolve_bool(fa) != Some(!slow_neg) {
-                    return false;
-                }
-                matched_bool_slot = true;
             }
-            matched_bool_slot
-        }
-        RTerm::Switch {
-            scrut: slow_scrut,
-            cases: slow_cases,
-            default: slow_default,
-            ..
-        } => {
-            let Some(&slow_neg) = str_cmp_vals.get(slow_scrut) else {
-                return false;
+            // Fail closed if any tracked raw pointer is used in any terminator (return, edge arg,
+            // switch, throw; `Invoke.op` was already checked by `all_ops()`).
+            let term_leaks = match &block.term {
+                RTerm::Goto(t) => t.args.contains(&cur),
+                RTerm::Switch {
+                    scrut,
+                    cases,
+                    default,
+                    ..
+                } => {
+                    *scrut == cur
+                        || cases.iter().any(|c| c.target.args.contains(&cur))
+                        || default.args.contains(&cur)
+                }
+                RTerm::Invoke { normal, unwind, .. } => {
+                    normal.args.contains(&cur) || unwind.args.contains(&cur)
+                }
+                RTerm::Return(Some(v)) | RTerm::Throw(Some(v)) => *v == cur,
+                RTerm::Return(None) | RTerm::Throw(None) | RTerm::Unreachable => false,
             };
-            let eq_branch_val = if slow_neg { 0u128 } else { 1u128 };
-            let slow_eq_target = slow_cases
-                .iter()
-                .find(|c| c.value == eq_branch_val)
-                .map_or(slow_default, |c| &c.target);
-            slow_eq_target.block == true_target.block
-                && slow_eq_target.args.len() == true_target.args.len()
-                && slow_eq_target
-                    .args
-                    .iter()
-                    .zip(&true_target.args)
-                    .all(|(&a, &b)| resolve(a) == resolve(b))
+            if term_leaks {
+                return false;
+            }
         }
-        RTerm::Return(_) | RTerm::Unreachable | RTerm::Throw(_) | RTerm::Invoke { .. } => false,
     }
+    saw_reborrow
+}
+
+/// Verifies that every transitive use of `call_op` (`Rc<T>::as_ptr` / `Arc<T>::as_ptr` returning
+/// `*const T` for a unique indirect non-ZST `T`) is strictly pointer-identity-only:
+/// - `BinaryOp::Eq` / `BinaryOp::Ne` on `*const T`,
+/// - `OpKind::NativeMap` direct key (`Has`/`Probe`/`SetInsert`/`Remove`/`Insert`, never map/val),
+/// - `OpKind::Call` to a committed `NativeMap` method in `committed_map_bodies` whose receiver map
+///   has `obj_id_raw_ptr.is_some()` in `committed_map_proofs` (strictly in key slot `args[1]`).
+///
+/// Fails closed on any deref, write, offset, ptr-to-int/address exposure, cast, escape (`Return`,
+/// `Aggregate`, non-committed call, `Rc::from_raw`/`increment_strong_count`), or mutable cell
+/// escape.
+#[expect(
+    clippy::too_many_lines,
+    reason = "exhaustive identity-only use-def closure for Rc::as_ptr / Arc::as_ptr across SSA values, immutable refs, local spill cells, and block edges"
+)]
+fn is_verified_rc_as_ptr_identity_only_use(
+    func: &Func,
+    interns: &Interns,
+    call_op: &Op,
+    payload_ty: TypeId,
+    committed_map_bodies: &BTreeMap<JsName, NativeBody>,
+    committed_map_proofs: &BTreeMap<TypeId, crate::lower::semantic_ops::map::MapProofs>,
+) -> bool {
+    let Some(start) = call_op.result else {
+        return true;
+    };
+    let types = &interns.types;
+    let expected_pointee_peeled = types.peeled(payload_ty);
+    let is_same_const_ptr = |ty: TypeId| -> bool {
+        matches!(
+            types.get(peel_pattern_ty(types, ty)).map(|d| &d.kind),
+            Some(TypeKind::RawPointer {
+                pointee,
+                mutable: false,
+            }) if types.peeled(*pointee) == expected_pointee_peeled
+        )
+    };
+    if !func.ty(start).is_some_and(is_same_const_ptr) {
+        return false;
+    }
+
+    let is_committed_obj_id_map_receiver = |recv_ty: TypeId| -> bool {
+        let Some(TypeKind::Reference { pointee, .. }) =
+            types.get(peel_pattern_ty(types, recv_ty)).map(|d| &d.kind)
+        else {
+            return false;
+        };
+        committed_map_proofs
+            .get(pointee)
+            .or_else(|| committed_map_proofs.get(&types.peeled(*pointee)))
+            .is_some_and(|p| p.obj_id_raw_ptr.is_some())
+    };
+
+    let mut worklist: Vec<(ValueId, bool)> = vec![(start, false)];
+    let mut visited: BTreeSet<(ValueId, bool)> = BTreeSet::from([(start, false)]);
+    let mut checked_cells: BTreeSet<CellId> = BTreeSet::new();
+
+    while let Some((cur, is_ref)) = worklist.pop() {
+        if visited.len() > 64 {
+            return false;
+        }
+        for block in &func.blocks {
+            for op in block.all_ops() {
+                let mut uses_cur = false;
+                op.kind.for_each_use(|u| {
+                    if u == cur {
+                        uses_cur = true;
+                    }
+                });
+                if !uses_cur {
+                    continue;
+                }
+                match &op.kind {
+                    OpKind::Copy(_)
+                    | OpKind::Move(_)
+                    | OpKind::Cast {
+                        kind: CastKind::Subtype,
+                        ..
+                    } => {
+                        let Some(res) = op.result else {
+                            return false;
+                        };
+                        if visited.insert((res, is_ref)) {
+                            worklist.push((res, is_ref));
+                        }
+                    }
+                    OpKind::Drop {
+                        glue: DropGlue::None,
+                        ..
+                    } => {}
+                    OpKind::BorrowView {
+                        root: Root::Value(r),
+                        path,
+                        mutable: false,
+                    } if !is_ref && *r == cur && path.is_empty() => {
+                        let Some(res) = op.result else {
+                            return false;
+                        };
+                        if visited.insert((res, true)) {
+                            worklist.push((res, true));
+                        }
+                    }
+                    OpKind::BorrowView {
+                        root: Root::Value(r),
+                        path,
+                        mutable: false,
+                    } if is_ref && *r == cur && matches!(path.as_slice(), [Proj::Deref]) => {
+                        let Some(res) = op.result else {
+                            return false;
+                        };
+                        if visited.insert((res, true)) {
+                            worklist.push((res, true));
+                        }
+                    }
+                    OpKind::Deref(r) if is_ref && *r == cur => {
+                        let Some(res) = op.result else {
+                            return false;
+                        };
+                        if !func.ty(res).is_some_and(is_same_const_ptr) {
+                            return false;
+                        }
+                        if visited.insert((res, false)) {
+                            worklist.push((res, false));
+                        }
+                    }
+                    OpKind::CellStore { cell, v } if !is_ref && *v == cur => {
+                        if !checked_cells.insert(*cell) {
+                            continue;
+                        }
+                        // Verify every use of `cell` is non-escaping and only produces
+                        // tracked `*const T` loads or immutable `&*const T` borrows.
+                        for cblock in &func.blocks {
+                            for cop in cblock.all_ops() {
+                                match &cop.kind {
+                                    OpKind::CellAlloc(c) | OpKind::CellStore { cell: c, .. }
+                                        if *c == *cell => {}
+                                    OpKind::CellLoad(c) if *c == *cell => {
+                                        let Some(res) = cop.result else {
+                                            return false;
+                                        };
+                                        if visited.insert((res, false)) {
+                                            worklist.push((res, false));
+                                        }
+                                    }
+                                    OpKind::BorrowView {
+                                        root: Root::Cell(c),
+                                        path,
+                                        mutable: false,
+                                    } if *c == *cell && path.is_empty() => {
+                                        let Some(res) = cop.result else {
+                                            return false;
+                                        };
+                                        if visited.insert((res, true)) {
+                                            worklist.push((res, true));
+                                        }
+                                    }
+                                    OpKind::Drop {
+                                        root: Root::Cell(c),
+                                        glue: DropGlue::None,
+                                        ..
+                                    } if *c == *cell => {}
+                                    OpKind::BorrowView {
+                                        root: Root::Cell(c),
+                                        ..
+                                    }
+                                    | OpKind::RawView {
+                                        root: Root::Cell(c),
+                                        ..
+                                    }
+                                    | OpKind::Drop {
+                                        root: Root::Cell(c),
+                                        ..
+                                    } if *c == *cell => return false,
+                                    OpKind::Const(_)
+                                    | OpKind::Copy(_)
+                                    | OpKind::Move(_)
+                                    | OpKind::Aggregate { .. }
+                                    | OpKind::Repeat { .. }
+                                    | OpKind::Field { .. }
+                                    | OpKind::SetField { .. }
+                                    | OpKind::Discriminant(_)
+                                    | OpKind::SetDiscriminant { .. }
+                                    | OpKind::CellAlloc(_)
+                                    | OpKind::CellLoad(_)
+                                    | OpKind::CellStore { .. }
+                                    | OpKind::BorrowView { .. }
+                                    | OpKind::RawView { .. }
+                                    | OpKind::SliceView { .. }
+                                    | OpKind::Deref(_)
+                                    | OpKind::StoreThrough { .. }
+                                    | OpKind::Binary { .. }
+                                    | OpKind::Unary { .. }
+                                    | OpKind::Cast { .. }
+                                    | OpKind::Call { .. }
+                                    | OpKind::Intrinsic { .. }
+                                    | OpKind::Host { .. }
+                                    | OpKind::Drop { .. }
+                                    | OpKind::Assert { .. }
+                                    | OpKind::SpillRead(_)
+                                    | OpKind::SpillWrite { .. }
+                                    | OpKind::NativeMap(_)
+                                    | OpKind::VtableEq { .. } => {}
+                                }
+                            }
+                        }
+                    }
+                    OpKind::Binary {
+                        op: BinaryOp::Eq | BinaryOp::Ne,
+                        ty,
+                        ..
+                    } if !is_ref && is_same_const_ptr(*ty) => {}
+                    OpKind::NativeMap(nm) if !is_ref => {
+                        let (map, key, extra_val) = match &nm.action {
+                            NativeMapAction::Has { map, key }
+                            | NativeMapAction::Probe { map, key }
+                            | NativeMapAction::SetInsert { map, key }
+                            | NativeMapAction::Remove { map, key } => (*map, key, None),
+                            NativeMapAction::Insert { map, key, val } => (*map, key, Some(*val)),
+                            NativeMapAction::New
+                            | NativeMapAction::WithCapacity { .. }
+                            | NativeMapAction::Len { .. }
+                            | NativeMapAction::IsEmpty { .. }
+                            | NativeMapAction::SlotIsHit { .. }
+                            | NativeMapAction::SlotReadVal { .. }
+                            | NativeMapAction::SlotReadRef { .. }
+                            | NativeMapAction::SlotWriteVal { .. }
+                            | NativeMapAction::Tier1Field { .. }
+                            | NativeMapAction::Clear { .. }
+                            | NativeMapAction::Reserve { .. } => return false,
+                        };
+                        if map == cur
+                            || extra_val == Some(cur)
+                            || !matches!(
+                                key,
+                                NativeMapKey::Direct { val, is_bool: false } if *val == cur
+                            )
+                        {
+                            return false;
+                        }
+                    }
+                    OpKind::Call {
+                        callee: RCallee::Direct { link_name, .. },
+                        args,
+                        ..
+                    } if args.len() >= 2
+                        && args[0] != cur
+                        && args[1] == cur
+                        && !args[2..].contains(&cur)
+                        && interns
+                            .str(*link_name)
+                            .is_some_and(|s| committed_map_bodies.contains_key(s))
+                        && func
+                            .ty(args[0])
+                            .is_some_and(is_committed_obj_id_map_receiver) => {}
+                    OpKind::Const(_)
+                    | OpKind::Aggregate { .. }
+                    | OpKind::Repeat { .. }
+                    | OpKind::Field { .. }
+                    | OpKind::SetField { .. }
+                    | OpKind::Discriminant(_)
+                    | OpKind::SetDiscriminant { .. }
+                    | OpKind::CellAlloc(_)
+                    | OpKind::CellLoad(_)
+                    | OpKind::CellStore { .. }
+                    | OpKind::BorrowView { .. }
+                    | OpKind::RawView { .. }
+                    | OpKind::SliceView { .. }
+                    | OpKind::Deref(_)
+                    | OpKind::StoreThrough { .. }
+                    | OpKind::Binary { .. }
+                    | OpKind::Unary { .. }
+                    | OpKind::Cast { .. }
+                    | OpKind::Call { .. }
+                    | OpKind::Intrinsic { .. }
+                    | OpKind::Host { .. }
+                    | OpKind::Drop { .. }
+                    | OpKind::Assert { .. }
+                    | OpKind::SpillRead(_)
+                    | OpKind::SpillWrite { .. }
+                    | OpKind::NativeMap(_)
+                    | OpKind::VtableEq { .. } => return false,
+                }
+            }
+
+            // Propagate across CFG block-param edges; fail closed on Return/Throw/Switch scrut.
+            let mut push_target = |target: &BlockTarget| -> bool {
+                let params = &func.blocks[target.block].params;
+                for (i, &arg) in target.args.iter().enumerate() {
+                    if arg == cur {
+                        let Some(&p) = params.get(i) else {
+                            return false;
+                        };
+                        if visited.insert((p, is_ref)) {
+                            worklist.push((p, is_ref));
+                        }
+                    }
+                }
+                true
+            };
+            match &block.term {
+                RTerm::Goto(t) => {
+                    if !push_target(t) {
+                        return false;
+                    }
+                }
+                RTerm::Switch {
+                    scrut,
+                    cases,
+                    default,
+                    ..
+                } => {
+                    if *scrut == cur {
+                        return false;
+                    }
+                    for c in cases {
+                        if !push_target(&c.target) {
+                            return false;
+                        }
+                    }
+                    if !push_target(default) {
+                        return false;
+                    }
+                }
+                RTerm::Invoke { normal, unwind, .. } => {
+                    // `Invoke.op` was already audited in `block.all_ops()` above.
+                    if !push_target(normal) || !push_target(unwind) {
+                        return false;
+                    }
+                }
+                RTerm::Return(Some(v)) | RTerm::Throw(Some(v)) if *v == cur => return false,
+                RTerm::Return(_) | RTerm::Throw(_) | RTerm::Unreachable => {}
+            }
+        }
+    }
+    true
 }
 fn collect_guard_result_discriminants(
     func: &Func,

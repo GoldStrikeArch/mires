@@ -30,7 +30,7 @@ use crate::lower::js::ast_util::{
 use crate::lower::js::loop_opt::util::stmts_have_loop;
 
 /// Maximum statement count of a loop eligible for invariant-guard unswitching.
-const MAX_UNSWITCH_BODY_STMTS: usize = 96;
+const MAX_UNSWITCH_BODY_STMTS: usize = 128;
 
 /// Maximum consecutive words per element (`k ∈ 1..=4`) recognized for contiguous copy loops.
 const MAX_COPY_WORDS: u32 = 4;
@@ -494,6 +494,143 @@ struct PreLoopFacts {
     count_minus_one: HashMap<String, Expr>,
     /// Locals proven to satisfy `Array.isArray(id)` on the current path (cannot be a `TypedArray`).
     known_plain_arrays: HashSet<String>,
+    /// Locals proven to satisfy `id <= MIN_BULK_COPY_CONST_WORDS` on the current path.
+    small_counts: HashSet<String>,
+    /// True inside the fallback branch of an `if` whose sibling branch already executes a
+    /// `TypedArray` `.set(_.subarray(...))` bulk copy, preventing redundant re-wrapping of
+    /// `k == 1` small/fallback loops emitted by `ta_copy.rs`.
+    skip_tier1_k1: bool,
+}
+
+fn expr_has_subarray_call(expr: &Expr) -> bool {
+    match expr {
+        Expr::Call(callee, _) => {
+            matches!(callee.as_ref(), Expr::Member(_, prop) if prop == "subarray")
+        }
+        Expr::Cond(_, t, e) => expr_has_subarray_call(t) || expr_has_subarray_call(e),
+        _ => false,
+    }
+}
+
+fn stmts_have_typed_array_bulk_set(stmts: &[Stmt]) -> bool {
+    struct Scan {
+        hit: bool,
+    }
+    impl Visit for Scan {
+        fn visit_stmt(&mut self, stmt: &Stmt) {
+            if !self.hit && !matches!(stmt, Stmt::FunctionDecl { .. }) {
+                jsast::walk_stmt(self, stmt);
+            }
+        }
+        fn visit_expr(&mut self, expr: &Expr) {
+            if self.hit || matches!(expr, Expr::Arrow(..)) {
+                return;
+            }
+            if let Expr::Call(callee, args) = expr {
+                if matches!(callee.as_ref(), Expr::Member(_, prop) if prop == "set")
+                    && (1..=2).contains(&args.len())
+                    && matches!(args.first(), Some(ArgOrElem::Value(v)) if expr_has_subarray_call(v))
+                {
+                    self.hit = true;
+                    return;
+                }
+            }
+            jsast::walk_expr(self, expr);
+        }
+    }
+    let mut s = Scan { hit: false };
+    s.visit_stmts(stmts);
+    s.hit
+}
+
+fn cond_has_bulk_copy_guard(expr: &Expr) -> bool {
+    match expr {
+        Expr::Binary(BinOp::And | BinOp::Or, l, r) => {
+            cond_has_bulk_copy_guard(l) || cond_has_bulk_copy_guard(r)
+        }
+        Expr::Call(callee, _) => matches!(
+            callee.as_ref(),
+            Expr::Member(obj, prop)
+                if matches!(obj.as_ref(), Expr::Ident(o) if o == "ArrayBuffer") && prop == "isView"
+        ),
+        Expr::Binary(BinOp::Gt | BinOp::Ge | BinOp::Lt | BinOp::Le, l, r) => {
+            exact_i32(r).is_some_and(|k| i64::from(k) <= MIN_BULK_COPY_CONST_WORDS)
+                || exact_i32(l).is_some_and(|k| i64::from(k) <= MIN_BULK_COPY_CONST_WORDS)
+        }
+        _ => false,
+    }
+}
+
+fn collect_and_guarded_small_counts(expr: &Expr, out: &mut HashSet<String>) {
+    match expr {
+        Expr::Binary(BinOp::And, l, r) => {
+            collect_and_guarded_small_counts(l, out);
+            collect_and_guarded_small_counts(r, out);
+        }
+        Expr::Binary(BinOp::Le, l, r) => {
+            if let (Expr::Ident(id), Some(k)) = (strip_int32_coercion(l), exact_i32(r)) {
+                if i64::from(k) <= MIN_BULK_COPY_CONST_WORDS {
+                    out.insert(id.clone());
+                }
+            }
+        }
+        Expr::Binary(BinOp::Lt, l, r) => {
+            if let (Expr::Ident(id), Some(k)) = (strip_int32_coercion(l), exact_i32(r)) {
+                if i64::from(k) <= MIN_BULK_COPY_CONST_WORDS + 1 {
+                    out.insert(id.clone());
+                }
+            }
+        }
+        Expr::Binary(BinOp::Ge, l, r) => {
+            if let (Some(k), Expr::Ident(id)) = (exact_i32(l), strip_int32_coercion(r)) {
+                if i64::from(k) <= MIN_BULK_COPY_CONST_WORDS {
+                    out.insert(id.clone());
+                }
+            }
+        }
+        Expr::Binary(BinOp::Gt, l, r) => {
+            if let (Some(k), Expr::Ident(id)) = (exact_i32(l), strip_int32_coercion(r)) {
+                if i64::from(k) <= MIN_BULK_COPY_CONST_WORDS + 1 {
+                    out.insert(id.clone());
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn collect_else_small_count(expr: &Expr, out: &mut HashSet<String>) {
+    match expr {
+        Expr::Binary(BinOp::Gt, l, r) => {
+            if let (Expr::Ident(id), Some(k)) = (strip_int32_coercion(l), exact_i32(r)) {
+                if i64::from(k) <= MIN_BULK_COPY_CONST_WORDS {
+                    out.insert(id.clone());
+                }
+            }
+        }
+        Expr::Binary(BinOp::Ge, l, r) => {
+            if let (Expr::Ident(id), Some(k)) = (strip_int32_coercion(l), exact_i32(r)) {
+                if i64::from(k) <= MIN_BULK_COPY_CONST_WORDS + 1 {
+                    out.insert(id.clone());
+                }
+            }
+        }
+        Expr::Binary(BinOp::Lt, l, r) => {
+            if let (Some(k), Expr::Ident(id)) = (exact_i32(l), strip_int32_coercion(r)) {
+                if i64::from(k) <= MIN_BULK_COPY_CONST_WORDS {
+                    out.insert(id.clone());
+                }
+            }
+        }
+        Expr::Binary(BinOp::Le, l, r) => {
+            if let (Some(k), Expr::Ident(id)) = (exact_i32(l), strip_int32_coercion(r)) {
+                if i64::from(k) <= MIN_BULK_COPY_CONST_WORDS + 1 {
+                    out.insert(id.clone());
+                }
+            }
+        }
+        _ => {}
+    }
 }
 
 fn collect_and_guarded_plain_arrays(expr: &Expr, out: &mut HashSet<String>) {
@@ -522,6 +659,7 @@ impl PreLoopFacts {
         self.count_minus_one
             .retain(|_, count_e| !expr_reads_ident(count_e, id));
         self.known_plain_arrays.remove(id);
+        self.small_counts.remove(id);
     }
 
     fn record_assign(&mut self, dst: &str, rhs: &Expr) {
@@ -1162,6 +1300,51 @@ struct MatchedBailout {
     bail_cond: Expr,
     flag_var: String,
     sentinel: Expr,
+    cold_then_writes: HashSet<String>,
+}
+
+fn stmt_definitely_writes_ident(stmt: &Stmt, target: &str) -> bool {
+    match stmt {
+        Stmt::ExprStmt(Expr::Assign(AssignTarget::Ident(lhs), rhs)) => {
+            lhs == target && !expr_reads_ident(rhs, target)
+        }
+        Stmt::Block(stmts) => stmts_definitely_write_before_read(stmts, target),
+        Stmt::If(cond, tb, Some(eb)) => {
+            !expr_reads_ident(cond, target)
+                && stmts_definitely_write_before_read(tb, target)
+                && stmts_definitely_write_before_read(eb, target)
+        }
+        _ => false,
+    }
+}
+
+fn stmts_definitely_write_before_read(stmts: &[Stmt], target: &str) -> bool {
+    for stmt in stmts {
+        if stmt_definitely_writes_ident(stmt, target) {
+            return true;
+        }
+        let mut reads = HashSet::new();
+        collect_read_idents_stmts(std::slice::from_ref(stmt), &mut reads);
+        if reads.contains(target) {
+            return false;
+        }
+    }
+    false
+}
+
+/// Conservatively returns `true` if `stmts` may read `target` before unconditionally assigning it.
+fn stmts_have_upward_exposed_read(stmts: &[Stmt], target: &str) -> bool {
+    for stmt in stmts {
+        if stmt_definitely_writes_ident(stmt, target) {
+            return false;
+        }
+        let mut reads = HashSet::new();
+        collect_read_idents_stmts(std::slice::from_ref(stmt), &mut reads);
+        if reads.contains(target) {
+            return true;
+        }
+    }
+    false
 }
 
 fn match_bailout_if(
@@ -1170,7 +1353,7 @@ fn match_bailout_if(
     local_names: &HashSet<String>,
     assigned_in_loop: &HashSet<String>,
 ) -> Option<MatchedBailout> {
-    let Stmt::If(cond, _cold_then, Some(else_arm)) = stmt else {
+    let Stmt::If(cond, cold_then, Some(else_arm)) = stmt else {
         return None;
     };
     if expr_has_call(cond) || expr_has_side_effect(cond) {
@@ -1232,10 +1415,15 @@ fn match_bailout_if(
     if !cc.ok {
         return None;
     }
+    let mut cold_then_writes: HashSet<String> = HashSet::new();
+    visit_local_writes_stmts(cold_then, |ident, _, _| {
+        cold_then_writes.insert(ident.to_owned());
+    });
     Some(MatchedBailout {
         bail_cond: cond.clone(),
         flag_var: flag_var.clone(),
         sentinel: (**sentinel).clone(),
+        cold_then_writes,
     })
 }
 
@@ -1295,9 +1483,15 @@ struct ScannedCopyBody {
     bounds_checks: Vec<(BaseSpec, u32, u32, LenSource)>,
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal copy-loop body scanner threading induction variable, step temp, and loop write sets"
+)]
 fn scan_copy_loop_body(
     body_prefix: &[Stmt],
+    iv: &str,
     step_def_idx: Option<usize>,
+    step_tmp: Option<&str>,
     p_def_idx: Option<usize>,
     p_var: &str,
     assigned_in_loop: &HashSet<String>,
@@ -1306,6 +1500,9 @@ fn scan_copy_loop_body(
     let mut env: HashMap<String, LinearVal> = HashMap::new();
     let mut reads: Vec<MatchedRead> = Vec::new();
     let mut bailout: Option<MatchedBailout> = None;
+    let mut bailout_stmt_idx: Option<usize> = None;
+    let mut defined_before_bailout: HashSet<String> = HashSet::new();
+    let mut cold_only_vars: HashSet<String> = HashSet::new();
     let mut write_block: Option<MatchedWriteBlock> = None;
     let mut direct_writes: Vec<(ContainerRef, BaseSpec, u32, u32, String)> = Vec::new();
     let mut inline_copies = Vec::new();
@@ -1365,8 +1562,43 @@ fn scan_copy_loop_body(
         }
         if let Stmt::ExprStmt(Expr::Assign(AssignTarget::Ident(lhs), rhs)) = s {
             if let Some(lv) = eval_linear(rhs, p_var, &env, assigned_in_loop, local_names) {
+                if bailout.is_none() {
+                    defined_before_bailout.insert(lhs.clone());
+                }
                 env.insert(lhs.clone(), lv);
                 continue;
+            }
+            // Allow cold-only phi copies (`dst = src`) emitted immediately after a bailout
+            // branch (`if (bail_cond) { ... src = ...; } else { flag = sentinel; } dst = src;`)
+            // when `src` is written strictly on the cold bailout path, `dst` is never read by any
+            // subsequent hot statement (evicted from `env`) or live across bailout into
+            // `cold_then`, and `dst` is dead after loop exit (verified by `analyze_copy_loop`).
+            if !saw_post_guard {
+                if let (Some(b), Some(b_idx)) = (&bailout, bailout_stmt_idx) {
+                    if let Expr::Ident(src) = strip_int32_coercion(rhs) {
+                        let cold_then: &[Stmt] = match &body_prefix[b_idx] {
+                            Stmt::If(_, tb, _) => tb,
+                            _ => &[],
+                        };
+                        let dst_protected = lhs == iv
+                            || lhs == p_var
+                            || step_tmp == Some(lhs.as_str())
+                            || lhs == &b.flag_var
+                            || reads.iter().any(|r| r.dst_var == *lhs);
+                        let safe_across_bailout = defined_before_bailout.contains(lhs)
+                            || !stmts_have_upward_exposed_read(cold_then, lhs);
+                        if !dst_protected
+                            && local_names.contains(lhs)
+                            && local_names.contains(src)
+                            && cold_only_vars.contains(src)
+                            && safe_across_bailout
+                        {
+                            env.remove(lhs);
+                            cold_only_vars.insert(lhs.clone());
+                            continue;
+                        }
+                    }
+                }
             }
         }
         if bailout.is_none()
@@ -1377,7 +1609,17 @@ fn scan_copy_loop_body(
         {
             let read_vars: Vec<String> = reads.iter().map(|r| r.dst_var.clone()).collect();
             if let Some(b) = match_bailout_if(s, &read_vars, local_names, assigned_in_loop) {
+                for w in &b.cold_then_writes {
+                    if w != iv
+                        && w != p_var
+                        && step_tmp != Some(w.as_str())
+                        && !reads.iter().any(|r| r.dst_var == *w)
+                    {
+                        cold_only_vars.insert(w.clone());
+                    }
+                }
                 bailout = Some(b);
+                bailout_stmt_idx = Some(idx);
                 continue;
             }
         }
@@ -1580,21 +1822,21 @@ fn analyze_copy_loop(
     }
 
     let last_idx = body.len() - 1;
-    let step_def_idx: Option<usize> = match &body[last_idx] {
+    let (step_def_idx, step_tmp): (Option<usize>, Option<&str>) = match &body[last_idx] {
         Stmt::ExprStmt(Expr::CompoundAssign(CompoundOp::Add, AssignTarget::Ident(dst), rhs))
             if dst == &iv && exact_i32(rhs) == Some(1) =>
         {
             if count_writes_of_ident(body, &iv) != 1 {
                 return None;
             }
-            None
+            (None, None)
         }
         Stmt::ExprStmt(Expr::Assign(AssignTarget::Ident(dst), rhs)) if dst == &iv => {
             if match_iv_plus_one(rhs, &iv) {
                 if count_writes_of_ident(body, &iv) != 1 {
                     return None;
                 }
-                None
+                (None, None)
             } else if let Expr::Ident(tmp) = rhs.as_ref() {
                 if tmp == &iv || !local_names.contains(tmp) || closure_or_shadowed.contains(tmp) {
                     return None;
@@ -1609,7 +1851,7 @@ fn analyze_copy_loop(
                             if d == tmp && match_iv_plus_one(trhs, &iv)
                     )
                 })?;
-                Some(def_i)
+                (Some(def_i), Some(tmp.as_str()))
             } else {
                 return None;
             }
@@ -1667,7 +1909,9 @@ fn analyze_copy_loop(
 
     let scanned = scan_copy_loop_body(
         &body[..last_idx],
+        &iv,
         step_def_idx,
+        step_tmp,
         p_def_idx,
         &p_var,
         &assigned_in_loop,
@@ -1675,11 +1919,15 @@ fn analyze_copy_loop(
     )?;
     let (resolved, bailout_cond) = resolve_scanned_copy_accesses(scanned)?;
 
-    // Skip Tier 1 bulk `.set(.subarray(...))` for small constant word counts where V8's inline
-    // loop is faster and avoids allocating a temporary `subarray` view + guard code bloat.
+    // Skip Tier 1 bulk `.set(.subarray(...))` for small constant word counts, small
+    // guard-bounded `k == 1` dynamic counts, or `k == 1` fallback loops already guarded by a
+    // sibling `.set(_.subarray(...))` bulk copy (avoiding redundant guard + loop duplication).
     if bailout_cond.is_none()
-        && exact_i32(&count_expr)
+        && (exact_i32(&count_expr)
             .is_some_and(|n| i64::from(n) * i64::from(resolved.k) <= MIN_BULK_COPY_CONST_WORDS)
+            || (resolved.k == 1
+                && (pre_facts.skip_tier1_k1
+                    || matches!(&count_expr, Expr::Ident(cid) if pre_facts.small_counts.contains(cid)))))
     {
         return None;
     }
@@ -1921,15 +2169,22 @@ fn build_copy_replacement(
     let mut guards: Vec<Expr> = Vec::new();
     let mut setup: Vec<Stmt> = Vec::new();
 
-    // 1. Check `count` first (`u32` and `> 0`) so zero-count calls NEVER evaluate container
-    //    property chains (e.g., `a.data`) that the original loop would not touch.
+    // 1. Check `count` first (`u32` and `> min_count`) so zero-count calls NEVER evaluate
+    //    container property chains (e.g., `a.data`) that the original loop would not touch, and
+    //    small dynamic `k == 1` copies stay on the inline fallback loop without `.subarray()`.
     if !matches!(plan.count_expr, Expr::Num(_)) {
         guards.push(is_u32_int_guard(&plan.count_expr));
     }
+    let min_count =
+        if plan.bailout_cond.is_none() && plan.k == 1 && !matches!(plan.count_expr, Expr::Num(_)) {
+            MIN_BULK_COPY_CONST_WORDS as f64
+        } else {
+            0.0
+        };
     guards.push(jsast::binary(
         BinOp::Gt,
         plan.count_expr.clone(),
-        jsast::num(0.0),
+        jsast::num(min_count),
     ));
 
     // 2. Container non-null object guards (guarding every prefix in `a.data` chains).
@@ -2137,13 +2392,28 @@ impl CopyOptCx<'_> {
                     self.visit_block(b, facts, &live_after);
                 }
                 Stmt::If(cond, tb, eb) => {
+                    let guard_is_bulk = cond_has_bulk_copy_guard(cond);
+                    let then_is_bulk = stmts_have_typed_array_bulk_set(tb)
+                        && (count_stmts(tb) <= 16 || guard_is_bulk);
+                    let else_is_bulk = eb.as_deref().is_some_and(|e| {
+                        stmts_have_typed_array_bulk_set(e)
+                            && (count_stmts(e) <= 16 || guard_is_bulk)
+                    });
                     let mut then_facts = facts.clone();
                     if !self.local_names.contains("Array") {
                         collect_and_guarded_plain_arrays(cond, &mut then_facts.known_plain_arrays);
                     }
+                    collect_and_guarded_small_counts(cond, &mut then_facts.small_counts);
+                    if else_is_bulk {
+                        then_facts.skip_tier1_k1 = true;
+                    }
                     self.visit_block(tb, &mut then_facts, &live_after);
                     if let Some(e) = eb {
                         let mut else_facts = facts.clone();
+                        collect_else_small_count(cond, &mut else_facts.small_counts);
+                        if then_is_bulk {
+                            else_facts.skip_tier1_k1 = true;
+                        }
                         self.visit_block(e, &mut else_facts, &live_after);
                     }
                     facts.apply_stmt(&stmts[i]);
@@ -3047,6 +3317,400 @@ check("desc_shared_ab_prop", () => {{
         assert!(
             !tiny_js.contains(".subarray(") && !tiny_js.contains("ArrayBuffer.isView"),
             "tiny const-count (<= 32) and Array.isArray-guarded loops must not emit TypedArray bulk copy:\n{tiny_js}"
+        );
+    }
+
+    #[test]
+    fn tier2_cold_only_phi_copy_optimizes_and_fails_closed_in_node() {
+        // Variant A (positive): `if ((s & 268435456) !== 0) { G = L; n = 1; } else { n = -1; } i = G;`
+        // followed by hot writes (not reading `i` or `G`) and cold post-write `if (n !== -1) { log.push(i, I); }`.
+        let mk_phi_copy_fn =
+            |cold_then_stmts: Vec<Stmt>, after_phi_hot_read: bool, return_ident: &str| {
+                let mut f = build_tier2_cell_copy_test_fn();
+                let Stmt::FunctionDecl { body, .. } = &mut f else {
+                    unreachable!();
+                };
+                if let Some(Stmt::Lets(decls)) = body.first_mut() {
+                    decls.push(("G".to_owned(), None));
+                    decls.push(("phi_i".to_owned(), None));
+                }
+                let while_stmt = body
+                    .iter_mut()
+                    .find(|s| matches!(s, Stmt::While(..)))
+                    .expect("while");
+                let Stmt::While(_, wbody) = while_stmt else {
+                    unreachable!();
+                };
+                // Replace the bailout `if ((s & 268435456) !== 0)` branch and insert `phi_i = G;`.
+                let bail_pos = wbody
+                    .iter()
+                    .position(|s| {
+                        matches!(
+                            s,
+                            Stmt::If(Expr::Binary(BinOp::StrictNe, l, _), _, Some(_))
+                                if matches!(l.as_ref(), Expr::Binary(BinOp::BitAnd, _, _))
+                        )
+                    })
+                    .expect("bailout if");
+                if let Stmt::If(_, tb, _) = &mut wbody[bail_pos] {
+                    *tb = cold_then_stmts;
+                }
+                wbody.insert(
+                    bail_pos + 1,
+                    jsast::assign_stmt(AssignTarget::ident("phi_i"), jsast::id("G")),
+                );
+                if after_phi_hot_read {
+                    // Contaminate the hot path by reading `phi_i` inside the hot destination index.
+                    wbody.insert(
+                        bail_pos + 2,
+                        jsast::assign_stmt(
+                            AssignTarget::ident("I"),
+                            jsast::binary(BinOp::Add, jsast::id("phi_i"), jsast::id("p")),
+                        ),
+                    );
+                }
+                // Post-write guard reads `phi_i` instead of `n`.
+                let post_pos = wbody
+                    .iter()
+                    .position(|s| {
+                        matches!(
+                            s,
+                            Stmt::If(Expr::Binary(BinOp::StrictNe, l, _), _, None)
+                                if matches!(l.as_ref(), Expr::Ident(id) if id == "n")
+                        )
+                    })
+                    .expect("post guard");
+                if let Stmt::If(_, tb, None) = &mut wbody[post_pos] {
+                    *tb = vec![Stmt::ExprStmt(jsast::method_call(
+                        jsast::id("log"),
+                        "push",
+                        vec![jsast::id("phi_i"), jsast::id("I")],
+                    ))];
+                }
+                *body.last_mut().expect("return") = Stmt::Return(Some(jsast::id(return_ident)));
+                f
+            };
+
+        // Positive 1: `G` assigned in `cold_then`, `phi_i = G` after `if`, read only in post-write guard.
+        let orig1 = mk_phi_copy_fn(
+            vec![
+                jsast::assign_stmt(
+                    AssignTarget::ident("G"),
+                    jsast::binary(BinOp::Add, jsast::id("L"), jsast::num(100.0)),
+                ),
+                jsast::assign_stmt(AssignTarget::ident("n"), jsast::num(1.0)),
+            ],
+            false,
+            "j",
+        );
+        let mut opt1 = orig1.clone();
+        run_loop_opt(&mut opt1);
+        let opt1_js = jsast::stmt_to_string(&opt1);
+        assert!(
+            opt1_js.contains("$cp_si_") && opt1_js.contains("$cp_di_"),
+            "expected Tier 2 fast loop with cold-only phi copy `phi_i = G`:\n{opt1_js}"
+        );
+
+        // Positive 2: `phi_i` also written inside `cold_then` BEFORE `G = phi_i;` (not upward-exposed!).
+        let orig2 = mk_phi_copy_fn(
+            vec![
+                jsast::assign_stmt(
+                    AssignTarget::ident("phi_i"),
+                    jsast::binary(BinOp::Add, jsast::id("L"), jsast::num(200.0)),
+                ),
+                jsast::assign_stmt(AssignTarget::ident("G"), jsast::id("phi_i")),
+                jsast::assign_stmt(AssignTarget::ident("n"), jsast::num(1.0)),
+            ],
+            false,
+            "j",
+        );
+        let mut opt2 = orig2.clone();
+        run_loop_opt(&mut opt2);
+        let opt2_js = jsast::stmt_to_string(&opt2);
+        assert!(
+            opt2_js.contains("$cp_si_") && opt2_js.contains("$cp_di_"),
+            "expected Tier 2 fast loop when `phi_i` is definitely defined before `G = phi_i` in cold_then:\n{opt2_js}"
+        );
+
+        // Verify both positive variants produce bit-identical results in Node across all bailout patterns.
+        let orig1_js = jsast::stmt_to_string(&orig1)
+            .replace("function copy_cells", "function orig_copy_cells1");
+        let opt1_named = opt1_js.replace("function copy_cells", "function opt_copy_cells1");
+        let orig2_js = jsast::stmt_to_string(&orig2)
+            .replace("function copy_cells", "function orig_copy_cells2");
+        let opt2_named = opt2_js.replace("function copy_cells", "function opt_copy_cells2");
+        let script = format!(
+            r#"
+{orig1_js}
+{opt1_named}
+{orig2_js}
+{opt2_named}
+function checkPair(label, origFn, optFn) {{
+  function runCase(name, initWords, srcCol, dstCol, count, rev) {{
+    const a1 = {{ data: {{ buf: new Uint32Array(initWords), len: initWords.length }} }}, log1 = [];
+    const a2 = {{ data: {{ buf: new Uint32Array(initWords), len: initWords.length }} }}, log2 = [];
+    const r1 = origFn(a1, srcCol, dstCol, count, rev, log1);
+    const r2 = optFn(a2, srcCol, dstCol, count, rev, log2);
+    if (r1 !== r2) throw new Error(`${{label}}/${{name}}: ret ${{r1}} vs ${{r2}}`);
+    if (JSON.stringify(Array.from(a1.data.buf)) !== JSON.stringify(Array.from(a2.data.buf))) {{
+      throw new Error(`${{label}}/${{name}}: buf mismatch`);
+    }}
+    if (JSON.stringify(log1) !== JSON.stringify(log2)) {{
+      throw new Error(`${{label}}/${{name}}: log ${{log1}} vs ${{log2}}`);
+    }}
+  }}
+  const base = [1,2,3, 4,5,6, 7,8,9, 10,11,12, 13,14,15];
+  const fStart = [1,2,3|268435456, 4,5,6, 7,8,9, 10,11,12, 13,14,15];
+  const fMid   = [1,2,3, 4,5,6, 7,8,9|268435456, 10,11,12, 13,14,15];
+  const fEnd   = [1,2,3, 4,5,6, 7,8,9, 10,11,12|268435456, 13,14,15];
+  for (const [nm, arr] of [["none", base], ["start", fStart], ["mid", fMid], ["end", fEnd]]) {{
+    runCase(`asc_${{nm}}`, arr, 0, 1, 4, false);
+    runCase(`desc_${{nm}}`, arr, 0, 1, 4, true);
+    runCase(`left_${{nm}}`, arr, 1, 0, 4, false);
+  }}
+  runCase("oob", base, 3, 2, 5, false);
+  runCase("zero", base, 0, 1, 0, false);
+}}
+checkPair("v1", orig_copy_cells1, opt_copy_cells1);
+checkPair("v2", orig_copy_cells2, opt_copy_cells2);
+"#
+        );
+        let out = std::process::Command::new("node")
+            .arg("-e")
+            .arg(&script)
+            .output()
+            .expect("node must run");
+        assert!(
+            out.status.success(),
+            "Node Tier 2 cold-only phi copy test failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+
+        // Fail-closed negative 1: `phi_i` read on hot path after `phi_i = G` -> MUST NOT optimize!
+        let mut neg_hot_read = mk_phi_copy_fn(
+            vec![
+                jsast::assign_stmt(AssignTarget::ident("G"), jsast::id("L")),
+                jsast::assign_stmt(AssignTarget::ident("n"), jsast::num(1.0)),
+            ],
+            true,
+            "j",
+        );
+        run_loop_opt(&mut neg_hot_read);
+        let neg_hot_js = jsast::stmt_to_string(&neg_hot_read);
+        assert!(
+            !neg_hot_js.contains("$cp_si_"),
+            "cold-only phi temp read on hot path must fail closed:\n{neg_hot_js}"
+        );
+
+        // Fail-closed negative 2: `phi_i` has an upward-exposed read in `cold_then` -> MUST NOT optimize!
+        let mut neg_upward = mk_phi_copy_fn(
+            vec![
+                jsast::assign_stmt(AssignTarget::ident("G"), jsast::id("phi_i")),
+                jsast::assign_stmt(AssignTarget::ident("n"), jsast::num(1.0)),
+            ],
+            false,
+            "j",
+        );
+        run_loop_opt(&mut neg_upward);
+        let neg_upward_js = jsast::stmt_to_string(&neg_upward);
+        assert!(
+            !neg_upward_js.contains("$cp_si_"),
+            "upward-exposed read of `phi_i` in cold_then must fail closed:\n{neg_upward_js}"
+        );
+
+        // Fail-closed negative 3: `phi_i` live after loop exit -> MUST NOT optimize!
+        let mut neg_live = mk_phi_copy_fn(
+            vec![
+                jsast::assign_stmt(AssignTarget::ident("G"), jsast::id("L")),
+                jsast::assign_stmt(AssignTarget::ident("n"), jsast::num(1.0)),
+            ],
+            false,
+            "phi_i",
+        );
+        run_loop_opt(&mut neg_live);
+        let neg_live_js = jsast::stmt_to_string(&neg_live);
+        assert!(
+            !neg_live_js.contains("$cp_si_"),
+            "cold-only phi temp live after loop exit must fail closed:\n{neg_live_js}"
+        );
+    }
+
+    #[test]
+    fn tier1_skips_bulk_copy_fallback_loops_and_guards_small_dynamic_k1_in_node() {
+        let mk_k1_loop = || -> Vec<Stmt> {
+            vec![
+                jsast::assign_stmt(AssignTarget::ident("i"), jsast::num(0.0)),
+                Stmt::While(
+                    jsast::binary(BinOp::Lt, jsast::id("i"), jsast::id("n")),
+                    vec![
+                        jsast::assign_stmt(
+                            AssignTarget::index(
+                                jsast::id("dst"),
+                                jsast::binary(BinOp::Add, jsast::id("d"), jsast::id("i")),
+                            ),
+                            jsast::index(
+                                jsast::id("src"),
+                                jsast::binary(BinOp::Add, jsast::id("s"), jsast::id("i")),
+                            ),
+                        ),
+                        Stmt::ExprStmt(Expr::CompoundAssign(
+                            CompoundOp::Add,
+                            AssignTarget::ident("i"),
+                            Box::new(jsast::num(1.0)),
+                        )),
+                    ],
+                ),
+            ]
+        };
+        let bulk_set_stmt = Stmt::ExprStmt(jsast::method_call(
+            jsast::id("dst"),
+            "set",
+            vec![
+                jsast::method_call(
+                    jsast::id("src"),
+                    "subarray",
+                    vec![
+                        jsast::id("s"),
+                        jsast::binary(BinOp::Add, jsast::id("s"), jsast::id("n")),
+                    ],
+                ),
+                jsast::id("d"),
+            ],
+        ));
+
+        // 1. `ta_copy.rs` `emit_elided_ta_copy` shape:
+        //    `if (n > 32 && ArrayBuffer.isView(dst) && ...) { dst.set(src.subarray(...), d); } else { k=1 loop }`
+        //    MUST NOT re-wrap the `else` fallback loop!
+        let mut elided_fallback = Stmt::FunctionDecl {
+            name: "elided_ta_copy".to_owned(),
+            params: vec![
+                "dst".to_owned(),
+                "d".to_owned(),
+                "src".to_owned(),
+                "s".to_owned(),
+                "n".to_owned(),
+            ],
+            body: vec![
+                jsast::lets(vec![("i".to_owned(), None)]),
+                Stmt::If(
+                    jsast::binary(
+                        BinOp::And,
+                        jsast::binary(BinOp::Gt, jsast::id("n"), jsast::num(32.0)),
+                        jsast::method_call(
+                            jsast::id("ArrayBuffer"),
+                            "isView",
+                            vec![jsast::id("dst")],
+                        ),
+                    ),
+                    vec![bulk_set_stmt.clone()],
+                    Some(mk_k1_loop()),
+                ),
+            ],
+        };
+        run_loop_opt(&mut elided_fallback);
+        let elided_js = jsast::stmt_to_string(&elided_fallback);
+        assert_eq!(
+            elided_js.matches(".subarray(").count(),
+            1,
+            "else fallback after existing bulk .set(.subarray) must NOT be re-wrapped:\n{elided_js}"
+        );
+        assert!(
+            !elided_js.contains("$cp_sb_"),
+            "else fallback must not emit redundant Tier 1 copy guard temps:\n{elided_js}"
+        );
+
+        // 2. `ta_copy.rs` `emit_guarded_ta_copy` shape:
+        //    `if (n <= 32) { k=1 loop } else { dst.set(src.subarray(...), d); }`
+        //    MUST NOT re-wrap the `then` small-count loop!
+        let mut guarded_fallback = Stmt::FunctionDecl {
+            name: "guarded_ta_copy".to_owned(),
+            params: vec![
+                "dst".to_owned(),
+                "d".to_owned(),
+                "src".to_owned(),
+                "s".to_owned(),
+                "n".to_owned(),
+            ],
+            body: vec![
+                jsast::lets(vec![("i".to_owned(), None)]),
+                Stmt::If(
+                    jsast::binary(BinOp::Le, jsast::id("n"), jsast::num(32.0)),
+                    mk_k1_loop(),
+                    Some(vec![bulk_set_stmt]),
+                ),
+            ],
+        };
+        run_loop_opt(&mut guarded_fallback);
+        let guarded_js = jsast::stmt_to_string(&guarded_fallback);
+        assert_eq!(
+            guarded_js.matches(".subarray(").count(),
+            1,
+            "then small-count loop before existing bulk .set(.subarray) must NOT be re-wrapped:\n{guarded_js}"
+        );
+        assert!(
+            !guarded_js.contains("$cp_sb_"),
+            "then small-count loop must not emit redundant Tier 1 copy guard temps:\n{guarded_js}"
+        );
+
+        // 3. Standalone dynamic `k == 1` loop IS rewritten with `n > 32` guard so small runtime
+        //    counts skip `.subarray()` allocation while large counts bulk-copy!
+        let mut standalone_body = vec![jsast::lets(vec![("i".to_owned(), None)])];
+        standalone_body.extend(mk_k1_loop());
+        standalone_body.push(Stmt::Return(Some(jsast::id("i"))));
+        let orig = Stmt::FunctionDecl {
+            name: "dyn_k1_copy".to_owned(),
+            params: vec![
+                "dst".to_owned(),
+                "d".to_owned(),
+                "src".to_owned(),
+                "s".to_owned(),
+                "n".to_owned(),
+            ],
+            body: standalone_body,
+        };
+        let mut opt = orig.clone();
+        run_loop_opt(&mut opt);
+        let opt_js = jsast::stmt_to_string(&opt);
+        assert!(
+            opt_js.contains("n > 32") && opt_js.contains(".subarray("),
+            "standalone dynamic k == 1 loop must guard bulk copy with `n > 32`:\n{opt_js}"
+        );
+        let orig_js =
+            jsast::stmt_to_string(&orig).replace("function dyn_k1_copy", "function orig_k1_copy");
+        let script = format!(
+            r#"
+{orig_js}
+{opt_js}
+let subCalls = 0;
+const origSub = Uint32Array.prototype.subarray;
+Uint32Array.prototype.subarray = function(...a) {{ subCalls++; return origSub.apply(this, a); }};
+for (const n of [0, 1, 16, 32, 33, 64]) {{
+  const s1 = Uint32Array.from({{ length: n + 4 }}, (_, k) => k + 10);
+  const d1 = new Uint32Array(n + 4);
+  const s2 = new Uint32Array(s1);
+  const d2 = new Uint32Array(n + 4);
+  const r1 = orig_k1_copy(d1, 2, s1, 1, n);
+  const before = subCalls;
+  const r2 = dyn_k1_copy(d2, 2, s2, 1, n);
+  const delta = subCalls - before;
+  if (r1 !== r2) throw new Error(`n=${{n}}: ret ${{r1}} vs ${{r2}}`);
+  if (JSON.stringify(Array.from(d1)) !== JSON.stringify(Array.from(d2))) {{
+    throw new Error(`n=${{n}}: dst mismatch`);
+  }}
+  const wantSub = n > 32 ? 1 : 0;
+  if (delta !== wantSub) throw new Error(`n=${{n}}: subarray calls ${{delta}} !== ${{wantSub}}`);
+}}
+"#
+        );
+        let out = std::process::Command::new("node")
+            .arg("-e")
+            .arg(&script)
+            .output()
+            .expect("node must run");
+        assert!(
+            out.status.success(),
+            "Node dynamic k == 1 threshold test failed: {}",
+            String::from_utf8_lossy(&out.stderr)
         );
     }
 }

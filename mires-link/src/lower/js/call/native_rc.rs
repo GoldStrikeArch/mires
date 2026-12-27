@@ -460,7 +460,7 @@ fn wrap_drop_with_cell_release(
 }
 
 /// Returns `true` when `ty` is an `Rc<dyn Trait>` / `Arc<dyn Trait>` (or `dyn Trait` pointee)
-/// whose principal trait is proven drop-free by closed-world CHA (`noop_drop_dyn_principals`).
+/// whose monomorphized trait object (or principal) is proven drop-free by closed-world CHA.
 fn dyn_pointee_is_noop_drop(
     table: &TypeTable,
     heap: &crate::analysis::heap::HeapPlan,
@@ -469,13 +469,14 @@ fn dyn_pointee_is_noop_drop(
     let pointee = heap
         .native_rc_or_weak_pointee(table, rc_or_pointee_ty)
         .unwrap_or(rc_or_pointee_ty);
+    let peeled = table.peeled(pointee);
     matches!(
-        value::kind(table, table.peeled(pointee)),
+        value::kind(table, peeled),
         Some(TypeKind::Dynamic {
-            principal: Some(def),
+            principal: Some(_),
             ..
-        }) if heap.is_noop_drop_dyn_principal(*def)
-    )
+        })
+    ) && heap.is_noop_drop_dyn_ty(table, peeled)
 }
 
 /// Emits the complete `NativeRc` strong-count decrement and conditional payload drop statements
@@ -1721,6 +1722,40 @@ impl JsCx<'_> {
             };
             pt
         };
+        if !by_value && is_rc_cell_committed(self.table, self.plans, rc_ty) {
+            if let Some(rc_cell_ops) = self.plans.repr.rc_cell_ops {
+                let rcfree_indirect = self.plans.items.values().find_map(|entry| {
+                    let inline = rc_cell_ops.get(entry.name.as_str())?;
+                    if rc_cell_inline_target_ty(self.table, inline.op, entry) == Some(rc_ty)
+                        && matches!(
+                            inline.rc_payload,
+                            Some(crate::plan::rc_cell::RcPayloadKind::Sized {
+                                indirect: true,
+                                zst: false,
+                            })
+                        )
+                    {
+                        Some(inline.rc_direct)
+                    } else {
+                        None
+                    }
+                });
+                if let Some(rc_direct) = rcfree_indirect {
+                    let raw_expr = self.expr_of(*arg0)?;
+                    let (prelude, val) = if rc_direct {
+                        self.deref_direct_slot_expr(raw_expr)
+                    } else {
+                        (Vec::new(), jsast::member(raw_expr, "ptr"))
+                    };
+                    return Ok(Some(if prelude.is_empty() {
+                        Lowered::value(val)
+                    } else {
+                        Lowered::Value(prelude, val)
+                    }));
+                }
+            }
+            return Ok(None);
+        }
         let Some(pointee) = self.classify_rc_ty(rc_ty) else {
             return Ok(None);
         };
@@ -3998,6 +4033,289 @@ mod tests {
             "Node ephemeral ptr_eq + rcfree Rc<dyn Trait> test failed:\nstdout: {}\nstderr: {}\n{js_ptr_eq_elided}\n{js_rcfree_dyn}",
             String::from_utf8_lossy(&out.stdout),
             String::from_utf8_lossy(&out.stderr),
+        );
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "builds synthetic JIR-R fixture testing per-monomorphized noop_drop_dyn_tys and rcfree NativeRcAsPtr lowering"
+    )]
+    fn dyn_pointee_noop_drop_uses_per_monomorphized_dyn_ty_and_rcfree_as_ptr_emits_bare_obj() {
+        use crate::analysis::byte_views::ByteViewPlan;
+        use crate::lower::js::host::{DropGlueIndex, ItemIndex};
+        use crate::lower::js::unsize::VtableIndex;
+        use crate::lower::{CommittedReprBundle, LowerInput, WholeProgramPlans};
+        use mires_jir_ssa::repr::{FuncBuilder, OpKind, RCallee, RTerm};
+        use mires_object::index_vec::IndexVec;
+        use mires_object::jir::interns::Interns;
+        use mires_object::jir::origin::{CallerLocation, OriginId};
+        use mires_object::jir::semantic::{
+            AbiSignature, Body, BodySemantic, CallSemantic, DefinitionId, FnBody, ItemId,
+            Signature, StandardOperation,
+        };
+        use mires_object::jir::types::{
+            AdtKind, DropKind, FieldDescriptor, FieldKey, HeapAllocator, IntWidth, JsFacts,
+            JsShape, LayoutFacts, NominalAbi, PinnedBoundary, PointerForm, StructCandidate,
+            StructMeta, TypeDescriptor, TypeId, TypeKind,
+        };
+        use std::collections::{BTreeMap, BTreeSet};
+        use std::num::NonZeroU64;
+
+        let mut interns = Interns::new();
+        let nz4 = NonZeroU64::new(4).unwrap();
+        let trait_def = DefinitionId {
+            crate_id: 1,
+            local_hash: 700,
+        };
+        let item_def = DefinitionId {
+            crate_id: 2,
+            local_hash: 701,
+        };
+        let rc_def = DefinitionId {
+            crate_id: 1,
+            local_hash: 702,
+        };
+
+        let u32_ty = TypeId(1);
+        let dyn_clean_ty = TypeId(2);
+        let dyn_drop_ty = TypeId(3);
+        let item_ty = TypeId(4);
+        let rc_item_ty = TypeId(5);
+        let ref_rc_item_ty = TypeId(6);
+        let raw_item_ty = TypeId(7);
+
+        let s_item = interns.intern_str("LayoutItem");
+        let s_rc = interns.intern_str("Rc");
+        let s_x = interns.intern_str("x");
+        let s_as_ptr = interns.intern_str("mires_rc_as_ptr_item");
+
+        interns.types.insert(TypeDescriptor {
+            id: u32_ty,
+            name: None,
+            kind: TypeKind::Integer {
+                signed: false,
+                width: IntWidth::W32,
+            },
+            layout: LayoutFacts::sized(4, nz4),
+            js: JsFacts::plain(u32_ty),
+        });
+        for tid in [dyn_clean_ty, dyn_drop_ty] {
+            interns.types.insert(TypeDescriptor {
+                id: tid,
+                name: None,
+                kind: TypeKind::Dynamic {
+                    principal: Some(trait_def),
+                    auto: Vec::new(),
+                },
+                layout: LayoutFacts::unsized_layout(0, NonZeroU64::new(1).unwrap())
+                    .with_drop(DropKind::Structural),
+                js: JsFacts::plain(tid),
+            });
+        }
+        let mut fields = IndexVec::new();
+        fields.push(FieldDescriptor {
+            key: FieldKey::Name(s_x),
+            ty: u32_ty,
+            offset: 0,
+        });
+        interns.types.insert(TypeDescriptor {
+            id: item_ty,
+            name: Some(s_item),
+            kind: TypeKind::Adt {
+                def: item_def,
+                args: vec![],
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: s_item,
+                    fields,
+                    meta: StructMeta::default(),
+                },
+            },
+            layout: LayoutFacts::sized(4, nz4),
+            js: JsFacts {
+                is_indirect: true,
+                needs_clone: true,
+                ..JsFacts::plain(item_ty)
+            },
+        });
+        interns.types.insert(TypeDescriptor {
+            id: rc_item_ty,
+            name: Some(s_rc),
+            kind: TypeKind::Adt {
+                def: rc_def,
+                args: vec![item_ty],
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: s_rc,
+                    fields: IndexVec::new(),
+                    meta: StructMeta {
+                        candidate: StructCandidate::Rc(HeapAllocator::Global),
+                        ..StructMeta::default()
+                    },
+                },
+            },
+            layout: LayoutFacts::sized(4, nz4).with_drop(DropKind::Own),
+            js: JsFacts {
+                is_indirect: true,
+                needs_clone: true,
+                ..JsFacts::plain(rc_item_ty)
+            },
+        });
+        interns.types.insert(TypeDescriptor {
+            id: ref_rc_item_ty,
+            name: None,
+            kind: TypeKind::Reference {
+                pointee: rc_item_ty,
+                mutable: false,
+            },
+            layout: LayoutFacts::sized(4, nz4),
+            js: JsFacts {
+                shape: JsShape::Pointer(PointerForm::Thin),
+                ..JsFacts::plain(ref_rc_item_ty)
+            },
+        });
+        interns.types.insert(TypeDescriptor {
+            id: raw_item_ty,
+            name: None,
+            kind: TypeKind::RawPointer {
+                pointee: item_ty,
+                mutable: false,
+            },
+            layout: LayoutFacts::sized(4, nz4),
+            js: JsFacts {
+                shape: JsShape::Pointer(PointerForm::Slot),
+                ..JsFacts::plain(raw_item_ty)
+            },
+        });
+
+        // 1. `dyn_pointee_is_noop_drop` honors per-monomorphized `noop_drop_dyn_tys`.
+        let mut heap = crate::analysis::heap::HeapPlan::test_unregistered();
+        heap.set_ext(crate::analysis::heap::HeapPlanExt {
+            noop_drop_dyn_tys: BTreeSet::from([dyn_clean_ty]),
+            ..Default::default()
+        });
+        assert!(
+            dyn_pointee_is_noop_drop(&interns.types, &heap, dyn_clean_ty),
+            "monomorphized dyn_clean_ty must be treated as noop-drop"
+        );
+        assert!(
+            !dyn_pointee_is_noop_drop(&interns.types, &heap, dyn_drop_ty),
+            "sibling dyn_drop_ty with same trait principal must NOT be treated as noop-drop"
+        );
+
+        // 2. `lower_native_rc_as_ptr_or_into_raw` emits bare JS object for committed rcfree Rc<T>.
+        let mut fb = FuncBuilder::new(
+            ItemId {
+                definition: DefinitionId {
+                    crate_id: 2,
+                    local_hash: 710,
+                },
+                instantiation: 0,
+            },
+            Signature {
+                arguments: vec![ref_rc_item_ty],
+                result: raw_item_ty,
+                abi: AbiSignature {
+                    parameters: 1,
+                    ..AbiSignature::default()
+                },
+            },
+        );
+        let e = FuncBuilder::ENTRY;
+        let p_rc = fb.param(ref_rc_item_ty, OriginId(0));
+        let ptr = fb.op(
+            e,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: ItemId {
+                        definition: DefinitionId {
+                            crate_id: 2,
+                            local_hash: 711,
+                        },
+                        instantiation: 0,
+                    },
+                    link_name: s_as_ptr,
+                },
+                args: vec![p_rc],
+                semantic: CallSemantic::Standard(StandardOperation::NativeRcAsPtr),
+                track_caller: CallerLocation::None,
+            },
+            raw_item_ty,
+            OriginId(0),
+        );
+        fb.terminate(e, RTerm::Return(Some(ptr)));
+        let func = fb.finish();
+
+        let mut rc_cell_ops = BTreeMap::new();
+        rc_cell_ops.insert(
+            JsName::from("mires_rc_as_ptr_item"),
+            crate::plan::rc_cell::RcCellInlineOp {
+                op: StandardOperation::RcDeref,
+                rc_direct: false,
+                rc_payload: Some(crate::plan::rc_cell::RcPayloadKind::Sized {
+                    indirect: true,
+                    zst: false,
+                }),
+                payload_indirect: true,
+                payload_zst: false,
+                guard_direct: false,
+                lock_ok_repr: None,
+            },
+        );
+        let opts = crate::opts::Opts::for_profile(mires_object::opts::Profile::ReleaseSpeed);
+        let body = Body::Function(FnBody {
+            item: func.item,
+            locals: IndexVec::new(),
+            blocks: IndexVec::new(),
+            semantic: BodySemantic::Ordinary,
+            signature: func.sig.clone(),
+        });
+        let summary = ItemSummary::synthetic_available(JsName::from("get_item_ptr"), None);
+        let js_name = JsName::new("get_item_ptr".to_owned());
+        let empty_items = ItemIndex::new();
+        let empty_vtables = VtableIndex::new();
+        let drop_glue = DropGlueIndex::default();
+        let plans = WholeProgramPlans {
+            items: &empty_items,
+            drop_glue: &drop_glue,
+            vtables: &empty_vtables,
+            byte_views: ByteViewPlan::ProxyFreeElideScalar,
+            heap: &heap,
+            repr: CommittedReprBundle {
+                rc_cell_ops: Some(&rc_cell_ops),
+                has_rc_cell: true,
+                ..CommittedReprBundle::EMPTY
+            },
+            track_panic_unwind: false,
+            ..WholeProgramPlans::default()
+        };
+        let input = LowerInput {
+            name: &js_name,
+            summary: &summary,
+            body: crate::item::BodyRef::Decoded(&body),
+            origins: None,
+            interns: &interns,
+            table: &interns.types,
+            opts: &opts,
+            call_retargets: crate::lower::EMPTY_CALL_RETARGETS,
+            str_repr: crate::lower::StrWireRepr::Bytes,
+            origin_object: None,
+            plans: &plans,
+            ascii: None,
+        };
+        let verified = func
+            .into_verified::<crate::jir::repr::AnyStage>(input.table)
+            .expect("valid func");
+        let lowered = crate::lower::lower_func_probe(&input, &verified).expect("lower");
+        let js = jsast::stmt_to_string(&lowered.decl);
+        assert!(
+            !js.contains(".$v")
+                && !js.contains("_rc_raw_map")
+                && !js.contains("mires_rc_as_ptr_item"),
+            "rcfree NativeRcAsPtr must inline directly to bare JS object without .$v or _rc_raw_map:\n{js}"
         );
     }
 }

@@ -1101,8 +1101,12 @@ fn rest_props_internal_and_exported_components_expand_cleanly() {
         "rest build() must not branch on Option::unwrap_or_else:\n{internal}"
     );
     assert!(
-        internal.contains("props_assign_obj"),
-        "RestProps/JsObject spreads must use guard-free props_assign_obj:\n{internal}"
+        internal.contains("props_assign_obj_val"),
+        "RestProps/JsObject spreads must use by-value guard-free props_assign_obj_val:\n{internal}"
+    );
+    assert!(
+        internal.contains("props_set_rest"),
+        "__mires_attr must use by-value props_set_rest:\n{internal}"
     );
     assert!(
         !internal.contains("register_component_with_ssr"),

@@ -6166,3 +6166,161 @@ fn hot_deep_hop_adapter_chain_never_starved_by_cold_hop0_imports_above_cap() {
         );
     }
 }
+
+#[test]
+fn deep_hop_sole_caller_with_cleanup_preserved_in_release_speed_and_bounded() {
+    let edge = |callee: &str| ThinCallEdge {
+        callee: JsName::from(callee),
+        in_loop: false,
+        const_arg_mask: 0,
+        call_count: 1,
+    };
+
+    let mut table: BTreeMap<JsName, LinkItem> = BTreeMap::new();
+    let mut mk_fn =
+        |name: &str, krate: &str, path: &str, bytes: u32, flags: ThinFlags, callees: &[&str]| {
+            let mut thin = base_thin(bytes);
+            thin.flags = flags;
+            for &c in callees {
+                fn_thin_mut(&mut thin).call_edges.push(edge(c));
+            }
+            let item = fn_item(name, krate, path, callees, name.as_bytes(), Some(thin));
+            let pid = partition_id_for(&item);
+            table.insert(item.name.clone(), item);
+            pid
+        };
+
+    // 4-hop (`deep_hop`) globally unique sole-caller chain from `first_dom` (`crate_a`) to:
+    //  1) `fuse_try_fold` (1_243 B, HAS_CLEANUP, sole caller) -> MUST import in ReleaseSpeed!
+    //  2) `fuse_oversized` (2_100 B > 2_048, HAS_CLEANUP, sole caller) -> MUST NOT import!
+    //  3) `fuse_shared` (1_243 B, HAS_CLEANUP, 2 callers) -> MUST NOT import!
+    let pid_a = mk_fn(
+        "first_dom",
+        "crate_a",
+        "crate_a::dom::first_dom",
+        400,
+        ThinFlags::empty(),
+        &["step1"],
+    );
+
+    mk_fn(
+        "step1",
+        "core_iter",
+        "core_iter::step1",
+        220,
+        ThinFlags::empty(),
+        &["step2"],
+    );
+    mk_fn(
+        "step2",
+        "core_iter",
+        "core_iter::step2",
+        220,
+        ThinFlags::empty(),
+        &["step3"],
+    );
+    mk_fn(
+        "step3",
+        "core_iter",
+        "core_iter::step3",
+        220,
+        ThinFlags::empty(),
+        &["fuse_try_fold", "fuse_oversized", "fuse_shared"],
+    );
+    mk_fn(
+        "fuse_try_fold",
+        "core_iter",
+        "core_iter::fuse_try_fold",
+        1_243,
+        ThinFlags::HAS_CLEANUP,
+        &[],
+    );
+    mk_fn(
+        "fuse_oversized",
+        "core_iter",
+        "core_iter::fuse_oversized",
+        2_100,
+        ThinFlags::HAS_CLEANUP,
+        &[],
+    );
+    mk_fn(
+        "fuse_shared",
+        "core_iter",
+        "core_iter::fuse_shared",
+        1_243,
+        ThinFlags::HAS_CLEANUP,
+        &[],
+    );
+
+    // Second caller keeps `fuse_shared` non-sole.
+    mk_fn(
+        "other_user",
+        "crate_b",
+        "crate_b::other_user",
+        200,
+        ThinFlags::empty(),
+        &["fuse_shared"],
+    );
+    table
+        .get_mut(&JsName::from("first_dom"))
+        .expect("root")
+        .linkage = Linkage::exported(JsName::from("first_dom"));
+    table
+        .get_mut(&JsName::from("other_user"))
+        .expect("other")
+        .linkage = Linkage::exported(JsName::from("other_user"));
+
+    let reach: Vec<JsName> = table.keys().cloned().collect();
+
+    // ReleaseSpeed: imports `fuse_try_fold` and records its transitive sole caller as `first_dom`;
+    // rejects oversized (> 2_048) and non-sole `HAS_CLEANUP` deep-hop callees.
+    let speed_plan = solve_stage1_with_str_prov_mode(
+        &table,
+        &reach,
+        &Opts::for_profile(Profile::ReleaseSpeed),
+        None,
+        StrProvenanceMode::Auto,
+    );
+    let speed_slice = &speed_plan.slices[&pid_a];
+    assert!(
+        speed_slice
+            .inline_imports
+            .contains(&JsName::from("fuse_try_fold")),
+        "ReleaseSpeed must preserve deep_hop HAS_CLEANUP sole-caller import (1_243 B <= 2_048 B): {:?}",
+        speed_slice.inline_imports
+    );
+    assert_eq!(
+        speed_slice
+            .imported_sole_callers
+            .get(&JsName::from("fuse_try_fold")),
+        Some(&JsName::from("first_dom")),
+        "deep_hop sole-caller ownership must trace back to first_dom"
+    );
+    assert!(
+        !speed_slice
+            .inline_imports
+            .contains(&JsName::from("fuse_oversized")),
+        "oversized (> 2_048 B) deep_hop HAS_CLEANUP sole-caller must fail closed"
+    );
+    assert!(
+        !speed_slice
+            .inline_imports
+            .contains(&JsName::from("fuse_shared")),
+        "non-sole deep_hop HAS_CLEANUP callee must fail closed"
+    );
+
+    // ReleaseSize: compact cap (128 B) must NOT import 1_243 B HAS_CLEANUP deep-hop callee.
+    let size_plan = solve_stage1_with_str_prov_mode(
+        &table,
+        &reach,
+        &Opts::for_profile(Profile::ReleaseSize),
+        None,
+        StrProvenanceMode::Auto,
+    );
+    assert!(
+        !size_plan.slices[&pid_a]
+            .inline_imports
+            .contains(&JsName::from("fuse_try_fold")),
+        "ReleaseSize must fail closed on 1_243 B deep_hop HAS_CLEANUP callee"
+    );
+}

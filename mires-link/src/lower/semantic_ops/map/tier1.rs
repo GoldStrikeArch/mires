@@ -472,8 +472,12 @@ pub(super) fn emit_tier1_op(
                     }
                     let (mut body, expr) =
                         emit_clone_val_expr(&val_kind, jsast::id("$nv"), false, refs);
-                    body.push(jsast::ret(expr));
-                    let clone_fn = jsast::arrow_block(vec!["$nv".to_owned()], body);
+                    let clone_fn = if body.is_empty() {
+                        jsast::arrow(vec!["$nv".to_owned()], expr)
+                    } else {
+                        body.push(jsast::ret(expr));
+                        jsast::arrow_block(vec!["$nv".to_owned()], body)
+                    };
                     vec![recv, k_code, v_code, clone_fn]
                 }
             };

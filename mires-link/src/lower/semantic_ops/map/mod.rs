@@ -35,11 +35,11 @@ pub(super) use btree::{
 #[cfg(test)]
 pub(crate) use classify::{classify_entry_meta, classify_tier1_layout};
 pub(crate) use classify::{
-    classify_entry_meta_with_proofs, classify_newtype_key_shape, classify_tier1_i64_layout,
-    classify_tier1_layout_with_proofs, collection_kind_of, collection_value_ty,
-    deref_collection_kind, drop_glue_collection_kind_of, is_default_random_state,
-    is_str_pair_key_map, is_u16_ty, is_u8_ty, key_ty_is_adaptive_str, native_vec_string_field,
-    required_value_drop_ty_with_rcfree, ty_is_obj_id_raw_ptr_eligible,
+    classify_entry_meta_with_proofs, classify_newtype_key_shape, classify_shallow_copy_plan,
+    classify_tier1_i64_layout, classify_tier1_layout_with_proofs, collection_kind_of,
+    collection_value_ty, deref_collection_kind, drop_glue_collection_kind_of,
+    is_default_random_state, is_str_pair_key_map, is_u16_ty, is_u8_ty, key_ty_is_adaptive_str,
+    native_vec_string_field, required_value_drop_ty_with_rcfree, ty_is_obj_id_raw_ptr_eligible,
     value_is_provably_non_undefined_with_indirect, BaselineStringLayout, PackedTupleSpec,
 };
 pub(crate) use collection::{
@@ -65,6 +65,36 @@ pub(crate) struct NewtypeKeyLayout {
     pub wrapper_prop: Option<String>,
 }
 
+/// Structural plan for cloning a pure drop-free, `Freeze`, `Copy` indirect value `V` without
+/// calling `<V as Clone>::clone` (only installed after `plan::native_types` proves `Map::clone`'s
+/// MIR performs a bitwise copy of `V`).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) enum ShallowCopyPlan {
+    /// Immutable direct JS primitive leaf (inside a composite struct/tuple).
+    Leaf,
+    /// Named JS object struct `{ f0: clone(v.f0), ... }` (all keys non-`__proto__`, no 64-bit
+    /// fields that `smi_fields` could split).
+    Struct(Vec<(ShallowFieldKey, ShallowCopyPlan)>),
+    /// Flat JS object struct whose own enumerable properties are all immutable JS primitives
+    /// (including `i64`/`u64` that `smi_fields` may split into `f$lo`/`f$hi`), zero nested
+    /// indirect aggregates, zero `__proto__` keys -> `Object.assign({}, v)`.
+    FlatObjectAssign,
+    /// Fixed array `[T; N]` or positional tuple whose elements are all immutable JS primitives
+    /// (identical across plain `Array`, `TypedArray`, and `i64_pair` flat `Int32Array`) ->
+    /// `v.slice()`.
+    ArraySlice,
+    /// Positional JS array tuple `[clone(v[0]), clone(v[1]), ...]` with at least one nested
+    /// indirect `Copy` element.
+    Tuple(Vec<ShallowCopyPlan>),
+}
+
+/// Property key for one field of [`ShallowCopyPlan::Struct`].
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) enum ShallowFieldKey {
+    Name(String),
+    Index(u32),
+}
+
 /// How `MapOp::Clone` clones values `V` when `classify_clone_val`'s built-in `Zst` / `DirectCopy`
 /// / `NativeString` fast paths do not apply.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -85,6 +115,9 @@ pub(crate) enum ValueClonePlan {
     RcFree { rc_direct: bool },
     /// Inline `rc_counted` refcount increment installed after `plan::rc_cell` commits `V`.
     RcCounted { rc_direct: bool },
+    /// Inline pure structural shallow copy for a proven bitwise-`Copy` indirect value `V`
+    /// (zero drop, `Freeze`, zero custom `Clone`, zero `UnsafeCell`).
+    ShallowCopy(ShallowCopyPlan),
 }
 
 /// Provenance-backed canonical JS object-identity key mode for `StdHashMap<*const T, V>` /
@@ -101,8 +134,8 @@ pub(crate) enum ObjIdRawPtrMode {
 }
 
 /// Entry-count threshold at which [`MapStorage::AdaptiveStrMap`] promotes from JS `Map`/`Set`
-/// (`size < 64`) to a pre-dictionary-mode null-prototype object (`Object.create(null)`).
-pub(crate) const ADAPTIVE_STR_PROMOTE_THRESHOLD: f64 = 64.0;
+/// (`size < 32`) to a pre-dictionary-mode null-prototype object (`Object.create(null)`).
+pub(crate) const ADAPTIVE_STR_PROMOTE_THRESHOLD: f64 = 32.0;
 
 /// Single source of truth determining whether a typed SSA [`mires_jir_ssa::repr::NativeMapMeta`]
 /// uses [`MapStorage::AdaptiveStrMap`] (`{ m, d, size }`) rather than bare JS `Map`/`Set`.
@@ -241,6 +274,38 @@ pub(crate) enum HashIterFamily {
     HostIter,
     HostIterMut,
     HostKeys,
+}
+
+impl HashIterFamily {
+    pub(crate) const ALL_MASK: u16 = (1u16 << 13) - 1;
+
+    #[inline]
+    pub(crate) const fn bit(self) -> u16 {
+        1u16 << (self as u8)
+    }
+
+    #[inline]
+    pub(crate) const fn for_map_op(kind: NativeCollectionKind, op: MapOp) -> Option<Self> {
+        match (kind, op) {
+            (NativeCollectionKind::StdHashMap, MapOp::Iter) => Some(Self::MapIter),
+            (NativeCollectionKind::StdHashMap, MapOp::IterMut) => Some(Self::MapIterMut),
+            (NativeCollectionKind::StdHashMap, MapOp::Keys) => Some(Self::MapKeys),
+            (NativeCollectionKind::StdHashMap, MapOp::Values) => Some(Self::MapValues),
+            (NativeCollectionKind::StdHashMap, MapOp::ValuesMut) => Some(Self::MapValuesMut),
+            (NativeCollectionKind::StdHashMap, MapOp::IntoIter) => Some(Self::MapIntoIter),
+            (NativeCollectionKind::StdHashMap, MapOp::IntoKeys) => Some(Self::MapIntoKeys),
+            (NativeCollectionKind::StdHashMap, MapOp::IntoValues) => Some(Self::MapIntoValues),
+            (NativeCollectionKind::StdHashSet, MapOp::Iter) => Some(Self::SetIter),
+            (NativeCollectionKind::StdHashSet, MapOp::IntoIter) => Some(Self::SetIntoIter),
+            (NativeCollectionKind::HostHashMap, MapOp::Iter) => Some(Self::HostIter),
+            (NativeCollectionKind::HostHashMap, MapOp::IterMut) => Some(Self::HostIterMut),
+            (NativeCollectionKind::HostHashMap, MapOp::Keys) => Some(Self::HostKeys),
+            (NativeCollectionKind::HostHashMap, MapOp::Values) => Some(Self::MapValues),
+            (NativeCollectionKind::HostHashMap, MapOp::ValuesMut) => Some(Self::MapValuesMut),
+            (NativeCollectionKind::HostHashMap, MapOp::IntoIter) => Some(Self::MapIntoIter),
+            _ => None,
+        }
+    }
 }
 
 /// Operations on auxiliary `HashMap` / `HashSet` / `HostHashMap` `Entry` and iterator types.
@@ -427,17 +492,47 @@ impl JsMapValueMode {
 /// Iterator cursor strategy for a Tier-2 native JS `Map`/`Set`.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum JsMapIterMode {
-    /// Zero-snapshot live JS iterator (`{ it: m.entries(), n: m.size }`).
+    /// Zero-snapshot live JS iterator (`{ it: m.entries(), n: m.size }`) for every iterator family.
     #[default]
     Live,
-    /// Snapshot entries (`Array.from`) so `Iter::clone` is O(1).
+    /// Snapshot entries (`Array.from`) for every iterator family so `Iter::clone` is O(1).
     Snapshot,
+    /// Per-[`HashIterFamily`] bitmask of families that require snapshot `{ a, i }` arrays; all
+    /// other iterator families on the same map remain live zero-`Array.from` cursors.
+    PerFamily(u16),
 }
 
 impl JsMapIterMode {
     #[inline]
     pub const fn is_snapshot(self) -> bool {
-        matches!(self, Self::Snapshot)
+        !matches!(self, Self::Live)
+    }
+
+    #[inline]
+    pub const fn snapshot_mask(self) -> u16 {
+        match self {
+            Self::Live => 0,
+            Self::Snapshot => HashIterFamily::ALL_MASK,
+            Self::PerFamily(mask) => mask & HashIterFamily::ALL_MASK,
+        }
+    }
+
+    #[inline]
+    pub(crate) const fn is_snapshot_for(self, family: HashIterFamily) -> bool {
+        (self.snapshot_mask() & family.bit()) != 0
+    }
+
+    #[inline]
+    pub(crate) const fn is_snapshot_for_op(self, kind: NativeCollectionKind, op: MapOp) -> bool {
+        match HashIterFamily::for_map_op(kind, op) {
+            Some(family) => self.is_snapshot_for(family),
+            None => self.is_snapshot(),
+        }
+    }
+
+    #[inline]
+    pub const fn requires_more_snapshots_than(self, prev: Self) -> bool {
+        (self.snapshot_mask() & !prev.snapshot_mask()) != 0
     }
 }
 
@@ -465,7 +560,7 @@ pub(crate) enum MapStorage {
     },
     /// Adaptive string-keyed `StdHashMap` / `StdHashSet`: `{ m: new Map()/Set(), d: null, size: 0 }`
     /// below [`ADAPTIVE_STR_PROMOTE_THRESHOLD`] entries, promoting to a pre-dictionary-mode
-    /// `Object.create(null)` (`d._ = 1; delete d._`) at `size >= 64`.
+    /// `Object.create(null)` (`d._ = 1; delete d._`) at `size >= 32`.
     AdaptiveStrMap {
         values: JsMapValueMode,
         iter: JsMapIterMode,

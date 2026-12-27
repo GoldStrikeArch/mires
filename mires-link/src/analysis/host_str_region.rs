@@ -484,6 +484,66 @@ pub(crate) fn collect_str_join_abi_excluded_ids<'a>(
 
 /// Finds all fused `NativeStrFromVec(alloc::str::join_generic_copy(slice, sep))` pairs in `func`,
 /// along with any single-use same-block `&str -> &[u8]` separator casts feeding them.
+fn op_uses_val(op: &Op, target: ValueId) -> bool {
+    let mut used = false;
+    op.kind.for_each_use(|u| {
+        if u == target {
+            used = true;
+        }
+    });
+    used
+}
+
+fn is_benign_between_sep(op: &Op) -> bool {
+    matches!(
+        &op.kind,
+        OpKind::Copy(_)
+            | OpKind::Move(_)
+            | OpKind::Const(_)
+            | OpKind::CellAlloc(_)
+            | OpKind::Cast {
+                kind: CastKind::Subtype,
+                ..
+            }
+            | OpKind::Drop {
+                glue: DropGlue::None,
+                ..
+            }
+    )
+}
+
+fn is_benign_between_join(op: &Op, tracked: ValueId) -> bool {
+    match &op.kind {
+        OpKind::Drop {
+            glue: DropGlue::None,
+            ..
+        }
+        | OpKind::CellAlloc(_)
+        | OpKind::CellLoad(_) => true,
+        OpKind::Copy(_)
+        | OpKind::Move(_)
+        | OpKind::Const(_)
+        | OpKind::Cast {
+            kind: CastKind::Subtype,
+            ..
+        } => !op_uses_val(op, tracked),
+        // Unrelated local cell writes (e.g. staging `&text` for `format!("{text} {}",
+        // aliases.join(" "))`) cannot throw, call user code, or alias `tracked` (an SSA value
+        // whose sole real consumer is `NativeStrFromVec` and which is never stored in a cell).
+        OpKind::CellStore { v, .. } => *v != tracked,
+        OpKind::BorrowView { path, .. } => {
+            !op_uses_val(op, tracked)
+                && path.iter().all(|step| {
+                    matches!(
+                        step,
+                        Proj::Deref | Proj::Field { .. } | Proj::Downcast { .. }
+                    )
+                })
+        }
+        _ => false,
+    }
+}
+
 pub(crate) fn find_fused_str_joins(func: &Func, interns: &Interns) -> FusedStrJoins {
     let mut candidates: Vec<(
         RBlockId,
@@ -564,22 +624,6 @@ pub(crate) fn find_fused_str_joins(func: &Func, interns: &Interns) -> FusedStrJo
         let blk = &func.blocks[bb];
         blk.all_ops().nth(oi)
     };
-    let is_benign_between = |op: &Op| -> bool {
-        matches!(
-            &op.kind,
-            OpKind::Copy(_)
-                | OpKind::Move(_)
-                | OpKind::Const(_)
-                | OpKind::Cast {
-                    kind: CastKind::Subtype,
-                    ..
-                }
-                | OpKind::Drop {
-                    glue: DropGlue::None,
-                    ..
-                }
-        )
-    };
     let single_real_consumer = |v: ValueId| -> Option<(RBlockId, usize)> {
         if term_uses[v.0 as usize] != 0 {
             return None;
@@ -634,9 +678,12 @@ pub(crate) fn find_fused_str_joins(func: &Func, interns: &Interns) -> FusedStrJo
             };
             let order_ok = if ubb == cur_bb {
                 uoi > cur_oi
-                    && (cur_oi + 1..uoi).all(|k| op_at(cur_bb, k).is_some_and(is_benign_between))
+                    && (cur_oi + 1..uoi).all(|k| {
+                        op_at(cur_bb, k).is_some_and(|op| is_benign_between_join(op, cur_val))
+                    })
             } else if cur_bb == join_bb && normal_sole_succ == Some(ubb) {
-                (0..uoi).all(|k| op_at(ubb, k).is_some_and(is_benign_between))
+                (0..uoi)
+                    .all(|k| op_at(ubb, k).is_some_and(|op| is_benign_between_join(op, cur_val)))
             } else {
                 false
             };
@@ -696,7 +743,8 @@ pub(crate) fn find_fused_str_joins(func: &Func, interns: &Interns) -> FusedStrJo
             if single_real_consumer(walk_v) != Some((join_bb, consumer_oi)) {
                 break;
             }
-            if !(doi + 1..consumer_oi).all(|k| op_at(join_bb, k).is_some_and(is_benign_between)) {
+            if !(doi + 1..consumer_oi).all(|k| op_at(join_bb, k).is_some_and(is_benign_between_sep))
+            {
                 break;
             }
             let Some(dop) = op_at(join_bb, doi) else {
@@ -1080,22 +1128,16 @@ fn is_str_chars_ty(table: &TypeTable, interns: &Interns, ty: TypeId) -> bool {
     check(cur) || check(table.peeled(cur))
 }
 
-/// Whether a `BorrowView` projection on `base_ty` is a pure reborrow (`&*iter` / `&mut *iter`) of
-/// an `&EncodeUtf16` / `&mut EncodeUtf16` reference without projecting into any internal fields.
+/// Whether a `BorrowView` projection on `base_ty` stays outside `EncodeUtf16`'s internal
+/// `.chars`/`.extra` fields (either a pure reborrow `[Proj::Deref]` or stepping through a
+/// non-union transparent single-non-ZST-field wrapper such as `Map<EncodeUtf16<'_>, ZstClosure>`).
 fn is_pure_encode_utf16_reborrow(
     table: &TypeTable,
     interns: &Interns,
     base_ty: TypeId,
     path: &[Proj],
 ) -> bool {
-    if !matches!(path, [Proj::Deref]) {
-        return false;
-    }
-    matches!(
-        table.get(table.peeled(base_ty)).map(|d| &d.kind),
-        Some(TypeKind::Reference { pointee, .. })
-            if encode_utf16_field_tys(table, interns, *pointee).is_some()
-    )
+    crate::analysis::utf16_str::is_safe_encode_utf16_borrow_path(table, interns, base_ty, path)
 }
 
 /// Whether `ty` is `&mut [&str]` or `&mut [String]` (direct string slice sorted by `slice_sort_str`).
@@ -2271,6 +2313,7 @@ fn is_host_native_intercepted_op(
         | S::CharsCount
         | S::CharsAsStr
         | S::CharsSizeHint
+        | S::SliceIsAscii
         | S::SliceContainsU8
         | S::SliceStartsWithU8
         | S::SliceEndsWithU8
@@ -2419,14 +2462,24 @@ pub(crate) fn func_locally_requires_bytes(func: &Func, interns: &Interns) -> boo
                 OpKind::Aggregate {
                     ty,
                     variant,
+                    active_field,
                     fields,
-                    ..
                 } => {
                     if is_encode_utf16_ty(types, interns, *ty) {
-                        if crate::analysis::utf16_str::match_func_str_encode_utf16_aggregate(
-                            func, interns, *ty, *variant, fields,
+                        if crate::analysis::utf16_str::match_encode_utf16_wrapper_aggregate(
+                            func,
+                            types,
+                            interns,
+                            *ty,
+                            *variant,
+                            *active_field,
+                            fields,
                         )
                         .is_none()
+                            && crate::analysis::utf16_str::match_func_str_encode_utf16_aggregate(
+                                func, interns, *ty, *variant, fields,
+                            )
+                            .is_none()
                         {
                             return true;
                         }
@@ -2438,11 +2491,43 @@ pub(crate) fn func_locally_requires_bytes(func: &Func, interns: &Interns) -> boo
                         return true;
                     }
                 }
-                OpKind::Field { base, .. } | OpKind::SetField { base, .. } => {
+                OpKind::Field {
+                    base,
+                    variant,
+                    field,
+                } => {
                     let base_ty = func.values[*base].ty;
                     if is_owned_string(types, base_ty)
-                        || is_encode_utf16_ty(types, interns, base_ty)
                         || is_str_chars_ty(types, interns, base_ty)
+                        || (is_encode_utf16_ty(types, interns, base_ty)
+                            && crate::analysis::utf16_str::classify_encode_utf16_wrapper_field(
+                                types, interns, base_ty, *variant, *field,
+                            )
+                            .is_none())
+                    {
+                        return true;
+                    }
+                }
+                OpKind::SetField {
+                    base,
+                    variant,
+                    field,
+                    ..
+                } => {
+                    let base_ty = func.values[*base].ty;
+                    if is_owned_string(types, base_ty)
+                        || is_str_chars_ty(types, interns, base_ty)
+                        || (is_encode_utf16_ty(types, interns, base_ty)
+                            && !matches!(
+                                crate::analysis::utf16_str::classify_encode_utf16_wrapper_field(
+                                    types, interns, base_ty, *variant, *field,
+                                ),
+                                Some(
+                                    crate::analysis::utf16_str::EncodeUtf16WrapperFieldKind::SiblingZst(
+                                        _
+                                    )
+                                )
+                            ))
                     {
                         return true;
                     }
@@ -2617,6 +2702,107 @@ impl FuncScanCx<'_> {
         is_owned_string(self.types, ty)
             || is_encode_utf16_ty(self.types, self.interns, ty)
             || is_str_chars_ty(self.types, self.interns, ty)
+    }
+
+    /// True iff `cast_res` (`&str -> &[u8]`) has a single real same-block consumer chain
+    /// (`Copy`/`Move`/`Cast(Subtype)` hops) terminating in `StandardOperation::SliceIsAscii` or an
+    /// authenticated `core::slice::ascii::is_ascii{,::runtime,_simple}` call returning `bool`.
+    fn is_single_use_core_is_ascii_cast(&self, cast_res: ValueId) -> bool {
+        let mut cur = cast_res;
+        let mut cur_bb: Option<RBlockId> = None;
+        for _ in 0..8 {
+            let mut found: Option<(RBlockId, &Op)> = None;
+            for (bi, block) in self.func.blocks.iter().enumerate() {
+                let bb = RBlockId::new(bi);
+                let mut term_used = false;
+                block.term.for_each_use(|u| {
+                    if u == cur {
+                        term_used = true;
+                    }
+                });
+                if term_used {
+                    return false;
+                }
+                for op in block.all_ops() {
+                    if op.result == Some(cur) && cur_bb.is_none() {
+                        cur_bb = Some(bb);
+                    }
+                    let mut uses_cur = false;
+                    op.kind.for_each_use(|u| {
+                        if u == cur {
+                            uses_cur = true;
+                        }
+                    });
+                    if !uses_cur {
+                        continue;
+                    }
+                    if matches!(
+                        op.kind,
+                        OpKind::Drop {
+                            glue: DropGlue::None,
+                            ..
+                        }
+                    ) {
+                        continue;
+                    }
+                    if found.is_some() {
+                        return false;
+                    }
+                    found = Some((bb, op));
+                }
+            }
+            let Some((ubb, uop)) = found else {
+                return false;
+            };
+            if cur_bb.is_some_and(|dbb| dbb != ubb) {
+                return false;
+            }
+            match &uop.kind {
+                OpKind::Copy(src)
+                | OpKind::Move(src)
+                | OpKind::Cast {
+                    kind: CastKind::Subtype,
+                    v: src,
+                    ..
+                } if *src == cur => {
+                    let Some(next) = uop.result else {
+                        return false;
+                    };
+                    cur = next;
+                }
+                OpKind::Call {
+                    callee,
+                    args,
+                    track_caller,
+                    semantic,
+                } if !track_caller.is_tracked() && args.as_slice() == [cur] => {
+                    let Some(res) = uop.result else {
+                        return false;
+                    };
+                    if !matches!(
+                        value::kind(self.types, self.types.peeled(self.func.values[res].ty)),
+                        Some(TypeKind::Bool)
+                    ) {
+                        return false;
+                    }
+                    if matches!(
+                        semantic,
+                        CallSemantic::Standard(StandardOperation::SliceIsAscii)
+                    ) {
+                        return true;
+                    }
+                    let RCallee::Direct { item, link_name } = callee else {
+                        return false;
+                    };
+                    return self.item_index.get(item).is_some_and(|e| e.is_core)
+                        && self.interns.str(*link_name).is_some_and(
+                            crate::lower::js::call::str_ops::is_core_slice_is_ascii_link_name,
+                        );
+                }
+                _ => return false,
+            }
+        }
+        false
     }
 
     fn call_carries_js_str(&self, args: &[ValueId], result: Option<ValueId>) -> bool {
@@ -2804,6 +2990,36 @@ impl FuncScanCx<'_> {
                 ) {
                     scan.has_host_win = true;
                     scan.str_presence.mark_real();
+                    return;
+                }
+                // Authenticated `core::slice::ascii::is_ascii{,::runtime,_simple}(&[u8]) -> bool`
+                // is always intercepted at lowering time (directly to `__rt._bstr_is_ascii(s)`
+                // when fed by `&str -> &[u8]`, or `__rt.bytes_is_ascii(slice)` otherwise), so it
+                // never enters the `Bytes`-only `core` implementation.
+                if matches!(semantic, CallSemantic::Ordinary)
+                    && !matches!(
+                        &op.kind,
+                        OpKind::Call { track_caller, .. } if track_caller.is_tracked()
+                    )
+                    && args.len() == 1
+                    && is_unpeeled_const_u8_slice_ref(self.types, self.func.values[args[0]].ty)
+                    && op.result.is_some_and(|r| {
+                        matches!(
+                            self.types
+                                .get(self.types.peeled(self.func.values[r].ty))
+                                .map(|d| &d.kind),
+                            Some(TypeKind::Bool)
+                        )
+                    })
+                    && self.item_index.get(cid).is_some_and(|entry| entry.is_core)
+                    && self.interns.str(*link_name).is_some_and(
+                        crate::lower::js::call::str_ops::is_core_slice_is_ascii_link_name,
+                    )
+                {
+                    if self.is_single_use_core_is_ascii_cast(args[0]) {
+                        scan.has_host_win = true;
+                        scan.str_presence.mark_real();
+                    }
                     return;
                 }
                 if let CallSemantic::Standard(std_op) = semantic {
@@ -3116,21 +3332,40 @@ impl FuncScanCx<'_> {
             OpKind::Cast {
                 kind, v, from, to, ..
             } => {
-                if !op
+                let is_elided_join_sep = op
                     .result
-                    .is_some_and(|r| self.fused_str_joins.elided_sep_casts.contains_key(&r))
-                {
+                    .is_some_and(|r| self.fused_str_joins.elided_sep_casts.contains_key(&r));
+                let is_core_ascii_cast = !is_elided_join_sep
+                    && matches!(kind, CastKind::Transmute | CastKind::PtrToPtr)
+                    && is_unpeeled_const_str_ref(self.types, *from)
+                    && is_unpeeled_const_u8_slice_ref(self.types, *to)
+                    && op
+                        .result
+                        .is_some_and(|r| self.is_single_use_core_is_ascii_cast(r));
+                if !is_elided_join_sep && !is_core_ascii_cast {
                     self.scan_cast_op(*kind, *v, *from, *to, scan);
                 }
             }
             OpKind::Aggregate {
                 ty,
                 variant,
+                active_field,
                 fields,
-                ..
             } => {
                 if is_encode_utf16_ty(self.types, self.interns, *ty) {
-                    if crate::analysis::utf16_str::match_func_str_encode_utf16_aggregate(
+                    if crate::analysis::utf16_str::match_encode_utf16_wrapper_aggregate(
+                        self.func,
+                        self.types,
+                        self.interns,
+                        *ty,
+                        *variant,
+                        *active_field,
+                        fields,
+                    )
+                    .is_some()
+                    {
+                        // Transparent single-non-ZST-field wrapper move (e.g. `Map<EncodeUtf16, ZST>`).
+                    } else if crate::analysis::utf16_str::match_func_str_encode_utf16_aggregate(
                         self.func,
                         self.interns,
                         *ty,
@@ -3155,56 +3390,63 @@ impl FuncScanCx<'_> {
                     scan.requires_bytes = true;
                 }
             }
-            OpKind::Field { base, .. } | OpKind::SetField { base, .. } => {
-                if self.is_bytes_only_aggregate(self.func.values[*base].ty) {
-                    scan.requires_bytes = true;
-                }
-            }
-            OpKind::BorrowView {
-                root: Root::Value(base),
-                path,
-                ..
+            OpKind::Field {
+                base,
+                variant,
+                field,
             } => {
                 let base_ty = self.func.values[*base].ty;
-                if self.is_bytes_only_aggregate(base_ty)
-                    && !path.is_empty()
-                    && !is_pure_encode_utf16_reborrow(self.types, self.interns, base_ty, path)
-                {
-                    scan.requires_bytes = true;
-                }
-                if op.result.is_some_and(|r| {
-                    is_str_chars_ty(self.types, self.interns, self.func.values[r].ty)
-                }) {
-                    scan.requires_bytes = true;
-                }
-            }
-            OpKind::RawView {
-                root: Root::Value(base),
-                path,
-                ..
-            } => {
-                let base_ty = self.func.values[*base].ty;
-                if (!path.is_empty() && is_owned_string(self.types, base_ty))
-                    || is_encode_utf16_ty(self.types, self.interns, base_ty)
+                if is_owned_string(self.types, base_ty)
                     || is_str_chars_ty(self.types, self.interns, base_ty)
-                    || op.result.is_some_and(|r| {
-                        let rty = self.func.values[r].ty;
-                        is_encode_utf16_ty(self.types, self.interns, rty)
-                            || is_str_chars_ty(self.types, self.interns, rty)
-                    })
+                    || (is_encode_utf16_ty(self.types, self.interns, base_ty)
+                        && crate::analysis::utf16_str::classify_encode_utf16_wrapper_field(
+                            self.types,
+                            self.interns,
+                            base_ty,
+                            *variant,
+                            *field,
+                        )
+                        .is_none())
                 {
                     scan.requires_bytes = true;
                 }
             }
-            OpKind::BorrowView {
-                root: Root::Cell(cell),
-                path,
+            OpKind::SetField {
+                base,
+                variant,
+                field,
                 ..
             } => {
-                let cell_ty = self.func.cells[*cell].ty;
-                if self.is_bytes_only_aggregate(cell_ty)
+                let base_ty = self.func.values[*base].ty;
+                if is_owned_string(self.types, base_ty)
+                    || is_str_chars_ty(self.types, self.interns, base_ty)
+                    || (is_encode_utf16_ty(self.types, self.interns, base_ty)
+                        && !matches!(
+                            crate::analysis::utf16_str::classify_encode_utf16_wrapper_field(
+                                self.types,
+                                self.interns,
+                                base_ty,
+                                *variant,
+                                *field,
+                            ),
+                            Some(
+                                crate::analysis::utf16_str::EncodeUtf16WrapperFieldKind::SiblingZst(
+                                    _
+                                )
+                            )
+                        ))
+                {
+                    scan.requires_bytes = true;
+                }
+            }
+            OpKind::BorrowView { root, path, .. } => {
+                let root_ty = match root {
+                    Root::Value(base) => self.func.values[*base].ty,
+                    Root::Cell(cell) => self.func.cells[*cell].ty,
+                };
+                if self.is_bytes_only_aggregate(root_ty)
                     && !path.is_empty()
-                    && !is_pure_encode_utf16_reborrow(self.types, self.interns, cell_ty, path)
+                    && !is_pure_encode_utf16_reborrow(self.types, self.interns, root_ty, path)
                 {
                     scan.requires_bytes = true;
                 }
@@ -3214,15 +3456,14 @@ impl FuncScanCx<'_> {
                     scan.requires_bytes = true;
                 }
             }
-            OpKind::RawView {
-                root: Root::Cell(cell),
-                path,
-                ..
-            } => {
-                let cell_ty = self.func.cells[*cell].ty;
-                if (!path.is_empty() && is_owned_string(self.types, cell_ty))
-                    || is_encode_utf16_ty(self.types, self.interns, cell_ty)
-                    || is_str_chars_ty(self.types, self.interns, cell_ty)
+            OpKind::RawView { root, path, .. } => {
+                let root_ty = match root {
+                    Root::Value(base) => self.func.values[*base].ty,
+                    Root::Cell(cell) => self.func.cells[*cell].ty,
+                };
+                if (!path.is_empty() && is_owned_string(self.types, root_ty))
+                    || is_encode_utf16_ty(self.types, self.interns, root_ty)
+                    || is_str_chars_ty(self.types, self.interns, root_ty)
                     || op.result.is_some_and(|r| {
                         let rty = self.func.values[r].ty;
                         is_encode_utf16_ty(self.types, self.interns, rty)
@@ -8240,6 +8481,735 @@ mod tests {
                 || matches!(&region, HostStrRegion::Partitioned(a)
                     if a.host_items.contains(&n_fused) && a.host_items.contains(&n_direct)),
             "StrJoin callers must stay in HostUtf16 region, got {region:?}"
+        );
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "tests Gate 1A Map<EncodeUtf16,ZST>, Gate 1B fused join CellAlloc/CellStore staging, and Gate 3 core::slice::ascii::is_ascii in HostStrRegion"
+    )]
+    fn host_str_region_map_encode_utf16_fused_join_cell_staging_and_core_is_ascii() {
+        use mires_jir_ssa::repr::{BlockTarget, FuncBuilder};
+        use mires_object::index_vec::IndexVec;
+        use mires_object::jir::origin::{CallerLocation, OriginId};
+        use mires_object::jir::semantic::{AbiSignature, Signature};
+        use mires_object::jir::types::{
+            AdtKind, FieldDescriptor, FieldIdx, FieldKey, HeapAllocator, IntFacts, IntWidth,
+            JsFacts, JsShape, LayoutFacts, NominalAbi, PinnedBoundary, PointerForm,
+            StructCandidate, StructMeta, TransparentField, TypeDescriptor, TypeKind,
+        };
+
+        let mut interns = Interns::new();
+        let alloc_crate = 7u64;
+        let core_crate = 1u64;
+        let user_crate = 99u64;
+
+        let sym_str_name = interns.intern_str("String");
+        let sym_vec_name = interns.intern_str("Vec");
+        let sym_enc = interns.intern_str("EncodeUtf16");
+        let sym_map = interns.intern_str("Map");
+        let sym_chars = interns.intern_str("chars");
+        let sym_extra = interns.intern_str("extra");
+        let sym_iter = interns.intern_str("iter");
+        let sym_f = interns.intern_str("f");
+        let sym_jgc = interns.intern_str("alloc$str$join_generic_copy$h0123456789abcdef");
+        let sym_from_vec = interns.intern_str("alloc$string$mires_str_from_vec");
+        let sym_str_enc = interns.intern_str("core$str$encode_utf16");
+        let sym_enc_next = interns.intern_str("core$str$EncodeUtf16$next");
+        let sym_core_ascii =
+            interns.intern_str("core$slice$ascii$is_ascii$runtime$h0123456789abcdef");
+        let sym_other_call = interns.intern_str("user$side_effect");
+
+        let mk_td = |id: TypeId, kind: TypeKind, indirect: bool, zst: bool| TypeDescriptor {
+            id,
+            name: None,
+            kind,
+            layout: if zst {
+                LayoutFacts::sized(0, std::num::NonZeroU64::new(1).unwrap())
+            } else {
+                LayoutFacts::sized(8, std::num::NonZeroU64::new(8).unwrap())
+            },
+            js: JsFacts {
+                is_indirect: indirect,
+                ..JsFacts::plain(id)
+            },
+        };
+
+        let t_u8 = TypeId(1);
+        let t_bool = TypeId(2);
+        let t_u16 = TypeId(3);
+        let t_str = TypeId(4);
+        let t_ref_str = TypeId(5);
+        let t_u8_slice = TypeId(6);
+        let t_ref_u8_slice = TypeId(7);
+        let t_vec_u8 = TypeId(8);
+        let t_string = TypeId(9);
+        let t_slice_string = TypeId(10);
+        let t_ref_slice_string = TypeId(11);
+        let t_chars = TypeId(12);
+        let t_enc = TypeId(13);
+        let t_zst = TypeId(14);
+        let t_map = TypeId(15);
+        let t_mut_map = TypeId(16);
+        let t_mut_enc = TypeId(17);
+        let t_ref_ref_str = TypeId(18);
+
+        let mut d_u8 = mk_td(
+            t_u8,
+            TypeKind::Integer {
+                signed: false,
+                width: IntWidth::W8,
+            },
+            false,
+            false,
+        );
+        d_u8.js.shape = JsShape::Int(IntFacts {
+            signed: false,
+            width: IntWidth::W8,
+        });
+        interns.intern_type(d_u8);
+        interns.intern_type(mk_td(t_bool, TypeKind::Bool, false, false));
+        let mut d_u16 = mk_td(
+            t_u16,
+            TypeKind::Integer {
+                signed: false,
+                width: IntWidth::W16,
+            },
+            false,
+            false,
+        );
+        d_u16.js.shape = JsShape::Int(IntFacts {
+            signed: false,
+            width: IntWidth::W16,
+        });
+        interns.intern_type(d_u16);
+        interns.intern_type(mk_td(t_str, TypeKind::Str, true, false));
+        let mut d_ref_str = mk_td(
+            t_ref_str,
+            TypeKind::Reference {
+                pointee: t_str,
+                mutable: false,
+            },
+            false,
+            false,
+        );
+        d_ref_str.js.shape = JsShape::Pointer(PointerForm::Str);
+        interns.intern_type(d_ref_str);
+        interns.intern_type(mk_td(t_u8_slice, TypeKind::Slice(t_u8), true, false));
+        let mut d_ref_u8 = mk_td(
+            t_ref_u8_slice,
+            TypeKind::Reference {
+                pointee: t_u8_slice,
+                mutable: false,
+            },
+            false,
+            false,
+        );
+        d_ref_u8.js.shape = JsShape::Pointer(PointerForm::FatSlice);
+        interns.intern_type(d_ref_u8);
+        interns.intern_type(mk_td(
+            t_vec_u8,
+            TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: alloc_crate,
+                    local_hash: 20,
+                },
+                args: vec![t_u8],
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: sym_vec_name,
+                    fields: IndexVec::new(),
+                    meta: StructMeta {
+                        candidate: StructCandidate::Vec(HeapAllocator::Global),
+                        ..StructMeta::default()
+                    },
+                },
+            },
+            true,
+            false,
+        ));
+        interns.intern_type(mk_td(
+            t_string,
+            TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: alloc_crate,
+                    local_hash: 21,
+                },
+                args: Vec::new(),
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: sym_str_name,
+                    fields: IndexVec::new(),
+                    meta: StructMeta {
+                        candidate: StructCandidate::String,
+                        ..StructMeta::default()
+                    },
+                },
+            },
+            true,
+            false,
+        ));
+        interns.intern_type(mk_td(
+            t_slice_string,
+            TypeKind::Slice(t_string),
+            true,
+            false,
+        ));
+        let mut d_ref_sl_str = mk_td(
+            t_ref_slice_string,
+            TypeKind::Reference {
+                pointee: t_slice_string,
+                mutable: false,
+            },
+            false,
+            false,
+        );
+        d_ref_sl_str.js.shape = JsShape::Pointer(PointerForm::FatSlice);
+        interns.intern_type(d_ref_sl_str);
+
+        interns.intern_type(mk_td(
+            t_chars,
+            TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: core_crate,
+                    local_hash: 22,
+                },
+                args: Vec::new(),
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: sym_chars,
+                    fields: IndexVec::new(),
+                    meta: StructMeta::default(),
+                },
+            },
+            true,
+            false,
+        ));
+        interns.intern_type(mk_td(
+            t_enc,
+            TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: core_crate,
+                    local_hash: 23,
+                },
+                args: Vec::new(),
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: sym_enc,
+                    fields: IndexVec::from(vec![
+                        FieldDescriptor {
+                            key: FieldKey::Name(sym_chars),
+                            ty: t_chars,
+                            offset: 0,
+                        },
+                        FieldDescriptor {
+                            key: FieldKey::Name(sym_extra),
+                            ty: t_u16,
+                            offset: 8,
+                        },
+                    ]),
+                    meta: StructMeta::default(),
+                },
+            },
+            true,
+            false,
+        ));
+        interns.intern_type(mk_td(t_zst, TypeKind::Tuple(Vec::new()), false, true));
+        let mut d_map = mk_td(
+            t_map,
+            TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: core_crate,
+                    local_hash: 24,
+                },
+                args: vec![t_enc, t_zst],
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: sym_map,
+                    fields: IndexVec::from(vec![
+                        FieldDescriptor {
+                            key: FieldKey::Name(sym_iter),
+                            ty: t_enc,
+                            offset: 0,
+                        },
+                        FieldDescriptor {
+                            key: FieldKey::Name(sym_f),
+                            ty: t_zst,
+                            offset: 16,
+                        },
+                    ]),
+                    meta: StructMeta::default(),
+                },
+            },
+            true,
+            false,
+        );
+        d_map.js.peeled = t_enc;
+        d_map.js.transparent = Some(TransparentField {
+            field: FieldIdx(0),
+            ty: t_enc,
+        });
+        interns.intern_type(d_map);
+        let mut d_mut_map = mk_td(
+            t_mut_map,
+            TypeKind::Reference {
+                pointee: t_map,
+                mutable: true,
+            },
+            false,
+            false,
+        );
+        d_mut_map.js.shape = JsShape::Pointer(PointerForm::Thin);
+        interns.intern_type(d_mut_map);
+        let mut d_mut_enc = mk_td(
+            t_mut_enc,
+            TypeKind::Reference {
+                pointee: t_enc,
+                mutable: true,
+            },
+            false,
+            false,
+        );
+        d_mut_enc.js.shape = JsShape::Pointer(PointerForm::Thin);
+        interns.intern_type(d_mut_enc);
+        let mut d_rr_str = mk_td(
+            t_ref_ref_str,
+            TypeKind::Reference {
+                pointee: t_ref_str,
+                mutable: false,
+            },
+            false,
+            false,
+        );
+        d_rr_str.js.shape = JsShape::Pointer(PointerForm::Thin);
+        interns.intern_type(d_rr_str);
+
+        // Gate 1A: `Map<EncodeUtf16, ZST>` stays in `HostUtf16` (does NOT require `Bytes`).
+        let f_map = {
+            let mut b = FuncBuilder::new(
+                ItemId {
+                    definition: DefinitionId {
+                        crate_id: user_crate,
+                        local_hash: 1,
+                    },
+                    instantiation: 0,
+                },
+                Signature {
+                    arguments: vec![t_ref_str],
+                    result: t_zst,
+                    abi: AbiSignature::default(),
+                },
+            );
+            let p_s = b.param(t_ref_str, OriginId(0));
+            let e = FuncBuilder::ENTRY;
+            let enc = b.op(
+                e,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: ItemId {
+                            definition: DefinitionId {
+                                crate_id: core_crate,
+                                local_hash: 50,
+                            },
+                            instantiation: 0,
+                        },
+                        link_name: sym_str_enc,
+                    },
+                    args: vec![p_s],
+                    semantic: CallSemantic::Standard(StandardOperation::StrEncodeUtf16),
+                    track_caller: CallerLocation::None,
+                },
+                t_enc,
+                OriginId(0),
+            );
+            let zst = b.op(e, OpKind::Const(ConstTree::Unit), t_zst, OriginId(0));
+            let mv = b.op(
+                e,
+                OpKind::Aggregate {
+                    ty: t_map,
+                    variant: 0,
+                    active_field: None,
+                    fields: vec![enc, zst],
+                },
+                t_map,
+                OriginId(0),
+            );
+            let ref_map = b.op(
+                e,
+                OpKind::BorrowView {
+                    root: Root::Value(mv),
+                    path: Vec::new(),
+                    mutable: true,
+                },
+                t_mut_map,
+                OriginId(0),
+            );
+            let ref_enc = b.op(
+                e,
+                OpKind::BorrowView {
+                    root: Root::Value(ref_map),
+                    path: vec![
+                        Proj::Deref,
+                        Proj::Field {
+                            field: 0,
+                            ty: t_enc,
+                        },
+                    ],
+                    mutable: true,
+                },
+                t_mut_enc,
+                OriginId(0),
+            );
+            b.effect(
+                e,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: ItemId {
+                            definition: DefinitionId {
+                                crate_id: core_crate,
+                                local_hash: 51,
+                            },
+                            instantiation: 0,
+                        },
+                        link_name: sym_enc_next,
+                    },
+                    args: vec![ref_enc],
+                    semantic: CallSemantic::Standard(StandardOperation::EncodeUtf16Next),
+                    track_caller: CallerLocation::None,
+                },
+                OriginId(0),
+            );
+            b.terminate(e, RTerm::Return(Some(zst)));
+            b.finish()
+        };
+        assert!(
+            !func_locally_requires_bytes(&f_map, &interns),
+            "Map<EncodeUtf16, ZST> wrapper must not force Bytes mode"
+        );
+
+        // Gate 1B: `Invoke(join_generic_copy)` -> `normal_sole_succ` with unrelated
+        // `CellAlloc` + `CellStore` + `BorrowView` before `Move` + `NativeStrFromVec`.
+        let build_join_case = |store_vec_in_cell: bool, insert_call: bool| {
+            let mut b = FuncBuilder::new(
+                ItemId {
+                    definition: DefinitionId {
+                        crate_id: user_crate,
+                        local_hash: 2,
+                    },
+                    instantiation: 0,
+                },
+                Signature {
+                    arguments: vec![t_ref_slice_string, t_ref_str, t_ref_str],
+                    result: t_string,
+                    abi: AbiSignature::default(),
+                },
+            );
+            let p_sl = b.param(t_ref_slice_string, OriginId(0));
+            let p_sep = b.param(t_ref_str, OriginId(0));
+            let p_text = b.param(t_ref_str, OriginId(0));
+            let bb_norm = b.block();
+            let bb_unw = b.block();
+            let sep_bytes = b.op(
+                FuncBuilder::ENTRY,
+                OpKind::Cast {
+                    kind: CastKind::Transmute,
+                    v: p_sep,
+                    from: t_ref_str,
+                    to: t_ref_u8_slice,
+                },
+                t_ref_u8_slice,
+                OriginId(0),
+            );
+            let vec_res = b.invoke_op(
+                FuncBuilder::ENTRY,
+                mires_jir_ssa::repr::CallLikeThrowingOpKind::Call {
+                    callee: RCallee::Direct {
+                        item: ItemId {
+                            definition: DefinitionId {
+                                crate_id: alloc_crate,
+                                local_hash: 10,
+                            },
+                            instantiation: 0,
+                        },
+                        link_name: sym_jgc,
+                    },
+                    args: vec![p_sl, sep_bytes],
+                    semantic: CallSemantic::Ordinary,
+                    track_caller: CallerLocation::None,
+                },
+                t_vec_u8,
+                OriginId(0),
+                BlockTarget::bare(bb_norm),
+                BlockTarget::bare(bb_unw),
+            );
+            let c_text = b.cell(
+                if store_vec_in_cell {
+                    t_vec_u8
+                } else {
+                    t_ref_str
+                },
+                false,
+                OriginId(0),
+            );
+            b.effect(bb_norm, OpKind::CellAlloc(c_text), OriginId(0));
+            b.effect(
+                bb_norm,
+                OpKind::CellStore {
+                    cell: c_text,
+                    v: if store_vec_in_cell { vec_res } else { p_text },
+                },
+                OriginId(0),
+            );
+            let _ref_text = b.op(
+                bb_norm,
+                OpKind::BorrowView {
+                    root: Root::Cell(c_text),
+                    path: Vec::new(),
+                    mutable: false,
+                },
+                t_ref_ref_str,
+                OriginId(0),
+            );
+            if insert_call {
+                b.effect(
+                    bb_norm,
+                    OpKind::Call {
+                        callee: RCallee::Direct {
+                            item: ItemId {
+                                definition: DefinitionId {
+                                    crate_id: user_crate,
+                                    local_hash: 99,
+                                },
+                                instantiation: 0,
+                            },
+                            link_name: sym_other_call,
+                        },
+                        args: Vec::new(),
+                        semantic: CallSemantic::Ordinary,
+                        track_caller: CallerLocation::None,
+                    },
+                    OriginId(0),
+                );
+            }
+            let moved = b.op(bb_norm, OpKind::Move(vec_res), t_vec_u8, OriginId(0));
+            let str_res = b.op(
+                bb_norm,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: ItemId {
+                            definition: DefinitionId {
+                                crate_id: alloc_crate,
+                                local_hash: 11,
+                            },
+                            instantiation: 0,
+                        },
+                        link_name: sym_from_vec,
+                    },
+                    args: vec![moved],
+                    semantic: CallSemantic::Standard(StandardOperation::NativeStrFromVec),
+                    track_caller: CallerLocation::None,
+                },
+                t_string,
+                OriginId(0),
+            );
+            b.terminate(bb_norm, RTerm::Return(Some(str_res)));
+            b.terminate(bb_unw, RTerm::Throw(None));
+            b.finish()
+        };
+
+        let f_join_ok = build_join_case(false, false);
+        assert_eq!(
+            find_fused_str_joins(&f_join_ok, &interns).join_calls.len(),
+            1,
+            "unrelated CellAlloc/CellStore/BorrowView before NativeStrFromVec must fuse"
+        );
+        assert!(!func_locally_requires_bytes(&f_join_ok, &interns));
+
+        // Negative 1B-a: storing `vec_res` into a cell MUST fail closed.
+        let f_join_leak = build_join_case(true, false);
+        assert!(
+            find_fused_str_joins(&f_join_leak, &interns)
+                .join_calls
+                .is_empty(),
+            "CellStore of join_generic_copy result MUST fail closed"
+        );
+
+        // Negative 1B-b: intervening arbitrary `Call` MUST fail closed.
+        let f_join_call = build_join_case(false, true);
+        assert!(
+            find_fused_str_joins(&f_join_call, &interns)
+                .join_calls
+                .is_empty(),
+            "intervening Call between join_generic_copy and NativeStrFromVec MUST fail closed"
+        );
+
+        // Gate 3: MIR-inlined `s.is_ascii()` (`Cast(&str -> &[u8])` + `core::slice::ascii::is_ascii::runtime`)
+        // stays in `HostUtf16` when authenticated `is_core`, and fails closed when spoofed!
+        let core_ascii_item = ItemId {
+            definition: DefinitionId {
+                crate_id: core_crate,
+                local_hash: 77,
+            },
+            instantiation: 0,
+        };
+        let spoof_ascii_item = ItemId {
+            definition: DefinitionId {
+                crate_id: user_crate,
+                local_hash: 77,
+            },
+            instantiation: 0,
+        };
+        let build_ascii_fn = |local_hash: u64, callee_item: ItemId| {
+            let mut b = FuncBuilder::new(
+                ItemId {
+                    definition: DefinitionId {
+                        crate_id: user_crate,
+                        local_hash,
+                    },
+                    instantiation: 0,
+                },
+                Signature {
+                    arguments: vec![t_ref_str],
+                    result: t_bool,
+                    abi: AbiSignature::default(),
+                },
+            );
+            let p_s = b.param(t_ref_str, OriginId(0));
+            let bytes = b.op(
+                FuncBuilder::ENTRY,
+                OpKind::Cast {
+                    kind: CastKind::Transmute,
+                    v: p_s,
+                    from: t_ref_str,
+                    to: t_ref_u8_slice,
+                },
+                t_ref_u8_slice,
+                OriginId(0),
+            );
+            let res = b.op(
+                FuncBuilder::ENTRY,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: callee_item,
+                        link_name: sym_core_ascii,
+                    },
+                    args: vec![bytes],
+                    semantic: CallSemantic::Ordinary,
+                    track_caller: CallerLocation::None,
+                },
+                t_bool,
+                OriginId(0),
+            );
+            b.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(res)));
+            b.finish()
+        };
+        let f_ascii_ok = build_ascii_fn(3, core_ascii_item);
+        let f_ascii_spoof = build_ascii_fn(4, spoof_ascii_item);
+        let mut item_index = ItemIndex::new();
+        item_index.insert(
+            core_ascii_item,
+            crate::lower::js::host::ItemEntry {
+                name: "core$slice$ascii$is_ascii$runtime$h0123456789abcdef".to_owned(),
+                params: Some(1),
+                result: None,
+                arguments: Vec::new(),
+                caller_location: false,
+                caller_location_def: None,
+                is_core: true,
+                is_zst_closure_receiver: false,
+                standard: None,
+            },
+        );
+        item_index.insert(
+            spoof_ascii_item,
+            crate::lower::js::host::ItemEntry {
+                name: "core$slice$ascii$is_ascii$runtime$h0123456789abcdef".to_owned(),
+                params: Some(1),
+                result: None,
+                arguments: Vec::new(),
+                caller_location: false,
+                caller_location_def: None,
+                is_core: false,
+                is_zst_closure_receiver: false,
+                standard: None,
+            },
+        );
+        let shared = std::sync::Arc::new(interns);
+        let n_ok = JsName::new("exp_ascii_ok".to_owned());
+        let n_spoof = JsName::new("internal_ascii_spoof".to_owned());
+        let table = BTreeMap::from([
+            (
+                n_ok.clone(),
+                mk_test_str_link_item(
+                    "exp_ascii_ok",
+                    f_ascii_ok.item,
+                    f_ascii_ok.sig.clone(),
+                    &shared,
+                    true,
+                ),
+            ),
+            (
+                n_spoof.clone(),
+                mk_test_str_link_item(
+                    "internal_ascii_spoof",
+                    f_ascii_spoof.item,
+                    f_ascii_spoof.sig.clone(),
+                    &shared,
+                    false,
+                ),
+            ),
+        ]);
+        let funcs = BTreeMap::from([
+            (n_ok.clone(), Ok(&f_ascii_ok)),
+            (n_spoof.clone(), Ok(&f_ascii_spoof)),
+        ]);
+        let region = compute_host_str_region(HostStrRegionInput {
+            table: &table,
+            funcs: &funcs,
+            repr_bodies: &BTreeMap::new(),
+            item_index: &item_index,
+            drop_glue: &DropGlueIndex::new(),
+            native_string_enabled: true,
+            native_vec_enabled: true,
+            string_capacity_observed: false,
+        });
+        assert!(
+            matches!(&region, HostStrRegion::Partitioned(a)
+                if a.host_items.contains(&n_ok) && !a.host_items.contains(&n_spoof)),
+            "authenticated core is_ascii::runtime must stay HostUtf16 while spoofed user item must require Bytes, got {region:?}"
+        );
+        // Standalone spoofed export must fail closed to `Disabled`.
+        let n_spoof_exp = JsName::new("exp_ascii_spoof".to_owned());
+        let spoof_table = BTreeMap::from([(
+            n_spoof_exp.clone(),
+            mk_test_str_link_item(
+                "exp_ascii_spoof",
+                f_ascii_spoof.item,
+                f_ascii_spoof.sig.clone(),
+                &shared,
+                true,
+            ),
+        )]);
+        let spoof_funcs = BTreeMap::from([(n_spoof_exp, Ok(&f_ascii_spoof))]);
+        let spoof_region = compute_host_str_region(HostStrRegionInput {
+            table: &spoof_table,
+            funcs: &spoof_funcs,
+            repr_bodies: &BTreeMap::new(),
+            item_index: &item_index,
+            drop_glue: &DropGlueIndex::new(),
+            native_string_enabled: true,
+            native_vec_enabled: true,
+            string_capacity_observed: false,
+        });
+        assert!(
+            matches!(spoof_region, HostStrRegion::Disabled),
+            "spoofed user is_ascii::runtime export MUST fail closed to Disabled, got {spoof_region:?}"
         );
     }
 }

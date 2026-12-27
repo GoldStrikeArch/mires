@@ -652,9 +652,17 @@ impl SiteCollector<'_> {
         let is_origin_sensitive_align_to = origins_omitted
             && (effective_standard == Some(crate::jir::semantic::StandardOperation::SliceAlignTo)
                 || has_origin_sensitive_slice_align_cast(callee_func, callee_interns));
+        let is_protected_core_is_ascii = !callee_func.sig.abi.caller_location
+            && self
+                .config
+                .items
+                .get(&callee_func.item)
+                .is_some_and(|e| e.is_core)
+            && crate::lower::js::call::str_ops::is_core_slice_is_ascii_link_name(callee.as_str());
         is_protected_drop_glue
             || is_pre_repr_map_callee
             || is_origin_sensitive_align_to
+            || is_protected_core_is_ascii
             || self.is_static_protected_standard_callee(
                 callee_func,
                 callee_interns,

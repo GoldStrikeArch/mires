@@ -13,16 +13,18 @@ use super::eligibility::{
 use super::{
     is_speed_tiny_exempt, InlineDecline, Site, BUDGET_FLOOR, MIN_SITE_CHARGE,
     PROGRAM_BUDGET_DENOMINATOR, SIZE_CALLER_CAP, SPEED_BUDGET_FLOOR, SPEED_CALLER_CAP,
-    SPEED_EARLY_EXIT_MULTI_LOOP_MAX_BYTES, SPEED_FAST_EXIT_CLOSURE_HELPER_FOOTPRINT,
+    SPEED_EARLY_EXIT_MULTI_LOOP_MAX_BYTES, SPEED_EARLY_EXIT_SINGLE_LOOP_CALLER_CAP,
+    SPEED_EARLY_EXIT_SINGLE_LOOP_MAX_BYTES, SPEED_FAST_EXIT_CLOSURE_HELPER_FOOTPRINT,
     SPEED_FLAT_MUTATOR_FOOTPRINT, SPEED_HOT_LOOP_CALLER_CAP, SPEED_HOT_LOOP_CLOSURE_CALLER_CAP,
     SPEED_HOT_LOOP_CLOSURE_FOOTPRINT, SPEED_IN_LOOP_TINY_REF_LEAF_FOOTPRINT,
-    SPEED_LOOP_ACYCLIC_HELPER_FOOTPRINT, SPEED_LOOP_CALLEE_FOOTPRINT,
-    SPEED_MULTI_RET_LOOP_FOOTPRINT, SPEED_MULTI_RET_WRAPPER_FOOTPRINT, SPEED_RECURSIVE_CALLEE_CAP,
-    SPEED_RECURSIVE_CALLER_CAP, SPEED_RECURSIVE_COMPACT_LOOP_LEAF_FOOTPRINT,
-    SPEED_RECURSIVE_HINT_CALLEE_CAP, SPEED_RECURSIVE_LOOP_CALLER_CAP,
-    SPEED_REPR_SOLE_CALLEE_FOOTPRINT, SPEED_REPR_SOLE_CALLER_CAP,
+    SPEED_LOOP_ACYCLIC_HELPER_FOOTPRINT, SPEED_LOOP_AGG_CTOR_MAX_BYTES,
+    SPEED_LOOP_CALLEE_FOOTPRINT, SPEED_MULTI_RET_LOOP_FOOTPRINT, SPEED_MULTI_RET_WRAPPER_FOOTPRINT,
+    SPEED_RECURSIVE_CALLEE_CAP, SPEED_RECURSIVE_CALLER_CAP,
+    SPEED_RECURSIVE_COMPACT_LOOP_LEAF_FOOTPRINT, SPEED_RECURSIVE_HINT_CALLEE_CAP,
+    SPEED_RECURSIVE_LOOP_CALLER_CAP, SPEED_REPR_SOLE_CALLEE_FOOTPRINT, SPEED_REPR_SOLE_CALLER_CAP,
     SPEED_SINGLE_LOOP_CLOSURE_CALLER_CAP, SPEED_SINGLE_LOOP_CLOSURE_HELPER_FOOTPRINT,
-    SPEED_SMALL_SOLE_CALLER_CAP, SPEED_SOLE_CLOSURE_HELPER_FOOTPRINT, SPEED_SOLE_ITER_CALLER_CAP,
+    SPEED_SMALL_SOLE_CALLER_CAP, SPEED_SOLE_CLOSURE_HELPER_FOOTPRINT,
+    SPEED_SOLE_CLOSURE_RECURSIVE_CALLER_CAP, SPEED_SOLE_ITER_CALLER_CAP,
     SPEED_SOLE_ITER_MULTI_LOOP_MAX_BYTES, SPEED_SOLE_ITER_MULTI_LOOP_MAX_LOOPS,
     SPEED_SOLE_ITER_MULTI_LOOP_MAX_OPS, SPEED_SOLE_WRAPPER_CALLER_CAP,
     SPEED_TINY_REF_LEAF_CALLER_CAP,
@@ -201,7 +203,7 @@ pub(super) fn is_cold_fallback_site(caller: &Func, block: crate::jir::repr::RBlo
     false
 }
 
-/// Whether `callee` is a small non-recursive 2-loop callee (`<= 512 B`) with a loop-free,
+/// Whether `callee` is a small non-recursive 2-loop callee (`<= 896 B`) with a loop-free,
 /// call-free early-exit path from `ENTRY` to `Return`, eligible at conditional loop sites under
 /// `ReleaseSpeed`.
 pub(super) fn is_small_early_exit_multi_loop(callee: &Func, callee_bytes: u64) -> bool {
@@ -215,7 +217,7 @@ pub(super) fn is_small_early_exit_multi_loop(callee: &Func, callee_bytes: u64) -
 }
 
 /// Whether `callee` at a conditional loop site should lose hot-loop exemptions as a multi-loop
-/// cold branch (allows compact `<= 512 B` entry-early-exit 2-loop callees).
+/// cold branch (allows compact `<= 896 B` entry-early-exit 2-loop callees).
 pub(super) fn is_blocked_conditional_multi_loop(
     callee: &Func,
     callee_bytes: u64,
@@ -226,10 +228,10 @@ pub(super) fn is_blocked_conditional_multi_loop(
         && !is_small_early_exit_multi_loop(callee, callee_bytes)
 }
 
-/// Whether `callee` is a sole-caller or tiny-fanout (`<= 2` callers) non-recursive multi-loop
-/// iterator-style callee (`2..=3` loops, `<= 2048 B`, `<= 320` ops, taking `&mut Struct` state)
-/// whose caller + callee stays within [`SPEED_SOLE_ITER_CALLER_CAP`], unlocking PEA scalarization
-/// of the mutable iterator state under `ReleaseSpeed`.
+/// Whether `callee` is a sole-caller or tiny-fanout (`<= 2` callers) non-recursive iterator-style
+/// callee (`1..=3` loops, `<= 2048 B`, `<= 320` ops, taking `&mut Struct` or by-value indirect
+/// `Struct` iterator state) whose caller + callee stays within [`SPEED_SOLE_ITER_CALLER_CAP`],
+/// unlocking PEA scalarization of the iterator state under `ReleaseSpeed`.
 pub(super) fn is_speed_sole_multi_loop_iter_callee(
     flags: SiteFlags,
     callee: &Func,
@@ -247,9 +249,59 @@ pub(super) fn is_speed_sole_multi_loop_iter_callee(
         return false;
     }
     let (loops, depth) = callee_loop_shape(callee);
-    (2..=SPEED_SOLE_ITER_MULTI_LOOP_MAX_LOOPS).contains(&loops)
+    (1..=SPEED_SOLE_ITER_MULTI_LOOP_MAX_LOOPS).contains(&loops)
         && depth <= SPEED_SOLE_ITER_MULTI_LOOP_MAX_LOOPS
         && callee_total_ops(callee) <= SPEED_SOLE_ITER_MULTI_LOOP_MAX_OPS
+}
+
+/// Whether `callee` is a compact, loop-free, low-fanout aggregate constructor (`<= 768 B`) whose
+/// returned PEA-eligible aggregate is consumed by a loop in a non-recursive caller (`<= 16 KiB`),
+/// unlocking PEA, dead-field DCE, and GVN across the constructor boundary under `ReleaseSpeed`.
+pub(super) fn is_speed_loop_consumed_agg_ctor(
+    flags: SiteFlags,
+    callee: &Func,
+    callee_bytes: u64,
+    caller_bytes: u64,
+) -> bool {
+    !flags.has(SiteFlags::CALLER_RECURSIVE)
+        && !flags.has(SiteFlags::COLD_DIVERGING)
+        && !flags.has(SiteFlags::COLD_FALLBACK_SITE)
+        && flags.has(SiteFlags::LOOP_CONSUMED_AGG_CTOR)
+        && !callee_has_loop(callee)
+        && callee_bytes <= SPEED_LOOP_AGG_CTOR_MAX_BYTES
+        && caller_bytes <= SPEED_CALLER_CAP
+}
+
+/// Whether `callee` is a compact single-loop inline leaf (`<= 512 B`, `1` natural loop) with a
+/// loop-free, call-free entry early-exit path called from a compact non-recursive caller
+/// (`<= 2_048 B`) outside a cold fallback or diverging block under `ReleaseSpeed`.
+pub(super) fn is_speed_early_exit_single_loop_leaf(
+    flags: SiteFlags,
+    callee: &Func,
+    callee_bytes: u64,
+    caller_bytes: u64,
+) -> bool {
+    !flags.has(SiteFlags::CALLER_RECURSIVE)
+        && !flags.has(SiteFlags::COLD_DIVERGING)
+        && !flags.has(SiteFlags::COLD_FALLBACK_SITE)
+        && callee_bytes <= SPEED_EARLY_EXIT_SINGLE_LOOP_MAX_BYTES
+        && caller_bytes <= SPEED_EARLY_EXIT_SINGLE_LOOP_CALLER_CAP
+        && callee_is_inline_leaf(callee)
+        && callee_loop_shape(callee).0 == 1
+        && callee_has_entry_early_exit(callee)
+}
+
+/// Recursive-caller size ceiling for a fast-exit closure-taking helper under `ReleaseSpeed`:
+/// sole-caller wrappers eliminate their standalone declaration (~zero net program growth) and
+/// receive [`SPEED_SOLE_CLOSURE_RECURSIVE_CALLER_CAP`], while shared helpers stay bounded by
+/// [`SPEED_RECURSIVE_LOOP_CALLER_CAP`].
+#[inline]
+pub(super) const fn speed_fast_exit_closure_recursive_cap(is_sole: bool) -> u64 {
+    if is_sole {
+        SPEED_SOLE_CLOSURE_RECURSIVE_CALLER_CAP
+    } else {
+        SPEED_RECURSIVE_LOOP_CALLER_CAP
+    }
 }
 
 /// Site-aware heavy multi-loop check: rejects heavy multi-loop bodies at loop sites except for
@@ -284,14 +336,14 @@ pub(super) fn is_speed_fast_exit_closure_helper(
     let caller_recursive = flags.has(SiteFlags::CALLER_RECURSIVE);
     if flags.has(SiteFlags::IS_SOLE) {
         let cap = if caller_recursive {
-            SPEED_RECURSIVE_LOOP_CALLER_CAP
+            speed_fast_exit_closure_recursive_cap(true)
         } else {
             SPEED_CALLER_CAP
         };
         callee_bytes <= SPEED_SOLE_CLOSURE_HELPER_FOOTPRINT && caller_bytes <= cap
     } else {
         let cap = if caller_recursive {
-            SPEED_RECURSIVE_LOOP_CALLER_CAP
+            speed_fast_exit_closure_recursive_cap(false)
         } else {
             SPEED_NON_LOOP_GROWTH_CAP
         };
@@ -403,6 +455,7 @@ impl SiteFlags {
     pub(super) const CALLEE_HAS_REF_PARAM: u32 = 1 << 14;
     pub(super) const CALLEE_MUT_STRUCT_PARAM: u32 = 1 << 15;
     pub(super) const TINY_FANOUT: u32 = 1 << 16;
+    pub(super) const LOOP_CONSUMED_AGG_CTOR: u32 = 1 << 17;
 
     #[inline]
     pub(super) const fn has(self, flag: u32) -> bool {
@@ -528,6 +581,10 @@ impl CostModel {
         let callee_is_leaf = callee_is_inline_leaf(q.callee_func);
         let sole_multi_loop_iter =
             is_speed_sole_multi_loop_iter_callee(f, q.callee_func, q.callee_bytes, q.caller_bytes);
+        let loop_consumed_agg_ctor =
+            is_speed_loop_consumed_agg_ctor(f, q.callee_func, q.callee_bytes, q.caller_bytes);
+        let early_exit_single_loop_leaf =
+            is_speed_early_exit_single_loop_leaf(f, q.callee_func, q.callee_bytes, q.caller_bytes);
         let fast_exit_closure_helper =
             is_speed_fast_exit_closure_helper(f, q.callee_func, q.callee_bytes, q.caller_bytes);
         let cold_branch_multi_loop = in_loop
@@ -568,7 +625,7 @@ impl CostModel {
                         || f.has(SiteFlags::HAS_TRACK_CALLER))
                         && q.callee_bytes <= 384)));
         let rec_caller_cap = if fast_exit_closure_helper {
-            SPEED_RECURSIVE_LOOP_CALLER_CAP
+            speed_fast_exit_closure_recursive_cap(is_sole)
         } else {
             speed_recursive_caller_cap(in_loop, q.callee_func, q.callee_bytes)
         };
@@ -606,6 +663,8 @@ impl CostModel {
             || hot_loop_closure_helper
             || single_loop_closure_helper
             || fast_exit_closure_helper
+            || loop_consumed_agg_ctor
+            || early_exit_single_loop_leaf
             || repr_sole_exempt
             || flat_mutator_exempt;
         SpeedExemptFacts::default()
@@ -713,6 +772,20 @@ impl CostModel {
                 input.callee_bytes,
                 input.bytes,
             );
+        let loop_consumed_agg_ctor = speed
+            && is_speed_loop_consumed_agg_ctor(
+                f,
+                input.callee_func,
+                input.callee_bytes,
+                input.bytes,
+            );
+        let early_exit_single_loop_leaf = speed
+            && is_speed_early_exit_single_loop_leaf(
+                f,
+                input.callee_func,
+                input.callee_bytes,
+                input.bytes,
+            );
         let fast_exit_closure_helper = speed
             && is_speed_fast_exit_closure_helper(
                 f,
@@ -726,7 +799,7 @@ impl CostModel {
                 || callee_is_tiny_for_recursive_caller(input.callee_func)
                 || (is_sole && callee_is_tiny_sole_mutual_helper(input.callee_func)));
         let rec_caller_cap = if fast_exit_closure_helper {
-            SPEED_RECURSIVE_LOOP_CALLER_CAP
+            speed_fast_exit_closure_recursive_cap(is_sole)
         } else {
             speed_recursive_caller_cap(in_loop, input.callee_func, input.callee_bytes)
         };
@@ -885,9 +958,12 @@ impl CostModel {
         let effective_callee_bytes = self.effective_callee_bytes(
             input,
             facts,
-            flat_mutator_exempt,
+            flat_mutator_exempt || early_exit_single_loop_leaf,
             hot_loop_closure,
-            hot_loop_closure_helper || single_loop_closure_helper || fast_exit_closure_helper,
+            hot_loop_closure_helper
+                || single_loop_closure_helper
+                || fast_exit_closure_helper
+                || loop_consumed_agg_ctor,
         );
 
         let small_sole_exempt = speed
@@ -921,6 +997,7 @@ impl CostModel {
             && !compact_inline_always
             && !sole_wrapper_collapse
             && !sole_multi_loop_iter
+            && !loop_consumed_agg_ctor
             && !(fast_exit_closure_helper && is_sole)
             && delta > SPEED_NON_LOOP_TINY_DELTA
             && input.after > SPEED_NON_LOOP_GROWTH_CAP;
@@ -944,6 +1021,8 @@ impl CostModel {
                     .max(input.bytes.saturating_add(effective_callee_bytes))
             } else if sole_multi_loop_iter {
                 input.limit.max(SPEED_SOLE_ITER_CALLER_CAP)
+            } else if loop_consumed_agg_ctor {
+                input.limit.max(SPEED_CALLER_CAP).max(shrink_cap)
             } else if tiny_ref_loop_leaf {
                 input
                     .limit
@@ -1792,6 +1871,7 @@ mod tests {
 
     #[test]
     fn speed_sole_multi_loop_iter_rule() {
+        let one_loop = func_with_natural_loops(1);
         let three_loop = func_with_natural_loops(3);
         let four_loop = func_with_natural_loops(4);
         assert!(callee_is_heavy_multi_loop(&three_loop, 1_594));
@@ -1811,8 +1891,17 @@ mod tests {
             .with_if(SiteFlags::CALLEE_MUT_STRUCT_PARAM, true)
             .with_if(SiteFlags::TINY_FANOUT, true);
         assert!(is_speed_sole_multi_loop_iter_callee(
+            iter_flags, &one_loop, 1_594, 1_821
+        ));
+        assert!(is_speed_sole_multi_loop_iter_callee(
             iter_flags,
             &three_loop,
+            1_594,
+            1_821
+        ));
+        assert!(!is_speed_sole_multi_loop_iter_callee(
+            iter_flags,
+            &dummy_leaf_func(),
             1_594,
             1_821
         ));
@@ -1963,26 +2052,39 @@ mod tests {
         let early_exit_2loop = eb.finish();
 
         assert!(is_small_early_exit_multi_loop(&early_exit_2loop, 411));
+        assert!(is_small_early_exit_multi_loop(&early_exit_2loop, 658));
+        assert!(is_small_early_exit_multi_loop(&early_exit_2loop, 896));
         assert!(!is_blocked_conditional_multi_loop(
             &early_exit_2loop,
-            411,
+            658,
             true
         ));
         assert!(is_speed_hot_loop_callee(
             &early_exit_2loop,
-            411,
+            658,
             false,
             true
         ));
-        assert!(!is_small_early_exit_multi_loop(&early_exit_2loop, 560));
+        let speed_cost = CostModel::new(CostPolicy::SpeedFirst, 10_000);
+        let facts_658 = speed_cost.speed_exempt_facts(&SpeedExemptQuery {
+            callee_func: &early_exit_2loop,
+            callee_bytes: 658,
+            caller_bytes: 2_000,
+            flags: SiteFlags::default()
+                .with_if(SiteFlags::IN_LOOP, true)
+                .with_if(SiteFlags::CONDITIONAL_IN_LOOP, true),
+        });
+        assert!(facts_658.has(SpeedExemptFacts::SPEED_BUDGET_FREE));
+
+        assert!(!is_small_early_exit_multi_loop(&early_exit_2loop, 920));
         assert!(is_blocked_conditional_multi_loop(
             &early_exit_2loop,
-            560,
+            920,
             true
         ));
         assert!(!is_speed_hot_loop_callee(
             &early_exit_2loop,
-            560,
+            920,
             false,
             true
         ));
@@ -2063,7 +2165,9 @@ mod tests {
                 );
             }
             b.terminate(fast_bb, RTerm::Return(Some(fast_res)));
-            for _ in 0..2 {
+            // Populate > SPEED_RECURSIVE_TINY_OPS (25) ops on the slow branch so the fixture
+            // represents a real non-tiny closure helper and exercises `rec_caller_cap`.
+            for _ in 0..26 {
                 let _ = b.op(
                     slow_bb,
                     OpKind::Call {
@@ -2104,8 +2208,8 @@ mod tests {
         assert!(is_speed_fast_exit_closure_helper(
             rec_sole_closure_flags,
             &one_call_fast,
-            1_800,
-            3_500
+            2_338,
+            8_170
         ));
         assert!(spent_speed
             .evaluate_site(&SiteCostInput {
@@ -2113,14 +2217,39 @@ mod tests {
                 site: &site,
                 criterion: Criterion::InlineHint,
                 flags: rec_sole_closure_flags,
-                limit: spent_speed.caller_limit(3_500),
-                bytes: 3_500,
-                after: 5_300,
-                callee_bytes: 1_800,
-                removed: 1_800,
+                limit: spent_speed.caller_limit(8_170),
+                bytes: 8_170,
+                after: 10_508,
+                callee_bytes: 2_338,
+                removed: 2_338,
                 callee_func: &one_call_fast,
             })
             .is_ok());
+
+        // Fail closed: sole closure helper > 2_560 B or recursive caller > 12_288 B rejects.
+        assert!(!is_speed_fast_exit_closure_helper(
+            rec_sole_closure_flags,
+            &one_call_fast,
+            SPEED_SOLE_CLOSURE_HELPER_FOOTPRINT + 1,
+            8_170
+        ));
+        assert_eq!(
+            spent_speed
+                .evaluate_site(&SiteCostInput {
+                    caller: &caller_name,
+                    site: &site,
+                    criterion: Criterion::InlineHint,
+                    flags: rec_sole_closure_flags,
+                    limit: spent_speed.caller_limit(10_500),
+                    bytes: 10_500,
+                    after: SPEED_SOLE_CLOSURE_RECURSIVE_CALLER_CAP + 1,
+                    callee_bytes: 2_338,
+                    removed: 2_338,
+                    callee_func: &one_call_fast,
+                })
+                .err(),
+            Some(InlineDecline::CostRejected)
+        );
 
         let shared_closure_flags = SiteFlags::default()
             .with_if(SiteFlags::CALLER_RECURSIVE, true)
@@ -2130,6 +2259,12 @@ mod tests {
             &zero_call_fast,
             900,
             3_200
+        ));
+        assert!(!is_speed_fast_exit_closure_helper(
+            shared_closure_flags,
+            &zero_call_fast,
+            900,
+            SPEED_RECURSIVE_LOOP_CALLER_CAP + 1
         ));
         assert!(spent_speed
             .evaluate_site(&SiteCostInput {
@@ -2145,6 +2280,59 @@ mod tests {
                 callee_func: &zero_call_fast,
             })
             .is_ok());
+
+        // Prologue block jumping to a branching detached-state fast-exit closure call qualifies;
+        // a straight-line non-branching wrapper still fails closed.
+        let mut prologue_b = FuncBuilder::new(
+            ItemId {
+                definition: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 999,
+                },
+                instantiation: 0,
+            },
+            mk_sig(),
+        );
+        let pp0 = prologue_b.param(ty, OriginId(0));
+        let pp1 = prologue_b.param(ty, OriginId(0));
+        let check_bb = prologue_b.block();
+        let fast_bb = prologue_b.block();
+        let slow_bb = prologue_b.block();
+        prologue_b.terminate(FuncBuilder::ENTRY, RTerm::Goto(BlockTarget::bare(check_bb)));
+        prologue_b.terminate(
+            check_bb,
+            RTerm::Switch {
+                scrut: pp0,
+                scrut_ty: ty,
+                cases: vec![SwitchCase::bare(0, fast_bb)],
+                default: BlockTarget::bare(slow_bb),
+            },
+        );
+        let fcall = prologue_b.op(
+            fast_bb,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: ItemId {
+                        definition: DefinitionId {
+                            crate_id: 1,
+                            local_hash: 777,
+                        },
+                        instantiation: 0,
+                    },
+                    link_name: crate::jir::interns::StrId(0),
+                },
+                args: vec![pp1],
+                track_caller: crate::jir::origin::CallerLocation::None,
+                semantic: CallSemantic::Ordinary,
+            },
+            ty,
+            OriginId(0),
+        );
+        prologue_b.terminate(fast_bb, RTerm::Return(Some(fcall)));
+        prologue_b.terminate(slow_bb, RTerm::Return(Some(pp0)));
+        let prologue_helper = prologue_b.finish();
+        assert!(callee_has_fast_exit_closure_path(&prologue_helper));
+        assert!(!callee_has_fast_exit_closure_path(&dummy_leaf_func()));
 
         assert!(!is_speed_fast_exit_closure_helper(
             rec_sole_closure_flags,
@@ -2170,5 +2358,207 @@ mod tests {
             900,
             2_000
         ));
+    }
+
+    #[test]
+    fn speed_loop_consumed_agg_ctor_and_early_exit_single_loop_leaf_rules() {
+        use crate::jir::repr::{BlockTarget, SwitchCase};
+
+        let mut spent_speed = CostModel::new(CostPolicy::SpeedFirst, 10_000);
+        spent_speed.growth = spent_speed.budget as i64 + 1_000;
+        let caller_name = JsName::new("blocker_of".to_owned());
+        let site = Site {
+            block: RBlockId(0),
+            op: 0,
+            callee: JsName::new("overlaps".to_owned()),
+            has_track_caller: false,
+            host_boundary: false,
+        };
+        let acyclic_ctor = dummy_leaf_func();
+        let looping_ctor = func_with_natural_loops(1);
+
+        // 1. Loop-consumed aggregate constructor (437 B, non-loop, 2 callers) bypasses
+        //    `SPEED_NON_LOOP_GROWTH_CAP` (4_608 B) up to `SPEED_CALLER_CAP` as `GrowthOnly`.
+        let ctor_flags = SiteFlags::default().with_if(SiteFlags::LOOP_CONSUMED_AGG_CTOR, true);
+        let ctor_site = SiteCostInput {
+            caller: &caller_name,
+            site: &site,
+            criterion: Criterion::InlineHint,
+            flags: ctor_flags,
+            limit: spent_speed.caller_limit(5_200),
+            bytes: 5_200,
+            after: 5_680,
+            callee_bytes: 437,
+            removed: 0,
+            callee_func: &acyclic_ctor,
+        };
+        let ticket = spent_speed.evaluate_site(&ctor_site).expect(
+            "loop-consumed aggregate constructor must inline past SPEED_NON_LOOP_GROWTH_CAP",
+        );
+        assert!(matches!(ticket.kind, ChargeKind::GrowthOnly(_)));
+
+        // Fail closed: missing flag, looping callee, > 768 B, recursive caller, cold fallback, or > SPEED_CALLER_CAP.
+        assert_eq!(
+            spent_speed
+                .evaluate_site(&SiteCostInput {
+                    flags: SiteFlags::default(),
+                    ..ctor_site
+                })
+                .err(),
+            Some(InlineDecline::CostRejected)
+        );
+        assert_eq!(
+            spent_speed
+                .evaluate_site(&SiteCostInput {
+                    callee_func: &looping_ctor,
+                    ..ctor_site
+                })
+                .err(),
+            Some(InlineDecline::CostRejected)
+        );
+        assert_eq!(
+            spent_speed
+                .evaluate_site(&SiteCostInput {
+                    callee_bytes: SPEED_LOOP_AGG_CTOR_MAX_BYTES + 1,
+                    after: 5_200 + SPEED_LOOP_AGG_CTOR_MAX_BYTES + 1,
+                    ..ctor_site
+                })
+                .err(),
+            Some(InlineDecline::CostRejected)
+        );
+        assert_eq!(
+            spent_speed
+                .evaluate_site(&SiteCostInput {
+                    flags: ctor_flags.with_if(SiteFlags::CALLER_RECURSIVE, true),
+                    ..ctor_site
+                })
+                .err(),
+            Some(InlineDecline::CostRejected)
+        );
+        assert_eq!(
+            spent_speed
+                .evaluate_site(&SiteCostInput {
+                    flags: ctor_flags.with_if(SiteFlags::COLD_FALLBACK_SITE, true),
+                    ..ctor_site
+                })
+                .err(),
+            Some(InlineDecline::CostRejected)
+        );
+        assert_eq!(
+            spent_speed
+                .evaluate_site(&SiteCostInput {
+                    bytes: SPEED_CALLER_CAP,
+                    after: SPEED_CALLER_CAP + 437,
+                    ..ctor_site
+                })
+                .err(),
+            Some(InlineDecline::CostRejected)
+        );
+
+        // 2. Compact single-loop inline leaf with call-free entry early exit (e.g. `utf16_offset`)
+        //    inlines into compact non-recursive callers (<= 2_048 B) even when budget is spent.
+        let ty = TypeId(1);
+        let sig = Signature {
+            abi: AbiSignature {
+                parameters: 2,
+                spread: None,
+                caller_location: false,
+                inline: InlineHint::None,
+            },
+            arguments: vec![ty, ty],
+            result: ty,
+        };
+        let mut ub = FuncBuilder::new(
+            ItemId {
+                definition: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 998,
+                },
+                instantiation: 0,
+            },
+            sig,
+        );
+        let p0 = ub.param(ty, OriginId(0));
+        let p1 = ub.param(ty, OriginId(0));
+        let fast_ret = ub.block();
+        let hdr = ub.block();
+        let body = ub.block();
+        let slow_ret = ub.block();
+        ub.terminate(
+            FuncBuilder::ENTRY,
+            RTerm::Switch {
+                scrut: p0,
+                scrut_ty: ty,
+                cases: vec![SwitchCase::bare(0, fast_ret)],
+                default: BlockTarget::bare(hdr),
+            },
+        );
+        ub.terminate(fast_ret, RTerm::Return(Some(p1)));
+        ub.terminate(
+            hdr,
+            RTerm::Switch {
+                scrut: p0,
+                scrut_ty: ty,
+                cases: vec![SwitchCase::bare(1, slow_ret)],
+                default: BlockTarget::bare(body),
+            },
+        );
+        ub.terminate(body, RTerm::Goto(BlockTarget::bare(hdr)));
+        ub.terminate(slow_ret, RTerm::Return(Some(p1)));
+        let early_exit_1loop = ub.finish();
+
+        let leaf_site = SiteCostInput {
+            caller: &caller_name,
+            site: &site,
+            criterion: Criterion::InlineHint,
+            flags: SiteFlags::default(),
+            limit: spent_speed.caller_limit(600),
+            bytes: 600,
+            after: 1_050,
+            callee_bytes: 420,
+            removed: 0,
+            callee_func: &early_exit_1loop,
+        };
+        assert!(spent_speed.evaluate_site(&leaf_site).is_ok());
+
+        // Fail closed: no entry early exit, > 512 B, caller > 2_048 B, recursive caller, or 2 loops.
+        assert_eq!(
+            spent_speed
+                .evaluate_site(&SiteCostInput {
+                    callee_func: &looping_ctor,
+                    ..leaf_site
+                })
+                .err(),
+            Some(InlineDecline::CostRejected)
+        );
+        assert_eq!(
+            spent_speed
+                .evaluate_site(&SiteCostInput {
+                    callee_bytes: SPEED_EARLY_EXIT_SINGLE_LOOP_MAX_BYTES + 1,
+                    after: 600 + SPEED_EARLY_EXIT_SINGLE_LOOP_MAX_BYTES + 1,
+                    ..leaf_site
+                })
+                .err(),
+            Some(InlineDecline::CostRejected)
+        );
+        assert_eq!(
+            spent_speed
+                .evaluate_site(&SiteCostInput {
+                    bytes: SPEED_EARLY_EXIT_SINGLE_LOOP_CALLER_CAP + 1,
+                    after: SPEED_EARLY_EXIT_SINGLE_LOOP_CALLER_CAP + 421,
+                    ..leaf_site
+                })
+                .err(),
+            Some(InlineDecline::CostRejected)
+        );
+        assert_eq!(
+            spent_speed
+                .evaluate_site(&SiteCostInput {
+                    flags: SiteFlags::default().with_if(SiteFlags::CALLER_RECURSIVE, true),
+                    ..leaf_site
+                })
+                .err(),
+            Some(InlineDecline::CostRejected)
+        );
     }
 }

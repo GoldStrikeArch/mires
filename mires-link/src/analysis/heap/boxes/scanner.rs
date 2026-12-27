@@ -2,7 +2,9 @@
 
 use std::collections::{BTreeSet, HashMap};
 
-use mires_jir_ssa::repr::{Func, Op, OpKind, Proj, RBlock, RCallee, Root, ValueId};
+use mires_jir_ssa::repr::{
+    Func, NativeMapAction, NativeMapKey, Op, OpKind, Proj, RBlock, RCallee, Root, ValueId,
+};
 use mires_object::jir::interns::{Interns, StrId};
 use mires_object::jir::semantic::{
     BinaryOp, CallSemantic, CastKind, ConstTree, GlobalReference, StandardOperation,
@@ -167,7 +169,12 @@ impl<'a> BoxFuncScanner<'a> {
     }
 
     fn mark(&mut self, ty: TypeId) {
-        self.acc.boxed.record(self.env.table, self.env.pod_flat, ty);
+        self.acc.boxed.record(
+            self.env.table,
+            self.env.pod_flat,
+            ty,
+            &mut self.acc.adt_inline_embeds,
+        );
         mark_if_non_plain_struct(self.env.table, ty, &mut self.acc.needs_weakmap_box);
     }
 
@@ -190,7 +197,12 @@ impl<'a> BoxFuncScanner<'a> {
             if !tail_map.is_empty() {
                 for v in &self.env.func.values {
                     if let Some(&pt) = tail_map.get(&v.ty) {
-                        self.acc.tail_adts.record(table, pod_flat, pt);
+                        self.acc.tail_adts.record(
+                            table,
+                            pod_flat,
+                            pt,
+                            &mut self.acc.adt_inline_embeds,
+                        );
                         mark_weakmap_adt(table, pt, &mut self.acc.needs_weakmap_box);
                     }
                 }
@@ -199,7 +211,12 @@ impl<'a> BoxFuncScanner<'a> {
             for v in &self.env.func.values {
                 if let Some(pt) = value::pointee_of(table, v.ty) {
                     if table.unsized_tail(pt).is_some() {
-                        self.acc.tail_adts.record(table, pod_flat, pt);
+                        self.acc.tail_adts.record(
+                            table,
+                            pod_flat,
+                            pt,
+                            &mut self.acc.adt_inline_embeds,
+                        );
                         mark_weakmap_adt(table, pt, &mut self.acc.needs_weakmap_box);
                     }
                 }
@@ -522,6 +539,10 @@ impl<'a> BoxFuncScanner<'a> {
     /// uses stay strictly within pointer-identity equality (`BinaryOp::Eq`/`Ne` on `*const T`) or
     /// `HashMap<*const T, _>` / `HashSet<*const T>` key arguments (including `&*const T` via a
     /// non-escaping local cell for `HashSet::remove(&ptr)` / `HashMap::get(&ptr)`).
+    #[expect(
+        clippy::too_many_lines,
+        reason = "exhaustive identity-only use-def walk over SSA ops, local spill cells, RawParts calls, and OpKind::NativeMap direct keys"
+    )]
     fn classify_identity_only_from_ref(
         &mut self,
         start: ValueId,
@@ -721,7 +742,10 @@ impl<'a> BoxFuncScanner<'a> {
                         }
                         OpKind::Call {
                             callee: RCallee::Direct { .. },
-                            semantic: CallSemantic::Ordinary | CallSemantic::Standard(_),
+                            semantic:
+                                CallSemantic::Ordinary
+                                | CallSemantic::Standard(_)
+                                | CallSemantic::RawParts,
                             args,
                             ..
                         } if args.len() >= 2
@@ -730,6 +754,40 @@ impl<'a> BoxFuncScanner<'a> {
                             && !args[2..].contains(&cur)
                             && func.ty(args[0]).is_some_and(is_map_or_set_receiver_for_key) =>
                         {
+                            saw_map_key = true;
+                        }
+                        OpKind::NativeMap(nm) if !is_ref => {
+                            let (map, key, extra_val) = match &nm.action {
+                                NativeMapAction::Has { map, key }
+                                | NativeMapAction::Probe { map, key }
+                                | NativeMapAction::SetInsert { map, key }
+                                | NativeMapAction::Remove { map, key } => (*map, key, None),
+                                NativeMapAction::Insert { map, key, val } => {
+                                    (*map, key, Some(*val))
+                                }
+                                NativeMapAction::New
+                                | NativeMapAction::WithCapacity { .. }
+                                | NativeMapAction::Len { .. }
+                                | NativeMapAction::IsEmpty { .. }
+                                | NativeMapAction::SlotIsHit { .. }
+                                | NativeMapAction::SlotReadVal { .. }
+                                | NativeMapAction::SlotReadRef { .. }
+                                | NativeMapAction::SlotWriteVal { .. }
+                                | NativeMapAction::Tier1Field { .. }
+                                | NativeMapAction::Clear { .. }
+                                | NativeMapAction::Reserve { .. } => {
+                                    return IdentityFromRefKind::None;
+                                }
+                            };
+                            if map == cur
+                                || extra_val == Some(cur)
+                                || !matches!(
+                                    key,
+                                    NativeMapKey::Direct { val, is_bool: false } if *val == cur
+                                )
+                            {
+                                return IdentityFromRefKind::None;
+                            }
                             saw_map_key = true;
                         }
                         OpKind::Const(_)
@@ -1117,9 +1175,12 @@ impl<'a> BoxFuncScanner<'a> {
                 .result
                 .is_some_and(|r| self.direct_copy_casts.contains(&r))
             {
-                self.acc
-                    .copy_one_boxed
-                    .record(table, self.env.pod_flat, from_pt);
+                self.acc.copy_one_boxed.record(
+                    table,
+                    self.env.pod_flat,
+                    from_pt,
+                    &mut self.acc.adt_inline_embeds,
+                );
             } else {
                 let from_immut_ref = matches!(
                     value::kind(table, table.peeled(from)),
@@ -1149,13 +1210,19 @@ impl<'a> BoxFuncScanner<'a> {
                                     table,
                                     self.env.pod_flat,
                                     from_pt,
+                                    &mut self.acc.adt_inline_embeds,
                                 );
                                 return;
                             }
                             IdentityFromRefKind::None => {}
                         }
                         if self.raw_ptr_only_immut_same_elem_slice_view(r, from_pt) {
-                            self.acc.boxed.record(table, self.env.pod_flat, from_pt);
+                            self.acc.boxed.record(
+                                table,
+                                self.env.pod_flat,
+                                from_pt,
+                                &mut self.acc.adt_inline_embeds,
+                            );
                             return;
                         }
                     }
@@ -1218,7 +1285,12 @@ impl<'a> BoxFuncScanner<'a> {
                             .dyn_unsized_by_principal
                             .entry(principal)
                             .or_default()
-                            .record(table, self.env.pod_flat, src_pt);
+                            .record(
+                                table,
+                                self.env.pod_flat,
+                                src_pt,
+                                &mut self.acc.adt_inline_embeds,
+                            );
                         if table.is_zst(src_pt) {
                             self.acc
                                 .dyn_unsized_zsts_by_principal
@@ -1228,18 +1300,24 @@ impl<'a> BoxFuncScanner<'a> {
                         }
                     }
                     None => {
-                        self.acc
-                            .dyn_unsized
-                            .record(table, self.env.pod_flat, src_pt);
+                        self.acc.dyn_unsized.record(
+                            table,
+                            self.env.pod_flat,
+                            src_pt,
+                            &mut self.acc.adt_inline_embeds,
+                        );
                         if table.is_zst(src_pt) {
                             self.acc.dyn_unsized_zsts.insert(zst_key_of(table, src_pt));
                         }
                     }
                 }
                 if from_is_raw {
-                    self.acc
-                        .copy_one_boxed
-                        .record(table, self.env.pod_flat, src_pt);
+                    self.acc.copy_one_boxed.record(
+                        table,
+                        self.env.pod_flat,
+                        src_pt,
+                        &mut self.acc.adt_inline_embeds,
+                    );
                 }
             } else {
                 match principal_opt {
@@ -1297,6 +1375,7 @@ impl<'a> BoxFuncScanner<'a> {
                 table,
                 self.env.pod_flat,
                 from_pt,
+                &mut self.acc.adt_inline_embeds,
             );
             return;
         }
@@ -1416,6 +1495,7 @@ impl<'a> BoxFuncScanner<'a> {
                     table,
                     self.env.pod_flat,
                     from_pt,
+                    &mut self.acc.adt_inline_embeds,
                 );
                 return;
             }
@@ -1603,7 +1683,7 @@ impl<'a> BoxFuncScanner<'a> {
                 .zst_field_containers
                 .entry(zkey)
                 .or_default()
-                .record(table, pod_flat, parent_ty);
+                .record(table, pod_flat, parent_ty, &mut self.acc.adt_inline_embeds);
         }
         let Some(res) = op.result else {
             return;
@@ -1628,6 +1708,7 @@ impl<'a> BoxFuncScanner<'a> {
                         fkey,
                         containers,
                         &mut self.acc.field_slot_containers,
+                        &mut self.acc.adt_inline_embeds,
                     );
                 }
             }
@@ -1640,13 +1721,19 @@ impl<'a> BoxFuncScanner<'a> {
                             fkey,
                             containers,
                             &mut self.acc.field_slot_containers,
+                            &mut self.acc.adt_inline_embeds,
                         );
                     }
                     Some(deps) if deps.is_empty() => {}
                     Some(deps) => {
                         let mut boxed_containers = BoxedSet::default();
                         for c in containers {
-                            boxed_containers.record(table, pod_flat, c);
+                            boxed_containers.record(
+                                table,
+                                pod_flat,
+                                c,
+                                &mut self.acc.adt_inline_embeds,
+                            );
                         }
                         if !boxed_containers.is_empty() {
                             pending.push(PendingFieldSlotBorrow {
@@ -1717,7 +1804,7 @@ impl<'a> BoxFuncScanner<'a> {
                     .zst_field_containers
                     .entry(zkey)
                     .or_default()
-                    .record(table, pod_flat, parent_ty);
+                    .record(table, pod_flat, parent_ty, &mut self.acc.adt_inline_embeds);
                 self.acc.ref_to_raw_zst_ptrs.insert(zkey);
             }
             if let Some(res_pt) = op
@@ -1766,6 +1853,7 @@ impl<'a> BoxFuncScanner<'a> {
                     root,
                     path,
                     &mut self.acc.raw_field_projected,
+                    &mut self.acc.adt_inline_embeds,
                 );
             }
             match &raw_view_use_kind {
@@ -1777,6 +1865,7 @@ impl<'a> BoxFuncScanner<'a> {
                         root,
                         path,
                         &mut self.acc.field_slot_containers,
+                        &mut self.acc.adt_inline_embeds,
                     ) {
                         self.acc.ref_to_raw_slot_ptrs.insert(fkey);
                     }
@@ -1807,6 +1896,7 @@ impl<'a> BoxFuncScanner<'a> {
                                             fkey,
                                             containers,
                                             &mut self.acc.field_slot_containers,
+                                            &mut self.acc.adt_inline_embeds,
                                         );
                                         break;
                                     }
@@ -1826,6 +1916,7 @@ impl<'a> BoxFuncScanner<'a> {
                                                 fkey,
                                                 containers,
                                                 &mut self.acc.field_slot_containers,
+                                                &mut self.acc.adt_inline_embeds,
                                             );
                                             break;
                                         }
@@ -1833,7 +1924,12 @@ impl<'a> BoxFuncScanner<'a> {
                                         Some(deps) => {
                                             let mut boxed_containers = BoxedSet::default();
                                             for &c in &containers {
-                                                boxed_containers.record(table, pod_flat, c);
+                                                boxed_containers.record(
+                                                    table,
+                                                    pod_flat,
+                                                    c,
+                                                    &mut self.acc.adt_inline_embeds,
+                                                );
                                             }
                                             if !boxed_containers.is_empty() {
                                                 pending.push(PendingFieldSlotBorrow {
@@ -1862,14 +1958,20 @@ impl<'a> BoxFuncScanner<'a> {
                         if table.unsized_tail(pt).is_some()
                             || !self.val_only_flows_to_fmt_placeholder(res)
                         {
-                            self.acc
-                                .zst_erased_refs
-                                .entry(zkey)
-                                .or_default()
-                                .record(table, pod_flat, pt);
+                            self.acc.zst_erased_refs.entry(zkey).or_default().record(
+                                table,
+                                pod_flat,
+                                pt,
+                                &mut self.acc.adt_inline_embeds,
+                            );
                         }
                     } else if self.direct_copy_casts.contains(&res) {
-                        self.acc.copy_one_boxed.record(table, pod_flat, pt);
+                        self.acc.copy_one_boxed.record(
+                            table,
+                            pod_flat,
+                            pt,
+                            &mut self.acc.adt_inline_embeds,
+                        );
                     } else if matches!(op.kind, OpKind::RawView { mutable: false, .. })
                         && !self.is_dyn_ty(pt)
                         && table.unsized_tail(pt).is_none()
@@ -1880,11 +1982,21 @@ impl<'a> BoxFuncScanner<'a> {
                             }
                             IdentityFromRefKind::MapKeyOnly => {
                                 self.acc.has_identity_only_raw_ptrs = true;
-                                self.acc.identity_map_key_ptrs.record(table, pod_flat, pt);
+                                self.acc.identity_map_key_ptrs.record(
+                                    table,
+                                    pod_flat,
+                                    pt,
+                                    &mut self.acc.adt_inline_embeds,
+                                );
                             }
                             IdentityFromRefKind::None => {
                                 if self.raw_ptr_only_immut_same_elem_slice_view(res, pt) {
-                                    self.acc.boxed.record(table, pod_flat, pt);
+                                    self.acc.boxed.record(
+                                        table,
+                                        pod_flat,
+                                        pt,
+                                        &mut self.acc.adt_inline_embeds,
+                                    );
                                 } else {
                                     self.mark(pt);
                                 }
@@ -1954,7 +2066,12 @@ impl<'a> BoxFuncScanner<'a> {
                         && !self.is_dyn_ty(pt)
                         && table.unsized_tail(pt).is_none()
                     {
-                        self.acc.boxed.record(table, self.env.pod_flat, pt);
+                        self.acc.boxed.record(
+                            table,
+                            self.env.pod_flat,
+                            pt,
+                            &mut self.acc.adt_inline_embeds,
+                        );
                     } else {
                         self.mark(pt);
                     }

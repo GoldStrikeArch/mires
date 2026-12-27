@@ -122,14 +122,31 @@ pub(super) const SPEED_SOLE_ITER_MULTI_LOOP_MAX_LOOPS: usize = 3;
 pub(super) const SPEED_SOLE_ITER_CALLER_CAP: u64 = 8_192;
 /// Maximum JS byte footprint for a small non-recursive 2-loop callee with a loop-free, call-free
 /// entry early-exit path allowed at conditional loop sites under `ReleaseSpeed`.
-pub(super) const SPEED_EARLY_EXIT_MULTI_LOOP_MAX_BYTES: u64 = 512;
+pub(super) const SPEED_EARLY_EXIT_MULTI_LOOP_MAX_BYTES: u64 = 896;
+/// Maximum JS byte footprint for a compact non-recursive single-loop inline leaf with a
+/// loop-free, call-free entry early-exit path (e.g. an empty-slice fast path guarding a binary
+/// search) allowed into compact non-recursive callers under `ReleaseSpeed`.
+pub(super) const SPEED_EARLY_EXIT_SINGLE_LOOP_MAX_BYTES: u64 = 512;
+/// Strict caller size ceiling for non-loop inlining of a compact entry-early-exit single-loop
+/// leaf under `ReleaseSpeed`.
+pub(super) const SPEED_EARLY_EXIT_SINGLE_LOOP_CALLER_CAP: u64 = 2_048;
+/// Maximum JS byte footprint for an acyclic, loop-free, low-fanout aggregate constructor
+/// (returning a PEA-eligible indirect struct/tuple/enum) whose return value is consumed by a loop
+/// in the caller, allowing expansion past `SPEED_NON_LOOP_GROWTH_CAP` up to `SPEED_CALLER_CAP`.
+pub(super) const SPEED_LOOP_AGG_CTOR_MAX_BYTES: u64 = 768;
+/// Maximum direct caller fanout for [`SPEED_LOOP_AGG_CTOR_MAX_BYTES`] aggregate constructors.
+pub(super) const SPEED_LOOP_AGG_CTOR_MAX_CALLERS: u8 = 4;
 /// Maximum JS byte footprint for a shared acyclic closure-taking helper with a fast-exit branch
 /// allowed to inline under `ReleaseSpeed` to eliminate per-call closure-capture allocation.
 pub(super) const SPEED_FAST_EXIT_CLOSURE_HELPER_FOOTPRINT: u64 = 1_280;
 /// Maximum JS byte footprint for a sole-caller acyclic closure-taking helper with a fast-exit
 /// branch allowed to inline under `ReleaseSpeed` (including into recursive callers up to
-/// `SPEED_RECURSIVE_LOOP_CALLER_CAP`) with ~zero net program growth.
-pub(super) const SPEED_SOLE_CLOSURE_HELPER_FOOTPRINT: u64 = 2_048;
+/// `SPEED_SOLE_CLOSURE_RECURSIVE_CALLER_CAP`) with ~zero net program growth.
+pub(super) const SPEED_SOLE_CLOSURE_HELPER_FOOTPRINT: u64 = 2_560;
+/// Caller size ceiling under `ReleaseSpeed` for sole-caller acyclic fast-exit closure-taking
+/// wrappers inlined into a recursive caller (~zero net program growth because the sole-caller
+/// callee is deleted after inlining, eliminating per-call closure-capture allocation).
+pub(super) const SPEED_SOLE_CLOSURE_RECURSIVE_CALLER_CAP: u64 = 12_288;
 /// Maximum JIR op count for an intra-SCC acyclic fast-exit closure-taking helper unfolded along
 /// strict DAG rank order.
 pub(super) const SPEED_FAST_EXIT_CLOSURE_INTRA_SCC_MAX_OPS: usize = 160;

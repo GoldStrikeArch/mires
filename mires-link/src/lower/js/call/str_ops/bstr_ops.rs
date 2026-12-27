@@ -15,7 +15,24 @@ use crate::lower::js::{shim_call, value, ByteView, JsCx, Res};
 
 const INLINE_BYTE_CMP_MAX: usize = 12;
 
-use super::{guarded_str_affix, match_bstr_char_arg};
+use super::{guarded_str_affix, has_16_hex_hash, match_bstr_char_arg};
+
+/// Recognizes authenticated `core::slice::ascii::is_ascii{,::runtime,_simple}` helper link names
+/// emitted when `rustc` MIR-inlines `str::is_ascii` or `[u8]::is_ascii`.
+pub(crate) fn is_core_slice_is_ascii_link_name(name: &str) -> bool {
+    for prefix in [
+        "core$slice$ascii$is_ascii$runtime$h",
+        "core$slice$ascii$is_ascii$h",
+        "core$slice$ascii$is_ascii_simple$h",
+    ] {
+        if let Some(tail) = name.strip_prefix(prefix) {
+            if has_16_hex_hash(tail) {
+                return true;
+            }
+        }
+    }
+    false
+}
 
 enum StrRange {
     Full,
@@ -216,9 +233,12 @@ impl JsCx<'_> {
     ) -> Res<Option<Lowered>> {
         let table = self.table;
         let value = match (operation, args) {
-            // A byte string is ASCII when every code unit is; `core`'s word-at-a-time scan would
-            // first build the string's byte array and then read it through scalar views.
-            (StandardOperation::StrIsAscii, [s]) if self.is_str_val(*s)? => {
+            // A byte string or HostUtf16 JS string is ASCII iff every UTF-16 code unit is <= 0x7f;
+            // `core`'s word-at-a-time scan would otherwise build a byte array and allocate a
+            // pointer object per word.
+            (StandardOperation::StrIsAscii, [s])
+                if self.str_repr.is_js_string() && self.is_str_val(*s)? =>
+            {
                 let expr = self.expr_of(*s)?;
                 if self.is_known_ascii(*s) {
                     if !jsast::is_droppable(&expr) {
@@ -232,43 +252,11 @@ impl JsCx<'_> {
                     )
                 }
             }
-            (StandardOperation::SliceIsAscii, [bytes])
-                if matches!(
-                    table.get(table.peeled(self.ty_of(*bytes)?)).map(|d| &d.kind),
-                    Some(TypeKind::Reference {
-                        pointee,
-                        mutable: false,
-                    }) if matches!(
-                        table.get(table.peeled(*pointee)).map(|d| &d.kind),
-                        Some(TypeKind::Slice(elem)) if table.byte_element(*elem)
-                    )
-                ) =>
-            {
-                if let Some(bv) = self.byte_view(*bytes) {
-                    if bv.is_slice() && bv.base_str().is_some_and(|b| self.is_known_ascii(b)) {
-                        let expr = self.expr_of(*bytes)?;
-                        if !jsast::is_droppable(&expr) {
-                            prelude.push(jsast::expr_stmt(expr));
-                        }
-                        Expr::Bool(true)
-                    } else {
-                        match bv {
-                            ByteView::FullSlice { .. } => {
-                                shim_call(ShimHelper::BstrIsAscii, vec![self.expr_of(*bytes)?])
-                            }
-                            ByteView::VarSlice { .. } => {
-                                let (base, off, len) =
-                                    self.extract_byte_view_var_slice(bv, *bytes, prelude)?;
-                                shim_call(ShimHelper::BstrIsAsciiRange, vec![base, off, len])
-                            }
-                            ByteView::ThinPtr { .. } => {
-                                shim_call(ShimHelper::BytesIsAscii, vec![self.expr_of(*bytes)?])
-                            }
-                        }
-                    }
-                } else {
-                    shim_call(ShimHelper::BytesIsAscii, vec![self.expr_of(*bytes)?])
-                }
+            (StandardOperation::SliceIsAscii, [bytes]) => {
+                let Some(expr) = self.lower_slice_is_ascii_expr(*bytes, prelude)? else {
+                    return Ok(None);
+                };
+                expr
             }
             (StandardOperation::StrIsCharBoundary, [s, index]) if self.is_str_val(*s)? => {
                 if self.is_const_zero_val(*index) {
@@ -314,6 +302,155 @@ impl JsCx<'_> {
             _ => return Ok(None),
         };
         Ok(Some(Lowered::Value(std::mem::take(prelude), value)))
+    }
+
+    /// Lowers an authenticated `core::slice::ascii::is_ascii{,::runtime,_simple}(bytes: &[u8]) -> bool`
+    /// call (emitted when `rustc` MIR-inlines `str::is_ascii` or `[u8]::is_ascii`) directly to
+    /// `_bstr_is_ascii` / `_bstr_is_ascii_range` / `bytes_is_ascii` without running `core`'s
+    /// word-at-a-time pointer loop.
+    pub(in super::super) fn try_lower_core_slice_is_ascii(
+        &mut self,
+        op: &Op,
+        callee: &RCallee,
+        args: &[ValueId],
+        track_caller: CallerLocation,
+    ) -> Res<Option<Lowered>> {
+        if track_caller.is_tracked() {
+            return Ok(None);
+        }
+        let RCallee::Direct { item, link_name } = callee else {
+            return Ok(None);
+        };
+        if !self.plans.items.get(item).is_some_and(|e| e.is_core) {
+            return Ok(None);
+        }
+        if self.abi_plan().is_some_and(|abi| {
+            abi.call_signature(*item)
+                .is_some_and(|sig| sig.result.is_some())
+        }) {
+            return Ok(None);
+        }
+        let Some(sym) = self.interns.str(*link_name) else {
+            return Ok(None);
+        };
+        if !is_core_slice_is_ascii_link_name(sym) {
+            return Ok(None);
+        }
+        let ([bytes], Some(result)) = (args, op.result) else {
+            return Ok(None);
+        };
+        if !matches!(
+            value::kind(self.table, self.table.peeled(self.ty_of(result)?)),
+            Some(TypeKind::Bool)
+        ) {
+            return Ok(None);
+        }
+        let mut prelude = Vec::new();
+        let Some(expr) = self.lower_slice_is_ascii_expr(*bytes, &mut prelude)? else {
+            return Ok(None);
+        };
+        Ok(Some(Lowered::Value(prelude, expr)))
+    }
+
+    /// Peels local `Copy`/`Move`/`Cast(Subtype)` hops and a `&str -> &[u8]` `Transmute`/`PtrToPtr`
+    /// cast (from inlined `str::is_ascii` -> `self.as_bytes().is_ascii()`) when reading the
+    /// underlying `&str` directly cannot duplicate side effects.
+    fn peel_str_as_bytes_for_ascii(&self, bytes: ValueId) -> Option<ValueId> {
+        if !self.str_repr.is_js_string() {
+            return None;
+        }
+        let mut cur = bytes;
+        let mut all_hops_inline = true;
+        for _ in 0..8 {
+            all_hops_inline &= self.is_inline(cur);
+            let def = self.def_of(cur)?;
+            match &def.kind {
+                OpKind::Copy(src)
+                | OpKind::Move(src)
+                | OpKind::Cast {
+                    kind: CastKind::Subtype,
+                    v: src,
+                    ..
+                } if *src != cur => {
+                    cur = *src;
+                }
+                OpKind::Cast {
+                    kind: CastKind::Transmute | CastKind::PtrToPtr,
+                    v: src,
+                    from,
+                    ..
+                } if value::is_const_str_ptr(self.table, *from) => {
+                    if self.is_str_val(*src).ok()? && (all_hops_inline || !self.is_inline(*src)) {
+                        return Some(*src);
+                    }
+                    return None;
+                }
+                _ => return None,
+            }
+        }
+        None
+    }
+
+    fn lower_slice_is_ascii_expr(
+        &mut self,
+        bytes: ValueId,
+        prelude: &mut Vec<Stmt>,
+    ) -> Res<Option<Expr>> {
+        let table = self.table;
+        let is_byte_slice = matches!(
+            table.get(table.peeled(self.ty_of(bytes)?)).map(|d| &d.kind),
+            Some(TypeKind::Reference {
+                pointee,
+                mutable: false,
+            }) if matches!(
+                table.get(table.peeled(*pointee)).map(|d| &d.kind),
+                Some(TypeKind::Slice(elem)) if table.byte_element(*elem)
+            )
+        );
+        if !is_byte_slice {
+            return Ok(None);
+        }
+        if let Some(src_str) = self.peel_str_as_bytes_for_ascii(bytes) {
+            let expr = self.expr_of(src_str)?;
+            if self.is_known_ascii(src_str) {
+                if !jsast::is_droppable(&expr) {
+                    prelude.push(jsast::expr_stmt(expr));
+                }
+                return Ok(Some(Expr::Bool(true)));
+            }
+            return Ok(Some(shim_call(
+                ShimHelper::BstrIsAscii,
+                vec![self.hold_str_atom(expr, prelude)],
+            )));
+        }
+        if self.str_repr.is_js_string() {
+            if let Some(bv) = self.byte_view(bytes) {
+                if bv.is_slice() && bv.base_str().is_some_and(|b| self.is_known_ascii(b)) {
+                    let expr = self.expr_of(bytes)?;
+                    if !jsast::is_droppable(&expr) {
+                        prelude.push(jsast::expr_stmt(expr));
+                    }
+                    return Ok(Some(Expr::Bool(true)));
+                }
+                return Ok(Some(match bv {
+                    ByteView::FullSlice { .. } => {
+                        shim_call(ShimHelper::BstrIsAscii, vec![self.expr_of(bytes)?])
+                    }
+                    ByteView::VarSlice { .. } => {
+                        let (base, off, len) =
+                            self.extract_byte_view_var_slice(bv, bytes, prelude)?;
+                        shim_call(ShimHelper::BstrIsAsciiRange, vec![base, off, len])
+                    }
+                    ByteView::ThinPtr { .. } => {
+                        shim_call(ShimHelper::BytesIsAscii, vec![self.expr_of(bytes)?])
+                    }
+                }));
+            }
+        }
+        Ok(Some(shim_call(
+            ShimHelper::BytesIsAscii,
+            vec![self.expr_of(bytes)?],
+        )))
     }
 
     fn lower_str_search_call(

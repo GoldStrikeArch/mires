@@ -835,6 +835,10 @@ pub(crate) struct HeapPlanExt {
     /// Closed-world CHA `dyn Trait` principals whose every reachable concrete vtable has zero
     /// observable drop side effects under this plan. Empty (fail closed) by default.
     pub(crate) noop_drop_dyn_principals: BTreeSet<DefinitionId>,
+    /// Closed-world CHA monomorphized `dyn Trait<Args> + Auto` `TypeId`s whose every reachable
+    /// concrete implementor has zero observable drop side effects under this plan. Empty (fail
+    /// closed) by default.
+    pub(crate) noop_drop_dyn_tys: BTreeSet<TypeId>,
 }
 
 /// Whole-program inter-procedural summary of reference/pointer parameters (`0..64`) proven never
@@ -1034,6 +1038,7 @@ impl HeapPlan {
                 ptr_world: None,
                 native_rc: NativeRcPlan::conservative(),
                 noop_drop_dyn_principals: BTreeSet::new(),
+                noop_drop_dyn_tys: BTreeSet::new(),
             })
         });
         let flags = HeapPlanFlags::from_bits(HeapPlanFlags::STRING_CAPACITY_OBSERVED)
@@ -1383,10 +1388,34 @@ impl HeapPlan {
             .is_some_and(|ext| ext.noop_drop_dyn_principals.contains(&principal))
     }
 
+    /// Whether closed-world CHA proved every reachable concrete implementor of the specific
+    /// monomorphized trait object `dyn_ty` (or its bare principal `DefinitionId`) has zero
+    /// observable drop side effects under this plan. Fails closed (`false`) when [`HeapPlanExt`]
+    /// is absent or `dyn_ty` was not proven drop-free.
+    #[inline]
+    pub fn is_noop_drop_dyn_ty(&self, table: &TypeTable, dyn_ty: TypeId) -> bool {
+        let Some(ext) = self.ext() else {
+            return false;
+        };
+        let peeled = table.peeled(dyn_ty);
+        if ext.noop_drop_dyn_tys.contains(&peeled) {
+            return true;
+        }
+        matches!(
+            table.get(peeled).map(|d| &d.kind),
+            Some(TypeKind::Dynamic {
+                principal: Some(def),
+                ..
+            }) if self.is_noop_drop_dyn_principal(*def)
+        )
+    }
+
     fn clear_noop_drop_dyn_principals(&mut self) {
         if let Some(ext) = self.ext.as_mut() {
-            if !ext.noop_drop_dyn_principals.is_empty() {
-                Arc::make_mut(ext).noop_drop_dyn_principals.clear();
+            if !ext.noop_drop_dyn_principals.is_empty() || !ext.noop_drop_dyn_tys.is_empty() {
+                let ext = Arc::make_mut(ext);
+                ext.noop_drop_dyn_principals.clear();
+                ext.noop_drop_dyn_tys.clear();
             }
         }
     }
@@ -3087,7 +3116,7 @@ impl ReachOutcome {
         } else {
             NativeRcPlan::conservative()
         };
-        let noop_drop_dyn_principals = {
+        let (noop_drop_dyn_principals, noop_drop_dyn_tys) = {
             let vtable_refs: Vec<(JsName, &DynDropVtableFact<JsName>)> = self
                 .dyn_drop_vtables
                 .iter()
@@ -3162,6 +3191,7 @@ impl ReachOutcome {
             ptr_world: None,
             native_rc: final_native_rc_plan,
             noop_drop_dyn_principals,
+            noop_drop_dyn_tys,
         });
         HeapAnalysis {
             plan,

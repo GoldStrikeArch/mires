@@ -118,11 +118,11 @@ fn rc_payload_kind(
         }
         TypeKind::Str if !fat_str => Some((RcPayloadKind::Str, None)),
         // CHA-closed `Rc<dyn Trait>` (`rcfree` only): allowed when closed-world CHA proves every
-        // concrete implementor's drop is a no-op (`noop_drop_dyn_principals`).
+        // concrete implementor of this monomorphized trait object (or principal) has no-op drop.
         TypeKind::Dynamic {
             principal: Some(def),
             ..
-        } if heap.is_noop_drop_dyn_principal(*def) => Some((
+        } if heap.is_noop_drop_dyn_ty(table, peeled) => Some((
             RcPayloadKind::Sized {
                 indirect: true,
                 zst: false,
@@ -443,6 +443,7 @@ fn is_intrusive_disqualifying_rc_op(op: RcOpKind, support: IntrusivePayloadSuppo
                 | RcOpKind::FromSliceCopy
                 | RcOpKind::FromStr
                 | RcOpKind::FromString
+                | RcOpKind::AsPtr
         ),
         IntrusivePayloadSupport::Full => matches!(
             op,
@@ -452,6 +453,7 @@ fn is_intrusive_disqualifying_rc_op(op: RcOpKind, support: IntrusivePayloadSuppo
                 | RcOpKind::FromSliceCopy
                 | RcOpKind::FromStr
                 | RcOpKind::FromString
+                | RcOpKind::AsPtr
         ),
     }
 }
@@ -1263,13 +1265,30 @@ pub(super) struct Discovery {
     /// `Rc::ptr_eq` / `Arc::ptr_eq` items (plus pure forwarding wrappers) on `Rc<str>` /
     /// `Arc<str>` that require every reachable call site to be a verified `PartialEq` shortcut.
     pub(super) rc_str_ptr_eq_items: BTreeSet<JsName>,
+    /// `Rc::as_ptr` / `Arc::as_ptr` items (plus pure forwarding wrappers) on `rcfree` `Rc<T>` /
+    /// `Arc<T>` that require every reachable call site to use the returned `*const T` strictly for
+    /// pointer identity (`Eq`/`Ne` or committed `ObjIdRawPtr` map key).
+    pub(super) rc_as_ptr_items: BTreeSet<JsName>,
     /// Maps UNPEELED guard `TypeId` (`Ref`/`RefMut`/`MutexGuard`/`RwLockReadGuard`/
     /// `RwLockWriteGuard`) to its owning cell `TypeId`.
     pub(super) guard_to_cell: BTreeMap<TypeId, TypeId>,
     /// Maps UNPEELED `LockResult<Guard>` / `TryLockResult<Guard>` `TypeId` to its owning cell.
     pub(super) guard_result_to_cell: BTreeMap<TypeId, TypeId>,
-    /// Maps UNPEELED `Option<Guard>` `TypeId` to `(owning_cell_ty, some_variant_idx)`.
+    /// Maps UNPEELED `Option<Guard>` (or `Result<Guard, Copy>` / `Result<Copy, Guard>` whose
+    /// non-guard variant needs no drop) `TypeId` to `(owning_cell_ty, guard_variant_idx)`.
     pub(super) guard_option_to_cell: BTreeMap<TypeId, (TypeId, u32)>,
+    /// Maps UNPEELED `Result<Guard, Guard>` `TypeId` (where BOTH variants hold guards of the same
+    /// cell) to `owning_cell_ty` (drop glue is a no-op).
+    pub(super) guard_both_result_to_cell: BTreeMap<TypeId, TypeId>,
+    /// Maps UNPEELED `Result<Ref/RefMut<U>, Ref/RefMut<T>>` `TypeId` (e.g. from `Ref::filter_map`)
+    /// where at least one variant holds an owned cell guard and both variants are `Ref`/`RefMut`
+    /// guards (never the same owning cell — that goes to [`Self::guard_both_result_to_cell`]).
+    /// Entry `[o0, o1]` records the optional owning cell of variant 0 and variant 1.
+    pub(super) guard_mixed_result_to_cell: BTreeMap<TypeId, [Option<TypeId>; 2]>,
+    /// `DropGlue` items for [`Self::guard_mixed_result_to_cell`] types (`drop_glue_name ->
+    /// (result_ty, [o0, o1])`). These keep their real MIR body so any non-committed `Ref` variant
+    /// still releases its borrow flag, while skipping `sig_guards` once body-verified.
+    pub(super) mixed_guard_result_drop_glues: BTreeMap<JsName, (TypeId, [Option<TypeId>; 2])>,
     /// Maps UNPEELED `PoisonError<Guard>` / `TryLockError<Guard>` `TypeId` to its owning cell.
     pub(super) guard_err_to_cell: BTreeMap<TypeId, TypeId>,
 }
@@ -1492,6 +1511,11 @@ fn classify_rc_cell_std_op(op: StandardOperation) -> Option<RcCellStdOp> {
         S::RefCellRefMutDerefMut | S::MutexGuardDerefMut | S::RwLockWriteGuardDerefMut => {
             Some(RcCellStdOp::GuardDeref(CellOpKind::RefMutDerefMut))
         }
+        S::NativeRcAsPtr => Some(RcCellStdOp::Rc(RcStdOpSpec {
+            op: RcOpKind::AsPtr,
+            expected_args: 1,
+            rc_source: RcTypeSource::ArgDeref,
+        })),
         S::VecNew
         | S::VecWithCapacity
         | S::VecLen
@@ -1517,7 +1541,6 @@ fn classify_rc_cell_std_op(op: StandardOperation) -> Option<RcCellStdOp> {
         | S::NativeRcGetMutUnchecked
         | S::NativeRcIsUnique
         | S::NativeRcDetachWeak
-        | S::NativeRcAsPtr
         | S::NativeRcIntoRaw
         | S::NativeRcFromRaw
         | S::NativeRcIncStrong
@@ -1985,10 +2008,14 @@ struct DiscoveryBuilder<'a, F> {
     supported_rc_items: BTreeMap<JsName, SupportedRcItem>,
     supported_cell_items: BTreeMap<JsName, SupportedCellItem>,
     rc_str_ptr_eq_items: BTreeSet<JsName>,
+    rc_as_ptr_items: BTreeSet<JsName>,
     payload_to_cell: BTreeMap<(CellKind, TypeId), Option<TypeId>>,
     guard_to_cell: BTreeMap<TypeId, TypeId>,
     guard_result_to_cell: BTreeMap<TypeId, TypeId>,
     guard_option_to_cell: BTreeMap<TypeId, (TypeId, u32)>,
+    guard_both_result_to_cell: BTreeMap<TypeId, TypeId>,
+    guard_mixed_result_to_cell: BTreeMap<TypeId, [Option<TypeId>; 2]>,
+    mixed_guard_result_drop_glues: BTreeMap<JsName, (TypeId, [Option<TypeId>; 2])>,
     guard_err_to_cell: BTreeMap<TypeId, TypeId>,
     pending_guards: Vec<PendingGuardItem>,
     pending_other_drop_glues: Vec<(JsName, TypeId)>,
@@ -2023,10 +2050,14 @@ impl<'a, F: Borrow<Func>> DiscoveryBuilder<'a, F> {
             supported_rc_items: BTreeMap::new(),
             supported_cell_items: BTreeMap::new(),
             rc_str_ptr_eq_items: BTreeSet::new(),
+            rc_as_ptr_items: BTreeSet::new(),
             payload_to_cell: BTreeMap::new(),
             guard_to_cell: BTreeMap::new(),
             guard_result_to_cell: BTreeMap::new(),
             guard_option_to_cell: BTreeMap::new(),
+            guard_both_result_to_cell: BTreeMap::new(),
+            guard_mixed_result_to_cell: BTreeMap::new(),
+            mixed_guard_result_drop_glues: BTreeMap::new(),
             guard_err_to_cell: BTreeMap::new(),
             pending_guards: Vec::new(),
             pending_other_drop_glues: Vec::new(),
@@ -2089,6 +2120,7 @@ impl<'a, F: Borrow<Func>> DiscoveryBuilder<'a, F> {
                 | RcOpKind::FromString
                 | RcOpKind::SameAlloc
                 | RcOpKind::PtrEq
+                | RcOpKind::AsPtr
                 | RcOpKind::StrongCount
                 | RcOpKind::GetMut
                 | RcOpKind::MakeMut
@@ -2272,6 +2304,47 @@ impl<'a, F: Borrow<Func>> DiscoveryBuilder<'a, F> {
                     zst: true,
                 } => RcOpValidation::Decline("legality.rc-ptr-eq unexpected indirect zst payload"),
             },
+            RcOpKind::AsPtr => {
+                let arg_is_shared_ref = matches!(
+                    types.get(types.peeled(sig.arguments[0])).map(|d| &d.kind),
+                    Some(TypeKind::Reference { mutable: false, .. })
+                );
+                let ret_is_const_ptr = matches!(
+                    types.get(types.peeled(sig.result)).map(|d| &d.kind),
+                    Some(TypeKind::RawPointer {
+                        pointee,
+                        mutable: false,
+                    }) if types.peeled(*pointee) == types.peeled(payload_ty)
+                );
+                let unique_indirect_obj = dyn_principal.is_none()
+                    && matches!(
+                        payload_kind,
+                        RcPayloadKind::Sized {
+                            indirect: true,
+                            zst: false,
+                        }
+                    )
+                    && {
+                        let peeled = types.peeled(payload_ty);
+                        types.needs_clone(peeled)
+                            && matches!(
+                                types.get(peeled).map(|d| &d.kind),
+                                Some(
+                                    TypeKind::Adt {
+                                        kind: AdtKind::Struct { .. } | AdtKind::Enum { .. },
+                                        ..
+                                    } | TypeKind::Tuple(_)
+                                )
+                            )
+                    };
+                if arg_is_shared_ref && ret_is_const_ptr && unique_indirect_obj {
+                    RcOpValidation::RequireFree
+                } else {
+                    RcOpValidation::Decline(
+                        "legality.rc-as-ptr requires rcfree indirect non-ZST unique-identity payload",
+                    )
+                }
+            }
             RcOpKind::StrongCount | RcOpKind::GetMut | RcOpKind::MakeMut | RcOpKind::TryUnwrap => {
                 self.validate_rc_counted_op(
                     name,
@@ -2419,7 +2492,8 @@ impl<'a, F: Borrow<Func>> DiscoveryBuilder<'a, F> {
             | RcOpKind::FromStr
             | RcOpKind::FromString
             | RcOpKind::SameAlloc
-            | RcOpKind::PtrEq => unreachable!("only counted-only Rc ops route here"),
+            | RcOpKind::PtrEq
+            | RcOpKind::AsPtr => unreachable!("only counted-only Rc ops route here"),
         }
     }
 
@@ -2548,6 +2622,9 @@ impl<'a, F: Borrow<Func>> DiscoveryBuilder<'a, F> {
                 }
                 if is_rc_str_ptr_eq {
                     self.rc_str_ptr_eq_items.insert(name.clone());
+                }
+                if spec.op == RcOpKind::AsPtr {
+                    self.rc_as_ptr_items.insert(name.clone());
                 }
                 self.supported_rc_items.insert(
                     name.clone(),
@@ -3044,6 +3121,9 @@ impl<'a, F: Borrow<Func>> DiscoveryBuilder<'a, F> {
                 {
                     self.rc_str_ptr_eq_items.insert(name.clone());
                 }
+                if info.op == RcOpKind::AsPtr {
+                    self.rc_as_ptr_items.insert(name.clone());
+                }
                 self.supported_rc_items.insert(name, info);
             }
         }
@@ -3108,11 +3188,16 @@ impl<'a, F: Borrow<Func>> DiscoveryBuilder<'a, F> {
             }
         }
 
-        // Also discover `Option<Guard>` types (2-variant `BoundaryKind::Option` enums with one
-        // empty `None` variant and one single-field `Some(guard)` variant where `guard` belongs
-        // to an active `RefCell`/`Mutex`/`RwLock` candidate) so `DropGlue(Option<Ref<T>>)` /
-        // `DropGlue(Option<RefMut<T>>)` registers as a valid no-op borrow-release glue rather
-        // than failing `sig_guards`, while still rejecting non-drop-glue `Option<Guard>` escapes.
+        // Also discover `Option<Guard>` (`BoundaryKind::Option`) and 2-variant `Result<Guard, ...>`
+        // (`BoundaryKind::Result`, e.g. from `Ref::filter_map` / `RefMut::filter_map`) types:
+        // - `Option<Guard>` / `Result<Guard, CopyType>` / `Result<CopyType, Guard>` ->
+        //   `guard_option_to_cell` (drop glue is a no-op `GuardResultDropGlue`),
+        // - `Result<Guard, Guard>` (both variants belong to the same `cell_ty`) ->
+        //   `guard_both_result_to_cell` (drop glue is a no-op `GuardResultDropGlue`),
+        // - `Result<Ref/RefMut<U>, Ref/RefMut<T>>` (one variant belongs to `cell_ty`, the other
+        //   is a distinct `RefCellRef`/`RefCellRefMut` guard not owned by `cell_ty`) ->
+        //   `guard_mixed_result_to_cell` (keeps its real `DropGlue` body so the other `Ref` still
+        //   releases its borrow flag, while skipping `sig_guards` once body-verified).
         if !self.guard_to_cell.is_empty() {
             for name in self.live {
                 let Some(interns) = self.table.get(name).and_then(|i| i.jir.interns()) else {
@@ -3120,8 +3205,12 @@ impl<'a, F: Borrow<Func>> DiscoveryBuilder<'a, F> {
                 };
                 let types = &interns.types;
                 for desc in types.iter() {
-                    if desc.boundary_kind() != BoundaryKind::Option
+                    let bkind = desc.boundary_kind();
+                    if !matches!(bkind, BoundaryKind::Option | BoundaryKind::Result)
+                        || self.guard_result_to_cell.contains_key(&desc.id)
                         || self.guard_option_to_cell.contains_key(&desc.id)
+                        || self.guard_both_result_to_cell.contains_key(&desc.id)
+                        || self.guard_mixed_result_to_cell.contains_key(&desc.id)
                     {
                         continue;
                     }
@@ -3135,48 +3224,90 @@ impl<'a, F: Borrow<Func>> DiscoveryBuilder<'a, F> {
                     if variants.len() != 2 {
                         continue;
                     }
-                    let mut empty_seen = false;
-                    let mut some_match: Option<(TypeId, u32)> = None;
-                    let mut valid = true;
-                    for (vi, v) in variants.iter().enumerate() {
-                        let mut non_zst = v.fields.iter().filter(|f| !types.is_zst(f.ty));
-                        match (non_zst.next(), non_zst.next()) {
-                            (None, _) => {
-                                if empty_seen {
-                                    valid = false;
-                                }
-                                empty_seen = true;
-                            }
-                            (Some(f), None) => {
-                                if some_match.is_some() {
-                                    valid = false;
-                                } else if let Some(&cell_ty) = self.guard_to_cell.get(&f.ty) {
-                                    some_match = Some((cell_ty, vi as u32));
-                                } else {
-                                    valid = false;
-                                }
-                            }
-                            _ => {
-                                valid = false;
-                            }
-                        }
+                    // Classify each variant's sole non-ZST field (or empty/ZST).
+                    #[derive(Clone, Copy)]
+                    enum VarShape {
+                        Empty,
+                        OwnedGuard(TypeId),
+                        OtherRefCellGuard,
+                        DropFreeNonGuard,
+                        Unsupported,
                     }
-                    if valid && empty_seen {
-                        if let Some((cell_ty, some_v)) = some_match {
-                            self.guard_option_to_cell.insert(desc.id, (cell_ty, some_v));
+                    let classify_variant =
+                        |v: &mires_object::jir::types::VariantDescriptor| -> VarShape {
+                            let mut non_zst = v.fields.iter().filter(|f| !types.is_zst(f.ty));
+                            match (non_zst.next(), non_zst.next()) {
+                                (None, _) => VarShape::Empty,
+                                (Some(f), None) => {
+                                    if let Some(&cell_ty) = self.guard_to_cell.get(&f.ty) {
+                                        VarShape::OwnedGuard(cell_ty)
+                                    } else if types.get(f.ty).is_some_and(|d| {
+                                        matches!(
+                                            d.candidate(),
+                                            RepresentationCandidate::RefCellRef
+                                                | RepresentationCandidate::RefCellRefMut
+                                        )
+                                    }) {
+                                        VarShape::OtherRefCellGuard
+                                    } else if bkind == BoundaryKind::Result
+                                        && types.get(f.ty).is_some_and(|d| !d.layout.needs_drop())
+                                    {
+                                        VarShape::DropFreeNonGuard
+                                    } else {
+                                        VarShape::Unsupported
+                                    }
+                                }
+                                _ => VarShape::Unsupported,
+                            }
+                        };
+                    let s0 = classify_variant(&variants[mires_object::jir::types::VariantIdx(0)]);
+                    let s1 = classify_variant(&variants[mires_object::jir::types::VariantIdx(1)]);
+                    match (s0, s1) {
+                        (VarShape::OwnedGuard(c), VarShape::Empty | VarShape::DropFreeNonGuard) => {
+                            self.guard_option_to_cell.insert(desc.id, (c, 0));
                         }
+                        (VarShape::Empty | VarShape::DropFreeNonGuard, VarShape::OwnedGuard(c)) => {
+                            self.guard_option_to_cell.insert(desc.id, (c, 1));
+                        }
+                        (VarShape::OwnedGuard(c0), VarShape::OwnedGuard(c1))
+                            if bkind == BoundaryKind::Result && c0 == c1 =>
+                        {
+                            self.guard_both_result_to_cell.insert(desc.id, c0);
+                        }
+                        (VarShape::OwnedGuard(c0), VarShape::OwnedGuard(c1))
+                            if bkind == BoundaryKind::Result =>
+                        {
+                            self.guard_mixed_result_to_cell
+                                .insert(desc.id, [Some(c0), Some(c1)]);
+                        }
+                        (VarShape::OwnedGuard(c), VarShape::OtherRefCellGuard)
+                            if bkind == BoundaryKind::Result =>
+                        {
+                            self.guard_mixed_result_to_cell
+                                .insert(desc.id, [Some(c), None]);
+                        }
+                        (VarShape::OtherRefCellGuard, VarShape::OwnedGuard(c))
+                            if bkind == BoundaryKind::Result =>
+                        {
+                            self.guard_mixed_result_to_cell
+                                .insert(desc.id, [None, Some(c)]);
+                        }
+                        _ => {}
                     }
                 }
             }
         }
 
-        // Attach `DropGlue(LockResult<Guard> | TryLockResult<Guard> | Option<Guard> | PoisonError<Guard> | TryLockError<Guard>)`.
+        // Attach `DropGlue(LockResult<Guard> | TryLockResult<Guard> | Option<Guard> | Result<Guard, Guard> | PoisonError<Guard> | TryLockError<Guard>)`,
+        // and record mixed `Result<Ref/RefMut<U>, Ref/RefMut<T>>` drop glues without replacing them
+        // with a no-op.
         for (name, ty) in self.pending_other_drop_glues {
             let cell_ty = self
                 .guard_result_to_cell
                 .get(&ty)
                 .copied()
                 .or_else(|| self.guard_option_to_cell.get(&ty).map(|&(c, _)| c))
+                .or_else(|| self.guard_both_result_to_cell.get(&ty).copied())
                 .or_else(|| self.guard_err_to_cell.get(&ty).copied());
             if let Some(cell_ty) = cell_ty {
                 self.supported_cell_items.insert(
@@ -3189,6 +3320,9 @@ impl<'a, F: Borrow<Func>> DiscoveryBuilder<'a, F> {
                         lock_ok_repr: None,
                     },
                 );
+            } else if let Some(&owners) = self.guard_mixed_result_to_cell.get(&ty) {
+                self.mixed_guard_result_drop_glues
+                    .insert(name, (ty, owners));
             }
         }
 
@@ -3198,9 +3332,13 @@ impl<'a, F: Borrow<Func>> DiscoveryBuilder<'a, F> {
             supported_rc_items: self.supported_rc_items,
             supported_cell_items: self.supported_cell_items,
             rc_str_ptr_eq_items: self.rc_str_ptr_eq_items,
+            rc_as_ptr_items: self.rc_as_ptr_items,
             guard_to_cell: self.guard_to_cell,
             guard_result_to_cell: self.guard_result_to_cell,
             guard_option_to_cell: self.guard_option_to_cell,
+            guard_both_result_to_cell: self.guard_both_result_to_cell,
+            guard_mixed_result_to_cell: self.guard_mixed_result_to_cell,
+            mixed_guard_result_drop_glues: self.mixed_guard_result_drop_glues,
             guard_err_to_cell: self.guard_err_to_cell,
         }
     }
@@ -3450,13 +3588,12 @@ pub(super) fn payload_is_drop_free(
             }
         }
         // Check `TypeKind::Dynamic` before `has_own_drop()` because trait objects may carry
-        // `DropKind::Own`; closed-world CHA proves every concrete vtable's drop is a no-op.
+        // `DropKind::Own`; closed-world CHA proves every concrete implementor's drop is a no-op.
         if let TypeKind::Dynamic {
-            principal: Some(def),
-            ..
+            principal: Some(_), ..
         } = &desc.kind
         {
-            if heap.is_noop_drop_dyn_principal(*def) {
+            if heap.is_noop_drop_dyn_ty(table, ty) {
                 continue;
             }
             return false;

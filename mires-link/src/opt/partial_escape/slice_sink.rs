@@ -3625,6 +3625,36 @@ fn is_sinkable_pure_intrinsic(
     }
 }
 
+/// True iff `CastKind::Transmute` from `from` to `to` is a pure layout-preserving pointer
+/// transmute between same-pointee pointer/reference/transparent-pointer types with identical
+/// `PointerForm` and `!needs_clone(to)` (e.g. `NonNull<T>` <-> `*const T` <-> `&T`).
+fn is_pure_ptr_transmute(table: &TypeTable, from: TypeId, to: TypeId) -> bool {
+    let (Some((from_pt, _, _)), Some((to_pt, _, _))) = (table.ptr_info(from), table.ptr_info(to))
+    else {
+        return false;
+    };
+    if table.peeled(from_pt) != table.peeled(to_pt) || table.needs_clone(to) {
+        return false;
+    }
+    let from_form = peeled_desc(table, from).and_then(|d| d.js.pointer_form());
+    let to_form = peeled_desc(table, to).and_then(|d| d.js.pointer_form());
+    from_form.is_some() && from_form == to_form
+}
+
+/// Like [`is_pure_ptr_transmute`], restricted to `PointerForm::Slot` and returning whether `to`
+/// (after transparent peeling) is a mutable reference (`&mut T`).
+fn is_pure_slot_ptr_transmute(table: &TypeTable, from: TypeId, to: TypeId) -> Option<bool> {
+    if !is_pure_ptr_transmute(table, from, to) {
+        return None;
+    }
+    let to_desc = peeled_desc(table, to)?;
+    if to_desc.js.pointer_form() != Some(PointerForm::Slot) {
+        return None;
+    }
+    let to_is_mut_ref = matches!(to_desc.kind, TypeKind::Reference { mutable: true, .. });
+    Some(to_is_mut_ref)
+}
+
 fn is_sinkable_pure_op(
     func: &Func,
     table: &TypeTable,
@@ -3654,8 +3684,10 @@ fn is_sinkable_pure_op(
         }
         OpKind::Cast {
             kind: CastKind::Transmute,
+            from,
+            to,
             ..
-        } => facts.local_scalar_array.contains(res),
+        } => facts.local_scalar_array.contains(res) || is_pure_ptr_transmute(table, *from, *to),
         OpKind::Copy(_) | OpKind::Move(_) => match table.get(res_def.ty) {
             None => true,
             Some(desc) => {
@@ -8327,7 +8359,8 @@ fn has_slot_offset_candidate(func: &Func, table: &TypeTable, interns: Option<&In
                 && op.result.is_some_and(|r| {
                     func.values.get(r).is_some_and(|d| {
                         d.carrier == Carrier::Baseline
-                            && table.pointer_form(d.ty) == Some(PointerForm::Slot)
+                            && peeled_desc(table, d.ty).and_then(|td| td.js.pointer_form())
+                                == Some(PointerForm::Slot)
                     })
                 })
         })
@@ -8363,10 +8396,11 @@ fn rematerialize_non_escaping_slot_offsets(
 ) -> bool {
     const MAX_OFFSET_REMAT_USES: usize = 6;
     const MAX_HOT_SPLIT_USES: usize = 4;
-    const MAX_CHAIN_HOPS: usize = 3;
+    const MAX_CHAIN_HOPS: usize = 4;
 
     let n_vals = func.values.len();
     let mut moved: BitSet<ValueId> = BitSet::with_capacity(n_vals);
+    let mut mutated: BitSet<ValueId> = BitSet::with_capacity(n_vals);
     let mut plain_uses: IndexVec<ValueId, Vec<(RBlockId, usize)>> =
         IndexVec::from_elem(Vec::new(), n_vals);
     let mut non_plain_bbs: IndexVec<ValueId, Vec<RBlockId>> =
@@ -8380,6 +8414,26 @@ fn rematerialize_non_escaping_slot_offsets(
                 if func.values.get(m).is_some() {
                     moved.insert(m);
                 }
+            }
+            match &op.kind {
+                OpKind::SetField { base, .. } | OpKind::SetDiscriminant { base, .. } => {
+                    if func.values.get(*base).is_some() {
+                        mutated.insert(*base);
+                    }
+                }
+                OpKind::BorrowView {
+                    root: Root::Value(v),
+                    mutable: true,
+                    ..
+                }
+                | OpKind::RawView {
+                    root: Root::Value(v),
+                    mutable: true,
+                    ..
+                } if func.values.get(*v).is_some() => {
+                    mutated.insert(*v);
+                }
+                _ => {}
             }
             op.kind.for_each_use(|v| {
                 if func.values.get(v).is_none() {
@@ -8488,24 +8542,28 @@ fn rematerialize_non_escaping_slot_offsets(
                 || moved.contains(off_val)
                 || moved.contains(l)
                 || moved.contains(r)
+                || mutated.contains(l)
+                || mutated.contains(r)
             {
                 continue;
             }
             let off_def = func.values[off_val];
             if off_def.carrier != Carrier::Baseline
-                || table.pointer_form(off_def.ty) != Some(PointerForm::Slot)
+                || peeled_desc(table, off_def.ty).and_then(|d| d.js.pointer_form())
+                    != Some(PointerForm::Slot)
             {
                 continue;
             }
 
-            // Peel up to `MAX_CHAIN_HOPS` single-use `Slot -> Slot` pure hops (`Copy`, `Cast`,
-            // `[Proj::Deref]` `BorrowView` / `RawView`), ignoring no-op `Drop`s along the chain.
+            // Peel up to `MAX_CHAIN_HOPS` single-use `Slot -> Slot` pure hops (`Copy`,
+            // `Cast(PtrToPtr | Subtype | Transmute)`, `[Proj::Deref]` `BorrowView` / `RawView`),
+            // ignoring no-op `Drop`s along the chain.
             let mut root_val = off_val;
             let mut hops: Vec<SlotHopSpec> = Vec::new();
             let mut chain_noop_drops: Vec<(RBlockId, usize)> = Vec::new();
             let mut any_mut_borrow = false;
             while hops.len() < MAX_CHAIN_HOPS {
-                if !non_plain_bbs[root_val].is_empty() {
+                if !non_plain_bbs[root_val].is_empty() || moved.contains(root_val) {
                     break;
                 }
                 let mut real_uses = Vec::new();
@@ -8537,9 +8595,9 @@ fn rematerialize_non_escaping_slot_offsets(
                 };
                 let h_def = func.values[h_val];
                 if used_in_unreach.contains(h_val)
-                    || moved.contains(h_val)
                     || h_def.carrier != Carrier::Baseline
-                    || table.pointer_form(h_def.ty) != Some(PointerForm::Slot)
+                    || peeled_desc(table, h_def.ty).and_then(|d| d.js.pointer_form())
+                        != Some(PointerForm::Slot)
                 {
                     break;
                 }
@@ -8554,8 +8612,33 @@ fn rematerialize_non_escaping_slot_offsets(
                         && table.pointee(*from).is_some()
                         && table.pointee(*from) == table.pointee(*to) =>
                     {
+                        if matches!(
+                            peeled_desc(table, *to).map(|d| &d.kind),
+                            Some(TypeKind::Reference { mutable: true, .. })
+                        ) {
+                            any_mut_borrow = true;
+                        }
                         SlotHopKind::Cast {
                             kind: *kind,
+                            from: *from,
+                            to: *to,
+                        }
+                    }
+                    OpKind::Cast {
+                        kind: CastKind::Transmute,
+                        v: p,
+                        from,
+                        to,
+                    } if *p == root_val => {
+                        let Some(to_is_mut_ref) = is_pure_slot_ptr_transmute(table, *from, *to)
+                        else {
+                            break;
+                        };
+                        if to_is_mut_ref {
+                            any_mut_borrow = true;
+                        }
+                        SlotHopKind::Cast {
+                            kind: CastKind::Transmute,
                             from: *from,
                             to: *to,
                         }
@@ -8673,7 +8756,7 @@ fn rematerialize_non_escaping_slot_offsets(
 
             if escape_bbs.is_empty() {
                 // Mode A: all uses are non-escaping; move/rematerialize adjacent to every use.
-                if non_esc_uses.len() > MAX_OFFSET_REMAT_USES {
+                if moved.contains(root_val) || non_esc_uses.len() > MAX_OFFSET_REMAT_USES {
                     continue;
                 }
                 if non_esc_uses.len() == 1
@@ -8763,7 +8846,12 @@ fn rematerialize_non_escaping_slot_offsets(
                             orig_off_val: off_val,
                         })));
                 }
-            } else if !any_mut_borrow && hops.iter().all(|h| h.bb == def_bb) {
+            } else if !any_mut_borrow
+                && !table
+                    .ptr_info(func.values[root_val].ty)
+                    .is_some_and(|(_, is_mut, _)| is_mut)
+                && hops.iter().all(|h| h.bb == def_bb)
+            {
                 // Mode B: mixed hot non-escaping read + cold escaping use; clone fresh offset
                 // chains before hot reads outside `dom(target_bb)` so `sink_pure_ops_checked` can
                 // sink the original offset chain past guards/branches into `target_bb`.
@@ -8789,12 +8877,40 @@ fn rematerialize_non_escaping_slot_offsets(
                 let hot_uses: Vec<(RBlockId, usize)> = non_esc_uses
                     .iter()
                     .filter_map(|&(u_bb, u_oi, is_ro_hot)| {
-                        (is_ro_hot
-                            && !cfg.doms.dominates(target_bb, u_bb)
-                            && loop_members
+                        if !is_ro_hot
+                            || cfg.doms.dominates(target_bb, u_bb)
+                            || !loop_members
                                 .iter()
-                                .all(|m| !m.contains(u_bb) || m.contains(def_bb)))
-                        .then_some((u_bb, u_oi))
+                                .all(|m| !m.contains(u_bb) || m.contains(def_bb))
+                        {
+                            return None;
+                        }
+                        // Skip a pure `BorrowView`/`RawView` whose uses are all already inside
+                        // `dom(target_bb)` — let `sink_pure_ops_checked` sink it with `root_val`
+                        // instead of duplicating an offset chain in `def_bb`.
+                        let u_op = &func.blocks[u_bb].plain_ops[u_oi];
+                        if matches!(
+                            u_op.kind,
+                            OpKind::BorrowView { mutable: false, .. }
+                                | OpKind::RawView { mutable: false, .. }
+                        ) {
+                            if let Some(bv_res) = u_op.result {
+                                let has_any = !plain_uses[bv_res].is_empty()
+                                    || !non_plain_bbs[bv_res].is_empty();
+                                let all_in_target = has_any
+                                    && !used_in_unreach.contains(bv_res)
+                                    && plain_uses[bv_res]
+                                        .iter()
+                                        .all(|&(b, _)| cfg.doms.dominates(target_bb, b))
+                                    && non_plain_bbs[bv_res]
+                                        .iter()
+                                        .all(|&b| cfg.doms.dominates(target_bb, b));
+                                if all_in_target {
+                                    return None;
+                                }
+                            }
+                        }
+                        Some((u_bb, u_oi))
                     })
                     .collect();
                 if hot_uses.is_empty() || hot_uses.len() > MAX_HOT_SPLIT_USES {
@@ -9084,7 +9200,7 @@ fn run_sinking_suite(
     };
     changed |= sunk;
     if sunk && (has_slot_offset || changed) {
-        changed |= rematerialize_non_escaping_slot_offsets(
+        let post_remat = rematerialize_non_escaping_slot_offsets(
             func,
             table,
             interns,
@@ -9092,6 +9208,13 @@ fn run_sinking_suite(
             &loop_info,
             &loop_members,
         );
+        if post_remat {
+            changed = true;
+            if let Some(is_sinkable_post) = find_cross_block_sinkable(func, table, interns) {
+                let _ =
+                    sink_pure_ops_checked(func, cfg, &loop_info, &loop_members, &is_sinkable_post);
+            }
+        }
     }
     changed
 }
@@ -14775,6 +14898,382 @@ mod tests {
                         .iter()
                         .any(|op| matches!(op.kind, OpKind::CellStore { .. })),
                 "{label} must keep CellStore in entry"
+            );
+        }
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "verifies Binary::Offset + Transmute chain Mode B splitting for nodes_between and fail-closed mutable/mismatched negatives"
+    )]
+    fn rematerializes_and_sinks_binary_offset_transmute_chain_and_fails_closed() {
+        use crate::jir::semantic::StandardOperation;
+        use mires_object::jir::types::{
+            AdtKind, FieldIdx, HeapAllocator, NominalAbi, PinnedBoundary, StructCandidate,
+            StructMeta, TransparentField,
+        };
+
+        const RC_CONTENT: TypeId = TypeId(80);
+        const NODE: TypeId = TypeId(81);
+        const PTR_CONST_NODE: TypeId = TypeId(82);
+        const NONNULL_NODE: TypeId = TypeId(83);
+        const REF_NODE: TypeId = TypeId(84);
+        const MUT_REF_NODE: TypeId = TypeId(85);
+        const REF_RC: TypeId = TypeId(86);
+        const REF_U32_THIN: TypeId = TypeId(87);
+        const REF_U32_SLOT: TypeId = TypeId(88);
+
+        enum Case {
+            ImmutableNodesBetween,
+            MutableRefTarget,
+            MismatchedPointeeTransmute,
+        }
+
+        let run_case = |case: Case| {
+            let mut interns = mk_world();
+            let align8 = NonZeroU64::new(8).unwrap();
+            let cb_sym = interns.intern_str("callback");
+            let rc_deref_sym = interns.intern_str("rc_deref");
+            let rc_name = interns.intern_str("RcContent");
+            let node_name = interns.intern_str("Node");
+            let nonnull_name = interns.intern_str("NonNullNode");
+
+            interns.intern_type(TypeDescriptor {
+                id: RC_CONTENT,
+                name: None,
+                kind: TypeKind::Adt {
+                    def: DefinitionId {
+                        crate_id: 7,
+                        local_hash: 800,
+                    },
+                    args: vec![U32],
+                    abi: NominalAbi::Rust,
+                    boundary: PinnedBoundary::None,
+                    kind: AdtKind::Struct {
+                        name: rc_name,
+                        fields: mires_object::index_vec::IndexVec::from(vec![FieldDescriptor {
+                            key: FieldKey::Index(0),
+                            ty: U32,
+                            offset: 0,
+                        }]),
+                        meta: StructMeta {
+                            candidate: StructCandidate::Rc(HeapAllocator::Global),
+                            ..StructMeta::default()
+                        },
+                    },
+                },
+                layout: LayoutFacts::sized(8, align8),
+                js: JsFacts {
+                    is_indirect: false,
+                    needs_clone: false,
+                    ..js_facts(RC_CONTENT)
+                },
+            });
+            interns.intern_type(TypeDescriptor {
+                id: NODE,
+                name: None,
+                kind: TypeKind::Adt {
+                    def: DefinitionId {
+                        crate_id: 7,
+                        local_hash: 810,
+                    },
+                    args: Vec::new(),
+                    abi: NominalAbi::Rust,
+                    boundary: PinnedBoundary::None,
+                    kind: AdtKind::Struct {
+                        name: node_name,
+                        fields: mires_object::index_vec::IndexVec::from(vec![
+                            FieldDescriptor {
+                                key: FieldKey::Index(0),
+                                ty: RC_CONTENT,
+                                offset: 0,
+                            },
+                            FieldDescriptor {
+                                key: FieldKey::Index(1),
+                                ty: U32,
+                                offset: 8,
+                            },
+                        ]),
+                        meta: StructMeta::default(),
+                    },
+                },
+                layout: LayoutFacts::sized(16, align8),
+                js: JsFacts {
+                    is_indirect: true,
+                    needs_clone: true,
+                    ..js_facts(NODE)
+                },
+            });
+            interns.intern_type(TypeDescriptor {
+                id: PTR_CONST_NODE,
+                name: None,
+                kind: TypeKind::RawPointer {
+                    pointee: NODE,
+                    mutable: false,
+                },
+                layout: LayoutFacts::sized(8, align8),
+                js: JsFacts {
+                    shape: JsShape::Pointer(PointerForm::Slot),
+                    ..js_facts(PTR_CONST_NODE)
+                },
+            });
+            interns.intern_type(TypeDescriptor {
+                id: NONNULL_NODE,
+                name: None,
+                kind: TypeKind::Adt {
+                    def: DefinitionId {
+                        crate_id: 7,
+                        local_hash: 830,
+                    },
+                    args: vec![NODE],
+                    abi: NominalAbi::Transparent,
+                    boundary: PinnedBoundary::None,
+                    kind: AdtKind::Struct {
+                        name: nonnull_name,
+                        fields: mires_object::index_vec::IndexVec::from(vec![FieldDescriptor {
+                            key: FieldKey::Index(0),
+                            ty: PTR_CONST_NODE,
+                            offset: 0,
+                        }]),
+                        meta: StructMeta::default(),
+                    },
+                },
+                layout: LayoutFacts::sized(8, align8),
+                js: JsFacts {
+                    shape: JsShape::Pointer(PointerForm::Slot),
+                    transparent: Some(TransparentField {
+                        field: FieldIdx(0),
+                        ty: PTR_CONST_NODE,
+                    }),
+                    peeled: PTR_CONST_NODE,
+                    ..js_facts(NONNULL_NODE)
+                },
+            });
+            for (id, pointee, mutable, form) in [
+                (REF_NODE, NODE, false, PointerForm::Slot),
+                (MUT_REF_NODE, NODE, true, PointerForm::Slot),
+                (REF_RC, RC_CONTENT, false, PointerForm::Thin),
+                (REF_U32_THIN, U32, false, PointerForm::Thin),
+                (REF_U32_SLOT, U32, false, PointerForm::Slot),
+            ] {
+                interns.intern_type(TypeDescriptor {
+                    id,
+                    name: None,
+                    kind: TypeKind::Reference { pointee, mutable },
+                    layout: LayoutFacts::sized(8, align8),
+                    js: JsFacts {
+                        shape: JsShape::Pointer(form),
+                        ..js_facts(id)
+                    },
+                });
+            }
+
+            let target_ref_ty = match case {
+                Case::ImmutableNodesBetween => REF_NODE,
+                Case::MutableRefTarget => MUT_REF_NODE,
+                Case::MismatchedPointeeTransmute => REF_U32_SLOT,
+            };
+
+            let mut b = FuncBuilder::new(
+                item(880),
+                Signature {
+                    arguments: vec![NONNULL_NODE, USIZE, U32],
+                    result: U32,
+                    abi: AbiSignature {
+                        parameters: 3,
+                        ..AbiSignature::default()
+                    },
+                },
+            );
+            let entry = FuncBuilder::ENTRY;
+            let v15 = b.param(NONNULL_NODE, O);
+            let v18 = b.param(USIZE, O);
+            let limit = b.param(U32, O);
+            let v22 = b.op(
+                entry,
+                OpKind::Cast {
+                    kind: CastKind::Transmute,
+                    v: v15,
+                    from: NONNULL_NODE,
+                    to: PTR_CONST_NODE,
+                },
+                PTR_CONST_NODE,
+                O,
+            );
+            let v23 = b.op(
+                entry,
+                OpKind::Binary {
+                    op: BinaryOp::Offset,
+                    l: v22,
+                    r: v18,
+                    ty: PTR_CONST_NODE,
+                },
+                PTR_CONST_NODE,
+                O,
+            );
+            let v24 = b.op(
+                entry,
+                OpKind::Cast {
+                    kind: CastKind::Transmute,
+                    v: v23,
+                    from: PTR_CONST_NODE,
+                    to: NONNULL_NODE,
+                },
+                NONNULL_NODE,
+                O,
+            );
+            let v25 = b.op(
+                entry,
+                OpKind::Cast {
+                    kind: CastKind::Transmute,
+                    v: v24,
+                    from: NONNULL_NODE,
+                    to: target_ref_ty,
+                },
+                target_ref_ty,
+                O,
+            );
+
+            let hot_size = match case {
+                Case::ImmutableNodesBetween | Case::MutableRefTarget => {
+                    let rc_ptr = b.op(
+                        entry,
+                        OpKind::BorrowView {
+                            root: Root::Value(v25),
+                            path: vec![
+                                Proj::Deref,
+                                Proj::Field {
+                                    field: 0,
+                                    ty: RC_CONTENT,
+                                },
+                            ],
+                            mutable: false,
+                        },
+                        REF_RC,
+                        O,
+                    );
+                    let _rc_inner = b.op(
+                        entry,
+                        OpKind::Call {
+                            callee: RCallee::Direct {
+                                item: item(881),
+                                link_name: rc_deref_sym,
+                            },
+                            args: vec![rc_ptr],
+                            track_caller: CallerLocation::None,
+                            semantic: CallSemantic::Standard(StandardOperation::RcDeref),
+                        },
+                        REF_U32_THIN,
+                        O,
+                    );
+                    let sz_ptr = b.op(
+                        entry,
+                        OpKind::BorrowView {
+                            root: Root::Value(v25),
+                            path: vec![Proj::Deref, Proj::Field { field: 1, ty: U32 }],
+                            mutable: false,
+                        },
+                        REF_U32_THIN,
+                        O,
+                    );
+                    b.op(entry, OpKind::Deref(sz_ptr), U32, O)
+                }
+                Case::MismatchedPointeeTransmute => b.op(entry, OpKind::Deref(v25), U32, O),
+            };
+            let cond = b.op(
+                entry,
+                OpKind::Binary {
+                    op: BinaryOp::Lt,
+                    l: hot_size,
+                    r: limit,
+                    ty: U32,
+                },
+                BOOL,
+                O,
+            );
+            let cold_bb = b.block();
+            let skip_bb = b.block();
+            b.terminate(
+                entry,
+                RTerm::Switch {
+                    scrut: cond,
+                    scrut_ty: BOOL,
+                    cases: vec![SwitchCase::bare(1, cold_bb)],
+                    default: BlockTarget::bare(skip_bb),
+                },
+            );
+            let moved_arg = b.op(cold_bb, OpKind::Move(v25), target_ref_ty, O);
+            let cb_res = b.op(
+                cold_bb,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: item(882),
+                        link_name: cb_sym,
+                    },
+                    args: vec![moved_arg],
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Ordinary,
+                },
+                U32,
+                O,
+            );
+            b.terminate(cold_bb, RTerm::Return(Some(cb_res)));
+            b.terminate(skip_bb, RTerm::Return(Some(hot_size)));
+
+            let mut func = b.finish();
+            func.verify(&interns.types)
+                .expect("pre verify offset chain");
+            let changed = sink_pure_ops_standalone(&mut func, &interns.types);
+            func.verify(&interns.types)
+                .expect("post verify offset chain");
+            (func, changed, entry, cold_bb, v23, v24, v25)
+        };
+
+        // 1. Positive (`nodes_between`): immutable `Offset -> Transmute -> Transmute` splits hot
+        //    `BorrowView([Deref, Field])` reads and sinks the escaping `v23, v24, v25` chain strictly
+        //    inside `cold_bb`.
+        let (func, changed, entry, cold_bb, v23, v24, v25) = run_case(Case::ImmutableNodesBetween);
+        assert!(
+            changed,
+            "immutable Offset+Transmute chain must split and sink"
+        );
+        for sunk_v in [v23, v24, v25] {
+            assert!(
+                func.blocks[cold_bb]
+                    .plain_ops
+                    .iter()
+                    .any(|op| op.result == Some(sunk_v)),
+                "escaping offset-chain value {sunk_v:?} must sink into cold_bb"
+            );
+            assert!(
+                !func.blocks[entry]
+                    .plain_ops
+                    .iter()
+                    .any(|op| op.result == Some(sunk_v)),
+                "escaping offset-chain value {sunk_v:?} must leave entry"
+            );
+        }
+
+        // 2-3. Negatives: `&mut` target and mismatched-pointee `Transmute` MUST fail closed!
+        for (label, case) in [
+            ("mutable &mut Node", Case::MutableRefTarget),
+            (
+                "mismatched pointee Transmute",
+                Case::MismatchedPointeeTransmute,
+            ),
+        ] {
+            let (func_neg, _changed_neg, entry_neg, cold_neg, v23_neg, _, v25_neg) = run_case(case);
+            assert!(
+                func_neg.blocks[entry_neg]
+                    .plain_ops
+                    .iter()
+                    .any(|op| op.result == Some(v23_neg))
+                    && !func_neg.blocks[cold_neg]
+                        .plain_ops
+                        .iter()
+                        .any(|op| op.result == Some(v25_neg)),
+                "{label} must fail closed and keep offset chain in entry"
             );
         }
     }

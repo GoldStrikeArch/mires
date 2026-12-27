@@ -1358,6 +1358,191 @@ pub(crate) fn classify_tier1_i64_layout(
     Some((val, signed))
 }
 
+/// Classifies an indirect, drop-free, `Freeze` composite type `ty` (struct, tuple, or fixed array)
+/// whose transitive leaves are all direct immutable JS primitives, returning the exact
+/// [`super::ShallowCopyPlan`] to clone a value without aliasing.
+///
+/// Callers MUST pair this with a MIR bitwise-copy proof from `plan::native_types` (to rule out
+/// non-`Copy` structs with custom `impl Clone` side effects). Always fails closed (`None`) on
+/// `needs_drop()`, `!is_freeze` (`UnsafeCell`/`Cell`/`RefCell`), unions, payload enums, `Rc`/`Vec`/
+/// `String`/host boundaries, `"__proto__"` keys, or mixed 64-bit + nested indirect structs.
+pub(crate) fn classify_shallow_copy_plan(
+    table: &TypeTable,
+    interns: &Interns,
+    ty: TypeId,
+    fat_str: bool,
+) -> Option<super::ShallowCopyPlan> {
+    let peeled = table.peeled(ty);
+    let desc = table.get(peeled)?;
+    if !desc.js.is_indirect {
+        return None;
+    }
+    let (plan, _) = classify_shallow_copy_inner(table, interns, peeled, fat_str, 0)?;
+    if matches!(plan, super::ShallowCopyPlan::Leaf) {
+        None
+    } else {
+        Some(plan)
+    }
+}
+
+/// Returns `(plan, has_i64_or_u64_leaf)`.
+fn classify_shallow_copy_inner(
+    table: &TypeTable,
+    interns: &Interns,
+    ty: TypeId,
+    fat_str: bool,
+    depth: u8,
+) -> Option<(super::ShallowCopyPlan, bool)> {
+    if depth >= 8 {
+        return None;
+    }
+    let peeled = table.peeled(ty);
+    let desc = table.get(peeled)?;
+    if !desc.layout.is_sized()
+        || desc.layout.needs_drop()
+        || desc.layout.has_own_drop()
+        || !desc.js.is_freeze
+        || desc.js.crosses_transparent_union
+        || desc.candidate() != RepresentationCandidate::None
+        || desc.boundary_kind() != BoundaryKind::None
+        || desc.boundary() != PinnedBoundary::None
+    {
+        return None;
+    }
+    if desc.layout.is_zst() {
+        return Some((super::ShallowCopyPlan::Leaf, false));
+    }
+    if !desc.js.is_indirect {
+        match desc.kind {
+            TypeKind::Bool | TypeKind::Char | TypeKind::Float(_) => {
+                return Some((super::ShallowCopyPlan::Leaf, false));
+            }
+            TypeKind::Integer { width, .. } => {
+                let is_wide_int = matches!(width, IntWidth::W64 | IntWidth::W128);
+                return Some((super::ShallowCopyPlan::Leaf, is_wide_int));
+            }
+            TypeKind::Reference {
+                pointee,
+                mutable: false,
+            } if !fat_str
+                && table
+                    .get(table.peeled(pointee))
+                    .is_some_and(|p| p.kind == TypeKind::Str) =>
+            {
+                return Some((super::ShallowCopyPlan::Leaf, false));
+            }
+            TypeKind::Adt {
+                kind: AdtKind::Enum { .. },
+                ..
+            } if matches!(
+                desc.js.enum_repr(),
+                Some(crate::jir::types::WireEnumRepr::Number { .. })
+            ) =>
+            {
+                return Some((super::ShallowCopyPlan::Leaf, false));
+            }
+            _ => return None,
+        }
+    }
+    match &desc.kind {
+        TypeKind::Adt {
+            kind: AdtKind::Struct { fields, .. },
+            ..
+        } => {
+            if fields.is_empty() || fields.len() > 24 {
+                return None;
+            }
+            let omit_zst =
+                crate::lower::js::value::can_omit_zst_struct_fields(table, interns, peeled);
+            let mut out_fields = Vec::with_capacity(fields.len());
+            let mut any_nested_indirect = false;
+            let mut any_wide_int = false;
+            let mut any_indexed_key = false;
+            for f in fields {
+                if table.is_zst(f.ty) {
+                    if !omit_zst {
+                        // Fail closed when a non-omitted ZST field exists in an indirect struct.
+                        return None;
+                    }
+                    continue;
+                }
+                let key = match f.key {
+                    crate::jir::types::FieldKey::Name(sym) => {
+                        let name = interns.str(sym)?;
+                        if name == "__proto__" || name.is_empty() {
+                            return None;
+                        }
+                        super::ShallowFieldKey::Name(name.to_owned())
+                    }
+                    crate::jir::types::FieldKey::Index(i) => {
+                        any_indexed_key = true;
+                        super::ShallowFieldKey::Index(i)
+                    }
+                    crate::jir::types::FieldKey::Transparent => return None,
+                };
+                let (sub_plan, sub_wide) =
+                    classify_shallow_copy_inner(table, interns, f.ty, fat_str, depth + 1)?;
+                if !matches!(sub_plan, super::ShallowCopyPlan::Leaf) {
+                    any_nested_indirect = true;
+                }
+                any_wide_int |= sub_wide;
+                out_fields.push((key, sub_plan));
+            }
+            if out_fields.is_empty() {
+                return None;
+            }
+            if any_wide_int {
+                // `smi_fields` may split `i64`/`u64` fields on plain structs into `f$lo`/`f$hi`.
+                // `Object.assign({}, v)` copies every own enumerable primitive property accurately
+                // ONLY when there are zero nested indirect aggregates (which would alias) and no
+                // `__proto__` keys (already rejected above).
+                if any_nested_indirect || any_indexed_key {
+                    return None;
+                }
+                Some((super::ShallowCopyPlan::FlatObjectAssign, true))
+            } else {
+                Some((super::ShallowCopyPlan::Struct(out_fields), false))
+            }
+        }
+        TypeKind::Tuple(elems) => {
+            if elems.is_empty() || elems.len() > 24 {
+                return None;
+            }
+            let mut sub_plans = Vec::with_capacity(elems.len());
+            let mut any_nested_indirect = false;
+            let mut any_wide_int = false;
+            for &elem_ty in elems {
+                let (sub_plan, sub_wide) =
+                    classify_shallow_copy_inner(table, interns, elem_ty, fat_str, depth + 1)?;
+                if !matches!(sub_plan, super::ShallowCopyPlan::Leaf) {
+                    any_nested_indirect = true;
+                }
+                any_wide_int |= sub_wide;
+                sub_plans.push(sub_plan);
+            }
+            if !any_nested_indirect {
+                Some((super::ShallowCopyPlan::ArraySlice, any_wide_int))
+            } else {
+                Some((super::ShallowCopyPlan::Tuple(sub_plans), any_wide_int))
+            }
+        }
+        TypeKind::Array { element, length } => {
+            if *length == 0 {
+                return None;
+            }
+            let (elem_plan, elem_wide) =
+                classify_shallow_copy_inner(table, interns, *element, fat_str, depth + 1)?;
+            if matches!(elem_plan, super::ShallowCopyPlan::Leaf) {
+                // Works identically across `Array`, `TypedArray`, and `i64_pair` flat `Int32Array`.
+                Some((super::ShallowCopyPlan::ArraySlice, elem_wide))
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
 /// Builds Phase C non-escaping `entry()` scalarization metadata for a committed `StdHashMap`,
 /// `BTreeMap`, or `HostHashMap` `entry` item, returning `None` if the key/value layout falls
 /// outside the zero-alloc scalarization set.
@@ -1369,7 +1554,15 @@ pub(crate) fn classify_entry_meta(
     storage: MapStorage,
     cfg: MapLowerConfig,
 ) -> Option<MapEntryMeta> {
-    classify_entry_meta_with_proofs(cx, kind, map_ty, storage, cfg, &MapProofs::default())
+    classify_entry_meta_with_proofs(
+        cx,
+        kind,
+        map_ty,
+        storage,
+        cfg,
+        &BTreeSet::new(),
+        &MapProofs::default(),
+    )
 }
 
 pub(crate) fn classify_entry_meta_with_proofs(
@@ -1378,6 +1571,7 @@ pub(crate) fn classify_entry_meta_with_proofs(
     map_ty: TypeId,
     storage: MapStorage,
     cfg: MapLowerConfig,
+    committed_rcfree: &BTreeSet<TypeId>,
     proofs: &MapProofs,
 ) -> Option<MapEntryMeta> {
     if !matches!(
@@ -1405,7 +1599,7 @@ pub(crate) fn classify_entry_meta_with_proofs(
         return None;
     }
     let validated =
-        validate_collection_desc_with_proofs(cx, kind, map_ty, &BTreeSet::new(), proofs).ok()?;
+        validate_collection_desc_with_proofs(cx, kind, map_ty, committed_rcfree, proofs).ok()?;
     let (_, v_desc) = validated.val?;
     if storage.js_map_value_mode().is_unboxed() && !v_desc.layout.is_zst() && !v_desc.js.is_indirect
     {
@@ -2113,6 +2307,7 @@ mod w9b_tests {
                 iter: super::super::JsMapIterMode::Live,
             },
             MapLowerConfig::default(),
+            &BTreeSet::new(),
             &MapProofs {
                 obj_id_raw_ptr: Some(ObjIdRawPtrMode::UnwrapSlotToObj),
                 ..MapProofs::default()
@@ -2132,6 +2327,7 @@ mod w9b_tests {
                 iter: super::super::JsMapIterMode::Live,
             },
             MapLowerConfig::default(),
+            &BTreeSet::new(),
             &MapProofs {
                 obj_id_raw_ptr: Some(ObjIdRawPtrMode::DirectObj),
                 ..MapProofs::default()

@@ -649,15 +649,16 @@ fn finalize_partition_heap_solve(
     } else {
         world2_mode
     };
-    let noop_drop_dyn_principals = solve_noop_drop_dyn_principals_for_partition(
-        facts,
-        index,
-        scratch,
-        &dyn_flags,
-        &vec_internally_accessed,
-        &rc_retyped,
-        &native_rc_plan,
-    );
+    let (noop_drop_dyn_principals, noop_drop_dyn_tys) =
+        solve_noop_drop_dyn_principals_for_partition(
+            facts,
+            index,
+            scratch,
+            &dyn_flags,
+            &vec_internally_accessed,
+            &rc_retyped,
+            &native_rc_plan,
+        );
     let plan_flags = HeapPlanFlags::empty()
         .with(HeapPlanFlags::NATIVE_STRING, next_string)
         .with(
@@ -686,6 +687,7 @@ fn finalize_partition_heap_solve(
         rc_retyped,
         native_rc_plan,
         noop_drop_dyn_principals,
+        noop_drop_dyn_tys,
         isolated_raw_alloc_needs_byte_slice_ref,
         ptr_world,
     });
@@ -723,6 +725,7 @@ struct FinalHeapPlanParts {
     rc_retyped: TrackedSet<TypeId>,
     native_rc_plan: NativeRcPlan,
     noop_drop_dyn_principals: BTreeSet<DefinitionId>,
+    noop_drop_dyn_tys: BTreeSet<TypeId>,
     isolated_raw_alloc_needs_byte_slice_ref: bool,
     ptr_world: PtrWorldPlan,
 }
@@ -793,6 +796,7 @@ fn build_final_heap_plan(parts: FinalHeapPlanParts) -> HeapPlan {
         ptr_world: Some(parts.ptr_world),
         native_rc: parts.native_rc_plan,
         noop_drop_dyn_principals: parts.noop_drop_dyn_principals,
+        noop_drop_dyn_tys: parts.noop_drop_dyn_tys,
     });
     plan
 }
@@ -1335,6 +1339,8 @@ struct FastBoxScanAcc {
     ref_to_raw_slot_ptrs: LookupSet<HashFieldSlotKey>,
     needs_weakmap_box: LookupSet<DefinitionId>,
     raw_field_projected: FastBoxedSet,
+    adt_inline_embeds_known: LookupMap<DefinitionId, LookupSet<DefinitionId>>,
+    adt_inline_embeds_opaque: LookupSet<DefinitionId>,
 }
 
 impl FastBoxScanAcc {
@@ -1434,6 +1440,14 @@ impl FastBoxScanAcc {
             .extend(other.needs_weakmap_box.iter().copied());
         self.raw_field_projected
             .merge_compact(&other.raw_field_projected);
+        for (def, embedded) in &other.adt_inline_embeds_known {
+            self.adt_inline_embeds_known
+                .entry(*def)
+                .or_default()
+                .extend(embedded.iter().copied());
+        }
+        self.adt_inline_embeds_opaque
+            .extend(other.adt_inline_embeds_opaque.iter().copied());
     }
 
     fn into_box_scan_acc(self) -> BoxScanAcc {
@@ -1549,6 +1563,15 @@ impl FastBoxScanAcc {
                 .collect(),
             needs_weakmap_box: self.needs_weakmap_box.into_btree_set(),
             raw_field_projected: self.raw_field_projected.into_boxed_set(),
+            adt_inline_embeds: super::super::boxes::AdtInlineEmbeds {
+                known: self
+                    .adt_inline_embeds_known
+                    .into_sorted_vec()
+                    .into_iter()
+                    .map(|(d, s)| (d, s.into_btree_set()))
+                    .collect(),
+                opaque: self.adt_inline_embeds_opaque.into_btree_set(),
+            },
         }
     }
 }
@@ -2388,9 +2411,9 @@ fn solve_noop_drop_dyn_principals_dense(
     reachable_jir_list: &[u32],
     fallback_items_list: &[u32],
     env: &DynDropSolveEnv<'_>,
-) -> BTreeSet<DefinitionId> {
+) -> (BTreeSet<DefinitionId>, BTreeSet<TypeId>) {
     if env.has_fallback_fn {
-        return BTreeSet::new();
+        return (BTreeSet::new(), BTreeSet::new());
     }
     let mut func_facts: Vec<&DynDropFuncFacts> = Vec::new();
     for &idx in reachable_jir_list {
@@ -2407,7 +2430,7 @@ fn solve_noop_drop_dyn_principals_dense(
         let item = &index.items[idx as usize];
         let pf = facts[item.part_idx as usize];
         match item.fact.kind {
-            ItemKind::Fn => return BTreeSet::new(),
+            ItemKind::Fn => return (BTreeSet::new(), BTreeSet::new()),
             ItemKind::Static => {
                 if let Some(ff) = pf.dyn_drop_funcs.get(&item.local_idx) {
                     func_facts.push(ff);
@@ -2416,6 +2439,7 @@ fn solve_noop_drop_dyn_principals_dense(
             ItemKind::Vtable => {
                 let resolved = match pf.dyn_drop_vtables.get(&item.local_idx) {
                     Some(vt) => DynDropVtableFact {
+                        concrete: vt.concrete,
                         trait_ref: vt.trait_ref,
                         opaque: vt.opaque,
                         drop_deps: vt.drop_deps.clone(),
@@ -2426,6 +2450,7 @@ fn solve_noop_drop_dyn_principals_dense(
                             .collect(),
                     },
                     None => DynDropVtableFact {
+                        concrete: None,
                         trait_ref: None,
                         opaque: true,
                         drop_deps: VtableDropDeps {
@@ -2466,7 +2491,7 @@ fn solve_noop_drop_dyn_principals_for_partition(
     vec_internally_accessed: &TrackedSet<TypeId>,
     rc_retyped: &TrackedSet<TypeId>,
     native_rc_plan: &NativeRcPlan,
-) -> BTreeSet<DefinitionId> {
+) -> (BTreeSet<DefinitionId>, BTreeSet<TypeId>) {
     let empty_vec_from_raw = TrackedSet::empty();
     solve_noop_drop_dyn_principals_dense(
         facts,

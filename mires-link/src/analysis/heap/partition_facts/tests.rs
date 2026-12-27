@@ -465,7 +465,19 @@ fn wire_round_trip_and_fail_closed_corruption() {
             FieldSlotKey::PtrStr,
             FieldSlotKey::PtrSlice,
             FieldSlotKey::PtrDyn,
-            FieldSlotKey::PtrOther,
+            FieldSlotKey::PtrAdt(def_b),
+            FieldSlotKey::PtrInt(IntWidth::W32, false),
+            FieldSlotKey::PtrInt(IntWidth::W64, true),
+            FieldSlotKey::PtrFloat(FloatWidth::F64),
+            FieldSlotKey::PtrBool,
+            FieldSlotKey::PtrChar,
+            FieldSlotKey::PtrFn,
+            FieldSlotKey::PtrTuple(2),
+            FieldSlotKey::PtrArray(4),
+            FieldSlotKey::PtrPtr,
+            FieldSlotKey::PtrClosure(def_c),
+            FieldSlotKey::PtrForeign(def_a),
+            FieldSlotKey::PtrOpaque,
             FieldSlotKey::FnPtr,
             FieldSlotKey::Tuple(3),
             FieldSlotKey::Array(8),
@@ -474,6 +486,10 @@ fn wire_round_trip_and_fail_closed_corruption() {
         ref_to_raw_slot_ptrs: BTreeSet::from([FieldSlotKey::Int(IntWidth::W64, true)]),
         needs_weakmap_box: BTreeSet::from([def_a, def_c]),
         raw_field_projected: boxed_set.clone(),
+        adt_inline_embeds: super::super::boxes::AdtInlineEmbeds {
+            known: BTreeMap::from([(def_a, BTreeSet::from([def_b]))]),
+            opaque: BTreeSet::from([def_c]),
+        },
     };
     assert!(!acc.is_empty());
 
@@ -696,17 +712,23 @@ fn wire_round_trip_and_fail_closed_corruption() {
             },
         )]),
         referenced_dyn_principals: vec![def_b],
+        referenced_dyn_tys: vec![TypeId(30)],
         dyn_drop_funcs: BTreeMap::from([(
             0,
             crate::analysis::heap::containers::DynDropFuncFacts {
                 fail_closed_all: false,
                 disqualified: vec![def_c],
                 upcast_edges: vec![(def_a, def_b)],
+                disqualified_dyn_tys: vec![TypeId(31)],
+                unsize_edges: vec![(TypeId(30), def_b, TypeId(40))],
+                dyn_ty_upcast_edges: vec![((TypeId(32), def_a), (TypeId(30), def_b))],
+                opaque_unsize_principals: vec![def_c],
             },
         )]),
         dyn_drop_vtables: BTreeMap::from([(
             1,
             crate::analysis::heap::containers::DynDropVtableFact {
+                concrete: Some(TypeId(40)),
                 trait_ref: Some(def_b),
                 opaque: false,
                 drop_deps: crate::analysis::heap::containers::VtableDropDeps {
@@ -717,6 +739,7 @@ fn wire_round_trip_and_fail_closed_corruption() {
                     req_native_vecs: vec![TypeId(10)],
                     req_unobserved_native_rcs: vec![TypeId(20)],
                     req_noop_dyn_principals: vec![def_a],
+                    req_noop_dyn_tys: vec![(TypeId(32), def_a)],
                 },
                 super_vtables: vec![s_vt_a],
             },
@@ -2964,6 +2987,7 @@ fn addr_free_ref_params_slice_hash_tracks_relevant_and_ignores_unrelated() {
         item_rc_call_edges: BTreeMap::new(),
         native_rc_audit: BTreeMap::new(),
         referenced_dyn_principals: Vec::new(),
+        referenced_dyn_tys: Vec::new(),
         dyn_drop_funcs: BTreeMap::new(),
         dyn_drop_vtables: BTreeMap::new(),
     };
@@ -6994,5 +7018,1015 @@ fn per_principal_dyn_unref_thinlto_parity_and_str_slice_field_tracking() {
     assert!(
         !plan.ty_needs_field_box_tracking(&interns.types, slice_u32_ty),
         "unboxed [u32] must not require field box tracking"
+    );
+}
+
+#[test]
+fn parity_field_slot_ptr_split_and_narrowed_sole_adt_embeds() {
+    use mires_object::jir::semantic::ConstTree;
+
+    let mut interns = Interns::new();
+    let unit_ty = TypeId(1);
+    let u32_ty = TypeId(2);
+    let bool_ty = TypeId(3);
+    let a_ty = TypeId(4);
+    let b_ty = TypeId(5);
+    let ref_a_ty = TypeId(6);
+    let raw_a_ty = TypeId(7);
+    let ref_b_ty = TypeId(8);
+    let box_a_ty = TypeId(9);
+    let box_b_ty = TypeId(10);
+    let ref_box_a_ty = TypeId(11);
+    let ref_box_b_ty = TypeId(12);
+    let schema_ty = TypeId(13);
+    let ref_schema_ty = TypeId(14);
+    let raw_schema_ty = TypeId(15);
+    let map_ty = TypeId(16);
+    let ref_map_ty = TypeId(17);
+    let other_ty = TypeId(18);
+    let ref_other_ty = TypeId(19);
+    let raw_other_ty = TypeId(20);
+    let wrap_ty = TypeId(21);
+    let ref_wrap_ty = TypeId(22);
+    let raw_wrap_ty = TypeId(23);
+
+    let def_a = DefinitionId {
+        crate_id: 21,
+        local_hash: 1,
+    };
+    let def_b = DefinitionId {
+        crate_id: 21,
+        local_hash: 2,
+    };
+    let def_box_a = DefinitionId {
+        crate_id: 21,
+        local_hash: 3,
+    };
+    let def_box_b = DefinitionId {
+        crate_id: 21,
+        local_hash: 4,
+    };
+    let def_schema = DefinitionId {
+        crate_id: 21,
+        local_hash: 5,
+    };
+    let def_map = DefinitionId {
+        crate_id: 21,
+        local_hash: 6,
+    };
+    let def_other = DefinitionId {
+        crate_id: 21,
+        local_hash: 7,
+    };
+    let def_wrap = DefinitionId {
+        crate_id: 21,
+        local_hash: 8,
+    };
+
+    let s_a = interns.intern_str("A");
+    let s_b = interns.intern_str("B");
+    let s_ba = interns.intern_str("BoxA");
+    let s_bb = interns.intern_str("BoxB");
+    let s_schema = interns.intern_str("Schema");
+    let s_map = interns.intern_str("HashMap");
+    let s_other = interns.intern_str("Other");
+    let s_wrap = interns.intern_str("Wrap");
+    let s_f = interns.intern_str("f");
+    let s_entry_map = interns.intern_str("hashmap_entry");
+
+    interns
+        .types
+        .insert(mk_desc(1, TypeKind::Tuple(vec![]), 0, false));
+    interns.types.insert(mk_desc(
+        2,
+        TypeKind::Integer {
+            signed: false,
+            width: IntWidth::W32,
+        },
+        4,
+        false,
+    ));
+    interns.types.insert(mk_desc(3, TypeKind::Bool, 1, false));
+    interns.types.insert(mk_struct_desc(
+        4,
+        def_a,
+        s_a,
+        vec![FieldDescriptor {
+            key: FieldKey::Name(s_f),
+            ty: u32_ty,
+            offset: 0,
+        }],
+        4,
+        StructMeta::default(),
+    ));
+    interns.types.insert(mk_struct_desc(
+        5,
+        def_b,
+        s_b,
+        vec![FieldDescriptor {
+            key: FieldKey::Name(s_f),
+            ty: u32_ty,
+            offset: 0,
+        }],
+        4,
+        StructMeta::default(),
+    ));
+    interns
+        .types
+        .insert(mk_ptr_desc(6, a_ty, false, false, PointerForm::Thin));
+    interns
+        .types
+        .insert(mk_ptr_desc(7, a_ty, true, false, PointerForm::Slot));
+    interns
+        .types
+        .insert(mk_ptr_desc(8, b_ty, false, false, PointerForm::Thin));
+    interns.types.insert(mk_struct_desc(
+        9,
+        def_box_a,
+        s_ba,
+        vec![FieldDescriptor {
+            key: FieldKey::Name(s_f),
+            ty: ref_a_ty,
+            offset: 0,
+        }],
+        4,
+        StructMeta::default(),
+    ));
+    interns.types.insert(mk_struct_desc(
+        10,
+        def_box_b,
+        s_bb,
+        vec![FieldDescriptor {
+            key: FieldKey::Name(s_f),
+            ty: ref_b_ty,
+            offset: 0,
+        }],
+        4,
+        StructMeta::default(),
+    ));
+    interns
+        .types
+        .insert(mk_ptr_desc(11, box_a_ty, false, false, PointerForm::Thin));
+    interns
+        .types
+        .insert(mk_ptr_desc(12, box_b_ty, false, false, PointerForm::Thin));
+    interns.types.insert(mk_struct_desc(
+        13,
+        def_schema,
+        s_schema,
+        vec![FieldDescriptor {
+            key: FieldKey::Name(s_f),
+            ty: u32_ty,
+            offset: 0,
+        }],
+        4,
+        StructMeta::default(),
+    ));
+    interns
+        .types
+        .insert(mk_ptr_desc(14, schema_ty, false, false, PointerForm::Thin));
+    interns
+        .types
+        .insert(mk_ptr_desc(15, schema_ty, true, false, PointerForm::Slot));
+    interns.types.insert(mk_desc(
+        16,
+        TypeKind::Adt {
+            def: def_map,
+            args: vec![raw_schema_ty, u32_ty],
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
+            kind: AdtKind::Struct {
+                name: s_map,
+                fields: IndexVec::new(),
+                meta: StructMeta {
+                    boundary_kind: mires_object::jir::types::StructBoundaryKind::StdHashMap,
+                    ..StructMeta::default()
+                },
+            },
+        },
+        8,
+        true,
+    ));
+    interns
+        .types
+        .insert(mk_ptr_desc(17, map_ty, false, false, PointerForm::Thin));
+    interns.types.insert(mk_struct_desc(
+        18,
+        def_other,
+        s_other,
+        vec![FieldDescriptor {
+            key: FieldKey::Name(s_f),
+            ty: u32_ty,
+            offset: 0,
+        }],
+        4,
+        StructMeta::default(),
+    ));
+    interns
+        .types
+        .insert(mk_ptr_desc(19, other_ty, false, false, PointerForm::Thin));
+    interns
+        .types
+        .insert(mk_ptr_desc(20, other_ty, true, false, PointerForm::Slot));
+    interns.types.insert(mk_struct_desc(
+        21,
+        def_wrap,
+        s_wrap,
+        vec![FieldDescriptor {
+            key: FieldKey::Name(s_f),
+            ty: schema_ty,
+            offset: 0,
+        }],
+        4,
+        StructMeta::default(),
+    ));
+    interns
+        .types
+        .insert(mk_ptr_desc(22, wrap_ty, false, false, PointerForm::Thin));
+    interns
+        .types
+        .insert(mk_ptr_desc(23, wrap_ty, true, false, PointerForm::Slot));
+
+    let interns = Arc::new(interns);
+
+    let run_case = |box_wrapper_in_p1: bool| {
+        // Partition 0: holds `BoxA(&A)`, `BoxB(&B)`, and `Schema` identity-only `RawParts` map key.
+        let f0 = {
+            let mut fb = mires_jir_ssa::repr::FuncBuilder::new(
+                ItemId {
+                    definition: DefinitionId {
+                        crate_id: 21,
+                        local_hash: 101,
+                    },
+                    instantiation: 0,
+                },
+                Signature {
+                    arguments: vec![ref_box_a_ty, ref_box_b_ty, ref_schema_ty, ref_map_ty],
+                    result: unit_ty,
+                    abi: AbiSignature::default(),
+                },
+            );
+            let e = mires_jir_ssa::repr::FuncBuilder::ENTRY;
+            let p_ba = fb.param(ref_box_a_ty, NO_ORIGIN);
+            let p_bb = fb.param(ref_box_b_ty, NO_ORIGIN);
+            let p_sc = fb.param(ref_schema_ty, NO_ORIGIN);
+            let p_mp = fb.param(ref_map_ty, NO_ORIGIN);
+            let _ = fb.op(
+                e,
+                OpKind::BorrowView {
+                    root: Root::Value(p_ba),
+                    path: vec![
+                        Proj::Deref,
+                        Proj::Field {
+                            field: 0,
+                            ty: ref_a_ty,
+                        },
+                    ],
+                    mutable: false,
+                },
+                ref_a_ty,
+                NO_ORIGIN,
+            );
+            let _ = fb.op(
+                e,
+                OpKind::BorrowView {
+                    root: Root::Value(p_bb),
+                    path: vec![
+                        Proj::Deref,
+                        Proj::Field {
+                            field: 0,
+                            ty: ref_b_ty,
+                        },
+                    ],
+                    mutable: false,
+                },
+                ref_b_ty,
+                NO_ORIGIN,
+            );
+            let raw_sc = fb.op(
+                e,
+                OpKind::RawView {
+                    root: Root::Value(p_sc),
+                    path: vec![Proj::Deref],
+                    mutable: false,
+                },
+                raw_schema_ty,
+                NO_ORIGIN,
+            );
+            let _ = fb.op(
+                e,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: ItemId {
+                            definition: DefinitionId {
+                                crate_id: 21,
+                                local_hash: 103,
+                            },
+                            instantiation: 0,
+                        },
+                        link_name: s_entry_map,
+                    },
+                    args: vec![p_mp, raw_sc],
+                    semantic: CallSemantic::RawParts,
+                    track_caller: CallerLocation::None,
+                },
+                bool_ty,
+                NO_ORIGIN,
+            );
+            fb.terminate(e, RTerm::Return(None));
+            fb.finish()
+        };
+
+        // Partition 1: exposes raw ptr to `BoxA.f` (`PtrAdt(def_a)`) and boxes either unrelated
+        // `Other` or `Wrap { f: Schema }` (which inline-embeds `Schema`).
+        let (box_ref_ty, box_raw_ty) = if box_wrapper_in_p1 {
+            (ref_wrap_ty, raw_wrap_ty)
+        } else {
+            (ref_other_ty, raw_other_ty)
+        };
+        let f1 = {
+            let mut fb = mires_jir_ssa::repr::FuncBuilder::new(
+                ItemId {
+                    definition: DefinitionId {
+                        crate_id: 21,
+                        local_hash: 102,
+                    },
+                    instantiation: 0,
+                },
+                Signature {
+                    arguments: vec![ref_box_a_ty, box_ref_ty],
+                    result: unit_ty,
+                    abi: AbiSignature::default(),
+                },
+            );
+            let e = mires_jir_ssa::repr::FuncBuilder::ENTRY;
+            let p_ba = fb.param(ref_box_a_ty, NO_ORIGIN);
+            let p_bx = fb.param(box_ref_ty, NO_ORIGIN);
+            let raw_fa = fb.op(
+                e,
+                OpKind::RawView {
+                    root: Root::Value(p_ba),
+                    path: vec![
+                        Proj::Deref,
+                        Proj::Field {
+                            field: 0,
+                            ty: ref_a_ty,
+                        },
+                    ],
+                    mutable: false,
+                },
+                raw_a_ty,
+                NO_ORIGIN,
+            );
+            let _ = fb.op(
+                e,
+                OpKind::Cast {
+                    kind: CastKind::PointerExposeProvenance,
+                    v: raw_fa,
+                    from: raw_a_ty,
+                    to: u32_ty,
+                },
+                u32_ty,
+                NO_ORIGIN,
+            );
+            let raw_bx = fb.op(
+                e,
+                OpKind::RawView {
+                    root: Root::Value(p_bx),
+                    path: vec![Proj::Deref],
+                    mutable: false,
+                },
+                box_raw_ty,
+                NO_ORIGIN,
+            );
+            let _ = fb.op(
+                e,
+                OpKind::Cast {
+                    kind: CastKind::PointerExposeProvenance,
+                    v: raw_bx,
+                    from: box_raw_ty,
+                    to: u32_ty,
+                },
+                u32_ty,
+                NO_ORIGIN,
+            );
+            let _c0 = fb.op(e, OpKind::Const(ConstTree::Unit), unit_ty, NO_ORIGIN);
+            fb.terminate(e, RTerm::Return(None));
+            fb.finish()
+        };
+
+        let n0 = JsName::from("p0_slots_and_schema");
+        let n1 = JsName::from("p1_observe_a_and_other");
+        let mut table = BTreeMap::new();
+        table.insert(
+            n0.clone(),
+            mk_fn_item(FnItemSpec {
+                name: "p0_slots_and_schema",
+                crate_name: "app",
+                debug_path: "app::p0_slots_and_schema",
+                root: true,
+                provider: AllocatorProvider::Default,
+                interns: interns.clone(),
+                semantic: BodySemantic::Ordinary,
+                refs: &[],
+                crate_id: 21,
+                local_hash: 101,
+            }),
+        );
+        table.insert(
+            n1.clone(),
+            mk_fn_item(FnItemSpec {
+                name: "p1_observe_a_and_other",
+                crate_name: "app",
+                debug_path: "app::p1_observe_a_and_other",
+                root: true,
+                provider: AllocatorProvider::Default,
+                interns: interns.clone(),
+                semantic: BodySemantic::Ordinary,
+                refs: &[],
+                crate_id: 21,
+                local_hash: 102,
+            }),
+        );
+        let mut funcs: BTreeMap<JsName, Result<Func, Decline>> = BTreeMap::new();
+        funcs.insert(n0.clone(), Ok(f0));
+        funcs.insert(n1.clone(), Ok(f1));
+        let partitions = vec![vec![n0], vec![n1]];
+        assert_full_parity(
+            &table,
+            &funcs,
+            &partitions,
+            &speed_opts(),
+            ParityConfig::default(),
+        )
+    };
+
+    let solved_clean = run_case(false);
+    let plan_clean = &solved_clean.analysis.plan;
+    assert!(plan_clean.ty_needs_field_box_tracking(&interns.types, box_a_ty));
+    assert!(
+        !plan_clean.ty_needs_field_box_tracking(&interns.types, box_b_ty),
+        "PtrAdt(def_a) in P1 must NOT poison BoxB(&B) in P0 across ThinLTO partitions"
+    );
+    assert!(
+        !plan_clean.ty_needs_field_box_tracking(&interns.types, schema_ty),
+        "unrelated boxed Other in P1 must NOT force Schema identity-only map key in P0 into boxed_defs"
+    );
+    assert!(
+        !solved_clean.analysis.plain_box_only,
+        "elided identity_map_key_ptrs MUST keep plain_box_only = false across ThinLTO"
+    );
+
+    let solved_embed = run_case(true);
+    let plan_embed = &solved_embed.analysis.plan;
+    assert!(
+        plan_embed.ty_needs_field_box_tracking(&interns.types, schema_ty),
+        "boxed Wrap{{Schema}} in P1 MUST propagate AdtInlineEmbeds across ThinLTO and box Schema"
+    );
+}
+
+#[test]
+fn parity_per_monomorphized_noop_drop_dyn_tys_and_narrow_hash() {
+    use mires_object::item::ItemKind;
+    use mires_object::jir::types::DropKind;
+
+    let mut interns = Interns::new();
+    let unit_ty = TypeId(1);
+    let u32_ty = TypeId(2);
+    let clos_clean_ty = TypeId(3);
+    let clos_drop_ty = TypeId(4);
+    let dyn_clean_ty = TypeId(5);
+    let dyn_drop_ty = TypeId(6);
+    let ref_clos_clean_ty = TypeId(7);
+    let ref_clos_drop_ty = TypeId(8);
+    let ref_dyn_clean_ty = TypeId(9);
+    let ref_dyn_drop_ty = TypeId(10);
+    let rc_dyn_clean_ty = TypeId(11);
+    let rc_dyn_drop_ty = TypeId(12);
+    let dyn_other_ty = TypeId(13);
+    let clos_unacc_ty = TypeId(14);
+
+    let def_fn = DefinitionId {
+        crate_id: 1,
+        local_hash: 500,
+    };
+    let def_clean = DefinitionId {
+        crate_id: 22,
+        local_hash: 1,
+    };
+    let def_drop = DefinitionId {
+        crate_id: 22,
+        local_hash: 2,
+    };
+    let def_unacc = DefinitionId {
+        crate_id: 22,
+        local_hash: 3,
+    };
+    let def_rc = DefinitionId {
+        crate_id: 1,
+        local_hash: 501,
+    };
+
+    let s_clean = interns.intern_str("ClosClean");
+    let s_drop = interns.intern_str("ClosDrop");
+    let s_unacc = interns.intern_str("ClosUnacc");
+    let s_rc = interns.intern_str("Rc");
+    let s_f = interns.intern_str("f");
+    let s_drop_fn = interns.intern_str("clos_drop_glue");
+    let s_user_drop = interns.intern_str("user_drop_effect");
+
+    interns
+        .types
+        .insert(mk_desc(1, TypeKind::Tuple(vec![]), 0, false));
+    interns.types.insert(mk_desc(
+        2,
+        TypeKind::Integer {
+            signed: false,
+            width: IntWidth::W32,
+        },
+        4,
+        false,
+    ));
+    interns.types.insert(mk_struct_desc(
+        3,
+        def_clean,
+        s_clean,
+        vec![FieldDescriptor {
+            key: FieldKey::Name(s_f),
+            ty: u32_ty,
+            offset: 0,
+        }],
+        4,
+        StructMeta::default(),
+    ));
+    let mut drop_desc = mk_struct_desc(
+        4,
+        def_drop,
+        s_drop,
+        vec![FieldDescriptor {
+            key: FieldKey::Name(s_f),
+            ty: u32_ty,
+            offset: 0,
+        }],
+        4,
+        StructMeta::default(),
+    );
+    drop_desc.layout = drop_desc.layout.with_drop(DropKind::Own);
+    interns.types.insert(drop_desc);
+    let mut unacc_desc = mk_struct_desc(
+        14,
+        def_unacc,
+        s_unacc,
+        vec![FieldDescriptor {
+            key: FieldKey::Name(s_f),
+            ty: u32_ty,
+            offset: 0,
+        }],
+        4,
+        StructMeta::default(),
+    );
+    unacc_desc.layout = unacc_desc.layout.with_drop(DropKind::Own);
+    interns.types.insert(unacc_desc);
+
+    let mk_dyn = |id: u128| TypeDescriptor {
+        id: TypeId(id),
+        name: None,
+        kind: TypeKind::Dynamic {
+            principal: Some(def_fn),
+            auto: Vec::new(),
+        },
+        layout: LayoutFacts::unsized_layout(0, NonZeroU64::new(1).unwrap())
+            .with_drop(DropKind::Structural),
+        js: JsFacts::plain(TypeId(id)),
+    };
+    interns.types.insert(mk_dyn(5));
+    interns.types.insert(mk_dyn(6));
+    interns.types.insert(mk_dyn(13));
+    interns.types.insert(mk_ptr_desc(
+        7,
+        clos_clean_ty,
+        false,
+        false,
+        PointerForm::Thin,
+    ));
+    interns.types.insert(mk_ptr_desc(
+        8,
+        clos_drop_ty,
+        false,
+        false,
+        PointerForm::Thin,
+    ));
+    interns.types.insert(mk_ptr_desc(
+        9,
+        dyn_clean_ty,
+        false,
+        false,
+        PointerForm::FatDyn,
+    ));
+    interns.types.insert(mk_ptr_desc(
+        10,
+        dyn_drop_ty,
+        false,
+        false,
+        PointerForm::FatDyn,
+    ));
+    let mk_rc = |id: u128, payload: TypeId| {
+        let mut d = mk_desc(
+            id,
+            TypeKind::Adt {
+                def: def_rc,
+                args: vec![payload],
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: s_rc,
+                    fields: IndexVec::new(),
+                    meta: StructMeta {
+                        candidate: StructCandidate::Rc(HeapAllocator::Global),
+                        ..StructMeta::default()
+                    },
+                },
+            },
+            8,
+            true,
+        );
+        d.layout = d.layout.with_drop(DropKind::Own);
+        d
+    };
+    interns.types.insert(mk_rc(11, dyn_clean_ty));
+    interns.types.insert(mk_rc(12, dyn_drop_ty));
+    let interns = Arc::new(interns);
+
+    let mk_vt = |name: &str, hash: u64, concrete: TypeId, drop_link: Option<StrId>| {
+        let item_id = ItemId {
+            definition: DefinitionId {
+                crate_id: 22,
+                local_hash: hash,
+            },
+            instantiation: 0,
+        };
+        let drop_in_place = drop_link.map(|link_name| DirectItemRef {
+            item: ItemId {
+                definition: DefinitionId {
+                    crate_id: 22,
+                    local_hash: 88,
+                },
+                instantiation: 0,
+            },
+            link_name,
+        });
+        let body = Body::Vtable(VtableBody {
+            item: item_id,
+            concrete,
+            trait_ref: Some(def_fn),
+            size: 4,
+            align: NonZeroU64::new(4).unwrap(),
+            drop_in_place,
+            methods: Vec::new(),
+        });
+        let summary = ItemSummary::synthetic_available(JsName::from(name), Some(item_id))
+            .with_kind(ItemKind::Vtable)
+            .with_linkage(Linkage::internal());
+        LinkItem {
+            name: JsName::from(name),
+            kind: ItemKind::Vtable,
+            crate_name: "app".to_owned(),
+            debug_path: name.to_owned(),
+            js: String::new(),
+            refs: drop_link
+                .and_then(|l| interns.str(l))
+                .map(|s| BTreeSet::from([JsName::from(s)]))
+                .unwrap_or_default(),
+            zombies: Vec::new(),
+            linkage: Linkage::internal(),
+            synthesized: None,
+            map: Default::default(),
+            dts: None,
+            optimization: Default::default(),
+            allocator_provider: AllocatorProvider::Default,
+            jir: LinkJir::from_decoded(
+                summary,
+                body,
+                OriginTable::empty(StrId(0)),
+                interns.clone(),
+            ),
+        }
+    };
+
+    let build_scenario = |add_unaccounted_drop_vtable: bool| {
+        // Partition 0: unsizes `&ClosClean -> &dyn Fn(usize)` (`dyn_clean_ty`) internally without
+        // crossing the root/exported signature boundary.
+        let f0 = {
+            let mut fb = mires_jir_ssa::repr::FuncBuilder::new(
+                ItemId {
+                    definition: DefinitionId {
+                        crate_id: 22,
+                        local_hash: 10,
+                    },
+                    instantiation: 0,
+                },
+                Signature {
+                    arguments: vec![ref_clos_clean_ty],
+                    result: unit_ty,
+                    abi: AbiSignature::default(),
+                },
+            );
+            let e = mires_jir_ssa::repr::FuncBuilder::ENTRY;
+            let p0 = fb.param(ref_clos_clean_ty, NO_ORIGIN);
+            let _d = fb.op(
+                e,
+                OpKind::Cast {
+                    kind: CastKind::PointerCoercion,
+                    v: p0,
+                    from: ref_clos_clean_ty,
+                    to: ref_dyn_clean_ty,
+                },
+                ref_dyn_clean_ty,
+                NO_ORIGIN,
+            );
+            fb.terminate(e, RTerm::Return(None));
+            fb.finish()
+        };
+        // Partition 1: unsizes `&ClosDrop -> &dyn Fn(Droppable)` (`dyn_drop_ty`) internally.
+        let f1 = {
+            let mut fb = mires_jir_ssa::repr::FuncBuilder::new(
+                ItemId {
+                    definition: DefinitionId {
+                        crate_id: 22,
+                        local_hash: 11,
+                    },
+                    instantiation: 0,
+                },
+                Signature {
+                    arguments: vec![ref_clos_drop_ty],
+                    result: unit_ty,
+                    abi: AbiSignature::default(),
+                },
+            );
+            let e = mires_jir_ssa::repr::FuncBuilder::ENTRY;
+            let p0 = fb.param(ref_clos_drop_ty, NO_ORIGIN);
+            let _d = fb.op(
+                e,
+                OpKind::Cast {
+                    kind: CastKind::PointerCoercion,
+                    v: p0,
+                    from: ref_clos_drop_ty,
+                    to: ref_dyn_drop_ty,
+                },
+                ref_dyn_drop_ty,
+                NO_ORIGIN,
+            );
+            fb.terminate(e, RTerm::Return(None));
+            fb.finish()
+        };
+        // Drop glue for `ClosDrop` calling an observable user drop function.
+        let f_drop = {
+            let mut fb = mires_jir_ssa::repr::FuncBuilder::new(
+                ItemId {
+                    definition: DefinitionId {
+                        crate_id: 22,
+                        local_hash: 88,
+                    },
+                    instantiation: 0,
+                },
+                Signature {
+                    arguments: vec![ref_clos_drop_ty],
+                    result: unit_ty,
+                    abi: AbiSignature::default(),
+                },
+            );
+            let e = mires_jir_ssa::repr::FuncBuilder::ENTRY;
+            let _ = fb.param(ref_clos_drop_ty, NO_ORIGIN);
+            fb.effect(
+                e,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: ItemId {
+                            definition: DefinitionId {
+                                crate_id: 22,
+                                local_hash: 89,
+                            },
+                            instantiation: 0,
+                        },
+                        link_name: s_user_drop,
+                    },
+                    args: vec![],
+                    semantic: CallSemantic::Ordinary,
+                    track_caller: CallerLocation::None,
+                },
+                NO_ORIGIN,
+            );
+            fb.terminate(e, RTerm::Return(None));
+            fb.finish()
+        };
+        let f_user_drop = {
+            let mut fb = mires_jir_ssa::repr::FuncBuilder::new(
+                ItemId {
+                    definition: DefinitionId {
+                        crate_id: 22,
+                        local_hash: 89,
+                    },
+                    instantiation: 0,
+                },
+                Signature {
+                    arguments: vec![],
+                    result: unit_ty,
+                    abi: AbiSignature::default(),
+                },
+            );
+            fb.terminate(mires_jir_ssa::repr::FuncBuilder::ENTRY, RTerm::Return(None));
+            fb.finish()
+        };
+
+        let n0 = JsName::from("p0_unsize_clean");
+        let n1 = JsName::from("p1_unsize_drop");
+        let n_vt_clean = JsName::from("vt_clean");
+        let n_vt_drop = JsName::from("vt_drop");
+        let n_dg = JsName::from("clos_drop_glue");
+        let n_ud = JsName::from("user_drop_effect");
+
+        let mut table = BTreeMap::new();
+        table.insert(
+            n0.clone(),
+            mk_fn_item(FnItemSpec {
+                name: "p0_unsize_clean",
+                crate_name: "app",
+                debug_path: "app::p0_unsize_clean",
+                root: true,
+                provider: AllocatorProvider::Default,
+                interns: interns.clone(),
+                semantic: BodySemantic::Ordinary,
+                refs: &["vt_clean"],
+                crate_id: 22,
+                local_hash: 10,
+            }),
+        );
+        table.insert(
+            n1.clone(),
+            mk_fn_item(FnItemSpec {
+                name: "p1_unsize_drop",
+                crate_name: "app",
+                debug_path: "app::p1_unsize_drop",
+                root: true,
+                provider: AllocatorProvider::Default,
+                interns: interns.clone(),
+                semantic: BodySemantic::Ordinary,
+                refs: if add_unaccounted_drop_vtable {
+                    &["vt_drop", "vt_unaccounted"]
+                } else {
+                    &["vt_drop"]
+                },
+                crate_id: 22,
+                local_hash: 11,
+            }),
+        );
+        table.insert(
+            n_vt_clean.clone(),
+            mk_vt("vt_clean", 50, clos_clean_ty, None),
+        );
+        table.insert(
+            n_vt_drop.clone(),
+            mk_vt("vt_drop", 51, clos_drop_ty, Some(s_drop_fn)),
+        );
+        table.insert(
+            n_dg.clone(),
+            mk_fn_item(FnItemSpec {
+                name: "clos_drop_glue",
+                crate_name: "app",
+                debug_path: "app::clos_drop_glue",
+                root: false,
+                provider: AllocatorProvider::Default,
+                interns: interns.clone(),
+                semantic: BodySemantic::drop_glue(clos_drop_ty),
+                refs: &["user_drop_effect"],
+                crate_id: 22,
+                local_hash: 88,
+            }),
+        );
+        table.insert(
+            n_ud.clone(),
+            mk_fn_item(FnItemSpec {
+                name: "user_drop_effect",
+                crate_name: "app",
+                debug_path: "app::user_drop_effect",
+                root: false,
+                provider: AllocatorProvider::Default,
+                interns: interns.clone(),
+                semantic: BodySemantic::Ordinary,
+                refs: &[],
+                crate_id: 22,
+                local_hash: 89,
+            }),
+        );
+
+        let mut p1_members = vec![n1, n_vt_drop, n_dg.clone(), n_ud.clone()];
+        if add_unaccounted_drop_vtable {
+            // An unaccounted droppable vtable (concrete = `clos_unacc_ty` with `DropKind::Own`,
+            // never matched by any unsize edge in `dyn_drop_facts.unsize_edges`) MUST fail closed
+            // for the entire `def_fn`!
+            let n_vt_un = JsName::from("vt_unaccounted");
+            table.insert(
+                n_vt_un.clone(),
+                mk_vt("vt_unaccounted", 52, clos_unacc_ty, Some(s_drop_fn)),
+            );
+            p1_members.push(n_vt_un);
+        }
+
+        let mut funcs: BTreeMap<JsName, Result<Func, Decline>> = BTreeMap::new();
+        funcs.insert(n0.clone(), Ok(f0));
+        funcs.insert(JsName::from("p1_unsize_drop"), Ok(f1));
+        funcs.insert(n_dg, Ok(f_drop));
+        funcs.insert(n_ud, Ok(f_user_drop));
+        let partitions = vec![vec![n0, n_vt_clean], p1_members];
+        assert_full_parity(
+            &table,
+            &funcs,
+            &partitions,
+            &speed_opts(),
+            ParityConfig::default(),
+        )
+    };
+
+    // 1. Positive cross-partition parity: `dyn_clean_ty` is drop-free while `dyn_drop_ty` (same
+    //    trait principal `def_fn`!) is droppable.
+    let solved = build_scenario(false);
+    let plan = &solved.analysis.plan;
+    assert!(
+        !plan.is_noop_drop_dyn_principal(def_fn),
+        "bare trait principal def_fn must remain false because dyn_drop_ty has real drop glue"
+    );
+    assert!(
+        plan.is_noop_drop_dyn_ty(&interns.types, dyn_clean_ty),
+        "monomorphized dyn_clean_ty MUST be proved drop-free in both Monolithic and ThinLTO"
+    );
+    assert!(
+        !plan.is_noop_drop_dyn_ty(&interns.types, dyn_drop_ty),
+        "monomorphized dyn_drop_ty MUST remain droppable"
+    );
+    let empty_rcfree = BTreeSet::new();
+    assert!(
+        !crate::analysis::heap::ty_effectively_needs_drop_for_heap(
+            &interns.types,
+            rc_dyn_clean_ty,
+            plan,
+            &empty_rcfree,
+        ),
+        "Rc<dyn_clean_ty> must elide drop/FR.register once dyn_clean_ty is proved drop-free"
+    );
+    assert!(
+        crate::analysis::heap::ty_effectively_needs_drop_for_heap(
+            &interns.types,
+            rc_dyn_drop_ty,
+            plan,
+            &empty_rcfree,
+        ),
+        "Rc<dyn_drop_ty> must retain drop because ClosDrop has real drop glue"
+    );
+
+    // 2. Fail-closed: an unaccounted droppable vtable for `def_fn` poisons ALL `dyn_fn` types.
+    let solved_unacc = build_scenario(true);
+    let plan_unacc = &solved_unacc.analysis.plan;
+    assert!(
+        !plan_unacc.is_noop_drop_dyn_ty(&interns.types, dyn_clean_ty),
+        "unaccounted droppable vtable for def_fn MUST fail closed on dyn_clean_ty"
+    );
+    assert!(
+        !plan_unacc.is_noop_drop_dyn_ty(&interns.types, dyn_drop_ty),
+        "unaccounted droppable vtable for def_fn MUST fail closed on dyn_drop_ty"
+    );
+
+    // 3. Section 16 narrow cache hash: partition referencing ONLY `dyn_clean_ty` ignores
+    //    unrelated `dyn_other_ty` flips, and invalidates when `dyn_clean_ty` flips.
+    let mut facts_p0 = PartitionHeapFacts::default();
+    facts_p0.referenced_dyn_tys.push(dyn_clean_ty);
+    facts_p0.referenced_dyn_principals.push(def_fn);
+
+    let hash_for = |dyn_tys: BTreeSet<TypeId>| {
+        let mut hp = plan.clone();
+        hp.set_ext(crate::analysis::heap::HeapPlanExt {
+            noop_drop_dyn_tys: dyn_tys,
+            ..Default::default()
+        });
+        let mut h = Hasher128::new();
+        hash_partition_heap_slice(
+            &mut h,
+            &facts_p0,
+            &hp,
+            ByteViewPlan::ProxyFreeElideScalar,
+            true,
+            false,
+        );
+        h.finish()
+    };
+    let h_base = hash_for(BTreeSet::from([dyn_clean_ty]));
+    let h_unrelated = hash_for(BTreeSet::from([dyn_clean_ty, dyn_other_ty]));
+    let h_flipped = hash_for(BTreeSet::new());
+    assert_eq!(
+        h_base, h_unrelated,
+        "unrelated dyn_other_ty in noop_drop_dyn_tys must NOT invalidate P0's narrow cache hash"
+    );
+    assert_ne!(
+        h_base, h_flipped,
+        "flipping P0-referenced dyn_clean_ty MUST invalidate P0's narrow cache hash"
     );
 }

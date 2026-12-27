@@ -918,13 +918,14 @@ pub(super) fn consider_import_edge(
                             <= thresholds
                                 .cleanup_always_max_bytes
                                 .min(thresholds.deep_hop_small_max_bytes))
+                    || (is_sole_caller && est_bytes <= thresholds.cleanup_sole_caller_max_bytes)
                     || est_bytes <= thresholds.cleanup_general_max_bytes
             } else {
                 (query.in_loop && est_bytes <= thresholds.in_loop_max_bytes)
                     || (inline_always && est_bytes <= thresholds.inline_hint_max_bytes)
                     || (inline_hint && est_bytes <= thresholds.deep_hop_small_max_bytes)
                     || (is_pure_leaf && est_bytes <= thresholds.deep_hop_small_max_bytes)
-                    || (is_sole_caller && est_bytes <= thresholds.in_loop_max_bytes)
+                    || (is_sole_caller && est_bytes <= thresholds.deep_hop_sole_caller_max_bytes)
                     || est_bytes <= thresholds.general_max_bytes
             }
         } else if flags.contains(ThinFlags::HAS_CLEANUP) {

@@ -21,10 +21,11 @@ use super::super::dce::{DceRunOutcome, DceScope};
 use super::cost::{
     callee_is_heavy_multi_loop_for_site, callee_is_multi_loop, callee_loop_shape,
     is_blocked_conditional_multi_loop, is_cold_fallback_site,
-    is_compact_inline_always_non_loop_helper, is_speed_fast_exit_closure_helper,
-    is_speed_hot_loop_callee, is_speed_in_loop_tiny_ref_leaf, is_speed_sole_multi_loop_iter_callee,
-    speed_recursive_caller_cap, BudgetTicket, CostModel, SiteCostInput, SiteFlags,
-    SpeedExemptFacts, SpeedExemptQuery, SPEED_NON_LOOP_GROWTH_CAP,
+    is_compact_inline_always_non_loop_helper, is_speed_early_exit_single_loop_leaf,
+    is_speed_fast_exit_closure_helper, is_speed_hot_loop_callee, is_speed_in_loop_tiny_ref_leaf,
+    is_speed_loop_consumed_agg_ctor, is_speed_sole_multi_loop_iter_callee,
+    speed_fast_exit_closure_recursive_cap, speed_recursive_caller_cap, BudgetTicket, CostModel,
+    SiteCostInput, SiteFlags, SpeedExemptFacts, SpeedExemptQuery, SPEED_NON_LOOP_GROWTH_CAP,
     SPEED_NON_LOOP_INLINE_ALWAYS_DELTA, SPEED_NON_LOOP_TINY_DELTA, SPEED_V8_CLIFF_MIN_DELTA,
     SPEED_V8_HOT_HELPER_CLIFF, SPEED_V8_SMALL_CALLER_BYTES,
 };
@@ -38,12 +39,12 @@ use super::eligibility::{
     callee_has_flat_multi_return, callee_has_loop, callee_has_mut_struct_param,
     callee_has_ref_or_slot_param, callee_is_closure, callee_is_inline_leaf,
     callee_is_tiny_for_recursive_caller, callee_is_tiny_sole_mutual_helper,
-    callee_may_unlock_payload_merge, callee_takes_closure_param, callee_total_ops,
-    clean_candidate_scoped, cold_diverging_blocks, count_item_refs, is_compact_acyclic_leaf,
-    is_optional_assert, is_small_flat_struct_mutator, rewrite_forwarded_track_caller,
-    site_has_str_derived_byte_arg, strip_unused_last_param, trivial_pure_leaf,
-    try_import_assert_panic_dep, unused_caller_location, virtualizable, Criterion,
-    SENTINEL_ASSERT_ORIGIN,
+    callee_may_unlock_payload_merge, callee_returns_pea_aggregate, callee_takes_closure_param,
+    callee_total_ops, clean_candidate_scoped, cold_diverging_blocks, count_item_refs,
+    is_compact_acyclic_leaf, is_optional_assert, is_small_flat_struct_mutator,
+    rewrite_forwarded_track_caller, site_has_str_derived_byte_arg, site_result_consumed_in_loop,
+    strip_unused_last_param, trivial_pure_leaf, try_import_assert_panic_dep,
+    unused_caller_location, virtualizable, Criterion, SENTINEL_ASSERT_ORIGIN,
 };
 use super::remap::{InternsDelta, MetaRef, PreparedCalleeTemplate, WorkMeta};
 use super::sites::{is_conditional_loop_block, SiteCollector};
@@ -64,7 +65,8 @@ use super::{
     SPEED_COMPACT_LEAF_FOOTPRINT, SPEED_FAST_PATH_ACCESSOR_FOOTPRINT, SPEED_FLAT_MUTATOR_FOOTPRINT,
     SPEED_HOT_LOOP_CALLER_CAP, SPEED_HOT_LOOP_CLOSURE_CALLER_CAP, SPEED_HOT_LOOP_CLOSURE_FOOTPRINT,
     SPEED_INLINE_ALWAYS_FOOTPRINT, SPEED_INLINE_HINT_FOOTPRINT,
-    SPEED_LOOP_ACYCLIC_HELPER_FOOTPRINT, SPEED_LOOP_CALLEE_FOOTPRINT, SPEED_RECURSIVE_CALLEE_CAP,
+    SPEED_LOOP_ACYCLIC_HELPER_FOOTPRINT, SPEED_LOOP_AGG_CTOR_MAX_BYTES,
+    SPEED_LOOP_AGG_CTOR_MAX_CALLERS, SPEED_LOOP_CALLEE_FOOTPRINT, SPEED_RECURSIVE_CALLEE_CAP,
     SPEED_RECURSIVE_CALLER_CAP, SPEED_RECURSIVE_COMPACT_LOOP_LEAF_FOOTPRINT,
     SPEED_RECURSIVE_HINT_CALLEE_CAP, SPEED_RECURSIVE_LOOP_CALLER_CAP,
     SPEED_REPR_SOLE_CALLEE_FOOTPRINT, SPEED_REPR_SOLE_CALLER_CAP, SPEED_SHARED_CALLEE_FOOTPRINT,
@@ -817,9 +819,9 @@ where
             })
     }
 
-    /// Whether `callee` is non-recursive and referenced by at most `2` distinct callers in the
-    /// direct callgraph (or is `sole_referrer`).
-    fn callee_is_tiny_fanout(&self, callee: &JsName, is_sole: bool) -> bool {
+    /// Whether `callee` is non-recursive and referenced by at most `max_callers` distinct callers
+    /// in the direct callgraph (or is `sole_referrer`).
+    fn callee_is_low_fanout(&self, callee: &JsName, is_sole: bool, max_callers: u8) -> bool {
         if is_sole {
             return true;
         }
@@ -830,12 +832,52 @@ where
         for callees in self.config.graph.callees.values() {
             if callees.contains(callee) {
                 count += 1;
-                if count > 2 {
+                if count > max_callers {
                     return false;
                 }
             }
         }
-        (1..=2).contains(&count)
+        (1..=max_callers).contains(&count)
+    }
+
+    /// Whether `callee` is non-recursive and referenced by at most `2` distinct callers in the
+    /// direct callgraph (or is `sole_referrer`).
+    fn callee_is_tiny_fanout(&self, callee: &JsName, is_sole: bool) -> bool {
+        self.callee_is_low_fanout(callee, is_sole, 2)
+    }
+
+    /// Whether `site` invokes a compact, acyclic, low-fanout (`<= 4` callers) aggregate
+    /// constructor whose returned PEA-eligible aggregate is consumed inside a loop of `caller`.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "internal predicate threading caller CFG, site, callee metadata, and fanout fact"
+    )]
+    fn site_is_loop_consumed_agg_ctor(
+        &self,
+        caller: &Func,
+        site: &Site,
+        looping: &IndexVec<RBlockId, bool>,
+        callee: &JsName,
+        callee_func: &Func,
+        callee_bytes: u64,
+        is_sole: bool,
+        lookup: SiteLookup<'_, '_>,
+    ) -> bool {
+        self.cost.is_speed()
+            && !self.recursive.contains(callee)
+            && callee_bytes <= SPEED_LOOP_AGG_CTOR_MAX_BYTES
+            && !callee_has_loop(callee_func)
+            && !callee_always_diverges(callee_func)
+            && self.callee_is_low_fanout(callee, is_sole, SPEED_LOOP_AGG_CTOR_MAX_CALLERS)
+            && lookup.metadata(callee).is_some_and(|meta| {
+                callee_returns_pea_aggregate(
+                    callee_func,
+                    self.backend
+                        .callee_view(meta, lookup.delta(callee))
+                        .base_types(),
+                )
+            })
+            && site_result_consumed_in_loop(caller, site, looping)
     }
 
     #[inline]
@@ -2758,13 +2800,14 @@ where
             },
         );
         let caller_recursive = self.recursive.contains(state.caller);
+        let eval_flags = info
+            .flags
+            .with_if(SiteFlags::CALLER_RECURSIVE, caller_recursive);
         let speed_facts = self.cost.speed_exempt_facts(&SpeedExemptQuery {
             callee_func: info.callee_func,
             callee_bytes: info.callee_bytes,
             caller_bytes: state.bytes(),
-            flags: info
-                .flags
-                .with_if(SiteFlags::CALLER_RECURSIVE, caller_recursive),
+            flags: eval_flags,
         });
         let blocked_by_budget = self.cost.speed_budget_exceeded()
             && !speed_facts.has(SpeedExemptFacts::SPEED_BUDGET_FREE)
@@ -2775,11 +2818,36 @@ where
             && state.bytes() <= SPEED_SMALL_SOLE_CALLER_CAP;
         let compact_inline_always =
             is_compact_inline_always_non_loop_helper(info.callee_func, info.callee_bytes);
+        let sole_multi_loop_iter = self.cost.is_speed()
+            && is_speed_sole_multi_loop_iter_callee(
+                eval_flags,
+                info.callee_func,
+                info.callee_bytes,
+                state.bytes(),
+            );
+        let loop_consumed_agg_ctor = self.cost.is_speed()
+            && is_speed_loop_consumed_agg_ctor(
+                eval_flags,
+                info.callee_func,
+                info.callee_bytes,
+                state.bytes(),
+            );
+        let fast_exit_sole_closure = self.cost.is_speed()
+            && info.flags.has(SiteFlags::IS_SOLE)
+            && is_speed_fast_exit_closure_helper(
+                eval_flags,
+                info.callee_func,
+                info.callee_bytes,
+                state.bytes(),
+            );
         let blocked_by_non_loop_cap = self.cost.is_speed()
             && !first_in_loop
             && !caller_recursive
             && !flat_mutator
             && !compact_inline_always
+            && !sole_multi_loop_iter
+            && !loop_consumed_agg_ctor
+            && !fast_exit_sole_closure
             && state.bytes() > SPEED_NON_LOOP_GROWTH_CAP
             && info.callee_bytes != u64::MAX
             && info.callee_bytes > 384
@@ -2971,6 +3039,18 @@ where
                 info.callee_bytes,
                 current_bytes,
             );
+            let loop_consumed_agg_ctor = is_speed_loop_consumed_agg_ctor(
+                batch_flags,
+                info.callee_func,
+                info.callee_bytes,
+                current_bytes,
+            );
+            let early_exit_single_loop_leaf = is_speed_early_exit_single_loop_leaf(
+                batch_flags,
+                info.callee_func,
+                info.callee_bytes,
+                current_bytes,
+            );
             let fast_exit_closure_helper = is_speed_fast_exit_closure_helper(
                 batch_flags,
                 info.callee_func,
@@ -3004,6 +3084,8 @@ where
                 || flat_mutator_exempt
                 || hot_loop_closure_helper
                 || sole_multi_loop_iter
+                || loop_consumed_agg_ctor
+                || early_exit_single_loop_leaf
                 || fast_exit_closure_helper;
             let shrink_cap = if net <= 0 && (is_sole || after <= current_bytes) {
                 CostModel::shrink_caller_limit(state.limit, current_bytes, is_sole)
@@ -3023,6 +3105,8 @@ where
                     .max(max_growth_bound)
             } else if sole_multi_loop_iter {
                 state.limit.max(SPEED_SOLE_ITER_CALLER_CAP)
+            } else if loop_consumed_agg_ctor {
+                state.limit.max(SPEED_CALLER_CAP).max(shrink_cap)
             } else if tiny_ref_loop_leaf {
                 state
                     .limit
@@ -3052,7 +3136,7 @@ where
                 SPEED_RECURSIVE_CALLEE_CAP
             };
             let rec_caller_cap = if fast_exit_closure_helper {
-                SPEED_RECURSIVE_LOOP_CALLER_CAP
+                speed_fast_exit_closure_recursive_cap(is_sole)
             } else {
                 speed_recursive_caller_cap(first_in_loop, info.callee_func, info.callee_bytes)
             };
@@ -3088,6 +3172,7 @@ where
                     && !flat_mutator_exempt
                     && !sole_wrapper_collapse
                     && !sole_multi_loop_iter
+                    && !loop_consumed_agg_ctor
                     && !(fast_exit_closure_helper && is_sole)
                     && delta > tiny_batch_delta
                     && after > SPEED_NON_LOOP_GROWTH_CAP);
@@ -3180,6 +3265,19 @@ where
         let callee_has_mut_struct =
             self.callee_has_mut_struct_param_func(lookup, callee, callee_func);
         let tiny_fanout = self.callee_is_tiny_fanout(callee, is_sole);
+        let all_loop_consumed_agg_ctor = !first_in_loop
+            && batch_indices.iter().all(|&idx| {
+                self.site_is_loop_consumed_agg_ctor(
+                    state.current(),
+                    &sites[idx],
+                    &state.looping,
+                    callee,
+                    callee_func,
+                    callee_bytes,
+                    is_sole,
+                    lookup,
+                )
+            });
         let all_conditional_in_loop = first_in_loop
             && callee_is_multi_loop(callee_func)
             && batch_indices
@@ -3212,7 +3310,11 @@ where
                 .with_if(SiteFlags::CALLEE_TAKES_CLOSURE, callee_takes_closure)
                 .with_if(SiteFlags::COLD_FALLBACK_SITE, any_cold_fallback)
                 .with_if(SiteFlags::CALLEE_MUT_STRUCT_PARAM, callee_has_mut_struct)
-                .with_if(SiteFlags::TINY_FANOUT, tiny_fanout),
+                .with_if(SiteFlags::TINY_FANOUT, tiny_fanout)
+                .with_if(
+                    SiteFlags::LOOP_CONSUMED_AGG_CTOR,
+                    all_loop_consumed_agg_ctor,
+                ),
         };
         // Fast pre-splice cap and probe-budget check matching `evaluate_site`: reject the
         // entire same-callee batch in O(1) without cloning/lowering oversized callers.
@@ -3499,6 +3601,13 @@ where
                 q.callee_bytes,
                 current_bytes,
             );
+        let loop_consumed_agg_ctor = speed
+            && is_speed_loop_consumed_agg_ctor(
+                eval_flags,
+                q.callee_func,
+                q.callee_bytes,
+                current_bytes,
+            );
         let cold_branch_multi_loop = f.has(SiteFlags::IN_LOOP)
             && (callee_is_heavy_multi_loop_for_site(
                 eval_flags,
@@ -3522,7 +3631,7 @@ where
             && q.callee_bytes <= SPEED_HOT_LOOP_CLOSURE_FOOTPRINT;
         if speed && caller_recursive && !tiny_for_rec {
             return Some(if fast_exit_closure_helper {
-                SPEED_RECURSIVE_LOOP_CALLER_CAP
+                speed_fast_exit_closure_recursive_cap(is_sole)
             } else {
                 speed_recursive_caller_cap(f.has(SiteFlags::IN_LOOP), q.callee_func, q.callee_bytes)
             });
@@ -3545,6 +3654,18 @@ where
             }
             let can_shrink_past_speed_cap = current_bytes <= SIZE_CALLER_CAP
                 && (is_sole || trivial_leaf || q.callee_bytes <= SPEED_SHARED_CALLEE_FOOTPRINT);
+            if loop_consumed_agg_ctor {
+                let ctor_limit = state.limit.max(SPEED_CALLER_CAP);
+                return Some(if can_shrink_past_speed_cap {
+                    ctor_limit.max(CostModel::shrink_caller_limit(
+                        state.limit,
+                        current_bytes,
+                        is_sole,
+                    ))
+                } else {
+                    ctor_limit
+                });
+            }
             if is_speed_in_loop_tiny_ref_leaf(
                 f.with_if(SiteFlags::CALLER_RECURSIVE, caller_recursive),
                 q.callee_func,
@@ -3695,6 +3816,18 @@ where
         let callee_has_mut_struct =
             self.callee_has_mut_struct_param_func(lookup, &site.callee, callee_func);
         let tiny_fanout = self.callee_is_tiny_fanout(&site.callee, is_sole);
+        let loop_consumed_agg_ctor = !in_loop
+            && !cold_diverging
+            && self.site_is_loop_consumed_agg_ctor(
+                state.current(),
+                site,
+                &state.looping,
+                &site.callee,
+                callee_func,
+                callee_bytes,
+                is_sole,
+                lookup,
+            );
         let cold_fallback = self.cost.is_speed()
             && !in_loop
             && state.bytes() <= SPEED_V8_SMALL_CALLER_BYTES
@@ -3715,7 +3848,8 @@ where
             .with_if(SiteFlags::COLD_FALLBACK_SITE, cold_fallback)
             .with_if(SiteFlags::CALLEE_HAS_REF_PARAM, callee_has_ref_param)
             .with_if(SiteFlags::CALLEE_MUT_STRUCT_PARAM, callee_has_mut_struct)
-            .with_if(SiteFlags::TINY_FANOUT, tiny_fanout);
+            .with_if(SiteFlags::TINY_FANOUT, tiny_fanout)
+            .with_if(SiteFlags::LOOP_CONSUMED_AGG_CTOR, loop_consumed_agg_ctor);
         let cap_query = SiteCapQuery {
             callee_func,
             callee_bytes,
@@ -3790,17 +3924,43 @@ where
                 .types
                 .is_indirect(callee_func.sig.result);
         if cannot_fold_substantially {
+            let eval_flags = base_flags.with_if(SiteFlags::CALLER_RECURSIVE, caller_recursive);
             let flat_mutator_exempt = flat_mutator
                 && callee_bytes <= SPEED_FLAT_MUTATOR_FOOTPRINT
                 && state.bytes() <= SPEED_SMALL_SOLE_CALLER_CAP;
             let compact_inline_always =
                 is_compact_inline_always_non_loop_helper(callee_func, callee_bytes);
+            let sole_multi_loop_iter = self.cost.is_speed()
+                && is_speed_sole_multi_loop_iter_callee(
+                    eval_flags,
+                    callee_func,
+                    callee_bytes,
+                    state.bytes(),
+                );
+            let agg_ctor_exempt = self.cost.is_speed()
+                && is_speed_loop_consumed_agg_ctor(
+                    eval_flags,
+                    callee_func,
+                    callee_bytes,
+                    state.bytes(),
+                );
+            let fast_exit_sole_closure = self.cost.is_speed()
+                && is_sole
+                && is_speed_fast_exit_closure_helper(
+                    eval_flags,
+                    callee_func,
+                    callee_bytes,
+                    state.bytes(),
+                );
             let non_loop_blocked = self.cost.is_speed()
                 && !in_loop
                 && !caller_recursive
                 && !repr_sole_exempt
                 && !flat_mutator_exempt
                 && !compact_inline_always
+                && !sole_multi_loop_iter
+                && !agg_ctor_exempt
+                && !fast_exit_sole_closure
                 && state.bytes() > SPEED_NON_LOOP_GROWTH_CAP
                 && callee_bytes > 384;
             let limit_blocked =
@@ -4356,6 +4516,19 @@ where
             && remaining
                 .iter()
                 .any(|site| is_cold_fallback_site(state.current(), site.block));
+        let all_loop_consumed_agg_ctor = !any_in_loop
+            && remaining.iter().all(|site| {
+                self.site_is_loop_consumed_agg_ctor(
+                    state.current(),
+                    site,
+                    &state.looping,
+                    callee,
+                    callee_func,
+                    callee_bytes,
+                    true,
+                    lookup,
+                )
+            });
         let sole_eval_flags = SiteFlags::default()
             .with_if(SiteFlags::IS_SOLE, true)
             .with_if(SiteFlags::IN_LOOP, any_in_loop)
@@ -4369,9 +4542,20 @@ where
                 SiteFlags::CALLEE_MUT_STRUCT_PARAM,
                 self.callee_has_mut_struct_param_func(lookup, callee, callee_func),
             )
-            .with_if(SiteFlags::TINY_FANOUT, true);
+            .with_if(SiteFlags::TINY_FANOUT, true)
+            .with_if(
+                SiteFlags::LOOP_CONSUMED_AGG_CTOR,
+                all_loop_consumed_agg_ctor,
+            );
         let sole_multi_loop_iter = self.cost.is_speed()
             && is_speed_sole_multi_loop_iter_callee(
+                sole_eval_flags,
+                callee_func,
+                callee_bytes,
+                current_bytes,
+            );
+        let loop_consumed_agg_ctor = self.cost.is_speed()
+            && is_speed_loop_consumed_agg_ctor(
                 sole_eval_flags,
                 callee_func,
                 callee_bytes,
@@ -4398,6 +4582,7 @@ where
                 && !compact_inline_always
                 && !sole_wrapper_collapse
                 && !sole_multi_loop_iter
+                && !loop_consumed_agg_ctor
                 && !fast_exit_closure_helper
                 && !any_in_loop
                 && delta > SPEED_NON_LOOP_TINY_DELTA
@@ -4413,7 +4598,7 @@ where
             SPEED_RECURSIVE_CALLEE_CAP
         };
         let rec_caller_cap = if fast_exit_closure_helper {
-            SPEED_RECURSIVE_LOOP_CALLER_CAP
+            speed_fast_exit_closure_recursive_cap(true)
         } else {
             speed_recursive_caller_cap(any_in_loop, callee_func, callee_bytes)
         };
@@ -4661,6 +4846,17 @@ where
                 return Some(Criterion::LoopVirtualizable);
             }
             if let Some(callee_func) = lookup.func(callee) {
+                let loop_consumed_agg_ctor = !in_loop
+                    && self.site_is_loop_consumed_agg_ctor(
+                        func,
+                        site,
+                        looping,
+                        callee,
+                        callee_func,
+                        callee_bytes,
+                        is_sole,
+                        lookup,
+                    );
                 let helper_flags = SiteFlags::default()
                     .with_if(SiteFlags::IS_SOLE, is_sole)
                     .with_if(SiteFlags::CALLER_RECURSIVE, caller_recursive)
@@ -4673,7 +4869,8 @@ where
                         SiteFlags::CALLEE_MUT_STRUCT_PARAM,
                         self.callee_has_mut_struct_param_func(lookup, callee, callee_func),
                     )
-                    .with_if(SiteFlags::TINY_FANOUT, tiny_fanout);
+                    .with_if(SiteFlags::TINY_FANOUT, tiny_fanout)
+                    .with_if(SiteFlags::LOOP_CONSUMED_AGG_CTOR, loop_consumed_agg_ctor);
                 if (callee_func.sig.abi.inline.is_always()
                     && callee_bytes <= SPEED_INLINE_ALWAYS_FOOTPRINT)
                     || (callee_func.sig.abi.inline.is_hint()
@@ -4692,6 +4889,18 @@ where
                         caller_bytes,
                     )
                     || is_speed_sole_multi_loop_iter_callee(
+                        helper_flags,
+                        callee_func,
+                        callee_bytes,
+                        caller_bytes,
+                    )
+                    || is_speed_loop_consumed_agg_ctor(
+                        helper_flags,
+                        callee_func,
+                        callee_bytes,
+                        caller_bytes,
+                    )
+                    || is_speed_early_exit_single_loop_leaf(
                         helper_flags,
                         callee_func,
                         callee_bytes,
@@ -5978,5 +6187,541 @@ mod tests {
                 "both hot loop sites of compact_loop_find must inline into recursive caller (remaining={rem_find})"
             );
         }
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "end-to-end SSA fixtures exercising aggregate constructor, by-value iter try_fold, and entry-early-exit single-loop leaf inlining"
+    )]
+    fn loop_consumed_agg_ctor_by_value_try_fold_and_early_exit_leaf_inline_end_to_end() {
+        use crate::jir::repr::Root;
+        use crate::jir::types::{AdtKind, FieldDescriptor, FieldKey, NominalAbi, PinnedBoundary};
+
+        const ITER_STRUCT: TypeId = TypeId(3);
+        const CLOSURE_TY: TypeId = TypeId(4);
+        const REF_MUT_ITER: TypeId = TypeId(5);
+
+        let mut interns = test_interns();
+        let f_a = interns.intern_str("iter");
+        let f_b = interns.intern_str("front");
+        let s_name = interns.intern_str("FlatMapLike");
+        interns.intern_type(TypeDescriptor {
+            id: ITER_STRUCT,
+            name: Some(s_name),
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 2,
+                    local_hash: 201,
+                },
+                args: Vec::new(),
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: s_name,
+                    fields: mires_object::index_vec::IndexVec::from(vec![
+                        FieldDescriptor {
+                            key: FieldKey::Name(f_a),
+                            ty: I32,
+                            offset: 0,
+                        },
+                        FieldDescriptor {
+                            key: FieldKey::Name(f_b),
+                            ty: I32,
+                            offset: 4,
+                        },
+                    ]),
+                    meta: Default::default(),
+                },
+            },
+            layout: LayoutFacts::sized(8, std::num::NonZeroU64::new(4).unwrap()),
+            js: JsFacts {
+                is_indirect: true,
+                ..JsFacts::plain(ITER_STRUCT)
+            },
+        });
+        interns.intern_type(TypeDescriptor {
+            id: CLOSURE_TY,
+            name: None,
+            kind: TypeKind::Closure {
+                def: DefinitionId {
+                    crate_id: 2,
+                    local_hash: 202,
+                },
+                upvars: vec![I32],
+                fn_pointer_shim: None,
+            },
+            layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
+            js: JsFacts {
+                is_indirect: true,
+                ..JsFacts::plain(CLOSURE_TY)
+            },
+        });
+        interns.intern_type(TypeDescriptor {
+            id: REF_MUT_ITER,
+            name: None,
+            kind: TypeKind::Reference {
+                pointee: ITER_STRUCT,
+                mutable: true,
+            },
+            layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
+            js: JsFacts::plain(REF_MUT_ITER),
+        });
+
+        let verify = |f: Func, interns: &Interns| {
+            f.into_verified::<PreAbi>(&interns.types)
+                .expect("valid test func")
+        };
+
+        // --- Case 1: Loop-consumed aggregate constructor (`overlaps`, 437 B, 2 callers, no #[inline])
+        //     inlines into `blocker_of` (5_200 B > SPEED_NON_LOOP_GROWTH_CAP) when result flows
+        //     through a Cell into a loop, and fails closed in a non-looping 5_200 B caller.
+        let s_overlaps = interns.intern_str("overlaps_ctor");
+        let n_overlaps = JsName::new("overlaps_ctor".to_owned());
+        let n_blocker = JsName::new("blocker_of".to_owned());
+        let n_nonloop = JsName::new("nonloop_user".to_owned());
+
+        let fn_overlaps = {
+            let sig = Signature {
+                abi: AbiSignature {
+                    parameters: 1,
+                    spread: None,
+                    caller_location: false,
+                    inline: InlineHint::None,
+                },
+                arguments: vec![I32],
+                result: ITER_STRUCT,
+            };
+            let mut b = FuncBuilder::new(item(701), sig);
+            let p = b.param(I32, O);
+            let c1 = b.op(
+                FuncBuilder::ENTRY,
+                OpKind::Const(ConstTree::Scalar {
+                    bits: 1,
+                    width: IntWidth::W32,
+                }),
+                I32,
+                O,
+            );
+            let p1 = b.op(
+                FuncBuilder::ENTRY,
+                OpKind::Binary {
+                    op: BinaryOp::Add,
+                    l: p,
+                    r: c1,
+                    ty: I32,
+                },
+                I32,
+                O,
+            );
+            let agg = b.op(
+                FuncBuilder::ENTRY,
+                OpKind::Aggregate {
+                    ty: ITER_STRUCT,
+                    variant: 0,
+                    active_field: None,
+                    fields: vec![p, p1],
+                },
+                ITER_STRUCT,
+                O,
+            );
+            b.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(agg)));
+            b.finish()
+        };
+        assert!(callee_returns_pea_aggregate(&fn_overlaps, &interns.types));
+
+        let fn_blocker = {
+            let sig = Signature {
+                abi: AbiSignature {
+                    parameters: 2,
+                    spread: None,
+                    caller_location: false,
+                    inline: InlineHint::None,
+                },
+                arguments: vec![I32, BOOL],
+                result: I32,
+            };
+            let mut b = FuncBuilder::new(item(702), sig);
+            let p_x = b.param(I32, O);
+            let p_cond = b.param(BOOL, O);
+            let cell = b.cell(ITER_STRUCT, false, O);
+            b.effect(FuncBuilder::ENTRY, OpKind::CellAlloc(cell), O);
+            let iter_val = b.op(
+                FuncBuilder::ENTRY,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: item(701),
+                        link_name: s_overlaps,
+                    },
+                    args: vec![p_x],
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Ordinary,
+                },
+                ITER_STRUCT,
+                O,
+            );
+            b.effect(
+                FuncBuilder::ENTRY,
+                OpKind::CellStore { cell, v: iter_val },
+                O,
+            );
+            let hdr = b.block();
+            let exit = b.block();
+            b.terminate(FuncBuilder::ENTRY, RTerm::Goto(BlockTarget::bare(hdr)));
+            let loaded = b.op(hdr, OpKind::CellLoad(cell), ITER_STRUCT, O);
+            let fld = b.op(
+                hdr,
+                OpKind::Field {
+                    base: loaded,
+                    variant: None,
+                    field: 0,
+                },
+                I32,
+                O,
+            );
+            b.terminate(
+                hdr,
+                RTerm::Switch {
+                    scrut: p_cond,
+                    scrut_ty: BOOL,
+                    cases: vec![SwitchCase::bare(1, hdr)],
+                    default: BlockTarget::new(exit, vec![fld]),
+                },
+            );
+            let exit_val = b.block_param(exit, I32, O);
+            b.terminate(exit, RTerm::Return(Some(exit_val)));
+            b.finish()
+        };
+
+        let fn_nonloop = {
+            let sig = Signature {
+                abi: AbiSignature {
+                    parameters: 1,
+                    spread: None,
+                    caller_location: false,
+                    inline: InlineHint::None,
+                },
+                arguments: vec![I32],
+                result: I32,
+            };
+            let mut b = FuncBuilder::new(item(703), sig);
+            let p_x = b.param(I32, O);
+            let iter_val = b.op(
+                FuncBuilder::ENTRY,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: item(701),
+                        link_name: s_overlaps,
+                    },
+                    args: vec![p_x],
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Ordinary,
+                },
+                ITER_STRUCT,
+                O,
+            );
+            let fld = b.op(
+                FuncBuilder::ENTRY,
+                OpKind::Field {
+                    base: iter_val,
+                    variant: None,
+                    field: 0,
+                },
+                I32,
+                O,
+            );
+            b.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(fld)));
+            b.finish()
+        };
+
+        // --- Case 2: By-value indirect-struct + closure `iter_try_fold` (2 loops, 1_500 B,
+        //     tiny-fanout 2 callers) qualifies under `callee_has_mut_struct_param` and inlines.
+        let s_try_fold = interns.intern_str("iter_try_fold");
+        let n_try_fold = JsName::new("iter_try_fold".to_owned());
+        let n_from_iter = JsName::new("from_iter".to_owned());
+        let fn_try_fold = {
+            let sig = Signature {
+                abi: AbiSignature {
+                    parameters: 3,
+                    spread: None,
+                    caller_location: false,
+                    inline: InlineHint::Hint,
+                },
+                arguments: vec![ITER_STRUCT, I32, CLOSURE_TY],
+                result: I32,
+            };
+            let mut b = FuncBuilder::new(item(710), sig);
+            let p_iter = b.param(ITER_STRUCT, O);
+            let p_acc = b.param(I32, O);
+            let _p_cl = b.param(CLOSURE_TY, O);
+            let h1 = b.block();
+            let b1 = b.block();
+            let h2 = b.block();
+            let b2 = b.block();
+            let ret = b.block();
+            let f0 = b.op(
+                FuncBuilder::ENTRY,
+                OpKind::Field {
+                    base: p_iter,
+                    variant: None,
+                    field: 0,
+                },
+                I32,
+                O,
+            );
+            b.terminate(FuncBuilder::ENTRY, RTerm::Goto(BlockTarget::bare(h1)));
+            b.terminate(
+                h1,
+                RTerm::Switch {
+                    scrut: f0,
+                    scrut_ty: I32,
+                    cases: vec![SwitchCase::bare(0, h2)],
+                    default: BlockTarget::bare(b1),
+                },
+            );
+            b.terminate(b1, RTerm::Goto(BlockTarget::bare(h1)));
+            b.terminate(
+                h2,
+                RTerm::Switch {
+                    scrut: p_acc,
+                    scrut_ty: I32,
+                    cases: vec![SwitchCase::bare(0, ret)],
+                    default: BlockTarget::bare(b2),
+                },
+            );
+            b.terminate(b2, RTerm::Goto(BlockTarget::bare(h2)));
+            b.terminate(ret, RTerm::Return(Some(p_acc)));
+            b.finish()
+        };
+        assert!(callee_has_mut_struct_param(&fn_try_fold, &interns.types));
+
+        let fn_from_iter = {
+            let sig = Signature {
+                abi: AbiSignature {
+                    parameters: 3,
+                    spread: None,
+                    caller_location: false,
+                    inline: InlineHint::None,
+                },
+                arguments: vec![ITER_STRUCT, I32, CLOSURE_TY],
+                result: I32,
+            };
+            let mut b = FuncBuilder::new(item(711), sig);
+            let p0 = b.param(ITER_STRUCT, O);
+            let p1 = b.param(I32, O);
+            let p2 = b.param(CLOSURE_TY, O);
+            let r = b.op(
+                FuncBuilder::ENTRY,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: item(710),
+                        link_name: s_try_fold,
+                    },
+                    args: vec![p0, p1, p2],
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Ordinary,
+                },
+                I32,
+                O,
+            );
+            b.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(r)));
+            b.finish()
+        };
+
+        // --- Case 3: Compact entry-early-exit single-loop leaf (`utf16_offset`, 420 B,
+        //     InlineHint::None, 3 callers) inlines twice into `digest_span` (300 B) and fails
+        //     closed in oversized `big_span_user` (2_500 B > 2_048 B).
+        let s_utf16 = interns.intern_str("utf16_offset");
+        let n_utf16 = JsName::new("utf16_offset".to_owned());
+        let n_digest = JsName::new("digest_span".to_owned());
+        let n_big_span = JsName::new("big_span_user".to_owned());
+        let fn_utf16 = {
+            let sig = Signature {
+                abi: AbiSignature {
+                    parameters: 2,
+                    spread: None,
+                    caller_location: false,
+                    inline: InlineHint::None,
+                },
+                arguments: vec![I32, I32],
+                result: I32,
+            };
+            let mut b = FuncBuilder::new(item(720), sig);
+            let wide_len = b.param(I32, O);
+            let byte_off = b.param(I32, O);
+            let fast = b.block();
+            let hdr = b.block();
+            let body = b.block();
+            let slow = b.block();
+            b.terminate(
+                FuncBuilder::ENTRY,
+                RTerm::Switch {
+                    scrut: wide_len,
+                    scrut_ty: I32,
+                    cases: vec![SwitchCase::bare(0, fast)],
+                    default: BlockTarget::bare(hdr),
+                },
+            );
+            b.terminate(fast, RTerm::Return(Some(byte_off)));
+            b.terminate(
+                hdr,
+                RTerm::Switch {
+                    scrut: wide_len,
+                    scrut_ty: I32,
+                    cases: vec![SwitchCase::bare(1, slow)],
+                    default: BlockTarget::bare(body),
+                },
+            );
+            b.terminate(body, RTerm::Goto(BlockTarget::bare(hdr)));
+            b.terminate(slow, RTerm::Return(Some(byte_off)));
+            b.finish()
+        };
+
+        let mk_span_caller = |id: u64| {
+            let sig = Signature {
+                abi: AbiSignature {
+                    parameters: 2,
+                    spread: None,
+                    caller_location: false,
+                    inline: InlineHint::None,
+                },
+                arguments: vec![I32, I32],
+                result: I32,
+            };
+            let mut b = FuncBuilder::new(item(id), sig);
+            let p0 = b.param(I32, O);
+            let p1 = b.param(I32, O);
+            let r1 = b.op(
+                FuncBuilder::ENTRY,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: item(720),
+                        link_name: s_utf16,
+                    },
+                    args: vec![p0, p1],
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Ordinary,
+                },
+                I32,
+                O,
+            );
+            let r2 = b.op(
+                FuncBuilder::ENTRY,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: item(720),
+                        link_name: s_utf16,
+                    },
+                    args: vec![p0, r1],
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Ordinary,
+                },
+                I32,
+                O,
+            );
+            b.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(r2)));
+            b.finish()
+        };
+        let fn_digest = mk_span_caller(721);
+        let fn_big_span = mk_span_caller(722);
+
+        // Ensure `Root::Cell` borrow-based loop consumption is also exercised.
+        let _ = Root::Value(ValueId(0));
+
+        let mut funcs = BTreeMap::from([
+            (n_overlaps.clone(), Ok(verify(fn_overlaps, &interns))),
+            (n_blocker.clone(), Ok(verify(fn_blocker, &interns))),
+            (n_nonloop.clone(), Ok(verify(fn_nonloop, &interns))),
+            (n_try_fold.clone(), Ok(verify(fn_try_fold, &interns))),
+            (n_from_iter.clone(), Ok(verify(fn_from_iter, &interns))),
+            (n_utf16.clone(), Ok(verify(fn_utf16, &interns))),
+            (n_digest.clone(), Ok(verify(fn_digest, &interns))),
+            (n_big_span.clone(), Ok(verify(fn_big_span, &interns))),
+        ]);
+        let sizes = BTreeMap::from([
+            (n_overlaps, 437),
+            (n_blocker.clone(), 5_200),
+            (n_nonloop.clone(), 5_200),
+            (n_try_fold.clone(), 1_500),
+            (n_from_iter.clone(), 2_000),
+            (n_utf16, 420),
+            (n_digest.clone(), 300),
+            (n_big_span.clone(), 2_500),
+        ]);
+        let interns_map: BTreeMap<JsName, &Interns> =
+            funcs.keys().map(|n| (n.clone(), &interns)).collect();
+        let graph = callgraph::build(&funcs, &interns_map);
+        let mut metadata: BTreeMap<JsName, Metadata<'_>> = funcs
+            .keys()
+            .map(|n| {
+                (
+                    n.clone(),
+                    Metadata {
+                        universe: &interns,
+                        interns: std::borrow::Cow::Borrowed(&interns),
+                        origins: None,
+                        header: None,
+                        summary: None,
+                    },
+                )
+            })
+            .collect();
+
+        let _stats = run_with_config(
+            &mut funcs,
+            &mut metadata,
+            InlineConfig {
+                graph: &graph,
+                items: &ItemIndex::new(),
+                measure: &|name, func, _| {
+                    let calls = count_calls(func) as u64;
+                    let base = sizes[name];
+                    let bytes = if name == &n_blocker || name == &n_nonloop {
+                        base + (1u64.saturating_sub(calls)) * 437
+                    } else if name == &n_from_iter {
+                        base + (1u64.saturating_sub(calls)) * 1_500
+                    } else if name == &n_digest || name == &n_big_span {
+                        base + (2u64.saturating_sub(calls)) * 420
+                    } else {
+                        base
+                    };
+                    Some((bytes, BTreeSet::new()))
+                },
+                sole_referrer: &|callee, caller| callee == &n_try_fold && caller == &n_from_iter,
+                zombie_free: &|_| true,
+                program_bytes: 100_000,
+                sizes: &sizes,
+                allow_std_post_repr: true,
+                profile: Some(crate::opts::Profile::ReleaseSpeed),
+                call_retargets: None,
+                fat_str: false,
+            },
+        );
+
+        assert_eq!(
+            count_calls(funcs[&n_blocker].as_ref().unwrap()),
+            0,
+            "loop-consumed aggregate constructor `overlaps_ctor` must inline into `blocker_of` past SPEED_NON_LOOP_GROWTH_CAP"
+        );
+        assert_eq!(
+            count_calls(funcs[&n_nonloop].as_ref().unwrap()),
+            1,
+            "non-looping caller above SPEED_NON_LOOP_GROWTH_CAP must NOT inline `overlaps_ctor`"
+        );
+        assert_eq!(
+            count_calls(funcs[&n_from_iter].as_ref().unwrap()),
+            0,
+            "by-value indirect-struct + closure `iter_try_fold` must inline into `from_iter`"
+        );
+        assert_eq!(
+            count_calls(funcs[&n_digest].as_ref().unwrap()),
+            0,
+            "compact entry-early-exit single-loop leaf `utf16_offset` must inline twice into `digest_span`"
+        );
+        assert_eq!(
+            count_calls(funcs[&n_big_span].as_ref().unwrap()),
+            2,
+            "oversized caller (> 2_048 B) must fail closed on non-loop `utf16_offset`"
+        );
     }
 }

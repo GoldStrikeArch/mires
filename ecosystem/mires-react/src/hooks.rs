@@ -1243,8 +1243,8 @@ pub fn use_effect(effect: impl Fn() + 'static, deps: impl IntoDeps) {
 /// When `effect` returns `Some(cleanup)`, React invokes `cleanup` once before re-running the
 /// effect or when the component unmounts.
 #[inline]
-pub fn use_effect_with_cleanup(
-    effect: impl Fn() -> Option<Box<dyn FnOnce()>> + 'static,
+pub fn use_effect_with_cleanup<C: FnOnce() + 'static>(
+    effect: impl Fn() -> Option<C> + 'static,
     deps: impl IntoDeps,
 ) {
     #[cfg(feature = "ssr")]
@@ -1274,8 +1274,8 @@ pub fn use_layout_effect(effect: impl Fn() + 'static, deps: impl IntoDeps) {
 /// Runs a synchronous DOM layout effect that may return an optional cleanup closure
 /// (`React.useLayoutEffect`).
 #[inline]
-pub fn use_layout_effect_with_cleanup(
-    effect: impl Fn() -> Option<Box<dyn FnOnce()>> + 'static,
+pub fn use_layout_effect_with_cleanup<C: FnOnce() + 'static>(
+    effect: impl Fn() -> Option<C> + 'static,
     deps: impl IntoDeps,
 ) {
     #[cfg(feature = "ssr")]

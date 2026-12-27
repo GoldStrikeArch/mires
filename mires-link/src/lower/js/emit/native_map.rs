@@ -210,7 +210,7 @@ impl<'a> JsCx<'a> {
                     );
                     Ok(Lowered::Value(prelude, expr))
                 } else if is_adaptive_str_map_meta(self.table, self.interns, meta)
-                    && !self.const_u32_le(*cap, 63)
+                    && !self.const_u32_le(*cap, (ADAPTIVE_STR_PROMOTE_THRESHOLD as u32) - 1)
                 {
                     let cap_ref = self.bind_if_complex(cap_expr, &mut prelude);
                     let (out_stmt, out_name) = self.temp_let(jsast::undefined());

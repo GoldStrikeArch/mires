@@ -499,51 +499,36 @@ fn direct_sort_cmp_args_addr_free(
         && params.lookup(pre_abi_name, b_slot) == StdOpArgAddrMode::NoAddrNoRet
 }
 
-/// Maximum slice length for inline JS insertion sort on integer TypedArrays before falling back
-/// to `TypedArray.prototype.subarray(...).sort()`.
-///
-/// Avoids allocating a `subarray` view object and crossing into V8's C++/Torque `TypedArray.sort`
-/// for small integer slices (e.g. 2..=32 elements), while staying strictly spec-identical to Rust
-/// `Ord::cmp` for all 8/16/32-bit signed and unsigned integer TypedArrays (no NaN / -0).
+/// Maximum slice length for inline JS insertion sort on integer TypedArrays.
 const SMALL_INT_TYPED_ARRAY_INSERTION_SORT_MAX: f64 = 32.0;
 
-fn build_int_typed_array_sort_body(
-    ctor: &str,
-    cmp_name: String,
-    capture_params: &[String],
-    elem_arg_mode: SliceSortElemArgMode,
+/// Maximum slice length for inline iterative quartile dual-pivot quicksort on integer TypedArrays
+/// before falling back to `TypedArray.prototype.subarray(...).sort()`.
+///
+/// Eliminates `.subarray(...)` view allocation and V8 C++/Torque runtime transition overhead for
+/// small-to-medium integer slices (`2..=512`), while guaranteeing O(n) fast-exit on already-sorted
+/// and reverse-sorted slices and delegating `> 512` slices to V8's worst-case `O(n log n)` native
+/// sort. Strictly spec-identical to Rust `Ord::cmp` for all 8/16/32-bit signed and unsigned
+/// integer TypedArrays (all values are finite JS numbers: no NaN / -0, and equal integers are
+/// observationally indistinguishable).
+const SMALL_INT_TYPED_ARRAY_QSORT_MAX: f64 = 512.0;
+
+/// Subarray size threshold below which inline quicksort switches to insertion sort.
+const SMALL_INT_TYPED_ARRAY_QSORT_CUTOFF: f64 = 24.0;
+
+fn build_int_typed_array_insertion_loop(
+    lo_expr: Expr,
+    end_expr: Expr,
+    inclusive_end: bool,
 ) -> Vec<Stmt> {
-    // Unboxed integer TypedArray fast path:
-    // - For small slices (`len <= 32`), sort in place directly on `_b[_so.._so + _l]` via inline
-    //   insertion sort (zero `.subarray(...)` allocation and zero C++ runtime call overhead).
-    // - For larger slices (`len > 32`), delegate to `TypedArray.prototype.subarray(...).sort()`,
-    //   which uses numerical ascending order in C++/Torque.
-    // Both paths are 100% spec-identical to Rust `Ord::cmp` for all 8/16/32-bit signed and
-    // unsigned integer TypedArrays (all values are finite JS numbers: no NaN / -0). Plain JS
-    // arrays or mismatched buffer views fall back cleanly to `__rt.slice_sort_val` (canonical ABI)
-    // or the monomorphized direct-value sort (flattened `ScalarRef::Shared` comparator ABI).
-    let v_off = jsast::member(jsast::id("_v"), OFF);
-    let fast_cond = jsast::binary(
-        BinOp::And,
-        jsast::method_call(jsast::id("ArrayBuffer"), "isView", vec![jsast::id("_b")]),
-        jsast::binary(
-            BinOp::StrictEq,
-            jsast::member(jsast::id("_b"), "constructor"),
-            jsast::id(ctor),
-        ),
-    );
-    let small_sort_stmts = vec![
-        jsast::let_("_so", v_off.clone()),
-        jsast::let_(
-            "_e",
-            jsast::binary(BinOp::Add, jsast::id("_so"), jsast::id("_l")),
-        ),
+    let cmp_op = if inclusive_end { BinOp::Le } else { BinOp::Lt };
+    vec![
         jsast::let_(
             "_i",
-            jsast::binary(BinOp::Add, jsast::id("_so"), jsast::num(1.0)),
+            jsast::binary(BinOp::Add, lo_expr.clone(), jsast::num(1.0)),
         ),
         jsast::while_(
-            jsast::binary(BinOp::Lt, jsast::id("_i"), jsast::id("_e")),
+            jsast::binary(cmp_op, jsast::id("_i"), end_expr),
             vec![
                 jsast::let_("_k", jsast::index(jsast::id("_b"), jsast::id("_i"))),
                 jsast::let_(
@@ -572,7 +557,7 @@ fn build_int_typed_array_sort_body(
                         jsast::while_(
                             jsast::binary(
                                 BinOp::And,
-                                jsast::binary(BinOp::Ge, jsast::id("_j"), jsast::id("_so")),
+                                jsast::binary(BinOp::Ge, jsast::id("_j"), lo_expr),
                                 jsast::binary(
                                     BinOp::Lt,
                                     jsast::id("_k"),
@@ -610,7 +595,420 @@ fn build_int_typed_array_sort_body(
                 )),
             ],
         ),
+    ]
+}
+
+fn build_int_typed_array_run_fastpath(v_off: Expr) -> Vec<Stmt> {
+    let b = jsast::id("_b");
+    let so = jsast::id("_so");
+    let end = jsast::id("_e");
+    vec![
+        jsast::let_("_so", v_off),
+        jsast::let_("_e", jsast::binary(BinOp::Add, so.clone(), jsast::id("_l"))),
+        jsast::let_("_s", jsast::binary(BinOp::Add, so.clone(), jsast::num(1.0))),
+        jsast::while_(
+            jsast::binary(
+                BinOp::And,
+                jsast::binary(BinOp::Lt, jsast::id("_s"), end.clone()),
+                jsast::binary(
+                    BinOp::Le,
+                    jsast::index(
+                        b.clone(),
+                        jsast::binary(BinOp::Sub, jsast::id("_s"), jsast::num(1.0)),
+                    ),
+                    jsast::index(b.clone(), jsast::id("_s")),
+                ),
+            ),
+            vec![jsast::expr_stmt(jsast::compound_assign(
+                CompoundOp::Add,
+                AssignTarget::ident("_s"),
+                jsast::num(1.0),
+            ))],
+        ),
+        jsast::if_(
+            jsast::binary(BinOp::Ge, jsast::id("_s"), end.clone()),
+            vec![jsast::ret_void()],
+        ),
+        jsast::if_(
+            jsast::binary(
+                BinOp::StrictEq,
+                jsast::id("_s"),
+                jsast::binary(BinOp::Add, so.clone(), jsast::num(1.0)),
+            ),
+            vec![
+                jsast::let_("_d", jsast::id("_s")),
+                jsast::while_(
+                    jsast::binary(
+                        BinOp::And,
+                        jsast::binary(BinOp::Lt, jsast::id("_d"), end.clone()),
+                        jsast::binary(
+                            BinOp::Ge,
+                            jsast::index(
+                                b.clone(),
+                                jsast::binary(BinOp::Sub, jsast::id("_d"), jsast::num(1.0)),
+                            ),
+                            jsast::index(b.clone(), jsast::id("_d")),
+                        ),
+                    ),
+                    vec![jsast::expr_stmt(jsast::compound_assign(
+                        CompoundOp::Add,
+                        AssignTarget::ident("_d"),
+                        jsast::num(1.0),
+                    ))],
+                ),
+                jsast::if_(
+                    jsast::binary(BinOp::Ge, jsast::id("_d"), end.clone()),
+                    vec![
+                        jsast::let_("_rx", so),
+                        jsast::let_("_ry", jsast::binary(BinOp::Sub, end, jsast::num(1.0))),
+                        jsast::while_(
+                            jsast::binary(BinOp::Lt, jsast::id("_rx"), jsast::id("_ry")),
+                            vec![
+                                jsast::let_("_rt", jsast::index(b.clone(), jsast::id("_rx"))),
+                                jsast::assign_stmt(
+                                    AssignTarget::index(b.clone(), jsast::id("_rx")),
+                                    jsast::index(b.clone(), jsast::id("_ry")),
+                                ),
+                                jsast::assign_stmt(
+                                    AssignTarget::index(b, jsast::id("_ry")),
+                                    jsast::id("_rt"),
+                                ),
+                                jsast::expr_stmt(jsast::compound_assign(
+                                    CompoundOp::Add,
+                                    AssignTarget::ident("_rx"),
+                                    jsast::num(1.0),
+                                )),
+                                jsast::expr_stmt(jsast::compound_assign(
+                                    CompoundOp::Sub,
+                                    AssignTarget::ident("_ry"),
+                                    jsast::num(1.0),
+                                )),
+                            ],
+                        ),
+                        jsast::ret_void(),
+                    ],
+                ),
+            ],
+        ),
+    ]
+}
+
+fn build_int_typed_array_dual_pivot_partition() -> Vec<Stmt> {
+    let b = jsast::id("_b");
+    let lo = jsast::id("_lo");
+    let hi = jsast::id("_hi");
+    let st = jsast::id("_st");
+    let sp = jsast::id("_sp");
+    let p1 = jsast::id("_p1");
+    let p2 = jsast::id("_p2");
+    let lt = jsast::id("_lt");
+    let gt = jsast::id("_gt");
+    let k = jsast::id("_qk");
+    let push_range = |a: Expr, z: Expr| -> Vec<Stmt> {
+        vec![
+            jsast::assign_stmt(AssignTarget::index(st.clone(), sp.clone()), a),
+            jsast::expr_stmt(jsast::compound_assign(
+                CompoundOp::Add,
+                AssignTarget::ident("_sp"),
+                jsast::num(1.0),
+            )),
+            jsast::assign_stmt(AssignTarget::index(st.clone(), sp.clone()), z),
+            jsast::expr_stmt(jsast::compound_assign(
+                CompoundOp::Add,
+                AssignTarget::ident("_sp"),
+                jsast::num(1.0),
+            )),
+        ]
+    };
+
+    let mut part_body = vec![
+        jsast::let_(
+            "_q",
+            jsast::binary(
+                BinOp::UShr,
+                jsast::binary(BinOp::Sub, hi.clone(), lo.clone()),
+                jsast::num(2.0),
+            ),
+        ),
+        jsast::let_(
+            "_m1",
+            jsast::binary(BinOp::Add, lo.clone(), jsast::id("_q")),
+        ),
+        jsast::let_(
+            "_m2",
+            jsast::binary(BinOp::Sub, hi.clone(), jsast::id("_q")),
+        ),
+        jsast::let_("_p1", jsast::index(b.clone(), jsast::id("_m1"))),
+        jsast::let_("_p2", jsast::index(b.clone(), jsast::id("_m2"))),
+        jsast::assign_stmt(
+            AssignTarget::index(b.clone(), jsast::id("_m1")),
+            jsast::index(b.clone(), lo.clone()),
+        ),
+        jsast::assign_stmt(
+            AssignTarget::index(b.clone(), jsast::id("_m2")),
+            jsast::index(b.clone(), hi.clone()),
+        ),
+        jsast::if_(
+            jsast::binary(BinOp::Gt, p1.clone(), p2.clone()),
+            vec![
+                jsast::let_("_pt", p1.clone()),
+                jsast::assign_stmt(AssignTarget::ident("_p1"), p2.clone()),
+                jsast::assign_stmt(AssignTarget::ident("_p2"), jsast::id("_pt")),
+            ],
+        ),
+        jsast::assign_stmt(AssignTarget::index(b.clone(), lo.clone()), p1.clone()),
+        jsast::assign_stmt(AssignTarget::index(b.clone(), hi.clone()), p2.clone()),
+        jsast::let_(
+            "_lt",
+            jsast::binary(BinOp::Add, lo.clone(), jsast::num(1.0)),
+        ),
+        jsast::let_(
+            "_gt",
+            jsast::binary(BinOp::Sub, hi.clone(), jsast::num(1.0)),
+        ),
+        jsast::let_("_qk", lt.clone()),
+        jsast::while_(
+            jsast::binary(BinOp::Le, k.clone(), gt.clone()),
+            vec![
+                jsast::let_("_qv", jsast::index(b.clone(), k.clone())),
+                jsast::if_else(
+                    jsast::binary(BinOp::Lt, jsast::id("_qv"), p1.clone()),
+                    vec![
+                        jsast::assign_stmt(
+                            AssignTarget::index(b.clone(), k.clone()),
+                            jsast::index(b.clone(), lt.clone()),
+                        ),
+                        jsast::assign_stmt(
+                            AssignTarget::index(b.clone(), lt.clone()),
+                            jsast::id("_qv"),
+                        ),
+                        jsast::expr_stmt(jsast::compound_assign(
+                            CompoundOp::Add,
+                            AssignTarget::ident("_lt"),
+                            jsast::num(1.0),
+                        )),
+                    ],
+                    vec![jsast::if_(
+                        jsast::binary(BinOp::Gt, jsast::id("_qv"), p2.clone()),
+                        vec![
+                            jsast::while_(
+                                jsast::binary(
+                                    BinOp::And,
+                                    jsast::binary(
+                                        BinOp::Gt,
+                                        jsast::index(b.clone(), gt.clone()),
+                                        p2.clone(),
+                                    ),
+                                    jsast::binary(BinOp::Lt, k.clone(), gt.clone()),
+                                ),
+                                vec![jsast::expr_stmt(jsast::compound_assign(
+                                    CompoundOp::Sub,
+                                    AssignTarget::ident("_gt"),
+                                    jsast::num(1.0),
+                                ))],
+                            ),
+                            jsast::assign_stmt(
+                                AssignTarget::index(b.clone(), k.clone()),
+                                jsast::index(b.clone(), gt.clone()),
+                            ),
+                            jsast::assign_stmt(
+                                AssignTarget::index(b.clone(), gt.clone()),
+                                jsast::id("_qv"),
+                            ),
+                            jsast::expr_stmt(jsast::compound_assign(
+                                CompoundOp::Sub,
+                                AssignTarget::ident("_gt"),
+                                jsast::num(1.0),
+                            )),
+                            jsast::if_(
+                                jsast::binary(
+                                    BinOp::Lt,
+                                    jsast::index(b.clone(), k.clone()),
+                                    p1.clone(),
+                                ),
+                                vec![
+                                    jsast::let_("_qt", jsast::index(b.clone(), k.clone())),
+                                    jsast::assign_stmt(
+                                        AssignTarget::index(b.clone(), k),
+                                        jsast::index(b.clone(), lt.clone()),
+                                    ),
+                                    jsast::assign_stmt(
+                                        AssignTarget::index(b.clone(), lt.clone()),
+                                        jsast::id("_qt"),
+                                    ),
+                                    jsast::expr_stmt(jsast::compound_assign(
+                                        CompoundOp::Add,
+                                        AssignTarget::ident("_lt"),
+                                        jsast::num(1.0),
+                                    )),
+                                ],
+                            ),
+                        ],
+                    )],
+                ),
+                jsast::expr_stmt(jsast::compound_assign(
+                    CompoundOp::Add,
+                    AssignTarget::ident("_qk"),
+                    jsast::num(1.0),
+                )),
+            ],
+        ),
+        jsast::expr_stmt(jsast::compound_assign(
+            CompoundOp::Sub,
+            AssignTarget::ident("_lt"),
+            jsast::num(1.0),
+        )),
+        jsast::expr_stmt(jsast::compound_assign(
+            CompoundOp::Add,
+            AssignTarget::ident("_gt"),
+            jsast::num(1.0),
+        )),
+        jsast::assign_stmt(
+            AssignTarget::index(b.clone(), lo.clone()),
+            jsast::index(b.clone(), lt.clone()),
+        ),
+        jsast::assign_stmt(AssignTarget::index(b.clone(), lt.clone()), p1.clone()),
+        jsast::assign_stmt(
+            AssignTarget::index(b.clone(), hi.clone()),
+            jsast::index(b.clone(), gt.clone()),
+        ),
+        jsast::assign_stmt(AssignTarget::index(b, gt.clone()), p2.clone()),
+        jsast::if_(
+            jsast::binary(
+                BinOp::Gt,
+                jsast::binary(BinOp::Sub, lt.clone(), jsast::num(1.0)),
+                lo.clone(),
+            ),
+            push_range(
+                lo.clone(),
+                jsast::binary(BinOp::Sub, lt.clone(), jsast::num(1.0)),
+            ),
+        ),
+        jsast::if_(
+            jsast::binary(
+                BinOp::Lt,
+                jsast::binary(BinOp::Add, gt.clone(), jsast::num(1.0)),
+                hi.clone(),
+            ),
+            push_range(jsast::binary(BinOp::Add, gt.clone(), jsast::num(1.0)), hi),
+        ),
     ];
+    part_body.push(jsast::if_else(
+        jsast::binary(
+            BinOp::And,
+            jsast::binary(BinOp::Lt, p1, p2),
+            jsast::binary(
+                BinOp::Lt,
+                jsast::binary(BinOp::Add, lt.clone(), jsast::num(1.0)),
+                jsast::binary(BinOp::Sub, gt.clone(), jsast::num(1.0)),
+            ),
+        ),
+        vec![
+            jsast::assign_stmt(
+                AssignTarget::ident("_lo"),
+                jsast::binary(BinOp::Add, lt, jsast::num(1.0)),
+            ),
+            jsast::assign_stmt(
+                AssignTarget::ident("_hi"),
+                jsast::binary(BinOp::Sub, gt, jsast::num(1.0)),
+            ),
+        ],
+        vec![
+            jsast::assign_stmt(AssignTarget::ident("_hi"), lo),
+            Stmt::Break(None),
+        ],
+    ));
+    part_body
+}
+
+fn build_int_typed_array_qsort_stmts(v_off: Expr) -> Vec<Stmt> {
+    let so = jsast::id("_so");
+    let end = jsast::id("_e");
+    let lo = jsast::id("_lo");
+    let hi = jsast::id("_hi");
+    let st = jsast::id("_st");
+    let sp = jsast::id("_sp");
+
+    let mut stmts = build_int_typed_array_run_fastpath(v_off);
+    let mut outer_body = vec![jsast::while_(
+        jsast::binary(
+            BinOp::Gt,
+            jsast::binary(BinOp::Sub, hi.clone(), lo.clone()),
+            jsast::num(SMALL_INT_TYPED_ARRAY_QSORT_CUTOFF),
+        ),
+        build_int_typed_array_dual_pivot_partition(),
+    )];
+    outer_body.extend(build_int_typed_array_insertion_loop(lo, hi, true));
+    outer_body.push(jsast::if_(
+        jsast::binary(BinOp::StrictEq, sp.clone(), jsast::num(0.0)),
+        vec![Stmt::Break(None)],
+    ));
+    outer_body.push(jsast::expr_stmt(jsast::compound_assign(
+        CompoundOp::Sub,
+        AssignTarget::ident("_sp"),
+        jsast::num(1.0),
+    )));
+    outer_body.push(jsast::assign_stmt(
+        AssignTarget::ident("_hi"),
+        jsast::index(st.clone(), sp.clone()),
+    ));
+    outer_body.push(jsast::expr_stmt(jsast::compound_assign(
+        CompoundOp::Sub,
+        AssignTarget::ident("_sp"),
+        jsast::num(1.0),
+    )));
+    outer_body.push(jsast::assign_stmt(
+        AssignTarget::ident("_lo"),
+        jsast::index(st, sp),
+    ));
+
+    stmts.push(jsast::const_("_st", jsast::array(Vec::new())));
+    stmts.push(jsast::let_("_sp", jsast::num(0.0)));
+    stmts.push(jsast::let_("_lo", so));
+    stmts.push(jsast::let_(
+        "_hi",
+        jsast::binary(BinOp::Sub, end, jsast::num(1.0)),
+    ));
+    stmts.push(Stmt::LoopForever(outer_body));
+    stmts
+}
+
+fn build_int_typed_array_sort_body(
+    ctor: &str,
+    cmp_name: String,
+    capture_params: &[String],
+    elem_arg_mode: SliceSortElemArgMode,
+) -> Vec<Stmt> {
+    // Unboxed integer TypedArray fast path:
+    // - For small slices (`len <= 32`), sort in place directly on `_b[_so.._so + _l]` via inline
+    //   insertion sort (zero `.subarray(...)` allocation and zero C++ runtime call overhead).
+    // - For medium slices (`33 <= len <= 512`), check sorted/reverse runs in O(n) and otherwise
+    //   run inline iterative quartile dual-pivot quicksort directly on `_b[_so.._so + _l]`.
+    // - For larger slices (`len > 512`), delegate to `TypedArray.prototype.subarray(...).sort()`,
+    //   which uses worst-case `O(n log n)` numerical ascending order in C++/Torque.
+    let v_off = jsast::member(jsast::id("_v"), OFF);
+    let fast_cond = jsast::binary(
+        BinOp::And,
+        jsast::method_call(jsast::id("ArrayBuffer"), "isView", vec![jsast::id("_b")]),
+        jsast::binary(
+            BinOp::StrictEq,
+            jsast::member(jsast::id("_b"), "constructor"),
+            jsast::id(ctor),
+        ),
+    );
+    let mut small_sort_stmts = vec![
+        jsast::let_("_so", v_off.clone()),
+        jsast::let_(
+            "_e",
+            jsast::binary(BinOp::Add, jsast::id("_so"), jsast::id("_l")),
+        ),
+    ];
+    small_sort_stmts.extend(build_int_typed_array_insertion_loop(
+        jsast::id("_so"),
+        jsast::id("_e"),
+        false,
+    ));
+    let medium_sort_stmts = build_int_typed_array_qsort_stmts(v_off.clone());
     let fast_sort = jsast::method_call(
         jsast::method_call(
             jsast::id("_b"),
@@ -630,7 +1028,15 @@ fn build_int_typed_array_sort_body(
             jsast::num(SMALL_INT_TYPED_ARRAY_INSERTION_SORT_MAX),
         ),
         small_sort_stmts,
-        vec![jsast::expr_stmt(fast_sort)],
+        vec![jsast::if_else(
+            jsast::binary(
+                BinOp::Le,
+                jsast::id("_l"),
+                jsast::num(SMALL_INT_TYPED_ARRAY_QSORT_MAX),
+            ),
+            medium_sort_stmts,
+            vec![jsast::expr_stmt(fast_sort)],
+        )],
     )];
     let fallback_stmts = match elem_arg_mode {
         SliceSortElemArgMode::Canonical => vec![jsast::expr_stmt(jsast::rt_call(
@@ -5700,8 +6106,9 @@ mod tests {
             assert!(
                 js.contains(&format!("constructor === {ctor}"))
                     && js.contains("<= 32")
+                    && js.contains("<= 512")
                     && js.contains(".subarray(_v.$o, _v.$o + _l).sort()"),
-                "{label} sort must emit <= 32 inline insertion sort + > 32 .subarray().sort():\n{js}"
+                "{label} sort must emit <= 32 insertion sort + <= 512 inline qsort + > 512 .subarray().sort():\n{js}"
             );
         }
 
@@ -5724,18 +6131,33 @@ mod tests {
                const before = subarrayCalls;\n\
                fn({{ $b: buf, $o: off, $l: vals.length }}, null);\n\
                const calls = subarrayCalls - before;\n\
-               if (vals.length <= 32) assert.strictEqual(calls, 0, 'len=' + vals.length + ' must NOT call subarray');\n\
+               if (vals.length <= 512) assert.strictEqual(calls, 0, 'len=' + vals.length + ' must NOT call subarray');\n\
                else assert.strictEqual(calls, 1, 'len=' + vals.length + ' must call subarray once');\n\
                assert.deepStrictEqual(Array.from(buf.slice(0, off)), Array.from(new Ctor(prefix)));\n\
                assert.deepStrictEqual(Array.from(buf.slice(off, off + vals.length)), expected);\n\
                assert.deepStrictEqual(Array.from(buf.slice(off + vals.length)), Array.from(new Ctor(suffix)));\n\
              }}\n\
-             for (const len of [0, 1, 2, 3, 7, 16, 31, 32, 33, 64]) {{\n\
+             for (const len of [0, 1, 2, 3, 7, 16, 24, 25, 31, 32, 33, 64, 100, 256, 512, 513]) {{\n\
+               const sorted = Array.from({{ length: len }}, (_, i) => i * 3);\n\
                const rev = Array.from({{ length: len }}, (_, i) => (len - i) * 3);\n\
                const dup = Array.from({{ length: len }}, (_, i) => (i * 17) % 5);\n\
+               const eq = Array.from({{ length: len }}, () => 42);\n\
+               const pipe = Array.from({{ length: len }}, (_, i) => i < (len >> 1) ? i : len - i);\n\
+               let seed = 0x12345678 + len;\n\
+               const rand = Array.from({{ length: len }}, () => ((seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0)));\n\
+               check(sort_u32, Uint32Array, sorted, 3, 2);\n\
                check(sort_u32, Uint32Array, rev, 3, 2);\n\
                check(sort_u32, Uint32Array, dup, 0, 0);\n\
+               check(sort_u32, Uint32Array, eq, 2, 1);\n\
+               check(sort_u32, Uint32Array, pipe, 1, 3);\n\
+               check(sort_u32, Uint32Array, rand, 4, 2);\n\
              }}\n\
+             const bigU32 = Array.from({{ length: 100 }}, (_, i) => (i & 1) ? (0x80000000 + ((i * 7919) & 0x7fffffff)) >>> 0 : (i * 997) >>> 0);\n\
+             bigU32[0] = 0xffffffff; bigU32[1] = 0; bigU32[2] = 0x80000000; bigU32[3] = 0x7fffffff;\n\
+             check(sort_u32, Uint32Array, bigU32, 2, 2);\n\
+             const negI32 = Array.from({{ length: 100 }}, (_, i) => (i & 1) ? -(i * 1234567) | 0 : (i * 987654) | 0);\n\
+             negI32[0] = 2147483647; negI32[1] = -2147483648; negI32[2] = 0; negI32[3] = -1;\n\
+             check(sort_i32, Int32Array, negI32, 3, 1);\n\
              check(sort_u32, Uint32Array, [0xffffffff, 0, 0x80000000, 1, 0x7fffffff, 0xffffffff, 0], 2, 2);\n\
              check(sort_i32, Int32Array, [2147483647, -2147483648, 0, -1, 1, -100, 100, -2147483648], 3, 1);\n\
              check(sort_i8, Int8Array, [127, -128, 0, -1, 1, -128, 127, 42, -42], 1, 3);\n"

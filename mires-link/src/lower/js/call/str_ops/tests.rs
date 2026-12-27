@@ -1996,3 +1996,377 @@ fn folds_tracked_const_encode_utf8_and_fails_closed_when_buffer_too_small() {
         "undersized buffer MUST fail closed and preserve tracked encode_utf8 panic location:\n{js_small}"
     );
 }
+
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "tests StrIsAscii and core::slice::ascii::is_ascii::runtime in HostUtf16, Bytes, FatSlice, spoof negative, and Node execution"
+)]
+fn str_is_ascii_and_core_slice_is_ascii_runtime_lower_and_run_in_node() {
+    const RUNTIME: &str = include_str!("../../../../../../runtime/shim.js");
+
+    let mut interns = Interns::new();
+    let u8_ty = TypeId(1);
+    let bool_ty = TypeId(2);
+    let str_ty = TypeId(3);
+    let ref_str_ty = TypeId(4);
+    let slice_u8_ty = TypeId(5);
+    let ref_slice_u8_ty = TypeId(6);
+
+    interns.intern_type(mk_desc(
+        1,
+        TypeKind::Integer {
+            signed: false,
+            width: mires_object::jir::types::IntWidth::W8,
+        },
+        1,
+        false,
+    ));
+    interns.intern_type(mk_desc(2, TypeKind::Bool, 1, false));
+    interns.intern_type(mk_desc(3, TypeKind::Str, 0, true));
+    let mut ref_str_desc = mk_desc(
+        4,
+        TypeKind::Reference {
+            pointee: str_ty,
+            mutable: false,
+        },
+        8,
+        false,
+    );
+    ref_str_desc.js.shape = mires_object::jir::types::JsShape::Pointer(PointerForm::Str);
+    interns.intern_type(ref_str_desc);
+    interns.intern_type(mk_desc(5, TypeKind::Slice(u8_ty), 0, true));
+    let mut ref_slice_desc = mk_desc(
+        6,
+        TypeKind::Reference {
+            pointee: slice_u8_ty,
+            mutable: false,
+        },
+        8,
+        false,
+    );
+    ref_slice_desc.js.shape = mires_object::jir::types::JsShape::Pointer(PointerForm::FatSlice);
+    interns.intern_type(ref_slice_desc);
+
+    let sym_str_ascii = interns.intern_str("core$str$impl_0_is_ascii$h0123456789abcdef");
+    let sym_core_rt = interns.intern_str("core$slice$ascii$is_ascii$runtime$h0123456789abcdef");
+    let item_str_ascii = mk_item(10);
+    let item_core_rt = mk_item(11);
+    let item_spoof_rt = mk_item(12);
+
+    let mut items = host::ItemIndex::new();
+    items.insert(
+        item_str_ascii,
+        mk_entry("core$str$impl_0_is_ascii$h0123456789abcdef", 1, true),
+    );
+    items.insert(
+        item_core_rt,
+        mk_entry(
+            "core$slice$ascii$is_ascii$runtime$h0123456789abcdef",
+            1,
+            true,
+        ),
+    );
+    items.insert(
+        item_spoof_rt,
+        mk_entry(
+            "core$slice$ascii$is_ascii$runtime$h0123456789abcdef",
+            1,
+            false,
+        ),
+    );
+
+    assert!(is_core_slice_is_ascii_link_name(
+        "core$slice$ascii$is_ascii$runtime$h0123456789abcdef"
+    ));
+    assert!(is_core_slice_is_ascii_link_name(
+        "core$slice$ascii$is_ascii$h0123456789abcdef"
+    ));
+    assert!(is_core_slice_is_ascii_link_name(
+        "core$slice$ascii$is_ascii_simple$h0123456789abcdef"
+    ));
+    assert!(!is_core_slice_is_ascii_link_name(
+        "user$slice$ascii$is_ascii$runtime$h0123456789abcdef"
+    ));
+
+    let lower_with_repr = |name: &str, func: &Func, str_repr: crate::lower::StrWireRepr| {
+        let body = Body::Function(FnBody {
+            item: func.item,
+            locals: IndexVec::new(),
+            blocks: IndexVec::new(),
+            semantic: BodySemantic::Ordinary,
+            signature: func.sig.clone(),
+        });
+        let js_name = JsName::new(name.to_owned());
+        let summary = ItemSummary::synthetic_available(js_name.clone(), None);
+        let opts = Opts::default()
+            .with_optimizer(OptimizerConfig::on())
+            .with_profile(Some(Profile::ReleaseSpeed));
+        let vtables = unsize::VtableIndex::new();
+        let plans = crate::lower::WholeProgramPlans {
+            items: &items,
+            drop_glue: host::EMPTY_DROP_GLUE,
+            vtables: &vtables,
+            ..crate::lower::WholeProgramPlans::default()
+        };
+        let input = LowerInput {
+            name: &js_name,
+            summary: &summary,
+            body: crate::item::BodyRef::Decoded(&body),
+            origins: None,
+            interns: &interns,
+            table: &interns.types,
+            opts: &opts,
+            call_retargets: crate::lower::EMPTY_CALL_RETARGETS,
+            str_repr,
+            origin_object: None,
+            plans: &plans,
+            ascii: None,
+        };
+        let verified = func
+            .clone()
+            .into_verified::<crate::jir::repr::AnyStage>(input.table)
+            .expect("valid func");
+        jsast::stmt_to_string(
+            &crate::lower::lower_func_probe(&input, &verified)
+                .expect("lower")
+                .decl,
+        )
+    };
+
+    // 1. Direct `StandardOperation::StrIsAscii` in `HostUtf16`.
+    let f_str_ascii = Func {
+        item: mk_item(100),
+        sig: Signature {
+            arguments: vec![ref_str_ty],
+            result: bool_ty,
+            abi: AbiSignature {
+                parameters: 1,
+                ..AbiSignature::default()
+            },
+        },
+        values: IndexVec::from(vec![
+            ValueDef {
+                ty: ref_str_ty,
+                carrier: Carrier::Baseline,
+                origin: OriginId(0),
+            },
+            ValueDef {
+                ty: bool_ty,
+                carrier: Carrier::Baseline,
+                origin: OriginId(0),
+            },
+        ]),
+        cells: IndexVec::new(),
+        blocks: IndexVec::from(vec![RBlock {
+            params: vec![ValueId(0)],
+            plain_ops: vec![mk_op(
+                Some(ValueId(1)),
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: item_str_ascii,
+                        link_name: sym_str_ascii,
+                    },
+                    args: vec![ValueId(0)],
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Standard(StandardOperation::StrIsAscii),
+                },
+            )],
+            term: RTerm::Return(Some(ValueId(1))),
+        }]),
+    };
+
+    // 2. MIR-inlined `s.is_ascii()` -> `Cast(&str -> &[u8])` + `core::slice::ascii::is_ascii::runtime`.
+    let mk_inlined_str_ascii = |local_hash: u64, callee_item: ItemId| Func {
+        item: mk_item(local_hash),
+        sig: Signature {
+            arguments: vec![ref_str_ty],
+            result: bool_ty,
+            abi: AbiSignature {
+                parameters: 1,
+                ..AbiSignature::default()
+            },
+        },
+        values: IndexVec::from(vec![
+            ValueDef {
+                ty: ref_str_ty,
+                carrier: Carrier::Baseline,
+                origin: OriginId(0),
+            },
+            ValueDef {
+                ty: ref_slice_u8_ty,
+                carrier: Carrier::Baseline,
+                origin: OriginId(0),
+            },
+            ValueDef {
+                ty: bool_ty,
+                carrier: Carrier::Baseline,
+                origin: OriginId(0),
+            },
+        ]),
+        cells: IndexVec::new(),
+        blocks: IndexVec::from(vec![RBlock {
+            params: vec![ValueId(0)],
+            plain_ops: vec![
+                mk_op(
+                    Some(ValueId(1)),
+                    OpKind::Cast {
+                        kind: CastKind::Transmute,
+                        v: ValueId(0),
+                        from: ref_str_ty,
+                        to: ref_slice_u8_ty,
+                    },
+                ),
+                mk_op(
+                    Some(ValueId(2)),
+                    OpKind::Call {
+                        callee: RCallee::Direct {
+                            item: callee_item,
+                            link_name: sym_core_rt,
+                        },
+                        args: vec![ValueId(1)],
+                        track_caller: CallerLocation::None,
+                        semantic: CallSemantic::Ordinary,
+                    },
+                ),
+            ],
+            term: RTerm::Return(Some(ValueId(2))),
+        }]),
+    };
+
+    // 3. Raw `&[u8]` -> `core::slice::ascii::is_ascii::runtime`.
+    let f_slice_rt = Func {
+        item: mk_item(103),
+        sig: Signature {
+            arguments: vec![ref_slice_u8_ty],
+            result: bool_ty,
+            abi: AbiSignature {
+                parameters: 1,
+                ..AbiSignature::default()
+            },
+        },
+        values: IndexVec::from(vec![
+            ValueDef {
+                ty: ref_slice_u8_ty,
+                carrier: Carrier::Baseline,
+                origin: OriginId(0),
+            },
+            ValueDef {
+                ty: bool_ty,
+                carrier: Carrier::Baseline,
+                origin: OriginId(0),
+            },
+        ]),
+        cells: IndexVec::new(),
+        blocks: IndexVec::from(vec![RBlock {
+            params: vec![ValueId(0)],
+            plain_ops: vec![mk_op(
+                Some(ValueId(1)),
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: item_core_rt,
+                        link_name: sym_core_rt,
+                    },
+                    args: vec![ValueId(0)],
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Ordinary,
+                },
+            )],
+            term: RTerm::Return(Some(ValueId(1))),
+        }]),
+    };
+
+    let js_host_std = lower_with_repr(
+        "str_ascii_host",
+        &f_str_ascii,
+        crate::lower::StrWireRepr::HostUtf16,
+    );
+    let js_host_rt = lower_with_repr(
+        "str_ascii_rt_host",
+        &mk_inlined_str_ascii(101, item_core_rt),
+        crate::lower::StrWireRepr::HostUtf16,
+    );
+    let js_bytes_rt = lower_with_repr(
+        "str_ascii_rt_bytes",
+        &mk_inlined_str_ascii(101, item_core_rt),
+        crate::lower::StrWireRepr::Bytes,
+    );
+    let js_slice_fat = lower_with_repr(
+        "slice_ascii_rt_fat",
+        &f_slice_rt,
+        crate::lower::StrWireRepr::FatSlice,
+    );
+    let js_spoof = lower_with_repr(
+        "str_ascii_spoof",
+        &mk_inlined_str_ascii(102, item_spoof_rt),
+        crate::lower::StrWireRepr::Bytes,
+    );
+
+    assert!(
+        js_host_std.contains("__rt._bstr_is_ascii(") && !js_host_std.contains("is_ascii$h"),
+        "HostUtf16 StrIsAscii must emit __rt._bstr_is_ascii:\n{js_host_std}"
+    );
+    assert!(
+        js_host_rt.contains("__rt._bstr_is_ascii(")
+            && !js_host_rt.contains("is_ascii$runtime")
+            && !js_host_rt.contains("bstr_utf8_bytes"),
+        "HostUtf16 MIR-inlined core::slice::ascii::is_ascii::runtime on &str must emit __rt._bstr_is_ascii directly:\n{js_host_rt}"
+    );
+    assert!(
+        js_bytes_rt.contains("__rt._bstr_is_ascii(")
+            && !js_bytes_rt.contains("is_ascii$runtime")
+            && !js_bytes_rt.contains("bstr_bytes"),
+        "Bytes MIR-inlined core::slice::ascii::is_ascii::runtime on &str must emit __rt._bstr_is_ascii directly:\n{js_bytes_rt}"
+    );
+    assert!(
+        js_slice_fat.contains("__rt.bytes_is_ascii(") && !js_slice_fat.contains("is_ascii$runtime"),
+        "FatSlice core::slice::ascii::is_ascii::runtime on &[u8] must emit __rt.bytes_is_ascii:\n{js_slice_fat}"
+    );
+    assert!(
+        js_spoof.contains("core$slice$ascii$is_ascii$runtime$h0123456789abcdef"),
+        "spoofed non-core is_ascii::runtime MUST fail closed:\n{js_spoof}"
+    );
+
+    // Execute in Node across empty, ASCII, long ASCII (>=16B Buffer.byteLength path), Latin-1
+    // `\u{80}`, BMP `\u{20AC}`, surrogate pair `😀`, and lone surrogate `\u{D800}`.
+    let script = format!(
+        "{RUNTIME}\n\
+         {js_host_std}\n\
+         {js_host_rt}\n\
+         {js_bytes_rt}\n\
+         {js_slice_fat}\n\
+         const cases = [\n\
+           ['empty', '', true],\n\
+           ['ascii_short', 'hello\\x00\\x7f', true],\n\
+           ['ascii_long', 'a'.repeat(64), true],\n\
+           ['latin1_80', '\\x80', false],\n\
+           ['latin1_long', 'a'.repeat(40) + '\\x80', false],\n\
+           ['bmp_euro', 'price: €10', false],\n\
+           ['bmp_long', 'a'.repeat(40) + '€', false],\n\
+           ['surrogate_emoji', 'hi 😀!', false],\n\
+           ['surrogate_long', 'a'.repeat(40) + '😀', false],\n\
+         ];\n\
+         for (const [label, s, expected] of cases) {{\n\
+           if (str_ascii_host(s) !== expected) throw new Error('host_std ' + label);\n\
+           if (str_ascii_rt_host(s) !== expected) throw new Error('host_rt ' + label);\n\
+           const bs = __rt.bstr_in(s);\n\
+           if (str_ascii_rt_bytes(bs) !== expected) throw new Error('bytes_rt ' + label);\n\
+           const u8 = new TextEncoder().encode(s);\n\
+           if (slice_ascii_rt_fat({{ $b: u8, $o: 0, $l: u8.length }}) !== expected) throw new Error('slice_fat ' + label);\n\
+         }}\n\
+         // Lone surrogate code unit must also return false in HostUtf16\n\
+         if (str_ascii_host('\\uD800') !== false) throw new Error('lone surrogate');\n\
+         if (str_ascii_host('a'.repeat(32) + '\\uD800') !== false) throw new Error('long lone surrogate');\n\
+         console.log('ok');\n"
+    );
+    let out = std::process::Command::new("node")
+        .arg("-e")
+        .arg(&script)
+        .output()
+        .expect("node execution");
+    assert!(
+        out.status.success(),
+        "node failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}

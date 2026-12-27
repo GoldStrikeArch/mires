@@ -22,7 +22,10 @@ use super::classify::{
     validate_kv, BaselineStringLayout, CloneValKind, IterFamily, IterReceiver, KeyKind,
     KeyLowering, PackedTupleSpec, StrPairElem, ValidatedCollection,
 };
-use super::{emit_rt_call, MapLowerConfig, MapProofs, ObjIdRawPtrMode, ValueClonePlan};
+use super::{
+    emit_rt_call, MapLowerConfig, MapProofs, ObjIdRawPtrMode, ShallowCopyPlan, ShallowFieldKey,
+    ValueClonePlan,
+};
 
 pub(super) struct BTreeMapKv<'a> {
     pub(super) owner_desc: &'a TypeDescriptor,
@@ -349,7 +352,78 @@ pub(super) fn emit_clone_val_expr(
                     out,
                 )
             }
+            ValueClonePlan::ShallowCopy(plan) => {
+                let mut stmts = Vec::new();
+                let mut next_tmp = 0u32;
+                let expr = emit_shallow_copy_plan(plan, raw_val, &mut stmts, &mut next_tmp);
+                (stmts, expr)
+            }
         },
+    }
+}
+
+fn emit_shallow_copy_plan(
+    plan: &ShallowCopyPlan,
+    val: Expr,
+    stmts: &mut Vec<Stmt>,
+    next_tmp: &mut u32,
+) -> Expr {
+    match plan {
+        ShallowCopyPlan::Leaf => val,
+        ShallowCopyPlan::FlatObjectAssign => jsast::method_call(
+            jsast::id("Object"),
+            "assign",
+            vec![jsast::object(vec![]), val],
+        ),
+        ShallowCopyPlan::ArraySlice => jsast::method_call(val, "slice", vec![]),
+        ShallowCopyPlan::Struct(fields) => {
+            let base = if matches!(val, Expr::Ident(_)) {
+                val
+            } else {
+                let tmp = format!("$ncp{}", *next_tmp);
+                *next_tmp += 1;
+                stmts.push(jsast::const_(tmp.as_str(), val));
+                jsast::id(tmp)
+            };
+            let entries = fields
+                .iter()
+                .map(|(key, sub)| {
+                    let (prop_name, read) = match key {
+                        ShallowFieldKey::Name(name) => {
+                            (name.clone(), jsast::member(base.clone(), name.as_str()))
+                        }
+                        ShallowFieldKey::Index(i) => (
+                            i.to_string(),
+                            jsast::index(base.clone(), jsast::num(f64::from(*i))),
+                        ),
+                    };
+                    (
+                        prop_name,
+                        emit_shallow_copy_plan(sub, read, stmts, next_tmp),
+                    )
+                })
+                .collect();
+            jsast::object(entries)
+        }
+        ShallowCopyPlan::Tuple(elems) => {
+            let base = if matches!(val, Expr::Ident(_)) {
+                val
+            } else {
+                let tmp = format!("$ncp{}", *next_tmp);
+                *next_tmp += 1;
+                stmts.push(jsast::const_(tmp.as_str(), val));
+                jsast::id(tmp)
+            };
+            let items = elems
+                .iter()
+                .enumerate()
+                .map(|(i, sub)| {
+                    let read = jsast::index(base.clone(), jsast::num(i as f64));
+                    emit_shallow_copy_plan(sub, read, stmts, next_tmp)
+                })
+                .collect();
+            jsast::array(items)
+        }
     }
 }
 
@@ -493,10 +567,12 @@ pub(super) fn owned_key_lowering_for(
     k_desc: &TypeDescriptor,
     k_kind: KeyKind,
 ) -> Result<KeyLowering, SemanticDecline> {
-    let arg_ty = cx
-        .table
-        .peeled(slot_type(cx.sig, SignatureSlot::Argument(1))?);
-    if arg_ty != k_desc.id {
+    let raw_arg_ty = slot_type(cx.sig, SignatureSlot::Argument(1))?;
+    let arg_ty = cx.table.peeled(raw_arg_ty);
+    if raw_arg_ty != k_desc.id
+        && arg_ty != k_desc.id
+        && !(k_kind == KeyKind::RcStr && arg_ty == cx.table.peeled(k_desc.id))
+    {
         return Err(SemanticDecline::WrongArgumentType(1));
     }
     inner_key_lowering_from_value(cx, k_desc, k_kind)
@@ -589,7 +665,10 @@ pub(super) fn lookup_key_lowering_for(
             }
             if q_desc.kind == TypeKind::Str {
                 Ok(KeyLowering::Direct)
-            } else if q_ty == k_desc.id {
+            } else if pointee == k_desc.id
+                || q_ty == k_desc.id
+                || q_ty == cx.table.peeled(k_desc.id)
+            {
                 let ptr_field = rc_str_ptr_field(cx.table, cx.interns, k_desc)
                     .ok_or(SemanticDecline::UnknownLayout)?;
                 Ok(KeyLowering::RcStr {

@@ -601,7 +601,8 @@ pub(crate) fn hash_partition_heap_slice(
         hasher.write(&[15, 0]);
     }
 
-    // Section 16: Partition-referenced closed-world `noop_drop_dyn_principals`.
+    // Section 16: Partition-referenced closed-world `noop_drop_dyn_principals` &
+    // `noop_drop_dyn_tys`.
     hasher.write(&[16]);
     if let Some(ext) = ext.as_deref() {
         if !ext.noop_drop_dyn_principals.is_empty() && !facts.referenced_dyn_principals.is_empty() {
@@ -609,6 +610,15 @@ pub(crate) fn hash_partition_heap_slice(
                 if ext.noop_drop_dyn_principals.contains(&def) {
                     hasher.write(&[1]);
                     hash_def_id(hasher, def);
+                }
+            }
+        }
+        hasher.write(&[0]);
+        if !ext.noop_drop_dyn_tys.is_empty() && !facts.referenced_dyn_tys.is_empty() {
+            for &ty in dedup_sorted(&facts.referenced_dyn_tys).as_ref() {
+                if ext.noop_drop_dyn_tys.contains(&ty) {
+                    hasher.write(&[2]);
+                    hasher.write(&ty.0.to_le_bytes());
                 }
             }
         }

@@ -104,6 +104,7 @@ struct PartitionFactsScanner<'a, F> {
     ref_smi_vec_types: BTreeSet<TypeId>,
     ref_unboxed_box_types: BTreeSet<TypeId>,
     ref_dyn_principals: BTreeSet<DefinitionId>,
+    ref_dyn_tys: BTreeSet<TypeId>,
     vtables_set: BTreeSet<(TypeId, Option<DefinitionId>, JsName)>,
     embedded_arr_vec_cache: EmbeddedArrVecCache<'a>,
     embedded_smi_vec_cache: EmbeddedSmiVecCache<'a>,
@@ -166,6 +167,7 @@ impl<'a, F: Borrow<Func>> PartitionFactsScanner<'a, F> {
             ref_smi_vec_types: BTreeSet::new(),
             ref_unboxed_box_types: BTreeSet::new(),
             ref_dyn_principals: BTreeSet::new(),
+            ref_dyn_tys: BTreeSet::new(),
             vtables_set: BTreeSet::new(),
             embedded_arr_vec_cache: EmbeddedArrVecCache::default(),
             embedded_smi_vec_cache: EmbeddedSmiVecCache::default(),
@@ -212,6 +214,7 @@ impl<'a, F: Borrow<Func>> PartitionFactsScanner<'a, F> {
                         smi_vec_types: &mut self.ref_smi_vec_types,
                         unboxed_box_types: &mut self.ref_unboxed_box_types,
                         dyn_principals: &mut self.ref_dyn_principals,
+                        dyn_tys: &mut self.ref_dyn_tys,
                         has_native_type_candidate: &mut self.has_native_type_candidate,
                     },
                 );
@@ -642,6 +645,7 @@ impl<'a, F: Borrow<Func>> PartitionFactsScanner<'a, F> {
                 self.dyn_drop_vtables.insert(
                     cur_item_idx,
                     DynDropVtableFact {
+                        concrete: raw_vt.concrete,
                         trait_ref: raw_vt.trait_ref,
                         opaque: raw_vt.opaque,
                         drop_deps: raw_vt.drop_deps,
@@ -818,6 +822,7 @@ impl<'a, F: Borrow<Func>> PartitionFactsScanner<'a, F> {
             item_rc_call_edges: self.item_rc_call_edges,
             native_rc_audit: self.native_rc_audit,
             referenced_dyn_principals: self.ref_dyn_principals.into_iter().collect(),
+            referenced_dyn_tys: self.ref_dyn_tys.into_iter().collect(),
             dyn_drop_funcs: self.dyn_drop_funcs,
             dyn_drop_vtables: self.dyn_drop_vtables,
         }
@@ -1280,6 +1285,7 @@ struct PartitionRefTypesOut<'a> {
     smi_vec_types: &'a mut BTreeSet<TypeId>,
     unboxed_box_types: &'a mut BTreeSet<TypeId>,
     dyn_principals: &'a mut BTreeSet<DefinitionId>,
+    dyn_tys: &'a mut BTreeSet<TypeId>,
     has_native_type_candidate: &'a mut bool,
 }
 
@@ -1293,6 +1299,7 @@ fn collect_partition_referenced_types(interns: &Interns, out: PartitionRefTypesO
         smi_vec_types,
         unboxed_box_types,
         dyn_principals,
+        dyn_tys,
         has_native_type_candidate,
     } = out;
     let ty_table = &interns.types;
@@ -1347,6 +1354,7 @@ fn collect_partition_referenced_types(interns: &Interns, out: PartitionRefTypesO
         } = &desc.kind
         {
             dyn_principals.insert(*def);
+            dyn_tys.insert(peeled);
         }
     }
 }

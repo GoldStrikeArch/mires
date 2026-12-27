@@ -324,6 +324,7 @@ pub(super) enum RcOpKind {
     FromString,
     SameAlloc,
     PtrEq,
+    AsPtr,
     StrongCount,
     GetMut,
     MakeMut,
@@ -335,7 +336,7 @@ impl RcOpKind {
         match self {
             Self::New => Some(StandardOperation::RcNew),
             Self::Clone => Some(StandardOperation::RcClone),
-            Self::Deref => Some(StandardOperation::RcDeref),
+            Self::Deref | Self::AsPtr => Some(StandardOperation::RcDeref),
             Self::Drop => Some(StandardOperation::RcDrop),
             Self::FromVec => Some(StandardOperation::RcFromVec),
             Self::FromSliceCopy => Some(StandardOperation::RcFromSliceCopy),
@@ -915,8 +916,12 @@ fn build_rc_counted_native_body(
                 statements: stmts,
             }
         }
-        RcOpKind::FromVec | RcOpKind::FromSliceCopy | RcOpKind::FromStr | RcOpKind::FromString => {
-            unreachable!("invariant: unsized Rc op cannot commit as rc_counted")
+        RcOpKind::FromVec
+        | RcOpKind::FromSliceCopy
+        | RcOpKind::FromStr
+        | RcOpKind::FromString
+        | RcOpKind::AsPtr => {
+            unreachable!("invariant: rcfree-only Rc op cannot commit as rc_counted")
         }
     }
 }
@@ -1046,7 +1051,7 @@ fn build_rc_native_body(cand: &RcCandidate, op: RcOpKind) -> NativeBody {
                 jsast::object_of(vec![("ptr", jsast::member(arg0, "ptr"))])
             })],
         },
-        RcOpKind::Deref => NativeBody {
+        RcOpKind::Deref | RcOpKind::AsPtr => NativeBody {
             parameters: vec![p0],
             statements: vec![jsast::ret(if cand.rc_direct {
                 jsast::index(ptr::slot_buf(arg0.clone()), ptr::slot_off(arg0))
@@ -1364,7 +1369,12 @@ fn screen_drop_freeness(
         match tier {
             RcTier::Free => {
                 if !is_drop_free {
-                    let can_demote_counted = cand.dyn_principal.is_none()
+                    let has_free_only_op = discovery
+                        .supported_rc_items
+                        .values()
+                        .any(|i| i.rc_ty == rc_ty && i.op == RcOpKind::AsPtr);
+                    let can_demote_counted = !has_free_only_op
+                        && cand.dyn_principal.is_none()
                         && matches!(
                             cand.payload_kind,
                             RcPayloadKind::Sized { indirect, zst } if !(indirect && zst)
@@ -1431,6 +1441,10 @@ fn screen_drop_freeness(
     (rc_counted_drop_is_noop, cell_drop_is_noop, demoted)
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "audits every reachable item (functions, statics, vtables) plus fail-closed checks on Rc<str>::ptr_eq and Rc::as_ptr"
+)]
 fn audit_reachable_iteration<F: Borrow<Func>>(
     audit_cx: &RcCellAuditCx<'_>,
     funcs: &BTreeMap<JsName, Result<F, Decline>>,
@@ -1454,7 +1468,9 @@ fn audit_reachable_iteration<F: Borrow<Func>>(
         let b_item = disq.cell.len();
 
         if item.linkage.is_exported() || item.linkage.is_root() {
-            if view.discovery.rc_str_ptr_eq_items.contains(name) {
+            if view.discovery.rc_str_ptr_eq_items.contains(name)
+                || view.discovery.rc_as_ptr_items.contains(name)
+            {
                 if let Some(info) = view.discovery.supported_rc_items.get(name) {
                     if view.active_rc.contains(&info.rc_ty) {
                         disq.rc.insert(info.rc_ty);
@@ -1511,6 +1527,7 @@ fn audit_reachable_iteration<F: Borrow<Func>>(
                                 interns,
                                 audit_cx.reachable,
                                 view,
+                                true,
                                 &mut type_memo,
                                 &mut disq,
                             );
@@ -1542,6 +1559,22 @@ fn audit_reachable_iteration<F: Borrow<Func>>(
                                     disq.cell.insert(owner);
                                 }
                             }
+                            if let Some(&owner) =
+                                view.discovery.guard_both_result_to_cell.get(&vt.concrete)
+                            {
+                                if view.active_cell.contains(&owner) {
+                                    disq.cell.insert(owner);
+                                }
+                            }
+                            if let Some(&owners) =
+                                view.discovery.guard_mixed_result_to_cell.get(&vt.concrete)
+                            {
+                                for owner in owners.into_iter().flatten() {
+                                    if view.active_cell.contains(&owner) {
+                                        disq.cell.insert(owner);
+                                    }
+                                }
+                            }
                             let method_ok = |s: &str| {
                                 let Some(t) = audit_cx.reachable.get(s) else {
                                     return false;
@@ -1567,7 +1600,9 @@ fn audit_reachable_iteration<F: Borrow<Func>>(
                                     VtableMethod::Vacant | VtableMethod::TraitVPtr(_) => true,
                                     VtableMethod::Method(r) => {
                                         if let Some(s) = interns.str(r.link_name) {
-                                            if view.discovery.rc_str_ptr_eq_items.contains(s) {
+                                            if view.discovery.rc_str_ptr_eq_items.contains(s)
+                                                || view.discovery.rc_as_ptr_items.contains(s)
+                                            {
                                                 if let Some(info) =
                                                     view.discovery.supported_rc_items.get(s)
                                                 {
@@ -1674,6 +1709,44 @@ fn audit_reachable_iteration<F: Borrow<Func>>(
                 && !disq.verified_rc_str_ptr_eq_items.contains(peq_name)
             {
                 if let Some(info) = view.discovery.supported_rc_items.get(peq_name) {
+                    if view.active_rc.contains(&info.rc_ty) {
+                        disq.rc.insert(info.rc_ty);
+                    }
+                }
+            }
+        }
+    }
+
+    // Fail closed for any reachable `Rc::as_ptr` / `Arc::as_ptr` item referenced by a reachable
+    // non-audited item (e.g. opaque fallback/JS body/static/vtable) or never observed at a
+    // verified identity-only call site.
+    if !view.discovery.rc_as_ptr_items.is_empty() {
+        for name in audit_cx.reachable {
+            let Some(item) = audit_cx.table.get(name) else {
+                continue;
+            };
+            let is_active_rc_item = view
+                .discovery
+                .supported_rc_items
+                .get(name)
+                .is_some_and(|info| view.active_rc.contains(&info.rc_ty));
+            if !is_active_rc_item && !audit_cx.audited_ssa_fns.contains(name) {
+                for r in &item.refs {
+                    if view.discovery.rc_as_ptr_items.contains(r) {
+                        if let Some(info) = view.discovery.supported_rc_items.get(r) {
+                            if view.active_rc.contains(&info.rc_ty) {
+                                disq.rc.insert(info.rc_ty);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        for ap_name in &view.discovery.rc_as_ptr_items {
+            if audit_cx.reachable.contains(ap_name)
+                && !disq.verified_rc_as_ptr_items.contains(ap_name)
+            {
+                if let Some(info) = view.discovery.supported_rc_items.get(ap_name) {
                     if view.active_rc.contains(&info.rc_ty) {
                         disq.rc.insert(info.rc_ty);
                     }
@@ -1819,8 +1892,9 @@ fn commit_rc_candidates(
                             RcOpKind::FromVec
                             | RcOpKind::FromSliceCopy
                             | RcOpKind::FromStr
-                            | RcOpKind::FromString => {
-                                unreachable!("invariant: unsized Rc op cannot commit as rc_counted")
+                            | RcOpKind::FromString
+                            | RcOpKind::AsPtr => {
+                                unreachable!("invariant: unsized/free-only Rc op cannot commit as rc_counted")
                             }
                         };
                         outcome.rc_cell_ops.insert(
@@ -2204,6 +2278,8 @@ pub(crate) fn plan_and_commit<F: Borrow<Func>>(
             table,
             reachable: &reachable,
             audited_ssa_fns: &audited_ssa_fns,
+            committed_map_bodies: &outcome.bodies,
+            committed_map_proofs: &outcome.committed_map_proofs,
             heap: cx.heap,
             drop_glue: cx.drop_glue,
             has_custom_panic_hook,

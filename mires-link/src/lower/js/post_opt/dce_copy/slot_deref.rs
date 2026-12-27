@@ -2045,6 +2045,145 @@ struct SlotFuseCtx<'a> {
     immutable_slot_bases: HashSet<String>,
     zero_off_bases: HashSet<String>,
     proven_num_locals: HashSet<String>,
+    used_names: HashSet<String>,
+    extra_decls: Vec<(String, Option<Expr>)>,
+}
+
+/// Collects every identifier appearing anywhere in `stmts` (including nested closures, inner
+/// functions, catch bindings, and property-access roots) so freshly allocated `$sb_N`/`$so_N`
+/// locals can never collide with any existing local, parameter, or global.
+fn collect_all_idents_stmts(stmts: &[Stmt], seed: &HashSet<String>) -> HashSet<String> {
+    struct Collector {
+        out: HashSet<String>,
+    }
+    impl Visit for Collector {
+        fn visit_stmt(&mut self, stmt: &Stmt) {
+            match stmt {
+                Stmt::Let(name, _) | Stmt::Const(name, _) => {
+                    self.out.insert(name.clone());
+                }
+                Stmt::Lets(decls) => {
+                    for (name, _) in decls {
+                        self.out.insert(name.clone());
+                    }
+                }
+                Stmt::FunctionDecl { name, params, .. } => {
+                    self.out.insert(name.clone());
+                    for p in params {
+                        self.out.insert(p.clone());
+                    }
+                }
+                Stmt::TryCatch { binding, .. } => {
+                    self.out.insert(binding.clone());
+                }
+                _ => {}
+            }
+            jsast::walk_stmt(self, stmt);
+        }
+        fn visit_expr(&mut self, expr: &Expr) {
+            match expr {
+                Expr::Ident(id) => {
+                    self.out.insert(id.clone());
+                }
+                Expr::Arrow(params, _) => {
+                    for p in params {
+                        self.out.insert(p.clone());
+                    }
+                }
+                Expr::Assign(AssignTarget::Ident(id), _)
+                | Expr::CompoundAssign(_, AssignTarget::Ident(id), _) => {
+                    self.out.insert(id.clone());
+                }
+                _ => {}
+            }
+            jsast::walk_expr(self, expr);
+        }
+    }
+    let mut c = Collector { out: seed.clone() };
+    c.visit_stmts(stmts);
+    c.out
+}
+
+fn alloc_fresh_slot_local(
+    used_names: &mut HashSet<String>,
+    extra_decls: &mut Vec<(String, Option<Expr>)>,
+    prefix: &str,
+) -> String {
+    let mut n = 0usize;
+    loop {
+        let cand = format!("{prefix}{n}");
+        if used_names.insert(cand.clone()) {
+            extra_decls.push((cand.clone(), None));
+            return cand;
+        }
+        n += 1;
+    }
+}
+
+fn prepend_slot_decls(body: &mut Vec<Stmt>, extra: Vec<(String, Option<Expr>)>) {
+    if extra.is_empty() {
+        return;
+    }
+    if let Some(Stmt::Lets(existing)) = body.first_mut() {
+        existing.extend(extra);
+    } else {
+        body.insert(0, jsast::lets(extra));
+    }
+}
+
+/// True iff `expr` or any statement in `stmts` directly assigns to a `.$b` or `.$o` property.
+fn expr_writes_slot_prop(expr: &Expr) -> bool {
+    struct Finder;
+    impl TryVisit for Finder {
+        type Break = ();
+        fn visit_stmt(&mut self, stmt: &Stmt) -> std::ops::ControlFlow<()> {
+            if matches!(stmt, Stmt::FunctionDecl { .. }) {
+                return std::ops::ControlFlow::Continue(());
+            }
+            jsast::try_walk_stmt(self, stmt)
+        }
+        fn visit_expr(&mut self, expr: &Expr) -> std::ops::ControlFlow<()> {
+            match expr {
+                Expr::Arrow(..) => std::ops::ControlFlow::Continue(()),
+                Expr::Raw(..) => std::ops::ControlFlow::Break(()),
+                Expr::Assign(AssignTarget::Member { prop, .. }, _)
+                | Expr::CompoundAssign(_, AssignTarget::Member { prop, .. }, _)
+                    if prop == ptr::BUF || prop == ptr::OFF =>
+                {
+                    std::ops::ControlFlow::Break(())
+                }
+                _ => jsast::try_walk_expr(self, expr),
+            }
+        }
+    }
+    Finder.visit_expr(expr).is_break()
+}
+
+fn stmts_write_slot_prop(stmts: &[Stmt]) -> bool {
+    struct Finder;
+    impl TryVisit for Finder {
+        type Break = ();
+        fn visit_stmt(&mut self, stmt: &Stmt) -> std::ops::ControlFlow<()> {
+            if matches!(stmt, Stmt::FunctionDecl { .. }) {
+                return std::ops::ControlFlow::Continue(());
+            }
+            jsast::try_walk_stmt(self, stmt)
+        }
+        fn visit_expr(&mut self, expr: &Expr) -> std::ops::ControlFlow<()> {
+            match expr {
+                Expr::Arrow(..) => std::ops::ControlFlow::Continue(()),
+                Expr::Raw(..) => std::ops::ControlFlow::Break(()),
+                Expr::Assign(AssignTarget::Member { prop, .. }, _)
+                | Expr::CompoundAssign(_, AssignTarget::Member { prop, .. }, _)
+                    if prop == ptr::BUF || prop == ptr::OFF =>
+                {
+                    std::ops::ControlFlow::Break(())
+                }
+                _ => jsast::try_walk_expr(self, expr),
+            }
+        }
+    }
+    Finder.visit_stmts(stmts).is_break()
 }
 
 /// Scans `stmts` for whether `base` escapes (anything other than reading `base.$b`/`base.$o`/
@@ -2305,6 +2444,8 @@ pub(in super::super) fn fuse_local_slot_offset_derefs_with_slices(
     }
 
     let mut any_changed = false;
+    let mut used_names = collect_all_idents_stmts(body, local_names);
+    let mut extra_decls: Vec<(String, Option<Expr>)> = Vec::new();
     // Fixed-point loop (bounded to 3 passes) so eliminating an inner slot offset can expose
     // dead outer slots or adjacent offsets cleanly.
     for _ in 0..3 {
@@ -2328,9 +2469,13 @@ pub(in super::super) fn fuse_local_slot_offset_derefs_with_slices(
             immutable_slot_bases,
             zero_off_bases,
             proven_num_locals,
+            used_names: std::mem::take(&mut used_names),
+            extra_decls: std::mem::take(&mut extra_decls),
         };
 
         let pass_changed = walk_slot_fuse_blocks_mut(body, &mut ctx, &[], None);
+        used_names = ctx.used_names;
+        extra_decls = ctx.extra_decls;
 
         if !pass_changed {
             break;
@@ -2338,19 +2483,40 @@ pub(in super::super) fn fuse_local_slot_offset_derefs_with_slices(
         any_changed = true;
     }
 
+    // Function-wide scalar replacement for any remaining non-escaping `{ $b, $o }` locals
+    // (such as conditional `if (...) { e = { $b: q, $o: r + p }; } else { e = void 0; }` slots
+    // or loop-IV `p = { $b: p.$b, $o: p.$o + 1 }` iterators).
+    if scalar_replace_non_escaping_slot_locals(
+        body,
+        local_names,
+        immutable_slices,
+        &mut used_names,
+        &mut extra_decls,
+    ) {
+        any_changed = true;
+    }
+
+    prepend_slot_decls(body, extra_decls);
     any_changed
 }
 
 #[expect(
     clippy::too_many_lines,
-    reason = "local slot-offset fusion loop handling live-range scan, continuation liveness, readonly CSE, and inline delta rewrite"
+    reason = "local slot-offset fusion loop handling live-range scan, continuation liveness, readonly CSE, inline delta rewrite, and 2-register scalar replacement fallback"
 )]
 fn fuse_local_slot_offset_derefs_in_block(
     block: &mut Vec<Stmt>,
-    ctx: &SlotFuseCtx<'_>,
+    ctx: &mut SlotFuseCtx<'_>,
     frames: &[ExitFrame<'_>],
     self_loop: Option<SelfLoopInfo<'_>>,
 ) -> bool {
+    let mut pass_changed = false;
+    // First, fuse single-def slot offsets defined inside a `for (;;)` loop whose remaining
+    // derefs occur inside the loop and immediately after the loop exits via `break`.
+    if !ctx.has_try && fuse_post_loop_slot_offset_derefs_in_block(block, ctx) {
+        pass_changed = true;
+    }
+
     let local_names = ctx.local_names;
     let rw = &ctx.rw;
     let has_try = ctx.has_try;
@@ -2359,13 +2525,6 @@ fn fuse_local_slot_offset_derefs_in_block(
     let immutable_slot_bases = &ctx.immutable_slot_bases;
     let zero_off_bases = &ctx.zero_off_bases;
     let proven_num_locals = &ctx.proven_num_locals;
-
-    let mut pass_changed = false;
-    // First, fuse single-def slot offsets defined inside a `for (;;)` loop whose remaining
-    // derefs occur inside the loop and immediately after the loop exits via `break`.
-    if !has_try && fuse_post_loop_slot_offset_derefs_in_block(block, ctx) {
-        pass_changed = true;
-    }
 
     let mut idx = 0usize;
     while idx < block.len() {
@@ -2549,12 +2708,21 @@ fn fuse_local_slot_offset_derefs_in_block(
             continue;
         }
 
-        if stmts_write_any(mid, &deps)
-            || stmt_writes_deps_before_deref(last_stmt, &v, &deps, killed_at == Some(last_use))
-        {
-            idx += 1;
-            continue;
-        }
+        let deps_written = stmts_write_any(mid, &deps)
+            || stmt_writes_deps_before_deref(last_stmt, &v, &deps, killed_at == Some(last_use));
+
+        let reads_mut_heap = expr_reads_mutable_heap(&matched.buf, immutable_slot_bases)
+            || expr_reads_mutable_heap(&matched.base_off, immutable_slot_bases)
+            || inline_delta_init
+                .as_ref()
+                .is_some_and(|e| expr_reads_mutable_heap(e, immutable_slot_bases))
+            || (inline_delta_init.is_none()
+                && matched
+                    .delta
+                    .as_ref()
+                    .is_some_and(|e| expr_reads_mutable_heap(e, immutable_slot_bases)));
+        let heap_blocked = reads_mut_heap
+            && range_has_heap_effect_before_deref(mid, last_stmt, &v, killed_at == Some(last_use));
 
         // CSE fast path: when `v` has >= 2 read-only `v.$b[v.$o]` derefs, the first deref runs
         // unconditionally before any side effect or throw (and is NOT already a bare `x = v.$b[v.$o]`
@@ -2568,7 +2736,8 @@ fn fuse_local_slot_offset_derefs_in_block(
                     if matches!(rhs.as_ref(), Expr::Index(obj, ix) if is_slot_deref_parts(obj, ix, &v))
             )
         });
-        let can_cse_readonly_load = total_scan.deref_writes == 0
+        let can_cse_readonly_load = !deps_written
+            && total_scan.deref_writes == 0
             && total_scan.deref_reads >= 2
             && first_use_unconditional
             && !first_use_is_bare_copy
@@ -2626,20 +2795,117 @@ fn fuse_local_slot_offset_derefs_in_block(
             continue;
         }
 
-        let reads_mut_heap = expr_reads_mutable_heap(&matched.buf, immutable_slot_bases)
-            || expr_reads_mutable_heap(&matched.base_off, immutable_slot_bases)
-            || inline_delta_init
-                .as_ref()
-                .is_some_and(|e| expr_reads_mutable_heap(e, immutable_slot_bases))
-            || (inline_delta_init.is_none()
-                && matched
-                    .delta
-                    .as_ref()
-                    .is_some_and(|e| expr_reads_mutable_heap(e, immutable_slot_bases)));
-        if reads_mut_heap
-            && range_has_heap_effect_before_deref(mid, last_stmt, &v, killed_at == Some(last_use))
-        {
-            idx += 1;
+        if deps_written || heap_blocked {
+            // Scalar-replacement fallback: snapshot `(buf, total_off)` into local registers
+            // `($sb, $so)` right at `block[idx]` and rewrite every `v.$b[v.$o]` in
+            // `block[idx + 1 ..= last_use]` to `$sb[$so]`. Sound across arbitrary intervening
+            // calls, heap stores, and mutations to `deps` because `$sb` and `$so` capture the
+            // exact references `{ $b: buf, $o: total_off }` would have stored — with zero heap
+            // allocation. Fail closed on direct `.$b`/`.$o` writes for zero-guarded slots (where
+            // `delta === 0` aliases the base object in arbitrary JS) or when lifting `buf`/`off`
+            // from `first_use_idx` could cross a side effect.
+            let zero_guard_safe = if matched.delta.is_some() {
+                let last_writes_prop = if killed_at == Some(last_use) {
+                    matches!(
+                        last_stmt,
+                        Stmt::ExprStmt(Expr::Assign(AssignTarget::Ident(_), rhs))
+                            if expr_writes_slot_prop(rhs)
+                    )
+                } else {
+                    stmts_write_slot_prop(std::slice::from_ref(last_stmt))
+                };
+                let pre_pure = !needs_uncond
+                    || first_use_idx.is_some_and(|fu| {
+                        block[idx + 1..fu].iter().all(|s| match s {
+                            Stmt::Loc(_) | Stmt::Comment(_) => true,
+                            Stmt::ExprStmt(e) => !expr_has_side_effect(e),
+                            _ => false,
+                        })
+                    });
+                !stmts_write_slot_prop(mid) && !last_writes_prop && pre_pure
+            } else {
+                true
+            };
+            if !zero_guard_safe {
+                idx += 1;
+                continue;
+            }
+
+            let inline_scalar_delta = if let Some((ref u, ref init)) = matched.delta_bind {
+                let u_only_in_def = rw
+                    .usage
+                    .get(u)
+                    .is_some_and(|uu| uu.writes == 1 && uu.reads == 2);
+                (u_only_in_def && !expr_has_side_effect(init)).then(|| init.clone())
+            } else {
+                None
+            };
+            let total_off = matched.total_off(inline_scalar_delta.as_ref(), proven_num_locals);
+
+            // Reuse `matched.buf` directly when it is already an unmodified local ident; otherwise
+            // snapshot it into a fresh `$sb_N` register.
+            let reuse_buf_ident = match &matched.buf {
+                Expr::Ident(id) if local_names.contains(id) && id != &v => {
+                    let mut single = HashSet::new();
+                    single.insert(id.clone());
+                    let written = stmts_write_any(mid, &single)
+                        || stmt_writes_deps_before_deref(
+                            last_stmt,
+                            &v,
+                            &single,
+                            killed_at == Some(last_use),
+                        );
+                    (!written).then(|| id.clone())
+                }
+                _ => None,
+            };
+            let (sb_expr, sb_assign) = if let Some(existing_buf) = reuse_buf_ident {
+                (Expr::Ident(existing_buf), None)
+            } else {
+                let sb = alloc_fresh_slot_local(&mut ctx.used_names, &mut ctx.extra_decls, "$sb_");
+                let assign = Stmt::ExprStmt(jsast::assign(
+                    AssignTarget::ident(sb.clone()),
+                    matched.buf.clone(),
+                ));
+                (Expr::Ident(sb), Some(assign))
+            };
+            let so = alloc_fresh_slot_local(&mut ctx.used_names, &mut ctx.extra_decls, "$so_");
+            let so_expr = Expr::Ident(so.clone());
+
+            let mut rewrote_count = 0usize;
+            for stmt in &mut block[idx + 1..last_use] {
+                rewrote_count += rewrite_slot_derefs_stmt(stmt, &v, &sb_expr, &so_expr);
+            }
+            if killed_at == Some(last_use) {
+                if let Stmt::ExprStmt(Expr::Assign(AssignTarget::Ident(_), rhs)) =
+                    &mut block[last_use]
+                {
+                    rewrote_count += rewrite_slot_derefs_expr(rhs, &v, &sb_expr, &so_expr);
+                }
+            } else {
+                rewrote_count +=
+                    rewrite_slot_derefs_stmt(&mut block[last_use], &v, &sb_expr, &so_expr);
+            }
+            debug_assert_eq!(rewrote_count, total_scan.total_derefs());
+
+            let mut replacement_stmts = Vec::with_capacity(3);
+            if inline_scalar_delta.is_none() {
+                if let Some((u, init)) = matched.delta_bind {
+                    replacement_stmts
+                        .push(Stmt::ExprStmt(jsast::assign(AssignTarget::ident(u), init)));
+                }
+            }
+            if let Some(sb_stmt) = sb_assign {
+                replacement_stmts.push(sb_stmt);
+            }
+            replacement_stmts.push(Stmt::ExprStmt(jsast::assign(
+                AssignTarget::ident(so),
+                total_off,
+            )));
+            let step = replacement_stmts.len();
+            block.splice(idx..=idx, replacement_stmts);
+            idx += step;
+            pass_changed = true;
             continue;
         }
 
@@ -2683,6 +2949,676 @@ fn stmt_has_call_or_throw(stmt: &Stmt) -> bool {
         Stmt::ExprStmt(e) => expr_has_call(e),
         _ => true,
     }
+}
+
+/// Matches a self-zero-guarded slot offset `u === 0 ? v : { $b: v.$b, $o: v.$o + u }` (optionally
+/// wrapped in `(u = init, ...)`), returning `(delta_bind, delta_expr)`.
+fn match_self_zero_guard_slot_rhs(
+    rhs: &Expr,
+    v: &str,
+    local_names: &HashSet<String>,
+    rw: &LocalRwSummary,
+) -> Option<(Option<(String, Expr)>, Expr)> {
+    let (delta_bind, core) = match rhs {
+        Expr::Seq(items) if items.len() == 2 => {
+            let Expr::Assign(AssignTarget::Ident(u), init) = &items[0] else {
+                return None;
+            };
+            if u == v
+                || !local_names.contains(u)
+                || expr_has_side_effect(init)
+                || rw
+                    .usage
+                    .get(u)
+                    .is_none_or(|info| info.in_closure || info.shadowed)
+            {
+                return None;
+            }
+            (Some((u.clone(), init.as_ref().clone())), &items[1])
+        }
+        other => (None, other),
+    };
+    let Expr::Cond(cond, then_e, else_e) = core else {
+        return None;
+    };
+    if !matches!(then_e.as_ref(), Expr::Ident(id) if id == v) {
+        return None;
+    }
+    let Expr::Binary(BinOp::StrictEq, lhs, rhs_c) = cond.as_ref() else {
+        return None;
+    };
+    let delta = if matches!(rhs_c.as_ref(), Expr::Num(n) if *n == 0.0) {
+        lhs.as_ref()
+    } else if matches!(lhs.as_ref(), Expr::Num(n) if *n == 0.0) {
+        rhs_c.as_ref()
+    } else {
+        return None;
+    };
+    if let Some((ref u, _)) = delta_bind {
+        if !matches!(delta, Expr::Ident(id) if id == u) {
+            return None;
+        }
+    }
+    if expr_has_side_effect(delta) {
+        return None;
+    }
+    let (buf, off_sum) = match_plain_2field_slot(else_e)?;
+    if !matches!(buf, Expr::Member(o, p) if p == ptr::BUF && matches!(o.as_ref(), Expr::Ident(id) if id == v))
+    {
+        return None;
+    }
+    let Expr::Binary(BinOp::Add, add_l, add_r) = off_sum else {
+        return None;
+    };
+    let is_v_off = |e: &Expr| matches!(e, Expr::Member(o, p) if p == ptr::OFF && matches!(o.as_ref(), Expr::Ident(id) if id == v));
+    let ok = (is_v_off(add_l) && add_r.as_ref() == delta)
+        || (is_v_off(add_r) && add_l.as_ref() == delta);
+    if !ok {
+        return None;
+    }
+    Some((delta_bind, delta.clone()))
+}
+
+/// True iff `expr` contains `Expr::Member(Ident(var), prop)` (skipping closures).
+fn expr_reads_ident_member(expr: &Expr, var: &str, prop: &str) -> bool {
+    struct Finder<'a> {
+        var: &'a str,
+        prop: &'a str,
+    }
+    impl TryVisit for Finder<'_> {
+        type Break = ();
+        fn visit_stmt(&mut self, stmt: &Stmt) -> std::ops::ControlFlow<()> {
+            if matches!(stmt, Stmt::FunctionDecl { .. }) {
+                return std::ops::ControlFlow::Continue(());
+            }
+            jsast::try_walk_stmt(self, stmt)
+        }
+        fn visit_expr(&mut self, expr: &Expr) -> std::ops::ControlFlow<()> {
+            match expr {
+                Expr::Arrow(..) => std::ops::ControlFlow::Continue(()),
+                Expr::Member(obj, p)
+                    if p == self.prop
+                        && matches!(obj.as_ref(), Expr::Ident(id) if id == self.var) =>
+                {
+                    std::ops::ControlFlow::Break(())
+                }
+                _ => jsast::try_walk_expr(self, expr),
+            }
+        }
+    }
+    Finder { var, prop }.visit_expr(expr).is_break()
+}
+
+/// Extracts the `then` branch identifier `B` from a zero-guarded offset `(u = ...,)? u === 0 ? B : { ... }`.
+fn zero_guard_base_ident(rhs: &Expr) -> Option<&str> {
+    let core = match rhs {
+        Expr::Seq(items) if items.len() == 2 => &items[1],
+        other => other,
+    };
+    let Expr::Cond(_, then_e, _) = core else {
+        return None;
+    };
+    match then_e.as_ref() {
+        Expr::Ident(id) => Some(id.as_str()),
+        _ => None,
+    }
+}
+
+#[derive(Default)]
+struct ScalarSlotInfo {
+    seen_stmt_writes: usize,
+    flags: u8,
+}
+
+impl ScalarSlotInfo {
+    const HAS_SLOT_LITERAL: u8 = 1 << 0;
+    const HAS_NULLISH_WRITE: u8 = 1 << 1;
+    const HAS_STR_OFF: u8 = 1 << 2;
+    const HAS_SELF_ZERO_GUARD: u8 = 1 << 3;
+
+    #[inline]
+    fn set(&mut self, bit: u8) {
+        self.flags |= bit;
+    }
+
+    #[inline]
+    const fn has(&self, bit: u8) -> bool {
+        (self.flags & bit) != 0
+    }
+}
+
+/// Function-wide scalar replacement for non-escaping local `{ $b, $o }` slots (e.g. conditional
+/// `if (...) { e = { $b: q, $o: r + p }; } else { e = void 0; } ... e.$b[e.$o]` or loop-IV
+/// `p = { $b: p.$b, $o: p.$o + 1 }`). Reuses `v` for `$b` and introduces one fresh `$so_N` local
+/// for `$o`, eliminating every `{ $b, $o }` object allocation with zero aliasing assumptions.
+#[expect(
+    clippy::too_many_lines,
+    reason = "audits whole-function write shapes, non-escaping $b/$o reads, and splices rewritten assignments"
+)]
+fn scalar_replace_non_escaping_slot_locals(
+    body: &mut Vec<Stmt>,
+    local_names: &HashSet<String>,
+    immutable_slices: &HashSet<String>,
+    used_names: &mut HashSet<String>,
+    extra_decls: &mut Vec<(String, Option<Expr>)>,
+) -> bool {
+    let has_slot_obj = any_local_expr_in_stmts(body, |e| match_plain_2field_slot(e).is_some());
+    if !has_slot_obj {
+        return false;
+    }
+    let rw = scan_local_rw_usage(body, Some(local_names));
+    if rw.has_raw {
+        return false;
+    }
+
+    let mut total_decls: HashMap<String, usize> = HashMap::new();
+    let mut disqualified: HashSet<String> = HashSet::new();
+    visit_local_writes_stmts(body, |name, kind, ctx| {
+        if !ctx.scope.is_direct() {
+            return;
+        }
+        match kind {
+            LocalWrite::LetUninit | LocalWrite::LetInit(_) => {
+                *total_decls.entry(name.to_owned()).or_default() += 1;
+            }
+            LocalWrite::ConstInit(_)
+            | LocalWrite::CompoundAssign
+            | LocalWrite::CatchBinding
+            | LocalWrite::FunctionDecl => {
+                disqualified.insert(name.to_owned());
+            }
+            LocalWrite::Assign(_) => {}
+        }
+    });
+    for (name, count) in &total_decls {
+        if *count > 1 {
+            disqualified.insert(name.clone());
+        }
+    }
+
+    let string_off_locals = collect_string_off_slot_locals(body);
+    let hoisted_aliases =
+        collect_immutable_hoisted_slot_aliases(body, local_names, &rw, immutable_slices);
+    let (immutable_slot_bases, zero_off_bases) =
+        collect_immutable_slot_bases(body, local_names, &rw);
+    let proven_num_locals = collect_proven_number_locals(body, local_names, &rw);
+    let body_writes_slot_prop = stmts_write_slot_prop(body);
+
+    let mut infos: BTreeMap<String, ScalarSlotInfo> = BTreeMap::new();
+    for name in local_names {
+        if disqualified.contains(name) {
+            continue;
+        }
+        if rw
+            .usage
+            .get(name)
+            .is_some_and(|u| u.writes >= 1 && u.reads >= 1 && !u.in_closure && !u.shadowed)
+        {
+            infos.insert(name.clone(), ScalarSlotInfo::default());
+        }
+    }
+    if infos.is_empty() {
+        return false;
+    }
+
+    // 1. Audit statement-level writes to candidate locals.
+    struct WriteAudit<'a> {
+        local_names: &'a HashSet<String>,
+        rw: &'a LocalRwSummary,
+        string_off_locals: &'a HashSet<String>,
+        hoisted_aliases: &'a HashMap<String, (String, &'static str)>,
+        immutable_slot_bases: &'a HashSet<String>,
+        immutable_slices: &'a HashSet<String>,
+        body_writes_slot_prop: bool,
+        infos: BTreeMap<String, ScalarSlotInfo>,
+        disqualified: HashSet<String>,
+    }
+
+    impl WriteAudit<'_> {
+        fn check_write(&mut self, lhs: &str, rhs: &Expr) {
+            let Some(info) = self.infos.get_mut(lhs) else {
+                return;
+            };
+            if self.disqualified.contains(lhs) {
+                return;
+            }
+            info.seen_stmt_writes += 1;
+            if matches!(rhs, Expr::Undefined | Expr::Null) {
+                info.set(ScalarSlotInfo::HAS_NULLISH_WRITE);
+                return;
+            }
+            if let Some((buf, off)) = match_plain_2field_slot(rhs) {
+                if expr_has_side_effect(buf) || expr_has_side_effect(off) {
+                    self.disqualified.insert(lhs.to_owned());
+                    return;
+                }
+                let buf_is_self_b = matches!(
+                    buf,
+                    Expr::Member(o, p)
+                        if p == ptr::BUF && matches!(o.as_ref(), Expr::Ident(id) if id == lhs)
+                );
+                if !buf_is_self_b && expr_reads_ident_member(off, lhs, ptr::BUF) {
+                    self.disqualified.insert(lhs.to_owned());
+                    return;
+                }
+                info.set(ScalarSlotInfo::HAS_SLOT_LITERAL);
+                if matches!(off, Expr::Str(_)) {
+                    info.set(ScalarSlotInfo::HAS_STR_OFF);
+                }
+                return;
+            }
+            if match_self_zero_guard_slot_rhs(rhs, lhs, self.local_names, self.rw).is_some() {
+                info.set(ScalarSlotInfo::HAS_SELF_ZERO_GUARD | ScalarSlotInfo::HAS_SLOT_LITERAL);
+                return;
+            }
+            if !self.body_writes_slot_prop {
+                if let Some(matched) = match_slot_def_rhs(
+                    rhs,
+                    lhs,
+                    self.local_names,
+                    self.rw,
+                    self.string_off_locals,
+                    self.hoisted_aliases,
+                ) {
+                    if matched.delta.is_some() {
+                        let base_non_null = (!expr_reads_heap(&matched.buf)
+                            && !expr_reads_heap(&matched.base_off))
+                            || zero_guard_base_ident(rhs).is_some_and(|b| {
+                                self.immutable_slot_bases.contains(b)
+                                    || self.immutable_slices.contains(b)
+                            });
+                        let mut rhs_reads = HashSet::new();
+                        collect_read_idents_expr(&matched.buf, &mut rhs_reads);
+                        collect_read_idents_expr(&matched.base_off, &mut rhs_reads);
+                        if let Some(ref d) = matched.delta {
+                            collect_read_idents_expr(d, &mut rhs_reads);
+                        }
+                        if let Some((_, ref init)) = matched.delta_bind {
+                            collect_read_idents_expr(init, &mut rhs_reads);
+                        }
+                        if base_non_null && !rhs_reads.contains(lhs) {
+                            info.set(ScalarSlotInfo::HAS_SLOT_LITERAL);
+                            return;
+                        }
+                    }
+                }
+            }
+            self.disqualified.insert(lhs.to_owned());
+        }
+
+        fn audit_stmts(&mut self, stmts: &[Stmt]) {
+            for stmt in stmts {
+                match stmt {
+                    Stmt::FunctionDecl { .. } => {}
+                    Stmt::ExprStmt(Expr::Assign(AssignTarget::Ident(lhs), rhs)) => {
+                        self.check_write(lhs, rhs);
+                    }
+                    Stmt::Let(lhs, Some(rhs)) => {
+                        self.check_write(lhs, rhs);
+                    }
+                    Stmt::Block(inner) | Stmt::LoopForever(inner) | Stmt::While(_, inner) => {
+                        self.audit_stmts(inner);
+                    }
+                    Stmt::If(_, then_b, else_b) => {
+                        self.audit_stmts(then_b);
+                        if let Some(eb) = else_b {
+                            self.audit_stmts(eb);
+                        }
+                    }
+                    Stmt::Labeled(_, inner) => match inner.as_ref() {
+                        Stmt::Block(b) | Stmt::LoopForever(b) | Stmt::While(_, b) => {
+                            self.audit_stmts(b);
+                        }
+                        _ => {}
+                    },
+                    Stmt::Switch(_, cases) => {
+                        for c in cases {
+                            self.audit_stmts(c.body());
+                        }
+                    }
+                    Stmt::TryCatch {
+                        body: tb, handler, ..
+                    } => {
+                        self.audit_stmts(tb);
+                        self.audit_stmts(handler);
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    let mut write_audit = WriteAudit {
+        local_names,
+        rw: &rw,
+        string_off_locals: &string_off_locals,
+        hoisted_aliases: &hoisted_aliases,
+        immutable_slot_bases: &immutable_slot_bases,
+        immutable_slices,
+        body_writes_slot_prop,
+        infos,
+        disqualified,
+    };
+    write_audit.audit_stmts(body);
+    let mut infos = write_audit.infos;
+    let disqualified = write_audit.disqualified;
+
+    infos.retain(|name, info| {
+        !disqualified.contains(name)
+            && info.has(ScalarSlotInfo::HAS_SLOT_LITERAL)
+            && rw
+                .usage
+                .get(name)
+                .is_some_and(|u| info.seen_stmt_writes == u.writes)
+            && (!info.has(ScalarSlotInfo::HAS_SELF_ZERO_GUARD)
+                || (!info.has(ScalarSlotInfo::HAS_NULLISH_WRITE)
+                    && !info.has(ScalarSlotInfo::HAS_STR_OFF)
+                    && !string_off_locals.contains(name)))
+    });
+    if infos.is_empty() {
+        return false;
+    }
+
+    // 2. Audit every read and property-write of candidate locals across the entire body.
+    struct ReadAudit<'a> {
+        local_names: &'a HashSet<String>,
+        rw: &'a LocalRwSummary,
+        infos: &'a BTreeMap<String, ScalarSlotInfo>,
+        disqualified: HashSet<String>,
+        member_reads: HashMap<String, usize>,
+    }
+    impl Visit for ReadAudit<'_> {
+        fn visit_stmt(&mut self, stmt: &Stmt) {
+            match stmt {
+                Stmt::FunctionDecl { .. } => {}
+                Stmt::ExprStmt(Expr::Assign(AssignTarget::Ident(lhs), rhs))
+                    if self.infos.contains_key(lhs) =>
+                {
+                    if let Some((delta_bind, _)) =
+                        match_self_zero_guard_slot_rhs(rhs, lhs, self.local_names, self.rw)
+                    {
+                        let core = match rhs.as_ref() {
+                            Expr::Seq(items) => &items[1],
+                            other => other,
+                        };
+                        if let Some((_, ref init)) = delta_bind {
+                            self.visit_expr(init);
+                        }
+                        if let Expr::Cond(cond, _, else_e) = core {
+                            self.visit_expr(cond);
+                            self.visit_expr(else_e);
+                        }
+                        return;
+                    }
+                    self.visit_expr(rhs);
+                }
+                Stmt::Let(lhs, Some(rhs)) if self.infos.contains_key(lhs) => {
+                    self.visit_expr(rhs);
+                }
+                _ => jsast::walk_stmt(self, stmt),
+            }
+        }
+        fn visit_expr(&mut self, expr: &Expr) {
+            match expr {
+                Expr::Arrow(..) => {}
+                Expr::Assign(AssignTarget::Member { object, .. }, rhs)
+                | Expr::CompoundAssign(_, AssignTarget::Member { object, .. }, rhs) => {
+                    if let Expr::Ident(id) = object.as_ref() {
+                        if self.infos.contains_key(id) {
+                            self.disqualified.insert(id.clone());
+                        }
+                    } else {
+                        self.visit_expr(object);
+                    }
+                    self.visit_expr(rhs);
+                }
+                Expr::Member(obj, prop)
+                    if (prop == ptr::BUF || prop == ptr::OFF)
+                        && matches!(obj.as_ref(), Expr::Ident(id) if self.infos.contains_key(id)) =>
+                {
+                    if let Expr::Ident(id) = obj.as_ref() {
+                        *self.member_reads.entry(id.clone()).or_default() += 1;
+                    }
+                }
+                Expr::Assign(AssignTarget::Ident(lhs), rhs) => {
+                    if self.infos.contains_key(lhs) {
+                        // Non-statement-level assignment to candidate: disqualify.
+                        self.disqualified.insert(lhs.clone());
+                    }
+                    self.visit_expr(rhs);
+                }
+                Expr::Ident(id) if self.infos.contains_key(id) => {
+                    self.disqualified.insert(id.clone());
+                }
+                _ => jsast::walk_expr(self, expr),
+            }
+        }
+    }
+
+    let mut read_audit = ReadAudit {
+        local_names,
+        rw: &rw,
+        infos: &infos,
+        disqualified: HashSet::new(),
+        member_reads: HashMap::new(),
+    };
+    read_audit.visit_stmts(body);
+
+    let mut so_map: BTreeMap<String, String> = BTreeMap::new();
+    for name in infos.keys() {
+        if !read_audit.disqualified.contains(name)
+            && read_audit.member_reads.get(name).copied().unwrap_or(0) > 0
+        {
+            let so = alloc_fresh_slot_local(used_names, extra_decls, "$so_");
+            so_map.insert(name.clone(), so);
+        }
+    }
+    if so_map.is_empty() {
+        return false;
+    }
+
+    // 3. Rewrite all `v.$b` -> `v`, `v.$o` -> `$so_N`, and statement-level slot assignments.
+    struct MemberRewriter<'a> {
+        so_map: &'a BTreeMap<String, String>,
+    }
+    impl VisitMut for MemberRewriter<'_> {
+        fn visit_stmt_mut(&mut self, stmt: &mut Stmt) {
+            if !matches!(stmt, Stmt::FunctionDecl { .. }) {
+                jsast::walk_stmt_mut(self, stmt);
+            }
+        }
+        fn visit_expr_mut(&mut self, expr: &mut Expr) {
+            if matches!(expr, Expr::Arrow(..)) {
+                return;
+            }
+            if let Expr::Member(obj, prop) = expr {
+                if let Expr::Ident(id) = obj.as_ref() {
+                    if let Some(so_name) = self.so_map.get(id) {
+                        if prop == ptr::BUF {
+                            *expr = Expr::Ident(id.clone());
+                            return;
+                        }
+                        if prop == ptr::OFF {
+                            *expr = Expr::Ident(so_name.clone());
+                            return;
+                        }
+                    }
+                }
+            }
+            jsast::walk_expr_mut(self, expr);
+        }
+    }
+
+    struct ScalarRewriteCtx<'a> {
+        local_names: &'a HashSet<String>,
+        rw: &'a LocalRwSummary,
+        string_off_locals: &'a HashSet<String>,
+        hoisted_aliases: &'a HashMap<String, (String, &'static str)>,
+        zero_off_bases: &'a HashSet<String>,
+        proven_num_locals: &'a HashSet<String>,
+        so_map: &'a BTreeMap<String, String>,
+    }
+
+    fn rewrite_stmts_vec(stmts: &mut Vec<Stmt>, rctx: &ScalarRewriteCtx<'_>) {
+        let mut mr = MemberRewriter {
+            so_map: rctx.so_map,
+        };
+        let mut i = 0usize;
+        while i < stmts.len() {
+            let assign_lhs = match &stmts[i] {
+                Stmt::ExprStmt(Expr::Assign(AssignTarget::Ident(lhs), _))
+                    if rctx.so_map.contains_key(lhs) =>
+                {
+                    Some((lhs.clone(), false))
+                }
+                Stmt::Let(lhs, Some(_)) if rctx.so_map.contains_key(lhs) => {
+                    Some((lhs.clone(), true))
+                }
+                _ => None,
+            };
+            if let Some((lhs, is_let)) = assign_lhs {
+                let so_name = rctx.so_map[&lhs].clone();
+                let rhs = match &stmts[i] {
+                    Stmt::ExprStmt(Expr::Assign(_, rhs)) => rhs.as_ref().clone(),
+                    Stmt::Let(_, Some(rhs)) => rhs.clone(),
+                    _ => unreachable!(),
+                };
+                if matches!(rhs, Expr::Undefined | Expr::Null) {
+                    i += 1;
+                    continue;
+                }
+                if let Some((buf, off)) = match_plain_2field_slot(&rhs) {
+                    let mut new_buf = buf.clone();
+                    let mut new_off = off.clone();
+                    mr.visit_expr_mut(&mut new_buf);
+                    mr.visit_expr_mut(&mut new_off);
+                    let mut repl = Vec::with_capacity(2);
+                    if is_let {
+                        repl.push(Stmt::Let(lhs, Some(new_buf)));
+                    } else if !matches!(&new_buf, Expr::Ident(id) if id == &lhs) {
+                        repl.push(Stmt::ExprStmt(jsast::assign(
+                            AssignTarget::ident(lhs),
+                            new_buf,
+                        )));
+                    }
+                    repl.push(Stmt::ExprStmt(jsast::assign(
+                        AssignTarget::ident(so_name),
+                        new_off,
+                    )));
+                    let step = repl.len();
+                    stmts.splice(i..=i, repl);
+                    i += step;
+                    continue;
+                }
+                if let Some((delta_bind, mut delta)) =
+                    match_self_zero_guard_slot_rhs(&rhs, &lhs, rctx.local_names, rctx.rw)
+                {
+                    mr.visit_expr_mut(&mut delta);
+                    let mut repl = Vec::with_capacity(2);
+                    if let Some((u, mut init)) = delta_bind {
+                        mr.visit_expr_mut(&mut init);
+                        repl.push(Stmt::ExprStmt(jsast::assign(AssignTarget::ident(u), init)));
+                    }
+                    let sum = jsast::binary(BinOp::Add, Expr::Ident(so_name.clone()), delta);
+                    repl.push(Stmt::ExprStmt(jsast::assign(
+                        AssignTarget::ident(so_name),
+                        sum,
+                    )));
+                    let step = repl.len();
+                    stmts.splice(i..=i, repl);
+                    i += step;
+                    continue;
+                }
+                if let Some(mut matched) = match_slot_def_rhs(
+                    &rhs,
+                    &lhs,
+                    rctx.local_names,
+                    rctx.rw,
+                    rctx.string_off_locals,
+                    rctx.hoisted_aliases,
+                ) {
+                    matched.simplify_zero_base_off(rctx.zero_off_bases, rctx.hoisted_aliases);
+                    let mut new_buf = matched.buf.clone();
+                    let mut new_off = matched.total_off(None, rctx.proven_num_locals);
+                    mr.visit_expr_mut(&mut new_buf);
+                    mr.visit_expr_mut(&mut new_off);
+                    let mut repl = Vec::with_capacity(3);
+                    if let Some((u, mut init)) = matched.delta_bind {
+                        mr.visit_expr_mut(&mut init);
+                        repl.push(Stmt::ExprStmt(jsast::assign(AssignTarget::ident(u), init)));
+                    }
+                    if is_let {
+                        repl.push(Stmt::Let(lhs, Some(new_buf)));
+                    } else {
+                        repl.push(Stmt::ExprStmt(jsast::assign(
+                            AssignTarget::ident(lhs),
+                            new_buf,
+                        )));
+                    }
+                    repl.push(Stmt::ExprStmt(jsast::assign(
+                        AssignTarget::ident(so_name),
+                        new_off,
+                    )));
+                    let step = repl.len();
+                    stmts.splice(i..=i, repl);
+                    i += step;
+                    continue;
+                }
+            }
+
+            match &mut stmts[i] {
+                Stmt::FunctionDecl { .. } => {}
+                Stmt::Block(inner) | Stmt::LoopForever(inner) => {
+                    rewrite_stmts_vec(inner, rctx);
+                }
+                Stmt::While(cond, inner) => {
+                    mr.visit_expr_mut(cond);
+                    rewrite_stmts_vec(inner, rctx);
+                }
+                Stmt::If(cond, then_b, else_b) => {
+                    mr.visit_expr_mut(cond);
+                    rewrite_stmts_vec(then_b, rctx);
+                    if let Some(eb) = else_b {
+                        rewrite_stmts_vec(eb, rctx);
+                    }
+                }
+                Stmt::Labeled(_, inner) => match inner.as_mut() {
+                    Stmt::Block(b) | Stmt::LoopForever(b) => rewrite_stmts_vec(b, rctx),
+                    Stmt::While(cond, b) => {
+                        mr.visit_expr_mut(cond);
+                        rewrite_stmts_vec(b, rctx);
+                    }
+                    other => mr.visit_stmt_mut(other),
+                },
+                Stmt::Switch(scrut, cases) => {
+                    mr.visit_expr_mut(scrut);
+                    for c in cases {
+                        rewrite_stmts_vec(c.body_mut(), rctx);
+                    }
+                }
+                Stmt::TryCatch {
+                    body: tb, handler, ..
+                } => {
+                    rewrite_stmts_vec(tb, rctx);
+                    rewrite_stmts_vec(handler, rctx);
+                }
+                other => mr.visit_stmt_mut(other),
+            }
+            i += 1;
+        }
+    }
+
+    let rctx = ScalarRewriteCtx {
+        local_names,
+        rw: &rw,
+        string_off_locals: &string_off_locals,
+        hoisted_aliases: &hoisted_aliases,
+        zero_off_bases: &zero_off_bases,
+        proven_num_locals: &proven_num_locals,
+        so_map: &so_map,
+    };
+    rewrite_stmts_vec(body, &rctx);
+    true
 }
 
 /// Fuses single-write slot-offset locals defined inside a `for (;;)` loop whose remaining uses are
@@ -4146,7 +5082,8 @@ mod tests {
             "string-keyed slot must fail closed:\n{js_str}"
         );
 
-        // 3. Intervening mutation to `d` before use.
+        // 3. Intervening mutation to `d` before use with heap-reading zero-guarded base:
+        //    must fail closed (neither re-read mutated `d` nor hoist `g.$b`/`g.$o` across `d = 99`).
         let mut_body = vec![
             jsast::lets(vec![("v".to_owned(), None)]),
             Stmt::ExprStmt(jsast::assign(
@@ -4372,18 +5309,23 @@ mod tests {
             "param base with no intervening call before deref must fuse:\n{js_ok}"
         );
 
-        // 2. Negative: parameter `e` with call `grow(b)` before second deref must fail closed.
+        // 2. Parameter `e` with call `grow(b)` before second deref: must NOT re-read `e.$b[e.$o + c]`
+        //    after `grow(b)`, instead snapshots `($sb_0, $so_0)` before `grow(b)` and reloads `$sb_0[$so_0]`.
         let bad_param_body = vec![
             jsast::lets(vec![("d".to_owned(), None), ("j".to_owned(), None)]),
             Stmt::LoopForever(mk_loop_body(true)),
         ];
         let js_bad_param = run_fuse(&["e", "c", "b", "f"], bad_param_body);
         assert!(
-            js_bad_param.contains("=== 0 ?"),
-            "param base with call before second deref must fail closed:\n{js_bad_param}"
+            !js_bad_param.contains("$b:")
+                && !js_bad_param.contains("e.$b[e.$o + c]")
+                && js_bad_param.contains("j = $sb_0[$so_0];")
+                && js_bad_param.contains("b.buf[f] = $sb_0[$so_0].key;"),
+            "param base across call must snapshot ($sb, $so) before call and reload after:\n{js_bad_param}"
         );
 
-        // 3. Negative: local slice `e` that escapes via `leak(e)` with intervening `grow(b)` must fail closed.
+        // 3. Escaped local slice `e` via `leak(e)` with intervening `grow(b)`: snapshots `($sb, $so)`
+        //    before `grow(b)` and never re-reads `e.$b[e.$o + c]` after `grow(b)`.
         let bad_esc_body = vec![
             jsast::lets(vec![
                 ("e".to_owned(), None),
@@ -4403,8 +5345,11 @@ mod tests {
         ];
         let js_bad_esc = run_fuse(&["g", "c", "b", "f"], bad_esc_body);
         assert!(
-            js_bad_esc.contains("=== 0 ?"),
-            "escaped local slice with call before second deref must fail closed:\n{js_bad_esc}"
+            !js_bad_esc.contains("=== 0 ?")
+                && !js_bad_esc.contains("e.$b[e.$o + c]")
+                && js_bad_esc.contains("j = $sb_0[$so_0];")
+                && js_bad_esc.contains("b.buf[f] = $sb_0[$so_0].key;"),
+            "escaped local slice across call must snapshot ($sb, $so) before call:\n{js_bad_esc}"
         );
     }
 
@@ -4476,7 +5421,10 @@ mod tests {
             "both in-loop and post-loop derefs must read r[s + e]:\n{js_ok}"
         );
 
-        // 2. Negative: a `break` before `f = ...` must fail closed.
+        // 2. Pre-definition `break`: post-loop direct substitution (`o = r[s + e]`) must NOT
+        //    fire, while function-wide scalar replacement safely snapshots `f = r; $so_0 = s + e;`
+        //    at the exact original def site (preserving `undefined[$so_0]` TypeError on iter 1 and
+        //    previous-iteration `$so_0` on iter 2+).
         let mut bad_pre_break = setup_hoist();
         bad_pre_break.push(Stmt::LoopForever(vec![
             Stmt::If(jsast::id("early"), vec![Stmt::Break(None)], None),
@@ -4499,11 +5447,15 @@ mod tests {
         bad_pre_break.push(Stmt::Return(Some(jsast::id("o"))));
         let js_bad_pre = run_fuse(&["g", "e", "early"], bad_pre_break);
         assert!(
-            js_bad_pre.contains("=== 0 ?"),
-            "pre-definition break must fail closed:\n{js_bad_pre}"
+            !js_bad_pre.contains("o = r[s + e]")
+                && !js_bad_pre.contains("$b:")
+                && js_bad_pre.contains("$so_0 = s + e;")
+                && js_bad_pre.contains("o = f[$so_0];"),
+            "pre-definition break must not substitute `o = r[s + e]`, but safely scalar-replaces:\n{js_bad_pre}"
         );
 
-        // 3. Negative: modifying `e` before the `break` must fail closed.
+        // 3. Modifying `e` before `break`: must NOT emit `o = r[s + e]` (would read incremented
+        //    `e`), instead snapshots `$so_0 = s + e;` before `e = e + 1;` and reads `f[$so_0]`.
         let mut bad_mut_before_break = setup_hoist();
         bad_mut_before_break.push(Stmt::LoopForever(vec![
             def_f(),
@@ -4525,8 +5477,11 @@ mod tests {
         bad_mut_before_break.push(Stmt::Return(Some(jsast::id("o"))));
         let js_bad_mut = run_fuse(&["g", "e"], bad_mut_before_break);
         assert!(
-            js_bad_mut.contains("=== 0 ?"),
-            "mutation of delta before break must fail closed:\n{js_bad_mut}"
+            !js_bad_mut.contains("o = r[s + e]")
+                && !js_bad_mut.contains("$b:")
+                && js_bad_mut.contains("$so_0 = s + e;")
+                && js_bad_mut.contains("o = f[$so_0];"),
+            "mutation of delta before break must snapshot before increment instead of substituting `o = r[s + e]`:\n{js_bad_mut}"
         );
     }
 
@@ -4679,8 +5634,11 @@ mod tests {
         ];
         let js_bad = run_fuse(&["src"], bad_body);
         assert!(
-            js_bad.contains("=== 0 ?"),
-            "dep write BEFORE deref in `if` must fail closed:\n{js_bad}"
+            !js_bad.contains("r = h.$b[u]")
+                && !js_bad.contains("=== 0 ?")
+                && js_bad.contains("$so_0 = u;")
+                && js_bad.contains("r = $sb_0[$so_0];"),
+            "dep write BEFORE deref in `if` must snapshot `$so_0 = u` before `u = p`:\n{js_bad}"
         );
     }
 
@@ -5003,14 +5961,17 @@ mod tests {
             "read-only slot derefs across pure .has(h) must CSE into single load:\n{ok_js}"
         );
 
-        // 2. Negative 1: mutating call `i.set(h, 1)` -> MUST fail closed!
+        // 2. Negative 1: mutating call `i.set(h, 1)` -> must NOT CSE `g = b`, instead
+        //    scalar-replaces `b` into `($sb_0, $so_0)` and reloads `$sb_0[$so_0]` after `i.set`.
         let bad_set = mk_probe_body(
             None,
             jsast::method_call(jsast::id("i"), "set", vec![jsast::id("h"), jsast::num(1.0)]),
         );
         assert!(
-            bad_set.contains("$b:"),
-            "mutating i.set(h, 1) call must fail closed:\n{bad_set}"
+            !bad_set.contains("$b:")
+                && !bad_set.contains("g = b;")
+                && bad_set.contains("g = $sb_0[$so_0];"),
+            "mutating i.set(h, 1) call must not CSE load, but scalar-replaces slot:\n{bad_set}"
         );
 
         // 3. Negative 2: heap write `e.$o = 0` before second deref -> MUST fail closed!
@@ -5026,11 +5987,212 @@ mod tests {
             "heap write to e.$o before second deref must fail closed:\n{bad_write}"
         );
 
-        // 4. Negative 3: arbitrary opaque call `foo(h)` -> MUST fail closed!
+        // 4. Negative 3: arbitrary opaque call `foo(h)` -> must NOT CSE `g = b`, instead
+        //    scalar-replaces `b` into `($sb, $so)` and reloads `$sb[$so]` after `foo(h)`.
         let bad_opaque = mk_probe_body(None, jsast::call(jsast::id("foo"), vec![jsast::id("h")]));
         assert!(
-            bad_opaque.contains("$b:"),
-            "arbitrary opaque call before second deref must fail closed:\n{bad_opaque}"
+            !bad_opaque.contains("$b:")
+                && !bad_opaque.contains("g = b;")
+                && bad_opaque.contains("g = $sb_0[$so_0];"),
+            "arbitrary opaque call must not CSE load, but scalar-replaces slot:\n{bad_opaque}"
+        );
+    }
+
+    #[test]
+    fn scalar_replaces_slot_across_opaque_calls_conditional_if_and_loop_iv_and_fails_closed() {
+        // 1. Positive (`excalidraw` `Cloned::next` #2):
+        //    `m = m === 0 ? B : { $b: B.$b, $o: B.$o + m }; d = m.$b[m.$o]; compute_bounds(d);
+        //     is_inside(d); if (l) p = m.$b[m.$o];`
+        let excalidraw_js = run_fuse(
+            &["B", "m", "l"],
+            vec![
+                jsast::lets(vec![("d".to_owned(), None), ("p".to_owned(), None)]),
+                Stmt::ExprStmt(jsast::assign(
+                    AssignTarget::ident("m"),
+                    jsast::cond(
+                        jsast::binary(BinOp::StrictEq, jsast::id("m"), jsast::num(0.0)),
+                        jsast::id("B"),
+                        jsast::object_of(vec![
+                            (ptr::BUF, jsast::member(jsast::id("B"), ptr::BUF)),
+                            (
+                                ptr::OFF,
+                                jsast::binary(
+                                    BinOp::Add,
+                                    jsast::member(jsast::id("B"), ptr::OFF),
+                                    jsast::id("m"),
+                                ),
+                            ),
+                        ]),
+                    ),
+                )),
+                Stmt::ExprStmt(jsast::assign(AssignTarget::ident("d"), slot_deref("m"))),
+                Stmt::ExprStmt(jsast::call(
+                    jsast::id("compute_bounds"),
+                    vec![jsast::id("d")],
+                )),
+                Stmt::ExprStmt(jsast::call(jsast::id("is_inside"), vec![jsast::id("d")])),
+                Stmt::If(
+                    jsast::id("l"),
+                    vec![Stmt::ExprStmt(jsast::assign(
+                        AssignTarget::ident("p"),
+                        slot_deref("m"),
+                    ))],
+                    None,
+                ),
+                Stmt::Return(Some(jsast::id("p"))),
+            ],
+        );
+        assert!(
+            !excalidraw_js.contains("$b:")
+                && !excalidraw_js.contains("=== 0 ?")
+                && excalidraw_js.contains("$sb_0 = B.$b;")
+                && excalidraw_js.contains("$so_0 = B.$o + m;")
+                && excalidraw_js.contains("d = $sb_0[$so_0];")
+                && excalidraw_js.contains("p = $sb_0[$so_0];"),
+            "Cloned::next #2 must scalar-replace slot across opaque calls:\n{excalidraw_js}"
+        );
+
+        // 2. Positive (`preact` `find_matching_index` conditional `if/else` slot):
+        //    `if (p >= 0 && p < g) { e = { $b: q, $o: r + p }; hit = 1; } else { e = void 0; hit = 0; }
+        //     if (hit) { f = e.$b[e.$o]; }`
+        let preact_js = run_fuse(
+            &["p", "g", "q", "r"],
+            vec![
+                jsast::lets(vec![
+                    ("e".to_owned(), None),
+                    ("hit".to_owned(), None),
+                    ("f".to_owned(), None),
+                ]),
+                Stmt::If(
+                    jsast::binary(
+                        BinOp::And,
+                        jsast::binary(BinOp::Ge, jsast::id("p"), jsast::num(0.0)),
+                        jsast::binary(BinOp::Lt, jsast::id("p"), jsast::id("g")),
+                    ),
+                    vec![
+                        Stmt::ExprStmt(jsast::assign(
+                            AssignTarget::ident("e"),
+                            jsast::object_of(vec![
+                                (ptr::BUF, jsast::id("q")),
+                                (
+                                    ptr::OFF,
+                                    jsast::binary(BinOp::Add, jsast::id("r"), jsast::id("p")),
+                                ),
+                            ]),
+                        )),
+                        Stmt::ExprStmt(jsast::assign(AssignTarget::ident("hit"), jsast::num(1.0))),
+                    ],
+                    Some(vec![
+                        Stmt::ExprStmt(jsast::assign(AssignTarget::ident("e"), Expr::Undefined)),
+                        Stmt::ExprStmt(jsast::assign(AssignTarget::ident("hit"), jsast::num(0.0))),
+                    ]),
+                ),
+                Stmt::If(
+                    jsast::id("hit"),
+                    vec![Stmt::ExprStmt(jsast::assign(
+                        AssignTarget::ident("f"),
+                        slot_deref("e"),
+                    ))],
+                    None,
+                ),
+                Stmt::Return(Some(jsast::id("f"))),
+            ],
+        );
+        assert!(
+            !preact_js.contains("$b:")
+                && preact_js.contains("e = q;")
+                && preact_js.contains("$so_0 = r + p;")
+                && preact_js.contains("f = e[$so_0];"),
+            "find_matching_index conditional slot must scalar-replace to (e, $so_0):\n{preact_js}"
+        );
+
+        // 3. Positive (loop-IV `{ $b, $o }` iterator):
+        //    `p = { $b: arr, $o: 0 }; for (;;) { if (p.$o >= end) break; x = p.$b[p.$o];
+        //     p = { $b: p.$b, $o: p.$o + 1 }; }`
+        let loop_iv_js = run_fuse(
+            &["arr", "end"],
+            vec![
+                jsast::lets(vec![("p".to_owned(), None), ("x".to_owned(), None)]),
+                Stmt::ExprStmt(jsast::assign(
+                    AssignTarget::ident("p"),
+                    jsast::object_of(vec![
+                        (ptr::BUF, jsast::id("arr")),
+                        (ptr::OFF, jsast::num(0.0)),
+                    ]),
+                )),
+                Stmt::LoopForever(vec![
+                    Stmt::If(
+                        jsast::binary(
+                            BinOp::Ge,
+                            jsast::member(jsast::id("p"), ptr::OFF),
+                            jsast::id("end"),
+                        ),
+                        vec![Stmt::Break(None)],
+                        None,
+                    ),
+                    Stmt::ExprStmt(jsast::assign(AssignTarget::ident("x"), slot_deref("p"))),
+                    Stmt::ExprStmt(jsast::assign(
+                        AssignTarget::ident("p"),
+                        jsast::object_of(vec![
+                            (ptr::BUF, jsast::member(jsast::id("p"), ptr::BUF)),
+                            (
+                                ptr::OFF,
+                                jsast::binary(
+                                    BinOp::Add,
+                                    jsast::member(jsast::id("p"), ptr::OFF),
+                                    jsast::num(1.0),
+                                ),
+                            ),
+                        ]),
+                    )),
+                ]),
+                Stmt::Return(Some(jsast::id("x"))),
+            ],
+        );
+        assert!(
+            !loop_iv_js.contains("$b:")
+                && loop_iv_js.contains("p = arr;")
+                && loop_iv_js.contains("$so_0 = 0;")
+                && loop_iv_js.contains("if ($so_0 >= end)")
+                && loop_iv_js.contains("x = p[$so_0];")
+                && loop_iv_js.contains("$so_0 = $so_0 + 1;"),
+            "loop-IV slot iterator must scalar-replace with zero heap allocation:\n{loop_iv_js}"
+        );
+
+        // 4. Negative: `e` compared against `null` (`if (e !== null)`) MUST fail closed in
+        //    function-wide scalar replacement (since `e = q` could hide a null check if unproven).
+        let neg_null_js = run_fuse(
+            &["cond", "q", "r"],
+            vec![
+                jsast::lets(vec![("e".to_owned(), None), ("f".to_owned(), None)]),
+                Stmt::If(
+                    jsast::id("cond"),
+                    vec![Stmt::ExprStmt(jsast::assign(
+                        AssignTarget::ident("e"),
+                        jsast::object_of(vec![
+                            (ptr::BUF, jsast::id("q")),
+                            (ptr::OFF, jsast::id("r")),
+                        ]),
+                    ))],
+                    Some(vec![Stmt::ExprStmt(jsast::assign(
+                        AssignTarget::ident("e"),
+                        Expr::Null,
+                    ))]),
+                ),
+                Stmt::If(
+                    jsast::binary(BinOp::StrictNe, jsast::id("e"), Expr::Null),
+                    vec![Stmt::ExprStmt(jsast::assign(
+                        AssignTarget::ident("f"),
+                        slot_deref("e"),
+                    ))],
+                    None,
+                ),
+                Stmt::Return(Some(jsast::id("f"))),
+            ],
+        );
+        assert!(
+            neg_null_js.contains("$b:"),
+            "bare `e !== null` read must fail closed in function-wide slot scalar replacement:\n{neg_null_js}"
         );
     }
 }
