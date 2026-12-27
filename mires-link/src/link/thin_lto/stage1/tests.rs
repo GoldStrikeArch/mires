@@ -756,7 +756,7 @@ fn cross_partition_inline_imports_respects_cap_and_priority() {
         ),
         (
             &fast_opts,
-            ImportThresholds::COMPACT.max_imports_per_partition,
+            ImportThresholds::FAST.max_imports_per_partition,
             "fast",
         ),
         (
@@ -8967,4 +8967,48 @@ fn partition_only_fat_decoupled_promotes_to_fat_observed_and_disables_native_str
     );
 
     std::fs::remove_dir_all(&cache_dir).expect("clean temp cache dir");
+}
+
+#[test]
+fn stage1_import_cap_prioritizes_same_crate_siblings_and_scales_for_large_partitions() {
+    assert_eq!(MAX_PARTITION_ITEMS, 4_096);
+    assert_eq!(ImportThresholds::SIZE.effective_max_imports(100), 192);
+    assert_eq!(ImportThresholds::SIZE.effective_max_imports(1_024), 192);
+    assert_eq!(ImportThresholds::SIZE.effective_max_imports(1_025), 384);
+    assert_eq!(ImportThresholds::FAST.effective_max_imports(100), 1_024);
+    assert_eq!(ImportThresholds::SPEED.effective_max_imports(100), 1_024);
+
+    let candidates = vec![
+        slices::ImportCandidateIdx {
+            callee_idx: 1,
+            in_loop: false,
+            inline_always: false,
+            same_crate: false,
+            est_bytes: 20,
+            sole_root: NO_SOLE_CALLER,
+        },
+        slices::ImportCandidateIdx {
+            callee_idx: 2,
+            in_loop: false,
+            inline_always: false,
+            same_crate: true,
+            est_bytes: 120,
+            sole_root: NO_SOLE_CALLER,
+        },
+        slices::ImportCandidateIdx {
+            callee_idx: 3,
+            in_loop: true,
+            inline_always: false,
+            same_crate: false,
+            est_bytes: 200,
+            sole_root: NO_SOLE_CALLER,
+        },
+    ];
+    let kept = slices::cap_hop_candidates(candidates, 2);
+    let kept_ids: Vec<u32> = kept.into_iter().map(|c| c.callee_idx).collect();
+    assert_eq!(
+        kept_ids,
+        vec![2, 3],
+        "in_loop must still rank first, and same-crate sibling must outrank external peer"
+    );
 }

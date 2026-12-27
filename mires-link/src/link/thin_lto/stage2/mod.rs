@@ -94,6 +94,7 @@ pub(crate) enum ThinLtoItemOutcome {
 pub(crate) struct ThinLtoRunResult {
     pub(crate) outcomes: BTreeMap<JsName, ThinLtoItemOutcome>,
     pub(crate) lex_facts: BTreeMap<JsName, ItemLexFacts>,
+    pub(crate) root_item_ids: BTreeMap<JsName, crate::jir::ItemId>,
     pub(crate) inline_stats: InlineStats,
     pub(crate) devirt_stats: DevirtStats,
     pub(crate) dce_items: BTreeSet<JsName>,
@@ -688,6 +689,7 @@ pub(crate) fn run_thin_lto_with_cgu(
         ThinLtoRunResult {
             outcomes: spliced.outcomes,
             lex_facts: spliced.lex_facts,
+            root_item_ids: spliced.root_item_ids,
             inline_stats: stats.inline_stats,
             devirt_stats: stats.devirt_stats,
             dce_items: stats.dce_items,
@@ -931,6 +933,11 @@ fn apply_b1_meta_hit(
         spliced
             .lex_facts
             .insert(synth.name.clone(), synth.lex_facts);
+        if let Some(root_item_id) = synth.root_item_id {
+            spliced
+                .root_item_ids
+                .insert(synth.name.clone(), root_item_id);
+        }
         if let Some(existing) = table.get_mut(&synth.name) {
             let class = existing
                 .jir

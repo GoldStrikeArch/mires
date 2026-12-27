@@ -194,6 +194,7 @@ fn build_program_b1_meta(
                 refs: cached_item.refs.clone(),
                 map: cached_item.map.clone(),
                 debug_path: table_item.debug_path.clone(),
+                root_item_id: table_item.jir.summary().and_then(|s| s.key.item),
                 lex_facts: cached_item.lex_facts.clone(),
             },
         );
@@ -220,6 +221,7 @@ fn build_program_b1_meta(
                 refs: synth_item.refs.iter().cloned().collect(),
                 map: synth_item.map.clone(),
                 debug_path: synth_item.debug_path.clone(),
+                root_item_id: synth_item.jir.summary().and_then(|s| s.key.item),
                 lex_facts,
             },
         );
@@ -356,6 +358,7 @@ pub(super) fn persist_clean_miss_partitions(
                     refs: synth_item.refs.iter().cloned().collect(),
                     map: synth_item.map.clone(),
                     debug_path: synth_item.debug_path.clone(),
+                    root_item_id: synth_item.jir.summary().and_then(|s| s.key.item),
                     lex_facts,
                 },
             );

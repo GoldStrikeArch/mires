@@ -45,6 +45,8 @@ const LEAF_PLAN_SCHEMA: u32 = 4;
 const LEAF_CACHE_DIR_NAME: &str = "mires-leaf-cache";
 const CARGO_LOCK_FILE_NAME: &str = ".cargo-lock";
 const RACY_MTIME_WINDOW: Duration = Duration::from_secs(2);
+const MAX_CARGO_CONFIG_INCLUDE_DEPTH: usize = 16;
+const MAX_CARGO_CONFIG_INCLUDE_VISITS: usize = 256;
 
 /// Returns `true` when `MIRES_NO_LEAF_FASTPATH` is set to a truthy (or non-UTF-8) value.
 pub(crate) fn is_leaf_fastpath_disabled() -> bool {
@@ -58,17 +60,50 @@ pub(crate) fn is_leaf_fastpath_disabled() -> bool {
     }
 }
 
-/// RAII exclusive advisory lock on `<target_dir>/.cargo-lock` matching Cargo's build directory
-/// lock so concurrent `cargo-mires` and `cargo` builds sharing a `target_dir` never clobber
-/// artifacts or leaf plans.
+/// Compute Cargo's exact target-profile build directory locked via `.cargo-lock`
+/// (`<target_dir>/<target_name>/<profile_dir>`).
+///
+/// `cargo-mires` always passes `--target <toolchain.target.rustc_arg()>` and either `--release`
+/// or the default `dev` profile (`debug`), never `--profile`. For custom JSON target specs,
+/// Cargo uses the spec file stem (`toolchain.target.name()`).
+fn cargo_build_lock_dir(id: &LeafReplayIdentity<'_>) -> Option<PathBuf> {
+    let target_name = id.toolchain.target.name();
+    let mut comps = Path::new(target_name).components();
+    if target_name.is_empty()
+        || !matches!(comps.next(), Some(std::path::Component::Normal(_)))
+        || comps.next().is_some()
+    {
+        return None;
+    }
+    let profile_dir = if id.ctx.config.cargo_release() {
+        "release"
+    } else {
+        "debug"
+    };
+    Some(id.target_dir.join(target_name).join(profile_dir))
+}
+
+/// RAII exclusive advisory lock on `<target_dir>/<target_name>/<profile_dir>/.cargo-lock`
+/// matching Cargo's build directory lock so concurrent `cargo-mires` and `cargo` builds sharing
+/// a target+profile never clobber artifacts or leaf plans.
 struct TargetDirLock {
     file: fs::File,
 }
 
 impl TargetDirLock {
-    fn acquire(target_dir: &Path) -> std::io::Result<Self> {
-        fs::create_dir_all(target_dir)?;
-        let lock_path = target_dir.join(CARGO_LOCK_FILE_NAME);
+    fn acquire_for_build(id: &LeafReplayIdentity<'_>) -> std::io::Result<Self> {
+        let lock_dir = cargo_build_lock_dir(id).ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "invalid target name for .cargo-lock",
+            )
+        })?;
+        Self::acquire(&lock_dir)
+    }
+
+    fn acquire(lock_dir: &Path) -> std::io::Result<Self> {
+        fs::create_dir_all(lock_dir)?;
+        let lock_path = lock_dir.join(CARGO_LOCK_FILE_NAME);
         let file = fs::OpenOptions::new()
             .read(true)
             .write(true)
@@ -127,12 +162,15 @@ impl PreBuildInputSnapshot {
         candidate_paths.insert(ws_canon.join("Cargo.lock"));
 
         let cwd = env::current_dir().ok();
+        let mut cargo_config_paths = BTreeSet::new();
         collect_cargo_config_candidate_paths(
             &leaf_crate_dir,
             &ws_canon,
             cwd.as_deref(),
-            &mut candidate_paths,
+            &mut cargo_config_paths,
         );
+        collect_cargo_config_include_paths_best_effort(&cargo_config_paths, &mut candidate_paths);
+        candidate_paths.extend(cargo_config_paths);
         collect_tree_files_iterative(&leaf_crate_dir.join("src"), &mut candidate_paths);
 
         let dep_slice = dep_files_override.unwrap_or(&id.ctx.dep_files);
@@ -517,8 +555,9 @@ fn compute_leaf_cache_key(
 /// Attempt to satisfy this build via Direct `rustc` Leaf Replay (or instant zero-change hit)
 /// without spawning Cargo. Always fails closed to [`LeafReplayOutcome::Miss`] on any ambiguity.
 ///
-/// Acquires `<target_dir>/.cargo-lock` across validation, direct `rustc`, uplift, and plan
-/// refresh, and always drops the lock before returning so Cargo fallback never deadlocks.
+/// Acquires `<target_dir>/<target_name>/<profile_dir>/.cargo-lock` across validation, direct
+/// `rustc`, uplift, and plan refresh, and always drops the lock before returning so Cargo
+/// fallback never deadlocks.
 pub(crate) fn try_replay(
     id: &LeafReplayIdentity<'_>,
     cache_key: &str,
@@ -534,8 +573,8 @@ pub(crate) fn try_replay(
     if !plan_path.is_file() {
         return LeafReplayOutcome::Miss("no cached leaf plan");
     }
-    let Ok(_lock) = TargetDirLock::acquire(id.target_dir) else {
-        return LeafReplayOutcome::Miss("failed to acquire target_dir .cargo-lock");
+    let Ok(_lock) = TargetDirLock::acquire_for_build(id) else {
+        return LeafReplayOutcome::Miss("failed to acquire target .cargo-lock");
     };
     try_replay_locked(
         id,
@@ -578,8 +617,8 @@ fn try_replay_with_env_source(
     if !plan_path.is_file() {
         return LeafReplayOutcome::Miss("no cached leaf plan");
     }
-    let Ok(_lock) = TargetDirLock::acquire(id.target_dir) else {
-        return LeafReplayOutcome::Miss("failed to acquire target_dir .cargo-lock");
+    let Ok(_lock) = TargetDirLock::acquire_for_build(id) else {
+        return LeafReplayOutcome::Miss("failed to acquire target .cargo-lock");
     };
     try_replay_locked(id, cache_key, plan_path, daemon_sock, now, live_env)
 }
@@ -975,9 +1014,10 @@ pub(crate) fn rewrite_argv_for_direct_rustc(argv: &[String]) -> Vec<String> {
 
 /// Finalize and atomically persist a [`LeafCompilePlan`] after a successful `cargo rustc` run.
 ///
-/// Acquires `<target_dir>/.cargo-lock` so concurrent builds never race on plan writes or
-/// invalidations. Fails closed (deleting any stale plan file and returning `false`) if any
-/// recording invariant cannot be proven or if any input file changed during the build.
+/// Acquires `<target_dir>/<target_name>/<profile_dir>/.cargo-lock` so concurrent builds never
+/// race on plan writes or invalidations. Fails closed (deleting any stale plan file and returning
+/// `false`) if any recording invariant cannot be proven or if any input file changed during the
+/// build.
 pub(crate) fn record_leaf_plan(
     id: &LeafReplayIdentity<'_>,
     cache_key: &str,
@@ -1079,7 +1119,7 @@ fn record_leaf_plan_inner(
     timing: RecordTiming<'_>,
     live_env: LiveEnvSource<'_>,
 ) -> bool {
-    let Ok(_lock) = TargetDirLock::acquire(id.target_dir) else {
+    let Ok(_lock) = TargetDirLock::acquire_for_build(id) else {
         remove_plan_file_best_effort(plan_path);
         return false;
     };
@@ -2241,6 +2281,37 @@ impl<'a> TomlScanner<'a> {
         }
     }
 
+    fn parse_basic_escape(&mut self, out: &mut String) -> Option<()> {
+        let esc = self.peek()?;
+        self.pos += 1;
+        match esc {
+            b'"' => out.push('"'),
+            b'\\' => out.push('\\'),
+            b'b' => out.push('\u{0008}'),
+            b'e' => out.push('\u{001B}'),
+            b'f' => out.push('\u{000C}'),
+            b'n' => out.push('\n'),
+            b'r' => out.push('\r'),
+            b't' => out.push('\t'),
+            b'x' | b'u' | b'U' => {
+                let n = match esc {
+                    b'x' => 2,
+                    b'u' => 4,
+                    _ => 8,
+                };
+                if self.pos + n > self.bytes.len() {
+                    return None;
+                }
+                let hex = std::str::from_utf8(&self.bytes[self.pos..self.pos + n]).ok()?;
+                self.pos += n;
+                let code = u32::from_str_radix(hex, 16).ok()?;
+                out.push(char::from_u32(code)?);
+            }
+            _ => return None,
+        }
+        Some(())
+    }
+
     fn parse_basic_string(&mut self) -> Option<String> {
         if self.peek() != Some(b'"') {
             return None;
@@ -2252,31 +2323,7 @@ impl<'a> TomlScanner<'a> {
             match b {
                 b'"' => return Some(out),
                 b'\n' | b'\r' => return None,
-                b'\\' => {
-                    let esc = self.peek()?;
-                    self.pos += 1;
-                    match esc {
-                        b'"' => out.push('"'),
-                        b'\\' => out.push('\\'),
-                        b'b' => out.push('\u{0008}'),
-                        b'f' => out.push('\u{000C}'),
-                        b'n' => out.push('\n'),
-                        b'r' => out.push('\r'),
-                        b't' => out.push('\t'),
-                        b'u' | b'U' => {
-                            let n = if esc == b'u' { 4 } else { 8 };
-                            if self.pos + n > self.bytes.len() {
-                                return None;
-                            }
-                            let hex =
-                                std::str::from_utf8(&self.bytes[self.pos..self.pos + n]).ok()?;
-                            self.pos += n;
-                            let code = u32::from_str_radix(hex, 16).ok()?;
-                            out.push(char::from_u32(code)?);
-                        }
-                        _ => return None,
-                    }
-                }
+                b'\\' => self.parse_basic_escape(&mut out)?,
                 _ => {
                     let start = self.pos - 1;
                     let s = std::str::from_utf8(&self.bytes[start..]).ok()?;
@@ -2307,6 +2354,145 @@ impl<'a> TomlScanner<'a> {
             self.pos += 1;
         }
         None
+    }
+
+    fn parse_multiline_basic_string(&mut self) -> Option<String> {
+        if !self.starts_with(b"\"\"\"") {
+            return None;
+        }
+        self.pos += 3;
+        if self.peek() == Some(b'\n') {
+            self.pos += 1;
+        } else if self.starts_with(b"\r\n") {
+            self.pos += 2;
+        }
+        let mut out = String::new();
+        while self.pos < self.bytes.len() {
+            if self.starts_with(b"\"\"\"") {
+                self.pos += 3;
+                let mut extra = 0usize;
+                while self.peek() == Some(b'"') {
+                    self.pos += 1;
+                    extra += 1;
+                }
+                if extra > 2 {
+                    return None;
+                }
+                for _ in 0..extra {
+                    out.push('"');
+                }
+                return Some(out);
+            }
+            let b = self.bytes[self.pos];
+            self.pos += 1;
+            if b == b'\\' {
+                let next = self.peek()?;
+                if matches!(next, b' ' | b'\t' | b'\r' | b'\n') {
+                    let mut saw_newline = false;
+                    while let Some(ws) = self.peek() {
+                        match ws {
+                            b' ' | b'\t' => self.pos += 1,
+                            b'\n' => {
+                                saw_newline = true;
+                                self.pos += 1;
+                            }
+                            b'\r' => {
+                                if self.bytes.get(self.pos + 1) == Some(&b'\n') {
+                                    saw_newline = true;
+                                    self.pos += 2;
+                                } else {
+                                    return None;
+                                }
+                            }
+                            _ => break,
+                        }
+                    }
+                    if !saw_newline {
+                        return None;
+                    }
+                } else {
+                    self.parse_basic_escape(&mut out)?;
+                }
+            } else {
+                let start = self.pos - 1;
+                let s = std::str::from_utf8(&self.bytes[start..]).ok()?;
+                let ch = s.chars().next()?;
+                out.push(ch);
+                self.pos = start + ch.len_utf8();
+            }
+        }
+        None
+    }
+
+    fn parse_multiline_literal_string(&mut self) -> Option<String> {
+        if !self.starts_with(b"'''") {
+            return None;
+        }
+        self.pos += 3;
+        if self.peek() == Some(b'\n') {
+            self.pos += 1;
+        } else if self.starts_with(b"\r\n") {
+            self.pos += 2;
+        }
+        let start = self.pos;
+        while self.pos < self.bytes.len() {
+            if self.starts_with(b"'''") {
+                let end = self.pos;
+                self.pos += 3;
+                let mut extra = 0usize;
+                while self.peek() == Some(b'\'') {
+                    self.pos += 1;
+                    extra += 1;
+                }
+                if extra > 2 {
+                    return None;
+                }
+                let mut out = std::str::from_utf8(&self.bytes[start..end])
+                    .ok()?
+                    .to_owned();
+                for _ in 0..extra {
+                    out.push('\'');
+                }
+                return Some(out);
+            }
+            self.pos += 1;
+        }
+        None
+    }
+
+    fn parse_string(&mut self) -> Option<String> {
+        self.skip_hws();
+        if self.starts_with(b"\"\"\"") {
+            return self.parse_multiline_basic_string();
+        }
+        if self.starts_with(b"'''") {
+            return self.parse_multiline_literal_string();
+        }
+        match self.peek()? {
+            b'"' => self.parse_basic_string(),
+            b'\'' => self.parse_literal_string(),
+            _ => None,
+        }
+    }
+
+    fn parse_bool(&mut self) -> Option<bool> {
+        self.skip_hws();
+        let (val, len) = if self.starts_with(b"true") {
+            (true, 4)
+        } else if self.starts_with(b"false") {
+            (false, 5)
+        } else {
+            return None;
+        };
+        let next = self.bytes.get(self.pos + len).copied();
+        if !matches!(
+            next,
+            None | Some(b' ' | b'\t' | b'\r' | b'\n' | b'#' | b',' | b'}' | b']')
+        ) {
+            return None;
+        }
+        self.pos += len;
+        Some(val)
     }
 
     fn skip_multiline_basic_string(&mut self) -> Option<()> {
@@ -2520,26 +2706,198 @@ impl<'a> TomlScanner<'a> {
             }
         }
     }
+    fn parse_include_inline_table(&mut self) -> Option<CargoConfigInclude> {
+        self.skip_hws();
+        if self.peek() != Some(b'{') {
+            return None;
+        }
+        self.pos += 1;
+        self.skip_ws_and_comments();
+        if self.peek() == Some(b'}') {
+            return None;
+        }
+        let mut path: Option<String> = None;
+        let mut optional: Option<bool> = None;
+        loop {
+            self.skip_ws_and_comments();
+            let key = self.parse_dotted_key()?;
+            if key.len() != 1 {
+                return None;
+            }
+            self.skip_hws();
+            if self.peek() != Some(b'=') {
+                return None;
+            }
+            self.pos += 1;
+            match key[0].as_str() {
+                "path" => {
+                    if path.is_some() {
+                        return None;
+                    }
+                    let parsed = self.parse_string()?;
+                    if !is_valid_cargo_include_path(&parsed) {
+                        return None;
+                    }
+                    path = Some(parsed);
+                }
+                "optional" => {
+                    if optional.is_some() {
+                        return None;
+                    }
+                    optional = Some(self.parse_bool()?);
+                }
+                _ => return None,
+            }
+            self.skip_ws_and_comments();
+            match self.peek() {
+                Some(b',') => {
+                    self.pos += 1;
+                    self.skip_ws_and_comments();
+                    if self.peek() == Some(b'}') {
+                        self.pos += 1;
+                        break;
+                    }
+                }
+                Some(b'}') => {
+                    self.pos += 1;
+                    break;
+                }
+                _ => return None,
+            }
+        }
+        Some(CargoConfigInclude {
+            path: path?,
+            optional: optional.unwrap_or(false),
+        })
+    }
+
+    fn parse_include_value(&mut self, includes: &mut Vec<CargoConfigInclude>) -> Option<()> {
+        self.skip_hws();
+        match self.peek()? {
+            b'"' | b'\'' => {
+                let path = self.parse_string()?;
+                if !is_valid_cargo_include_path(&path) {
+                    return None;
+                }
+                includes.push(CargoConfigInclude {
+                    path,
+                    optional: false,
+                });
+                Some(())
+            }
+            b'{' => {
+                includes.push(self.parse_include_inline_table()?);
+                Some(())
+            }
+            b'[' => {
+                self.pos += 1;
+                loop {
+                    self.skip_ws_and_comments();
+                    if self.peek() == Some(b']') {
+                        self.pos += 1;
+                        return Some(());
+                    }
+                    let entry = match self.peek()? {
+                        b'"' | b'\'' => {
+                            let path = self.parse_string()?;
+                            if !is_valid_cargo_include_path(&path) {
+                                return None;
+                            }
+                            CargoConfigInclude {
+                                path,
+                                optional: false,
+                            }
+                        }
+                        b'{' => self.parse_include_inline_table()?,
+                        _ => return None,
+                    };
+                    includes.push(entry);
+                    self.skip_ws_and_comments();
+                    match self.peek() {
+                        Some(b',') => self.pos += 1,
+                        Some(b']') => {
+                            self.pos += 1;
+                            return Some(());
+                        }
+                        _ => return None,
+                    }
+                }
+            }
+            _ => None,
+        }
+    }
 }
 
-/// Fail-closed TOML `[env]` key extractor for `.cargo/config(.toml)` files.
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct CargoConfigInclude {
+    path: String,
+    optional: bool,
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+struct ParsedCargoConfig {
+    env_keys: BTreeSet<String>,
+    includes: Vec<CargoConfigInclude>,
+}
+
+struct PendingIncludeItem {
+    path: Option<String>,
+    optional: Option<bool>,
+}
+
+fn is_valid_cargo_include_path(path: &str) -> bool {
+    !path.is_empty() && !path.contains('\0') && !path.ends_with('/') && !path.ends_with('\\')
+}
+
+fn finish_pending_include(
+    pending: &mut Option<PendingIncludeItem>,
+    includes: &mut Vec<CargoConfigInclude>,
+) -> Option<()> {
+    if let Some(item) = pending.take() {
+        let path = item.path?;
+        if !is_valid_cargo_include_path(&path) {
+            return None;
+        }
+        includes.push(CargoConfigInclude {
+            path,
+            optional: item.optional.unwrap_or(false),
+        });
+    }
+    Some(())
+}
+
+/// Fail-closed TOML `[env]` key and top-level `include` extractor for `.cargo/config(.toml)`
+/// files.
 ///
 /// Parses standard `[env]`, `[ env ]`, `["env"]`, `['env']`, `[env.KEY]`, `[[env.KEY]]`,
-/// top-level dotted `env.KEY = ...`, and top-level inline table `env = { ... }` forms while
-/// respecting TOML basic/literal/multiline strings and `#` comments. Returns `None` (fail closed,
-/// refusing leaf replay recording) on any malformed, unclosed, or deeply nested TOML construct.
-fn extract_cargo_config_env_keys(text: &str) -> Option<BTreeSet<String>> {
+/// top-level dotted `env.KEY = ...`, top-level inline table `env = { ... }`, and Cargo's
+/// top-level `include` forms (`include = "..."`, `include = [...]`, `include = { ... }`, and
+/// `[[include]]`) while respecting TOML basic/literal/multiline strings and `#` comments.
+/// Returns `None` (fail closed, refusing leaf replay recording) on any malformed, unclosed,
+/// unrecognized `include`, or deeply nested TOML construct.
+fn parse_cargo_config(text: &str) -> Option<ParsedCargoConfig> {
     #[derive(Clone, Copy, Eq, PartialEq)]
     enum Section {
         Root,
         EnvTable,
         EnvSubtable,
+        IncludeArrayItem,
         Other,
+    }
+
+    #[derive(Clone, Copy, Eq, PartialEq)]
+    enum IncludeDefinitionKind {
+        None,
+        RootValue,
+        ArrayOfTables,
     }
 
     let mut scanner = TomlScanner::new(text);
     let mut section = Section::Root;
+    let mut include_kind = IncludeDefinitionKind::None;
+    let mut pending_include: Option<PendingIncludeItem> = None;
     let mut env_keys = BTreeSet::new();
+    let mut includes = Vec::new();
 
     loop {
         scanner.skip_ws_and_comments();
@@ -2547,6 +2905,7 @@ fn extract_cargo_config_env_keys(text: &str) -> Option<BTreeSet<String>> {
             break;
         };
         if next == b'[' {
+            finish_pending_include(&mut pending_include, &mut includes)?;
             scanner.pos += 1;
             let is_array = scanner.peek() == Some(b'[');
             if is_array {
@@ -2574,6 +2933,19 @@ fn extract_cargo_config_env_keys(text: &str) -> Option<BTreeSet<String>> {
             } else if is_array && path.len() == 1 && path[0] == "env" {
                 // `[[env]]` is not valid Cargo `[env]` syntax; fail closed.
                 return None;
+            } else if is_array && path.len() == 1 && path[0] == "include" {
+                if include_kind == IncludeDefinitionKind::RootValue {
+                    return None;
+                }
+                include_kind = IncludeDefinitionKind::ArrayOfTables;
+                pending_include = Some(PendingIncludeItem {
+                    path: None,
+                    optional: None,
+                });
+                section = Section::IncludeArrayItem;
+            } else if path[0] == "include" {
+                // `[include]`, `[include.foo]`, or `[[include.foo]]`: fail closed.
+                return None;
             } else {
                 section = Section::Other;
             }
@@ -2596,8 +2968,41 @@ fn extract_cargo_config_env_keys(text: &str) -> Option<BTreeSet<String>> {
                     } else if path.len() >= 2 && path[0] == "env" {
                         env_keys.insert(path[1].clone());
                         scanner.skip_value(0)?;
+                    } else if path.len() == 1 && path[0] == "include" {
+                        if include_kind != IncludeDefinitionKind::None {
+                            return None;
+                        }
+                        include_kind = IncludeDefinitionKind::RootValue;
+                        scanner.parse_include_value(&mut includes)?;
+                    } else if path.len() >= 2 && path[0] == "include" {
+                        return None;
                     } else {
                         scanner.skip_value(0)?;
+                    }
+                }
+                Section::IncludeArrayItem => {
+                    let item = pending_include.as_mut()?;
+                    if path.len() != 1 {
+                        return None;
+                    }
+                    match path[0].as_str() {
+                        "path" => {
+                            if item.path.is_some() {
+                                return None;
+                            }
+                            let parsed = scanner.parse_string()?;
+                            if !is_valid_cargo_include_path(&parsed) {
+                                return None;
+                            }
+                            item.path = Some(parsed);
+                        }
+                        "optional" => {
+                            if item.optional.is_some() {
+                                return None;
+                            }
+                            item.optional = Some(scanner.parse_bool()?);
+                        }
+                        _ => return None,
                     }
                 }
                 Section::EnvSubtable | Section::Other => {
@@ -2608,7 +3013,254 @@ fn extract_cargo_config_env_keys(text: &str) -> Option<BTreeSet<String>> {
         }
     }
 
-    Some(env_keys)
+    finish_pending_include(&mut pending_include, &mut includes)?;
+    Some(ParsedCargoConfig { env_keys, includes })
+}
+
+#[cfg(test)]
+fn extract_cargo_config_env_keys(text: &str) -> Option<BTreeSet<String>> {
+    parse_cargo_config(text).map(|cfg| cfg.env_keys)
+}
+
+struct IncludeWalkFrame {
+    stamp_path: PathBuf,
+    cycle_id: PathBuf,
+    depth: usize,
+    next_idx: usize,
+}
+
+/// Canonicalize `path` when it exists, or canonicalize its longest existing ancestor and re-join
+/// trailing path components so absent optional `include` paths (including `../opt.toml`) resolve
+/// to the exact same `PathBuf` before and after creation or deletion.
+fn canonicalize_cargo_config_path(path: &Path) -> PathBuf {
+    if let Ok(canon) = fs::canonicalize(path) {
+        return crate::util::strip_windows_verbatim_prefix(canon);
+    }
+    let mut tail = Vec::new();
+    let mut cursor = path;
+    while let (Some(name), Some(parent)) = (cursor.file_name(), cursor.parent()) {
+        tail.push(name.to_os_string());
+        cursor = parent;
+        if let Ok(canon_ancestor) = fs::canonicalize(cursor) {
+            let mut out = crate::util::strip_windows_verbatim_prefix(canon_ancestor);
+            for seg in tail.into_iter().rev() {
+                out.push(seg);
+            }
+            return out;
+        }
+    }
+    path.to_path_buf()
+}
+
+/// Resolve a Cargo config `include` path by canonicalizing its parent directory (or longest
+/// existing ancestor) while preserving the final filename so symlinked config files remain
+/// tracked at their link path.
+fn resolve_cargo_config_stamp_path(resolved: &Path) -> PathBuf {
+    if let (Some(name), Some(parent)) = (resolved.file_name(), resolved.parent()) {
+        return canonicalize_cargo_config_path(parent).join(name);
+    }
+    canonicalize_cargo_config_path(resolved)
+}
+
+/// Best-effort iterative traversal of `include` directives from existing root Cargo config files
+/// so `PreBuildInputSnapshot` captures pre-build stamps for recently edited or absent optional
+/// included config files before `cargo rustc` starts.
+fn collect_cargo_config_include_paths_best_effort(
+    root_configs: &BTreeSet<PathBuf>,
+    out: &mut BTreeSet<PathBuf>,
+) {
+    let mut parsed_cache: BTreeMap<PathBuf, Vec<CargoConfigInclude>> = BTreeMap::new();
+    let mut active_set: BTreeSet<PathBuf> = BTreeSet::new();
+    let mut stack: Vec<IncludeWalkFrame> = Vec::new();
+    let mut visits = 0usize;
+
+    for root_cfg in root_configs {
+        if !root_cfg.is_file() {
+            continue;
+        }
+        let Ok(text) = fs::read_to_string(root_cfg) else {
+            continue;
+        };
+        let Some(parsed) = parse_cargo_config(&text) else {
+            continue;
+        };
+        if parsed.includes.is_empty() {
+            continue;
+        }
+        let root_cycle_id = canonicalize_cargo_config_path(root_cfg);
+        parsed_cache.insert(root_cycle_id.clone(), parsed.includes);
+        active_set.insert(root_cycle_id.clone());
+        stack.push(IncludeWalkFrame {
+            stamp_path: root_cfg.clone(),
+            cycle_id: root_cycle_id,
+            depth: 0,
+            next_idx: 0,
+        });
+
+        while let Some(top) = stack.last_mut() {
+            let next_inc = parsed_cache
+                .get(&top.cycle_id)
+                .and_then(|list| list.get(top.next_idx))
+                .cloned();
+            let Some(inc) = next_inc else {
+                if let Some(frame) = stack.pop() {
+                    active_set.remove(&frame.cycle_id);
+                }
+                continue;
+            };
+            top.next_idx += 1;
+            let next_depth = top.depth + 1;
+            if next_depth > MAX_CARGO_CONFIG_INCLUDE_DEPTH {
+                continue;
+            }
+            visits += 1;
+            if visits > MAX_CARGO_CONFIG_INCLUDE_VISITS {
+                return;
+            }
+            let Some(base_dir) = top.stamp_path.parent() else {
+                continue;
+            };
+            let resolved = resolve_against_base(Path::new(&inc.path), base_dir);
+            let stamp_path = resolve_cargo_config_stamp_path(&resolved);
+            let cycle_id = canonicalize_cargo_config_path(&stamp_path);
+            if active_set.contains(&cycle_id) {
+                continue;
+            }
+            out.insert(stamp_path.clone());
+            if !stamp_path.is_file() {
+                continue;
+            }
+            if !parsed_cache.contains_key(&cycle_id) {
+                let Ok(text) = fs::read_to_string(&stamp_path) else {
+                    continue;
+                };
+                let Some(parsed) = parse_cargo_config(&text) else {
+                    continue;
+                };
+                parsed_cache.insert(cycle_id.clone(), parsed.includes);
+            }
+            active_set.insert(cycle_id.clone());
+            stack.push(IncludeWalkFrame {
+                stamp_path,
+                cycle_id,
+                depth: next_depth,
+                next_idx: 0,
+            });
+        }
+    }
+}
+
+/// Fail-closed iterative traversal of Cargo config files and all transitive `include` directives.
+///
+/// Stamps every included file (or `Absent` for missing `optional = true` includes) into `stamps`,
+/// collects every `[env]` key across the entire include graph, and fails closed (`None`) on
+/// missing required includes, cycles, depth/visit cap overflows, directories, unreadable files,
+/// mid-build TOCTOU edits, or malformed TOML.
+fn collect_cargo_config_includes_and_env_keys(
+    cargo_config_files: &BTreeSet<PathBuf>,
+    stamps: &mut BTreeMap<PathBuf, LeafPathStamp>,
+    timing: RecordTiming<'_>,
+) -> Option<BTreeSet<String>> {
+    let mut config_env_keys = BTreeSet::new();
+    let mut parsed_cache: BTreeMap<PathBuf, ParsedCargoConfig> = BTreeMap::new();
+    let mut active_set: BTreeSet<PathBuf> = BTreeSet::new();
+    let mut stack: Vec<IncludeWalkFrame> = Vec::new();
+    let mut visits = 0usize;
+
+    for cfg_path in cargo_config_files {
+        if !matches!(
+            stamps.get(cfg_path).map(|s| &s.kind),
+            Some(LeafStampKind::File { .. })
+        ) {
+            continue;
+        }
+        let root_cycle_id = canonicalize_cargo_config_path(cfg_path);
+        if !parsed_cache.contains_key(&root_cycle_id) {
+            let text = fs::read_to_string(cfg_path).ok()?;
+            let parsed = parse_cargo_config(&text)?;
+            config_env_keys.extend(parsed.env_keys.iter().cloned());
+            parsed_cache.insert(root_cycle_id.clone(), parsed);
+        }
+        active_set.insert(root_cycle_id.clone());
+        stack.push(IncludeWalkFrame {
+            stamp_path: cfg_path.clone(),
+            cycle_id: root_cycle_id,
+            depth: 0,
+            next_idx: 0,
+        });
+
+        while let Some(top) = stack.last_mut() {
+            let next_inc = parsed_cache
+                .get(&top.cycle_id)
+                .and_then(|cfg| cfg.includes.get(top.next_idx))
+                .cloned();
+            let Some(inc) = next_inc else {
+                if let Some(frame) = stack.pop() {
+                    active_set.remove(&frame.cycle_id);
+                }
+                continue;
+            };
+            top.next_idx += 1;
+            let next_depth = top.depth + 1;
+            if next_depth > MAX_CARGO_CONFIG_INCLUDE_DEPTH {
+                return None;
+            }
+            visits += 1;
+            if visits > MAX_CARGO_CONFIG_INCLUDE_VISITS {
+                return None;
+            }
+            let base_dir = top.stamp_path.parent()?;
+            let resolved = resolve_against_base(Path::new(&inc.path), base_dir);
+            let stamp_path = resolve_cargo_config_stamp_path(&resolved);
+            let cycle_id = canonicalize_cargo_config_path(&stamp_path);
+            if active_set.contains(&cycle_id) {
+                return None;
+            }
+
+            if inc.optional {
+                if !stamps.contains_key(&stamp_path) {
+                    let stamp = capture_verified_input_file_or_absent_stamp(
+                        &stamp_path,
+                        timing.pre_build_now,
+                        timing.pre_snapshot,
+                    )?;
+                    stamps.insert(stamp_path.clone(), stamp);
+                }
+                match stamps.get(&stamp_path).map(|s| &s.kind) {
+                    Some(LeafStampKind::Absent) => continue,
+                    Some(LeafStampKind::File { .. }) => {}
+                    _ => return None,
+                }
+            } else if let Some(existing) = stamps.get(&stamp_path) {
+                if !matches!(existing.kind, LeafStampKind::File { .. }) {
+                    return None;
+                }
+            } else {
+                let stamp = capture_verified_input_file_stamp(
+                    &stamp_path,
+                    timing.pre_build_now,
+                    timing.pre_snapshot,
+                )?;
+                stamps.insert(stamp_path.clone(), stamp);
+            }
+
+            if !parsed_cache.contains_key(&cycle_id) {
+                let text = fs::read_to_string(&stamp_path).ok()?;
+                let parsed = parse_cargo_config(&text)?;
+                config_env_keys.extend(parsed.env_keys.iter().cloned());
+                parsed_cache.insert(cycle_id.clone(), parsed);
+            }
+            active_set.insert(cycle_id.clone());
+            stack.push(IncludeWalkFrame {
+                stamp_path,
+                cycle_id,
+                depth: next_depth,
+                next_idx: 0,
+            });
+        }
+    }
+
+    Some(config_env_keys)
 }
 
 fn collect_manifest_stamps(
@@ -2680,17 +3332,8 @@ fn collect_manifest_stamps(
         stamps.insert(path, stamp);
     }
 
-    let mut config_env_keys = BTreeSet::new();
-    for cfg_path in &cargo_config_files {
-        if matches!(
-            stamps.get(cfg_path).map(|s| &s.kind),
-            Some(LeafStampKind::File { .. })
-        ) {
-            let text = fs::read_to_string(cfg_path).ok()?;
-            let keys = extract_cargo_config_env_keys(&text)?;
-            config_env_keys.extend(keys);
-        }
-    }
+    let config_env_keys =
+        collect_cargo_config_includes_and_env_keys(&cargo_config_files, &mut stamps, timing)?;
 
     Some((stamps.into_values().collect(), config_env_keys))
 }
@@ -5127,18 +5770,127 @@ C:\\Users\\dev\\my\\ proj\\inc.txt:
 
         let guard =
             TempDirGuard::create_unique(&env::temp_dir(), "cargo-mires-cargo-lock").unwrap();
-        let target_dir = guard.path().join("target");
+        let (mut ctx, mut toolchain, _shared_rlib, _raw_output, _uplifted) =
+            sample_workspace_fixture(guard.path(), false);
+        let cargo = CargoSelection::default();
 
-        // 1. Holding TargetDirLock blocks a second acquirer on another thread until dropped.
-        let lock1 = TargetDirLock::acquire(&target_dir).expect("acquire initial .cargo-lock");
-        assert!(target_dir.join(CARGO_LOCK_FILE_NAME).is_file());
+        // 1. `cargo_build_lock_dir` matches Cargo's exact `<target_dir>/<target_name>/<profile>`
+        //    layout for both built-in triples and custom JSON target specs across debug & release.
+        {
+            let id = LeafReplayIdentity {
+                ctx: &ctx,
+                cargo: &cargo,
+                toolchain: &toolchain,
+                target_dir: &ctx.target_directory,
+                build_fp: "b1",
+                link_fp: "l1",
+                react_report: false,
+                verbose: false,
+            };
+            assert_eq!(
+                cargo_build_lock_dir(&id),
+                Some(
+                    ctx.target_directory
+                        .join("wasm32-unknown-unknown")
+                        .join("debug")
+                )
+            );
+        }
+        ctx.config.mode = BuildMode::resolve(crate::cli::Profile::ReleaseSpeed, true, false, false);
+        {
+            let id = LeafReplayIdentity {
+                ctx: &ctx,
+                cargo: &cargo,
+                toolchain: &toolchain,
+                target_dir: &ctx.target_directory,
+                build_fp: "b1",
+                link_fp: "l1",
+                react_report: false,
+                verbose: false,
+            };
+            assert_eq!(
+                cargo_build_lock_dir(&id),
+                Some(
+                    ctx.target_directory
+                        .join("wasm32-unknown-unknown")
+                        .join("release")
+                )
+            );
+        }
+        toolchain.target = TargetSpec::Json {
+            spec_path: guard.path().join("targets").join("mires32-unwind.json"),
+            name: "mires32-unwind".to_owned(),
+        };
+        ctx.config.mode = BuildMode::Dev {
+            cargo_release: false,
+            dev_esm: false,
+        };
+        let lock_dir = {
+            let id = LeafReplayIdentity {
+                ctx: &ctx,
+                cargo: &cargo,
+                toolchain: &toolchain,
+                target_dir: &ctx.target_directory,
+                build_fp: "b1",
+                link_fp: "l1",
+                react_report: false,
+                verbose: false,
+            };
+            let dir = cargo_build_lock_dir(&id).expect("valid JSON target lock dir");
+            assert_eq!(
+                dir,
+                ctx.target_directory.join("mires32-unwind").join("debug")
+            );
+            dir
+        };
+
+        // Invalid / traversal target names fail closed (`None`).
+        for bad_name in ["", "..", "a/b"] {
+            let mut bad_tc = toolchain.clone();
+            bad_tc.target = TargetSpec::Builtin {
+                name: bad_name.to_owned(),
+            };
+            let bad_id = LeafReplayIdentity {
+                ctx: &ctx,
+                cargo: &cargo,
+                toolchain: &bad_tc,
+                target_dir: &ctx.target_directory,
+                build_fp: "b1",
+                link_fp: "l1",
+                react_report: false,
+                verbose: false,
+            };
+            assert_eq!(cargo_build_lock_dir(&bad_id), None, "{bad_name:?}");
+        }
+
+        // 2. Holding TargetDirLock locks `<target_dir>/<target_name>/<profile>/.cargo-lock`
+        //    (never `<target_dir>/.cargo-lock`) and blocks a second acquirer until dropped.
+        let id = LeafReplayIdentity {
+            ctx: &ctx,
+            cargo: &cargo,
+            toolchain: &toolchain,
+            target_dir: &ctx.target_directory,
+            build_fp: "b1",
+            link_fp: "l1",
+            react_report: false,
+            verbose: false,
+        };
+        let lock1 =
+            TargetDirLock::acquire_for_build(&id).expect("acquire initial target .cargo-lock");
+        assert!(lock_dir.join(CARGO_LOCK_FILE_NAME).is_file());
+        assert!(
+            !ctx.target_directory.join(CARGO_LOCK_FILE_NAME).exists(),
+            "Cargo never locks <target_dir>/.cargo-lock directly"
+        );
 
         let ready = Arc::new(Barrier::new(2));
         let ready_bg = Arc::clone(&ready);
+        let bg_lock_dir = lock_dir.clone();
         let handle = std::thread::spawn(move || {
             ready_bg.wait();
             let started = std::time::Instant::now();
-            let _lock2 = TargetDirLock::acquire(&target_dir).expect("acquire second .cargo-lock");
+            let _lock2 =
+                TargetDirLock::acquire(&bg_lock_dir).expect("acquire second target .cargo-lock");
             started.elapsed()
         });
 
@@ -5152,10 +5904,242 @@ C:\\Users\\dev\\my\\ proj\\inc.txt:
             "second acquirer should have blocked on .cargo-lock until first dropped (waited {waited:?})"
         );
 
-        // 2. A `try_replay_at` Miss drops `.cargo-lock` before returning so Cargo fallback cannot deadlock.
-        let (ctx, toolchain, _shared_rlib, _raw_output, _uplifted) =
-            sample_workspace_fixture(guard.path(), false);
+        // 3. A `try_replay_at` Miss locks the target-profile dir and drops `.cargo-lock` before
+        //    returning so Cargo fallback cannot deadlock.
+        let (key, plan_path) = compute_plan_key_and_path(&id);
+        fs::create_dir_all(plan_path.parent().unwrap()).unwrap();
+        fs::write(&plan_path, b"corrupt-plan-triggers-miss").unwrap();
+
+        let outcome = try_replay_at(&id, &key, &plan_path, None, SystemTime::now(), None);
+        assert!(matches!(outcome, LeafReplayOutcome::Miss(_)));
+        assert!(lock_dir.join(CARGO_LOCK_FILE_NAME).is_file());
+        assert!(!ctx.target_directory.join(CARGO_LOCK_FILE_NAME).exists());
+
+        // Lock must be immediately re-acquirable (no leaked lock handle).
+        let reacquired =
+            TargetDirLock::acquire_for_build(&id).expect("re-acquire target lock after Miss");
+        drop(reacquired);
+    }
+
+    #[test]
+    fn parse_cargo_config_handles_all_include_forms_and_fails_closed() {
+        // 1. Single basic string, literal string, and multiline strings.
+        assert_eq!(
+            parse_cargo_config("include = \"other.toml\"\n")
+                .expect("single basic string")
+                .includes,
+            vec![CargoConfigInclude {
+                path: "other.toml".to_owned(),
+                optional: false,
+            }]
+        );
+        assert_eq!(
+            parse_cargo_config("include = 'sub/other.toml'\n")
+                .expect("single literal string")
+                .includes,
+            vec![CargoConfigInclude {
+                path: "sub/other.toml".to_owned(),
+                optional: false,
+            }]
+        );
+        assert_eq!(
+            parse_cargo_config("include = \"\"\"\nmulti.toml\"\"\"\n")
+                .expect("multiline basic string")
+                .includes,
+            vec![CargoConfigInclude {
+                path: "multi.toml".to_owned(),
+                optional: false,
+            }]
+        );
+        assert_eq!(
+            parse_cargo_config("include = '''\nlit-multi.toml'''\n")
+                .expect("multiline literal string")
+                .includes,
+            vec![CargoConfigInclude {
+                path: "lit-multi.toml".to_owned(),
+                optional: false,
+            }]
+        );
+
+        // 2. Array of strings and inline tables with comments, newlines, and trailing commas.
+        let array_toml = r#"
+# include = "commented-out.toml"
+include = [
+    "a.toml", # trailing comment
+    { path = "b.toml" },
+    { path = 'c.toml', optional = true },
+    { "path" = "d.toml", 'optional' = false, },
+]
+
+[build]
+include = "not-top-level.toml"
+rustflags = ["""
+include = "inside-multiline.toml"
+[[include]]
+path = "inside-multiline-aot.toml"
+"""]
+
+[env]
+include = "env-var-named-include"
+"#;
+        let parsed_array = parse_cargo_config(array_toml).expect("valid array include");
+        assert_eq!(
+            parsed_array.includes,
+            vec![
+                CargoConfigInclude {
+                    path: "a.toml".to_owned(),
+                    optional: false,
+                },
+                CargoConfigInclude {
+                    path: "b.toml".to_owned(),
+                    optional: false,
+                },
+                CargoConfigInclude {
+                    path: "c.toml".to_owned(),
+                    optional: true,
+                },
+                CargoConfigInclude {
+                    path: "d.toml".to_owned(),
+                    optional: false,
+                },
+            ]
+        );
+        assert_eq!(
+            parsed_array.env_keys,
+            BTreeSet::from(["include".to_owned()])
+        );
+
+        // 3. Empty array and single inline table.
+        assert!(parse_cargo_config("include = []\n")
+            .expect("empty include array")
+            .includes
+            .is_empty());
+        assert_eq!(
+            parse_cargo_config("include = { path = \"single.toml\", optional = true }\n")
+                .expect("single inline table")
+                .includes,
+            vec![CargoConfigInclude {
+                path: "single.toml".to_owned(),
+                optional: true,
+            }]
+        );
+
+        // 4. `[[include]]` array-of-tables syntax (including quoted & spaced headers and
+        //    interleaved `[env]` table).
+        let aot_toml = r#"
+[[include]]
+path = "first.toml"
+
+[env]
+FROM_ROOT = "1"
+
+[[ "include" ]]
+path = 'second.toml'
+optional = true
+
+[['include']]
+path = "third.toml"
+optional = false
+"#;
+        let parsed_aot = parse_cargo_config(aot_toml).expect("valid [[include]]");
+        assert_eq!(
+            parsed_aot.includes,
+            vec![
+                CargoConfigInclude {
+                    path: "first.toml".to_owned(),
+                    optional: false,
+                },
+                CargoConfigInclude {
+                    path: "second.toml".to_owned(),
+                    optional: true,
+                },
+                CargoConfigInclude {
+                    path: "third.toml".to_owned(),
+                    optional: false,
+                },
+            ]
+        );
+        assert_eq!(
+            parsed_aot.env_keys,
+            BTreeSet::from(["FROM_ROOT".to_owned()])
+        );
+
+        // 5. All malformed or unrecognized `include` forms MUST fail closed (`None`).
+        for bad in [
+            "include = \"\"\n",
+            "include = [\"\"]\n",
+            "include = \"dir/\"\n",
+            "include = 'dir\\'\n",
+            "include = 123\n",
+            "include = true\n",
+            "include = [123]\n",
+            "include = [[\"nested.toml\"]]\n",
+            "include = {}\n",
+            "include = { optional = true }\n",
+            "include = { path = \"a.toml\", optional = \"true\" }\n",
+            "include = { path = \"a.toml\", optional = truefoo }\n",
+            "include = { path = \"a.toml\", extra = 1 }\n",
+            "include = { path = \"a.toml\", path = \"b.toml\" }\n",
+            "include = { path = \"a.toml\", optional = true, optional = false }\n",
+            "include = { path.sub = \"a.toml\" }\n",
+            "include.foo = \"a.toml\"\n",
+            "[include]\npath = \"a.toml\"\n",
+            "[include.foo]\npath = \"a.toml\"\n",
+            "[[include.foo]]\npath = \"a.toml\"\n",
+            "[[include]]\noptional = true\n",
+            "[[include]]\npath = \"a.toml\"\nextra = 1\n",
+            "[[include]]\npath = \"a.toml\"\npath = \"b.toml\"\n",
+            "[[include]]\npath = \"a.toml\"\noptional = \"yes\"\n",
+            "include = \"a.toml\"\ninclude = \"b.toml\"\n",
+            "include = \"a.toml\"\n[[include]]\npath = \"b.toml\"\n",
+            "include = [\"a.toml\"\n",
+            "include = { path = \"a.toml\"\n",
+        ] {
+            assert!(
+                parse_cargo_config(bad).is_none(),
+                "expected malformed include to fail closed: {bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn cargo_config_include_graph_fails_closed_on_missing_cycles_depth_and_toctou() {
+        let guard =
+            TempDirGuard::create_unique(&env::temp_dir(), "cargo-mires-cfg-include-graph").unwrap();
+        let root = guard.path();
+        let (ctx, toolchain, shared_rlib, raw_output, uplifted) =
+            sample_workspace_fixture(root, false);
         let cargo = CargoSelection::default();
+        let deps_dir = raw_output.parent().unwrap();
+        let dep_info = deps_dir.join("app-aaaa.d");
+        fs::write(
+            &dep_info,
+            format!("{}: crates/app/src/lib.rs\n", dep_info.display()),
+        )
+        .unwrap();
+        let fake_rustc = root.join("fake-rustc");
+        fs::write(&fake_rustc, b"bin").unwrap();
+        let capture_path = root.join("cap.json");
+        let capture = WrapperLeafCapture {
+            rustc_bin: fake_rustc,
+            cwd: root.to_path_buf(),
+            argv: vec![
+                "--crate-name".to_owned(),
+                "app".to_owned(),
+                "--extern".to_owned(),
+                format!("shared={}", shared_rlib.display()),
+                "--out-dir".to_owned(),
+                deps_dir.display().to_string(),
+                "crates/app/src/lib.rs".to_owned(),
+            ],
+            env: BTreeMap::new(),
+            cargo_injected_keys: Vec::new(),
+            raw_output_path: raw_output.clone(),
+            cargo_expected_path: deps_dir.join("app-aaaa.wasm"),
+            dep_info_path: Some(dep_info),
+        };
+        wrapper::write_wrapper_leaf_capture(&capture_path, &capture);
+
         let id = LeafReplayIdentity {
             ctx: &ctx,
             cargo: &cargo,
@@ -5167,16 +6151,370 @@ C:\\Users\\dev\\my\\ proj\\inc.txt:
             verbose: false,
         };
         let (key, plan_path) = compute_plan_key_and_path(&id);
-        fs::create_dir_all(plan_path.parent().unwrap()).unwrap();
-        fs::write(&plan_path, b"corrupt-plan-triggers-miss").unwrap();
+        let cargo_dir = root.join(".cargo");
+        fs::create_dir_all(&cargo_dir).unwrap();
+        let root_cfg = cargo_dir.join("config.toml");
 
-        let outcome = try_replay_at(&id, &key, &plan_path, None, SystemTime::now(), None);
-        assert!(matches!(outcome, LeafReplayOutcome::Miss(_)));
+        // 1. Missing non-optional included file refuses recording (fail closed).
+        fs::write(&root_cfg, "include = \"does-not-exist.toml\"\n").unwrap();
+        assert!(!record_leaf_plan_at(
+            &id,
+            &key,
+            &plan_path,
+            &capture_path,
+            &uplifted,
+            Some(&ctx.dep_files),
+            SystemTime::now(),
+        ));
 
-        // Lock must be immediately re-acquirable (no leaked lock handle).
-        let reacquired =
-            TargetDirLock::acquire(&ctx.target_directory).expect("re-acquire lock after Miss");
-        drop(reacquired);
+        // 2. Direct self-cycle (even when marked optional) refuses recording.
+        fs::write(
+            &root_cfg,
+            "include = [{ path = \"config.toml\", optional = true }]\n",
+        )
+        .unwrap();
+        assert!(!record_leaf_plan_at(
+            &id,
+            &key,
+            &plan_path,
+            &capture_path,
+            &uplifted,
+            Some(&ctx.dep_files),
+            SystemTime::now(),
+        ));
+
+        // 3. Mutual cycle (`config.toml` -> `a.toml` -> `b.toml` -> `a.toml`) refuses recording.
+        fs::write(&root_cfg, "include = \"a.toml\"\n").unwrap();
+        fs::write(cargo_dir.join("a.toml"), "include = \"b.toml\"\n").unwrap();
+        fs::write(cargo_dir.join("b.toml"), "include = \"a.toml\"\n").unwrap();
+        assert!(!record_leaf_plan_at(
+            &id,
+            &key,
+            &plan_path,
+            &capture_path,
+            &uplifted,
+            Some(&ctx.dep_files),
+            SystemTime::now(),
+        ));
+
+        // 4. Diamond include (`config.toml` -> `a.toml` & `b.toml` -> `shared.toml`) succeeds
+        //    even right after saving (pre-build snapshot covers included files inside 2s window!).
+        fs::write(&root_cfg, "include = [\"a.toml\", \"b.toml\"]\n").unwrap();
+        fs::write(cargo_dir.join("a.toml"), "include = \"shared.toml\"\n").unwrap();
+        fs::write(cargo_dir.join("b.toml"), "include = \"shared.toml\"\n").unwrap();
+        fs::write(
+            cargo_dir.join("shared.toml"),
+            "[env]\nDIAMOND_KEY = \"v1\"\n",
+        )
+        .unwrap();
+        assert!(record_leaf_plan_at(
+            &id,
+            &key,
+            &plan_path,
+            &capture_path,
+            &uplifted,
+            Some(&ctx.dep_files),
+            SystemTime::now(),
+        ));
+        let diamond_plan: LeafCompilePlan =
+            serde_json::from_slice(&fs::read(&plan_path).unwrap()).unwrap();
+        assert!(diamond_plan
+            .cargo_injected_outer_env
+            .contains_key("DIAMOND_KEY"));
+        assert!(diamond_plan.has_cargo_config_env);
+
+        // 5. Depth cap: chain of depth == MAX_CARGO_CONFIG_INCLUDE_DEPTH succeeds,
+        //    chain of depth == MAX_CARGO_CONFIG_INCLUDE_DEPTH + 1 fails closed.
+        let chain_dir = cargo_dir.join("chain");
+        fs::create_dir_all(&chain_dir).unwrap();
+        fs::write(&root_cfg, "include = \"chain/l1.toml\"\n").unwrap();
+        for level in 1..MAX_CARGO_CONFIG_INCLUDE_DEPTH {
+            fs::write(
+                chain_dir.join(format!("l{level}.toml")),
+                format!("include = \"l{}.toml\"\n", level + 1),
+            )
+            .unwrap();
+        }
+        fs::write(
+            chain_dir.join(format!("l{MAX_CARGO_CONFIG_INCLUDE_DEPTH}.toml")),
+            "[env]\nDEEP_OK = \"1\"\n",
+        )
+        .unwrap();
+        assert!(record_leaf_plan_at(
+            &id,
+            &key,
+            &plan_path,
+            &capture_path,
+            &uplifted,
+            Some(&ctx.dep_files),
+            SystemTime::now(),
+        ));
+        fs::write(
+            chain_dir.join(format!("l{MAX_CARGO_CONFIG_INCLUDE_DEPTH}.toml")),
+            format!(
+                "include = \"l{}.toml\"\n",
+                MAX_CARGO_CONFIG_INCLUDE_DEPTH + 1
+            ),
+        )
+        .unwrap();
+        fs::write(
+            chain_dir.join(format!("l{}.toml", MAX_CARGO_CONFIG_INCLUDE_DEPTH + 1)),
+            "[env]\nTOO_DEEP = \"1\"\n",
+        )
+        .unwrap();
+        assert!(!record_leaf_plan_at(
+            &id,
+            &key,
+            &plan_path,
+            &capture_path,
+            &uplifted,
+            Some(&ctx.dep_files),
+            SystemTime::now(),
+        ));
+
+        // 6. Include pointing to a directory refuses recording.
+        fs::write(&root_cfg, "include = \"chain\"\n").unwrap();
+        assert!(!record_leaf_plan_at(
+            &id,
+            &key,
+            &plan_path,
+            &capture_path,
+            &uplifted,
+            Some(&ctx.dep_files),
+            SystemTime::now(),
+        ));
+
+        // 7. Mid-build TOCTOU edit to an included file refuses recording and deletes stale plan.
+        fs::write(&root_cfg, "include = \"shared.toml\"\n").unwrap();
+        assert!(record_leaf_plan_at(
+            &id,
+            &key,
+            &plan_path,
+            &capture_path,
+            &uplifted,
+            Some(&ctx.dep_files),
+            SystemTime::now(),
+        ));
+        let pre_snap = PreBuildInputSnapshot::capture_before_cargo(&id, &plan_path);
+        std::thread::sleep(Duration::from_millis(20));
+        fs::write(
+            cargo_dir.join("shared.toml"),
+            "[env]\nDIAMOND_KEY = \"v2\"\n",
+        )
+        .unwrap();
+        assert!(!record_leaf_plan_inner(
+            &id,
+            &key,
+            &plan_path,
+            &capture_path,
+            &uplifted,
+            Some(&ctx.dep_files),
+            RecordTiming {
+                pre_build_now: pre_snap.started_at,
+                post_build_now: SystemTime::now(),
+                pre_snapshot: Some(&pre_snap),
+            },
+            LiveEnvSource::process(),
+        ));
+        assert!(!plan_path.exists());
+
+        // 8. Unreadable included file refuses recording (Unix permissions check).
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+
+            let unreadable = cargo_dir.join("secret-unreadable.toml");
+            fs::write(&unreadable, "[env]\nHIDDEN = \"1\"\n").unwrap();
+            fs::write(&root_cfg, "include = \"secret-unreadable.toml\"\n").unwrap();
+            fs::set_permissions(&unreadable, fs::Permissions::from_mode(0o000)).unwrap();
+            let actually_unreadable = fs::read_to_string(&unreadable).is_err();
+            if actually_unreadable {
+                assert!(!record_leaf_plan_at(
+                    &id,
+                    &key,
+                    &plan_path,
+                    &capture_path,
+                    &uplifted,
+                    Some(&ctx.dep_files),
+                    SystemTime::now(),
+                ));
+            }
+            fs::set_permissions(&unreadable, fs::Permissions::from_mode(0o644)).unwrap();
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cargo_config_include_invalidates_on_nested_env_edit_shadowed_unset_and_optional_create() {
+        let fx = setup_mock_replay_fixture("cargo-mires-cfg-include-e2e");
+        let cargo_dir = fx.root.join(".cargo");
+        let sub_dir = cargo_dir.join("sub");
+        let nested_dir = sub_dir.join("nested");
+        fs::create_dir_all(&nested_dir).unwrap();
+
+        let root_cfg = cargo_dir.join("config.toml");
+        let sub_cfg = sub_dir.join("base.toml");
+        let nested_cfg = nested_dir.join("env.toml");
+        let optional_cfg = fx.root.join("optional-local.toml");
+
+        fs::write(
+            &root_cfg,
+            "include = [\n  \"sub/base.toml\",\n  { path = \"../optional-local.toml\", optional = true },\n]\n",
+        )
+        .unwrap();
+        fs::write(&sub_cfg, "[[include]]\npath = \"nested/env.toml\"\n").unwrap();
+        fs::write(
+            &nested_cfg,
+            "[env]\nINC_API = \"https://v1.example\"\nSHADOWED_INC = \"from_included_default\"\n",
+        )
+        .unwrap();
+
+        let id = LeafReplayIdentity {
+            ctx: &fx.ctx,
+            cargo: &fx.cargo,
+            toolchain: &fx.toolchain,
+            target_dir: &fx.ctx.target_directory,
+            build_fp: "buildfp-1",
+            link_fp: "linkfp-1",
+            react_report: false,
+            verbose: false,
+        };
+        let (key, plan_path) = compute_plan_key_and_path(&id);
+
+        // Build 1: outer shell shadows `SHADOWED_INC`, so Cargo did NOT inject it in capture.
+        // Recording immediately after writing files succeeds because PreBuildInputSnapshot walks
+        // included config files too!
+        let mut live_env = BTreeMap::from([
+            ("APP_MODE".to_owned(), "dev".to_owned()),
+            ("SHADOWED_INC".to_owned(), "from_shell".to_owned()),
+        ]);
+        assert!(record_leaf_plan_with_env(
+            &id,
+            &key,
+            &plan_path,
+            &fx.capture_path,
+            &fx.uplifted,
+            Some(&fx.ctx.dep_files),
+            SystemTime::now(),
+            Some(&live_env),
+        ));
+        let plan: LeafCompilePlan = serde_json::from_slice(&fs::read(&plan_path).unwrap()).unwrap();
+        assert!(plan.has_cargo_config_env);
+        assert!(plan.cargo_injected_outer_env.contains_key("INC_API"));
+        assert!(plan.cargo_injected_outer_env.contains_key("SHADOWED_INC"));
+
+        // Unchanged -> zero-change Hit.
+        let hit = try_replay_at(
+            &id,
+            &key,
+            &plan_path,
+            None,
+            SystemTime::now(),
+            Some(&live_env),
+        );
+        assert!(matches!(hit, LeafReplayOutcome::Hit { .. }));
+
+        // 1. Unsetting shadowed outer-shell env var whose key is defined in a nested included
+        //    `[env]` file MUST invalidate replay (fall back to Cargo)!
+        live_env.remove("SHADOWED_INC");
+        let miss_unset = try_replay_at(
+            &id,
+            &key,
+            &plan_path,
+            None,
+            SystemTime::now(),
+            Some(&live_env),
+        );
+        assert!(
+            matches!(miss_unset, LeafReplayOutcome::Miss(_)),
+            "unsetting shadowed env key from included config must invalidate replay, got {miss_unset:?}"
+        );
+        live_env.insert("SHADOWED_INC".to_owned(), "from_shell".to_owned());
+
+        // 2. Changing an `[env]` value in the deeply nested included file invalidates replay!
+        fs::write(
+            &nested_cfg,
+            "[env]\nINC_API = \"https://v2.example\"\nSHADOWED_INC = \"from_included_default\"\n",
+        )
+        .unwrap();
+        let miss_edit = try_replay_at(
+            &id,
+            &key,
+            &plan_path,
+            None,
+            SystemTime::now(),
+            Some(&live_env),
+        );
+        assert!(
+            matches!(miss_edit, LeafReplayOutcome::Miss(_)),
+            "editing included config file must invalidate replay, got {miss_edit:?}"
+        );
+
+        // 3. Re-record with `optional-local.toml` still missing, then create it -> invalidates!
+        assert!(record_leaf_plan_with_env(
+            &id,
+            &key,
+            &plan_path,
+            &fx.capture_path,
+            &fx.uplifted,
+            Some(&fx.ctx.dep_files),
+            SystemTime::now(),
+            Some(&live_env),
+        ));
+        assert!(matches!(
+            try_replay_at(
+                &id,
+                &key,
+                &plan_path,
+                None,
+                SystemTime::now(),
+                Some(&live_env),
+            ),
+            LeafReplayOutcome::Hit { .. }
+        ));
+        fs::write(&optional_cfg, "[env]\nOPT_LOCAL = \"created\"\n").unwrap();
+        let miss_opt_created = try_replay_at(
+            &id,
+            &key,
+            &plan_path,
+            None,
+            SystemTime::now(),
+            Some(&live_env),
+        );
+        assert!(
+            matches!(miss_opt_created, LeafReplayOutcome::Miss(_)),
+            "creating a previously missing optional = true included file must invalidate replay, got {miss_opt_created:?}"
+        );
+
+        // 4. Re-record now that `optional-local.toml` exists -> tracks `OPT_LOCAL` and
+        //    invalidates if deleted later!
+        assert!(record_leaf_plan_with_env(
+            &id,
+            &key,
+            &plan_path,
+            &fx.capture_path,
+            &fx.uplifted,
+            Some(&fx.ctx.dep_files),
+            SystemTime::now(),
+            Some(&live_env),
+        ));
+        let plan_with_opt: LeafCompilePlan =
+            serde_json::from_slice(&fs::read(&plan_path).unwrap()).unwrap();
+        assert!(plan_with_opt
+            .cargo_injected_outer_env
+            .contains_key("OPT_LOCAL"));
+        fs::remove_file(&optional_cfg).unwrap();
+        assert!(matches!(
+            try_replay_at(
+                &id,
+                &key,
+                &plan_path,
+                None,
+                SystemTime::now(),
+                Some(&live_env),
+            ),
+            LeafReplayOutcome::Miss(_)
+        ));
     }
 
     #[test]

@@ -79,8 +79,13 @@ impl EmittedItem {
         item: LinkItem,
         cgu_map: &super::super::partition::CguPartitionMap,
         lex_facts: Option<crate::link::partition::cache::ItemLexFacts>,
+        cached_root_item_id: Option<crate::jir::ItemId>,
     ) -> (Self, crate::item::LinkJir) {
-        let root_item_id = item.jir.summary().and_then(|summary| summary.key.item);
+        let root_item_id = item
+            .jir
+            .summary()
+            .and_then(|summary| summary.key.item)
+            .or(cached_root_item_id);
         let fn_abi_params = item
             .jir
             .summary()
@@ -116,7 +121,7 @@ impl EmittedItem {
         item: LinkItem,
         cgu_map: &super::super::partition::CguPartitionMap,
     ) -> Self {
-        Self::from_link_item_splitting_jir_with_facts(item, cgu_map, None).0
+        Self::from_link_item_splitting_jir_with_facts(item, cgu_map, None, None).0
     }
 
     #[cfg_attr(
@@ -130,15 +135,20 @@ impl EmittedItem {
         item: &LinkItem,
         cgu_map: &super::super::partition::CguPartitionMap,
     ) -> Self {
-        Self::from_link_item_ref_with_facts(item, cgu_map, None)
+        Self::from_link_item_ref_with_facts(item, cgu_map, None, None)
     }
 
     pub(crate) fn from_link_item_ref_with_facts(
         item: &LinkItem,
         cgu_map: &super::super::partition::CguPartitionMap,
         lex_facts: Option<crate::link::partition::cache::ItemLexFacts>,
+        cached_root_item_id: Option<crate::jir::ItemId>,
     ) -> Self {
-        let root_item_id = item.jir.summary().and_then(|summary| summary.key.item);
+        let root_item_id = item
+            .jir
+            .summary()
+            .and_then(|summary| summary.key.item)
+            .or(cached_root_item_id);
         let fn_abi_params = item
             .jir
             .summary()

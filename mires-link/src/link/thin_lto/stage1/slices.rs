@@ -63,6 +63,7 @@ pub(super) struct ImportCandidateIdx {
     pub(super) callee_idx: u32,
     pub(super) in_loop: bool,
     pub(super) inline_always: bool,
+    pub(super) same_crate: bool,
     pub(super) est_bytes: u64,
     /// `owner_idx + 1` when reached via a globally unique sole-caller chain from a single item in
     /// `part_items`; `NO_SOLE_CALLER` (`0`) otherwise.
@@ -107,6 +108,10 @@ pub(super) fn collect_partition_pre_slice<'a>(
     part_items: &[u32],
 ) -> PartitionPreSlice<'a> {
     let thresholds = ImportThresholds::for_profile(ctx.opts.profile());
+    let max_imports = thresholds.effective_max_imports(part_items.len());
+    let part_crate_name = part_items
+        .first()
+        .map_or("", |&idx| ctx.entries[idx as usize].1.crate_name.as_str());
     let mut ext_reach: Vec<u32> = Vec::new();
     let mut ext_non_reach: Vec<&'a JsName> = Vec::new();
     let mut hop0_candidates: Vec<ImportCandidateIdx> = Vec::new();
@@ -123,6 +128,7 @@ pub(super) fn collect_partition_pre_slice<'a>(
                         consider_drop_glue_ref_import(
                             ctx,
                             thresholds,
+                            part_crate_name,
                             dep_idx,
                             &mut hop0_candidates,
                         );
@@ -161,6 +167,7 @@ pub(super) fn collect_partition_pre_slice<'a>(
                     consider_import_edge(
                         ctx,
                         thresholds,
+                        part_crate_name,
                         ImportEdgeQuery {
                             callee_idx,
                             in_loop: edge.in_loop,
@@ -184,16 +191,13 @@ pub(super) fn collect_partition_pre_slice<'a>(
     }
 
     let mut accepted: BTreeMap<u32, ImportCandidateIdx> = BTreeMap::new();
-    let mut frontier: Vec<ImportCandidateIdx> =
-        cap_hop_candidates(hop0_candidates, thresholds.max_imports_per_partition);
+    let mut frontier: Vec<ImportCandidateIdx> = cap_hop_candidates(hop0_candidates, max_imports);
     for &cand in &frontier {
         accepted.insert(cand.callee_idx, cand);
     }
 
     for _hop in 1..MAX_IMPORT_HOPS {
-        let remaining = thresholds
-            .max_imports_per_partition
-            .saturating_sub(accepted.len());
+        let remaining = max_imports.saturating_sub(accepted.len());
         if frontier.is_empty() || remaining == 0 {
             break;
         }
@@ -223,6 +227,7 @@ pub(super) fn collect_partition_pre_slice<'a>(
                 consider_import_edge(
                     ctx,
                     thresholds,
+                    part_crate_name,
                     ImportEdgeQuery {
                         callee_idx,
                         in_loop: parent.in_loop || edge.in_loop,
@@ -242,6 +247,7 @@ pub(super) fn collect_partition_pre_slice<'a>(
                     consider_drop_glue_ref_import(
                         ctx,
                         thresholds,
+                        part_crate_name,
                         callee_idx,
                         &mut next_candidates,
                     );
@@ -270,9 +276,7 @@ pub(super) fn collect_partition_pre_slice<'a>(
     // Under `ReleaseSpeed`, import small CHA/PIC target methods and concrete drop glues across
     // partitions so Stage 2 can inline them directly into SSA PIC arms.
     if has_virtual_calls && ssa_pic {
-        let remaining = thresholds
-            .max_imports_per_partition
-            .saturating_sub(accepted.len());
+        let remaining = max_imports.saturating_sub(accepted.len());
         if remaining > 0 {
             let mut pic_candidates: Vec<ImportCandidateIdx> = Vec::new();
             for target in ctx.globals.cha_targets.values() {
@@ -301,6 +305,7 @@ pub(super) fn collect_partition_pre_slice<'a>(
                                 consider_import_edge(
                                     ctx,
                                     thresholds,
+                                    part_crate_name,
                                     ImportEdgeQuery {
                                         callee_idx: m_idx,
                                         in_loop: false,
@@ -320,6 +325,7 @@ pub(super) fn collect_partition_pre_slice<'a>(
                                 consider_import_edge(
                                     ctx,
                                     thresholds,
+                                    part_crate_name,
                                     ImportEdgeQuery {
                                         callee_idx: dg_idx,
                                         in_loop: false,
@@ -565,6 +571,7 @@ pub(super) fn finish_partition_slice(
 pub(super) fn consider_drop_glue_ref_import(
     ctx: &SliceBuildCtx<'_>,
     thresholds: ImportThresholds,
+    part_crate_name: &str,
     callee_idx: u32,
     candidates: &mut Vec<ImportCandidateIdx>,
 ) {
@@ -572,6 +579,7 @@ pub(super) fn consider_drop_glue_ref_import(
         consider_import_edge(
             ctx,
             thresholds,
+            part_crate_name,
             ImportEdgeQuery {
                 callee_idx,
                 in_loop: false,
@@ -586,6 +594,7 @@ pub(super) fn consider_drop_glue_ref_import(
 pub(super) fn consider_import_edge(
     ctx: &SliceBuildCtx<'_>,
     thresholds: ImportThresholds,
+    part_crate_name: &str,
     query: ImportEdgeQuery,
     candidates: &mut Vec<ImportCandidateIdx>,
 ) {
@@ -648,6 +657,7 @@ pub(super) fn consider_import_edge(
         callee_idx: query.callee_idx,
         in_loop: query.in_loop,
         inline_always,
+        same_crate: !part_crate_name.is_empty() && callee_item.crate_name == part_crate_name,
         est_bytes,
         sole_root: query.sole_root,
     });
@@ -667,6 +677,7 @@ pub(super) fn cap_hop_candidates(
         if write > 0 && candidates[write - 1].callee_idx == cand.callee_idx {
             candidates[write - 1].in_loop |= cand.in_loop;
             candidates[write - 1].inline_always |= cand.inline_always;
+            candidates[write - 1].same_crate |= cand.same_crate;
             if candidates[write - 1].sole_root == NO_SOLE_CALLER {
                 candidates[write - 1].sole_root = cand.sole_root;
             }
@@ -685,6 +696,7 @@ pub(super) fn cap_hop_candidates(
             .cmp(&a.in_loop)
             .then_with(|| b.inline_always.cmp(&a.inline_always))
             .then_with(|| (b.sole_root != NO_SOLE_CALLER).cmp(&(a.sole_root != NO_SOLE_CALLER)))
+            .then_with(|| b.same_crate.cmp(&a.same_crate))
             .then_with(|| a.est_bytes.cmp(&b.est_bytes))
             .then_with(|| a.callee_idx.cmp(&b.callee_idx))
     });

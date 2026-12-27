@@ -1096,6 +1096,7 @@ struct LoweredProgram<'a> {
     lane_run: compile::LaneRun,
     box_sym_prescan: BoxSymPrescan,
     lex_facts: BTreeMap<JsName, partition::cache::ItemLexFacts>,
+    root_item_ids: BTreeMap<JsName, crate::jir::ItemId>,
     pruned_dropped_items: usize,
     pruned_dropped_bytes: usize,
 }
@@ -1506,6 +1507,7 @@ impl<'a> DecodedCore<'a> {
             lane_run,
             mut box_sym_prescan,
             mut lex_facts,
+            root_item_ids,
         } = output;
         // On warm-cache ThinLTO hits, root/test_main entry points (e.g. `fn main()`) may still be
         // `LinkJir::Encoded` because only `is_exported()` items were eagerly decoded. Decode those
@@ -1605,6 +1607,7 @@ impl<'a> DecodedCore<'a> {
             lane_run,
             box_sym_prescan,
             lex_facts,
+            root_item_ids,
             pruned_dropped_items,
             pruned_dropped_bytes,
         }
@@ -2004,8 +2007,12 @@ impl<'a> LoweredProgram<'a> {
                     &chunks,
                     label,
                 );
-                let table =
-                    convert_table_to_emitted(self.table, &self.cgu_map, &mut self.lex_facts);
+                let table = convert_table_to_emitted(
+                    self.table,
+                    &self.cgu_map,
+                    &mut self.lex_facts,
+                    &mut self.root_item_ids,
+                );
                 FinalizedProgram {
                     table,
                     opts,
@@ -2030,8 +2037,12 @@ impl<'a> LoweredProgram<'a> {
                 if let Some(out_path) = output
                     .filter(|_| opts.use_dev_modules() && opts.optimization_report().is_none())
                 {
-                    let table =
-                        convert_table_to_emitted(self.table, &self.cgu_map, &mut self.lex_facts);
+                    let table = convert_table_to_emitted(
+                        self.table,
+                        &self.cgu_map,
+                        &mut self.lex_facts,
+                        &mut self.root_item_ids,
+                    );
                     return FinalizedProgram {
                         table,
                         opts,
@@ -2057,12 +2068,21 @@ impl<'a> LoweredProgram<'a> {
                     )
                 });
                 let (table, report_table) = if opts.optimization_report().is_some() {
-                    let emitted =
-                        convert_table_ref_to_emitted(&self.table, &self.cgu_map, &self.lex_facts);
+                    let emitted = convert_table_ref_to_emitted(
+                        &self.table,
+                        &self.cgu_map,
+                        &self.lex_facts,
+                        &self.root_item_ids,
+                    );
                     (emitted, Some(self.table))
                 } else {
                     (
-                        convert_table_to_emitted(self.table, &self.cgu_map, &mut self.lex_facts),
+                        convert_table_to_emitted(
+                            self.table,
+                            &self.cgu_map,
+                            &mut self.lex_facts,
+                            &mut self.root_item_ids,
+                        ),
                         None,
                     )
                 };
@@ -2395,6 +2415,7 @@ fn convert_table_to_emitted(
     table: BTreeMap<JsName, LinkItem>,
     cgu_map: &partition::CguPartitionMap,
     lex_facts: &mut BTreeMap<JsName, partition::cache::ItemLexFacts>,
+    root_item_ids: &mut BTreeMap<JsName, crate::jir::ItemId>,
 ) -> BTreeMap<JsName, EmittedItem> {
     let _prof = crate::profile::scope("link.to_emitted");
     let use_par = crate::par::num_threads() > 1 && table.len() > 256;
@@ -2406,8 +2427,13 @@ fn convert_table_to_emitted(
     };
     for (name, item) in table {
         let facts = lex_facts.remove(&name);
-        let (emitted_item, jir) =
-            EmittedItem::from_link_item_splitting_jir_with_facts(item, cgu_map, facts);
+        let cached_root_id = root_item_ids.remove(&name);
+        let (emitted_item, jir) = EmittedItem::from_link_item_splitting_jir_with_facts(
+            item,
+            cgu_map,
+            facts,
+            cached_root_id,
+        );
         emitted.insert(name, emitted_item);
         if use_par && !matches!(jir, crate::item::LinkJir::Synthesized) {
             jirs.push(Some(jir));
@@ -2425,6 +2451,7 @@ fn convert_table_ref_to_emitted(
     table: &BTreeMap<JsName, LinkItem>,
     cgu_map: &partition::CguPartitionMap,
     lex_facts: &BTreeMap<JsName, partition::cache::ItemLexFacts>,
+    root_item_ids: &BTreeMap<JsName, crate::jir::ItemId>,
 ) -> BTreeMap<JsName, EmittedItem> {
     table
         .iter()
@@ -2435,6 +2462,7 @@ fn convert_table_ref_to_emitted(
                     item,
                     cgu_map,
                     lex_facts.get(name).cloned(),
+                    root_item_ids.get(name).copied(),
                 ),
             )
         })
@@ -4964,6 +4992,7 @@ assert.strictEqual(get_drops(), 2);
             &table,
             &partition::CguPartitionMap::default(),
             &BTreeMap::new(),
+            &BTreeMap::new(),
         );
         let (_, deployment) = write_chunks(WriteChunksInput {
             dcx: &dcx,
@@ -5072,6 +5101,7 @@ assert.strictEqual(get_drops(), 2);
         let emitted_multi = convert_table_ref_to_emitted(
             &multi_table,
             &partition::CguPartitionMap::default(),
+            &BTreeMap::new(),
             &BTreeMap::new(),
         );
         let (_, mjs_deployment) = write_chunks(WriteChunksInput {

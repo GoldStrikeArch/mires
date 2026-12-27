@@ -127,6 +127,7 @@ pub(super) struct Stage2Executed<'a> {
     all_bigints: BTreeSet<String>,
     outcomes: BTreeMap<JsName, BaselineItemOutcome>,
     lex_facts: BTreeMap<JsName, ItemLexFacts>,
+    root_item_ids: BTreeMap<JsName, crate::jir::ItemId>,
     added_items: bool,
     had_misses: bool,
 }
@@ -1336,6 +1337,7 @@ impl<'a> Stage1Planned<'a> {
                 all_bigints: spliced.all_bigints,
                 outcomes: spliced.outcomes,
                 lex_facts: spliced.lex_facts,
+                root_item_ids: spliced.root_item_ids,
                 added_items: spliced.added_items,
                 had_misses: false,
             };
@@ -1412,6 +1414,7 @@ impl<'a> Stage1Planned<'a> {
             all_bigints: spliced.all_bigints,
             outcomes: spliced.outcomes,
             lex_facts: spliced.lex_facts,
+            root_item_ids: spliced.root_item_ids,
             added_items: spliced.added_items,
             had_misses: true,
         }
@@ -1521,6 +1524,7 @@ fn persist_clean_miss_partitions(
                     refs: synth_item.refs.iter().cloned().collect(),
                     map: synth_item.map.clone(),
                     debug_path: synth_item.debug_path.clone(),
+                    root_item_id: synth_item.jir.summary().and_then(|s| s.key.item),
                     lex_facts,
                 },
             );
@@ -1588,6 +1592,7 @@ impl Stage2Executed<'_> {
         BaselineRunResult {
             outcomes: self.outcomes,
             lex_facts: self.lex_facts,
+            root_item_ids: self.root_item_ids,
             added_items: self.added_items,
             fat_str: self.plan.fat_str,
         }

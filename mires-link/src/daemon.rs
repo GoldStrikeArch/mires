@@ -1813,6 +1813,19 @@ pub(crate) struct CachedPhaseOSnapshot {
     pub(crate) summary: Option<ItemSummary>,
 }
 
+/// Cached dynamic sole-referrer and inner-round liveness snapshot for an inline round
+/// `(outer_round, inner_round)` with `inner_round >= 1`.
+///
+/// Captures the exact partition-wide `local_referrers`, `imported_sole`, and `next_candidates`
+/// liveness so dirty-closure Phase O fails closed whenever `work_set` changes a `keep_set`
+/// item's dynamic sole-caller credit or inner-round liveness eligibility.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub(crate) struct CachedInnerRoundSole {
+    pub(crate) local_referrers: BTreeMap<JsName, Option<JsName>>,
+    pub(crate) imported_sole: BTreeMap<JsName, JsName>,
+    pub(crate) candidate_liveness: BTreeMap<JsName, bool>,
+}
+
 /// Cached post-Phase-O partition snapshot plus exact dirty-closure incremental Phase-O metadata.
 #[derive(Debug)]
 pub(crate) struct CachedPartitionPhaseO {
@@ -1841,6 +1854,12 @@ pub(crate) struct CachedPartitionPhaseO {
     pub(crate) local_only_callees: BTreeSet<JsName>,
     pub(crate) imported_sole_callers: BTreeMap<JsName, JsName>,
     pub(crate) item_local_referrers: BTreeMap<JsName, Option<JsName>>,
+    /// Exact partition-wide `local_referrers` entering outer round 1 inner round 0 (`Some` iff
+    /// outer round 1 ran in this cached run).
+    pub(crate) r1_local_referrers: Option<BTreeMap<JsName, Option<JsName>>>,
+    /// Dynamic sole-referrer and candidate-liveness snapshots for `(outer_round, inner_round)`
+    /// with `inner_round ∈ 1..3` (indexed as `[outer_round][inner_round - 1]`).
+    pub(crate) inner_round_sole: [[Option<CachedInnerRoundSole>; 2]; 2],
     pub(crate) item_pre_inline_bytes: BTreeMap<JsName, u64>,
     /// Post-outer0-inner0 byte sizes (stored ONLY where `post != pre`).
     pub(crate) item_post_inline_bytes: BTreeMap<JsName, u64>,
@@ -1937,6 +1956,15 @@ fn estimate_phase_o_bytes(entry: &CachedPartitionPhaseO) -> usize {
             .saturating_add(trace.item_growth_delta.len().saturating_mul(48))
             .saturating_add(trace.fixup_callers.len().saturating_mul(32))
             .saturating_add(trace.fixup_shrunk_callees.len().saturating_mul(32));
+    }
+    if let Some(r1_refs) = &entry.r1_local_referrers {
+        total = total.saturating_add(r1_refs.len().saturating_mul(64));
+    }
+    for sole in entry.inner_round_sole.iter().flatten().flatten() {
+        total = total
+            .saturating_add(sole.local_referrers.len().saturating_mul(64))
+            .saturating_add(sole.imported_sole.len().saturating_mul(64))
+            .saturating_add(sole.candidate_liveness.len().saturating_mul(40));
     }
     total = total
         .saturating_add(entry.item_fn_keys.len().saturating_mul(64))
@@ -4638,6 +4666,7 @@ mod tests {
                 refs: Vec::new(),
                 map: ItemMap::default(),
                 debug_path: "const".to_owned(),
+                root_item_id: None,
                 lex_facts: crate::link::partition::cache::ItemLexFacts::default(),
             }],
             declined_any: false,
@@ -5849,6 +5878,8 @@ mod tests {
                 local_only_callees: BTreeSet::new(),
                 imported_sole_callers: BTreeMap::new(),
                 item_local_referrers: BTreeMap::new(),
+                r1_local_referrers: None,
+                inner_round_sole: std::array::from_fn(|_| [None, None]),
                 item_pre_inline_bytes: BTreeMap::new(),
                 item_post_inline_bytes: BTreeMap::new(),
                 item_r1_pre_inline_bytes: BTreeMap::new(),

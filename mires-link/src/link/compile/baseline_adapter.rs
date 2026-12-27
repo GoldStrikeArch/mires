@@ -59,6 +59,7 @@ pub(super) fn run_partitioned_baseline_with_cgu(
 ) -> (
     LaneRun,
     BTreeMap<JsName, crate::link::partition::cache::ItemLexFacts>,
+    BTreeMap<JsName, crate::jir::ItemId>,
 ) {
     let _lane_scope = crate::profile::scope("lane.total");
     let runner = DriverBaselineRunner;
@@ -135,6 +136,7 @@ pub(super) fn run_partitioned_baseline_with_cgu(
             react_report: None,
         },
         res.lex_facts,
+        res.root_item_ids,
     )
 }
 

@@ -46,6 +46,7 @@ pub(crate) struct PreparedCachedSynth {
     pub(crate) refs: BTreeSet<JsName>,
     pub(crate) map: ItemMap,
     pub(crate) debug_path: String,
+    pub(crate) root_item_id: Option<crate::jir::ItemId>,
     pub(crate) lex_facts: ItemLexFacts,
 }
 
@@ -61,6 +62,7 @@ pub(crate) struct PreparedCachedPartition {
 pub(crate) struct HitSpliceState<O> {
     pub(crate) outcomes: BTreeMap<JsName, O>,
     pub(crate) lex_facts: BTreeMap<JsName, ItemLexFacts>,
+    pub(crate) root_item_ids: BTreeMap<JsName, crate::jir::ItemId>,
     pub(crate) all_bigints: BTreeSet<String>,
     pub(crate) hit_synth_names: BTreeSet<JsName>,
     pub(crate) hit_hoist_synth_names: BTreeSet<JsName>,
@@ -149,6 +151,7 @@ pub(crate) fn accept_cached_partition(
             refs: synth.refs.into_iter().collect(),
             map: synth.map,
             debug_path: synth.debug_path,
+            root_item_id: synth.root_item_id,
             lex_facts: synth.lex_facts,
         })
         .collect();
@@ -211,6 +214,7 @@ pub(crate) fn splice_hit_partitions<L: PartitionLane>(
     let mut state = HitSpliceState {
         outcomes: BTreeMap::new(),
         lex_facts: BTreeMap::new(),
+        root_item_ids: BTreeMap::new(),
         all_bigints: BTreeSet::new(),
         hit_synth_names: BTreeSet::new(),
         hit_hoist_synth_names: BTreeSet::new(),
@@ -352,6 +356,9 @@ pub(crate) fn splice_hit_partitions<L: PartitionLane>(
                     }
                 }
                 state.lex_facts.insert(synth.name.clone(), synth.lex_facts);
+                if let Some(root_item_id) = synth.root_item_id {
+                    state.root_item_ids.insert(synth.name.clone(), root_item_id);
+                }
                 table.insert(
                     synth.name.clone(),
                     LinkItem {

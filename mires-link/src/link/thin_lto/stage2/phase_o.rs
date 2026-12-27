@@ -24,8 +24,8 @@ use mires_object::object::{ItemKind, SectionId};
 use crate::analysis::callgraph;
 use crate::analysis::heap::TrackedSet;
 use crate::daemon::{
-    CachedPartitionPhaseO, CachedPhaseOSnapshot, PhaseOBoundary, PhaseODirtyFlags, PhaseOKey,
-    PhaseOMemCache,
+    CachedInnerRoundSole, CachedPartitionPhaseO, CachedPhaseOSnapshot, PhaseOBoundary,
+    PhaseODirtyFlags, PhaseOKey, PhaseOMemCache,
 };
 use crate::fast_hash::{LookupMap, LookupSet};
 use crate::item::{ItemMap, JsName, LinkItem, LinkJir, Linkage};
@@ -166,6 +166,7 @@ struct IncrementalInlineCtx<'a> {
     cur_pre_bytes: &'a BTreeMap<JsName, u64>,
     cur_pre_refs: &'a BTreeMap<JsName, Arc<BTreeSet<JsName>>>,
     saturated_vec_drop_witnesses: &'a BTreeSet<JsName>,
+    saturated_work_vec_glues: &'a BTreeSet<JsName>,
     same_partition_scope: bool,
     /// Exact full-partition byte counts and derived program budgets computed inside
     /// `run_partition_inline` for outer rounds `0` and `1` (matching full-partition execution
@@ -204,6 +205,8 @@ struct InlineCapture {
     pre_refs: BTreeMap<JsName, Arc<BTreeSet<JsName>>>,
     post_refs: BTreeMap<JsName, Arc<BTreeSet<JsName>>>,
     local_referrers: BTreeMap<JsName, Option<JsName>>,
+    r1_local_referrers: Option<BTreeMap<JsName, Option<JsName>>>,
+    inner_round_sole: [[Option<CachedInnerRoundSole>; 2]; 2],
     devirt_callees: BTreeMap<JsName, Arc<BTreeSet<JsName>>>,
     pre_devirt_items: BTreeSet<JsName>,
     r0_post_devirt_items: BTreeSet<JsName>,
@@ -235,6 +238,8 @@ impl Default for InlineCapture {
             pre_refs: BTreeMap::new(),
             post_refs: BTreeMap::new(),
             local_referrers: BTreeMap::new(),
+            r1_local_referrers: None,
+            inner_round_sole: std::array::from_fn(|_| [None, None]),
             devirt_callees: BTreeMap::new(),
             pre_devirt_items: BTreeSet::new(),
             r0_post_devirt_items: BTreeSet::new(),
@@ -2038,6 +2043,7 @@ impl PartitionPhaseOState {
                 // self-verify exact `PreR{0,1}P7` parity (failing closed on any discrepancy or
                 // shared `Vec<NeedsDrop, Global>` interference under `ReleaseSpeed`).
                 let mut mutated_dropped_glues: BTreeSet<JsName> = BTreeSet::new();
+                let mut dynamic_p6c_witnesses: BTreeSet<JsName> = BTreeSet::new();
                 if let Some(ctx) = inc_ctx.as_deref_mut() {
                     let mut work_drop_closure: BTreeSet<JsName> = BTreeSet::new();
                     let mut drop_queue: VecDeque<JsName> =
@@ -2115,7 +2121,7 @@ impl PartitionPhaseOState {
                             mutated_dropped_glues.insert(g.clone());
                         }
                     }
-                    if !mutated_dropped_glues.is_empty() && mode.speed_profile {
+                    if mode.speed_profile {
                         let closure_vec_glues: BTreeSet<&JsName> = work_drop_closure
                             .iter()
                             .filter(|g| {
@@ -2125,17 +2131,123 @@ impl PartitionPhaseOState {
                             })
                             .collect();
                         if !closure_vec_glues.is_empty() {
-                            let has_keep_vec_conflict = ctx.keep_set.iter().any(|k| {
-                                !mutated_dropped_glues.contains(k)
-                                    && (ctx.prev.item_vec_drop_callees.get(k).is_some_and(|vds| {
-                                        vds.iter().any(|v| closure_vec_glues.contains(v))
-                                    }) || table.get(k).is_some_and(|it| {
-                                        it.refs.iter().any(|r| closure_vec_glues.contains(r))
-                                    }))
-                            });
-                            if has_keep_vec_conflict {
-                                ctx.bail("ro_drop_glue_r0_p6");
-                                return;
+                            if !mutated_dropped_glues.is_empty() {
+                                let has_keep_vec_conflict = ctx.keep_set.iter().any(|k| {
+                                    !mutated_dropped_glues.contains(k)
+                                        && (ctx.prev.item_vec_drop_callees.get(k).is_some_and(
+                                            |vds| vds.iter().any(|v| closure_vec_glues.contains(v)),
+                                        ) || table.get(k).is_some_and(|it| {
+                                            it.refs.iter().any(|r| closure_vec_glues.contains(r))
+                                        }))
+                                });
+                                if has_keep_vec_conflict {
+                                    ctx.bail("ro_drop_glue_r0_p6");
+                                    return;
+                                }
+                            }
+                            // Inlining inside `work_set` can expose a `Vec<NeedsDrop, Global>` drop
+                            // glue that was not in pre-O `cur_vec_drop_callees` (and therefore not
+                            // covered by `ctx.saturated_vec_drop_witnesses`). Ensure `drop_inline`
+                            // cannot misclassify it as a sole-caller drop when `keep_set` also
+                            // references it: attach a clean saturated witness (`>= 3` guaranteed
+                            // live `keep_set` callers) or fail closed.
+                            let mut vec_glue_cache: LookupMap<&JsName, bool> = LookupMap::default();
+                            for &g in &closure_vec_glues {
+                                if ctx.saturated_work_vec_glues.contains(g) {
+                                    continue;
+                                }
+                                let keep_references_g = ctx.keep_set.iter().any(|k| {
+                                    !mutated_dropped_glues.contains(k)
+                                        && (ctx
+                                            .prev
+                                            .item_vec_drop_callees
+                                            .get(k)
+                                            .is_some_and(|vds| vds.contains(g))
+                                            || ctx
+                                                .prev
+                                                .item_live_vec_drops
+                                                .get(k)
+                                                .is_some_and(|vds| vds.contains(g))
+                                            || ctx
+                                                .prev
+                                                .item_post_inline_refs
+                                                .get(k)
+                                                .is_some_and(|refs| refs.contains(g))
+                                            || table.get(k).is_some_and(|it| it.refs.contains(g)))
+                                });
+                                if !keep_references_g {
+                                    continue;
+                                }
+                                let live_keep_callers = ctx
+                                    .keep_set
+                                    .iter()
+                                    .filter(|k| {
+                                        ctx.prev
+                                            .item_live_vec_drops
+                                            .get(*k)
+                                            .is_some_and(|vds| vds.contains(g))
+                                    })
+                                    .count();
+                                let found_witness = if live_keep_callers >= 3 {
+                                    ctx.prev.item_live_vec_drops.iter().find_map(
+                                        |(cand, live_drops)| {
+                                            if !ctx.keep_set.contains(cand)
+                                                || ctx.read_only_callees.contains(cand)
+                                                || self.funcs.contains_key(cand)
+                                                || !live_drops.contains(g)
+                                            {
+                                                return None;
+                                            }
+                                            let item = table.get(cand)?;
+                                            if is_replaced_drop_body_item(item)
+                                                || !item.refs.contains(g)
+                                                || item
+                                                    .refs
+                                                    .iter()
+                                                    .any(|r| self.own_fn_set.contains(r))
+                                            {
+                                                return None;
+                                            }
+                                            let safe_refs = item.refs.iter().all(|r| {
+                                                if r == g
+                                                    || ctx.saturated_work_vec_glues.contains(r)
+                                                    || !r
+                                                        .as_str()
+                                                        .starts_with("core$ptr$drop_glue$")
+                                                {
+                                                    return true;
+                                                }
+                                                let is_vec =
+                                                    if let Some(&cached) = vec_glue_cache.get(r) {
+                                                        cached
+                                                    } else {
+                                                        let val = drop_glue_pointee_ty(
+                                                            r,
+                                                            table,
+                                                            cfg.built_funcs,
+                                                        )
+                                                        .is_some_and(|(ins, pt)| {
+                                                            is_dropping_elem_global_vec_ty(
+                                                                &ins.types, pt,
+                                                            )
+                                                        });
+                                                        vec_glue_cache.insert(r, val);
+                                                        val
+                                                    };
+                                                !is_vec
+                                            });
+                                            safe_refs.then(|| cand.clone())
+                                        },
+                                    )
+                                } else {
+                                    None
+                                };
+                                if let Some(wit) = found_witness {
+                                    dynamic_p6c_witnesses.insert(wit);
+                                } else {
+                                    ctx.bail("ro_drop_glue_r0_p6");
+                                    return;
+                                }
                             }
                         }
                     }
@@ -2145,17 +2257,20 @@ impl PartitionPhaseOState {
                     .as_deref()
                     .map(|ctx| ctx.saturated_vec_drop_witnesses)
                     .filter(|w| !w.is_empty());
-                let p6c_targets: Cow<'_, BTreeSet<JsName>> =
-                    if mutated_dropped_glues.is_empty() && extra_witnesses.is_none() {
-                        Cow::Borrowed(&self.own_fn_set)
-                    } else {
-                        let mut targets = self.own_fn_set.clone();
-                        targets.extend(mutated_dropped_glues.iter().cloned());
-                        if let Some(witnesses) = extra_witnesses {
-                            targets.extend(witnesses.iter().cloned());
-                        }
-                        Cow::Owned(targets)
-                    };
+                let p6c_targets: Cow<'_, BTreeSet<JsName>> = if mutated_dropped_glues.is_empty()
+                    && extra_witnesses.is_none()
+                    && dynamic_p6c_witnesses.is_empty()
+                {
+                    Cow::Borrowed(&self.own_fn_set)
+                } else {
+                    let mut targets = self.own_fn_set.clone();
+                    targets.extend(mutated_dropped_glues.iter().cloned());
+                    if let Some(witnesses) = extra_witnesses {
+                        targets.extend(witnesses.iter().cloned());
+                    }
+                    targets.extend(dynamic_p6c_witnesses);
+                    Cow::Owned(targets)
+                };
                 let p6c_cands = capture.as_ref().map(|_| {
                     snapshot_matching_own_items(self, |_, vf| func_has_drop_op(vf.as_func()))
                 });
@@ -3324,8 +3439,20 @@ fn scan_pre_o_func_edges(
                     ..
                 } => {
                     if let Some(sym) = interns.str(*link_name) {
-                        callees.insert(JsName::new(sym.to_owned()));
+                        let name = JsName::new(sym.to_owned());
+                        if sym.starts_with("core$ptr$drop_glue$") {
+                            collect_vec_drop_targets(&name, table, built_funcs, &mut vec_drops);
+                        }
+                        callees.insert(name);
                     }
+                }
+                OpKind::Const(tree) => {
+                    crate::analysis::std_index::visit_const_fn_names(tree, interns, &mut |sym| {
+                        if sym.starts_with("core$ptr$drop_glue$") {
+                            let name = JsName::new(sym.to_owned());
+                            collect_vec_drop_targets(&name, table, built_funcs, &mut vec_drops);
+                        }
+                    });
                 }
                 OpKind::Drop {
                     glue: DropGlue::Direct(target),
@@ -3974,6 +4101,8 @@ fn build_cached_phase_o_entry(
         local_only_callees: slice.local_only_callees.clone(),
         imported_sole_callers: slice.imported_sole_callers.clone(),
         item_local_referrers: capture.local_referrers,
+        r1_local_referrers: capture.r1_local_referrers,
+        inner_round_sole: capture.inner_round_sole,
         item_pre_inline_bytes: capture.pre_bytes,
         item_post_inline_bytes: capture.post_bytes,
         item_r1_pre_inline_bytes,
@@ -4022,6 +4151,7 @@ struct DirtyClosurePlan {
     /// records `non_drop_refs` for every saturated `Vec<NeedsDrop, Global>` drop glue (`>= 3` live
     /// `keep_set` callers) without pulling its co-callers into `work_set`.
     saturated_vec_drop_witnesses: BTreeSet<JsName>,
+    saturated_work_vec_glues: BTreeSet<JsName>,
     work_pre_o_callees: BTreeMap<JsName, Arc<BTreeSet<JsName>>>,
     cur_item_fn_keys: BTreeMap<JsName, Hash128>,
     cur_import_fn_keys: BTreeMap<JsName, Hash128>,
@@ -4399,6 +4529,7 @@ fn compute_dirty_closure_plan(
         keep_set,
         read_only_callees,
         saturated_vec_drop_witnesses,
+        saturated_work_vec_glues,
     ) = loop {
         let DirtyClosureExpansion {
             local_referrers: cur_local_referrers,
@@ -4488,6 +4619,7 @@ fn compute_dirty_closure_plan(
                 keep_set,
                 read_only_callees,
                 BTreeSet::new(),
+                BTreeSet::new(),
             );
         }
 
@@ -4553,6 +4685,7 @@ fn compute_dirty_closure_plan(
                 keep_set,
                 read_only_callees,
                 witnesses,
+                saturated_work_vec_glues,
             );
         }
         forced_expand_vec_glues.extend(lacking_witness);
@@ -4619,6 +4752,7 @@ fn compute_dirty_closure_plan(
         reaching_imports,
         replay_work_set,
         saturated_vec_drop_witnesses,
+        saturated_work_vec_glues,
         work_pre_o_callees,
         cur_item_fn_keys,
         cur_import_fn_keys,
@@ -5489,6 +5623,7 @@ fn try_run_dirty_closure_phase_o(
         cur_pre_bytes: &plan.cur_pre_bytes,
         cur_pre_refs: &plan.cur_pre_refs,
         saturated_vec_drop_witnesses: &plan.saturated_vec_drop_witnesses,
+        saturated_work_vec_glues: &plan.saturated_work_vec_glues,
         actual_part_bytes: [None, None],
         actual_part_budget: [None, None],
         same_partition_scope: plan.same_partition_scope,
@@ -6135,6 +6270,55 @@ fn merge_dirty_closure_phase_o(
     } else {
         cur_local_referrers
     };
+    let merged_r1_local_referrers = if !keep_r1 {
+        None
+    } else if work_cap.r1_local_referrers.is_some() {
+        work_cap.r1_local_referrers
+    } else {
+        prev.r1_local_referrers.clone()
+    };
+    let mut merged_inner_round_sole: [[Option<CachedInnerRoundSole>; 2]; 2] =
+        std::array::from_fn(|_| [None, None]);
+    for r in 0..2 {
+        if r == 1 && !keep_r1 {
+            continue;
+        }
+        for ir_idx in 0..2 {
+            if work_set.is_empty() {
+                merged_inner_round_sole[r][ir_idx] = prev.inner_round_sole[r][ir_idx].clone();
+                continue;
+            }
+            let prev_sole = prev.inner_round_sole[r][ir_idx].as_ref();
+            let work_sole = work_cap.inner_round_sole[r][ir_idx].take();
+            let mut merged_liveness: BTreeMap<JsName, bool> = BTreeMap::new();
+            if let Some(ps) = prev_sole {
+                for (k, &live) in &ps.candidate_liveness {
+                    if keep_lookup.contains(k.as_str()) {
+                        merged_liveness.insert(k.clone(), live);
+                    }
+                }
+            }
+            if let Some(mut ws) = work_sole {
+                for (w, live) in ws.candidate_liveness {
+                    if work_set.contains(&w) {
+                        merged_liveness.insert(w, live);
+                    }
+                }
+                if !merged_liveness.is_empty() {
+                    ws.candidate_liveness = merged_liveness;
+                    merged_inner_round_sole[r][ir_idx] = Some(ws);
+                }
+            } else if !merged_liveness.is_empty() {
+                if let Some(ps) = prev_sole {
+                    merged_inner_round_sole[r][ir_idx] = Some(CachedInnerRoundSole {
+                        local_referrers: ps.local_referrers.clone(),
+                        imported_sole: ps.imported_sole.clone(),
+                        candidate_liveness: merged_liveness,
+                    });
+                }
+            }
+        }
+    }
 
     let mut merged_r1_pre_bytes: BTreeMap<JsName, u64> = BTreeMap::new();
     let mut merged_r1_post_bytes: BTreeMap<JsName, u64> = BTreeMap::new();
@@ -6167,6 +6351,8 @@ fn merge_dirty_closure_phase_o(
         pre_refs: merged_pre_refs,
         post_refs: merged_post_refs,
         local_referrers: merged_local_referrers,
+        r1_local_referrers: merged_r1_local_referrers,
+        inner_round_sole: merged_inner_round_sole,
         devirt_callees: merged_devirt_callees,
         pre_devirt_items: merge_set(&prev.pre_devirt_items, work_cap.pre_devirt_items),
         r0_post_devirt_items: merge_set(&prev.r0_post_devirt_items, work_cap.r0_post_devirt_items),
@@ -7865,6 +8051,75 @@ fn func_may_reference_any(
     false
 }
 
+fn local_referrers_match_for_keep(
+    prev: &BTreeMap<JsName, Option<JsName>>,
+    cur: &BTreeMap<JsName, Option<JsName>>,
+    slice: &ThinLtoPartitionSlice,
+    keep_set: &BTreeSet<JsName>,
+) -> bool {
+    for c in &slice.local_only_callees {
+        let old_ref = prev.get(c);
+        let new_ref = cur.get(c);
+        if old_ref != new_ref {
+            let touches_keep = keep_set.contains(c)
+                || old_ref
+                    .and_then(Option::as_ref)
+                    .is_some_and(|o| keep_set.contains(o))
+                || new_ref
+                    .and_then(Option::as_ref)
+                    .is_some_and(|o| keep_set.contains(o));
+            if touches_keep {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+fn imported_sole_match_for_keep(
+    prev: &BTreeMap<JsName, JsName>,
+    cur: &BTreeMap<JsName, JsName>,
+    slice: &ThinLtoPartitionSlice,
+    keep_set: &BTreeSet<JsName>,
+) -> bool {
+    for imp in slice.imported_sole_callers.keys() {
+        let old_ref = prev.get(imp);
+        let new_ref = cur.get(imp);
+        if old_ref != new_ref {
+            let touches_keep = old_ref.is_some_and(|o| keep_set.contains(o))
+                || new_ref.is_some_and(|o| keep_set.contains(o));
+            if touches_keep {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+fn inner_sole_touches_keep(prev_sole: &CachedInnerRoundSole, keep_set: &BTreeSet<JsName>) -> bool {
+    prev_sole
+        .candidate_liveness
+        .keys()
+        .any(|k| keep_set.contains(k))
+}
+
+fn verify_inner_round_sole_for_keep(
+    prev_sole: &CachedInnerRoundSole,
+    live_items: &BTreeSet<JsName>,
+    cur_local: &BTreeMap<JsName, Option<JsName>>,
+    cur_imported: &BTreeMap<JsName, JsName>,
+    slice: &ThinLtoPartitionSlice,
+    keep_set: &BTreeSet<JsName>,
+) -> bool {
+    for (k, &was_live) in &prev_sole.candidate_liveness {
+        if keep_set.contains(k) && live_items.contains(k) != was_live {
+            return false;
+        }
+    }
+    local_referrers_match_for_keep(&prev_sole.local_referrers, cur_local, slice, keep_set)
+        && imported_sole_match_for_keep(&prev_sole.imported_sole, cur_imported, slice, keep_set)
+}
+
 /// Merges cached `Keep` refs into `own_refs` for a dirty-closure inline round at exact entering
 /// boundary `entering_boundary` (`None` = pre-inline R0-I0; `Some(b)` = exact boundary `b`,
 /// recomputing refs ONLY for `keep_set` items mutated between `b` and Pass 8 that actually
@@ -7883,6 +8138,7 @@ fn merge_keep_refs_for_inline_round(
     entering_boundary: Option<PhaseOBoundary>,
     overwrite: bool,
     need_liveness: bool,
+    check_keep_sole: bool,
 ) -> bool {
     let _prof = crate::profile::scope("phase_o.inline.keep_refs");
     if slice.local_only_callees.is_empty() && slice.imported_sole_callers.is_empty() {
@@ -7911,30 +8167,37 @@ fn merge_keep_refs_for_inline_round(
         return true;
     };
     // Narrow the target symbol set checked against `boundary_changed_keep`:
-    // - When `!need_liveness` (outer round 1, inner round 0), `compute_partition_sole_maps(...,
-    //   None)` only inspects `local_only_callees`, and only `local_only_callees` referenced by
-    //   `own_fn_set` can ever query `sole(callee, caller)` for a running caller.
-    // - When `need_liveness` (inner rounds >= 1), `compute_live_partition_items` and
-    //   `compute_partition_sole_maps(..., Some(live))` only inspect `local_only_callees ∪
-    //   imported_sole_callers`.
+    // - When `check_keep_sole` is set, verify partition-wide sole maps for `keep_set` too, so
+    //   include all `local_only_callees` (and `imported_sole_callers` when `need_liveness`).
+    // - When `!need_liveness && !check_keep_sole`, only `local_only_callees` referenced by
+    //   `own_fn_set` can be queried by running callers.
     let mut relevant_targets: LookupSet<&str> = LookupSet::default();
     if need_liveness {
-        let has_relevant = own_fn_set.iter().any(|caller| {
-            own_refs.get(caller).is_some_and(|refs| {
-                refs.iter().any(|r| {
-                    slice.local_only_callees.contains(r)
-                        || slice.imported_sole_callers.contains_key(r)
+        if !check_keep_sole {
+            let has_relevant = own_fn_set.iter().any(|caller| {
+                own_refs.get(caller).is_some_and(|refs| {
+                    refs.iter().any(|r| {
+                        slice.local_only_callees.contains(r)
+                            || slice.imported_sole_callers.contains_key(r)
+                    })
                 })
-            })
-        });
-        if !has_relevant {
-            return true;
+            });
+            if !has_relevant {
+                return true;
+            }
         }
         for c in &slice.local_only_callees {
             relevant_targets.insert(c.as_str());
         }
         for c in slice.imported_sole_callers.keys() {
             relevant_targets.insert(c.as_str());
+        }
+    } else if check_keep_sole {
+        for c in &slice.local_only_callees {
+            relevant_targets.insert(c.as_str());
+        }
+        if relevant_targets.is_empty() {
+            return true;
         }
     } else {
         for caller in own_fn_set {
@@ -8217,7 +8480,7 @@ fn advance_inline_round_state(
     outer_round: usize,
     max_inline_rounds: usize,
     has_inline_imports: bool,
-    capture_active: bool,
+    capture: &mut Option<&mut InlineCapture>,
     deferred: DeferredInlineAdvance,
     sizes: &mut BTreeMap<JsName, u64>,
     own_refs: &mut BTreeMap<JsName, Arc<BTreeSet<JsName>>>,
@@ -8237,16 +8500,33 @@ fn advance_inline_round_state(
         changed_items,
         mut measurements,
     } = deferred;
-    let can_continue =
-        round + 1 < max_inline_rounds && applied > 0 && !recheck.is_empty() && has_inline_imports;
-    if !can_continue {
-        if capture_active {
+    let flush_own_refs_on_done =
+        |measurements: BTreeMap<JsName, (u64, BTreeSet<JsName>)>,
+         changed_items: &BTreeSet<JsName>,
+         own_refs: &mut BTreeMap<JsName, Arc<BTreeSet<JsName>>>| {
+            if capture.is_none() && inc_ctx.is_none() {
+                return;
+            }
+            for name in changed_items {
+                if !own_fn_set.contains(name) || measurements.contains_key(name) {
+                    continue;
+                }
+                if let (Some(Ok(func)), Some(&interns)) = (funcs.get(name), interns_map.get(name)) {
+                    let (_, refs) =
+                        estimate_inline_cost(func.as_func(), interns, empty_renames, opts);
+                    own_refs.insert(name.clone(), Arc::new(refs));
+                }
+            }
             for (name, (_, refs)) in measurements {
                 if own_fn_set.contains(&name) {
                     own_refs.insert(name, Arc::new(refs));
                 }
             }
-        }
+        };
+    let can_continue =
+        round + 1 < max_inline_rounds && applied > 0 && !recheck.is_empty() && has_inline_imports;
+    if !can_continue {
+        flush_own_refs_on_done(measurements, &changed_items, own_refs);
         return AdvanceInlineRoundOutcome::Done;
     }
 
@@ -8258,13 +8538,7 @@ fn advance_inline_round_state(
         .iter()
         .any(|caller| own_fn_set.contains(caller) && changed_items.contains(caller));
     if !any_changed_recheck {
-        if capture_active {
-            for (name, (_, refs)) in measurements {
-                if own_fn_set.contains(&name) {
-                    own_refs.insert(name, Arc::new(refs));
-                }
-            }
-        }
+        flush_own_refs_on_done(measurements, &changed_items, own_refs);
         return AdvanceInlineRoundOutcome::Done;
     }
 
@@ -8278,13 +8552,7 @@ fn advance_inline_round_state(
         seen_import_calls,
     );
     if next_candidates.is_empty() {
-        if capture_active {
-            for (name, (_, refs)) in measurements {
-                if own_fn_set.contains(&name) {
-                    own_refs.insert(name, Arc::new(refs));
-                }
-            }
-        }
+        flush_own_refs_on_done(measurements, &changed_items, own_refs);
         return AdvanceInlineRoundOutcome::Done;
     }
 
@@ -8317,6 +8585,16 @@ fn advance_inline_round_state(
         _ => (PhaseOBoundary::PostR1I1, PhaseOBoundary::PostR1Inline),
     };
 
+    let check_keep_sole = capture.is_some()
+        || inc_ctx.as_deref().is_some_and(|ctx| {
+            outer_round < 2
+                && next_round > 0
+                && next_round <= 2
+                && ctx.prev.inner_round_sole[outer_round][next_round - 1]
+                    .as_ref()
+                    .is_some_and(|ps| inner_sole_touches_keep(ps, ctx.keep_set))
+        });
+
     if let Some(ctx) = inc_ctx.as_deref_mut() {
         if !merge_keep_refs_for_inline_round(
             slice,
@@ -8328,6 +8606,7 @@ fn advance_inline_round_state(
             Some(enter_boundary),
             true,
             true,
+            check_keep_sole,
         ) {
             return AdvanceInlineRoundOutcome::Bailed;
         }
@@ -8336,15 +8615,59 @@ fn advance_inline_round_state(
     let (next_local, next_imported) = {
         let _prof = crate::profile::scope("phase_o.inline.sole_maps");
         let live_items = compute_live_partition_items(slice, own_refs, cfg.table);
+        let track_inner_sole = outer_round < 2 && next_round > 0 && next_round <= 2;
+        let candidate_liveness: BTreeMap<JsName, bool> = if track_inner_sole && capture.is_some() {
+            next_candidates
+                .iter()
+                .map(|name| (name.clone(), live_items.contains(name)))
+                .collect()
+        } else {
+            BTreeMap::new()
+        };
         let next_eligible: BTreeSet<JsName> = next_candidates
             .into_iter()
             .filter(|name| live_items.contains(name))
             .collect();
+        let need_maps = !next_eligible.is_empty()
+            || (track_inner_sole && (capture.is_some() || check_keep_sole));
+        let (nl, ni) = if need_maps {
+            compute_partition_sole_maps(slice, own_refs, cfg.table, Some(&live_items))
+        } else {
+            (BTreeMap::new(), BTreeMap::new())
+        };
+        if track_inner_sole {
+            if let Some(ctx) = inc_ctx.as_deref_mut() {
+                if let Some(prev_sole) =
+                    ctx.prev.inner_round_sole[outer_round][next_round - 1].as_ref()
+                {
+                    if inner_sole_touches_keep(prev_sole, ctx.keep_set)
+                        && !verify_inner_round_sole_for_keep(
+                            prev_sole,
+                            &live_items,
+                            &nl,
+                            &ni,
+                            slice,
+                            ctx.keep_set,
+                        )
+                    {
+                        ctx.bail("sole_ref_changed");
+                        return AdvanceInlineRoundOutcome::Bailed;
+                    }
+                }
+            }
+            if let Some(cap) = capture.as_deref_mut() {
+                cap.inner_round_sole[outer_round][next_round - 1] = Some(CachedInnerRoundSole {
+                    local_referrers: nl.clone(),
+                    imported_sole: ni.clone(),
+                    candidate_liveness,
+                });
+            }
+        }
         if next_eligible.is_empty() {
             return AdvanceInlineRoundOutcome::Done;
         }
         *eligible = next_eligible;
-        compute_partition_sole_maps(slice, own_refs, cfg.table, Some(&live_items))
+        (nl, ni)
     };
 
     // Update `graph` incrementally at exact `enter_boundary` bodies BEFORE advancing read-only
@@ -8544,6 +8867,7 @@ fn run_partition_inline(
             enter_b,
             false,
             false,
+            outer_round > 0,
         ) {
             return InlineStats::default();
         }
@@ -8684,28 +9008,27 @@ fn run_partition_inline(
     };
     let zombie_free = |name: &JsName| table.get(name).is_some_and(|item| item.zombies.is_empty());
 
-    // Soundness check for outer round 0 after `run_pre_inline_passes`: verify that actual
-    // post-pre-inline `local_referrers` agrees with `prev.item_local_referrers` for every
-    // `local_only_callee` touching `keep_set`.
-    if outer_round == 0 {
-        if let Some(ctx) = inc_ctx.as_deref_mut() {
-            for c in &slice.local_only_callees {
-                let old_ref = ctx.prev.item_local_referrers.get(c);
-                let new_ref = local_referrers.get(c);
-                if old_ref != new_ref {
-                    let touches_keep = ctx.keep_set.contains(c)
-                        || old_ref
-                            .and_then(Option::as_ref)
-                            .is_some_and(|o| ctx.keep_set.contains(o))
-                        || new_ref
-                            .and_then(Option::as_ref)
-                            .is_some_and(|o| ctx.keep_set.contains(o));
-                    if touches_keep {
-                        ctx.bail("sole_ref_changed");
-                        return InlineStats::default();
-                    }
-                }
-            }
+    // Soundness check for outer rounds 0 and 1: verify that actual entering `local_referrers`
+    // agrees with `prev`'s cached `local_referrers` for every `local_only_callee` touching
+    // `keep_set`.
+    if let Some(ctx) = inc_ctx.as_deref_mut() {
+        let matches = if outer_round == 0 {
+            local_referrers_match_for_keep(
+                &ctx.prev.item_local_referrers,
+                &local_referrers,
+                slice,
+                ctx.keep_set,
+            )
+        } else if outer_round == 1 {
+            ctx.prev.r1_local_referrers.as_ref().is_some_and(|prev_r1| {
+                local_referrers_match_for_keep(prev_r1, &local_referrers, slice, ctx.keep_set)
+            })
+        } else {
+            false
+        };
+        if !matches {
+            ctx.bail("sole_ref_changed");
+            return InlineStats::default();
         }
     }
 
@@ -8727,6 +9050,7 @@ fn run_partition_inline(
     } else if outer_round == 1 {
         if let Some(cap) = capture.as_deref_mut() {
             cap.r1_part_bytes = Some(part_bytes);
+            cap.r1_local_referrers = Some(local_referrers.clone());
             for name in &state.own_fn_set {
                 if let Some(&b) = sizes.get(name) {
                     cap.r1_pre_bytes.insert(name.clone(), b);
@@ -9096,7 +9420,7 @@ fn run_partition_inline(
                 && applied > 0
                 && !recheck.is_empty()
                 && has_inline_imports;
-            let changed_items = if can_continue || capture.is_some() {
+            let changed_items = if can_continue || capture.is_some() || inc_ctx.is_some() {
                 round_stats.items.clone()
             } else {
                 BTreeSet::new()
@@ -9137,7 +9461,7 @@ fn run_partition_inline(
                 outer_round,
                 max_inline_rounds,
                 has_inline_imports,
-                capture.is_some(),
+                &mut capture,
                 deferred,
                 &mut sizes,
                 &mut own_refs,
@@ -9216,7 +9540,7 @@ fn run_partition_inline(
                 outer_round,
                 max_inline_rounds,
                 has_inline_imports,
-                capture.is_some(),
+                &mut capture,
                 deferred,
                 &mut sizes,
                 &mut own_refs,
@@ -9280,15 +9604,70 @@ fn run_partition_inline(
         }
     }
 
-    // If `work_set` skipped inner round `ir` (`1` or `2`) while `prev` hit program budget in
-    // `(outer_round, ir)`, verify `work_set` contributed zero growth, wasn't in `fixup_callers`,
-    // and preserved exact Tarjan edges into `keep_set`.
+    // If `work_set` skipped inner round `ir` (`1` or `2`), verify BOTH:
+    // 1. Dynamic `sole_maps` (`local_referrers`, `imported_sole`) and `live_items` eligibility
+    //    whenever `prev` had any `keep_set` candidate in `(outer_round, ir)`.
+    // 2. Budget and Tarjan edge invariants whenever `prev` hit program budget in `(outer_round, ir)`.
     if let Some(ctx) = inc_ctx {
         if outer_round < 2 {
             let mut cur_graph: Option<callgraph::Callgraph> = None;
             for (ir, &did_run) in ran_inner.iter().enumerate().take(max_inline_rounds).skip(1) {
                 if did_run {
                     continue;
+                }
+                if let Some(prev_sole) = ctx.prev.inner_round_sole[outer_round][ir - 1].as_ref() {
+                    if inner_sole_touches_keep(prev_sole, ctx.keep_set) {
+                        let enter_boundary = match (outer_round, ir) {
+                            (0, 1) => PhaseOBoundary::PostR0I0,
+                            (0, 2) => PhaseOBoundary::PostR0I1,
+                            (1, 1) => PhaseOBoundary::PostR1I0,
+                            _ => PhaseOBoundary::PostR1I1,
+                        };
+                        if !merge_keep_refs_for_inline_round(
+                            slice,
+                            cfg,
+                            &empty_renames,
+                            ctx,
+                            &state.own_fn_set,
+                            &mut own_refs,
+                            Some(enter_boundary),
+                            true,
+                            true,
+                            true,
+                        ) {
+                            return total_stats;
+                        }
+                        let (live_items, next_local, next_imported) = {
+                            let _prof = crate::profile::scope("phase_o.inline.sole_maps");
+                            let live = compute_live_partition_items(slice, &own_refs, cfg.table);
+                            let (nl, ni) = compute_partition_sole_maps(
+                                slice,
+                                &own_refs,
+                                cfg.table,
+                                Some(&live),
+                            );
+                            (live, nl, ni)
+                        };
+                        if !verify_inner_round_sole_for_keep(
+                            prev_sole,
+                            &live_items,
+                            &next_local,
+                            &next_imported,
+                            slice,
+                            ctx.keep_set,
+                        ) {
+                            ctx.bail("sole_ref_changed");
+                            return total_stats;
+                        }
+                        if let Some(cap) = capture.as_deref_mut() {
+                            cap.inner_round_sole[outer_round][ir - 1] =
+                                Some(CachedInnerRoundSole {
+                                    local_referrers: next_local,
+                                    imported_sole: next_imported,
+                                    candidate_liveness: BTreeMap::new(),
+                                });
+                        }
+                    }
                 }
                 let Some(pt) = ctx.prev.inline_round_traces[outer_round][ir].as_ref() else {
                     continue;
@@ -9739,6 +10118,8 @@ mod tests {
             local_only_callees: BTreeSet::new(),
             imported_sole_callers: BTreeMap::new(),
             item_local_referrers: BTreeMap::new(),
+            r1_local_referrers: None,
+            inner_round_sole: std::array::from_fn(|_| [None, None]),
             item_pre_inline_bytes: BTreeMap::new(),
             item_post_inline_bytes: BTreeMap::new(),
             item_r1_pre_inline_bytes: BTreeMap::new(),
@@ -9905,6 +10286,8 @@ mod tests {
             item_pre_inline_refs: cur_pre_refs.clone(),
             item_post_inline_refs: BTreeMap::new(),
             item_local_referrers: BTreeMap::new(),
+            r1_local_referrers: None,
+            inner_round_sole: std::array::from_fn(|_| [None, None]),
             item_devirt_callees: BTreeMap::new(),
             local_only_callees: BTreeSet::new(),
             imported_sole_callers: BTreeMap::new(),
@@ -10023,6 +10406,8 @@ mod tests {
             item_pre_inline_refs: BTreeMap::new(),
             item_post_inline_refs: BTreeMap::new(),
             item_local_referrers: BTreeMap::new(),
+            r1_local_referrers: None,
+            inner_round_sole: std::array::from_fn(|_| [None, None]),
             item_devirt_callees: BTreeMap::new(),
             local_only_callees: BTreeSet::new(),
             imported_sole_callers: BTreeMap::new(),
@@ -10201,6 +10586,8 @@ mod tests {
             local_only_callees: BTreeSet::new(),
             imported_sole_callers: BTreeMap::new(),
             item_local_referrers: BTreeMap::new(),
+            r1_local_referrers: None,
+            inner_round_sole: std::array::from_fn(|_| [None, None]),
             item_pre_inline_bytes: BTreeMap::new(),
             item_post_inline_bytes: BTreeMap::new(),
             item_r1_pre_inline_bytes: BTreeMap::new(),
@@ -12672,6 +13059,8 @@ mod tests {
                 local_only_callees: BTreeSet::new(),
                 imported_sole_callers: BTreeMap::new(),
                 item_local_referrers: BTreeMap::new(),
+                r1_local_referrers: None,
+                inner_round_sole: std::array::from_fn(|_| [None, None]),
                 item_pre_inline_bytes: BTreeMap::new(),
                 item_post_inline_bytes: BTreeMap::new(),
                 item_r1_pre_inline_bytes: BTreeMap::new(),
@@ -12713,6 +13102,7 @@ mod tests {
                 reaching_imports: BTreeSet::new(),
                 replay_work_set: BTreeSet::from([work_a]),
                 saturated_vec_drop_witnesses: BTreeSet::new(),
+                saturated_work_vec_glues: BTreeSet::new(),
                 work_pre_o_callees: BTreeMap::new(),
                 cur_item_fn_keys: BTreeMap::new(),
                 cur_import_fn_keys: BTreeMap::new(),
@@ -12959,6 +13349,8 @@ mod tests {
                 local_only_callees: BTreeSet::new(),
                 imported_sole_callers: BTreeMap::new(),
                 item_local_referrers: BTreeMap::new(),
+                r1_local_referrers: None,
+                inner_round_sole: std::array::from_fn(|_| [None, None]),
                 item_pre_inline_bytes: BTreeMap::new(),
                 item_post_inline_bytes: BTreeMap::new(),
                 item_r1_pre_inline_bytes: BTreeMap::new(),
@@ -12999,6 +13391,7 @@ mod tests {
                 reaching_imports: BTreeSet::new(),
                 replay_work_set: BTreeSet::from([work_a]),
                 saturated_vec_drop_witnesses: BTreeSet::new(),
+                saturated_work_vec_glues: BTreeSet::new(),
                 work_pre_o_callees: BTreeMap::new(),
                 cur_item_fn_keys: BTreeMap::new(),
                 cur_import_fn_keys: BTreeMap::new(),
@@ -13533,6 +13926,8 @@ mod tests {
                         local_only_callees: BTreeSet::new(),
                         imported_sole_callers: BTreeMap::new(),
                         item_local_referrers: BTreeMap::new(),
+                        r1_local_referrers: None,
+                        inner_round_sole: std::array::from_fn(|_| [None, None]),
                         item_pre_inline_bytes: item_pre_bytes.clone(),
                         item_post_inline_bytes: BTreeMap::new(),
                         item_r1_pre_inline_bytes: BTreeMap::new(),
@@ -13599,6 +13994,7 @@ mod tests {
                             cur_pre_bytes: &empty_bytes,
                             cur_pre_refs: &empty_refs,
                             saturated_vec_drop_witnesses: &empty_set,
+                            saturated_work_vec_glues: &empty_set,
                             same_partition_scope: true,
                             actual_part_bytes: [None, None],
                             actual_part_budget: [None, None],
@@ -13882,6 +14278,364 @@ mod tests {
                     "func_may_reference_any must return false for absent symbol"
                 );
             }
+        }
+
+        #[test]
+        #[expect(
+            clippy::too_many_lines,
+            reason = "regression test verifying outer-round-1 and inner-round dynamic sole-referrer and liveness bailouts"
+        )]
+        fn outer_round_1_and_inner_round_sole_referrer_changes_bail_with_sole_ref_changed() {
+            use super::super::{PreAbiFuncMap, ThinLtoLowerEnv, ZERO_HASH};
+            use super::{
+                run_partition_inline, IncInlineFlags, IncrementalInlineCtx, InlineCapture,
+                PartitionPhaseOState, PhaseOConfig,
+            };
+            use crate::analysis::byte_views::ByteViewPlan;
+            use crate::analysis::callgraph;
+            use crate::analysis::heap::HeapPlan;
+            use crate::daemon::{CachedInnerRoundSole, CachedPartitionPhaseO, PhaseODirtyFlags};
+            use crate::item::LinkItem;
+            use crate::link::partition::cache::FullKey;
+            use crate::link::thin_lto::stage1::{
+                solve_stage1_with_str_prov_mode, ThinLtoPartitionSlice,
+            };
+            use crate::lower::js::host::{DropGlueIndex, ItemIndex, VecOobAssertIndex};
+            use crate::lower::js::unsize::VtableIndex;
+            use crate::opt::devirtualize::DevirtStats;
+            use crate::opt::inline::InlineStats;
+            use crate::plan::enum_repr::EnumReprPlan;
+            use crate::plan::flat_fields::FlatFieldsPlan;
+            use crate::plan::flat_i64_array::FlatI64ArrayPlan;
+            use crate::plan::pod_flat::PodFlatPlan;
+            use mires_object::item::read_object;
+            use std::sync::Arc;
+
+            let j = |s: &str| JsName::new(s.to_owned());
+            let opts = make_profile_opts(Profile::ReleaseSpeed, None);
+
+            // Partition items:
+            // - `local_helper`: local-only callee (`local_only_callees`)
+            // - `keep_caller`: clean caller calling `local_helper` (stays in `keep_set`)
+            // - `work_caller`: dirty caller calling `local_helper` (in `work_set`)
+            let mut ins = Interns::new();
+            ins.intern_type(u32_desc());
+            let local_helper = mk_add_chain_fn(
+                41,
+                1,
+                "local_helper",
+                2,
+                5,
+                InlineHint::Never,
+                Linkage::internal(),
+                &mut ins,
+            );
+            let keep_caller = mk_caller_fn(
+                41,
+                2,
+                "keep_caller",
+                &[(1, "local_helper")],
+                InlineHint::None,
+                Linkage::exported(j("keep_caller")),
+                &mut ins,
+            );
+            let work_caller = mk_caller_fn(
+                41,
+                3,
+                "work_caller",
+                &[(1, "local_helper")],
+                InlineHint::None,
+                Linkage::exported(j("work_caller")),
+                &mut ins,
+            );
+            let obj_bytes = write_object(
+                &[local_helper, keep_caller, work_caller],
+                "crate_sole_r1",
+                &ObjectIdentity::default(),
+                ins,
+                &BTreeMap::new(),
+            );
+            let ro = read_object(&obj_bytes).expect("read").expect("obj");
+            let mut table: BTreeMap<JsName, LinkItem> = BTreeMap::new();
+            let mut built_funcs: PreAbiFuncMap = BTreeMap::new();
+            for mut it in ro.items {
+                it.jir.decode().expect("decode");
+                let interns = it.jir.interns().unwrap();
+                let vf = crate::lower::ssa::build(
+                    it.jir.body().unwrap(),
+                    it.jir.origins(),
+                    &interns.types,
+                    interns,
+                )
+                .expect("ssa");
+                built_funcs.insert(it.name.clone(), Ok(vf));
+                table.insert(it.name.clone(), it);
+            }
+
+            let plan = solve_stage1_with_str_prov_mode(
+                &BTreeMap::new(),
+                &[],
+                &opts,
+                None,
+                crate::analysis::str_provenance::StrProvenanceMode::Auto,
+            );
+            let env_items = ItemIndex::default();
+            let drop_glue = DropGlueIndex::default();
+            let vec_oob = VecOobAssertIndex::default();
+            let vtables = VtableIndex::default();
+            let heap = HeapPlan::default();
+            let pod_flat = PodFlatPlan::default();
+            let flat_i64 = FlatI64ArrayPlan::default();
+            let flat_fields = FlatFieldsPlan::default();
+            let enum_repr = EnumReprPlan::default();
+            let env = ThinLtoLowerEnv {
+                opts: &opts,
+                items: &env_items,
+                drop_glue: &drop_glue,
+                vec_oob_asserts: &vec_oob,
+                vtables: &vtables,
+                byte_views: ByteViewPlan::default(),
+                heap: &heap,
+                pod_flat: &pod_flat,
+                flat_i64_array: &flat_i64,
+                flat_fields: &flat_fields,
+                erased_cast_facts: None,
+                enum_repr: &enum_repr,
+                fat_str: false,
+                track_panic_unwind: false,
+            };
+            let skip_repr_bodies = BTreeSet::new();
+            let cfg = PhaseOConfig {
+                table: &table,
+                built_funcs: &built_funcs,
+                skip_repr_bodies: &skip_repr_bodies,
+                plan: &plan,
+                env: &env,
+                has_custom_allocator: false,
+                run_partition_fmt_kernel: false,
+                cache: None,
+            };
+            let slice = ThinLtoPartitionSlice {
+                partition: PartitionId {
+                    crate_name: "crate_sole_r1".to_owned(),
+                    bucket: 0,
+                },
+                items: vec![j("keep_caller"), j("local_helper"), j("work_caller")],
+                inline_imports: BTreeSet::from([j("imp_callee")]),
+                local_only_callees: BTreeSet::from([j("local_helper")]),
+                imported_sole_callers: BTreeMap::from([(j("imp_callee"), j("work_caller"))]),
+                relevant_cha: BTreeMap::new(),
+                external_deps: BTreeSet::new(),
+                narrow_key: FullKey::from_hash(ZERO_HASH),
+                full_key: FullKey::from_hash(ZERO_HASH),
+            };
+
+            let own_fn_set = BTreeSet::from([j("work_caller")]);
+            let keep_set = BTreeSet::from([j("keep_caller"), j("local_helper")]);
+            let read_only_callees = BTreeSet::from([j("local_helper")]);
+            let mut item_pre_refs: BTreeMap<JsName, Arc<BTreeSet<JsName>>> = BTreeMap::new();
+            item_pre_refs.insert(
+                j("keep_caller"),
+                Arc::new(BTreeSet::from([j("local_helper")])),
+            );
+            item_pre_refs.insert(j("local_helper"), Arc::new(BTreeSet::new()));
+            let mut item_pre_bytes = BTreeMap::new();
+            item_pre_bytes.insert(j("keep_caller"), 64);
+            item_pre_bytes.insert(j("local_helper"), 64);
+
+            let make_prev =
+                |r1_local_referrers: Option<BTreeMap<JsName, Option<JsName>>>,
+                 inner_round_sole: [[Option<CachedInnerRoundSole>; 2]; 2]| {
+                    CachedPartitionPhaseO {
+                        funcs: BTreeMap::new(),
+                        interns_pool: Vec::new(),
+                        item_interns: BTreeMap::new(),
+                        origins: BTreeMap::new(),
+                        summaries: BTreeMap::new(),
+                        inline_stats: InlineStats::default(),
+                        devirt_stats: DevirtStats::default(),
+                        dce_items: BTreeSet::new(),
+                        fmt_touched: BTreeSet::new(),
+                        witnesses_recorded: 0,
+                        witnesses_failed: 0,
+                        env_key: ZERO_HASH,
+                        item_fn_keys: BTreeMap::new(),
+                        import_fn_keys: BTreeMap::new(),
+                        ext_dep_keys: BTreeMap::new(),
+                        local_only_callees: slice.local_only_callees.clone(),
+                        imported_sole_callers: slice.imported_sole_callers.clone(),
+                        item_local_referrers: BTreeMap::from([(j("local_helper"), None)]),
+                        r1_local_referrers,
+                        inner_round_sole,
+                        item_pre_inline_bytes: item_pre_bytes.clone(),
+                        item_post_inline_bytes: BTreeMap::new(),
+                        item_r1_pre_inline_bytes: BTreeMap::new(),
+                        item_r1_post_inline_bytes: BTreeMap::new(),
+                        import_pre_inline_bytes: BTreeMap::new(),
+                        import_r1_inline_bytes: BTreeMap::new(),
+                        import_jir_deps: BTreeMap::new(),
+                        item_pre_inline_refs: item_pre_refs.clone(),
+                        item_post_inline_refs: item_pre_refs.clone(),
+                        item_pre_o_callees: BTreeMap::new(),
+                        item_devirt_callees: BTreeMap::new(),
+                        item_vec_drop_callees: BTreeMap::new(),
+                        item_live_vec_drops: BTreeMap::new(),
+                        modified_items: BTreeSet::new(),
+                        boundary_snapshots: std::array::from_fn(|_| BTreeMap::new()),
+                        r0_inline_items: BTreeSet::new(),
+                        r0_trigger_items: BTreeSet::new(),
+                        r1_modified_items: BTreeSet::new(),
+                        pre_devirt_items: BTreeSet::new(),
+                        r0_post_devirt_items: BTreeSet::new(),
+                        inline_round_traces: std::array::from_fn(|_| [None, None, None]),
+                        item_round_direct_callees: [BTreeMap::new(), BTreeMap::new()],
+                        item_inner_round_direct_callees: std::array::from_fn(|_| {
+                            [BTreeMap::new(), BTreeMap::new()]
+                        }),
+                        part_budget: 24_576,
+                        r1_part_budget: Some(24_576),
+                        max_site_charge: 0,
+                        inline_growth: 0,
+                        dirty_flags: PhaseODirtyFlags::empty(),
+                    }
+                };
+
+            let run_round =
+                |outer_round: usize, prev: &CachedPartitionPhaseO| -> Option<&'static str> {
+                    let mut state = PartitionPhaseOState {
+                        own_fn_set: own_fn_set.clone(),
+                        part_scope: BTreeSet::from([j("work_caller"), j("local_helper")]),
+                        funcs: BTreeMap::from([
+                            (j("work_caller"), built_funcs[&j("work_caller")].clone()),
+                            (j("local_helper"), built_funcs[&j("local_helper")].clone()),
+                        ]),
+                        interns: BTreeMap::new(),
+                        origins: BTreeMap::new(),
+                        summaries: BTreeMap::new(),
+                        inline_stats: InlineStats::default(),
+                        devirt_stats: DevirtStats::default(),
+                        dce_items: BTreeSet::new(),
+                        fmt_touched: BTreeSet::new(),
+                        witnesses_recorded: 0,
+                        witnesses_failed: 0,
+                        pre_inline_mutated: BTreeSet::new(),
+                        ran_pre_inline_prune_invoke: false,
+                        pre_inline_invoke_modified: false,
+                    };
+                    let empty_set = BTreeSet::new();
+                    let empty_deps = BTreeMap::new();
+                    let empty_bytes = BTreeMap::new();
+                    let empty_refs = BTreeMap::new();
+                    let mut inc_ctx = IncrementalInlineCtx {
+                        prev,
+                        keep_set: &keep_set,
+                        read_only_callees: &read_only_callees,
+                        changed_imports: &empty_set,
+                        dirty_seeds: &own_fn_set,
+                        reaching_imports: &empty_set,
+                        replay_work_set: &own_fn_set,
+                        cur_import_jir_deps: &empty_deps,
+                        cur_pre_bytes: &empty_bytes,
+                        cur_pre_refs: &empty_refs,
+                        saturated_vec_drop_witnesses: &empty_set,
+                        saturated_work_vec_glues: &empty_set,
+                        same_partition_scope: true,
+                        actual_part_bytes: [None, None],
+                        actual_part_budget: [None, None],
+                        flags: IncInlineFlags::default(),
+                        round_outcomes: std::array::from_fn(|_| [None, None, None]),
+                        bail_reason: None,
+                        budget_replay_fail: None,
+                    };
+                    let mut cap = InlineCapture::default();
+                    let mut cg_cache = callgraph::IncrementalCallgraph::default();
+                    let mut cg_dirty = BTreeSet::new();
+                    let _ = run_partition_inline(
+                        &slice,
+                        &cfg,
+                        false,
+                        &mut state,
+                        outer_round,
+                        Some(&mut inc_ctx),
+                        Some(&mut cap),
+                        &mut cg_cache,
+                        &mut cg_dirty,
+                    );
+                    inc_ctx.bail_reason
+                };
+
+            // 1. Outer round 1: `prev` had `local_helper` sole-referred by `keep_caller` at R1,
+            //    while `cur` has BOTH `keep_caller` and `work_caller` referring to `local_helper`
+            //    (`None`). Must fail closed with `sole_ref_changed`!
+            let prev_r1_drift = make_prev(
+                Some(BTreeMap::from([(
+                    j("local_helper"),
+                    Some(j("keep_caller")),
+                )])),
+                std::array::from_fn(|_| [None, None]),
+            );
+            assert_eq!(
+                run_round(1, &prev_r1_drift),
+                Some("sole_ref_changed"),
+                "outer round 1 local_referrers drift touching keep_set must bail with sole_ref_changed"
+            );
+
+            // 2. Outer round 1 matching `r1_local_referrers` (`None`) succeeds without bailout.
+            let prev_r1_match = make_prev(
+                Some(BTreeMap::from([(j("local_helper"), None)])),
+                std::array::from_fn(|_| [None, None]),
+            );
+            assert_eq!(
+                run_round(1, &prev_r1_match),
+                None,
+                "matching outer round 1 local_referrers must not bail"
+            );
+
+            // 3. Skipped inner round `(0, 1)`: `prev` ran `(0, 1)` on `keep_caller` while
+            //    `local_helper` was sole-referred by `keep_caller`; `cur` skips `(0, 1)` in
+            //    `work_set`, yet `work_caller` now also refers to `local_helper` (or flips
+            //    `keep_caller` liveness / `imported_sole`). Must bail with `sole_ref_changed`!
+            let mut ir_sole_local_drift: [[Option<CachedInnerRoundSole>; 2]; 2] =
+                std::array::from_fn(|_| [None, None]);
+            ir_sole_local_drift[0][0] = Some(CachedInnerRoundSole {
+                local_referrers: BTreeMap::from([(j("local_helper"), Some(j("keep_caller")))]),
+                imported_sole: BTreeMap::from([(j("imp_callee"), j("work_caller"))]),
+                candidate_liveness: BTreeMap::from([(j("keep_caller"), true)]),
+            });
+            let prev_ir_local_drift = make_prev(None, ir_sole_local_drift);
+            assert_eq!(
+                run_round(0, &prev_ir_local_drift),
+                Some("sole_ref_changed"),
+                "skipped inner round local_referrers drift touching keep_set must bail"
+            );
+
+            let mut ir_sole_imp_drift: [[Option<CachedInnerRoundSole>; 2]; 2] =
+                std::array::from_fn(|_| [None, None]);
+            ir_sole_imp_drift[0][0] = Some(CachedInnerRoundSole {
+                local_referrers: BTreeMap::from([(j("local_helper"), None)]),
+                imported_sole: BTreeMap::from([(j("imp_callee"), j("keep_caller"))]),
+                candidate_liveness: BTreeMap::from([(j("keep_caller"), true)]),
+            });
+            let prev_ir_imp_drift = make_prev(None, ir_sole_imp_drift);
+            assert_eq!(
+                run_round(0, &prev_ir_imp_drift),
+                Some("sole_ref_changed"),
+                "skipped inner round imported_sole drift touching keep_set must bail"
+            );
+
+            let mut ir_sole_live_drift: [[Option<CachedInnerRoundSole>; 2]; 2] =
+                std::array::from_fn(|_| [None, None]);
+            ir_sole_live_drift[0][0] = Some(CachedInnerRoundSole {
+                local_referrers: BTreeMap::from([(j("local_helper"), None)]),
+                imported_sole: BTreeMap::from([(j("imp_callee"), j("work_caller"))]),
+                candidate_liveness: BTreeMap::from([(j("keep_caller"), false)]),
+            });
+            let prev_ir_live_drift = make_prev(None, ir_sole_live_drift);
+            assert_eq!(
+                run_round(0, &prev_ir_live_drift),
+                Some("sole_ref_changed"),
+                "skipped inner round keep_set liveness flip must bail"
+            );
         }
     }
 }

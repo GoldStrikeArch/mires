@@ -14,6 +14,7 @@ pub(crate) struct LaneOutput {
     pub(crate) lane_run: LaneRun,
     pub(crate) box_sym_prescan: crate::link::BoxSymPrescan,
     pub(crate) lex_facts: BTreeMap<JsName, crate::link::partition::cache::ItemLexFacts>,
+    pub(crate) root_item_ids: BTreeMap<JsName, crate::jir::ItemId>,
 }
 
 /// The schema of the `jir_lane` telemetry payload embedded in `js-opt-report`.

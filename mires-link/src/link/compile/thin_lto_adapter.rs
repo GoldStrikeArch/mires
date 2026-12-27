@@ -77,6 +77,7 @@ pub(super) fn run_thin_lto_lane_with_cgu(
     LaneRun,
     bool,
     BTreeMap<JsName, crate::link::partition::cache::ItemLexFacts>,
+    BTreeMap<JsName, crate::jir::ItemId>,
 ) {
     use crate::link::thin_lto::stage2::{
         run_thin_lto_with_cgu, ThinLtoItemOutcome, ThinLtoRunInput,
@@ -172,6 +173,7 @@ pub(super) fn run_thin_lto_lane_with_cgu(
 
     let needs_box_sym_non_enum = res.needs_box_sym_non_enum;
     let lex_facts = res.lex_facts;
+    let root_item_ids = res.root_item_ids;
     (
         LaneRun {
             outcomes,
@@ -192,6 +194,7 @@ pub(super) fn run_thin_lto_lane_with_cgu(
         },
         needs_box_sym_non_enum,
         lex_facts,
+        root_item_ids,
     )
 }
 

@@ -88,11 +88,11 @@ pub(crate) use self::repr_probe::specialize_enum_subset_once;
 pub(crate) use self::summary::GlobalDecisionFlags;
 
 /// Domain-separation tag for Stage 2 ThinLTO partition cache keys.
-pub(crate) const THIN_LTO_CACHE_TAG: &[u8] = b"mires.thin_lto.slice.v28\0";
+pub(crate) const THIN_LTO_CACHE_TAG: &[u8] = b"mires.thin_lto.slice.v29\0";
 
-/// Soft item cap per partition before oversized CGU partitions are deterministically sub-split
+/// Soft item cap per partition before oversized crate partitions are deterministically sub-split
 /// into balanced module-aligned sub-partitions for multi-core scaling.
-pub(super) const MAX_PARTITION_ITEMS: usize = 2_048;
+pub(super) const MAX_PARTITION_ITEMS: usize = 4_096;
 
 /// Maximum reachable item count eligible for exact whole-program Stage 1 `str_provenance`,
 /// exact Tier-A isolation, and bounded whole-program B1 passes (`native_types`, `FatStrRegion`,
@@ -229,6 +229,11 @@ impl ImportThresholds {
         max_imports_per_partition: 256,
     };
 
+    const FAST: Self = Self {
+        max_imports_per_partition: 1_024,
+        ..Self::COMPACT
+    };
+
     const SIZE: Self = Self {
         max_imports_per_partition: 192,
         ..Self::COMPACT
@@ -237,8 +242,20 @@ impl ImportThresholds {
     const fn for_profile(profile: Option<crate::opts::Profile>) -> Self {
         match profile {
             Some(crate::opts::Profile::ReleaseSpeed) => Self::SPEED,
+            Some(crate::opts::Profile::ReleaseFast) => Self::FAST,
             Some(crate::opts::Profile::ReleaseSize) => Self::SIZE,
             _ => Self::COMPACT,
+        }
+    }
+
+    /// Scales the per-partition import cap for large sub-split partitions (`> 1_024` items) so
+    /// coalesced crates in `ReleaseSize` do not starve cross-sub-partition inlining at 192 slots.
+    #[inline]
+    pub(super) const fn effective_max_imports(self, part_items_len: usize) -> usize {
+        if self.max_imports_per_partition < 384 && part_items_len > 1_024 {
+            384
+        } else {
+            self.max_imports_per_partition
         }
     }
 }

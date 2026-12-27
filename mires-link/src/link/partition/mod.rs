@@ -258,6 +258,7 @@ pub(crate) enum BaselineItemOutcome {
 pub(crate) struct BaselineRunResult {
     pub(crate) outcomes: BTreeMap<JsName, BaselineItemOutcome>,
     pub(crate) lex_facts: BTreeMap<JsName, cache::ItemLexFacts>,
+    pub(crate) root_item_ids: BTreeMap<JsName, crate::jir::ItemId>,
     pub(crate) added_items: bool,
     pub(crate) fat_str: bool,
 }

@@ -130,7 +130,7 @@ define_cache_key!(
     StrProvWitnessKey
 );
 
-pub(crate) const PARTITION_CACHE_SCHEMA: u32 = 19;
+pub(crate) const PARTITION_CACHE_SCHEMA: u32 = 20;
 
 pub(crate) const MAX_STRPROV_WITNESSES: usize = 16;
 
@@ -578,6 +578,7 @@ pub(crate) struct CachedSynthesizedItem {
     pub(crate) refs: Vec<JsName>,
     pub(crate) map: ItemMap,
     pub(crate) debug_path: String,
+    pub(crate) root_item_id: Option<crate::jir::ItemId>,
     pub(crate) lex_facts: ItemLexFacts,
 }
 
@@ -925,6 +926,7 @@ struct WireSynthesizedItem {
     refs: Vec<JsName>,
     map: ItemMap,
     debug_path: String,
+    root_item_id: Option<crate::jir::ItemId>,
     lex_facts: WireLexFacts,
 }
 
@@ -1474,6 +1476,7 @@ impl PartitionCache {
                 refs: s.refs,
                 map: s.map,
                 debug_path: s.debug_path,
+                root_item_id: s.root_item_id,
                 lex_facts,
             });
         }
@@ -1538,6 +1541,7 @@ impl PartitionCache {
                 refs: s.refs.clone(),
                 map: s.map.clone(),
                 debug_path: s.debug_path.clone(),
+                root_item_id: s.root_item_id,
                 lex_facts: WireLexFacts::from(&s.lex_facts),
             })
             .collect();
@@ -1843,6 +1847,7 @@ impl PartitionCache {
                 refs: s.refs,
                 map: s.map,
                 debug_path: s.debug_path,
+                root_item_id: s.root_item_id,
                 lex_facts,
             });
         }
@@ -1884,6 +1889,7 @@ impl PartitionCache {
                 refs: s.refs.clone(),
                 map: s.map.clone(),
                 debug_path: s.debug_path.clone(),
+                root_item_id: s.root_item_id,
                 lex_facts: WireLexFacts::from(&s.lex_facts),
             })
             .collect();
@@ -2067,6 +2073,7 @@ mod tests {
                 refs: Vec::new(),
                 map: ItemMap::default(),
                 debug_path: "hoisted constant reference".to_owned(),
+                root_item_id: None,
                 lex_facts: ItemLexFacts::compute(
                     "$cr_1",
                     "const $cr_1 = [1, 2];\n",
@@ -2799,6 +2806,13 @@ mod tests {
                 refs: adapter_refs,
                 map: ItemMap::default(),
                 debug_path: "crate::foo [native version]".to_owned(),
+                root_item_id: Some(crate::jir::ItemId {
+                    definition: crate::jir::DefinitionId {
+                        crate_id: 7,
+                        local_hash: 0x1234_5678,
+                    },
+                    instantiation: 0x9abc_def0,
+                }),
                 lex_facts: ItemLexFacts::compute("foo$h2b", adapter_js, &adapter_ref_set),
             }],
             extra_bigints: vec!["9007199254740993".to_owned()],
