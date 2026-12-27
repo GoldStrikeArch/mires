@@ -3224,15 +3224,148 @@ pub(super) fn arg_may_carry_raw_pointer(types: &TypeTable, mut ty: TypeId) -> bo
     true
 }
 
+/// Whether a `CallSemantic::Standard(op)` call is provably read-only with respect to all
+/// caller-reachable heap storage (never mutates containers, buffers, refcounts, borrow flags, or
+/// arbitrary drop glue; may still diverge via OOB/bounds panics).
+///
+/// Strictly fails closed on every mutating, allocating-with-drop, refcount-mutating (`RcClone`,
+/// `RcDrop`, `NativeRcClone`, `NativeRcDrop`, `NativeRcDowngrade`, `NativeWeakUpgrade`),
+/// borrow-flag-mutating (`RefCellBorrow*`, `MutexLock`), or unknown operation.
+fn is_read_only_standard_op_for_abi(op: StandardOperation) -> bool {
+    use StandardOperation as Std;
+    matches!(
+        op,
+        Std::VecLen
+            | Std::VecCapacity
+            | Std::VecIsEmpty
+            | Std::VecAsSlice
+            | Std::VecAsMutSlice
+            | Std::VecIter
+            | Std::VecIterMut
+            | Std::VecIndex
+            | Std::VecIndexMut
+            | Std::VecRangeIndex
+            | Std::VecRangeIndexMut
+            | Std::NativeVecCapacity
+            | Std::NativeVecAsPtr
+            | Std::NativeVecAsMutPtr
+            | Std::NativeVecAsSlice
+            | Std::NativeVecAsMutSlice
+            | Std::NativeRcDeref
+            | Std::NativeRcStrongCount
+            | Std::NativeRcWeakCount
+            | Std::NativeRcIsUnique
+            | Std::NativeRcAsPtr
+            | Std::NativeRcDowncastUnchecked
+            | Std::NativeWeakStrongCount
+            | Std::NativeWeakWeakCount
+            | Std::NativeWeakPtrEq
+            | Std::NativeWeakAsPtr
+            | Std::RcDeref
+            | Std::RcStrongCount
+            | Std::RcSameAlloc
+            | Std::RcPtrEq
+            | Std::StringLen
+            | Std::StringCapacity
+            | Std::StringAsStr
+            | Std::NativeStrAsStr
+            | Std::NativeStrLen
+            | Std::NativeStrCapacity
+            | Std::BstrEq
+            | Std::BstrCmp
+            | Std::BstrStartsWith
+            | Std::BstrEndsWith
+            | Std::BstrContains
+            | Std::BstrFindChar
+            | Std::BstrRfindChar
+            | Std::BstrFindStr
+            | Std::BstrRfindStr
+            | Std::StrLen
+            | Std::StrIsCharBoundary
+            | Std::StrStartsWith
+            | Std::StrEndsWith
+            | Std::StrFind
+            | Std::StrRFind
+            | Std::StrContains
+            | Std::StrIndex
+            | Std::StrEq
+            | Std::StrCmp
+            | Std::StrStripPrefix
+            | Std::StrStripSuffix
+            | Std::StrTrim
+            | Std::StrTrimStart
+            | Std::StrTrimEnd
+            | Std::StrGet
+            | Std::StrPartialCmp
+            | Std::StrIsAscii
+            | Std::SliceIsAscii
+            | Std::StrByteAt
+            | Std::StrSliceUnchecked
+            | Std::StrEqIgnoreAsciiCase
+            | Std::StrTrimAscii
+            | Std::StrTrimAsciiStart
+            | Std::StrTrimAsciiEnd
+            | Std::StrSplitOnce
+            | Std::StrRsplitOnce
+            | Std::StrChars
+            | Std::CharsAsStr
+            | Std::CharsSizeHint
+            | Std::CharsCount
+            | Std::StrEncodeUtf16
+            | Std::EncodeUtf16SizeHint
+            | Std::EncodeUtf16Count
+            | Std::SliceContainsU8
+            | Std::SliceStartsWithU8
+            | Std::SliceEndsWithU8
+            | Std::SliceStartsWithU16
+            | Std::SliceEndsWithU16
+            | Std::SliceEqU16
+            | Std::SliceCmpU16
+            | Std::SliceCmp
+            | Std::PartialOrdLt
+            | Std::TypeIdEq
+            | Std::TypeIdPartialEq
+            | Std::TypeIdPartialNe
+            | Std::BTreeMapLen
+            | Std::BTreeMapIsEmpty
+            | Std::BTreeMapContainsKey
+            | Std::BTreeMapGet
+            | Std::BTreeMapIter
+            | Std::BTreeMapIterSizeHint
+            | Std::BTreeMapIterLen
+            | Std::BTreeMapKeys
+            | Std::BTreeMapKeysSizeHint
+            | Std::BTreeMapKeysLen
+            | Std::BTreeMapValues
+            | Std::BTreeMapValuesSizeHint
+            | Std::BTreeMapValuesLen
+            | Std::BTreeMapIntoIterSizeHint
+            | Std::BTreeMapIntoIterLen
+            | Std::RefCellRefDeref
+            | Std::RefCellRefMutDeref
+            | Std::MutexIsPoisoned
+            | Std::MutexGuardDeref
+            | Std::RwLockIsPoisoned
+            | Std::RwLockReadGuardDeref
+            | Std::RwLockWriteGuardDeref
+    )
+}
+
 /// Fail-closed check that `func` performs zero non-local memory writes on every path that can
 /// continue execution, allowing diverging panic/bounds-check calls (`panic_bounds_check`,
-/// `slice_index_fail`, `expect_failed`) as the final op of an `RTerm::Unreachable` block.
+/// `slice_index_fail`, `expect_failed`) as the final op of an `RTerm::Unreachable` block,
+/// provably read-only `CallSemantic::Standard` ops (e.g. `NativeVecAsSlice`, `NativeRcDeref`),
+/// and direct calls whose `EffectsSummaries` entry (local or cross-partition) is `<= Purity::Read`.
 ///
 /// Soundness for `ScalarRef { Shared }` (`&T`, `T: Freeze`): a shared reference is never written
 /// back on return or unwind, and a diverging call before `RTerm::Unreachable` never returns to
 /// `func`, so `func` cannot observe any mutation through `&T` even if the diverging panic callee
 /// carries `Purity::Effect` in the global effects summary.
-fn callee_is_read_only_modulo_diverging_panics(cx: &CandidateBuildCx<'_>, func: &Func) -> bool {
+fn callee_is_read_only_modulo_diverging_panics(
+    cx: &CandidateBuildCx<'_>,
+    interns: Option<&crate::jir::interns::Interns>,
+    func: &Func,
+) -> bool {
     if func.has_invoke() {
         return false;
     }
@@ -3275,15 +3408,25 @@ fn callee_is_read_only_modulo_diverging_panics(cx: &CandidateBuildCx<'_>, func: 
                     if is_unreachable && op_idx == last_op {
                         continue;
                     }
+                    let std_read_only = matches!(
+                        semantic,
+                        CallSemantic::Standard(std_op) if is_read_only_standard_op_for_abi(*std_op)
+                    );
+                    if std_read_only {
+                        continue;
+                    }
                     let direct_read_only = matches!(semantic, CallSemantic::Ordinary)
                         && matches!(
                             callee,
-                            RCallee::Direct { item, .. }
+                            RCallee::Direct { item, link_name }
                                 if cx
                                     .index
                                     .item_to_entry
                                     .get(item)
                                     .and_then(|&ei| cx.effects.usable(cx.index.entries[ei].name))
+                                    .or_else(|| {
+                                        interns.and_then(|ins| cx.effects.callee(ins, *link_name))
+                                    })
                                     .is_some_and(|summary| summary.purity <= Purity::Read)
                         );
                     if !direct_read_only {
@@ -3307,9 +3450,14 @@ fn callee_is_read_only_modulo_diverging_panics(cx: &CandidateBuildCx<'_>, func: 
 /// Applies copy-back/invoke/mutability filters to `shapes` and `result_flag` using precomputed
 /// `uses`, and seeds per-field write masks on surviving `&mut` aggregate shapes. Returns whether
 /// an aggregate result was cleared due to an invoke call site.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal helper threading candidate context, interns, type table, shapes, and param uses"
+)]
 fn filter_param_shapes(
     cx: &CandidateBuildCx<'_>,
     name: &JsName,
+    interns: Option<&crate::jir::interns::Interns>,
     func: &Func,
     types: &TypeTable,
     shapes: &mut [Option<FlatParam>],
@@ -3320,7 +3468,7 @@ fn filter_param_shapes(
         .effects
         .usable(name)
         .is_some_and(|summary| summary.purity <= Purity::Read)
-        || callee_is_read_only_modulo_diverging_panics(cx, func);
+        || callee_is_read_only_modulo_diverging_panics(cx, interns, func);
     let entry_targeted = func_targets_entry(func);
     let has_raw_ptr_arg = func
         .sig
@@ -4523,6 +4671,7 @@ fn finalize_pending_candidate(
     let clear_result = match filter_param_shapes(
         cx,
         entry.name,
+        entry.item.and_then(|it| it.jir.interns()),
         entry.func,
         entry.types,
         &mut shapes,

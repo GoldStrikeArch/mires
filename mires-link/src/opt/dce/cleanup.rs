@@ -847,7 +847,7 @@ fn scan_param_uses_and_edges<'a>(
     func: &'a Func,
     constant_merge: bool,
     scratch: &mut DceScratch,
-) -> Vec<&'a [ValueId]> {
+) -> Vec<(RBlockId, &'a [ValueId])> {
     let n_values = func.values.len();
     let n_blocks = func.blocks.len();
 
@@ -892,7 +892,7 @@ fn scan_param_uses_and_edges<'a>(
     edge_head.resize(param_blocks.len(), u32::MAX);
     let edge_next = &mut scratch.edge_next;
     edge_next.clear();
-    let mut edge_slices: Vec<&'a [ValueId]> = Vec::new();
+    let mut edge_slices: Vec<(RBlockId, &'a [ValueId])> = Vec::new();
 
     let mark_live = |v: ValueId,
                      param_of: &IndexVec<ValueId, DefLoc>,
@@ -978,7 +978,7 @@ fn scan_param_uses_and_edges<'a>(
             if let Some(&slot) = param_block_slot.get(target) {
                 if slot != u32::MAX {
                     let edge_idx = edge_slices.len() as u32;
-                    edge_slices.push(args);
+                    edge_slices.push((block_id, args));
                     edge_next.push(edge_head[slot as usize]);
                     edge_head[slot as usize] = edge_idx;
                 }
@@ -1010,7 +1010,7 @@ fn scan_param_uses_and_edges<'a>(
         }
         let mut cur = edge_head[slot as usize];
         while cur != u32::MAX {
-            if let Some(&arg) = edge_slices[cur as usize].get(pos) {
+            if let Some(&arg) = edge_slices[cur as usize].1.get(pos) {
                 mark_live(arg, param_of, flags, work);
             }
             cur = edge_next[cur as usize];
@@ -1020,27 +1020,123 @@ fn scan_param_uses_and_edges<'a>(
     edge_slices
 }
 
+/// Whether a single-predecessor, single-use `OpKind::Aggregate` defined directly in `pred_bb`
+/// can safely replace `param` without risking expression duplication in `fuse` or double moves:
+/// `pred_bb` is a non-`Invoke` sole predecessor (1-to-1 execution with `param`'s block), `first`
+/// has `uses == 1`, and every use of `param` across `func` is a pure projection, borrow, move, or
+/// no-op drop (never an `Invoke`, terminator, or multi-read expression consumer).
+fn can_collapse_single_pred_agg_handoff(
+    func: &Func,
+    param_bb: RBlockId,
+    pred_bb: RBlockId,
+    first: ValueId,
+    param: ValueId,
+) -> bool {
+    if pred_bb == param_bb
+        || func.values[first].carrier != Carrier::Baseline
+        || matches!(func.blocks[pred_bb].term, RTerm::Invoke { .. })
+    {
+        return false;
+    }
+    let is_pred_agg = func.blocks[pred_bb].plain_ops.iter().any(|op| {
+        op.result == Some(first)
+            && matches!(
+                &op.kind,
+                OpKind::Aggregate {
+                    active_field: None,
+                    fields,
+                    ..
+                } if !fields.is_empty()
+            )
+    });
+    if !is_pred_agg {
+        return false;
+    }
+    for (blk_id, block) in func.blocks.iter_enumerated() {
+        for op in &block.plain_ops {
+            let mut uses_param = false;
+            op.kind.for_each_use(|u| {
+                if u == param {
+                    uses_param = true;
+                }
+            });
+            if !uses_param {
+                continue;
+            }
+            if blk_id == pred_bb {
+                return false;
+            }
+            let ok = match &op.kind {
+                OpKind::Field { base, .. } | OpKind::Discriminant(base) if *base == param => true,
+                OpKind::Move(src) if *src == param => true,
+                OpKind::BorrowView {
+                    root: Root::Value(r),
+                    path,
+                    ..
+                } if *r == param
+                    && !path
+                        .iter()
+                        .any(|p| matches!(p, Proj::Index(i) if *i == param)) =>
+                {
+                    true
+                }
+                OpKind::Drop {
+                    root: Root::Value(r),
+                    path,
+                    glue: DropGlue::None,
+                } if *r == param && path.is_empty() => true,
+                _ => false,
+            };
+            if !ok {
+                return false;
+            }
+        }
+        if let Some(inv) = block.invoke_op() {
+            let mut uses_param = false;
+            inv.kind.for_each_use(|u| {
+                if u == param {
+                    uses_param = true;
+                }
+            });
+            if uses_param {
+                return false;
+            }
+        }
+        let mut term_uses_param = false;
+        block.term.for_each_use(|u| {
+            if u == param {
+                term_uses_param = true;
+            }
+        });
+        if term_uses_param {
+            return false;
+        }
+    }
+    true
+}
+
 fn classify_trivial_param(
     func: &Func,
     table: &TypeTable,
     scratch: &DceScratch,
-    edge_slices: &[&[ValueId]],
-    slot: (u32, usize, ValueId),
+    edge_slices: &[(RBlockId, &[ValueId])],
+    slot: (RBlockId, u32, usize, ValueId),
     constant_merge: bool,
 ) -> Option<Replacement> {
-    let (head, position, param) = slot;
+    let (param_bb, head, position, param) = slot;
     let uses = &scratch.val_uses;
     let flags = &scratch.val_flags;
     let edge_next = &scratch.edge_next;
     let const_def_loc = &scratch.const_def_loc;
 
-    let mut first: Option<ValueId> = None;
+    let mut first: Option<(RBlockId, ValueId)> = None;
     let mut all_same = true;
     let mut passed_len = 0usize;
     let mut has_self_edge = false;
     let mut cur = head;
     while cur != u32::MAX {
-        match edge_slices[cur as usize].get(position) {
+        let (pred_bb, args) = edge_slices[cur as usize];
+        match args.get(position) {
             None => return None,
             Some(&arg) if arg == param => {
                 has_self_edge = true;
@@ -1048,22 +1144,30 @@ fn classify_trivial_param(
             Some(&arg) => {
                 passed_len += 1;
                 match first {
-                    None => first = Some(arg),
-                    Some(f) if f == arg => {}
+                    None => first = Some((pred_bb, arg)),
+                    Some((_, f)) if f == arg => {}
                     Some(_) => all_same = false,
                 }
             }
         }
         cur = edge_next[cur as usize];
     }
-    let first = first?;
+    let (first_pred, first) = first?;
     if all_same {
-        if (flags[first] & FLAG_MOVED) == 0
-            && (flags[param] & FLAG_MOVED) == 0
-            && (stays_named(uses, flags, first, passed_len)
-                || (passed_len == 1 && uses[first] == 1 && (flags[first] & FLAG_IS_VIEW) != 0))
-        {
-            return Some(Replacement::Value(first));
+        if (flags[first] & FLAG_MOVED) == 0 {
+            if (flags[param] & FLAG_MOVED) == 0
+                && (stays_named(uses, flags, first, passed_len)
+                    || (passed_len == 1 && uses[first] == 1 && (flags[first] & FLAG_IS_VIEW) != 0))
+            {
+                return Some(Replacement::Value(first));
+            }
+            if passed_len == 1
+                && !has_self_edge
+                && uses[first] == 1
+                && can_collapse_single_pred_agg_handoff(func, param_bb, first_pred, first, param)
+            {
+                return Some(Replacement::Value(first));
+            }
         }
         return None;
     }
@@ -1093,7 +1197,7 @@ fn classify_trivial_param(
     }
     let mut c = head;
     while c != u32::MAX {
-        let arg = edge_slices[c as usize][position];
+        let arg = edge_slices[c as usize].1[position];
         if arg != param
             && (func.values[arg].ty != ty
                 || (flags[arg] & FLAG_MUTATED) != 0
@@ -1118,7 +1222,7 @@ type InvariantPhiCycle = (ValueId, Vec<(RBlockId, usize, ValueId)>);
 fn find_invariant_phi_cycle(
     func: &Func,
     scratch: &DceScratch,
-    edge_slices: &[&[ValueId]],
+    edge_slices: &[(RBlockId, &[ValueId])],
     doms: &crate::jir::repr::Dominators,
     def_block: &IndexVec<ValueId, Option<RBlockId>>,
     start_param: ValueId,
@@ -1143,7 +1247,7 @@ fn find_invariant_phi_cycle(
     let mut init_cands: Vec<ValueId> = Vec::new();
     let mut cur = start_head;
     while cur != u32::MAX {
-        let &arg = edge_slices[cur as usize].get(start_pos)?;
+        let &arg = edge_slices[cur as usize].1.get(start_pos)?;
         if arg != start_param && !init_cands.contains(&arg) {
             init_cands.push(arg);
         }
@@ -1193,7 +1297,7 @@ fn find_invariant_phi_cycle(
             }
             let mut e = head;
             while e != u32::MAX {
-                let Some(&arg) = edge_slices[e as usize].get(pos) else {
+                let Some(&arg) = edge_slices[e as usize].1.get(pos) else {
                     ok = false;
                     break;
                 };
@@ -1265,7 +1369,7 @@ fn collect_trivial_param_candidates(
                 table,
                 scratch,
                 &edge_slices,
-                (head, position, param),
+                (block_id, head, position, param),
                 constant_merge,
             ) {
                 candidates.push((block_id, position, param, replacement));

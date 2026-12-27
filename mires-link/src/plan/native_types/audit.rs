@@ -61,6 +61,10 @@ pub(super) struct TypeAudit {
     /// `NativeMapMeta` already baked into reachable caller functions by an earlier pre-Phase-O
     /// `plan_and_commit` + Phase O inlining pass (`None` marks conflicting metas for the same map).
     pub(super) baked_native_map_meta: BTreeMap<TypeId, Option<mires_jir_ssa::repr::NativeMapMeta>>,
+    /// `BTreeMap` TypeIds whose `Values::{next, next_back}` results may escape, be pointer-compared,
+    /// or remain live across a subsequent call/effect, so every `.next()` must allocate a fresh
+    /// `{ $b, $o }` slot object for direct values.
+    pub(super) maps_with_values_next_reuse_unsafe: BTreeSet<TypeId>,
 }
 
 fn candidate_of(table: &TypeTable, ty: TypeId) -> Option<(RepresentationCandidate, TypeId)> {
@@ -5716,6 +5720,196 @@ fn get_result_is_identity_free(
     ) == CalleeIdentityOutcome::Consumed
 }
 
+/// Proves that the `Option<&V>` result `res` of a `BTreeMap::Values::{next, next_back}` call at
+/// `(call_bb, call_op_idx)` is ONLY consumed by immediate value dereferences (`OpKind::Deref`)
+/// before any call, invoke, host op, non-noop drop, or loop back-edge, and never escapes or has
+/// its pointer identity observed.
+///
+/// When true for every reachable call site of a `BTreeMap`'s `Values::{next, next_back}`, reusing
+/// one own-property `$s = { $b, $o }` slot object per `Values` iterator is observationally
+/// indistinguishable from allocating a fresh `{ $b, $o }` on every `.next()` step.
+fn btree_values_next_result_is_immediate_deref_only(
+    func: &Func,
+    call_bb: RBlockId,
+    call_op_idx: usize,
+    res: ValueId,
+) -> bool {
+    let mut tracked: BTreeMap<ValueId, bool> = BTreeMap::new();
+    tracked.insert(res, false);
+    let mut worklist = vec![(res, false)];
+
+    // Step 1: Verify every use of `res` (and derived `Copy`/`Move`/`Subtype`/`Field`/`BorrowView`
+    // values) is a pure local read ending at `OpKind::Deref`, with zero escapes or block-param merges.
+    while let Some((v, is_direct)) = worklist.pop() {
+        for block in &func.blocks {
+            if block.term.uses().contains(&v) {
+                return false;
+            }
+            for op in &block.plain_ops {
+                if !op.kind.uses().contains(&v) {
+                    continue;
+                }
+                match (is_direct, &op.kind) {
+                    (
+                        _,
+                        OpKind::Drop {
+                            root: Root::Value(r),
+                            glue: DropGlue::None,
+                            ..
+                        },
+                    ) if *r == v => {}
+                    (
+                        _,
+                        OpKind::Copy(src)
+                        | OpKind::Move(src)
+                        | OpKind::Cast {
+                            kind: CastKind::Subtype,
+                            v: src,
+                            ..
+                        },
+                    ) if *src == v => {
+                        let Some(out) = op.result else {
+                            return false;
+                        };
+                        if let Some(&prev) = tracked.get(&out) {
+                            if prev != is_direct {
+                                return false;
+                            }
+                        } else {
+                            tracked.insert(out, is_direct);
+                            worklist.push((out, is_direct));
+                        }
+                    }
+                    (false, OpKind::Discriminant(src)) if *src == v => {}
+                    (false, OpKind::Field { base, .. }) if *base == v => {
+                        let Some(out) = op.result else {
+                            return false;
+                        };
+                        if let Some(&prev) = tracked.get(&out) {
+                            if !prev {
+                                return false;
+                            }
+                        } else {
+                            tracked.insert(out, true);
+                            worklist.push((out, true));
+                        }
+                    }
+                    (
+                        false,
+                        OpKind::BorrowView {
+                            root: Root::Value(r),
+                            path,
+                            mutable: false,
+                        },
+                    ) if *r == v
+                        && matches!(
+                            path.as_slice(),
+                            [Proj::Field { .. }, Proj::Deref]
+                                | [Proj::Downcast { .. }, Proj::Field { .. }, Proj::Deref]
+                        ) =>
+                    {
+                        let Some(out) = op.result else {
+                            return false;
+                        };
+                        if let Some(&prev) = tracked.get(&out) {
+                            if !prev {
+                                return false;
+                            }
+                        } else {
+                            tracked.insert(out, true);
+                            worklist.push((out, true));
+                        }
+                    }
+                    (true, OpKind::Deref(src)) if *src == v => {}
+                    (
+                        true,
+                        OpKind::BorrowView {
+                            root: Root::Value(r),
+                            path,
+                            mutable: false,
+                        },
+                    ) if *r == v && path.as_slice() == [Proj::Deref] => {
+                        let Some(out) = op.result else {
+                            return false;
+                        };
+                        if let Some(&prev) = tracked.get(&out) {
+                            if !prev {
+                                return false;
+                            }
+                        } else {
+                            tracked.insert(out, true);
+                            worklist.push((out, true));
+                        }
+                    }
+                    _ => return false,
+                }
+            }
+        }
+    }
+
+    // Step 2: Forward CFG reachability from `(call_bb, call_op_idx)` proving no call, invoke,
+    // host op, or non-noop drop can execute before any op that reads a value in `tracked`.
+    let is_clobbering_effect = |kind: &OpKind| {
+        matches!(
+            kind,
+            OpKind::Call { .. }
+                | OpKind::Host { .. }
+                | OpKind::Drop {
+                    glue: DropGlue::Direct(_) | DropGlue::Dynamic,
+                    ..
+                }
+        )
+    };
+    let mut visited: BTreeSet<(RBlockId, bool)> = BTreeSet::new();
+    let mut queue: Vec<(RBlockId, usize, bool)> = Vec::new();
+    let call_block_ops_len = func.blocks[call_bb].plain_ops.len();
+    if call_op_idx < call_block_ops_len {
+        queue.push((call_bb, call_op_idx + 1, false));
+    } else if let RTerm::Invoke { normal, unwind, .. } = &func.blocks[call_bb].term {
+        if visited.insert((normal.block, false)) {
+            queue.push((normal.block, 0, false));
+        }
+        if visited.insert((unwind.block, true)) {
+            queue.push((unwind.block, 0, true));
+        }
+    } else {
+        return false;
+    }
+
+    while let Some((bb, start_idx, mut saw_effect)) = queue.pop() {
+        let block = &func.blocks[bb];
+        let mut hit_redef = false;
+        for (idx, op) in block.plain_ops.iter().enumerate().skip(start_idx) {
+            if bb == call_bb && idx == call_op_idx {
+                hit_redef = true;
+                break;
+            }
+            if saw_effect && op.kind.uses().iter().any(|u| tracked.contains_key(u)) {
+                return false;
+            }
+            if is_clobbering_effect(&op.kind) {
+                saw_effect = true;
+            }
+        }
+        if hit_redef {
+            continue;
+        }
+        if bb == call_bb && call_op_idx == block.plain_ops.len() {
+            // Re-entered the `Invoke` that redefines `res`; stop this path.
+            continue;
+        }
+        if matches!(block.term, RTerm::Invoke { .. }) {
+            saw_effect = true;
+        }
+        for (target, _) in block.term.edges() {
+            if visited.insert((target, saw_effect)) {
+                queue.push((target, 0, saw_effect));
+            }
+        }
+    }
+    true
+}
+
 fn audit_identity_free_callee(
     shared: &SharedFuncAudit<'_>,
     callee_str: &str,
@@ -5729,6 +5923,27 @@ fn audit_identity_free_callee(
         && callee_is_slot_identity_free_rc_op(shared, callee_str, args, v)
     {
         return CalleeIdentityOutcome::Consumed;
+    }
+    // Read-only key lookups on active native collections only read `*args[1]` by value (never
+    // storing `&Q`, observing its pointer identity, or inspecting `String::capacity`).
+    if kind == GetRefAuditKind::Direct && args.len() == 2 && args[1] == v && args[0] != v {
+        if let Some(info) = shared.supported_map_items.get(callee_str) {
+            if shared.active_maps.contains(&info.map_ty)
+                && matches!(
+                    info.op,
+                    CollectionItemOp::Basic(
+                        MapOp::Get
+                            | MapOp::ContainsKey
+                            | MapOp::GetKeyValue
+                            | MapOp::GetMut
+                            | MapOp::Remove
+                            | MapOp::RemoveEntry
+                    )
+                )
+            {
+                return CalleeIdentityOutcome::Consumed;
+            }
+        }
     }
     if shared.supported_map_items.contains_key(callee_str)
         || shared.excluded_replaced_bodies.contains_key(callee_str)
@@ -13619,6 +13834,21 @@ impl<'a, 'b> NativeTypeAuditor<'a, 'b> {
                 }
             } else if matches!(
                 op_kind,
+                CollectionItemOp::BTreeOrdered(
+                    StandardOperation::BTreeMapValuesNext
+                        | StandardOperation::BTreeMapValuesNextBack
+                )
+            ) && self.shared.active_maps.contains(&map_ty)
+            {
+                if let Some(res) = op.result {
+                    if !btree_values_next_result_is_immediate_deref_only(
+                        self.func, b_id, op_idx, res,
+                    ) {
+                        self.audit.maps_with_values_next_reuse_unsafe.insert(map_ty);
+                    }
+                }
+            } else if matches!(
+                op_kind,
                 CollectionItemOp::Basic(MapOp::Get)
                     | CollectionItemOp::HashAux(HashAuxOp::IterNext(
                         HashIterFamily::MapValues | HashIterFamily::SetIter
@@ -13733,6 +13963,17 @@ impl<'a, 'b> NativeTypeAuditor<'a, 'b> {
                         self.audit.maps_with_get_identity.insert(info.map_ty);
                     }
                 }
+            }
+            CollectionItemOp::BTreeOrdered(
+                StandardOperation::BTreeMapValues
+                | StandardOperation::BTreeMapValuesNext
+                | StandardOperation::BTreeMapValuesNextBack
+                | StandardOperation::BTreeMapValuesClone
+                | StandardOperation::BTreeMapValuesDefault,
+            ) => {
+                self.audit
+                    .maps_with_values_next_reuse_unsafe
+                    .insert(info.map_ty);
             }
             CollectionItemOp::Basic(
                 MapOp::New
@@ -15101,6 +15342,7 @@ pub(super) fn prove_map_extensions<F: std::borrow::Borrow<Func>>(
                     value_clone,
                     obj_id_raw_ptr,
                     string_key_cap_unobserved: false,
+                    btree_values_reuse_slot: false,
                 },
             );
         }

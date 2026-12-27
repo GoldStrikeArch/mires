@@ -14,26 +14,638 @@
 //!   wrapped in `{ ptr: carrier }`; when newtype-erased (`!table.is_indirect(ty)`), the JS value
 //!   is `carrier` directly and `&Rc<T>` / `&mut Rc<T>` arrives as a `{ $b, $o }` slot.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
-use mires_jir_ssa::repr::{Op, Proj, Root, ValueId};
+use mires_jir_ssa::repr::{CellId, Func, Op, OpKind, Proj, RBlockId, RTerm, Root, ValueId};
 use mires_jsast::jsast::{self, BinOp, CompoundOp, Expr, Stmt, UnOp};
 use mires_jsast::ptr;
 use mires_object::item::JsName;
 use mires_object::jir::interns::Interns;
-use mires_object::jir::semantic::StandardOperation;
+use mires_object::jir::semantic::{CallSemantic, CastKind, DropGlue, StandardOperation};
 use mires_object::jir::types::{
     AdtKind, BoundaryKind, EnumRepr, FieldKey, RepresentationCandidate, SpecializedEnumRepr,
     TypeId, TypeKind, TypeTable,
 };
 use mires_runtime::rt_helper::ShimHelper;
 
+use crate::analysis::heap::native_rc::{is_global_weak_ty, EphemeralPtrEqWeakOps};
 use crate::jir::decline::OpClass;
 use crate::lower::WholeProgramPlans;
 
 use super::super::ast_util::{call_rt, TypedArrayKind, TypedArrayKindExt};
 use super::super::{decline, shim_call, value, JsCx, Res};
 use super::Lowered;
+
+/// Lowering-side ephemeral `Rc::downgrade` + `Weak::ptr_eq` + `Drop` `$wc` elision detector.
+///
+/// Extends `analysis::heap::native_rc::find_ephemeral_ptr_eq_weak_ops` with three critical
+/// real-world MIR patterns:
+/// 1. `OpKind::CellAlloc(c)` in entry block `bb0` while the ephemeral `CellStore`/`BorrowView`/
+///    `Drop` lives inside a branch block `bbN` (`if`/`match`/`loop`, such as `diff_element`'s
+///    `Value::Handler` `Rc::ptr_eq` arm in Preact): `CellAlloc` merely declares storage and never
+///    observes the `Weak` value.
+/// 2. Reused MIR local cells across disjoint blocks where every block's first non-`CellAlloc`
+///    access is `CellStore`, the cell has no `RawView`/terminator use, and every store to that
+///    cell in the entire function belongs to an accepted ephemeral candidate.
+/// 3. Single-predecessor linear `Goto` chains (`bb0 -> Goto(bb1) -> ... -> Goto(bbk)` with empty
+///    block params) and `[Proj::Deref]` reborrows of `&Weak`.
+#[expect(
+    clippy::too_many_lines,
+    reason = "fail-closed whole-function verifier for ephemeral NativeRcDowngrade + NativeWeakPtrEq + Drop chains"
+)]
+fn find_ephemeral_ptr_eq_weak_ops_for_lowering(
+    func: &Func,
+    table: &TypeTable,
+) -> EphemeralPtrEqWeakOps {
+    let has_weak_ptr_eq = func.blocks.iter().any(|block| {
+        block.plain_ops.iter().any(|op| {
+            matches!(
+                op.kind,
+                OpKind::Call {
+                    semantic: CallSemantic::Standard(StandardOperation::NativeWeakPtrEq),
+                    ..
+                }
+            )
+        })
+    });
+    if !has_weak_ptr_eq {
+        return EphemeralPtrEqWeakOps::default();
+    }
+
+    // Build maximal single-predecessor unconditional `Goto` linear chains (with empty params).
+    let n_blocks = func.blocks.len();
+    let mut pred_count = vec![0u32; n_blocks];
+    let mut goto_succ: Vec<Option<usize>> = vec![None; n_blocks];
+    for (bi, block) in func.blocks.iter().enumerate() {
+        for (target, _) in block.term.edges() {
+            if let Some(c) = pred_count.get_mut(target.0 as usize) {
+                *c = c.saturating_add(1);
+            }
+        }
+        if let RTerm::Goto(target) = &block.term {
+            let succ = target.block.0 as usize;
+            if succ != bi
+                && target.args.is_empty()
+                && func
+                    .blocks
+                    .get(target.block)
+                    .is_some_and(|b| b.params.is_empty())
+            {
+                goto_succ[bi] = Some(succ);
+            }
+        }
+    }
+
+    let mut chain_id_of = vec![usize::MAX; n_blocks];
+    let mut chains: Vec<Vec<usize>> = Vec::new();
+    for start in 0..n_blocks {
+        if chain_id_of[start] != usize::MAX {
+            continue;
+        }
+        // Only start a chain at a block that is NOT the sole-pred Goto continuation of another.
+        let is_continuation =
+            pred_count[start] == 1 && (0..n_blocks).any(|p| goto_succ[p] == Some(start));
+        if is_continuation {
+            continue;
+        }
+        let cid = chains.len();
+        let mut chain = Vec::new();
+        let mut cur = start;
+        while chain_id_of[cur] == usize::MAX {
+            chain_id_of[cur] = cid;
+            chain.push(cur);
+            match goto_succ[cur] {
+                Some(next) if pred_count[next] == 1 => cur = next,
+                _ => break,
+            }
+        }
+        chains.push(chain);
+    }
+    // Fallback for any pure-cycle blocks not reached above: give each its own 1-block chain.
+    for (bi, cid_slot) in chain_id_of.iter_mut().enumerate() {
+        if *cid_slot == usize::MAX {
+            let cid = chains.len();
+            *cid_slot = cid;
+            chains.push(vec![bi]);
+        }
+    }
+
+    const MULTI_CHAIN: usize = usize::MAX - 1;
+    const UNSEEN_CHAIN: usize = usize::MAX;
+    let mut val_use_chain = vec![UNSEEN_CHAIN; func.values.len()];
+    let mut val_in_term = vec![false; func.values.len()];
+    let mut cell_use_chain = vec![UNSEEN_CHAIN; func.cells.len()];
+    let mut cell_in_term = vec![false; func.cells.len()];
+    let mut cell_has_raw_view = vec![false; func.cells.len()];
+    let mut cell_store_count = vec![0u32; func.cells.len()];
+    let mut cell_first_non_alloc_is_store: Vec<bool> = vec![true; func.cells.len()];
+
+    let mark_chain = |slot: &mut usize, cid: usize| {
+        if *slot == UNSEEN_CHAIN {
+            *slot = cid;
+        } else if *slot != cid {
+            *slot = MULTI_CHAIN;
+        }
+    };
+
+    for (cid, chain) in chains.iter().enumerate() {
+        let mut seen_cell_in_chain: BTreeSet<CellId> = BTreeSet::new();
+        for &bi in chain {
+            let block = &func.blocks[RBlockId(bi as u32)];
+            for op in &block.plain_ops {
+                op.kind.for_each_use(|u| {
+                    if let Some(slot) = val_use_chain.get_mut(u.0 as usize) {
+                        mark_chain(slot, cid);
+                    }
+                });
+                // Intentionally ignore `OpKind::CellAlloc(c)` (emitted in `bb0` for every local).
+                let cell_access = match &op.kind {
+                    OpKind::CellStore { cell, .. } => Some((*cell, true, false)),
+                    OpKind::CellLoad(c)
+                    | OpKind::BorrowView {
+                        root: Root::Cell(c),
+                        ..
+                    }
+                    | OpKind::Drop {
+                        root: Root::Cell(c),
+                        ..
+                    } => Some((*c, false, false)),
+                    OpKind::RawView {
+                        root: Root::Cell(c),
+                        ..
+                    } => Some((*c, false, true)),
+                    _ => None,
+                };
+                if let Some((c, is_store, is_raw)) = cell_access {
+                    let cidx = c.0 as usize;
+                    if let Some(slot) = cell_use_chain.get_mut(cidx) {
+                        mark_chain(slot, cid);
+                    }
+                    if is_raw {
+                        if let Some(flag) = cell_has_raw_view.get_mut(cidx) {
+                            *flag = true;
+                        }
+                    }
+                    if is_store {
+                        if let Some(cnt) = cell_store_count.get_mut(cidx) {
+                            *cnt = cnt.saturating_add(1);
+                        }
+                    }
+                    if seen_cell_in_chain.insert(c) && !is_store {
+                        if let Some(flag) = cell_first_non_alloc_is_store.get_mut(cidx) {
+                            *flag = false;
+                        }
+                    }
+                }
+            }
+            block.term.for_each_use(|u| {
+                if let Some(slot) = val_use_chain.get_mut(u.0 as usize) {
+                    mark_chain(slot, cid);
+                }
+                if let Some(flag) = val_in_term.get_mut(u.0 as usize) {
+                    *flag = true;
+                }
+            });
+            if let RTerm::Invoke { op, .. } = &block.term {
+                match &op.kind {
+                    OpKind::CellLoad(c)
+                    | OpKind::CellStore { cell: c, .. }
+                    | OpKind::BorrowView {
+                        root: Root::Cell(c),
+                        ..
+                    }
+                    | OpKind::RawView {
+                        root: Root::Cell(c),
+                        ..
+                    }
+                    | OpKind::Drop {
+                        root: Root::Cell(c),
+                        ..
+                    } => {
+                        if let Some(flag) = cell_in_term.get_mut(c.0 as usize) {
+                            *flag = true;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    let val_local_to_chain = |v: ValueId, cid: usize| -> bool {
+        let idx = v.0 as usize;
+        !val_in_term.get(idx).copied().unwrap_or(true)
+            && matches!(
+                val_use_chain.get(idx).copied(),
+                Some(c) if c == cid || c == UNSEEN_CHAIN
+            )
+    };
+    let cell_eligible_in_chain = |c: CellId, cid: usize, chain_stores: u32| -> bool {
+        let idx = c.0 as usize;
+        !cell_in_term.get(idx).copied().unwrap_or(true)
+            && !cell_has_raw_view.get(idx).copied().unwrap_or(true)
+            && chain_stores == 1
+            && (cell_use_chain.get(idx).copied() == Some(cid)
+                || cell_first_non_alloc_is_store
+                    .get(idx)
+                    .copied()
+                    .unwrap_or(false))
+    };
+
+    struct EphemeralCand {
+        downgrade_val: ValueId,
+        start_pos: usize,
+        last_pos: usize,
+        weak_vals: BTreeSet<ValueId>,
+        weak_cells: BTreeSet<CellId>,
+        drop_args: Vec<ValueId>,
+        drop_positions: Vec<(usize, usize)>,
+        op_loc: (usize, usize),
+    }
+
+    let mut all_cands: Vec<(usize, EphemeralCand)> = Vec::new();
+
+    for (cid, chain) in chains.iter().enumerate() {
+        let mut flat_ops: Vec<(usize, usize, &Op)> = Vec::new();
+        let mut has_ptr_eq_here = false;
+        let mut chain_cell_stores: BTreeMap<CellId, u32> = BTreeMap::new();
+        for &bi in chain {
+            for (oi, op) in func.blocks[RBlockId(bi as u32)]
+                .plain_ops
+                .iter()
+                .enumerate()
+            {
+                if matches!(
+                    op.kind,
+                    OpKind::Call {
+                        semantic: CallSemantic::Standard(StandardOperation::NativeWeakPtrEq),
+                        ..
+                    }
+                ) {
+                    has_ptr_eq_here = true;
+                }
+                if let OpKind::CellStore { cell, .. } = op.kind {
+                    *chain_cell_stores.entry(cell).or_default() += 1;
+                }
+                flat_ops.push((bi, oi, op));
+            }
+        }
+        if !has_ptr_eq_here {
+            continue;
+        }
+
+        let mut cands: Vec<EphemeralCand> = Vec::new();
+        for (start_pos, &(start_bi, start_oi, op)) in flat_ops.iter().enumerate() {
+            let OpKind::Call {
+                semantic: CallSemantic::Standard(StandardOperation::NativeRcDowngrade),
+                args,
+                ..
+            } = &op.kind
+            else {
+                continue;
+            };
+            let (Some(w), true) = (op.result, args.len() == 1) else {
+                continue;
+            };
+            if !func.ty(w).is_some_and(|t| is_global_weak_ty(table, t))
+                || !val_local_to_chain(w, cid)
+            {
+                continue;
+            }
+
+            let mut weak_vals = BTreeSet::from([w]);
+            let mut weak_cells = BTreeSet::new();
+            let mut weak_refs = BTreeSet::new();
+            let mut drop_args = Vec::new();
+            let mut drop_positions = Vec::new();
+            let mut saw_ptr_eq = false;
+            let mut saw_drop = false;
+            let mut last_pos = start_pos;
+            let mut valid = true;
+
+            let mut changed = true;
+            while changed && valid {
+                changed = false;
+                for (pos, &(ubi, uoi, uop)) in flat_ops.iter().enumerate() {
+                    let mut touches_val_or_ref = false;
+                    uop.kind.for_each_use(|u| {
+                        if weak_vals.contains(&u) || weak_refs.contains(&u) {
+                            touches_val_or_ref = true;
+                        }
+                    });
+                    let touches_cell = match &uop.kind {
+                        OpKind::CellAlloc(_) => false,
+                        OpKind::CellLoad(c)
+                        | OpKind::CellStore { cell: c, .. }
+                        | OpKind::BorrowView {
+                            root: Root::Cell(c),
+                            ..
+                        }
+                        | OpKind::RawView {
+                            root: Root::Cell(c),
+                            ..
+                        }
+                        | OpKind::Drop {
+                            root: Root::Cell(c),
+                            ..
+                        } => weak_cells.contains(c),
+                        _ => false,
+                    };
+                    if !touches_val_or_ref && !touches_cell {
+                        continue;
+                    }
+                    if pos <= start_pos {
+                        valid = false;
+                        break;
+                    }
+                    last_pos = last_pos.max(pos);
+                    match &uop.kind {
+                        OpKind::Copy(u)
+                        | OpKind::Move(u)
+                        | OpKind::Cast {
+                            kind: CastKind::Subtype,
+                            v: u,
+                            ..
+                        } if weak_vals.contains(u) => {
+                            let Some(r) = uop.result.filter(|&r| val_local_to_chain(r, cid)) else {
+                                valid = false;
+                                break;
+                            };
+                            if weak_vals.insert(r) {
+                                changed = true;
+                            }
+                        }
+                        OpKind::Copy(u)
+                        | OpKind::Move(u)
+                        | OpKind::Cast {
+                            kind: CastKind::Subtype,
+                            v: u,
+                            ..
+                        } if weak_refs.contains(u) => {
+                            let Some(r) = uop.result.filter(|&r| val_local_to_chain(r, cid)) else {
+                                valid = false;
+                                break;
+                            };
+                            if weak_refs.insert(r) {
+                                changed = true;
+                            }
+                        }
+                        OpKind::CellStore { cell, v } if weak_vals.contains(v) => {
+                            let local_stores = chain_cell_stores.get(cell).copied().unwrap_or(0);
+                            if !cell_eligible_in_chain(*cell, cid, local_stores) {
+                                valid = false;
+                                break;
+                            }
+                            if weak_cells.insert(*cell) {
+                                changed = true;
+                            }
+                        }
+                        OpKind::CellLoad(c) if weak_cells.contains(c) => {
+                            let Some(r) = uop.result.filter(|&r| val_local_to_chain(r, cid)) else {
+                                valid = false;
+                                break;
+                            };
+                            if weak_vals.insert(r) {
+                                changed = true;
+                            }
+                        }
+                        OpKind::BorrowView {
+                            root: Root::Value(rv),
+                            path,
+                            ..
+                        } if path.is_empty() && weak_vals.contains(rv) => {
+                            let Some(r) = uop.result.filter(|&r| val_local_to_chain(r, cid)) else {
+                                valid = false;
+                                break;
+                            };
+                            if weak_refs.insert(r) {
+                                changed = true;
+                            }
+                        }
+                        OpKind::BorrowView {
+                            root: Root::Value(rv),
+                            path,
+                            ..
+                        } if path.as_slice() == [Proj::Deref] && weak_refs.contains(rv) => {
+                            let Some(r) = uop.result.filter(|&r| val_local_to_chain(r, cid)) else {
+                                valid = false;
+                                break;
+                            };
+                            if weak_refs.insert(r) {
+                                changed = true;
+                            }
+                        }
+                        OpKind::BorrowView {
+                            root: Root::Cell(c),
+                            path,
+                            ..
+                        } if path.is_empty() && weak_cells.contains(c) => {
+                            let Some(r) = uop.result.filter(|&r| val_local_to_chain(r, cid)) else {
+                                valid = false;
+                                break;
+                            };
+                            if weak_refs.insert(r) {
+                                changed = true;
+                            }
+                        }
+                        OpKind::Call {
+                            semantic: CallSemantic::Standard(StandardOperation::NativeWeakPtrEq),
+                            args: call_args,
+                            ..
+                        } if call_args.len() == 2
+                            && !weak_vals.contains(&call_args[0])
+                            && !weak_vals.contains(&call_args[1])
+                            && (weak_refs.contains(&call_args[0])
+                                || weak_refs.contains(&call_args[1])) =>
+                        {
+                            saw_ptr_eq = true;
+                        }
+                        OpKind::Call {
+                            semantic: CallSemantic::Standard(StandardOperation::NativeWeakDrop),
+                            args: call_args,
+                            ..
+                        } if call_args.len() == 1 && weak_refs.contains(&call_args[0]) => {
+                            saw_drop = true;
+                            drop_args.push(call_args[0]);
+                            drop_positions.push((ubi, uoi));
+                        }
+                        OpKind::Drop {
+                            root: Root::Value(rv),
+                            path,
+                            ..
+                        } if path.is_empty() && weak_vals.contains(rv) => {
+                            saw_drop = true;
+                            drop_positions.push((ubi, uoi));
+                        }
+                        OpKind::Drop {
+                            root: Root::Cell(c),
+                            path,
+                            ..
+                        } if path.is_empty() && weak_cells.contains(c) => {
+                            saw_drop = true;
+                            drop_positions.push((ubi, uoi));
+                        }
+                        _ => {
+                            valid = false;
+                            break;
+                        }
+                    }
+                }
+            }
+            if !valid || !saw_ptr_eq || !saw_drop {
+                continue;
+            }
+            drop_args.sort_unstable();
+            drop_args.dedup();
+            drop_positions.sort_unstable();
+            drop_positions.dedup();
+            cands.push(EphemeralCand {
+                downgrade_val: w,
+                start_pos,
+                last_pos,
+                weak_vals,
+                weak_cells,
+                drop_args,
+                drop_positions,
+                op_loc: (start_bi, start_oi),
+            });
+        }
+
+        let mut alive = vec![true; cands.len()];
+        loop {
+            let mut allowed_drop_locs = BTreeSet::new();
+            for (ci, c) in cands.iter().enumerate() {
+                if alive[ci] {
+                    allowed_drop_locs.extend(c.drop_positions.iter().copied());
+                }
+            }
+            let mut removed_any = false;
+            for (ci, c) in cands.iter().enumerate() {
+                if !alive[ci] {
+                    continue;
+                }
+                let window_ok = (c.start_pos + 1..=c.last_pos).all(|k| {
+                    let (kbi, koi, kop) = flat_ops[k];
+                    match &kop.kind {
+                        OpKind::Const(_)
+                        | OpKind::Copy(_)
+                        | OpKind::Move(_)
+                        | OpKind::Aggregate { .. }
+                        | OpKind::Repeat { .. }
+                        | OpKind::Field { .. }
+                        | OpKind::SetField { .. }
+                        | OpKind::Discriminant(_)
+                        | OpKind::SetDiscriminant { .. }
+                        | OpKind::CellAlloc(_)
+                        | OpKind::CellLoad(_)
+                        | OpKind::CellStore { .. }
+                        | OpKind::BorrowView { .. }
+                        | OpKind::RawView { .. }
+                        | OpKind::SliceView { .. }
+                        | OpKind::Deref(_)
+                        | OpKind::Binary { .. }
+                        | OpKind::Unary { .. }
+                        | OpKind::VtableEq { .. }
+                        | OpKind::SpillRead(_)
+                        | OpKind::SpillWrite { .. }
+                        | OpKind::Cast {
+                            kind:
+                                CastKind::Subtype
+                                | CastKind::IntToInt
+                                | CastKind::FloatToInt
+                                | CastKind::FloatToFloat
+                                | CastKind::IntToFloat,
+                            ..
+                        }
+                        | OpKind::Drop {
+                            glue: DropGlue::None,
+                            ..
+                        } => true,
+                        OpKind::Call {
+                            semantic:
+                                CallSemantic::Standard(
+                                    StandardOperation::NativeRcDowngrade
+                                    | StandardOperation::NativeWeakPtrEq
+                                    | StandardOperation::NativeRcDeref
+                                    | StandardOperation::RcDeref,
+                                ),
+                            ..
+                        } => true,
+                        OpKind::Call {
+                            semantic: CallSemantic::Standard(StandardOperation::NativeWeakDrop),
+                            ..
+                        }
+                        | OpKind::Drop { .. } => allowed_drop_locs.contains(&(kbi, koi)),
+                        _ => false,
+                    }
+                });
+                if !window_ok {
+                    alive[ci] = false;
+                    removed_any = true;
+                }
+            }
+            if !removed_any {
+                break;
+            }
+        }
+
+        for (ci, c) in cands.into_iter().enumerate() {
+            if alive[ci] {
+                all_cands.push((cid, c));
+            }
+        }
+    }
+
+    // Fail-closed cell-consistency check: `try_lower_inline_native_rc_drop` keys cell elision by
+    // `CellId`, so only retain candidates whose `weak_cells` have EVERY store in the function
+    // covered by accepted ephemeral candidates (preventing mis-elision of a reused non-ephemeral
+    // cell drop in another branch).
+    let mut kept = vec![true; all_cands.len()];
+    loop {
+        let mut covered_stores: BTreeMap<CellId, u32> = BTreeMap::new();
+        for (i, (_, c)) in all_cands.iter().enumerate() {
+            if kept[i] {
+                for &cell in &c.weak_cells {
+                    *covered_stores.entry(cell).or_default() += 1;
+                }
+            }
+        }
+        let mut changed = false;
+        for (i, (_, c)) in all_cands.iter().enumerate() {
+            if !kept[i] {
+                continue;
+            }
+            let all_cells_fully_covered = c.weak_cells.iter().all(|cell| {
+                let total = cell_store_count.get(cell.0 as usize).copied().unwrap_or(0);
+                let covered = covered_stores.get(cell).copied().unwrap_or(0);
+                total > 0 && covered == total
+            });
+            if !all_cells_fully_covered {
+                kept[i] = false;
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+
+    let mut out = EphemeralPtrEqWeakOps::default();
+    for (i, (_, c)) in all_cands.into_iter().enumerate() {
+        if !kept[i] {
+            continue;
+        }
+        out.elided_downgrade_vals.insert(c.downgrade_val);
+        out.elided_weak_vals.extend(c.weak_vals);
+        out.elided_weak_cells.extend(c.weak_cells);
+        out.elided_weak_drop_args.extend(c.drop_args);
+        out.elided_ops.insert(c.op_loc);
+        for drop_loc in c.drop_positions {
+            out.elided_ops.insert(drop_loc);
+        }
+    }
+    out
+}
 
 const RC_STRONG: &str = "$rc";
 const RC_WEAK: &str = "$wc";
@@ -1384,8 +1996,7 @@ impl JsCx<'_> {
         let r_expr = self.expr_of(*recv)?;
         let mut prelude = Vec::new();
         let carrier = self.unwrap_native_rc_ref(rc_ty, r_expr, &mut prelude);
-        let ephemeral =
-            crate::analysis::heap::native_rc::find_ephemeral_ptr_eq_weak_ops(self.func, self.table);
+        let ephemeral = find_ephemeral_ptr_eq_weak_ops_for_lowering(self.func, self.table);
         if ephemeral.elided_downgrade_vals.contains(&res_v) {
             return Ok(Some(Lowered::Value(
                 prelude,
@@ -2257,8 +2868,7 @@ impl JsCx<'_> {
         let Some(pointee) = self.classify_weak_ty(weak_ty) else {
             return Ok(None);
         };
-        let ephemeral =
-            crate::analysis::heap::native_rc::find_ephemeral_ptr_eq_weak_ops(self.func, self.table);
+        let ephemeral = find_ephemeral_ptr_eq_weak_ops_for_lowering(self.func, self.table);
         if ephemeral.elided_weak_drop_args.contains(recv) {
             return Ok(Some(Lowered::Done(Vec::new())));
         }
@@ -2839,9 +3449,7 @@ impl JsCx<'_> {
 
         if let Some(pointee) = self.classify_weak_ty(target_ty) {
             if !nullable && path.is_empty() {
-                let ephemeral = crate::analysis::heap::native_rc::find_ephemeral_ptr_eq_weak_ops(
-                    self.func, self.table,
-                );
+                let ephemeral = find_ephemeral_ptr_eq_weak_ops_for_lowering(self.func, self.table);
                 let is_elided = match root {
                     Root::Value(v) => ephemeral.elided_weak_vals.contains(v),
                     Root::Cell(c) => ephemeral.elided_weak_cells.contains(c),
@@ -4316,6 +4924,767 @@ mod tests {
                 && !js.contains("_rc_raw_map")
                 && !js.contains("mires_rc_as_ptr_item"),
             "rcfree NativeRcAsPtr must inline directly to bare JS object without .$v or _rc_raw_map:\n{js}"
+        );
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "verifies ephemeral Rc::ptr_eq $wc elision across bb0 CellAlloc + branch, linear Goto chain, and fail-closed reused cell"
+    )]
+    fn wave7a_ephemeral_ptr_eq_elides_wc_across_branch_and_goto_chain_and_fails_closed_on_reused_cell(
+    ) {
+        use crate::analysis::byte_views::ByteViewPlan;
+        use crate::lower::js::host::{DropGlueIndex, ItemIndex};
+        use crate::lower::js::unsize::VtableIndex;
+        use crate::lower::{LowerInput, WholeProgramPlans};
+        use mires_jir_ssa::repr::{
+            BlockTarget, FuncBuilder, OpKind, RCallee, RTerm, Root, SwitchCase,
+        };
+        use mires_object::index_vec::IndexVec;
+        use mires_object::jir::interns::Interns;
+        use mires_object::jir::origin::{CallerLocation, OriginId};
+        use mires_object::jir::semantic::{
+            AbiSignature, Body, BodySemantic, CallSemantic, ConstTree, DefinitionId, DirectItemRef,
+            DropGlue, FnBody, ItemId, Signature, StandardOperation,
+        };
+        use mires_object::jir::types::{
+            AdtKind, DropKind, FieldDescriptor, FieldKey, HeapAllocator, IntWidth, JsFacts,
+            JsShape, LayoutFacts, NominalAbi, PinnedBoundary, PointerForm, StructCandidate,
+            StructMeta, TypeDescriptor, TypeId, TypeKind,
+        };
+        use std::num::NonZeroU64;
+
+        let mut interns = Interns::new();
+        let nz4 = NonZeroU64::new(4).unwrap();
+        let s_rc = interns.intern_str("Rc");
+        let s_weak = interns.intern_str("Weak");
+        let s_global = interns.intern_str("Global");
+        let s_inner = interns.intern_str("RcInner");
+        let s_strong = interns.intern_str("strong");
+        let s_weak_f = interns.intern_str("weak");
+        let s_val = interns.intern_str("value");
+        let s_ptr = interns.intern_str("ptr");
+        let s_alloc = interns.intern_str("alloc");
+        let s_downgrade = interns.intern_str("rc_downgrade");
+        let s_ptr_eq = interns.intern_str("weak_ptr_eq");
+        let s_weak_drop = interns.intern_str("weak_drop_glue");
+        let s_opaque = interns.intern_str("opaque_hook");
+        let rc_def = DefinitionId {
+            crate_id: 2,
+            local_hash: 800,
+        };
+        let weak_def = DefinitionId {
+            crate_id: 2,
+            local_hash: 801,
+        };
+
+        let bool_ty = TypeId(1);
+        let u32_ty = TypeId(2);
+        let global_ty = TypeId(3);
+        let inner_ty = TypeId(4);
+        let ptr_inner_ty = TypeId(5);
+        let rc_ty = TypeId(6);
+        let ref_rc_ty = TypeId(7);
+        let weak_ty = TypeId(8);
+        let ref_weak_ty = TypeId(9);
+        let unit_ty = TypeId(10);
+
+        interns.types.insert(TypeDescriptor {
+            id: bool_ty,
+            name: None,
+            kind: TypeKind::Bool,
+            layout: LayoutFacts::sized(1, NonZeroU64::new(1).unwrap()),
+            js: JsFacts::plain(bool_ty),
+        });
+        interns.types.insert(TypeDescriptor {
+            id: u32_ty,
+            name: None,
+            kind: TypeKind::Integer {
+                signed: false,
+                width: IntWidth::W32,
+            },
+            layout: LayoutFacts::sized(4, nz4),
+            js: JsFacts::plain(u32_ty),
+        });
+        interns.types.insert(TypeDescriptor {
+            id: global_ty,
+            name: Some(s_global),
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 2,
+                    local_hash: 790,
+                },
+                args: Vec::new(),
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: s_global,
+                    fields: IndexVec::new(),
+                    meta: StructMeta::default(),
+                },
+            },
+            layout: LayoutFacts::zst(),
+            js: JsFacts::plain(global_ty),
+        });
+        interns.types.insert(TypeDescriptor {
+            id: inner_ty,
+            name: Some(s_inner),
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 2,
+                    local_hash: 791,
+                },
+                args: vec![u32_ty],
+                abi: NominalAbi::C,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: s_inner,
+                    fields: IndexVec::from(vec![
+                        FieldDescriptor {
+                            key: FieldKey::Name(s_strong),
+                            ty: u32_ty,
+                            offset: 0,
+                        },
+                        FieldDescriptor {
+                            key: FieldKey::Name(s_weak_f),
+                            ty: u32_ty,
+                            offset: 4,
+                        },
+                        FieldDescriptor {
+                            key: FieldKey::Name(s_val),
+                            ty: u32_ty,
+                            offset: 8,
+                        },
+                    ]),
+                    meta: StructMeta::default(),
+                },
+            },
+            layout: LayoutFacts::sized(12, nz4),
+            js: JsFacts::plain(inner_ty),
+        });
+        interns.types.insert(TypeDescriptor {
+            id: ptr_inner_ty,
+            name: None,
+            kind: TypeKind::RawPointer {
+                pointee: inner_ty,
+                mutable: false,
+            },
+            layout: LayoutFacts::sized(4, nz4),
+            js: JsFacts::plain(ptr_inner_ty),
+        });
+        interns.types.insert(TypeDescriptor {
+            id: rc_ty,
+            name: Some(s_rc),
+            kind: TypeKind::Adt {
+                def: rc_def,
+                args: vec![u32_ty, global_ty],
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: s_rc,
+                    fields: IndexVec::from(vec![
+                        FieldDescriptor {
+                            key: FieldKey::Name(s_ptr),
+                            ty: ptr_inner_ty,
+                            offset: 0,
+                        },
+                        FieldDescriptor {
+                            key: FieldKey::Name(s_alloc),
+                            ty: global_ty,
+                            offset: 4,
+                        },
+                    ]),
+                    meta: StructMeta {
+                        candidate: StructCandidate::Rc(HeapAllocator::Global),
+                        ..StructMeta::default()
+                    },
+                },
+            },
+            layout: LayoutFacts::sized(4, nz4).with_drop(DropKind::Own),
+            js: JsFacts {
+                is_indirect: true,
+                needs_clone: true,
+                ..JsFacts::plain(rc_ty)
+            },
+        });
+        interns.types.insert(TypeDescriptor {
+            id: ref_rc_ty,
+            name: None,
+            kind: TypeKind::Reference {
+                pointee: rc_ty,
+                mutable: false,
+            },
+            layout: LayoutFacts::sized(4, nz4),
+            js: JsFacts {
+                shape: JsShape::Pointer(PointerForm::Thin),
+                ..JsFacts::plain(ref_rc_ty)
+            },
+        });
+        interns.types.insert(TypeDescriptor {
+            id: weak_ty,
+            name: Some(s_weak),
+            kind: TypeKind::Adt {
+                def: weak_def,
+                args: vec![u32_ty, global_ty],
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: s_weak,
+                    fields: IndexVec::from(vec![
+                        FieldDescriptor {
+                            key: FieldKey::Name(s_ptr),
+                            ty: ptr_inner_ty,
+                            offset: 0,
+                        },
+                        FieldDescriptor {
+                            key: FieldKey::Name(s_alloc),
+                            ty: global_ty,
+                            offset: 4,
+                        },
+                    ]),
+                    meta: StructMeta::default(),
+                },
+            },
+            layout: LayoutFacts::sized(4, nz4).with_drop(DropKind::Own),
+            js: JsFacts {
+                is_indirect: true,
+                needs_clone: true,
+                ..JsFacts::plain(weak_ty)
+            },
+        });
+        interns.types.insert(TypeDescriptor {
+            id: ref_weak_ty,
+            name: None,
+            kind: TypeKind::Reference {
+                pointee: weak_ty,
+                mutable: false,
+            },
+            layout: LayoutFacts::sized(4, nz4),
+            js: JsFacts {
+                shape: JsShape::Pointer(PointerForm::Thin),
+                ..JsFacts::plain(ref_weak_ty)
+            },
+        });
+        interns.types.insert(TypeDescriptor {
+            id: unit_ty,
+            name: None,
+            kind: TypeKind::Tuple(Vec::new()),
+            layout: LayoutFacts::zst(),
+            js: JsFacts::plain(unit_ty),
+        });
+
+        let heap = crate::analysis::heap::HeapPlan::test_unregistered().with_native_rc(true);
+
+        let lower_fn = |name: &str, func: mires_jir_ssa::repr::Func| -> String {
+            let opts = crate::opts::Opts::for_profile(mires_object::opts::Profile::ReleaseSpeed);
+            let body = Body::Function(FnBody {
+                item: func.item,
+                locals: IndexVec::new(),
+                blocks: IndexVec::new(),
+                semantic: BodySemantic::Ordinary,
+                signature: func.sig.clone(),
+            });
+            let js_name = JsName::new(name.to_owned());
+            let summary = ItemSummary::synthetic_available(js_name.clone(), None);
+            let empty_items = ItemIndex::new();
+            let empty_vtables = VtableIndex::new();
+            let drop_glue = DropGlueIndex::default();
+            let plans = WholeProgramPlans {
+                items: &empty_items,
+                drop_glue: &drop_glue,
+                vtables: &empty_vtables,
+                byte_views: ByteViewPlan::ProxyFreeElideScalar,
+                heap: &heap,
+                track_panic_unwind: false,
+                ..WholeProgramPlans::default()
+            };
+            let input = LowerInput {
+                name: &js_name,
+                summary: &summary,
+                body: crate::item::BodyRef::Decoded(&body),
+                origins: None,
+                interns: &interns,
+                table: &interns.types,
+                opts: &opts,
+                call_retargets: crate::lower::EMPTY_CALL_RETARGETS,
+                str_repr: crate::lower::StrWireRepr::Bytes,
+                origin_object: None,
+                plans: &plans,
+                ascii: None,
+            };
+            let verified = func
+                .into_verified::<crate::jir::repr::AnyStage>(input.table)
+                .expect("valid func");
+            let lowered = crate::lower::lower_func_probe(&input, &verified).expect("lower");
+            jsast::stmt_to_string(&lowered.decl)
+        };
+
+        let mk_item = |h: u64| ItemId {
+            definition: DefinitionId {
+                crate_id: 2,
+                local_hash: h,
+            },
+            instantiation: u128::from(h),
+        };
+        let weak_drop_glue = DropGlue::Direct(DirectItemRef {
+            item: mk_item(813),
+            link_name: s_weak_drop,
+        });
+        let o = OriginId(0);
+        let sig = Signature {
+            arguments: vec![bool_ty, ref_rc_ty, ref_rc_ty],
+            result: bool_ty,
+            abi: AbiSignature {
+                parameters: 3,
+                ..AbiSignature::default()
+            },
+        };
+
+        // Case 1: bb0 allocates CellAlloc(0)/CellAlloc(1) and branches to bb1 which does
+        // ephemeral downgrade + Weak::ptr_eq + Drop(Cell) (mirrors real MIR `if (h.TAG === 5)`).
+        let mut fb1 = FuncBuilder::new(mk_item(810), sig.clone());
+        let e = FuncBuilder::ENTRY;
+        let cond = fb1.param(bool_ty, o);
+        let a = fb1.param(ref_rc_ty, o);
+        let b = fb1.param(ref_rc_ty, o);
+        let bb_eq = fb1.block();
+        let bb_false = fb1.block();
+        let c0 = fb1.cell(weak_ty, false, o);
+        let c1 = fb1.cell(weak_ty, false, o);
+        fb1.effect(e, OpKind::CellAlloc(c0), o);
+        fb1.effect(e, OpKind::CellAlloc(c1), o);
+        fb1.terminate(
+            e,
+            RTerm::Switch {
+                scrut: cond,
+                scrut_ty: bool_ty,
+                cases: vec![SwitchCase {
+                    value: 1,
+                    target: BlockTarget::bare(bb_eq),
+                }],
+                default: BlockTarget::bare(bb_false),
+            },
+        );
+        let w0 = fb1.op(
+            bb_eq,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: mk_item(811),
+                    link_name: s_downgrade,
+                },
+                args: vec![a],
+                semantic: CallSemantic::Standard(StandardOperation::NativeRcDowngrade),
+                track_caller: CallerLocation::None,
+            },
+            weak_ty,
+            o,
+        );
+        fb1.effect(bb_eq, OpKind::CellStore { cell: c0, v: w0 }, o);
+        let r0 = fb1.op(
+            bb_eq,
+            OpKind::BorrowView {
+                root: Root::Cell(c0),
+                path: Vec::new(),
+                mutable: false,
+            },
+            ref_weak_ty,
+            o,
+        );
+        let w1 = fb1.op(
+            bb_eq,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: mk_item(811),
+                    link_name: s_downgrade,
+                },
+                args: vec![b],
+                semantic: CallSemantic::Standard(StandardOperation::NativeRcDowngrade),
+                track_caller: CallerLocation::None,
+            },
+            weak_ty,
+            o,
+        );
+        fb1.effect(bb_eq, OpKind::CellStore { cell: c1, v: w1 }, o);
+        let r1 = fb1.op(
+            bb_eq,
+            OpKind::BorrowView {
+                root: Root::Cell(c1),
+                path: Vec::new(),
+                mutable: false,
+            },
+            ref_weak_ty,
+            o,
+        );
+        let eq = fb1.op(
+            bb_eq,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: mk_item(812),
+                    link_name: s_ptr_eq,
+                },
+                args: vec![r0, r1],
+                semantic: CallSemantic::Standard(StandardOperation::NativeWeakPtrEq),
+                track_caller: CallerLocation::None,
+            },
+            bool_ty,
+            o,
+        );
+        fb1.effect(
+            bb_eq,
+            OpKind::Drop {
+                root: Root::Cell(c0),
+                path: Vec::new(),
+                glue: weak_drop_glue,
+            },
+            o,
+        );
+        fb1.effect(
+            bb_eq,
+            OpKind::Drop {
+                root: Root::Cell(c1),
+                path: Vec::new(),
+                glue: weak_drop_glue,
+            },
+            o,
+        );
+        fb1.terminate(bb_eq, RTerm::Return(Some(eq)));
+        let f_lit = fb1.op(
+            bb_false,
+            OpKind::Const(ConstTree::Scalar {
+                bits: 0,
+                width: IntWidth::W8,
+            }),
+            bool_ty,
+            o,
+        );
+        fb1.terminate(bb_false, RTerm::Return(Some(f_lit)));
+        let js_branch = lower_fn("branch_ptr_eq", fb1.finish());
+        assert!(
+            !js_branch.contains("$wc"),
+            "bb0 CellAlloc + branch ephemeral Rc::ptr_eq must elide all $wc churn:\n{js_branch}"
+        );
+
+        // Case 2: Linear single-predecessor Goto chain (bb_step1 -> bb_step2) also elides $wc.
+        let mut fb2 = FuncBuilder::new(mk_item(820), sig.clone());
+        let e = FuncBuilder::ENTRY;
+        let cond = fb2.param(bool_ty, o);
+        let a = fb2.param(ref_rc_ty, o);
+        let b = fb2.param(ref_rc_ty, o);
+        let bb_s1 = fb2.block();
+        let bb_s2 = fb2.block();
+        let bb_f2 = fb2.block();
+        let c0 = fb2.cell(weak_ty, false, o);
+        let c1 = fb2.cell(weak_ty, false, o);
+        fb2.effect(e, OpKind::CellAlloc(c0), o);
+        fb2.effect(e, OpKind::CellAlloc(c1), o);
+        fb2.terminate(
+            e,
+            RTerm::Switch {
+                scrut: cond,
+                scrut_ty: bool_ty,
+                cases: vec![SwitchCase {
+                    value: 1,
+                    target: BlockTarget::bare(bb_s1),
+                }],
+                default: BlockTarget::bare(bb_f2),
+            },
+        );
+        let w0 = fb2.op(
+            bb_s1,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: mk_item(811),
+                    link_name: s_downgrade,
+                },
+                args: vec![a],
+                semantic: CallSemantic::Standard(StandardOperation::NativeRcDowngrade),
+                track_caller: CallerLocation::None,
+            },
+            weak_ty,
+            o,
+        );
+        fb2.effect(bb_s1, OpKind::CellStore { cell: c0, v: w0 }, o);
+        let w1 = fb2.op(
+            bb_s1,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: mk_item(811),
+                    link_name: s_downgrade,
+                },
+                args: vec![b],
+                semantic: CallSemantic::Standard(StandardOperation::NativeRcDowngrade),
+                track_caller: CallerLocation::None,
+            },
+            weak_ty,
+            o,
+        );
+        fb2.effect(bb_s1, OpKind::CellStore { cell: c1, v: w1 }, o);
+        fb2.terminate(bb_s1, RTerm::Goto(BlockTarget::bare(bb_s2)));
+        let r0 = fb2.op(
+            bb_s2,
+            OpKind::BorrowView {
+                root: Root::Cell(c0),
+                path: Vec::new(),
+                mutable: false,
+            },
+            ref_weak_ty,
+            o,
+        );
+        let r1 = fb2.op(
+            bb_s2,
+            OpKind::BorrowView {
+                root: Root::Cell(c1),
+                path: Vec::new(),
+                mutable: false,
+            },
+            ref_weak_ty,
+            o,
+        );
+        let eq = fb2.op(
+            bb_s2,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: mk_item(812),
+                    link_name: s_ptr_eq,
+                },
+                args: vec![r0, r1],
+                semantic: CallSemantic::Standard(StandardOperation::NativeWeakPtrEq),
+                track_caller: CallerLocation::None,
+            },
+            bool_ty,
+            o,
+        );
+        fb2.effect(
+            bb_s2,
+            OpKind::Drop {
+                root: Root::Cell(c0),
+                path: Vec::new(),
+                glue: weak_drop_glue,
+            },
+            o,
+        );
+        fb2.effect(
+            bb_s2,
+            OpKind::Drop {
+                root: Root::Cell(c1),
+                path: Vec::new(),
+                glue: weak_drop_glue,
+            },
+            o,
+        );
+        fb2.terminate(bb_s2, RTerm::Return(Some(eq)));
+        let f_lit = fb2.op(
+            bb_f2,
+            OpKind::Const(ConstTree::Scalar {
+                bits: 0,
+                width: IntWidth::W8,
+            }),
+            bool_ty,
+            o,
+        );
+        fb2.terminate(bb_f2, RTerm::Return(Some(f_lit)));
+        let js_chain = lower_fn("goto_chain_ptr_eq", fb2.finish());
+        assert!(
+            !js_chain.contains("$wc"),
+            "linear single-predecessor Goto chain ephemeral Rc::ptr_eq must elide $wc:\n{js_chain}"
+        );
+
+        // Case 3 (fail-closed): same cell c0 reused across ephemeral bb_fast and non-ephemeral
+        // bb_slow (intervening opaque call before Drop(c0)). MUST retain $wc in both branches!
+        let mut fb3 = FuncBuilder::new(mk_item(830), sig);
+        let e = FuncBuilder::ENTRY;
+        let cond = fb3.param(bool_ty, o);
+        let a = fb3.param(ref_rc_ty, o);
+        let b = fb3.param(ref_rc_ty, o);
+        let bb_fast = fb3.block();
+        let bb_slow = fb3.block();
+        let c0 = fb3.cell(weak_ty, false, o);
+        let c1 = fb3.cell(weak_ty, false, o);
+        fb3.effect(e, OpKind::CellAlloc(c0), o);
+        fb3.effect(e, OpKind::CellAlloc(c1), o);
+        fb3.terminate(
+            e,
+            RTerm::Switch {
+                scrut: cond,
+                scrut_ty: bool_ty,
+                cases: vec![SwitchCase {
+                    value: 1,
+                    target: BlockTarget::bare(bb_fast),
+                }],
+                default: BlockTarget::bare(bb_slow),
+            },
+        );
+        // Ephemeral branch
+        let w0 = fb3.op(
+            bb_fast,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: mk_item(811),
+                    link_name: s_downgrade,
+                },
+                args: vec![a],
+                semantic: CallSemantic::Standard(StandardOperation::NativeRcDowngrade),
+                track_caller: CallerLocation::None,
+            },
+            weak_ty,
+            o,
+        );
+        fb3.effect(bb_fast, OpKind::CellStore { cell: c0, v: w0 }, o);
+        let r0 = fb3.op(
+            bb_fast,
+            OpKind::BorrowView {
+                root: Root::Cell(c0),
+                path: Vec::new(),
+                mutable: false,
+            },
+            ref_weak_ty,
+            o,
+        );
+        let w1 = fb3.op(
+            bb_fast,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: mk_item(811),
+                    link_name: s_downgrade,
+                },
+                args: vec![b],
+                semantic: CallSemantic::Standard(StandardOperation::NativeRcDowngrade),
+                track_caller: CallerLocation::None,
+            },
+            weak_ty,
+            o,
+        );
+        fb3.effect(bb_fast, OpKind::CellStore { cell: c1, v: w1 }, o);
+        let r1 = fb3.op(
+            bb_fast,
+            OpKind::BorrowView {
+                root: Root::Cell(c1),
+                path: Vec::new(),
+                mutable: false,
+            },
+            ref_weak_ty,
+            o,
+        );
+        let eq = fb3.op(
+            bb_fast,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: mk_item(812),
+                    link_name: s_ptr_eq,
+                },
+                args: vec![r0, r1],
+                semantic: CallSemantic::Standard(StandardOperation::NativeWeakPtrEq),
+                track_caller: CallerLocation::None,
+            },
+            bool_ty,
+            o,
+        );
+        fb3.effect(
+            bb_fast,
+            OpKind::Drop {
+                root: Root::Cell(c0),
+                path: Vec::new(),
+                glue: weak_drop_glue,
+            },
+            o,
+        );
+        fb3.effect(
+            bb_fast,
+            OpKind::Drop {
+                root: Root::Cell(c1),
+                path: Vec::new(),
+                glue: weak_drop_glue,
+            },
+            o,
+        );
+        fb3.terminate(bb_fast, RTerm::Return(Some(eq)));
+        // Non-ephemeral branch reusing c0 with an intervening opaque call before Drop(c0)
+        let ws = fb3.op(
+            bb_slow,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: mk_item(811),
+                    link_name: s_downgrade,
+                },
+                args: vec![a],
+                semantic: CallSemantic::Standard(StandardOperation::NativeRcDowngrade),
+                track_caller: CallerLocation::None,
+            },
+            weak_ty,
+            o,
+        );
+        fb3.effect(bb_slow, OpKind::CellStore { cell: c0, v: ws }, o);
+        let _hook = fb3.op(
+            bb_slow,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: mk_item(831),
+                    link_name: s_opaque,
+                },
+                args: vec![],
+                semantic: CallSemantic::Ordinary,
+                track_caller: CallerLocation::None,
+            },
+            unit_ty,
+            o,
+        );
+        fb3.effect(
+            bb_slow,
+            OpKind::Drop {
+                root: Root::Cell(c0),
+                path: Vec::new(),
+                glue: weak_drop_glue,
+            },
+            o,
+        );
+        let f_lit3 = fb3.op(
+            bb_slow,
+            OpKind::Const(ConstTree::Scalar {
+                bits: 0,
+                width: IntWidth::W8,
+            }),
+            bool_ty,
+            o,
+        );
+        fb3.terminate(bb_slow, RTerm::Return(Some(f_lit3)));
+        let js_reused = lower_fn("reused_cell_fail_closed", fb3.finish());
+        assert!(
+            js_reused.contains("$wc"),
+            "reused cell with non-ephemeral store MUST fail closed and retain $wc:\n{js_reused}"
+        );
+
+        // Execute lowered JS in Node to verify exact runtime pointer equality and $wc invariance.
+        let script = format!(
+            "'use strict';\n\
+             const assert = require('node:assert/strict');\n\
+             let hookSeenWc = -1;\n\
+             let tracked = null;\n\
+             function opaque_hook() {{ hookSeenWc = tracked.$wc; }}\n\
+             {js_branch}\n{js_chain}\n{js_reused}\n\
+             const cA = {{ $rc: 1, $wc: 1, $v: 42 }};\n\
+             const cB = {{ $rc: 1, $wc: 1, $v: 42 }};\n\
+             const rcA = {{ ptr: cA, alloc: undefined }};\n\
+             const rcB = {{ ptr: cB, alloc: undefined }};\n\
+             assert.strictEqual(branch_ptr_eq(true, rcA, rcA), true);\n\
+             assert.strictEqual(branch_ptr_eq(true, rcA, rcB), false);\n\
+             assert.strictEqual(branch_ptr_eq(false, rcA, rcA), false);\n\
+             assert.strictEqual(cA.$wc, 1);\n\
+             assert.strictEqual(cB.$wc, 1);\n\
+             assert.strictEqual(goto_chain_ptr_eq(true, rcA, rcA), true);\n\
+             assert.strictEqual(goto_chain_ptr_eq(true, rcA, rcB), false);\n\
+             assert.strictEqual(cA.$wc, 1);\n\
+             assert.strictEqual(cB.$wc, 1);\n\
+             tracked = cA;\n\
+             assert.strictEqual(reused_cell_fail_closed(false, rcA, rcB), false);\n\
+             assert.strictEqual(hookSeenWc, 2, 'non-ephemeral branch must observe incremented $wc');\n\
+             assert.strictEqual(cA.$wc, 1, 'non-ephemeral branch must decrement $wc back to 1');\n"
+        );
+        let out = test_node::run(test_node::Node::Stdin(&script)).expect("node");
+        assert!(
+            out.status.success(),
+            "NativeRc ephemeral ptr_eq Node test failed:\n{}",
+            String::from_utf8_lossy(&out.stderr)
         );
     }
 }

@@ -55,7 +55,8 @@ use self::audit::{
     CellVtableIndex, RcCellAuditCx, RcCellAuditor, RcCellTypeMemo, ReachabilityCx,
 };
 use self::discover::{
-    discover_candidates, payload_is_drop_free_with_dyn, rc_ty_from_committed_std_op, Discovery,
+    discover_candidates, dyn_ty_is_noop_drop, payload_is_drop_free_with_dyn,
+    rc_ty_from_committed_std_op, Discovery,
 };
 
 /// Exact JS encoding of `Result::Ok(val)` (variant 0) for a `Mutex`/`RwLock` method whose return
@@ -1364,16 +1365,25 @@ fn screen_drop_freeness(
             demoted = true;
             continue;
         };
-        let is_drop_free = !cand.payload_needs_drop
-            || payload_is_drop_free_with_dyn(
+        let is_drop_free = if cand.dyn_principal.is_some() {
+            dyn_ty_is_noop_drop(
                 &interns.types,
                 cand.payload_ty,
-                active_rcfree,
-                committed_native_types,
-                default_allocator,
                 heap,
                 &discovery.local_noop_drop_dyn,
-            );
+            )
+        } else {
+            !cand.payload_needs_drop
+                || payload_is_drop_free_with_dyn(
+                    &interns.types,
+                    cand.payload_ty,
+                    active_rcfree,
+                    committed_native_types,
+                    default_allocator,
+                    heap,
+                    &discovery.local_noop_drop_dyn,
+                )
+        };
         match tier {
             RcTier::Free => {
                 if !is_drop_free {
@@ -1563,6 +1573,13 @@ fn audit_reachable_iteration<F: Borrow<Func>>(
                             }
                             if let Some(&(owner, _)) =
                                 view.discovery.guard_option_to_cell.get(&vt.concrete)
+                            {
+                                if view.active_cell.contains(&owner) {
+                                    disq.cell.insert(owner);
+                                }
+                            }
+                            if let Some(&(owner, _)) =
+                                view.discovery.guard_ref_option_to_cell.get(&vt.concrete)
                             {
                                 if view.active_cell.contains(&owner) {
                                     disq.cell.insert(owner);
@@ -2181,6 +2198,16 @@ pub(crate) fn plan_and_commit<F: Borrow<Func>>(
             break (BTreeSet::new(), BTreeSet::new(), BTreeSet::new());
         }
 
+        // 0. Coinductively re-solve local drop-free `dyn Trait` principals/types against the
+        //    current `active_rcfree` and `committed_native_types` sets (monotonically shrinking).
+        discovery.local_noop_drop_dyn = discovery.local_noop_drop_dyn_graph.solve(
+            table,
+            &active_rcfree,
+            &outcome.committed_native_types,
+            default_allocator,
+            cx.heap,
+        );
+
         // 1. Coinductive payload drop-free check for active `Rc`/`Arc` and cell drop elision.
         let (rc_counted_drop_is_noop, cell_drop_is_noop, mut demoted) = screen_drop_freeness(
             table,
@@ -2260,7 +2287,8 @@ pub(crate) fn plan_and_commit<F: Borrow<Func>>(
         // 3. Closed-world vtable index + interprocedural call-effect summary (only needed when at
         //    least one cell is active).
         let has_custom_panic_hook = reach_cx.program_has_custom_panic_hook(&reachable);
-        let has_unwinding_panic = !active_cell.is_empty() && reach_cx.program_has_unwinding_panic();
+        let has_unwinding_panic =
+            !active_cell.is_empty() && reach_cx.program_has_unwinding_panic(has_custom_panic_hook);
         let (vtable_idx, effects) = if active_cell.is_empty() {
             (CellVtableIndex::default(), CallEffects::default())
         } else {

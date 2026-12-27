@@ -21,12 +21,12 @@ use super::super::dce::{DceRunOutcome, DceScope};
 use super::cost::{
     callee_is_heavy_multi_loop_for_site, callee_is_multi_loop, callee_loop_shape,
     is_blocked_conditional_multi_loop_for_site, is_cold_fallback_site,
-    is_compact_inline_always_non_loop_helper, is_speed_early_exit_single_loop_leaf,
-    is_speed_fast_exit_closure_helper, is_speed_hot_loop_callee, is_speed_in_loop_tiny_ref_leaf,
-    is_speed_loop_consumed_agg_ctor, is_speed_small_in_loop_leaf,
-    is_speed_sole_multi_loop_iter_callee, speed_fast_exit_closure_recursive_cap,
-    speed_recursive_caller_cap, BudgetTicket, CostModel, SiteCostInput, SiteFlags,
-    SpeedExemptFacts, SpeedExemptQuery, SPEED_NON_LOOP_GROWTH_CAP,
+    is_compact_inline_always_non_loop_helper, is_speed_const_arg_single_loop_leaf,
+    is_speed_early_exit_single_loop_leaf, is_speed_fast_exit_closure_helper,
+    is_speed_hot_loop_callee, is_speed_in_loop_tiny_ref_leaf, is_speed_loop_consumed_agg_ctor,
+    is_speed_small_in_loop_leaf, is_speed_sole_multi_loop_iter_callee,
+    speed_fast_exit_closure_recursive_cap, speed_recursive_caller_cap, BudgetTicket, CostModel,
+    SiteCostInput, SiteFlags, SpeedExemptFacts, SpeedExemptQuery, SPEED_NON_LOOP_GROWTH_CAP,
     SPEED_NON_LOOP_INLINE_ALWAYS_DELTA, SPEED_NON_LOOP_TINY_DELTA, SPEED_V8_CLIFF_MIN_DELTA,
     SPEED_V8_HOT_HELPER_CLIFF, SPEED_V8_SMALL_CALLER_BYTES,
 };
@@ -43,9 +43,10 @@ use super::eligibility::{
     callee_may_unlock_payload_merge, callee_returns_pea_aggregate, callee_takes_closure_param,
     callee_total_ops, clean_candidate_scoped, cold_diverging_blocks, count_item_refs,
     is_compact_acyclic_leaf, is_optional_assert, is_small_flat_struct_mutator,
-    rewrite_forwarded_track_caller, site_has_str_derived_byte_arg, site_result_consumed_in_loop,
-    strip_unused_last_param, trivial_pure_leaf, try_import_assert_panic_dep,
-    unused_caller_location, virtualizable, Criterion, SENTINEL_ASSERT_ORIGIN,
+    rewrite_forwarded_track_caller, site_has_small_const_int_arg, site_has_str_derived_byte_arg,
+    site_result_consumed_in_loop, strip_unused_last_param, trivial_pure_leaf,
+    try_import_assert_panic_dep, unused_caller_location, virtualizable, Criterion,
+    SENTINEL_ASSERT_ORIGIN,
 };
 use super::remap::{InternsDelta, MetaRef, PreparedCalleeTemplate, WorkMeta};
 use super::sites::{is_conditional_loop_block, SiteCollector};
@@ -63,8 +64,10 @@ use super::{
     is_repr_unlocking_sole_leaf, is_speed_tiny_exempt, InlineConfig, InlineDecline, InlineStats,
     Measurement, SameCalleeBatchCx, Site, SiteCapQuery, SiteState, SpeedBatchOutcome,
     MIN_SITE_CHARGE, SHARED_CALLEE_FOOTPRINT, SIZE_CALLER_CAP, SPEED_CALLER_CAP,
-    SPEED_COMPACT_LEAF_FOOTPRINT, SPEED_FAST_PATH_ACCESSOR_FOOTPRINT, SPEED_FLAT_MUTATOR_FOOTPRINT,
-    SPEED_HOT_LOOP_CALLER_CAP, SPEED_HOT_LOOP_CLOSURE_CALLER_CAP, SPEED_HOT_LOOP_CLOSURE_FOOTPRINT,
+    SPEED_COMPACT_LEAF_FOOTPRINT, SPEED_CONST_BOUND_MAX_VAL,
+    SPEED_CONST_BOUND_SINGLE_LOOP_CALLER_CAP, SPEED_CONST_BOUND_SINGLE_LOOP_MAX_BYTES,
+    SPEED_FAST_PATH_ACCESSOR_FOOTPRINT, SPEED_FLAT_MUTATOR_FOOTPRINT, SPEED_HOT_LOOP_CALLER_CAP,
+    SPEED_HOT_LOOP_CLOSURE_CALLER_CAP, SPEED_HOT_LOOP_CLOSURE_FOOTPRINT,
     SPEED_INLINE_ALWAYS_FOOTPRINT, SPEED_INLINE_HINT_FOOTPRINT,
     SPEED_LOOP_ACYCLIC_HELPER_FOOTPRINT, SPEED_LOOP_AGG_CTOR_MAX_BYTES,
     SPEED_LOOP_AGG_CTOR_MAX_CALLERS, SPEED_LOOP_CALLEE_FOOTPRINT, SPEED_RECURSIVE_CALLEE_CAP,
@@ -881,6 +884,28 @@ where
             && site_result_consumed_in_loop(caller, site, looping)
     }
 
+    fn site_is_const_arg_single_loop_leaf(
+        &self,
+        caller: &Func,
+        caller_meta: &WorkMeta<'_>,
+        site: &Site,
+        callee_func: &Func,
+        callee_bytes: u64,
+        caller_bytes: u64,
+    ) -> bool {
+        self.cost.is_speed()
+            && callee_bytes <= SPEED_CONST_BOUND_SINGLE_LOOP_MAX_BYTES
+            && caller_bytes <= SPEED_CONST_BOUND_SINGLE_LOOP_CALLER_CAP
+            && callee_is_inline_leaf(callee_func)
+            && callee_loop_shape(callee_func) == (1, 1)
+            && site_has_small_const_int_arg(
+                caller,
+                &self.backend.caller_interns(caller_meta).types,
+                site,
+                SPEED_CONST_BOUND_MAX_VAL,
+            )
+    }
+
     #[inline]
     fn commit_ticket(&mut self, state: &mut CallerState<'_, '_>, ticket: BudgetTicket) {
         self.cost.commit_tracked(
@@ -924,24 +949,51 @@ where
         sites: &[Site],
         site_states: &[SiteState],
         lookup: SiteLookup<'_, '_>,
-    ) -> (Vec<usize>, usize, usize) {
+    ) -> (Vec<usize>, usize, usize, usize) {
         // Back to front within each block, so an earlier splice never moves a later site in
         // the same block (splicing only splits `site.block` and appends new blocks). Under
         // speed-first mode, prioritize:
-        //   Tier 0: hot loop blocks (repr-sole-bearing loop blocks first),
-        //   Tier 1: cold blocks carrying `repr_sole_exempt` sites (so block-0 sole-caller
+        //   Tier 0: cold blocks carrying `LOOP_CONSUMED_AGG_CTOR` sites (so iterator constructors
+        //           such as `overlaps` inline and fold dead `frontiter`/`backiter` branches BEFORE
+        //           in-loop consumers like `filter::fold` are checked against caller caps!),
+        //   Tier 1: hot loop blocks (repr-sole-bearing loop blocks first),
+        //   Tier 2: cold blocks carrying `repr_sole_exempt` sites (so block-0 sole-caller
         //           aggregate helpers like `[u64; 16]` are never starved by regular cold sites),
-        //   Tier 2: remaining cold blocks.
+        //   Tier 3: remaining cold blocks.
         // Every tier key is strictly per-block so within any block sites stay in descending `op`
         // order.
+        let mut block_has_agg_ctor: Vec<bool> = Vec::new();
         let mut block_has_repr_sole: Vec<bool> = Vec::new();
         if self.cost.is_speed() {
+            block_has_agg_ctor.resize(state.looping.len(), false);
             block_has_repr_sole.resize(state.looping.len(), false);
             for (idx, site) in sites.iter().enumerate() {
-                if site_states[idx].is_pending()
-                    && self.site_is_repr_sole_exempt(state, site, lookup)
-                {
+                if !site_states[idx].is_pending() {
+                    continue;
+                }
+                if self.site_is_repr_sole_exempt(state, site, lookup) {
                     block_has_repr_sole[site.block.0 as usize] = true;
+                }
+                if !state.is_looping(site.block) {
+                    if let Some(callee_func) = lookup.func(&site.callee) {
+                        if !Self::site_is_cold_diverging(state, site, callee_func) {
+                            let callee_bytes =
+                                self.size_of(lookup, &site.callee).unwrap_or(u64::MAX);
+                            let is_sole = (self.config.sole_referrer)(&site.callee, state.caller);
+                            if self.site_is_loop_consumed_agg_ctor(
+                                state.current(),
+                                site,
+                                &state.looping,
+                                &site.callee,
+                                callee_func,
+                                callee_bytes,
+                                is_sole,
+                                lookup,
+                            ) {
+                                block_has_agg_ctor[site.block.0 as usize] = true;
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -950,13 +1002,16 @@ where
             site_order.sort_by_key(|&idx| {
                 let s = &sites[idx];
                 let in_loop = state.is_looping(s.block);
+                let has_agg_ctor = block_has_agg_ctor[s.block.0 as usize];
                 let has_repr = block_has_repr_sole[s.block.0 as usize];
-                let tier = if in_loop {
+                let tier = if !in_loop && has_agg_ctor {
                     0u8
-                } else if has_repr {
+                } else if in_loop {
                     1u8
-                } else {
+                } else if has_repr {
                     2u8
+                } else {
+                    3u8
                 };
                 (
                     tier,
@@ -966,11 +1021,23 @@ where
                 )
             });
         }
-        let first_cold = if self.cost.is_speed() {
+        let first_loop = if self.cost.is_speed() {
             site_order
                 .iter()
-                .position(|&idx| !state.is_looping(sites[idx].block))
+                .position(|&idx| {
+                    let b = sites[idx].block;
+                    state.is_looping(b) || !block_has_agg_ctor[b.0 as usize]
+                })
                 .unwrap_or(site_order.len())
+        } else {
+            0
+        };
+        let first_cold = if self.cost.is_speed() {
+            first_loop
+                + site_order[first_loop..]
+                    .iter()
+                    .position(|&idx| !state.is_looping(sites[idx].block))
+                    .unwrap_or(site_order.len() - first_loop)
         } else {
             0
         };
@@ -983,7 +1050,7 @@ where
         } else {
             0
         };
-        (site_order, first_cold, cold_regular_start)
+        (site_order, first_loop, first_cold, cold_regular_start)
     }
 
     fn measure_baseline_entry_bytes(
@@ -1122,7 +1189,7 @@ where
             max_rejected_budget_delta: 0,
             has_uncleaned_non_trivial_splice: false,
         };
-        let (site_order, first_cold, cold_regular_start) =
+        let (site_order, first_loop, first_cold, cold_regular_start) =
             self.order_sites_for_caller(&state, sites, &site_states, lookup);
         let mut batch_failed_callees: BTreeSet<JsName> = BTreeSet::new();
         let mut sole_full_batch_tried: BTreeSet<JsName> = BTreeSet::new();
@@ -1140,22 +1207,29 @@ where
             if !self.cost.is_speed() && site_order.len() >= 2 {
                 self.try_size_trivial_batch(&mut cx, &site_order);
             }
+            // Under ReleaseSpeed, inline loop-consumed aggregate constructors first so constant
+            // fields (e.g. `frontiter: null, backiter: null`) fold dead branches and dead calls
+            // away before in-loop consumers are evaluated against caller size caps.
+            if self.cost.is_speed() && first_loop > 0 {
+                self.process_ordered_sites_range(
+                    &mut cx,
+                    &site_order[..first_loop],
+                    &mut batch_failed_callees,
+                    &mut sole_full_batch_tried,
+                );
+            }
             // Under ReleaseSpeed, batch cap- and budget-exempt tiny leaf sites inside loops first,
             // then pack remaining `speed_budget_free` hot-loop leaf sites into headroom-bounded
             // chunks so giant parser loops inline in 1-2 probes instead of N serial probes.
-            if self.cost.is_speed() && first_cold >= 2 {
-                let mut hot_deferred =
-                    self.try_speed_exempt_batch(&mut cx, &site_order[..first_cold]);
-                self.try_speed_hot_loop_leaf_batches(
-                    &mut cx,
-                    &site_order[..first_cold],
-                    &mut hot_deferred,
-                );
+            let loop_slice = &site_order[first_loop..first_cold];
+            if self.cost.is_speed() && loop_slice.len() >= 2 {
+                let mut hot_deferred = self.try_speed_exempt_batch(&mut cx, loop_slice);
+                self.try_speed_hot_loop_leaf_batches(&mut cx, loop_slice, &mut hot_deferred);
             }
             // Process remaining hot loop sites with exact per-site / same-callee precision.
             self.process_ordered_sites_range(
                 &mut cx,
-                &site_order[..first_cold],
+                loop_slice,
                 &mut batch_failed_callees,
                 &mut sole_full_batch_tried,
             );
@@ -2838,6 +2912,13 @@ where
                 info.callee_bytes,
                 state.bytes(),
             );
+        let const_arg_single_loop_leaf = self.cost.is_speed()
+            && is_speed_const_arg_single_loop_leaf(
+                eval_flags,
+                info.callee_func,
+                info.callee_bytes,
+                state.bytes(),
+            );
         let fast_exit_sole_closure = self.cost.is_speed()
             && info.flags.has(SiteFlags::IS_SOLE)
             && is_speed_fast_exit_closure_helper(
@@ -2854,6 +2935,7 @@ where
             && !compact_inline_always
             && !sole_multi_loop_iter
             && !loop_consumed_agg_ctor
+            && !const_arg_single_loop_leaf
             && !fast_exit_sole_closure
             && state.bytes() > SPEED_NON_LOOP_GROWTH_CAP
             && info.callee_bytes != u64::MAX
@@ -3059,6 +3141,12 @@ where
                 info.callee_bytes,
                 current_bytes,
             );
+            let const_arg_single_loop_leaf = is_speed_const_arg_single_loop_leaf(
+                batch_flags,
+                info.callee_func,
+                info.callee_bytes,
+                current_bytes,
+            );
             let fast_exit_closure_helper = is_speed_fast_exit_closure_helper(
                 batch_flags,
                 info.callee_func,
@@ -3094,6 +3182,7 @@ where
                 || sole_multi_loop_iter
                 || loop_consumed_agg_ctor
                 || early_exit_single_loop_leaf
+                || const_arg_single_loop_leaf
                 || fast_exit_closure_helper;
             let shrink_cap = if net <= 0 && (is_sole || after <= current_bytes) {
                 CostModel::shrink_caller_limit(state.limit, current_bytes, is_sole)
@@ -3115,6 +3204,11 @@ where
                 state.limit.max(SPEED_SOLE_ITER_CALLER_CAP)
             } else if loop_consumed_agg_ctor {
                 state.limit.max(SPEED_CALLER_CAP).max(shrink_cap)
+            } else if const_arg_single_loop_leaf {
+                state
+                    .limit
+                    .max(SPEED_CONST_BOUND_SINGLE_LOOP_CALLER_CAP)
+                    .max(shrink_cap)
             } else if tiny_ref_loop_leaf {
                 state
                     .limit
@@ -3183,6 +3277,7 @@ where
                     && !sole_wrapper_collapse
                     && !sole_multi_loop_iter
                     && !loop_consumed_agg_ctor
+                    && !const_arg_single_loop_leaf
                     && !(fast_exit_closure_helper && is_sole)
                     && delta > tiny_batch_delta
                     && after > SPEED_NON_LOOP_GROWTH_CAP);
@@ -3228,38 +3323,18 @@ where
         (delta, net, batch_ticket)
     }
 
-    /// Attempts atomic same-callee batch splicing when `remaining_order[0]` is part of a multi-site
-    /// group calling the same non-recursive, non-host-boundary callee with no same-block ordering
-    /// hazard. Returns `true` when `remaining_order[0]` was fully handled (committed or fast-declined).
-    fn try_same_callee_batch_at(
+    fn build_same_callee_batch_info<'s>(
         &mut self,
-        state: &mut CallerState<'_, 'm>,
-        probe: &mut CallerProbeCx,
-        sites: &[Site],
-        remaining_order: &[usize],
-        batch_cx: SameCalleeBatchCx<'_>,
-        lookup: SiteLookup<'_, 'm>,
-    ) -> bool {
-        let Some((batch_indices, is_sole, first_in_loop)) =
-            self.collect_same_callee_batch(state, sites, remaining_order, &batch_cx)
-        else {
-            return false;
-        };
-        let SameCalleeBatchCx {
-            site_states,
-            failed_callees: batch_failed_callees,
-            sole_full_batch_tried,
-            ..
-        } = batch_cx;
-        let first_idx = remaining_order[0];
-        let first = &sites[first_idx];
-        let callee = &first.callee;
-        let Some(callee_func) = lookup.func(callee) else {
-            return false;
-        };
-        let Some(provider) = lookup.metadata(callee) else {
-            return false;
-        };
+        state: &CallerState<'_, 'm>,
+        sites: &'s [Site],
+        batch_indices: &[usize],
+        batch_flags: (bool, bool),
+        lookup: SiteLookup<'s, 'm>,
+    ) -> Option<SameCalleeBatchInfo<'s, 'm>> {
+        let (is_sole, first_in_loop) = batch_flags;
+        let callee = &sites[batch_indices[0]].callee;
+        let callee_func = lookup.func(callee)?;
+        let provider = lookup.metadata(callee)?;
         let callee_bytes = self.size_of(lookup, callee).unwrap_or(u64::MAX);
         let trivial_leaf = trivial_pure_leaf(callee_func);
         let all_cold_diverging = callee_always_diverges(callee_func)
@@ -3288,6 +3363,18 @@ where
                     lookup,
                 )
             });
+        let all_small_const_int_arg = !first_in_loop
+            && !all_cold_diverging
+            && batch_indices.iter().all(|&idx| {
+                self.site_is_const_arg_single_loop_leaf(
+                    state.current(),
+                    state.metadata(),
+                    &sites[idx],
+                    callee_func,
+                    callee_bytes,
+                    state.bytes(),
+                )
+            });
         let all_conditional_in_loop = first_in_loop
             && callee_is_multi_loop(callee_func)
             && batch_indices
@@ -3299,33 +3386,76 @@ where
             && batch_indices
                 .iter()
                 .any(|&idx| is_cold_fallback_site(state.current(), sites[idx].block));
-        let info = SameCalleeBatchInfo {
+        let flags = SiteFlags::default()
+            .with_if(SiteFlags::IS_SOLE, is_sole)
+            .with_if(SiteFlags::IN_LOOP, first_in_loop)
+            .with_if(SiteFlags::TRIVIAL_LEAF, trivial_leaf)
+            .with_if(SiteFlags::COLD_DIVERGING, all_cold_diverging)
+            .with_if(SiteFlags::HAS_TRACK_CALLER, all_track_caller)
+            .with_if(SiteFlags::CALLEE_HAS_MULTI_RET, callee_has_multi_ret)
+            .with_if(SiteFlags::CONDITIONAL_IN_LOOP, all_conditional_in_loop)
+            .with_if(SiteFlags::CALLEE_HAS_REF_PARAM, callee_has_ref_param)
+            .with_if(SiteFlags::FLAT_MUTATOR, flat_mutator)
+            .with_if(SiteFlags::CALLEE_IS_CLOSURE, callee_is_closure)
+            .with_if(SiteFlags::CALLEE_TAKES_CLOSURE, callee_takes_closure)
+            .with_if(SiteFlags::COLD_FALLBACK_SITE, any_cold_fallback)
+            .with_if(SiteFlags::CALLEE_MUT_STRUCT_PARAM, callee_has_mut_struct)
+            .with_if(SiteFlags::TINY_FANOUT, tiny_fanout)
+            .with_if(
+                SiteFlags::LOOP_CONSUMED_AGG_CTOR,
+                all_loop_consumed_agg_ctor,
+            )
+            .with_if(SiteFlags::SMALL_CONST_INT_ARG, all_small_const_int_arg);
+        Some(SameCalleeBatchInfo {
             sites,
             lookup,
             callee,
             callee_func,
             provider,
             callee_bytes,
-            flags: SiteFlags::default()
-                .with_if(SiteFlags::IS_SOLE, is_sole)
-                .with_if(SiteFlags::IN_LOOP, first_in_loop)
-                .with_if(SiteFlags::TRIVIAL_LEAF, trivial_leaf)
-                .with_if(SiteFlags::COLD_DIVERGING, all_cold_diverging)
-                .with_if(SiteFlags::HAS_TRACK_CALLER, all_track_caller)
-                .with_if(SiteFlags::CALLEE_HAS_MULTI_RET, callee_has_multi_ret)
-                .with_if(SiteFlags::CONDITIONAL_IN_LOOP, all_conditional_in_loop)
-                .with_if(SiteFlags::CALLEE_HAS_REF_PARAM, callee_has_ref_param)
-                .with_if(SiteFlags::FLAT_MUTATOR, flat_mutator)
-                .with_if(SiteFlags::CALLEE_IS_CLOSURE, callee_is_closure)
-                .with_if(SiteFlags::CALLEE_TAKES_CLOSURE, callee_takes_closure)
-                .with_if(SiteFlags::COLD_FALLBACK_SITE, any_cold_fallback)
-                .with_if(SiteFlags::CALLEE_MUT_STRUCT_PARAM, callee_has_mut_struct)
-                .with_if(SiteFlags::TINY_FANOUT, tiny_fanout)
-                .with_if(
-                    SiteFlags::LOOP_CONSUMED_AGG_CTOR,
-                    all_loop_consumed_agg_ctor,
-                ),
+            flags,
+        })
+    }
+
+    /// Attempts atomic same-callee batch splicing when `remaining_order[0]` is part of a multi-site
+    /// group calling the same non-recursive, non-host-boundary callee with no same-block ordering
+    /// hazard. Returns `true` when `remaining_order[0]` was fully handled (committed or fast-declined).
+    fn try_same_callee_batch_at(
+        &mut self,
+        state: &mut CallerState<'_, 'm>,
+        probe: &mut CallerProbeCx,
+        sites: &[Site],
+        remaining_order: &[usize],
+        batch_cx: SameCalleeBatchCx<'_>,
+        lookup: SiteLookup<'_, 'm>,
+    ) -> bool {
+        let Some((batch_indices, is_sole, first_in_loop)) =
+            self.collect_same_callee_batch(state, sites, remaining_order, &batch_cx)
+        else {
+            return false;
         };
+        let SameCalleeBatchCx {
+            site_states,
+            failed_callees: batch_failed_callees,
+            sole_full_batch_tried,
+            ..
+        } = batch_cx;
+        let Some(info) = self.build_same_callee_batch_info(
+            state,
+            sites,
+            &batch_indices,
+            (is_sole, first_in_loop),
+            lookup,
+        ) else {
+            return false;
+        };
+        let first_idx = remaining_order[0];
+        let first = &sites[first_idx];
+        let callee = info.callee;
+        let callee_func = info.callee_func;
+        let provider = info.provider;
+        let callee_bytes = info.callee_bytes;
+        let trivial_leaf = info.flags.has(SiteFlags::TRIVIAL_LEAF);
         // Fast pre-splice cap and probe-budget check matching `evaluate_site`: reject the
         // entire same-callee batch in O(1) without cloning/lowering oversized callers.
         if self.same_callee_batch_preblocked(state, probe, &batch_indices, &info) {
@@ -3619,6 +3749,13 @@ where
                 q.callee_bytes,
                 current_bytes,
             );
+        let const_arg_single_loop_leaf = speed
+            && is_speed_const_arg_single_loop_leaf(
+                eval_flags,
+                q.callee_func,
+                q.callee_bytes,
+                current_bytes,
+            );
         let cold_branch_multi_loop = f.has(SiteFlags::IN_LOOP)
             && (callee_is_heavy_multi_loop_for_site(
                 eval_flags,
@@ -3676,6 +3813,18 @@ where
                     ))
                 } else {
                     ctor_limit
+                });
+            }
+            if const_arg_single_loop_leaf {
+                let const_limit = state.limit.max(SPEED_CONST_BOUND_SINGLE_LOOP_CALLER_CAP);
+                return Some(if can_shrink_past_speed_cap {
+                    const_limit.max(CostModel::shrink_caller_limit(
+                        state.limit,
+                        current_bytes,
+                        is_sole,
+                    ))
+                } else {
+                    const_limit
                 });
             }
             if is_speed_in_loop_tiny_ref_leaf(
@@ -3842,6 +3991,16 @@ where
                 is_sole,
                 lookup,
             );
+        let small_const_int_arg = !in_loop
+            && !cold_diverging
+            && self.site_is_const_arg_single_loop_leaf(
+                state.current(),
+                state.metadata(),
+                site,
+                callee_func,
+                callee_bytes,
+                state.bytes(),
+            );
         let cold_fallback = self.cost.is_speed()
             && !in_loop
             && state.bytes() <= SPEED_V8_SMALL_CALLER_BYTES
@@ -3863,7 +4022,8 @@ where
             .with_if(SiteFlags::CALLEE_HAS_REF_PARAM, callee_has_ref_param)
             .with_if(SiteFlags::CALLEE_MUT_STRUCT_PARAM, callee_has_mut_struct)
             .with_if(SiteFlags::TINY_FANOUT, tiny_fanout)
-            .with_if(SiteFlags::LOOP_CONSUMED_AGG_CTOR, loop_consumed_agg_ctor);
+            .with_if(SiteFlags::LOOP_CONSUMED_AGG_CTOR, loop_consumed_agg_ctor)
+            .with_if(SiteFlags::SMALL_CONST_INT_ARG, small_const_int_arg);
         let cap_query = SiteCapQuery {
             callee_func,
             callee_bytes,
@@ -3958,6 +4118,13 @@ where
                     callee_bytes,
                     state.bytes(),
                 );
+            let const_arg_loop_exempt = self.cost.is_speed()
+                && is_speed_const_arg_single_loop_leaf(
+                    eval_flags,
+                    callee_func,
+                    callee_bytes,
+                    state.bytes(),
+                );
             let fast_exit_sole_closure = self.cost.is_speed()
                 && is_sole
                 && is_speed_fast_exit_closure_helper(
@@ -3975,6 +4142,7 @@ where
                 && !compact_inline_always
                 && !sole_multi_loop_iter
                 && !agg_ctor_exempt
+                && !const_arg_loop_exempt
                 && !fast_exit_sole_closure
                 && state.bytes() > SPEED_NON_LOOP_GROWTH_CAP
                 && callee_bytes > 384;
@@ -4545,6 +4713,17 @@ where
                     lookup,
                 )
             });
+        let all_small_const_int_arg = !any_in_loop
+            && remaining.iter().all(|site| {
+                self.site_is_const_arg_single_loop_leaf(
+                    state.current(),
+                    state.metadata(),
+                    site,
+                    callee_func,
+                    callee_bytes,
+                    current_bytes,
+                )
+            });
         let sole_eval_flags = SiteFlags::default()
             .with_if(SiteFlags::IS_SOLE, true)
             .with_if(SiteFlags::IN_LOOP, any_in_loop)
@@ -4562,7 +4741,8 @@ where
             .with_if(
                 SiteFlags::LOOP_CONSUMED_AGG_CTOR,
                 all_loop_consumed_agg_ctor,
-            );
+            )
+            .with_if(SiteFlags::SMALL_CONST_INT_ARG, all_small_const_int_arg);
         let sole_multi_loop_iter = self.cost.is_speed()
             && is_speed_sole_multi_loop_iter_callee(
                 sole_eval_flags,
@@ -4572,6 +4752,13 @@ where
             );
         let loop_consumed_agg_ctor = self.cost.is_speed()
             && is_speed_loop_consumed_agg_ctor(
+                sole_eval_flags,
+                callee_func,
+                callee_bytes,
+                current_bytes,
+            );
+        let const_arg_single_loop_leaf = self.cost.is_speed()
+            && is_speed_const_arg_single_loop_leaf(
                 sole_eval_flags,
                 callee_func,
                 callee_bytes,
@@ -4600,6 +4787,7 @@ where
                 && !sole_wrapper_collapse
                 && !sole_multi_loop_iter
                 && !loop_consumed_agg_ctor
+                && !const_arg_single_loop_leaf
                 && !fast_exit_closure_helper
                 && !any_in_loop
                 && delta > SPEED_NON_LOOP_TINY_DELTA
@@ -4882,6 +5070,15 @@ where
                         is_sole,
                         lookup,
                     );
+                let small_const_int_arg = !in_loop
+                    && self.site_is_const_arg_single_loop_leaf(
+                        func,
+                        metadata,
+                        site,
+                        callee_func,
+                        callee_bytes,
+                        caller_bytes,
+                    );
                 let helper_flags = SiteFlags::default()
                     .with_if(SiteFlags::IS_SOLE, is_sole)
                     .with_if(SiteFlags::CALLER_RECURSIVE, caller_recursive)
@@ -4895,7 +5092,8 @@ where
                         self.callee_has_mut_struct_param_func(lookup, callee, callee_func),
                     )
                     .with_if(SiteFlags::TINY_FANOUT, tiny_fanout)
-                    .with_if(SiteFlags::LOOP_CONSUMED_AGG_CTOR, loop_consumed_agg_ctor);
+                    .with_if(SiteFlags::LOOP_CONSUMED_AGG_CTOR, loop_consumed_agg_ctor)
+                    .with_if(SiteFlags::SMALL_CONST_INT_ARG, small_const_int_arg);
                 if (callee_func.sig.abi.inline.is_always()
                     && callee_bytes <= SPEED_INLINE_ALWAYS_FOOTPRINT)
                     || (callee_func.sig.abi.inline.is_hint()
@@ -4926,6 +5124,12 @@ where
                         caller_bytes,
                     )
                     || is_speed_early_exit_single_loop_leaf(
+                        helper_flags,
+                        callee_func,
+                        callee_bytes,
+                        caller_bytes,
+                    )
+                    || is_speed_const_arg_single_loop_leaf(
                         helper_flags,
                         callee_func,
                         callee_bytes,

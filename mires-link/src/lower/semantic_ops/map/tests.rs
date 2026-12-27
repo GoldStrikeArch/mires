@@ -6797,10 +6797,10 @@ fn adaptive_str_map_set_and_from_iter_execute_in_node() {
          {}\n\
          const S = (s) => ({{ s, cap: s.length }});\n\
          const slot = (v) => ({{ $b: [v], $o: 0 }});\n\
-         // 1. Small map (< 64) uses JS Map; special prototype keys work.\n\
+         // 1. Small map starts directly in null-prototype dictionary mode; special prototype keys work.\n\
          const m = hm_new();\n\
-         assert.equal(m.d, null);\n\
-         assert.ok(m.m instanceof Map);\n\
+         assert.equal(m.m, null);\n\
+         assert.equal(Object.getPrototypeOf(m.d), null);\n\
          const specials = ['__proto__', 'constructor', 'toString', 'hasOwnProperty', 'valueOf'];\n\
          for (let i = 0; i < specials.length; i++) {{\n\
            assert.equal(hm_ins(m, S(specials[i]), i + 1).TAG, 'None');\n\
@@ -6853,11 +6853,12 @@ fn adaptive_str_map_set_and_from_iter_execute_in_node() {
          hm_ins(m_clear_small, S('a'), 1);\n\
          hm_clear(m_clear_small);\n\
          assert.equal(hm_len(m_clear_small), 0);\n\
-         assert.equal(m_clear_small.d, null);\n\
-         assert.ok(m_clear_small.m instanceof Map);\n\
-         // 3. WithCapacity & Reserve pre-dict mode.\n\
+         assert.equal(m_clear_small.m, null);\n\
+         assert.equal(Object.getPrototypeOf(m_clear_small.d), null);\n\
+         // 3. WithCapacity & Reserve direct null-proto dict mode.\n\
          const m_small = hm_cap(10);\n\
-         assert.equal(m_small.d, null);\n\
+         assert.equal(m_small.m, null);\n\
+         assert.equal(Object.getPrototypeOf(m_small.d), null);\n\
          const m_big = hm_cap(100);\n\
          assert.equal(m_big.m, null);\n\
          assert.equal(Object.getPrototypeOf(m_big.d), null);\n\
@@ -6866,7 +6867,8 @@ fn adaptive_str_map_set_and_from_iter_execute_in_node() {
          assert.equal(Object.getPrototypeOf(m_small.d), null);\n\
          // 4. Adaptive Set + FromIter (array < 64, array >= 64, over-capacity NativeVec).\n\
          const s4 = hs_from_arr4(['a', 'b', 'a', '__proto__']);\n\
-         assert.equal(s4.d, null);\n\
+         assert.equal(s4.m, null);\n\
+         assert.equal(Object.getPrototypeOf(s4.d), null);\n\
          assert.equal(hs_len(s4), 3);\n\
          assert.equal(hs_has(s4, slot('__proto__')), true);\n\
          assert.equal(hs_has(s4, slot('__mires_polluted')), false);\n\
@@ -7774,12 +7776,14 @@ fn adaptive_str_vec_u16_map_and_set_execute_under_polluted_object_prototype() {
          {z_new}\n{z_ins}\n{z_has}\n\
          const mk = (s) => ({{ buf: s, len: s.length }});\n\
          const special = ['__proto__', 'constructor', 'toString', 'hasOwnProperty', 'polluted', '', '0', '\\uD800'];\n\
-         // 1. Small (<64) HashMap<Vec<u16>, u32> stays on Map (d === null).\n\
+         // 1. Small (<64) HashMap<Vec<u16>, u32> starts directly on null-proto dict.\n\
          const m = m_new();\n\
-         assert.equal(m.d, null);\n\
+         assert.equal(m.m, null);\n\
+         assert.equal(Object.getPrototypeOf(m.d), null);\n\
          for (const k of special) assert.equal(m_has(m, k), false);\n\
          for (let i = 0; i < special.length; i++) assert.equal(m_ins(m, mk(special[i]), i + 1).TAG, 'None');\n\
-         assert.equal(m.d, null);\n\
+         assert.equal(m.m, null);\n\
+         assert.equal(Object.getPrototypeOf(m.d), null);\n\
          for (let i = 0; i < special.length; i++) {{\n\
            assert.equal(m_has(m, special[i]), true);\n\
            const g = m_get(m, special[i]);\n\
@@ -7800,11 +7804,13 @@ fn adaptive_str_vec_u16_map_and_set_execute_under_polluted_object_prototype() {
            assert.equal(m_has(m, special[i]), false);\n\
          }}\n\
          assert.equal(m.size, 60);\n\
-         // 3. HashSet<Vec<u16>> stays on Set < 64 and promotes at >= 64.\n\
+         // 3. HashSet<Vec<u16>> starts directly on null-proto dict.\n\
          const s = s_new();\n\
-         assert.equal(s.d, null);\n\
+         assert.equal(s.m, null);\n\
+         assert.equal(Object.getPrototypeOf(s.d), null);\n\
          for (const k of special) assert.equal(s_ins(s, mk(k)), true);\n\
-         assert.equal(s.d, null);\n\
+         assert.equal(s.m, null);\n\
+         assert.equal(Object.getPrototypeOf(s.d), null);\n\
          for (let i = 0; i < 60; i++) assert.equal(s_ins(s, mk('s' + i)), true);\n\
          assert.equal(s.m, null);\n\
          assert.equal(Object.getPrototypeOf(s.d), null);\n\
@@ -9263,11 +9269,14 @@ fn wave4_copy_struct_clone_peeled_rc_str_per_family_iter_and_threshold32_run_in_
          const kit2 = m_keys_clone(kit1);\n\
          assert.strictEqual(m_keys_next(kit1)._0.$b[0], 'a');\n\
          assert.strictEqual(m_keys_next(kit2)._0.$b[0], 'a');\n\
-         // 4. AdaptiveStrMap stays JS Map at 31 entries, promotes to Object.create(null) at 32!\n\
+         // 4. AdaptiveStrMap starts directly in null-prototype dictionary mode from 0 entries!\n\
          const am = a_new();\n\
+         assert.strictEqual(am.m, null);\n\
+         assert.strictEqual(Object.getPrototypeOf(am.d), null);\n\
          for (let i = 0; i < 31; i++) a_ins(am, 'k' + i, i);\n\
-         assert.strictEqual(am.d, null);\n\
-         assert.ok(am.m instanceof Map);\n\
+         assert.strictEqual(am.m, null);\n\
+         assert.strictEqual(Object.getPrototypeOf(am.d), null);\n\
+         assert.strictEqual(am.size, 31);\n\
          a_ins(am, 'k31', 31);\n\
          assert.strictEqual(am.m, null);\n\
          assert.strictEqual(Object.getPrototypeOf(am.d), null);\n\
@@ -10621,6 +10630,641 @@ fn empty_map_fast_exits_skip_alloc_and_guard_empty_iter() {
     assert!(
         out.status.success(),
         "Empty map fast-exit Node execution failed:\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "end-to-end Node execution and fail-closed verification for StdHashSet<String> preserve_key"
+)]
+fn std_hashset_string_preserve_key_node_and_fail_closed() {
+    use crate::jir::semantic::ItemId;
+    use crate::jir::types::{IntWidth, PointerForm};
+    use mires_object::jir::types::EnumTagLayout;
+
+    let mut interns = Interns::new();
+    let nz4 = std::num::NonZeroU64::new(4).unwrap();
+    let nz8 = std::num::NonZeroU64::new(8).unwrap();
+
+    let s_str = interns.intern_str("String");
+    let s_rs = interns.intern_str("RandomState");
+    let s_hs = interns.intern_str("HashSet");
+    let s_vec = interns.intern_str("Vec");
+    let s_it = interns.intern_str("Iter");
+    let s_into = interns.intern_str("IntoIter");
+    let s_none = interns.intern_str("None");
+    let s_some = interns.intern_str("Some");
+    let s_f0 = interns.intern_str("_0");
+
+    let unit = TypeId(1);
+    let bool_ty = TypeId(2);
+    let usize_ty = TypeId(3);
+    let str_slice = TypeId(4);
+    let ref_str = TypeId(5);
+    let owned_str = TypeId(6);
+    let ref_owned_str = TypeId(7);
+    let rs_ty = TypeId(8);
+    let hs_ty = TypeId(9);
+    let ref_hs = TypeId(10);
+    let mut_hs = TypeId(11);
+    let iter_ty = TypeId(12);
+    let mut_iter = TypeId(13);
+    let into_ty = TypeId(14);
+    let mut_into = TypeId(15);
+    let opt_ref_str = TypeId(16);
+    let opt_owned_str = TypeId(17);
+    let vec_str = TypeId(18);
+    let arr_str = TypeId(19);
+
+    interns.types.insert(TypeDescriptor {
+        id: unit,
+        name: None,
+        kind: TypeKind::Tuple(Vec::new()),
+        layout: LayoutFacts::sized(0, std::num::NonZeroU64::MIN),
+        js: JsFacts::plain(unit),
+    });
+    interns.types.insert(TypeDescriptor {
+        id: bool_ty,
+        name: None,
+        kind: TypeKind::Bool,
+        layout: LayoutFacts::sized(1, std::num::NonZeroU64::new(1).unwrap()),
+        js: JsFacts::plain(bool_ty),
+    });
+    interns.types.insert(TypeDescriptor {
+        id: usize_ty,
+        name: None,
+        kind: TypeKind::Integer {
+            signed: false,
+            width: IntWidth::W32,
+        },
+        layout: LayoutFacts::sized(4, nz4),
+        js: JsFacts::plain(usize_ty),
+    });
+    interns.types.insert(TypeDescriptor {
+        id: str_slice,
+        name: None,
+        kind: TypeKind::Str,
+        layout: LayoutFacts::unsized_layout(0, std::num::NonZeroU64::MIN),
+        js: JsFacts::plain(str_slice),
+    });
+    interns.types.insert(TypeDescriptor {
+        id: ref_str,
+        name: None,
+        kind: TypeKind::Reference {
+            pointee: str_slice,
+            mutable: false,
+        },
+        layout: LayoutFacts::sized(8, nz4),
+        js: JsFacts {
+            shape: JsShape::Pointer(PointerForm::Thin),
+            ..JsFacts::plain(ref_str)
+        },
+    });
+    interns.types.insert(TypeDescriptor {
+        id: owned_str,
+        name: Some(s_str),
+        kind: TypeKind::Adt {
+            def: DefinitionId {
+                crate_id: 2,
+                local_hash: 6,
+            },
+            args: Vec::new(),
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
+            kind: AdtKind::Struct {
+                name: s_str,
+                fields: IndexVec::new(),
+                meta: StructMeta {
+                    candidate: StructCandidate::String,
+                    ..StructMeta::default()
+                },
+            },
+        },
+        layout: LayoutFacts::sized(12, nz4),
+        js: JsFacts {
+            is_indirect: true,
+            ..JsFacts::plain(owned_str)
+        },
+    });
+    interns.types.insert(TypeDescriptor {
+        id: ref_owned_str,
+        name: None,
+        kind: TypeKind::Reference {
+            pointee: owned_str,
+            mutable: false,
+        },
+        layout: LayoutFacts::sized(4, nz4),
+        js: JsFacts {
+            shape: JsShape::Pointer(PointerForm::Thin),
+            ..JsFacts::plain(ref_owned_str)
+        },
+    });
+    interns.types.insert(TypeDescriptor {
+        id: rs_ty,
+        name: Some(s_rs),
+        kind: TypeKind::Adt {
+            def: DefinitionId {
+                crate_id: 2,
+                local_hash: 8,
+            },
+            args: Vec::new(),
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
+            kind: AdtKind::Struct {
+                name: s_rs,
+                fields: IndexVec::new(),
+                meta: StructMeta::default(),
+            },
+        },
+        layout: LayoutFacts::sized(16, nz8),
+        js: JsFacts {
+            is_indirect: true,
+            ..JsFacts::plain(rs_ty)
+        },
+    });
+    interns.types.insert(TypeDescriptor {
+        id: hs_ty,
+        name: Some(s_hs),
+        kind: TypeKind::Adt {
+            def: DefinitionId {
+                crate_id: 2,
+                local_hash: 9,
+            },
+            args: vec![owned_str, rs_ty],
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
+            kind: AdtKind::Struct {
+                name: s_hs,
+                fields: IndexVec::new(),
+                meta: StructMeta {
+                    boundary_kind: StructBoundaryKind::StdHashSet,
+                    ..StructMeta::default()
+                },
+            },
+        },
+        layout: LayoutFacts::sized(24, nz8),
+        js: JsFacts {
+            is_indirect: true,
+            ..JsFacts::plain(hs_ty)
+        },
+    });
+    for (id, pointee, mutable) in [
+        (ref_hs, hs_ty, false),
+        (mut_hs, hs_ty, true),
+        (mut_iter, iter_ty, true),
+        (mut_into, into_ty, true),
+    ] {
+        interns.types.insert(TypeDescriptor {
+            id,
+            name: None,
+            kind: TypeKind::Reference { pointee, mutable },
+            layout: LayoutFacts::sized(4, nz4),
+            js: JsFacts {
+                shape: JsShape::Pointer(PointerForm::Thin),
+                ..JsFacts::plain(id)
+            },
+        });
+    }
+    for (id, name, h) in [(iter_ty, s_it, 12u64), (into_ty, s_into, 14u64)] {
+        interns.types.insert(TypeDescriptor {
+            id,
+            name: Some(name),
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 2,
+                    local_hash: h,
+                },
+                args: vec![owned_str],
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name,
+                    fields: IndexVec::new(),
+                    meta: StructMeta::default(),
+                },
+            },
+            layout: LayoutFacts::sized(16, nz8),
+            js: JsFacts {
+                is_indirect: true,
+                ..JsFacts::plain(id)
+            },
+        });
+    }
+    for (id, payload, h) in [
+        (opt_ref_str, ref_owned_str, 16u64),
+        (opt_owned_str, owned_str, 17u64),
+    ] {
+        interns.types.insert(TypeDescriptor {
+            id,
+            name: None,
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 2,
+                    local_hash: h,
+                },
+                args: vec![payload],
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Enum {
+                    variants: IndexVec::from(vec![
+                        VariantDescriptor {
+                            name: s_none,
+                            logical_discr: 0,
+                            fields: IndexVec::new(),
+                        },
+                        VariantDescriptor {
+                            name: s_some,
+                            logical_discr: 1,
+                            fields: IndexVec::from(vec![FieldDescriptor {
+                                key: FieldKey::Name(s_f0),
+                                ty: payload,
+                                offset: 0,
+                            }]),
+                        },
+                    ]),
+                    tag_layout: EnumTagLayout::Direct(IntWidth::W8),
+                    result_ok_variant: None,
+                    tag_key: None,
+                    meta: EnumMeta {
+                        boundary_kind: EnumBoundaryKind::Option,
+                        ..EnumMeta::default()
+                    },
+                },
+            },
+            layout: LayoutFacts::sized(16, nz8),
+            js: JsFacts {
+                shape: JsShape::Enum(WireEnumRepr::Tag { fieldless: false }),
+                is_indirect: true,
+                ..JsFacts::plain(id)
+            },
+        });
+    }
+    interns.types.insert(TypeDescriptor {
+        id: vec_str,
+        name: Some(s_vec),
+        kind: TypeKind::Adt {
+            def: DefinitionId {
+                crate_id: 2,
+                local_hash: 18,
+            },
+            args: vec![owned_str],
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
+            kind: AdtKind::Struct {
+                name: s_vec,
+                fields: IndexVec::new(),
+                meta: StructMeta {
+                    candidate: StructCandidate::Vec(HeapAllocator::Global),
+                    ..StructMeta::default()
+                },
+            },
+        },
+        layout: LayoutFacts::sized(12, nz4),
+        js: JsFacts {
+            is_indirect: true,
+            ..JsFacts::plain(vec_str)
+        },
+    });
+    interns.types.insert(TypeDescriptor {
+        id: arr_str,
+        name: None,
+        kind: TypeKind::Array {
+            element: owned_str,
+            length: 3,
+        },
+        layout: LayoutFacts::sized(36, nz4),
+        js: JsFacts {
+            is_indirect: true,
+            ..JsFacts::plain(arr_str)
+        },
+    });
+
+    fn mk_cx_ns<'a>(interns: &'a Interns, sig: &'a Signature) -> LowerCx<'a> {
+        LowerCx {
+            table: &interns.types,
+            interns,
+            sig,
+            semantic: BodySemantic::Ordinary,
+            str_repr: crate::lower::StrWireRepr::Bytes,
+            element_glue: None,
+            native_string_enabled: true,
+            native_vec_enabled: true,
+            utf16_str_enabled: false,
+        }
+    }
+
+    let storage = MapStorage::JsMap {
+        values: JsMapValueMode::BoxedSlot,
+        iter: JsMapIterMode::Live,
+    };
+    let preserve_cfg = MapLowerConfig {
+        str_repr: crate::lower::StrWireRepr::Bytes,
+        preserve_key: true,
+    };
+    let plain_cfg = MapLowerConfig {
+        str_repr: crate::lower::StrWireRepr::Bytes,
+        preserve_key: false,
+    };
+
+    let fn_js = |name: &str, rw: CollectionRewrite| {
+        jsast::stmt_to_string(&jsast::function(name, rw.parameters, rw.statements))
+    };
+
+    let js_new = fn_js(
+        "hs_new",
+        rewrite_collection_with_proofs(
+            &mk_cx_ns(&interns, &mk_sig(vec![], hs_ty)),
+            NativeCollectionKind::StdHashSet,
+            MapOp::New,
+            storage,
+            preserve_cfg,
+            &BTreeSet::new(),
+            &MapProofs::default(),
+        )
+        .expect("preserve_key StdHashSet::new"),
+    );
+    let js_ins = fn_js(
+        "hs_ins",
+        rewrite_collection_with_proofs(
+            &mk_cx_ns(&interns, &mk_sig(vec![mut_hs, owned_str], bool_ty)),
+            NativeCollectionKind::StdHashSet,
+            MapOp::Insert,
+            storage,
+            preserve_cfg,
+            &BTreeSet::new(),
+            &MapProofs::default(),
+        )
+        .expect("preserve_key StdHashSet::insert"),
+    );
+    let js_has = fn_js(
+        "hs_has",
+        rewrite_collection_with_proofs(
+            &mk_cx_ns(&interns, &mk_sig(vec![ref_hs, ref_str], bool_ty)),
+            NativeCollectionKind::StdHashSet,
+            MapOp::ContainsKey,
+            storage,
+            preserve_cfg,
+            &BTreeSet::new(),
+            &MapProofs::default(),
+        )
+        .expect("preserve_key StdHashSet::contains"),
+    );
+    let js_rem = fn_js(
+        "hs_rem",
+        rewrite_collection_with_proofs(
+            &mk_cx_ns(&interns, &mk_sig(vec![mut_hs, ref_str], bool_ty)),
+            NativeCollectionKind::StdHashSet,
+            MapOp::Remove,
+            storage,
+            preserve_cfg,
+            &BTreeSet::new(),
+            &MapProofs::default(),
+        )
+        .expect("preserve_key StdHashSet::remove"),
+    );
+    let js_len = fn_js(
+        "hs_len",
+        rewrite_collection_with_proofs(
+            &mk_cx_ns(&interns, &mk_sig(vec![ref_hs], usize_ty)),
+            NativeCollectionKind::StdHashSet,
+            MapOp::Len,
+            storage,
+            preserve_cfg,
+            &BTreeSet::new(),
+            &MapProofs::default(),
+        )
+        .expect("preserve_key StdHashSet::len"),
+    );
+    let js_clone = fn_js(
+        "hs_clone",
+        rewrite_collection_with_proofs(
+            &mk_cx_ns(&interns, &mk_sig(vec![ref_hs], hs_ty)),
+            NativeCollectionKind::StdHashSet,
+            MapOp::Clone,
+            storage,
+            preserve_cfg,
+            &BTreeSet::new(),
+            &MapProofs::default(),
+        )
+        .expect("preserve_key StdHashSet::clone"),
+    );
+    let js_from_vec = fn_js(
+        "hs_from_vec",
+        rewrite_collection_with_proofs(
+            &mk_cx_ns(&interns, &mk_sig(vec![vec_str], hs_ty)),
+            NativeCollectionKind::StdHashSet,
+            MapOp::FromIter,
+            storage,
+            preserve_cfg,
+            &BTreeSet::new(),
+            &MapProofs::default(),
+        )
+        .expect("preserve_key StdHashSet::from_iter(Vec)"),
+    );
+    let js_from_arr = fn_js(
+        "hs_from_arr",
+        rewrite_collection_with_proofs(
+            &mk_cx_ns(&interns, &mk_sig(vec![arr_str], hs_ty)),
+            NativeCollectionKind::StdHashSet,
+            MapOp::FromIter,
+            storage,
+            preserve_cfg,
+            &BTreeSet::new(),
+            &MapProofs::default(),
+        )
+        .expect("preserve_key StdHashSet::from_iter([String; 3])"),
+    );
+    let js_iter = fn_js(
+        "hs_iter",
+        rewrite_collection_with_proofs(
+            &mk_cx_ns(&interns, &mk_sig(vec![ref_hs], iter_ty)),
+            NativeCollectionKind::StdHashSet,
+            MapOp::Iter,
+            storage,
+            preserve_cfg,
+            &BTreeSet::new(),
+            &MapProofs::default(),
+        )
+        .expect("preserve_key StdHashSet::iter"),
+    );
+    let js_iter_next = fn_js(
+        "hs_iter_next",
+        rewrite_hash_aux_with_proofs(
+            &mk_cx_ns(&interns, &mk_sig(vec![mut_iter], opt_ref_str)),
+            NativeCollectionKind::StdHashSet,
+            hs_ty,
+            HashAuxOp::IterNext(HashIterFamily::SetIter),
+            storage,
+            preserve_cfg,
+            &BTreeSet::new(),
+            &MapProofs::default(),
+        )
+        .expect("preserve_key SetIter::next"),
+    );
+    let js_into = fn_js(
+        "hs_into",
+        rewrite_collection_with_proofs(
+            &mk_cx_ns(&interns, &mk_sig(vec![hs_ty], into_ty)),
+            NativeCollectionKind::StdHashSet,
+            MapOp::IntoIter,
+            storage,
+            preserve_cfg,
+            &BTreeSet::new(),
+            &MapProofs::default(),
+        )
+        .expect("preserve_key StdHashSet::into_iter"),
+    );
+    let js_into_next = fn_js(
+        "hs_into_next",
+        rewrite_hash_aux_with_proofs(
+            &mk_cx_ns(&interns, &mk_sig(vec![mut_into], opt_owned_str)),
+            NativeCollectionKind::StdHashSet,
+            hs_ty,
+            HashAuxOp::IterNext(HashIterFamily::SetIntoIter),
+            storage,
+            preserve_cfg,
+            &BTreeSet::new(),
+            &MapProofs::default(),
+        )
+        .expect("preserve_key SetIntoIter::next"),
+    );
+
+    assert!(
+        js_new.contains("new Map()"),
+        "preserve_key StdHashSet::new must allocate JS Map:\n{js_new}"
+    );
+    // Non-preserve_key stays on pure JS Set.
+    let js_plain_new = fn_js(
+        "hs_plain_new",
+        rewrite_collection_with_proofs(
+            &mk_cx_ns(&interns, &mk_sig(vec![], hs_ty)),
+            NativeCollectionKind::StdHashSet,
+            MapOp::New,
+            storage,
+            plain_cfg,
+            &BTreeSet::new(),
+            &MapProofs::default(),
+        )
+        .expect("plain StdHashSet::new"),
+    );
+    assert!(
+        js_plain_new.contains("new Set()"),
+        "non-preserve_key StdHashSet::new must stay pure JS Set:\n{js_plain_new}"
+    );
+    // Fail-closed: AdaptiveStrMap rejects preserve_key StdHashSet.
+    let adaptive_storage = MapStorage::AdaptiveStrMap {
+        values: JsMapValueMode::BoxedSlot,
+        iter: JsMapIterMode::Live,
+    };
+    assert!(
+        rewrite_collection_with_proofs(
+            &mk_cx_ns(&interns, &mk_sig(vec![], hs_ty)),
+            NativeCollectionKind::StdHashSet,
+            MapOp::New,
+            adaptive_storage,
+            preserve_cfg,
+            &BTreeSet::new(),
+            &MapProofs::default(),
+        )
+        .is_err(),
+        "AdaptiveStrMap MUST fail closed on preserve_key StdHashSet"
+    );
+    // Fail-closed: SSA builder returns None for preserve_key StdHashSet (never emits JsSet).
+    assert!(
+        try_build_ssa_op_with_proofs(
+            ItemId {
+                definition: DefinitionId {
+                    crate_id: 2,
+                    local_hash: 99,
+                },
+                instantiation: 99,
+            },
+            &mk_cx_ns(&interns, &mk_sig(vec![mut_hs, owned_str], bool_ty)),
+            NativeCollectionKind::StdHashSet,
+            MapOp::Insert,
+            storage,
+            preserve_cfg,
+            &BTreeSet::new(),
+            &MapProofs::default(),
+        )
+        .is_none(),
+        "SSA builder must return None for preserve_key StdHashSet (cannot use NativeMapStorage::JsSet)"
+    );
+
+    let script = format!(
+        "'use strict';\n\
+         const assert = require('node:assert/strict');\n\
+         Object.prototype.toString_polluted = 999;\n\
+         {js_new}\n{js_ins}\n{js_has}\n{js_rem}\n{js_len}\n{js_clone}\n\
+         {js_from_vec}\n{js_from_arr}\n{js_iter}\n{js_iter_next}\n{js_into}\n{js_into_next}\n\
+         const s = hs_new();\n\
+         assert(s instanceof Map);\n\
+         const a1 = {{ s: 'alpha', cap: 64 }};\n\
+         const a2 = {{ s: 'alpha', cap: 5 }};\n\
+         const protoKey = {{ s: '__proto__', cap: 32 }};\n\
+         const ctorKey = {{ s: 'constructor', cap: 40 }};\n\
+         assert.strictEqual(hs_ins(s, a1), true);\n\
+         // Duplicate insert returns false and preserves original String object identity & cap.\n\
+         assert.strictEqual(hs_ins(s, a2), false);\n\
+         assert.strictEqual(hs_ins(s, protoKey), true);\n\
+         assert.strictEqual(hs_ins(s, ctorKey), true);\n\
+         assert.strictEqual(hs_len(s), 3);\n\
+         assert.strictEqual(hs_has(s, 'alpha'), true);\n\
+         assert.strictEqual(hs_has(s, '__proto__'), true);\n\
+         assert.strictEqual(hs_has(s, 'missing'), false);\n\
+         // SetIter yields EXACT stored String box references (=== identity + original cap).\n\
+         const seen = [];\n\
+         const it = hs_iter(s);\n\
+         for (;;) {{\n\
+           const n = hs_iter_next(it);\n\
+           if (n.TAG === 'None') break;\n\
+           seen.push(n._0);\n\
+         }}\n\
+         assert.strictEqual(seen.length, 3);\n\
+         assert.strictEqual(seen[0], a1);\n\
+         assert.strictEqual(seen[0].cap, 64);\n\
+         assert.strictEqual(seen[1], protoKey);\n\
+         assert.strictEqual(seen[2], ctorKey);\n\
+         // Clone produces non-aliasing fresh String boxes with cap === s.length.\n\
+         const sc = hs_clone(s);\n\
+         const cit = hs_iter(sc);\n\
+         const firstClone = hs_iter_next(cit)._0;\n\
+         assert.notStrictEqual(firstClone, a1);\n\
+         assert.strictEqual(firstClone.s, 'alpha');\n\
+         assert.strictEqual(firstClone.cap, 5);\n\
+         firstClone.s = 'mutated';\n\
+         assert.strictEqual(a1.s, 'alpha');\n\
+         // Remove & SetIntoIter preserve exact stored objects.\n\
+         assert.strictEqual(hs_rem(s, 'constructor'), true);\n\
+         assert.strictEqual(hs_rem(s, 'constructor'), false);\n\
+         assert.strictEqual(hs_len(s), 2);\n\
+         const moved = [];\n\
+         const iit = hs_into(s);\n\
+         for (;;) {{\n\
+           const n = hs_into_next(iit);\n\
+           if (n.TAG === 'None') break;\n\
+           moved.push(n._0);\n\
+         }}\n\
+         assert.deepStrictEqual(moved, [a1, protoKey]);\n\
+         // FromIter (Vec & Array) preserve first duplicate's exact String identity & cap.\n\
+         const v1 = {{ s: 'dup', cap: 77 }};\n\
+         const v2 = {{ s: 'dup', cap: 3 }};\n\
+         const v3 = {{ s: 'uniq', cap: 19 }};\n\
+         const sv = hs_from_vec({{ buf: [v1, v2, v3], len: 3 }});\n\
+         assert.strictEqual(hs_len(sv), 2);\n\
+         assert.strictEqual(sv.get('dup'), v1);\n\
+         assert.strictEqual(sv.get('uniq'), v3);\n\
+         const sa = hs_from_arr([v1, v2, v3]);\n\
+         assert.strictEqual(hs_len(sa), 2);\n\
+         assert.strictEqual(sa.get('dup'), v1);\n\
+         delete Object.prototype.toString_polluted;\n"
+    );
+    let out = test_node::run(test_node::Node::Stdin(&script)).expect("node failed");
+    assert!(
+        out.status.success(),
+        "StdHashSet<String> preserve_key Node test failed:\n{}",
         String::from_utf8_lossy(&out.stderr)
     );
 }

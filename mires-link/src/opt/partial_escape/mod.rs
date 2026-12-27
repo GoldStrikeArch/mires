@@ -1172,6 +1172,9 @@ pub(crate) fn run_with_options_tracked(
         }
     };
     aux_changed |= post_copy_changed;
+    if !func.cells.is_empty() && func.cells.iter().any(|c| c.boxed) {
+        aux_changed |= unbox_cells_tracked(func, table);
+    }
     let forwarded_cells = if !func.cells.is_empty() {
         forward_unboxed_cell_loads(func, table, final_cfg)
     } else {
@@ -1319,6 +1322,64 @@ struct NonEmptyProj {
     rest: Vec<CellProjStep>,
 }
 
+struct TransparentWrapStep {
+    wrapper_ty: TypeId,
+    field: u32,
+    field_tys: Vec<TypeId>,
+}
+
+/// Verifies that `steps` starting from `cell_ty` is a pure chain of single-non-ZST-field
+/// transparent struct/tuple wrappers (zero enums, zero unions, every sibling field an inhabited
+/// ZST) so a `StoreThrough` to the projected leaf can be reconstructed into a whole-cell
+/// `CellStore` via transparent `Aggregate` wrappers.
+fn transparent_store_wrappers(
+    table: &TypeTable,
+    cell_ty: TypeId,
+    steps: &[CellProjStep],
+) -> Option<Vec<TransparentWrapStep>> {
+    if steps.is_empty() {
+        return Some(Vec::new());
+    }
+    let mut cur_ty = cell_ty;
+    let mut wrappers = Vec::with_capacity(steps.len());
+    for &(variant, field, step_ty) in steps {
+        if variant.is_some() {
+            return None;
+        }
+        let desc = table.get(cur_ty)?;
+        if desc.js.is_indirect || desc.js.crosses_transparent_union || desc.layout.is_zst() {
+            return None;
+        }
+        let tf = desc.js.transparent?;
+        if tf.field.as_u32() != field || tf.ty != step_ty || tf.ty == cur_ty {
+            return None;
+        }
+        let field_tys: Vec<TypeId> = match &desc.kind {
+            TypeKind::Adt {
+                kind: AdtKind::Struct { fields, .. },
+                ..
+            } => fields.iter().map(|f| f.ty).collect(),
+            TypeKind::Tuple(fields) => fields.clone(),
+            _ => return None,
+        };
+        if field_tys.get(field as usize).copied() != Some(step_ty) {
+            return None;
+        }
+        for (idx, &fty) in field_tys.iter().enumerate() {
+            if idx != field as usize && !candidates::is_inhabited_zst(table, fty) {
+                return None;
+            }
+        }
+        wrappers.push(TransparentWrapStep {
+            wrapper_ty: cur_ty,
+            field,
+            field_tys,
+        });
+        cur_ty = step_ty;
+    }
+    Some(wrappers)
+}
+
 enum CellRewrite {
     Load(CellId),
     ProjectedLoad {
@@ -1329,6 +1390,7 @@ enum CellRewrite {
     Store {
         cell: CellId,
         v: ValueId,
+        wrappers: Vec<TransparentWrapStep>,
     },
 }
 
@@ -1421,7 +1483,7 @@ fn build_cell_borrow_use_index(func: &Func) -> CellBorrowUseIndex {
 
 struct CellBorrowRootAudit {
     derefs: Vec<(RBlockId, usize, Vec<CellProjStep>)>,
-    stores: Vec<(RBlockId, usize, ValueId)>,
+    stores: Vec<(RBlockId, usize, ValueId, Vec<TransparentWrapStep>)>,
 }
 
 fn audit_cell_borrow_root(
@@ -1442,7 +1504,7 @@ fn audit_cell_borrow_root(
     queue.push(root_val);
     let mut visited_block_params: Vec<ValueId> = Vec::new();
     let mut derefs: Vec<(RBlockId, usize, Vec<CellProjStep>)> = Vec::new();
-    let mut stores: Vec<(RBlockId, usize, ValueId)> = Vec::new();
+    let mut stores: Vec<(RBlockId, usize, ValueId, Vec<TransparentWrapStep>)> = Vec::new();
 
     while let Some(ptr) = queue.pop() {
         if index.non_edge_term_uses.contains(ptr) {
@@ -1573,14 +1635,23 @@ fn audit_cell_borrow_root(
                     }
                     derefs.push((b_id, o_idx, ptr_steps.clone()));
                 }
-                OpKind::StoreThrough { ptr: p, v }
-                    if *p == ptr && *v != ptr && ptr_steps.is_empty() && allow_whole_ops =>
-                {
+                OpKind::StoreThrough { ptr: p, v } if *p == ptr && *v != ptr && allow_whole_ops => {
                     let val_def = func.values[*v];
-                    if val_def.ty != cell_ty || val_def.carrier != Carrier::Baseline {
+                    if val_def.carrier != Carrier::Baseline {
                         return None;
                     }
-                    stores.push((b_id, o_idx, *v));
+                    if ptr_steps.is_empty() {
+                        if val_def.ty != cell_ty {
+                            return None;
+                        }
+                        stores.push((b_id, o_idx, *v, Vec::new()));
+                    } else {
+                        if val_def.ty != ptr_ty {
+                            return None;
+                        }
+                        let wrappers = transparent_store_wrappers(table, cell_ty, &ptr_steps)?;
+                        stores.push((b_id, o_idx, *v, wrappers));
+                    }
                 }
                 _ => return None,
             }
@@ -1608,7 +1679,9 @@ fn audit_cell_borrow_root(
         let mut check_sites: Vec<(RBlockId, usize)> =
             Vec::with_capacity(derefs.len() + stores.len() + visited_block_params.len());
         check_sites.extend(derefs.iter().map(|&(b, o, _)| (b, o)));
-        check_sites.extend(stores.iter().map(|&(b, o, _)| (b, o)));
+        for &(b_id, o_idx, _, _) in &stores {
+            check_sites.push((b_id, o_idx));
+        }
         for &bp in &visited_block_params {
             check_sites.push((index.param_block[bp]?, 0));
         }
@@ -1947,8 +2020,8 @@ pub(crate) fn promote_cell_borrows_tracked(func: &mut FuncMut<'_>, table: &TypeT
                 };
                 rewrites.insert((b_id, o_idx), rw);
             }
-            for (b_id, o_idx, v) in audit.stores {
-                rewrites.insert((b_id, o_idx), CellRewrite::Store { cell, v });
+            for (b_id, o_idx, v, wrappers) in audit.stores {
+                rewrites.insert((b_id, o_idx), CellRewrite::Store { cell, v, wrappers });
             }
         }
     }
@@ -2034,8 +2107,41 @@ fn apply_cell_borrow_rewrites(func: &mut Func, rewrites: BTreeMap<(RBlockId, usi
                     op.kind = OpKind::CellLoad(*cell);
                     new_ops.push(op);
                 }
-                Some(CellRewrite::Store { cell, v }) => {
-                    op.kind = OpKind::CellStore { cell: *cell, v: *v };
+                Some(CellRewrite::Store { cell, v, wrappers }) => {
+                    let origin = op.origin;
+                    let mut cur = *v;
+                    for step in wrappers.iter().rev() {
+                        let mut fields = Vec::with_capacity(step.field_tys.len());
+                        for (idx, &fty) in step.field_tys.iter().enumerate() {
+                            if idx == step.field as usize {
+                                fields.push(cur);
+                            } else {
+                                let z = func.push_value(fty, Carrier::Baseline, origin);
+                                new_ops.push(Op {
+                                    result: Some(z),
+                                    origin,
+                                    kind: OpKind::Const(ConstTree::Unit),
+                                });
+                                fields.push(z);
+                            }
+                        }
+                        let wrapped = func.push_value(step.wrapper_ty, Carrier::Baseline, origin);
+                        new_ops.push(Op {
+                            result: Some(wrapped),
+                            origin,
+                            kind: OpKind::Aggregate {
+                                ty: step.wrapper_ty,
+                                variant: 0,
+                                active_field: None,
+                                fields,
+                            },
+                        });
+                        cur = wrapped;
+                    }
+                    op.kind = OpKind::CellStore {
+                        cell: *cell,
+                        v: cur,
+                    };
                     new_ops.push(op);
                 }
                 Some(CellRewrite::ProjectedLoad {
@@ -4084,7 +4190,7 @@ impl Analysis {
         } else {
             IndexVec::new()
         };
-        analysis.discover(func, table, &incoming);
+        analysis.discover(func, table, &incoming, cfg);
         if !analysis.nodes.is_empty() {
             analysis.decide(func, table, &incoming, cfg);
         }
@@ -4302,6 +4408,7 @@ impl Analysis {
         func: &Func,
         table: &TypeTable,
         incoming: &IndexVec<RBlockId, Vec<(RBlockId, &[ValueId])>>,
+        cfg: &Cfg,
     ) {
         let mut cx = DiscoverCx::new(func, table);
         self.post_scan = cx.post_scan;
@@ -4418,8 +4525,11 @@ impl Analysis {
                 return;
             }
             // Phase 2: discover `BorrowView` and pointer `Cast` views now that `self.nested` is
-            // settled for all currently discovered nodes. Only loop back to Phase 1 when Phase 2
-            // itself classifies a new view.
+            // settled for all currently discovered nodes. Also propagate single-owner tracked
+            // views across non-entry block parameters (e.g. loop-carried `slice::Iter` borrows)
+            // when every non-self incoming edge carries the exact same `ViewTarget` on a node
+            // strictly dominating the block. Only loop back to Phase 1 when Phase 2 itself
+            // classifies a new view.
             let mut phase2_changed = false;
             for &(block_id, op_idx) in &phase2_ops {
                 let op = &func.blocks[block_id].plain_ops[op_idx];
@@ -4430,6 +4540,66 @@ impl Analysis {
                     continue;
                 }
                 phase2_changed |= self.discover_op(result, block_id, op_idx, &op.kind, &mut cx);
+            }
+            if self.has_views && !incoming.is_empty() {
+                for (block_id, block) in func.blocks.iter_enumerated().skip(1) {
+                    if block.params.is_empty()
+                        || incoming[block_id].is_empty()
+                        || !cfg.doms.is_reachable(block_id)
+                        || incoming[block_id].iter().any(|&(pred, _)| {
+                            matches!(func.blocks[pred].term, RTerm::Invoke { .. })
+                        })
+                    {
+                        continue;
+                    }
+                    for (position, &param) in block.params.iter().enumerate() {
+                        if self.node_of[param].is_some()
+                            || self.view_of[param].is_some()
+                            || func.values[param].carrier != Carrier::Baseline
+                        {
+                            continue;
+                        }
+                        let Some(param_pt) = table.pointee(func.values[param].ty) else {
+                            continue;
+                        };
+                        let mut agreed: Option<ViewTarget> = None;
+                        let mut all_ok = true;
+                        for &(_, args) in &incoming[block_id] {
+                            let Some(&arg) = args.get(position) else {
+                                all_ok = false;
+                                break;
+                            };
+                            if arg == param {
+                                continue;
+                            }
+                            let Some(vt) = self.view_of(arg) else {
+                                all_ok = false;
+                                break;
+                            };
+                            if table.pointee(func.values[arg].ty) != Some(param_pt) {
+                                all_ok = false;
+                                break;
+                            }
+                            match agreed {
+                                None => agreed = Some(vt),
+                                Some(prev) if prev == vt => {}
+                                _ => {
+                                    all_ok = false;
+                                    break;
+                                }
+                            }
+                        }
+                        let (true, Some(vt)) = (all_ok, agreed) else {
+                            continue;
+                        };
+                        let target_node = vt.node();
+                        let def_bb = self.nodes[target_node].block;
+                        if def_bb != block_id && cfg.doms.dominates(def_bb, block_id) {
+                            self.record_view(param, vt);
+                            phase2_changed = true;
+                        }
+                    }
+                }
             }
             if !phase2_changed {
                 return;
@@ -4482,7 +4652,7 @@ impl Analysis {
                         && cx.synth_nested_candidates.contains(result)
                         && (cx.has_downcast_view || cx.store_through_tys.contains(aggregate_ty))
                     {
-                        self.attach_synthetic_enum_children(node_id, result, block, table);
+                        self.attach_synthetic_enum_children(node_id, result, block, table, cx);
                     }
                     return true;
                 }
@@ -4547,7 +4717,7 @@ impl Analysis {
                             && cx.synth_nested_candidates.contains(result)
                             && (cx.has_downcast_view || cx.store_through_tys.contains(&ty))
                         {
-                            self.attach_synthetic_enum_children(node_id, result, block, table);
+                            self.attach_synthetic_enum_children(node_id, result, block, table, cx);
                         }
                         return true;
                     }
@@ -4885,26 +5055,56 @@ impl Analysis {
         id
     }
 
-    /// Recursively constructs a synthetic exclusively-owned child node for a single-variant
-    /// non-drop PEA struct/transparent wrapper whose leaf fields are all `!needs_clone` with
-    /// `default_const_tree` (e.g. `SliceIter`, `Range<isize>`, `Rev<Range<isize>>`).
-    fn create_synthetic_single_child(
+    /// Recursively constructs a synthetic exclusively-owned child node for a non-drop PEA
+    /// single-variant struct, transparent wrapper, or `MultiEnum` (`NullNiche`/`SentinelNiche`/etc.)
+    /// whose leaf fields are all `!needs_clone` with `default_const_tree` (e.g. `SliceIter`,
+    /// `Range<isize>`, `Rev<Range<isize>>`, `Fuse<option::IntoIter<T>>`).
+    fn create_synthetic_child(
         &mut self,
         parent_def: ValueId,
         block: RBlockId,
         ty: TypeId,
         table: &TypeTable,
+        cx: &mut DiscoverCx<'_>,
         depth: u8,
     ) -> Option<NodeId> {
-        if depth >= 3 {
+        if depth >= 5 {
             return None;
         }
         let desc = table.get(ty)?;
-        if desc.layout.needs_drop()
-            || table.variant_count(ty) > 1
-            || table.crosses_transparent_union(ty)
-        {
+        if desc.layout.needs_drop() || table.crosses_transparent_union(ty) {
             return None;
+        }
+        if table.variant_count(ty) > 1 {
+            let info = cx.enum_info(ty)?.clone();
+            if !info.all_fields_have_default {
+                return None;
+            }
+            let child_id = self.nodes.len();
+            self.nodes.push(Node {
+                shape: Shape::baseline(ty),
+                layout: NodeLayout::MultiEnum(info.clone()),
+                def: parent_def,
+                block,
+                origin: NodeOrigin::SyntheticDefault,
+            });
+            for (slot_idx, shape) in info.slots.iter().enumerate().skip(1) {
+                if table.needs_clone(shape.ty) {
+                    let Some(grand) = self.create_synthetic_child(
+                        parent_def,
+                        block,
+                        shape.ty,
+                        table,
+                        cx,
+                        depth + 1,
+                    ) else {
+                        self.nodes.truncate(child_id);
+                        return None;
+                    };
+                    self.nested_insert(child_id, slot_idx as u32, grand);
+                }
+            }
+            return Some(child_id);
         }
         let fields = pea_scalar_shape_allow_drop(table, ty)?;
         if fields.is_empty()
@@ -4933,13 +5133,9 @@ impl Analysis {
         if is_transparent {
             let inner = desc.js.transparent?;
             if table.needs_clone(inner.ty) {
-                let Some(grand) = self.create_synthetic_single_child(
-                    parent_def,
-                    block,
-                    inner.ty,
-                    table,
-                    depth + 1,
-                ) else {
+                let Some(grand) =
+                    self.create_synthetic_child(parent_def, block, inner.ty, table, cx, depth + 1)
+                else {
                     self.nodes.truncate(child_id);
                     return None;
                 };
@@ -4949,16 +5145,18 @@ impl Analysis {
         Some(child_id)
     }
 
-    /// Attaches synthetic exclusively-owned nested children to inactive `needs_clone` single-variant
-    /// struct payload slots of a `Const(Variant)` multi-enum (such as `FlatMap`'s `frontiter: None`
-    /// of type `Option<slice::Iter>`), enabling 2-level nested `BorrowView` projection and
-    /// whole-enum `StoreThrough` updates without unpinning the payload slot.
+    /// Attaches synthetic exclusively-owned nested children to inactive `needs_clone` struct or
+    /// `MultiEnum` payload slots of a `Const(Variant)` multi-enum (such as `FlatMap`'s
+    /// `frontiter: None` of type `Option<slice::Iter>` or `Fuse<option::IntoIter<T>>`), enabling
+    /// multi-level nested `BorrowView` projection and whole-enum `StoreThrough` updates without
+    /// unpinning the payload slot.
     fn attach_synthetic_enum_children(
         &mut self,
         parent: NodeId,
         parent_def: ValueId,
         block: RBlockId,
         table: &TypeTable,
+        cx: &mut DiscoverCx<'_>,
     ) {
         let slot_tys: Vec<(usize, TypeId)> = {
             let slots = self.nodes[parent].slots();
@@ -4972,40 +5170,39 @@ impl Analysis {
         };
         for (slot_idx, slot_ty) in slot_tys {
             if let Some(child) =
-                self.create_synthetic_single_child(parent_def, block, slot_ty, table, 0)
+                self.create_synthetic_child(parent_def, block, slot_ty, table, cx, 0)
             {
                 self.nested_insert(parent, slot_idx as u32, child);
             }
         }
     }
 
-    /// Whether `dst_c` and `src_c` are same-shape non-drop `Single` nodes whose leaf scalar slots
-    /// are all `!needs_clone` (permitting up to 2 transparent nested single-struct hops).
-    fn can_copy_nested_single_tree(
+    /// Whether `dst_c` and `src_c` are same-shape non-drop `Single` or `MultiEnum` nodes whose
+    /// leaf scalar slots are all `!needs_clone` (permitting up to 5 nested struct/transparent/
+    /// `MultiEnum` hops, e.g. `Fuse<Map<option::IntoIter<T>>>`).
+    fn can_copy_nested_tree(
         &self,
         dst_c: NodeId,
         src_c: NodeId,
         table: &TypeTable,
         depth: u8,
     ) -> bool {
-        if depth >= 3 || dst_c == src_c || !self.same_shape(dst_c, src_c) {
+        if depth >= 5 || dst_c == src_c || !self.same_shape(dst_c, src_c) {
             return false;
         }
-        let NodeLayout::Single { fields, .. } = &self.nodes[dst_c].layout else {
-            return false;
-        };
         if table
             .get(self.nodes[dst_c].shape.ty)
             .is_some_and(|d| d.layout.needs_drop())
         {
             return false;
         }
-        for (slot, shape) in fields.iter().enumerate() {
+        let slots = self.nodes[dst_c].slots();
+        for (slot, shape) in slots.iter().enumerate() {
             let dst_sub = self.nested_get(dst_c, slot as u32);
             let src_sub = self.nested_get(src_c, slot as u32);
             match (dst_sub, src_sub) {
                 (Some(dc), Some(sc)) => {
-                    if !self.can_copy_nested_single_tree(dc, sc, table, depth + 1) {
+                    if !self.can_copy_nested_tree(dc, sc, table, depth + 1) {
                         return false;
                     }
                 }
@@ -5021,8 +5218,8 @@ impl Analysis {
     }
 
     /// Whether whole-enum `StoreThrough { ptr: Whole(target_node), v: src_node }` can update
-    /// `target_node`'s scalar slots and nested `Single` child scalar slots in place without
-    /// unpinning any nested child slot.
+    /// `target_node`'s scalar slots and nested `Single`/`MultiEnum` child scalar slots in place
+    /// without unpinning any nested child slot.
     fn can_store_nested_whole_enum(
         &self,
         target_node: NodeId,
@@ -5043,7 +5240,7 @@ impl Analysis {
             match (dst_sub, src_sub) {
                 (Some(dc), Some(sc)) => {
                     saw_nested = true;
-                    if !self.can_copy_nested_single_tree(dc, sc, table, 0) {
+                    if !self.can_copy_nested_tree(dc, sc, table, 0) {
                         return false;
                     }
                 }
@@ -5059,7 +5256,7 @@ impl Analysis {
     }
 
     fn mark_nested_tree_leaves_mutated(&mut self, node: NodeId, depth: u8) {
-        if depth >= 3 {
+        if depth >= 5 {
             return;
         }
         let arity = self.arity(node);
@@ -5079,7 +5276,7 @@ impl Analysis {
         constraints: &mut EscapeConstraints,
         depth: u8,
     ) {
-        if depth >= 3 {
+        if depth >= 5 {
             return;
         }
         constraints.implications.push((dst, src));
@@ -5483,6 +5680,42 @@ impl Analysis {
         }
     }
 
+    fn seed_whole_node_store(
+        &self,
+        target_node: usize,
+        v: ValueId,
+        func: &Func,
+        table: &TypeTable,
+        constraints: &mut EscapeConstraints,
+    ) {
+        if self.fieldless_store_variant(func, target_node, v).is_some() {
+            constraints.unpin_slot(target_node, 0);
+            if let Some(src_node) = self.node_of(v) {
+                constraints.implications.push((target_node, src_node));
+            }
+        } else if let Some(src_node) = self.node_of(v) {
+            if self.can_store_nested_whole_enum(target_node, src_node, table) {
+                self.unpin_and_link_nested_store_pair(target_node, src_node, constraints, 0);
+            } else if self.same_shape(target_node, src_node) {
+                if self.nodes[src_node]
+                    .slots()
+                    .iter()
+                    .any(|field| table.needs_clone(field.ty))
+                {
+                    constraints.seed_node(target_node);
+                    constraints.seed_node(src_node);
+                } else {
+                    constraints.unpin_all(target_node, self.arity(target_node));
+                    constraints.unpin_all(src_node, self.arity(src_node));
+                    constraints.implications.push((target_node, src_node));
+                    constraints.implications.push((src_node, target_node));
+                }
+            }
+        } else if self.can_store_whole_value(target_node, v, func, table) {
+            constraints.unpin_all(target_node, self.arity(target_node));
+        }
+    }
+
     fn seed_op_and_term_escapes(
         &self,
         func: &Func,
@@ -5535,9 +5768,17 @@ impl Analysis {
             }
         }
         self.seed_field_aliased_escapes(func, constraints);
-        for node in &self.nodes {
+        for (id, node) in self.nodes.iter().enumerate() {
             if let NodeOrigin::DerefEnum(src) = node.origin {
-                constraints.unpin_all(src, self.arity(src));
+                if self.deref_enum_reads_only_scalar_slots(func, table, id, src) {
+                    for slot in 0..self.arity(src) {
+                        if self.nested_get(src, slot as u32).is_none() {
+                            constraints.unpin_slot(src, slot as u32);
+                        }
+                    }
+                } else {
+                    constraints.unpin_all(src, self.arity(src));
+                }
             }
         }
         let invoke_bwd_live = if func.has_invoke() {
@@ -5581,46 +5822,13 @@ impl Analysis {
                     if let Some(node) = self.node_of(*base) {
                         if let Some(slot) = self.nodes[node].slot_of(*variant, *field) {
                             if let Some(target_child) = self.nested_get(node, slot as u32) {
-                                if self
-                                    .fieldless_store_variant(func, target_child, *v)
-                                    .is_some()
-                                {
-                                    constraints.unpin_slot(target_child, 0);
-                                    if let Some(src_node) = self.node_of(*v) {
-                                        constraints.implications.push((target_child, src_node));
-                                    }
-                                } else if let Some(src_node) = self.node_of(*v) {
-                                    if self.can_store_nested_whole_enum(
-                                        target_child,
-                                        src_node,
-                                        table,
-                                    ) {
-                                        self.unpin_and_link_nested_store_pair(
-                                            target_child,
-                                            src_node,
-                                            constraints,
-                                            0,
-                                        );
-                                    } else if self.same_shape(target_child, src_node) {
-                                        if self.nodes[src_node]
-                                            .slots()
-                                            .iter()
-                                            .any(|f| table.needs_clone(f.ty))
-                                        {
-                                            constraints.seed_node(target_child);
-                                            constraints.seed_node(src_node);
-                                        } else {
-                                            constraints
-                                                .unpin_all(target_child, self.arity(target_child));
-                                            constraints.unpin_all(src_node, self.arity(src_node));
-                                            constraints.implications.push((target_child, src_node));
-                                            constraints.implications.push((src_node, target_child));
-                                        }
-                                    }
-                                } else if self.can_store_whole_value(target_child, *v, func, table)
-                                {
-                                    constraints.unpin_all(target_child, self.arity(target_child));
-                                }
+                                self.seed_whole_node_store(
+                                    target_child,
+                                    *v,
+                                    func,
+                                    table,
+                                    constraints,
+                                );
                             } else {
                                 constraints.unpin_slot(node, slot as u32);
                             }
@@ -5629,40 +5837,7 @@ impl Analysis {
                 }
                 if let OpKind::StoreThrough { ptr, v } = &op.kind {
                     if let Some(ViewTarget::Whole(target_node)) = self.view_of(*ptr) {
-                        if self
-                            .fieldless_store_variant(func, target_node, *v)
-                            .is_some()
-                        {
-                            constraints.unpin_slot(target_node, 0);
-                            if let Some(src_node) = self.node_of(*v) {
-                                constraints.implications.push((target_node, src_node));
-                            }
-                        } else if let Some(src_node) = self.node_of(*v) {
-                            if self.can_store_nested_whole_enum(target_node, src_node, table) {
-                                self.unpin_and_link_nested_store_pair(
-                                    target_node,
-                                    src_node,
-                                    constraints,
-                                    0,
-                                );
-                            } else if self.same_shape(target_node, src_node) {
-                                if self.nodes[src_node]
-                                    .slots()
-                                    .iter()
-                                    .any(|field| table.needs_clone(field.ty))
-                                {
-                                    constraints.seed_node(target_node);
-                                    constraints.seed_node(src_node);
-                                } else {
-                                    constraints.unpin_all(target_node, self.arity(target_node));
-                                    constraints.unpin_all(src_node, self.arity(src_node));
-                                    constraints.implications.push((target_node, src_node));
-                                    constraints.implications.push((src_node, target_node));
-                                }
-                            }
-                        } else if self.can_store_whole_value(target_node, *v, func, table) {
-                            constraints.unpin_all(target_node, self.arity(target_node));
-                        }
+                        self.seed_whole_node_store(target_node, *v, func, table, constraints);
                     }
                 }
                 let mut allowed = self.allowed_uses(
@@ -5708,13 +5883,20 @@ impl Analysis {
                     }
                 });
             }
-            // Block arguments are fine for a node (the parameter links them below) and never for
-            // a view; everything else a terminator reads needs a real object.
+            // Block arguments are fine for a node (the parameter links them below) and for a
+            // tracked view flowing into a block parameter that exclusively tracks that exact
+            // `ViewTarget`; every other terminator/edge use of a view escapes its node.
             if self.has_views {
-                for (_, args) in block.term.edges() {
-                    for arg in args {
+                for (target, args) in block.term.edges() {
+                    let target_params = &func.blocks[target].params;
+                    for (pos, arg) in args.iter().enumerate() {
                         if let Some(view) = self.view_of(*arg) {
-                            constraints.seed_node(view.node());
+                            let tracked_param = target != FuncBuilder::ENTRY
+                                && target_params.get(pos).and_then(|&p| self.view_of(p))
+                                    == Some(view);
+                            if !tracked_param {
+                                constraints.seed_node(view.node());
+                            }
                         }
                     }
                 }
@@ -6237,7 +6419,9 @@ impl Analysis {
                                 || !self.nested.get(grand).is_none_or(Vec::is_empty)
                         })
                     });
-                    if has_mutated_nested
+                    let scalar_only_snapshot = has_mutated_nested
+                        && self.deref_enum_reads_only_scalar_slots(func, table, id, src);
+                    if (has_mutated_nested && !scalar_only_snapshot)
                         || node.slots().iter().any(|field| table.needs_clone(field.ty))
                     {
                         constraints.seed_node(id);
@@ -6286,6 +6470,73 @@ impl Analysis {
                 }
             }
         }
+    }
+
+    /// Strictly verifies that a `NodeOrigin::DerefEnum(src)` snapshot `id` ONLY reads non-nested
+    /// `!needs_clone` scalar slots of `src` (such as `Discriminant(d)` on `Fuse<Map<...>>`) and
+    /// never reads any nested child slot, escapes, mutates, or crosses a block edge — ensuring
+    /// post-`Deref` mutations to nested children of `src` can never be observed through `id`.
+    fn deref_enum_reads_only_scalar_slots(
+        &self,
+        func: &Func,
+        table: &TypeTable,
+        id: NodeId,
+        src: NodeId,
+    ) -> bool {
+        if self.is_node_mutated(id) || self.mut_borrowed_nodes[id] {
+            return false;
+        }
+        for block in &func.blocks {
+            for op in block.all_ops() {
+                let mut uses_id = false;
+                op.kind.for_each_use(|v| {
+                    if self.node_of(v) == Some(id) {
+                        uses_id = true;
+                    }
+                });
+                if !uses_id {
+                    continue;
+                }
+                let ok = match &op.kind {
+                    OpKind::Discriminant(base) => self.node_of(*base) == Some(id),
+                    OpKind::Field {
+                        base,
+                        variant,
+                        field,
+                    } if self.node_of(*base) == Some(id) => self.nodes[src]
+                        .slot_of(*variant, *field)
+                        .is_some_and(|slot| {
+                            self.nested_get(src, slot as u32).is_none()
+                                && self.nodes[src]
+                                    .slots()
+                                    .get(slot)
+                                    .is_some_and(|s| !table.needs_clone(s.ty))
+                        }),
+                    OpKind::Move(v) if self.node_of(*v) == Some(id) => {
+                        op.result.is_some_and(|r| self.node_of(r) == Some(id))
+                    }
+                    OpKind::Drop {
+                        root: Root::Value(v),
+                        path,
+                        glue: DropGlue::None,
+                    } if self.node_of(*v) == Some(id) && path.is_empty() => true,
+                    _ => false,
+                };
+                if !ok {
+                    return false;
+                }
+            }
+            let mut term_uses_id = false;
+            block.term.for_each_use(|v| {
+                if self.node_of(v) == Some(id) {
+                    term_uses_id = true;
+                }
+            });
+            if term_uses_id {
+                return false;
+            }
+        }
+        true
     }
 
     fn refine_late_materializable_parents(
@@ -7385,6 +7636,10 @@ impl Rewriter<'_> {
                     let values = self.fresh_params(id, node, def.origin);
                     state.insert(self.virt_idx[node], values);
                 }
+                None if analysis.live_view(param).is_some() => {
+                    // Tracked single-owner view parameter: derefs/stores/reborrows lower directly
+                    // against the target virtual node's fields.
+                }
                 None => {
                     let new = self.builder.block_param(id, def.ty, def.origin);
                     self.retain(param, new);
@@ -7686,9 +7941,27 @@ impl Rewriter<'_> {
         origin: OriginId,
         state: &mut ActiveState,
     ) -> Option<()> {
+        let enum_tag = self.analysis.nodes[child].enum_info().and_then(|info| {
+            let v0 = info.variants.first()?;
+            Some((
+                ConstTree::Scalar {
+                    bits: mask(v0.logical_discr as u128, info.discr_bytes),
+                    width: IntWidth::from_bytes(info.discr_bytes)?,
+                },
+                info.discr_ty,
+            ))
+        });
         let slots = self.analysis.nodes[child].slots();
         let mut vals = Vec::with_capacity(slots.len());
         for (slot_idx, shape) in slots.iter().enumerate() {
+            if slot_idx == 0 {
+                if let Some((tag_tree, discr_ty)) = &enum_tag {
+                    let val = self.emit_const(id, tag_tree.clone(), *discr_ty, origin);
+                    self.dummy_enum_consts.insert(val);
+                    vals.push(FieldVal::Value(val));
+                    continue;
+                }
+            }
             if let Some(grand) = self.analysis.nested_get(child, slot_idx as u32) {
                 if !self.analysis.is_escaped(grand)
                     && matches!(
@@ -7717,7 +7990,7 @@ impl Rewriter<'_> {
         state: &mut ActiveState,
         depth: u8,
     ) -> Option<()> {
-        if depth >= 3 {
+        if depth >= 5 {
             return None;
         }
         let src_slots = state.get(self.virt_idx[src])?.to_vec();
@@ -8387,6 +8660,9 @@ impl Rewriter<'_> {
                         out.extend(self.unpack_real_arg(from, arg, target)?);
                     }
                 },
+                None if analysis.live_view(param).is_some() => {
+                    // Omit edge argument for elided tracked view parameter.
+                }
                 None => match analysis.live_node(arg) {
                     Some(node) => {
                         if analysis.nodes[node].shape != Shape::of(old, param) {

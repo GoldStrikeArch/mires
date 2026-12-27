@@ -5,7 +5,10 @@ mod from_utf8;
 #[cfg(test)]
 mod tests;
 
-pub(crate) use bstr_ops::is_core_slice_is_ascii_link_name;
+pub(crate) use bstr_ops::{
+    classify_trim_matches_pred, is_core_slice_is_ascii_link_name,
+    is_core_str_trim_matches_link_name, TrimMatchesPred,
+};
 
 use mires_jir_ssa::repr::{OpKind, Root, ValueId};
 use mires_jsast::jsast::{self, Expr, Stmt};

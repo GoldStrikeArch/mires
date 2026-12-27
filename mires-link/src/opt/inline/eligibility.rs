@@ -271,6 +271,288 @@ pub(super) fn callee_may_unlock_payload_merge(callee: &Func) -> bool {
     })
 }
 
+/// Forwards single-store, unborrowed, read-only `Aggregate` cells (`CellStore { cell, v: agg }`
+/// -> `CellLoad(cell)`) to `agg` so [`fold_pure_aggregate_fields`] can fold constant struct/enum
+/// fields (e.g. `FlattenCompat { frontiter: None, backiter: None }` stored in a local `Cell`
+/// after inlining an iterator constructor) before caller-size measurement.
+///
+/// Strictly fails closed if `cell` has any `BorrowView`/`RawView`/non-noop `Drop`, more than one
+/// `CellStore`, any non-dominated `CellLoad`, if `agg` is not a pure non-Union `Aggregate` used
+/// solely by that `CellStore`, if any `CellLoad` escapes beyond `Field`/`Discriminant`/noop
+/// `Drop`, or if a `needs_clone` field could be projected more than once (or inside a loop) for
+/// anything other than read-only `Discriminant`/noop `Drop`.
+fn collect_pure_aggregate_values(func: &Func, table: &TypeTable) -> BTreeSet<ValueId> {
+    use crate::jir::repr::Carrier;
+
+    let mut pure_aggs = BTreeSet::new();
+    for block in &func.blocks {
+        for op in &block.plain_ops {
+            let Some(res) = op.result else {
+                continue;
+            };
+            if let OpKind::Aggregate {
+                ty,
+                active_field: None,
+                ..
+            } = &op.kind
+            {
+                if func.values[res].carrier == Carrier::Baseline
+                    && !matches!(
+                        table.get(table.peeled(*ty)).map(|d| &d.kind),
+                        Some(TypeKind::Adt {
+                            kind: AdtKind::Union { .. },
+                            ..
+                        }) | None
+                    )
+                {
+                    pure_aggs.insert(res);
+                }
+            }
+        }
+    }
+    pure_aggs
+}
+
+fn forward_pure_aggregate_cells(func: &mut Func, table: &TypeTable) -> bool {
+    use crate::jir::repr::{Carrier, CellId, Root};
+
+    if func.cells.is_empty() || func.blocks.is_empty() {
+        return false;
+    }
+
+    let pure_aggs = collect_pure_aggregate_values(func, table);
+    if pure_aggs.is_empty() {
+        return false;
+    }
+
+    let n_cells = func.cells.len();
+    let mut disqualified: Vec<bool> = vec![false; n_cells];
+    let mut stores: Vec<Option<(RBlockId, usize, ValueId)>> = vec![None; n_cells];
+    let mut loads: Vec<Vec<(RBlockId, usize, ValueId)>> = vec![Vec::new(); n_cells];
+    let mut agg_store_cell: BTreeMap<ValueId, CellId> = BTreeMap::new();
+    let mut agg_bad: BTreeSet<ValueId> = BTreeSet::new();
+    let mut load_to_cell: BTreeMap<ValueId, (CellId, RBlockId)> = BTreeMap::new();
+
+    for (bid, block) in func.blocks.iter_enumerated() {
+        for (oi, op) in block.all_ops().enumerate() {
+            match &op.kind {
+                OpKind::CellStore { cell, v } => {
+                    let ci = cell.0 as usize;
+                    if ci < n_cells {
+                        if stores[ci].is_some() || !pure_aggs.contains(v) {
+                            disqualified[ci] = true;
+                        } else {
+                            stores[ci] = Some((bid, oi, *v));
+                            if agg_store_cell.insert(*v, *cell).is_some() {
+                                agg_bad.insert(*v);
+                            }
+                        }
+                    }
+                }
+                OpKind::CellLoad(cell) => {
+                    let ci = cell.0 as usize;
+                    if ci < n_cells {
+                        if let Some(res) = op.result {
+                            loads[ci].push((bid, oi, res));
+                            load_to_cell.insert(res, (*cell, bid));
+                        } else {
+                            disqualified[ci] = true;
+                        }
+                    }
+                }
+                OpKind::BorrowView {
+                    root: Root::Cell(cell),
+                    ..
+                }
+                | OpKind::RawView {
+                    root: Root::Cell(cell),
+                    ..
+                } => {
+                    if let Some(slot) = disqualified.get_mut(cell.0 as usize) {
+                        *slot = true;
+                    }
+                }
+                OpKind::Drop {
+                    root: Root::Cell(cell),
+                    glue,
+                    ..
+                } if *glue != DropGlue::None => {
+                    if let Some(slot) = disqualified.get_mut(cell.0 as usize) {
+                        *slot = true;
+                    }
+                }
+                OpKind::Drop {
+                    root: Root::Value(v),
+                    path,
+                    glue: DropGlue::None,
+                } if path.is_empty() && pure_aggs.contains(v) => {}
+                _ => {
+                    op.kind.for_each_use(|u| {
+                        if pure_aggs.contains(&u) {
+                            agg_bad.insert(u);
+                        }
+                    });
+                }
+            }
+        }
+        block.term.for_each_use(|u| {
+            if pure_aggs.contains(&u) {
+                agg_bad.insert(u);
+            }
+        });
+    }
+
+    if load_to_cell.is_empty() {
+        return false;
+    }
+
+    let mut field_res_to_cell: BTreeMap<ValueId, (CellId, u32, RBlockId)> = BTreeMap::new();
+    for (bid, block) in func.blocks.iter_enumerated() {
+        for op in block.all_ops() {
+            match &op.kind {
+                OpKind::Field { base, field, .. } if load_to_cell.contains_key(base) => {
+                    let (cell, _) = load_to_cell[base];
+                    if let Some(res) = op.result {
+                        field_res_to_cell.insert(res, (cell, *field, bid));
+                    } else {
+                        disqualified[cell.0 as usize] = true;
+                    }
+                }
+                OpKind::Discriminant(base) if load_to_cell.contains_key(base) => {}
+                OpKind::Drop {
+                    root: Root::Value(v),
+                    path,
+                    glue: DropGlue::None,
+                } if path.is_empty() && load_to_cell.contains_key(v) => {}
+                _ => {
+                    op.kind.for_each_use(|u| {
+                        if let Some(&(cell, _)) = load_to_cell.get(&u) {
+                            disqualified[cell.0 as usize] = true;
+                        }
+                    });
+                }
+            }
+        }
+        block.term.for_each_use(|u| {
+            if let Some(&(cell, _)) = load_to_cell.get(&u) {
+                disqualified[cell.0 as usize] = true;
+            }
+        });
+    }
+
+    let mut field_non_discr_use: BTreeSet<ValueId> = BTreeSet::new();
+    for block in &func.blocks {
+        for op in block.all_ops() {
+            match &op.kind {
+                OpKind::Discriminant(_) => {}
+                OpKind::Drop {
+                    root: Root::Value(_),
+                    path,
+                    glue: DropGlue::None,
+                } if path.is_empty() => {}
+                _ => {
+                    op.kind.for_each_use(|u| {
+                        if field_res_to_cell.contains_key(&u) {
+                            field_non_discr_use.insert(u);
+                        }
+                    });
+                }
+            }
+        }
+        block.term.for_each_use(|u| {
+            if field_res_to_cell.contains_key(&u) {
+                field_non_discr_use.insert(u);
+            }
+        });
+    }
+
+    let cfg = Cfg::of(func);
+    let looping = IndexVec::from(cfg.looping_blocks());
+    let mut seen_clone_fields: BTreeMap<CellId, BTreeSet<u32>> = BTreeMap::new();
+    for (&fres, &(cell, field, fbid)) in &field_res_to_cell {
+        if disqualified[cell.0 as usize] {
+            continue;
+        }
+        let fty = func.values[fres].ty;
+        if table.needs_clone(fty)
+            && field_non_discr_use.contains(&fres)
+            && (looping.get(fbid).copied().unwrap_or(false)
+                || !seen_clone_fields.entry(cell).or_default().insert(field))
+        {
+            disqualified[cell.0 as usize] = true;
+        }
+    }
+
+    let mut subst: BTreeMap<ValueId, ValueId> = BTreeMap::new();
+    let mut dead_vals: BTreeSet<ValueId> = BTreeSet::new();
+    let mut dead_cells: BTreeSet<CellId> = BTreeSet::new();
+    for ci in 0..n_cells {
+        if disqualified[ci] || loads[ci].is_empty() {
+            continue;
+        }
+        let Some((sb, si, src)) = stores[ci] else {
+            continue;
+        };
+        if agg_bad.contains(&src) || !cfg.doms.is_reachable(sb) {
+            continue;
+        }
+        let cell_id = CellId(ci as u32);
+        let cell_ty = func.cells[cell_id].ty;
+        let src_def = func.values[src];
+        if src_def.ty != cell_ty || src_def.carrier != Carrier::Baseline {
+            continue;
+        }
+        let all_dom = loads[ci].iter().all(|&(lb, li, lres)| {
+            let ldef = func.values[lres];
+            let dom_ok = if lb == sb {
+                si < li
+            } else {
+                cfg.doms.is_reachable(lb) && cfg.doms.dominates(sb, lb)
+            };
+            dom_ok && ldef.ty == cell_ty && ldef.carrier == Carrier::Baseline
+        });
+        if !all_dom {
+            continue;
+        }
+        dead_cells.insert(cell_id);
+        for &(_, _, lres) in &loads[ci] {
+            subst.insert(lres, src);
+            dead_vals.insert(lres);
+        }
+    }
+
+    if subst.is_empty() {
+        return false;
+    }
+
+    for block in &mut func.blocks {
+        block.plain_ops.retain(|op| {
+            if let Some(res) = op.result {
+                if dead_vals.contains(&res) {
+                    return false;
+                }
+            }
+            !matches!(
+                &op.kind,
+                OpKind::CellAlloc(c)
+                    | OpKind::CellStore { cell: c, .. }
+                    | OpKind::Drop {
+                        root: Root::Cell(c),
+                        glue: DropGlue::None,
+                        ..
+                    } if dead_cells.contains(c)
+            )
+        });
+        block.visit_values_mut(|v| {
+            if let Some(&mapped) = subst.get(v) {
+                *v = mapped;
+            }
+        });
+    }
+    crate::lower::ssa::compact_values(func, &dead_vals);
+    true
+}
+
 /// Folds `Field { base, variant, field }` over transient non-escaping `Aggregate` constructors
 /// (such as rustc's tuple-packing at inlined `FnMut::call_mut` boundaries) into `Move(src)`.
 ///
@@ -316,6 +598,7 @@ pub(super) fn fold_pure_aggregate_fields(func: &mut Func, table: &TypeTable) -> 
     }
 
     let mut bad: BTreeSet<ValueId> = BTreeSet::new();
+    let mut has_discr_use: BTreeSet<ValueId> = BTreeSet::new();
     let mut seen_fields: BTreeMap<ValueId, BTreeSet<u32>> = BTreeMap::new();
     for block in &func.blocks {
         for op in block.all_ops() {
@@ -340,6 +623,9 @@ pub(super) fn fold_pure_aggregate_fields(func: &mut Func, table: &TypeTable) -> 
                     if !ok {
                         bad.insert(*base);
                     }
+                }
+                OpKind::Discriminant(base) if aggs.contains_key(base) => {
+                    has_discr_use.insert(*base);
                 }
                 OpKind::Drop {
                     root: Root::Value(v),
@@ -372,7 +658,9 @@ pub(super) fn fold_pure_aggregate_fields(func: &mut Func, table: &TypeTable) -> 
                         if let (Some(res), Some(&src)) = (op.result, fields.get(field as usize)) {
                             subst.insert(res, src);
                             dead_vals.insert(res);
-                            dead_vals.insert(base);
+                            if !has_discr_use.contains(&base) {
+                                dead_vals.insert(base);
+                            }
                         }
                     }
                 }
@@ -433,19 +721,40 @@ pub(super) fn clean_candidate_scoped(
     let table = &interns.types;
     for _ in 0..4 {
         crate::profile::time("clean.collapse", || collapse_forwarders(&mut candidate));
-        if !crate::profile::time("clean.fold_agg", || {
+        let cell_fwd = crate::profile::time("clean.fold_agg", || {
+            forward_pure_aggregate_cells(&mut candidate, table)
+        });
+        let field_fwd = crate::profile::time("clean.fold_agg", || {
             fold_pure_aggregate_fields(&mut candidate, table)
-        }) {
+        });
+        if !cell_fwd && !field_fwd {
             break;
         }
     }
     if !candidate.cells.is_empty() {
-        crate::profile::time("clean.promote_cell", || {
+        let promoted = crate::profile::time("clean.promote_cell", || {
             partial_escape::promote_cell_borrows(&mut candidate, table)
         });
+        let unboxed_pre = crate::profile::time("clean.unbox", || {
+            partial_escape::unbox_cells(&mut candidate, table)
+        });
+        if promoted || unboxed_pre {
+            for _ in 0..4 {
+                crate::profile::time("clean.collapse", || collapse_forwarders(&mut candidate));
+                let cell_fwd = crate::profile::time("clean.fold_agg", || {
+                    forward_pure_aggregate_cells(&mut candidate, table)
+                });
+                let field_fwd = crate::profile::time("clean.fold_agg", || {
+                    fold_pure_aggregate_fields(&mut candidate, table)
+                });
+                if !cell_fwd && !field_fwd {
+                    break;
+                }
+            }
+        }
     }
     let dce_opts = crate::opt::dce::Options::with_policy(true, true, None);
-    let dce = crate::profile::time("clean.dce", || {
+    let mut dce = crate::profile::time("clean.dce", || {
         crate::opt::dce::run_scoped_with_workspace(
             &mut candidate,
             table,
@@ -465,10 +774,53 @@ pub(super) fn clean_candidate_scoped(
     }) {
         return Err(InlineDecline::TrackCallerUnavailable);
     }
-    if !candidate.cells.is_empty() {
-        crate::profile::time("clean.unbox", || {
+    let unboxed_post = !candidate.cells.is_empty()
+        && crate::profile::time("clean.unbox", || {
             partial_escape::unbox_cells(&mut candidate, table)
         });
+    if dce.changed || unboxed_post {
+        if unboxed_post {
+            let dce_unbox = crate::profile::time("clean.dce", || {
+                crate::opt::dce::run_scoped_with_workspace(
+                    &mut candidate,
+                    table,
+                    &dce_opts,
+                    scope,
+                    fresh_cache,
+                    &mut Vec::new(),
+                    dce_workspace,
+                )
+            });
+            dce.changed |= dce_unbox.changed;
+        }
+        let mut folded = false;
+        for _ in 0..4 {
+            crate::profile::time("clean.collapse", || collapse_forwarders(&mut candidate));
+            let cell_fwd = crate::profile::time("clean.fold_agg", || {
+                forward_pure_aggregate_cells(&mut candidate, table)
+            });
+            let field_fwd = crate::profile::time("clean.fold_agg", || {
+                fold_pure_aggregate_fields(&mut candidate, table)
+            });
+            if !cell_fwd && !field_fwd {
+                break;
+            }
+            folded = true;
+        }
+        if folded {
+            let dce_fold = crate::profile::time("clean.dce", || {
+                crate::opt::dce::run_scoped_with_workspace(
+                    &mut candidate,
+                    table,
+                    &dce_opts,
+                    scope,
+                    fresh_cache,
+                    &mut Vec::new(),
+                    dce_workspace,
+                )
+            });
+            dce.changed |= dce_fold.changed;
+        }
     }
     let verified = crate::profile::time("clean.verify", || {
         candidate
@@ -539,6 +891,35 @@ pub(super) fn is_inline_lowered_std_op(op: crate::jir::semantic::StandardOperati
                 | Std::CharsCount
                 | Std::CharsAsStr
                 | Std::CharsSizeHint
+                | Std::NativeRcDeref
+                | Std::NativeRcClone
+                | Std::NativeRcStrongCount
+                | Std::NativeRcWeakCount
+                | Std::NativeRcIsUnique
+                | Std::NativeRcAsPtr
+                | Std::NativeRcDowncastUnchecked
+                | Std::NativeRcGetMutUnchecked
+                | Std::NativeRcIncStrong
+                | Std::NativeRcIntoRaw
+                | Std::NativeRcFromRaw
+                | Std::NativeWeakStrongCount
+                | Std::NativeWeakWeakCount
+                | Std::NativeWeakPtrEq
+                | Std::NativeWeakAsPtr
+                | Std::NativeWeakClone
+                | Std::NativeWeakIntoRaw
+                | Std::NativeWeakFromRaw
+                | Std::RcDeref
+                | Std::RcClone
+                | Std::RcPtrEq
+                | Std::RcSameAlloc
+                | Std::RcStrongCount
+                | Std::TypeIdEq
+                | Std::TypeIdPartialEq
+                | Std::TypeIdPartialNe
+                | Std::RefCellRefDeref
+                | Std::RefCellRefMutDeref
+                | Std::RefCellRefMutDerefMut
         )
 }
 
@@ -573,6 +954,25 @@ pub(super) fn is_pure_inline_lowered_std_op(op: crate::jir::semantic::StandardOp
                 | Std::StrPartialCmp
                 | Std::StrIsAscii
                 | Std::SliceIsAscii
+                | Std::NativeRcDeref
+                | Std::NativeRcStrongCount
+                | Std::NativeRcWeakCount
+                | Std::NativeRcIsUnique
+                | Std::NativeRcAsPtr
+                | Std::NativeRcDowncastUnchecked
+                | Std::NativeWeakStrongCount
+                | Std::NativeWeakWeakCount
+                | Std::NativeWeakPtrEq
+                | Std::NativeWeakAsPtr
+                | Std::RcDeref
+                | Std::RcPtrEq
+                | Std::RcSameAlloc
+                | Std::RcStrongCount
+                | Std::TypeIdEq
+                | Std::TypeIdPartialEq
+                | Std::TypeIdPartialNe
+                | Std::RefCellRefDeref
+                | Std::RefCellRefMutDeref
         )
 }
 
@@ -965,9 +1365,27 @@ pub(super) fn site_result_consumed_in_loop(
     };
     let mut tracked_vals: BTreeSet<ValueId> = BTreeSet::from([res]);
     let mut tracked_cells: BTreeSet<crate::jir::repr::CellId> = BTreeSet::new();
+    let mut ptr_to_cell: BTreeMap<ValueId, crate::jir::repr::CellId> = BTreeMap::new();
+    for block in &caller.blocks {
+        for op in block.all_ops() {
+            if let Some(out) = op.result {
+                if let OpKind::BorrowView {
+                    root: crate::jir::repr::Root::Cell(c),
+                    ..
+                }
+                | OpKind::RawView {
+                    root: crate::jir::repr::Root::Cell(c),
+                    ..
+                } = op.kind
+                {
+                    ptr_to_cell.insert(out, c);
+                }
+            }
+        }
+    }
     let mut changed = true;
     let mut rounds = 0usize;
-    while changed && rounds < 8 {
+    while changed && rounds < 16 {
         changed = false;
         rounds += 1;
         for (bid, block) in caller.blocks.iter_enumerated() {
@@ -1000,6 +1418,14 @@ pub(super) fn site_result_consumed_in_loop(
                         if tracked_cells.len() < 16 && tracked_cells.insert(cell) {
                             changed = true;
                         }
+                    } else if let OpKind::StoreThrough { ptr, v } = op.kind {
+                        if tracked_vals.contains(&v) {
+                            if let Some(&cell) = ptr_to_cell.get(&ptr) {
+                                if tracked_cells.len() < 16 && tracked_cells.insert(cell) {
+                                    changed = true;
+                                }
+                            }
+                        }
                     }
                     if let Some(out) = op.result {
                         let propagates = matches!(
@@ -1007,13 +1433,14 @@ pub(super) fn site_result_consumed_in_loop(
                             OpKind::Copy(_)
                                 | OpKind::Move(_)
                                 | OpKind::Field { .. }
+                                | OpKind::Deref(_)
                                 | OpKind::Aggregate { .. }
                                 | OpKind::Cast { .. }
                                 | OpKind::BorrowView { .. }
                                 | OpKind::RawView { .. }
                                 | OpKind::SetField { .. }
                         );
-                        if propagates && tracked_vals.len() < 64 && tracked_vals.insert(out) {
+                        if propagates && tracked_vals.len() < 96 && tracked_vals.insert(out) {
                             changed = true;
                         }
                     }
@@ -1026,7 +1453,7 @@ pub(super) fn site_result_consumed_in_loop(
                                 | OpKind::BorrowView { .. }
                                 | OpKind::RawView { .. }
                         );
-                        if propagates && tracked_vals.len() < 64 && tracked_vals.insert(out) {
+                        if propagates && tracked_vals.len() < 96 && tracked_vals.insert(out) {
                             changed = true;
                         }
                     }
@@ -1052,7 +1479,7 @@ pub(super) fn site_result_consumed_in_loop(
                             return true;
                         }
                         if let Some(&param) = target_params.get(pos) {
-                            if tracked_vals.len() < 64 && tracked_vals.insert(param) {
+                            if tracked_vals.len() < 96 && tracked_vals.insert(param) {
                                 changed = true;
                             }
                         }
@@ -1062,6 +1489,65 @@ pub(super) fn site_result_consumed_in_loop(
         }
     }
     false
+}
+
+/// Whether `site` passes a compile-time constant non-negative integer argument `<= max_val`
+/// (resolving through up to 4 `Copy`/`Move` hops), exposing zero-trip elimination and tiny-bound
+/// loop specialization (e.g. `equal_same_length(a, b, 0/1/2)`).
+pub(super) fn site_has_small_const_int_arg(
+    caller: &Func,
+    table: &TypeTable,
+    site: &Site,
+    max_val: u128,
+) -> bool {
+    let Some(op) = caller.blocks.get(site.block).and_then(|b| b.op(site.op)) else {
+        return false;
+    };
+    let OpKind::Call { args, .. } = &op.kind else {
+        return false;
+    };
+    if args.is_empty() {
+        return false;
+    }
+    let mut def_of: BTreeMap<ValueId, &OpKind> = BTreeMap::new();
+    for block in &caller.blocks {
+        for bop in &block.plain_ops {
+            if let Some(res) = bop.result {
+                def_of.insert(res, &bop.kind);
+            }
+        }
+    }
+    args.iter().any(|&arg| {
+        let mut cur = arg;
+        for _ in 0..4 {
+            match def_of.get(&cur).copied() {
+                Some(OpKind::Copy(src) | OpKind::Move(src)) => cur = *src,
+                Some(OpKind::Const(ConstTree::Scalar { bits, width })) => {
+                    let Some(ty) = caller.ty(cur) else {
+                        return false;
+                    };
+                    let Some(TypeKind::Integer { signed, .. }) =
+                        table.get(table.peeled(ty)).map(|d| &d.kind)
+                    else {
+                        return false;
+                    };
+                    let bit_width = u32::from(width.bytes()) * 8;
+                    let mask = if bit_width >= 128 {
+                        u128::MAX
+                    } else {
+                        (1u128 << bit_width) - 1
+                    };
+                    let masked = *bits & mask;
+                    if *signed && bit_width > 0 && (masked >> (bit_width - 1)) != 0 {
+                        return false;
+                    }
+                    return masked <= max_val;
+                }
+                _ => return false,
+            }
+        }
+        false
+    })
 }
 
 fn is_closure_ty(mut ty: TypeId, table: &TypeTable) -> bool {
@@ -3335,5 +3821,285 @@ mod cold_leaf_tests {
             !callee_is_inline_leaf(&always_panic),
             "always-diverging multi-block panic helper must NOT qualify as inline leaf"
         );
+
+        // 7. Inline-lowered `StandardOperation::NativeRcDeref` inside a loop keeps the callee an
+        //    inline leaf (`lower_bound` / `filter::fold` / `equal_same_length`), while
+        //    `NativeRcDrop` fails closed (may invoke arbitrary user drop glue).
+        let rc_deref_loop = {
+            let mut b = mk_builder(7);
+            let p = b.param(U32, O);
+            let bb_hdr = b.block();
+            let bb_body = b.block();
+            let bb_ret = b.block();
+            b.terminate(FuncBuilder::ENTRY, RTerm::Goto(BlockTarget::bare(bb_hdr)));
+            b.terminate(
+                bb_hdr,
+                RTerm::Switch {
+                    scrut: p,
+                    scrut_ty: U32,
+                    cases: vec![SwitchCase::bare(1, bb_ret)],
+                    default: BlockTarget::bare(bb_body),
+                },
+            );
+            b.effect(
+                bb_body,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: ItemId {
+                            definition: DefinitionId {
+                                crate_id: 1,
+                                local_hash: 99,
+                            },
+                            instantiation: 0,
+                        },
+                        link_name: StrId(0),
+                    },
+                    args: vec![p],
+                    semantic: CallSemantic::Standard(
+                        crate::jir::semantic::StandardOperation::NativeRcDeref,
+                    ),
+                    track_caller: crate::jir::origin::CallerLocation::None,
+                },
+                O,
+            );
+            b.terminate(bb_body, RTerm::Goto(BlockTarget::bare(bb_hdr)));
+            b.terminate(bb_ret, RTerm::Return(Some(p)));
+            b.finish()
+        };
+        assert!(
+            callee_is_inline_leaf(&rc_deref_loop),
+            "loop calling inline-lowered NativeRcDeref must qualify as inline leaf"
+        );
+        let rc_drop_loop = {
+            let mut b = mk_builder(8);
+            let p = b.param(U32, O);
+            let bb_hdr = b.block();
+            let bb_body = b.block();
+            let bb_ret = b.block();
+            b.terminate(FuncBuilder::ENTRY, RTerm::Goto(BlockTarget::bare(bb_hdr)));
+            b.terminate(
+                bb_hdr,
+                RTerm::Switch {
+                    scrut: p,
+                    scrut_ty: U32,
+                    cases: vec![SwitchCase::bare(1, bb_ret)],
+                    default: BlockTarget::bare(bb_body),
+                },
+            );
+            b.effect(
+                bb_body,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: ItemId {
+                            definition: DefinitionId {
+                                crate_id: 1,
+                                local_hash: 100,
+                            },
+                            instantiation: 0,
+                        },
+                        link_name: StrId(0),
+                    },
+                    args: vec![p],
+                    semantic: CallSemantic::Standard(
+                        crate::jir::semantic::StandardOperation::NativeRcDrop,
+                    ),
+                    track_caller: crate::jir::origin::CallerLocation::None,
+                },
+                O,
+            );
+            b.terminate(bb_body, RTerm::Goto(BlockTarget::bare(bb_hdr)));
+            b.terminate(bb_ret, RTerm::Return(Some(p)));
+            b.finish()
+        };
+        assert!(
+            !callee_is_inline_leaf(&rc_drop_loop),
+            "loop calling NativeRcDrop must fail closed as non-leaf"
+        );
+    }
+
+    #[test]
+    fn site_result_consumed_in_loop_tracks_deref_and_small_const_int_arg_checks_bounds() {
+        use crate::jir::origin::CallerLocation;
+        use crate::jir::repr::{BlockTarget, Proj, Root, SwitchCase};
+        use crate::jir::types::{IntFacts, JsFacts, JsShape, LayoutFacts, TypeDescriptor};
+
+        let mut table = TypeTable::new();
+        let u32_ty = U32;
+        let i32_ty = TypeId(2);
+        let ref_u32_ty = TypeId(3);
+        table.insert(TypeDescriptor {
+            id: u32_ty,
+            name: None,
+            kind: TypeKind::Integer {
+                signed: false,
+                width: IntWidth::W32,
+            },
+            layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
+            js: JsFacts {
+                shape: JsShape::Int(IntFacts {
+                    signed: false,
+                    width: IntWidth::W32,
+                }),
+                ..JsFacts::plain(u32_ty)
+            },
+        });
+        table.insert(TypeDescriptor {
+            id: i32_ty,
+            name: None,
+            kind: TypeKind::Integer {
+                signed: true,
+                width: IntWidth::W32,
+            },
+            layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
+            js: JsFacts {
+                shape: JsShape::Int(IntFacts {
+                    signed: true,
+                    width: IntWidth::W32,
+                }),
+                ..JsFacts::plain(i32_ty)
+            },
+        });
+        table.insert(TypeDescriptor {
+            id: ref_u32_ty,
+            name: None,
+            kind: TypeKind::Reference {
+                pointee: u32_ty,
+                mutable: false,
+            },
+            layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
+            js: JsFacts::plain(ref_u32_ty),
+        });
+
+        // 1. Positive: `res = overlaps()` -> `CellStore(c0, res)` -> `BorrowView(Cell(c0))`
+        //    -> `Deref(bv)` -> consumed inside loop header!
+        let mut b = mk_builder(201);
+        let p = b.param(u32_ty, O);
+        let c0 = b.cell(u32_ty, false, O);
+        let res = b.op(
+            FuncBuilder::ENTRY,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: ItemId {
+                        definition: DefinitionId {
+                            crate_id: 1,
+                            local_hash: 202,
+                        },
+                        instantiation: 0,
+                    },
+                    link_name: StrId(0),
+                },
+                args: vec![p],
+                semantic: CallSemantic::Ordinary,
+                track_caller: CallerLocation::None,
+            },
+            u32_ty,
+            O,
+        );
+        b.effect(FuncBuilder::ENTRY, OpKind::CellAlloc(c0), O);
+        b.effect(
+            FuncBuilder::ENTRY,
+            OpKind::CellStore { cell: c0, v: res },
+            O,
+        );
+        let bv = b.op(
+            FuncBuilder::ENTRY,
+            OpKind::BorrowView {
+                root: Root::Cell(c0),
+                path: vec![Proj::Field {
+                    field: 0,
+                    ty: u32_ty,
+                }],
+                mutable: false,
+            },
+            ref_u32_ty,
+            O,
+        );
+        let derefed = b.op(FuncBuilder::ENTRY, OpKind::Deref(bv), u32_ty, O);
+        let hdr = b.block();
+        let body = b.block();
+        let ret = b.block();
+        b.terminate(FuncBuilder::ENTRY, RTerm::Goto(BlockTarget::bare(hdr)));
+        b.terminate(
+            hdr,
+            RTerm::Switch {
+                scrut: derefed,
+                scrut_ty: u32_ty,
+                cases: vec![SwitchCase::bare(0, ret)],
+                default: BlockTarget::bare(body),
+            },
+        );
+        b.terminate(body, RTerm::Goto(BlockTarget::bare(hdr)));
+        b.terminate(ret, RTerm::Return(Some(p)));
+        let caller = b.finish();
+        let looping = IndexVec::from(Cfg::of(&caller).looping_blocks());
+        let site = Site {
+            block: FuncBuilder::ENTRY,
+            op: 0,
+            callee: JsName::new("overlaps".to_owned()),
+            has_track_caller: false,
+            host_boundary: false,
+        };
+        assert!(
+            site_result_consumed_in_loop(&caller, &site, &looping),
+            "site_result_consumed_in_loop must propagate through CellStore -> BorrowView -> Deref into loop"
+        );
+
+        // 2. `site_has_small_const_int_arg`: positive for u32 0/2/4, fail-closed for 5,
+        //    negative i32, and dynamic param.
+        let check_const_arg = |bits: Option<u128>, ty: TypeId| -> bool {
+            let mut b = mk_builder(203);
+            let dyn_p = b.param(ty, O);
+            let arg = if let Some(raw) = bits {
+                let c = b.op(
+                    FuncBuilder::ENTRY,
+                    OpKind::Const(ConstTree::Scalar {
+                        bits: raw,
+                        width: IntWidth::W32,
+                    }),
+                    ty,
+                    O,
+                );
+                b.op(FuncBuilder::ENTRY, OpKind::Copy(c), ty, O)
+            } else {
+                dyn_p
+            };
+            let call_idx = if bits.is_some() { 2 } else { 0 };
+            let r = b.op(
+                FuncBuilder::ENTRY,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: ItemId {
+                            definition: DefinitionId {
+                                crate_id: 1,
+                                local_hash: 204,
+                            },
+                            instantiation: 0,
+                        },
+                        link_name: StrId(0),
+                    },
+                    args: vec![arg],
+                    semantic: CallSemantic::Ordinary,
+                    track_caller: CallerLocation::None,
+                },
+                ty,
+                O,
+            );
+            b.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(r)));
+            let f = b.finish();
+            let s = Site {
+                block: FuncBuilder::ENTRY,
+                op: call_idx,
+                callee: JsName::new("equal_same_length".to_owned()),
+                has_track_caller: false,
+                host_boundary: false,
+            };
+            site_has_small_const_int_arg(&f, &table, &s, 4)
+        };
+        assert!(check_const_arg(Some(0), u32_ty));
+        assert!(check_const_arg(Some(2), u32_ty));
+        assert!(check_const_arg(Some(4), u32_ty));
+        assert!(!check_const_arg(Some(5), u32_ty));
+        assert!(!check_const_arg(Some((-1i32 as u32) as u128), i32_ty));
+        assert!(!check_const_arg(None, u32_ty));
     }
 }

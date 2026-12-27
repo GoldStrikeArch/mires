@@ -133,6 +133,7 @@ struct PartitionFactsScanner<'a, F> {
     native_rc_audit: BTreeMap<u32, PartNativeRcAudit>,
     dyn_drop_funcs: BTreeMap<u32, DynDropFuncFacts>,
     dyn_drop_vtables: BTreeMap<u32, DynDropVtableFact<u32>>,
+    id_free_array_params: BTreeMap<u32, Vec<PartFieldRefParamSummary>>,
 }
 
 impl<'a, F: Borrow<Func>> PartitionFactsScanner<'a, F> {
@@ -196,6 +197,7 @@ impl<'a, F: Borrow<Func>> PartitionFactsScanner<'a, F> {
             native_rc_audit: BTreeMap::new(),
             dyn_drop_funcs: BTreeMap::new(),
             dyn_drop_vtables: BTreeMap::new(),
+            id_free_array_params: BTreeMap::new(),
         }
     }
 
@@ -542,6 +544,18 @@ impl<'a, F: Borrow<Func>> PartitionFactsScanner<'a, F> {
         if !off0_params.is_empty() {
             self.offset0_only_params.insert(cur_item_idx, off0_params);
         }
+        let id_free_params = intern_field_ref_params(
+            super::super::array_identity::extract_func_identity_free_param_summaries(
+                func,
+                interns,
+                self.pod_flat,
+            ),
+            &mut self.str_pool,
+        );
+        if !id_free_params.is_empty() {
+            self.id_free_array_params
+                .insert(cur_item_idx, id_free_params);
+        }
         let pending_field_slot_borrows =
             intern_pending_field_slot_borrows(pending_borrows, &mut self.str_pool);
 
@@ -825,6 +839,7 @@ impl<'a, F: Borrow<Func>> PartitionFactsScanner<'a, F> {
             referenced_dyn_tys: self.ref_dyn_tys.into_iter().collect(),
             dyn_drop_funcs: self.dyn_drop_funcs,
             dyn_drop_vtables: self.dyn_drop_vtables,
+            id_free_array_params: self.id_free_array_params,
         }
     }
 }

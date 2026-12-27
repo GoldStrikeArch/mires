@@ -33,8 +33,9 @@ use super::worker::CallerWorker;
 use super::{
     caller_probe_budget, InlineConfig, InlineDecline, InlineStats, Site,
     IMPORTED_PREINLINE_LEAF_MAX_BYTES, IMPORTED_PREINLINE_MAX_BYTES_SIZE,
-    IMPORTED_PREINLINE_MAX_BYTES_SPEED, SHARED_CALLEE_FOOTPRINT, SPEED_EXEMPT_GROWTH_CAP,
-    SPEED_HOT_LOOP_CALLER_CAP, SPEED_LOOP_ACYCLIC_HELPER_FOOTPRINT, SPEED_LOOP_CALLEE_FOOTPRINT,
+    IMPORTED_PREINLINE_MAX_BYTES_SPEED, SHARED_CALLEE_FOOTPRINT,
+    SPEED_EARLY_EXIT_SINGLE_LOOP_MAX_BYTES, SPEED_EXEMPT_GROWTH_CAP, SPEED_HOT_LOOP_CALLER_CAP,
+    SPEED_LOOP_ACYCLIC_HELPER_FOOTPRINT, SPEED_LOOP_CALLEE_FOOTPRINT,
     SPEED_RECURSIVE_LOOP_CALLER_CAP, SPEED_SINGLE_LOOP_CLOSURE_HELPER_FOOTPRINT,
 };
 
@@ -1327,10 +1328,13 @@ impl<'a, 'm> InlineCx<'a, 'm> {
                         || callee_is_closure(cf, callee_types);
                 }
                 self.cost.is_speed()
-                    && callee_bytes <= SPEED_SINGLE_LOOP_CLOSURE_HELPER_FOOTPRINT
-                    && cf.sig.abi.inline.wants_inline()
-                    && callee_loop_shape(cf).0 <= 1
-                    && callee_takes_closure_param(cf, callee_types)
+                    && ((callee_bytes <= SPEED_SINGLE_LOOP_CLOSURE_HELPER_FOOTPRINT
+                        && cf.sig.abi.inline.wants_inline()
+                        && callee_loop_shape(cf).0 <= 1
+                        && callee_takes_closure_param(cf, callee_types))
+                        || (callee_bytes <= SPEED_EARLY_EXIT_SINGLE_LOOP_MAX_BYTES
+                            && callee_is_inline_leaf(cf)
+                            && callee_loop_shape(cf).0 <= 1))
             });
             if has_compact_callee {
                 preinlined[node_i] = true;

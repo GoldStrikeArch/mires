@@ -1173,7 +1173,14 @@ impl<'a> ThinLtoBatchCx<'a> {
             .map(|g| {
                 (!g.id_free_array_params.is_empty()).then(|| {
                     let mut heap = env.heap.clone();
-                    heap.set_identity_free_array_params(g.id_free_array_params.clone());
+                    let mut merged = env.heap.identity_free_array_params().clone();
+                    for (name, &mask) in &g.id_free_array_params {
+                        merged
+                            .entry(name.clone())
+                            .and_modify(|existing| *existing |= mask)
+                            .or_insert(mask);
+                    }
+                    heap.set_identity_free_array_params(merged);
                     heap
                 })
             })

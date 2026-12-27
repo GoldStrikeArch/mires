@@ -364,10 +364,9 @@ fn assert_full_parity(
     }
 
     assert_eq!(solved.byte_views, mono_bv, "ByteViewPlan parity mismatch");
-    // Monolithic populates `identity_free_array_params` & `windowed_chunk_slice_params`
-    // (computed partition-locally in ThinLTO Stage 2 via `compute_partition_array_params`).
+    // Monolithic populates `windowed_chunk_slice_params` (computed partition-locally in ThinLTO
+    // Stage 2); `identity_free_array_params` MUST match monolithic bit-for-bit across partitions.
     let mut expected = mono_heap;
-    expected.plan.identity_free_array_params.clear();
     expected.windowed_chunk_slice_params.clear();
     assert_eq!(solved.analysis, expected, "HeapAnalysis parity mismatch");
     solved
@@ -758,6 +757,14 @@ fn wire_round_trip_and_fail_closed_corruption() {
                 },
                 super_vtables: vec![s_vt_a],
             },
+        )]),
+        id_free_array_params: BTreeMap::from([(
+            0,
+            vec![PartFieldRefParamSummary {
+                param_idx: 0,
+                deps_may_ret: vec![dep],
+                deps_no_ret: Some(vec![dep]),
+            }],
         )]),
     };
 
@@ -3005,6 +3012,7 @@ fn addr_free_ref_params_slice_hash_tracks_relevant_and_ignores_unrelated() {
         referenced_dyn_tys: Vec::new(),
         dyn_drop_funcs: BTreeMap::new(),
         dyn_drop_vtables: BTreeMap::new(),
+        id_free_array_params: BTreeMap::new(),
     };
 
     let hash_of = |heap: &HeapPlan| {
@@ -8043,5 +8051,444 @@ fn parity_per_monomorphized_noop_drop_dyn_tys_and_narrow_hash() {
     assert_ne!(
         h_base, h_flipped,
         "flipping P0-referenced dyn_clean_ty MUST invalidate P0's narrow cache hash"
+    );
+}
+
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "verifies cross-partition identity_free_array_params solving, Monolithic/ThinLTO parity, wire round-trip, and pointer-Eq fail-closed rejection"
+)]
+fn parity_cross_partition_identity_free_array_params_and_ptr_eq_fail_closed() {
+    use mires_jir_ssa::repr::{FuncBuilder, OpKind, Proj, RCallee, RTerm, Root};
+    use mires_object::index_vec::IndexVec;
+    use mires_object::jir::origin::CallerLocation;
+    use mires_object::jir::semantic::{BinaryOp, CallSemantic, StandardOperation};
+    use mires_object::jir::types::{
+        AdtKind, FieldDescriptor, FieldKey, HeapAllocator, IntWidth, JsFacts, LayoutFacts,
+        NominalAbi, PinnedBoundary, StructCandidate, StructMeta, TypeDescriptor, TypeId, TypeKind,
+    };
+
+    let mut interns = Interns::new();
+    let nz4 = std::num::NonZeroU64::new(4).unwrap();
+    let o0 = OriginId(0);
+    let s_discr = interns.intern_str("discriminant_value");
+    let s_rc_deref = interns.intern_str("mires_rc_deref");
+    let s_dep_eq = interns.intern_str("p1$dep_eq");
+    let s_dep_ptr_eq = interns.intern_str("p1$dep_ptr_eq");
+    let s_rc = interns.intern_str("Rc");
+    let s_dep = interns.intern_str("Dep");
+    let s_f0 = interns.intern_str("rc");
+
+    let unit_ty = TypeId(1);
+    let bool_ty = TypeId(2);
+    let u32_ty = TypeId(3);
+    let str_ty = TypeId(4);
+    let ref_str_ty = TypeId(5);
+    let rc_str_ty = TypeId(6);
+    let ref_rc_str_ty = TypeId(7);
+    let dep_ty = TypeId(8);
+    let ref_dep_ty = TypeId(9);
+    let raw_dep_ty = TypeId(10);
+
+    interns.types.insert(TypeDescriptor {
+        id: unit_ty,
+        name: None,
+        kind: TypeKind::Tuple(vec![]),
+        layout: LayoutFacts::sized(0, std::num::NonZeroU64::new(1).unwrap()),
+        js: JsFacts::plain(unit_ty),
+    });
+    interns.types.insert(TypeDescriptor {
+        id: bool_ty,
+        name: None,
+        kind: TypeKind::Bool,
+        layout: LayoutFacts::sized(1, std::num::NonZeroU64::new(1).unwrap()),
+        js: JsFacts::plain(bool_ty),
+    });
+    interns.types.insert(TypeDescriptor {
+        id: u32_ty,
+        name: None,
+        kind: TypeKind::Integer {
+            signed: false,
+            width: IntWidth::W32,
+        },
+        layout: LayoutFacts::sized(4, nz4),
+        js: JsFacts::plain(u32_ty),
+    });
+    interns.types.insert(TypeDescriptor {
+        id: str_ty,
+        name: None,
+        kind: TypeKind::Str,
+        layout: LayoutFacts::unsized_layout(0, std::num::NonZeroU64::new(1).unwrap()),
+        js: JsFacts::plain(str_ty),
+    });
+    interns.types.insert(TypeDescriptor {
+        id: ref_str_ty,
+        name: None,
+        kind: TypeKind::Reference {
+            pointee: str_ty,
+            mutable: false,
+        },
+        layout: LayoutFacts::sized(8, nz4),
+        js: JsFacts::plain(ref_str_ty),
+    });
+    interns.types.insert(TypeDescriptor {
+        id: rc_str_ty,
+        name: None,
+        kind: TypeKind::Adt {
+            def: DefinitionId {
+                crate_id: 3,
+                local_hash: 1,
+            },
+            args: vec![str_ty],
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
+            kind: AdtKind::Struct {
+                name: s_rc,
+                fields: IndexVec::new(),
+                meta: StructMeta {
+                    candidate: StructCandidate::Rc(HeapAllocator::Global),
+                    ..StructMeta::default()
+                },
+            },
+        },
+        layout: LayoutFacts::sized(8, nz4),
+        js: JsFacts {
+            is_indirect: true,
+            ..JsFacts::plain(rc_str_ty)
+        },
+    });
+    interns.types.insert(TypeDescriptor {
+        id: ref_rc_str_ty,
+        name: None,
+        kind: TypeKind::Reference {
+            pointee: rc_str_ty,
+            mutable: false,
+        },
+        layout: LayoutFacts::sized(4, nz4),
+        js: JsFacts::plain(ref_rc_str_ty),
+    });
+    interns.types.insert(TypeDescriptor {
+        id: dep_ty,
+        name: None,
+        kind: TypeKind::Adt {
+            def: DefinitionId {
+                crate_id: 1,
+                local_hash: 10,
+            },
+            args: vec![],
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
+            kind: AdtKind::Struct {
+                name: s_dep,
+                fields: IndexVec::from(vec![FieldDescriptor {
+                    key: FieldKey::Name(s_f0),
+                    ty: rc_str_ty,
+                    offset: 0,
+                }]),
+                meta: StructMeta::default(),
+            },
+        },
+        layout: LayoutFacts::sized(8, nz4),
+        js: JsFacts {
+            is_indirect: true,
+            ..JsFacts::plain(dep_ty)
+        },
+    });
+    interns.types.insert(TypeDescriptor {
+        id: ref_dep_ty,
+        name: None,
+        kind: TypeKind::Reference {
+            pointee: dep_ty,
+            mutable: false,
+        },
+        layout: LayoutFacts::sized(4, nz4),
+        js: JsFacts::plain(ref_dep_ty),
+    });
+    interns.types.insert(TypeDescriptor {
+        id: raw_dep_ty,
+        name: None,
+        kind: TypeKind::RawPointer {
+            pointee: dep_ty,
+            mutable: false,
+        },
+        layout: LayoutFacts::sized(4, nz4),
+        js: JsFacts::plain(raw_dep_ty),
+    });
+
+    let mk_sig = |arguments: Vec<TypeId>, result: TypeId| Signature {
+        abi: AbiSignature {
+            parameters: arguments.len() as u16,
+            ..AbiSignature::default()
+        },
+        arguments,
+        result,
+    };
+    let mk_item_id = |h: u64| ItemId {
+        definition: DefinitionId {
+            crate_id: 1,
+            local_hash: h,
+        },
+        instantiation: 0,
+    };
+
+    // Partition 0 (`p0$cmp_clean`): root calling Partition 1's `p1$dep_eq` and `p1$dep_ptr_eq`.
+    let sig_cmp = mk_sig(vec![ref_dep_ty, ref_dep_ty], bool_ty);
+    let sig_ptr = mk_sig(vec![raw_dep_ty, raw_dep_ty], bool_ty);
+
+    let f_p0_clean = {
+        let mut b = FuncBuilder::new(mk_item_id(1), sig_cmp.clone());
+        let p0 = b.param(ref_dep_ty, o0);
+        let p1 = b.param(ref_dep_ty, o0);
+        let e = FuncBuilder::ENTRY;
+        let r = b.op(
+            e,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: mk_item_id(2),
+                    link_name: s_dep_eq,
+                },
+                semantic: CallSemantic::Ordinary,
+                args: vec![p0, p1],
+                track_caller: CallerLocation::None,
+            },
+            bool_ty,
+            o0,
+        );
+        b.terminate(e, RTerm::Return(Some(r)));
+        b.finish()
+    };
+    let f_p0_bad = {
+        let mut b = FuncBuilder::new(mk_item_id(3), sig_ptr.clone());
+        let p0 = b.param(raw_dep_ty, o0);
+        let p1 = b.param(raw_dep_ty, o0);
+        let e = FuncBuilder::ENTRY;
+        let r = b.op(
+            e,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: mk_item_id(4),
+                    link_name: s_dep_ptr_eq,
+                },
+                semantic: CallSemantic::Ordinary,
+                args: vec![p0, p1],
+                track_caller: CallerLocation::None,
+            },
+            bool_ty,
+            o0,
+        );
+        b.terminate(e, RTerm::Return(Some(r)));
+        b.finish()
+    };
+
+    // Partition 1 (`p1$dep_eq`): uses `discriminant_value` + non-ptr scalar `Eq` + `RcDeref`.
+    let f_p1_eq = {
+        let mut b = FuncBuilder::new(mk_item_id(2), sig_cmp);
+        let p0 = b.param(ref_dep_ty, o0);
+        let p1 = b.param(ref_dep_ty, o0);
+        let e = FuncBuilder::ENTRY;
+        let d0 = b.op(
+            e,
+            OpKind::Intrinsic {
+                name: s_discr,
+                types: vec![dep_ty],
+                args: vec![p0],
+                fallback: None,
+                track_caller: CallerLocation::None,
+            },
+            u32_ty,
+            o0,
+        );
+        let d1 = b.op(
+            e,
+            OpKind::Intrinsic {
+                name: s_discr,
+                types: vec![dep_ty],
+                args: vec![p1],
+                fallback: None,
+                track_caller: CallerLocation::None,
+            },
+            u32_ty,
+            o0,
+        );
+        let eq = b.op(
+            e,
+            OpKind::Binary {
+                op: BinaryOp::Eq,
+                l: d0,
+                r: d1,
+                ty: u32_ty,
+            },
+            bool_ty,
+            o0,
+        );
+        let r0 = b.op(
+            e,
+            OpKind::BorrowView {
+                root: Root::Value(p0),
+                path: vec![
+                    Proj::Deref,
+                    Proj::Field {
+                        field: 0,
+                        ty: rc_str_ty,
+                    },
+                ],
+                mutable: false,
+            },
+            ref_rc_str_ty,
+            o0,
+        );
+        let _s0 = b.op(
+            e,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: mk_item_id(5),
+                    link_name: s_rc_deref,
+                },
+                semantic: CallSemantic::Standard(StandardOperation::RcDeref),
+                args: vec![r0],
+                track_caller: CallerLocation::None,
+            },
+            ref_str_ty,
+            o0,
+        );
+        b.terminate(e, RTerm::Return(Some(eq)));
+        b.finish()
+    };
+
+    // Partition 1 (`p1$dep_ptr_eq`): pointer `BinaryOp::Eq` -> MUST fail closed across partitions!
+    let f_p1_ptr_eq = {
+        let mut b = FuncBuilder::new(mk_item_id(4), sig_ptr);
+        let p0 = b.param(raw_dep_ty, o0);
+        let p1 = b.param(raw_dep_ty, o0);
+        let e = FuncBuilder::ENTRY;
+        let eq = b.op(
+            e,
+            OpKind::Binary {
+                op: BinaryOp::Eq,
+                l: p0,
+                r: p1,
+                ty: raw_dep_ty,
+            },
+            bool_ty,
+            o0,
+        );
+        b.terminate(e, RTerm::Return(Some(eq)));
+        b.finish()
+    };
+
+    let f_p1_rc_deref = {
+        let sig_deref = mk_sig(vec![ref_rc_str_ty], ref_str_ty);
+        let mut b = FuncBuilder::new(mk_item_id(5), sig_deref);
+        let _p0 = b.param(ref_rc_str_ty, o0);
+        let e = FuncBuilder::ENTRY;
+        b.terminate(e, RTerm::Unreachable);
+        b.finish()
+    };
+
+    let interns_arc = Arc::new(interns);
+    let mut table = BTreeMap::new();
+    let mut funcs: BTreeMap<JsName, Result<Func, Decline>> = BTreeMap::new();
+    let add_item = |table: &mut BTreeMap<JsName, LinkItem>,
+                    name: &str,
+                    hash: u64,
+                    semantic: BodySemantic,
+                    refs: &[&str],
+                    root: bool| {
+        table.insert(
+            JsName::from(name),
+            mk_fn_item(FnItemSpec {
+                name,
+                crate_name: "test",
+                debug_path: name,
+                root,
+                provider: AllocatorProvider::Default,
+                interns: Arc::clone(&interns_arc),
+                semantic,
+                refs,
+                crate_id: 1,
+                local_hash: hash,
+            }),
+        );
+    };
+    add_item(
+        &mut table,
+        "p0$cmp_clean",
+        1,
+        BodySemantic::Ordinary,
+        &["p1$dep_eq"],
+        true,
+    );
+    add_item(
+        &mut table,
+        "p0$cmp_ptr_eq",
+        3,
+        BodySemantic::Ordinary,
+        &["p1$dep_ptr_eq"],
+        true,
+    );
+    add_item(
+        &mut table,
+        "p1$dep_eq",
+        2,
+        BodySemantic::Ordinary,
+        &["mires_rc_deref"],
+        false,
+    );
+    add_item(
+        &mut table,
+        "p1$dep_ptr_eq",
+        4,
+        BodySemantic::Ordinary,
+        &[],
+        false,
+    );
+    add_item(
+        &mut table,
+        "mires_rc_deref",
+        5,
+        BodySemantic::Standard(StandardOperation::RcDeref),
+        &[],
+        false,
+    );
+    funcs.insert(JsName::from("p0$cmp_clean"), Ok(f_p0_clean));
+    funcs.insert(JsName::from("p0$cmp_ptr_eq"), Ok(f_p0_bad));
+    funcs.insert(JsName::from("p1$dep_eq"), Ok(f_p1_eq));
+    funcs.insert(JsName::from("p1$dep_ptr_eq"), Ok(f_p1_ptr_eq));
+    funcs.insert(JsName::from("mires_rc_deref"), Ok(f_p1_rc_deref));
+
+    let part0 = vec![JsName::from("p0$cmp_clean"), JsName::from("p0$cmp_ptr_eq")];
+    let part1 = vec![
+        JsName::from("p1$dep_eq"),
+        JsName::from("p1$dep_ptr_eq"),
+        JsName::from("mires_rc_deref"),
+    ];
+    let opts = Opts::for_profile(mires_object::opts::Profile::ReleaseSpeed);
+    let solved = assert_full_parity(
+        &table,
+        &funcs,
+        &[part0, part1],
+        &opts,
+        ParityConfig::default(),
+    );
+
+    let id_free = solved.analysis.plan.identity_free_array_params();
+    assert_eq!(
+        id_free.get(&JsName::from("p0$cmp_clean")).copied(),
+        Some(0b11),
+        "ThinLTO cross-partition solver MUST preserve identity_free_array_params for p0$cmp_clean"
+    );
+    assert_eq!(
+        id_free.get(&JsName::from("p1$dep_eq")).copied(),
+        Some(0b11),
+        "ThinLTO cross-partition solver MUST preserve identity_free_array_params for p1$dep_eq"
+    );
+    assert!(
+        !id_free.contains_key(&JsName::from("p0$cmp_ptr_eq")),
+        "SOUNDNESS: cross-partition caller of pointer-Eq helper MUST fail closed"
+    );
+    assert!(
+        !id_free.contains_key(&JsName::from("p1$dep_ptr_eq")),
+        "SOUNDNESS: pointer-Eq callee MUST fail closed"
     );
 }

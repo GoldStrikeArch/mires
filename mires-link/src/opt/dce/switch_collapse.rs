@@ -194,8 +194,10 @@ pub(super) fn collapse_identical_switches(
         let _ = cfg.record(CfgMutation::CfgChanged);
         changed = true;
     }
-    let norm_nn = normalize_null_niche_nested_eq_switches(func, table);
-    if norm_nn {
+    for _ in 0..4 {
+        if !normalize_null_niche_nested_eq_switches(func, table) {
+            break;
+        }
         let _ = cfg.record(CfgMutation::CfgChanged);
         changed = true;
     }
@@ -1219,7 +1221,13 @@ fn normalize_null_niche_nested_eq_switches(func: &mut FuncMut<'_>, table: &TypeT
                 def_plain[res] = Some((bi, oi));
                 match op.kind {
                     OpKind::Discriminant(base) => discr_of[res] = Some(base),
-                    OpKind::Copy(src) | OpKind::Move(src) => copy_of[res] = Some(src),
+                    OpKind::Copy(src)
+                    | OpKind::Move(src)
+                    | OpKind::Cast {
+                        kind: crate::jir::semantic::CastKind::Subtype,
+                        v: src,
+                        ..
+                    } => copy_of[res] = Some(src),
                     OpKind::Const(ConstTree::Scalar { bits, .. }) => const_scalar[res] = Some(bits),
                     _ => {}
                 }
@@ -1307,6 +1315,22 @@ fn normalize_null_niche_nested_eq_switches(func: &mut FuncMut<'_>, table: &TypeT
         Preloaded(ValueId),
         Field {
             base: ValueId,
+            field: u32,
+            ty: TypeId,
+        },
+        Deref {
+            ptr: ValueId,
+            ty: TypeId,
+        },
+        DerefField {
+            ptr: ValueId,
+            deref_ty: TypeId,
+            field: u32,
+            ty: TypeId,
+        },
+        BorrowViewFieldDeref {
+            ptr: ValueId,
+            bv_ty: TypeId,
             field: u32,
             ty: TypeId,
         },
@@ -1425,6 +1449,7 @@ fn normalize_null_niche_nested_eq_switches(func: &mut FuncMut<'_>, table: &TypeT
     };
 
     let load_spec_in_block = |func: &Func, bb: RBlockId, v: ValueId| -> Option<LoadSpec> {
+        use crate::jir::repr::{Proj, Root};
         let p = peel_copy(v);
         if def_block[p] != Some(bb) {
             return Some(LoadSpec::Preloaded(p));
@@ -1433,21 +1458,79 @@ fn normalize_null_niche_nested_eq_switches(func: &mut FuncMut<'_>, table: &TypeT
         if db != bb {
             return Some(LoadSpec::Preloaded(p));
         }
-        if let OpKind::Field {
-            base,
-            variant: None,
-            field,
-        } = func.blocks[bb].plain_ops[oi].kind
-        {
-            if def_block[base] != Some(bb) {
-                return Some(LoadSpec::Field {
-                    base,
-                    field,
-                    ty: func.values[p].ty,
-                });
+        let p_ty = func.values[p].ty;
+        match &func.blocks[bb].plain_ops[oi].kind {
+            OpKind::Field {
+                base,
+                variant: None,
+                field,
+            } => {
+                let base_p = peel_copy(*base);
+                if def_block[base_p] != Some(bb) {
+                    return Some(LoadSpec::Field {
+                        base: base_p,
+                        field: *field,
+                        ty: p_ty,
+                    });
+                }
+                if let Some((dbb, doi)) = def_plain[base_p] {
+                    if dbb == bb {
+                        if let OpKind::Deref(ptr) = func.blocks[bb].plain_ops[doi].kind {
+                            let ptr_p = peel_copy(ptr);
+                            if def_block[ptr_p] != Some(bb)
+                                && func.values[ptr_p].carrier == Carrier::Baseline
+                                && func.values[base_p].carrier == Carrier::Baseline
+                            {
+                                return Some(LoadSpec::DerefField {
+                                    ptr: ptr_p,
+                                    deref_ty: func.values[base_p].ty,
+                                    field: *field,
+                                    ty: p_ty,
+                                });
+                            }
+                        }
+                    }
+                }
+                None
             }
+            OpKind::Deref(ptr) => {
+                let ptr_p = peel_copy(*ptr);
+                if def_block[ptr_p] != Some(bb) && func.values[ptr_p].carrier == Carrier::Baseline {
+                    return Some(LoadSpec::Deref {
+                        ptr: ptr_p,
+                        ty: p_ty,
+                    });
+                }
+                if let Some((dbb, doi)) = def_plain[ptr_p] {
+                    if dbb == bb {
+                        if let OpKind::BorrowView {
+                            root: Root::Value(root_ptr),
+                            path,
+                            mutable: false,
+                        } = &func.blocks[bb].plain_ops[doi].kind
+                        {
+                            if let [Proj::Deref, Proj::Field { field, ty }] = path.as_slice() {
+                                let root_p = peel_copy(*root_ptr);
+                                if def_block[root_p] != Some(bb)
+                                    && *ty == p_ty
+                                    && func.values[root_p].carrier == Carrier::Baseline
+                                    && func.values[ptr_p].carrier == Carrier::Baseline
+                                {
+                                    return Some(LoadSpec::BorrowViewFieldDeref {
+                                        ptr: root_p,
+                                        bv_ty: func.values[ptr_p].ty,
+                                        field: *field,
+                                        ty: p_ty,
+                                    });
+                                }
+                            }
+                        }
+                    }
+                }
+                None
+            }
+            _ => None,
         }
-        None
     };
 
     struct NormalizePlan {
@@ -1529,6 +1612,12 @@ fn normalize_null_niche_nested_eq_switches(func: &mut FuncMut<'_>, table: &TypeT
             matches!(
                 op.kind,
                 OpKind::Field { variant: None, .. }
+                    | OpKind::Deref(_)
+                    | OpKind::BorrowView { mutable: false, .. }
+                    | OpKind::Cast {
+                        kind: crate::jir::semantic::CastKind::Subtype,
+                        ..
+                    }
                     | OpKind::Copy(_)
                     | OpKind::Move(_)
                     | OpKind::Const(_)
@@ -1547,6 +1636,12 @@ fn normalize_null_niche_nested_eq_switches(func: &mut FuncMut<'_>, table: &TypeT
             matches!(
                 op.kind,
                 OpKind::Field { variant: None, .. }
+                    | OpKind::Deref(_)
+                    | OpKind::BorrowView { mutable: false, .. }
+                    | OpKind::Cast {
+                        kind: crate::jir::semantic::CastKind::Subtype,
+                        ..
+                    }
                     | OpKind::Copy(_)
                     | OpKind::Move(_)
                     | OpKind::Discriminant(_)
@@ -1789,11 +1884,11 @@ fn normalize_null_niche_nested_eq_switches(func: &mut FuncMut<'_>, table: &TypeT
             continue;
         }
 
-        // Collect values defined in `some_bb` that represent the hoisted `Field` load `b1` (plus
-        // pure `Copy`/`Move` aliases of it inside `some_bb`), and fail closed if ANY other value
+        // Collect values defined in `some_bb` that represent the hoisted load `b1` (plus pure
+        // `Copy`/`Move` aliases of it inside `some_bb`), and fail closed if ANY other value
         // defined in `none_bb` or `some_bb` is used outside its defining block.
         let mut old_some_b_vals: Vec<ValueId> = Vec::new();
-        if let LoadSpec::Field { .. } = sb_load {
+        if !matches!(sb_load, LoadSpec::Preloaded(_)) {
             let b1_root = peel_copy(b1_val);
             old_some_b_vals.push(b1_root);
             for op in &sb.plain_ops {
@@ -1859,20 +1954,80 @@ fn normalize_null_niche_nested_eq_switches(func: &mut FuncMut<'_>, table: &TypeT
                     field,
                 },
             });
-            for (bi, blk) in raw.blocks.iter_mut().enumerate() {
-                let bb = RBlockId(bi as u32);
-                if bb == p.none_bb || bb == p.some_bb {
-                    continue;
-                }
-                blk.visit_values_mut(|v| {
-                    if p.old_some_b_vals.contains(v) {
-                        *v = hoisted;
-                    }
-                });
-            }
+            hoisted
+        }
+        LoadSpec::Deref { ptr, ty } => {
+            let hoisted = raw.push_value(ty, Carrier::Baseline, p.origin);
+            raw.blocks[p.bb_a].plain_ops.push(Op {
+                result: Some(hoisted),
+                origin: p.origin,
+                kind: OpKind::Deref(ptr),
+            });
+            hoisted
+        }
+        LoadSpec::DerefField {
+            ptr,
+            deref_ty,
+            field,
+            ty,
+        } => {
+            let deref_val = raw.push_value(deref_ty, Carrier::Baseline, p.origin);
+            raw.blocks[p.bb_a].plain_ops.push(Op {
+                result: Some(deref_val),
+                origin: p.origin,
+                kind: OpKind::Deref(ptr),
+            });
+            let hoisted = raw.push_value(ty, Carrier::Baseline, p.origin);
+            raw.blocks[p.bb_a].plain_ops.push(Op {
+                result: Some(hoisted),
+                origin: p.origin,
+                kind: OpKind::Field {
+                    base: deref_val,
+                    variant: None,
+                    field,
+                },
+            });
+            hoisted
+        }
+        LoadSpec::BorrowViewFieldDeref {
+            ptr,
+            bv_ty,
+            field,
+            ty,
+        } => {
+            use crate::jir::repr::{Proj, Root};
+            let bv_val = raw.push_value(bv_ty, Carrier::Baseline, p.origin);
+            raw.blocks[p.bb_a].plain_ops.push(Op {
+                result: Some(bv_val),
+                origin: p.origin,
+                kind: OpKind::BorrowView {
+                    root: Root::Value(ptr),
+                    path: vec![Proj::Deref, Proj::Field { field, ty }],
+                    mutable: false,
+                },
+            });
+            let hoisted = raw.push_value(ty, Carrier::Baseline, p.origin);
+            raw.blocks[p.bb_a].plain_ops.push(Op {
+                result: Some(hoisted),
+                origin: p.origin,
+                kind: OpKind::Deref(bv_val),
+            });
             hoisted
         }
     };
+    if !p.old_some_b_vals.is_empty() {
+        for (bi, blk) in raw.blocks.iter_mut().enumerate() {
+            let bb = RBlockId(bi as u32);
+            if bb == p.none_bb || bb == p.some_bb {
+                continue;
+            }
+            blk.visit_values_mut(|v| {
+                if p.old_some_b_vals.contains(v) {
+                    *v = b_val;
+                }
+            });
+        }
+    }
 
     let d_b = raw.push_value(p.scrut_ty, Carrier::Baseline, p.origin);
     raw.blocks[p.bb_a].plain_ops.push(Op {

@@ -1520,13 +1520,477 @@ fn is_safe_str_chars_borrow(
     true
 }
 
+/// Classification of a `StandardOperation::StrByteAt(s, idx)` call that can lower directly
+/// without UTF-8 byte materialization under `StrWireRepr::HostUtf16`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum HostStrByteAtKind {
+    /// Haystack is a compile-time constant pure-ASCII `&str` (UTF-8 byte offsets == UTF-16).
+    ConstAscii,
+    /// Index is compile-time constant `0` (O(1) exact first UTF-8 byte of well-formed UTF-16).
+    FirstByte,
+    /// Index is `len(s) - 1` on the same `&str` (O(1) exact last UTF-8 byte of well-formed UTF-16).
+    LastByte,
+}
+
+/// Classification of a `StandardOperation::BstrFindChar` / `BstrRfindChar` call that can lower
+/// directly without UTF-8 byte materialization under `StrWireRepr::HostUtf16`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum HostBstrFindCharKind {
+    /// Haystack is a compile-time constant pure-ASCII `&str` (UTF-8 byte offsets == UTF-16).
+    ConstAsciiHaystack { len: usize },
+    /// Full-string search (`start == 0`, `end == len(h)`) whose result is ONLY ever tested
+    /// against `u32::MAX` (`4294967295`) for presence/absence (never exposing a byte offset).
+    FullRangeExistsOnly,
+}
+
+fn canonical_str_val(func: &Func, mut v: ValueId) -> ValueId {
+    for _ in 0..8 {
+        let Some(op) = find_def_op(func, v) else {
+            break;
+        };
+        match &op.kind {
+            OpKind::Copy(src)
+            | OpKind::Move(src)
+            | OpKind::Cast {
+                kind: CastKind::Subtype,
+                v: src,
+                ..
+            } if *src != v => v = *src,
+            OpKind::BorrowView {
+                root: Root::Value(src),
+                path,
+                mutable: false,
+            } if path.is_empty() && *src != v => v = *src,
+            _ => break,
+        }
+    }
+    v
+}
+
+fn const_utf8_str_in_func<'a>(
+    func: &Func,
+    interns: &'a Interns,
+    mut v: ValueId,
+) -> Option<&'a str> {
+    for _ in 0..8 {
+        let op = find_def_op(func, v)?;
+        match &op.kind {
+            OpKind::Copy(src)
+            | OpKind::Move(src)
+            | OpKind::Cast {
+                kind: CastKind::Subtype | CastKind::PointerCoercion,
+                v: src,
+                ..
+            } if *src != v => v = *src,
+            OpKind::BorrowView {
+                root: Root::Value(src),
+                path,
+                mutable: false,
+            } if path.is_empty() && *src != v => v = *src,
+            OpKind::Const(tree) => {
+                let mut cur = tree;
+                while let ConstTree::Reference(inner) = cur {
+                    cur = inner;
+                }
+                let ConstTree::Str(id) = cur else {
+                    return None;
+                };
+                return interns.str(*id);
+            }
+            _ => return None,
+        }
+    }
+    None
+}
+
+fn const_u32_in_func(func: &Func, mut v: ValueId) -> Option<u32> {
+    for _ in 0..6 {
+        let op = find_def_op(func, v)?;
+        match &op.kind {
+            OpKind::Copy(src)
+            | OpKind::Move(src)
+            | OpKind::Cast {
+                kind: CastKind::Subtype,
+                v: src,
+                ..
+            } if *src != v => v = *src,
+            OpKind::Const(ConstTree::Scalar { bits, .. }) => return u32::try_from(*bits).ok(),
+            _ => return None,
+        }
+    }
+    None
+}
+
+fn is_str_len_of_val(
+    func: &Func,
+    types: &TypeTable,
+    mut len_v: ValueId,
+    target_s: ValueId,
+) -> bool {
+    let canon_target = canonical_str_val(func, target_s);
+    for _ in 0..6 {
+        let Some(op) = find_def_op(func, len_v) else {
+            return false;
+        };
+        match &op.kind {
+            OpKind::Copy(src)
+            | OpKind::Move(src)
+            | OpKind::Cast {
+                kind: CastKind::Subtype,
+                v: src,
+                ..
+            } if *src != len_v => len_v = *src,
+            OpKind::Call {
+                args,
+                semantic: CallSemantic::Standard(StandardOperation::StrLen),
+                ..
+            } if args.len() == 1 => {
+                return canonical_str_val(func, args[0]) == canon_target;
+            }
+            OpKind::Unary {
+                op: UnaryOp::PtrMetadata,
+                v,
+                ..
+            } => {
+                let mut cur = *v;
+                for _ in 0..6 {
+                    if canonical_str_val(func, cur) == canon_target {
+                        return true;
+                    }
+                    let Some(def) = find_def_op(func, cur) else {
+                        return false;
+                    };
+                    match &def.kind {
+                        OpKind::Copy(src)
+                        | OpKind::Move(src)
+                        | OpKind::Cast {
+                            kind: CastKind::Subtype,
+                            v: src,
+                            ..
+                        } if *src != cur => cur = *src,
+                        OpKind::Cast {
+                            kind: CastKind::Transmute | CastKind::PtrToPtr,
+                            v: src,
+                            from,
+                            to,
+                        } if is_unpeeled_const_str_ref(types, *from)
+                            && is_unpeeled_const_u8_slice_ref(types, *to) =>
+                        {
+                            return canonical_str_val(func, *src) == canon_target;
+                        }
+                        _ => return false,
+                    }
+                }
+                return false;
+            }
+            _ => return false,
+        }
+    }
+    false
+}
+
+/// Classifies a `StandardOperation::StrByteAt(s, idx)` call for direct `HostUtf16` lowering.
+/// Returns `None` (fail closed to `Bytes`) for non-ASCII arbitrary runtime byte offsets.
+pub(crate) fn classify_host_str_byte_at(
+    func: &Func,
+    interns: &Interns,
+    args: &[ValueId],
+) -> Option<HostStrByteAtKind> {
+    let [s, idx] = args else {
+        return None;
+    };
+    let types = &interns.types;
+    if !value::is_const_str_ptr(types, func.values[*s].ty) {
+        return None;
+    }
+    if const_utf8_str_in_func(func, interns, *s).is_some_and(str::is_ascii) {
+        return Some(HostStrByteAtKind::ConstAscii);
+    }
+    if is_const_zero(func, *idx) {
+        return Some(HostStrByteAtKind::FirstByte);
+    }
+    let mut cur_idx = *idx;
+    for _ in 0..6 {
+        let op = find_def_op(func, cur_idx)?;
+        match &op.kind {
+            OpKind::Copy(src)
+            | OpKind::Move(src)
+            | OpKind::Cast {
+                kind: CastKind::Subtype,
+                v: src,
+                ..
+            } if *src != cur_idx => cur_idx = *src,
+            OpKind::Binary {
+                op: BinaryOp::Sub | BinaryOp::SubUnchecked,
+                l,
+                r,
+                ..
+            } if const_u32_in_func(func, *r) == Some(1)
+                && is_str_len_of_val(func, types, *l, *s) =>
+            {
+                return Some(HostStrByteAtKind::LastByte);
+            }
+            _ => return None,
+        }
+    }
+    None
+}
+
+fn result_used_only_for_u32_max_check(func: &Func, res: ValueId) -> bool {
+    let mut worklist = vec![res];
+    let mut seen = BTreeSet::from([res]);
+    while let Some(v) = worklist.pop() {
+        for block in func.blocks.iter() {
+            for op in block.all_ops() {
+                let mut uses_v = false;
+                op.kind.for_each_use(|u| {
+                    if u == v {
+                        uses_v = true;
+                    }
+                });
+                if !uses_v {
+                    continue;
+                }
+                match &op.kind {
+                    OpKind::Drop {
+                        glue: DropGlue::None,
+                        ..
+                    } => {}
+                    OpKind::Copy(src) | OpKind::Move(src) if *src == v => {
+                        if let Some(next) = op.result {
+                            if seen.insert(next) {
+                                worklist.push(next);
+                            }
+                        }
+                    }
+                    OpKind::Binary {
+                        op: BinaryOp::Eq | BinaryOp::Ne,
+                        l,
+                        r,
+                        ..
+                    } => {
+                        let ok = (*l == v && const_u32_in_func(func, *r) == Some(u32::MAX))
+                            || (*r == v && const_u32_in_func(func, *l) == Some(u32::MAX));
+                        if !ok {
+                            return false;
+                        }
+                    }
+                    _ => return false,
+                }
+            }
+            let mut term_uses_v = false;
+            block.term.for_each_use(|u| {
+                if u == v {
+                    term_uses_v = true;
+                }
+            });
+            if term_uses_v {
+                match &block.term {
+                    RTerm::Switch { scrut, cases, .. }
+                        if *scrut == v
+                            && cases.len() == 1
+                            && cases[0].value == u128::from(u32::MAX) => {}
+                    _ => return false,
+                }
+            }
+        }
+    }
+    true
+}
+
+/// Classifies a `StandardOperation::BstrFindChar` / `BstrRfindChar` call for direct `HostUtf16`
+/// lowering. Returns `None` (fail closed to `Bytes`) whenever non-ASCII UTF-8 byte offsets could
+/// be exposed.
+pub(crate) fn classify_host_bstr_find_char(
+    func: &Func,
+    interns: &Interns,
+    args: &[ValueId],
+    result: Option<ValueId>,
+) -> Option<HostBstrFindCharKind> {
+    let ([h, start, end, ch], Some(res)) = (args, result) else {
+        return None;
+    };
+    let types = &interns.types;
+    if !value::is_const_str_ptr(types, func.values[*h].ty)
+        || !matches!(
+            value::kind(types, types.peeled(func.values[*ch].ty)),
+            Some(TypeKind::Char)
+        )
+    {
+        return None;
+    }
+    if let Some(lit) = const_utf8_str_in_func(func, interns, *h) {
+        if lit.is_ascii() {
+            return Some(HostBstrFindCharKind::ConstAsciiHaystack { len: lit.len() });
+        }
+        if is_const_zero(func, *start)
+            && (const_u32_in_func(func, *end).is_some_and(|e| e as usize == lit.len())
+                || is_str_len_of_val(func, types, *end, *h))
+            && result_used_only_for_u32_max_check(func, res)
+        {
+            return Some(HostBstrFindCharKind::FullRangeExistsOnly);
+        }
+        return None;
+    }
+    if is_const_zero(func, *start)
+        && is_str_len_of_val(func, types, *end, *h)
+        && result_used_only_for_u32_max_check(func, res)
+    {
+        return Some(HostBstrFindCharKind::FullRangeExistsOnly);
+    }
+    None
+}
+
+/// Whether `len_val` (from `PtrMetadata(&str -> &[u8])`) is ONLY ever consumed by empty checks,
+/// `LastByte` `StrByteAt(src_str, len - 1)`, or `FullRangeExistsOnly`
+/// `BstrFindChar`/`BstrRfindChar(src_str, 0, len, ch)`.
+fn len_used_only_for_host_safe_ops(
+    func: &Func,
+    interns: &Interns,
+    len_val: ValueId,
+    src_str: ValueId,
+) -> bool {
+    let canon_src = canonical_str_val(func, src_str);
+    let mut worklist = vec![len_val];
+    let mut seen = BTreeSet::from([len_val]);
+    while let Some(v) = worklist.pop() {
+        for block in func.blocks.iter() {
+            for op in block.all_ops() {
+                let mut uses_v = false;
+                op.kind.for_each_use(|u| {
+                    if u == v {
+                        uses_v = true;
+                    }
+                });
+                if !uses_v {
+                    continue;
+                }
+                match &op.kind {
+                    OpKind::Drop {
+                        glue: DropGlue::None,
+                        ..
+                    } => {}
+                    OpKind::Copy(src) | OpKind::Move(src) if *src == v => {
+                        if let Some(res) = op.result {
+                            if seen.insert(res) {
+                                worklist.push(res);
+                            }
+                        }
+                    }
+                    OpKind::Binary {
+                        op: bin_op, l, r, ..
+                    } => {
+                        let empty_ok = match bin_op {
+                            BinaryOp::Eq | BinaryOp::Ne => {
+                                (*l == v && is_const_zero(func, *r))
+                                    || (*r == v && is_const_zero(func, *l))
+                            }
+                            BinaryOp::Gt | BinaryOp::Le => *l == v && is_const_zero(func, *r),
+                            BinaryOp::Lt | BinaryOp::Ge => *r == v && is_const_zero(func, *l),
+                            _ => false,
+                        };
+                        if empty_ok {
+                            continue;
+                        }
+                        // Allow `len - 1` ONLY when every use of the subtraction result is a
+                        // `StrByteAt(src_str, sub_res)` call.
+                        if matches!(bin_op, BinaryOp::Sub | BinaryOp::SubUnchecked)
+                            && *l == v
+                            && const_u32_in_func(func, *r) == Some(1)
+                        {
+                            let Some(sub_res) = op.result else {
+                                return false;
+                            };
+                            let mut sub_ok = true;
+                            for b2 in func.blocks.iter() {
+                                b2.term.for_each_use(|u| {
+                                    if u == sub_res {
+                                        sub_ok = false;
+                                    }
+                                });
+                                for op2 in b2.all_ops() {
+                                    let mut uses_sub = false;
+                                    op2.kind.for_each_use(|u| {
+                                        if u == sub_res {
+                                            uses_sub = true;
+                                        }
+                                    });
+                                    if !uses_sub {
+                                        continue;
+                                    }
+                                    let valid = matches!(
+                                        &op2.kind,
+                                        OpKind::Drop {
+                                            glue: DropGlue::None,
+                                            ..
+                                        }
+                                    ) || matches!(
+                                        &op2.kind,
+                                        OpKind::Call {
+                                            args,
+                                            semantic: CallSemantic::Standard(
+                                                StandardOperation::StrByteAt,
+                                            ),
+                                            ..
+                                        } if args.len() == 2
+                                            && args[1] == sub_res
+                                            && canonical_str_val(func, args[0]) == canon_src
+                                    );
+                                    if !valid {
+                                        sub_ok = false;
+                                    }
+                                }
+                            }
+                            if sub_ok {
+                                continue;
+                            }
+                        }
+                        return false;
+                    }
+                    OpKind::Call {
+                        args,
+                        semantic:
+                            CallSemantic::Standard(
+                                StandardOperation::BstrFindChar | StandardOperation::BstrRfindChar,
+                            ),
+                        ..
+                    } if args.len() == 4
+                        && args[2] == v
+                        && canonical_str_val(func, args[0]) == canon_src
+                        && classify_host_bstr_find_char(func, interns, args, op.result)
+                            == Some(HostBstrFindCharKind::FullRangeExistsOnly) => {}
+                    _ => return false,
+                }
+            }
+            let mut term_uses_v = false;
+            block.term.for_each_use(|u| {
+                if u == v {
+                    term_uses_v = true;
+                }
+            });
+            if term_uses_v {
+                match &block.term {
+                    RTerm::Switch { scrut, cases, .. }
+                        if *scrut == v && cases.len() == 1 && cases[0].value == 0 => {}
+                    _ => return false,
+                }
+            }
+        }
+    }
+    true
+}
+
 /// True iff `cast_res` (`&str -> &[u8]`) has a single real same-block consumer chain
 /// (`Copy`/`Move`/`Cast(Subtype)` hops) terminating in `OpKind::Unary(UnaryOp::PtrMetadata)`
-/// whose resulting length is only ever observed for emptiness (`== 0`, `!= 0`, `> 0`, `<= 0`, or
-/// single-arm `Switch` on `0`). Under `HostUtf16`, `s.length === 0` is exact iff UTF-8 byte
-/// length is `0`, and lowering folds `PtrMetadata(Transmute(&str -> &[u8])) == 0` straight to
-/// `s.length === 0` without calling `h2b` or `utf8_byte_len`.
-fn is_single_use_str_is_empty_cast(func: &Func, cast_res: ValueId) -> bool {
+/// whose resulting length is only ever observed by `HostUtf16`-safe ops: emptiness checks
+/// (`== 0`, `!= 0`, `> 0`, `<= 0`, or single-arm `Switch` on `0`), `LastByte` `StrByteAt(s, len - 1)`,
+/// or `FullRangeExistsOnly` `BstrFindChar`/`BstrRfindChar(s, 0, len, ch)`.
+fn is_single_use_str_is_empty_cast(
+    func: &Func,
+    interns: &Interns,
+    cast_res: ValueId,
+    src_str: ValueId,
+) -> bool {
     let mut cur = cast_res;
     let mut cur_bb: Option<RBlockId> = None;
     for _ in 0..8 {
@@ -1597,7 +2061,7 @@ fn is_single_use_str_is_empty_cast(func: &Func, cast_res: ValueId) -> bool {
                 let Some(len_res) = uop.result else {
                     return false;
                 };
-                return len_used_only_for_empty_check(func, len_res);
+                return len_used_only_for_host_safe_ops(func, interns, len_res, src_str);
             }
             _ => return false,
         }
@@ -2681,18 +3145,20 @@ fn std_op_requires_bytes(
     args: &[ValueId],
     result: Option<ValueId>,
     func: &Func,
-    table: &TypeTable,
+    interns: &Interns,
 ) -> bool {
+    let table = &interns.types;
     use StandardOperation as S;
     match op {
-        S::StrByteAt
-        | S::StrSliceUnchecked
+        S::StrByteAt => classify_host_str_byte_at(func, interns, args).is_none(),
+        S::BstrFindChar | S::BstrRfindChar => {
+            classify_host_bstr_find_char(func, interns, args, result).is_none()
+        }
+        S::StrSliceUnchecked
         | S::StrIndex
         | S::StrGet
         | S::StrFind
         | S::StrRFind
-        | S::BstrFindChar
-        | S::BstrRfindChar
         | S::BstrFindStr
         | S::BstrRfindStr
         | S::NativeStrTruncate
@@ -2746,11 +3212,16 @@ fn is_host_native_intercepted_op(
     args: &[ValueId],
     result: Option<ValueId>,
     func: &Func,
-    types: &TypeTable,
+    interns: &Interns,
     native_vec_enabled: bool,
 ) -> bool {
+    let types = &interns.types;
     use StandardOperation as S;
     match op {
+        S::StrByteAt => classify_host_str_byte_at(func, interns, args).is_some(),
+        S::BstrFindChar | S::BstrRfindChar => {
+            classify_host_bstr_find_char(func, interns, args, result).is_some()
+        }
         S::NativeStrNew
         | S::NativeStrWithCapacity
         | S::NativeStrFromStr
@@ -2912,10 +3383,11 @@ fn cast_requires_bytes(types: &TypeTable, kind: CastKind, from: TypeId, to: Type
                 }
                 if let Some(TypeKind::Slice(elem)) = types.get(fp_peeled).map(|d| &d.kind) {
                     let elem_peeled = types.peeled(*elem);
-                    if elem_peeled == tp_peeled
-                        && !types.byte_element(elem_peeled)
+                    if !types.byte_element(elem_peeled)
                         && types.get(elem_peeled).is_some_and(|d| d.layout.is_sized())
-                        && is_owned_string(types, *elem) == is_owned_string(types, tp)
+                        && (fp_peeled == tp_peeled
+                            || (elem_peeled == tp_peeled
+                                && is_owned_string(types, *elem) == is_owned_string(types, tp)))
                     {
                         return false;
                     }
@@ -2954,7 +3426,9 @@ pub(crate) fn func_locally_requires_bytes(func: &Func, interns: &Interns) -> boo
     for block in &func.blocks {
         for op in block.all_ops() {
             match &op.kind {
-                OpKind::Cast { kind, from, to, .. } => {
+                OpKind::Cast {
+                    kind, v, from, to, ..
+                } => {
                     if op
                         .result
                         .is_some_and(|r| fused_str_joins.elided_sep_casts.contains_key(&r))
@@ -2966,7 +3440,7 @@ pub(crate) fn func_locally_requires_bytes(func: &Func, interns: &Interns) -> boo
                         && is_unpeeled_const_u8_slice_ref(types, *to)
                         && op
                             .result
-                            .is_some_and(|r| is_single_use_str_is_empty_cast(func, r))
+                            .is_some_and(|r| is_single_use_str_is_empty_cast(func, interns, r, *v))
                     {
                         continue;
                     }
@@ -3135,7 +3609,7 @@ pub(crate) fn func_locally_requires_bytes(func: &Func, interns: &Interns) -> boo
                     args,
                     semantic: CallSemantic::Standard(std_op),
                     ..
-                } if std_op_requires_bytes(*std_op, args, op.result, func, types) => {
+                } if std_op_requires_bytes(*std_op, args, op.result, func, interns) => {
                     if op
                         .result
                         .is_some_and(|r| fused_str_joins.from_vec_calls.contains_key(&r))
@@ -3559,38 +4033,24 @@ impl FuncScanCx<'_> {
                     scan.str_presence.mark_real();
                     return;
                 }
-                // Authenticated `core::slice::ascii::is_ascii{,::runtime,_simple}(&[u8]) -> bool`
-                // is always intercepted at lowering time (directly to `__rt._bstr_is_ascii(s)`
-                // when fed by `&str -> &[u8]`, or `__rt.bytes_is_ascii(slice)` otherwise), so it
-                // never enters the `Bytes`-only `core` implementation.
-                if matches!(semantic, CallSemantic::Ordinary)
-                    && !matches!(
-                        &op.kind,
-                        OpKind::Call { track_caller, .. } if track_caller.is_tracked()
-                    )
-                    && args.len() == 1
-                    && is_unpeeled_const_u8_slice_ref(self.types, self.func.values[args[0]].ty)
-                    && op.result.is_some_and(|r| {
-                        matches!(
-                            self.types
-                                .get(self.types.peeled(self.func.values[r].ty))
-                                .map(|d| &d.kind),
-                            Some(TypeKind::Bool)
-                        )
-                    })
-                    && self.item_index.get(cid).is_some_and(|entry| entry.is_core)
-                    && self.interns.str(*link_name).is_some_and(
-                        crate::lower::js::call::str_ops::is_core_slice_is_ascii_link_name,
-                    )
+                if self
+                    .try_scan_core_slice_is_ascii_call(op, *cid, *link_name, args, semantic, scan)
                 {
-                    if self.is_single_use_core_is_ascii_cast(args[0]) {
-                        scan.has_host_win = true;
-                        scan.str_presence.mark_real();
-                    }
+                    return;
+                }
+                if self.try_scan_host_trim_matches_call(
+                    op,
+                    *cid,
+                    *link_name,
+                    args,
+                    semantic,
+                    call_hotness,
+                    scan,
+                ) {
                     return;
                 }
                 if let CallSemantic::Standard(std_op) = semantic {
-                    if std_op_requires_bytes(*std_op, args, op.result, self.func, self.types) {
+                    if std_op_requires_bytes(*std_op, args, op.result, self.func, self.interns) {
                         scan.requires_bytes = true;
                         return;
                     }
@@ -3617,7 +4077,7 @@ impl FuncScanCx<'_> {
                         args,
                         op.result,
                         self.func,
-                        self.types,
+                        self.interns,
                         self.native_vec_enabled,
                     ) {
                         return;
@@ -3694,8 +4154,10 @@ impl FuncScanCx<'_> {
                     scan.str_fn_ptr_sigs.insert(sig_key);
                 }
             }
-            RCallee::Runtime { .. } => {
-                if self.call_carries_js_str(args, op.result) {
+            RCallee::Runtime { member, sysroot } => {
+                if self.is_safe_sysroot_str_runtime_call(*member, *sysroot, args, op.result) {
+                    scan.str_presence.mark_real();
+                } else if self.call_carries_js_str(args, op.result) {
                     scan.requires_bytes = true;
                 }
             }
@@ -3707,6 +4169,125 @@ impl FuncScanCx<'_> {
             }
             RCallee::Nop => {}
         }
+    }
+
+    /// Authenticated `core::slice::ascii::is_ascii{,::runtime,_simple}(&[u8]) -> bool` is always
+    /// intercepted at lowering time (directly to `__rt._bstr_is_ascii(s)` when fed by
+    /// `&str -> &[u8]`, or `__rt.bytes_is_ascii(slice)` otherwise), so it never enters the
+    /// `Bytes`-only `core` implementation.
+    fn try_scan_core_slice_is_ascii_call(
+        &self,
+        op: &Op,
+        cid: ItemId,
+        link_name: mires_object::jir::interns::StrId,
+        args: &[ValueId],
+        semantic: &CallSemantic,
+        scan: &mut FuncScan,
+    ) -> bool {
+        if !matches!(semantic, CallSemantic::Ordinary)
+            || matches!(
+                &op.kind,
+                OpKind::Call { track_caller, .. } if track_caller.is_tracked()
+            )
+            || args.len() != 1
+            || !is_unpeeled_const_u8_slice_ref(self.types, self.func.values[args[0]].ty)
+            || !op.result.is_some_and(|r| {
+                matches!(
+                    self.types
+                        .get(self.types.peeled(self.func.values[r].ty))
+                        .map(|d| &d.kind),
+                    Some(TypeKind::Bool)
+                )
+            })
+            || !self.item_index.get(&cid).is_some_and(|entry| entry.is_core)
+            || !self
+                .interns
+                .str(link_name)
+                .is_some_and(crate::lower::js::call::str_ops::is_core_slice_is_ascii_link_name)
+        {
+            return false;
+        }
+        if self.is_single_use_core_is_ascii_cast(args[0]) {
+            scan.has_host_win = true;
+            scan.str_presence.mark_real();
+        }
+        true
+    }
+
+    /// Recognizes authenticated `core::str::<impl str>::trim{,_start,_end}_matches` with a `char`
+    /// or callable zero-sized `FnDef`/`Closure` predicate, which lowers directly to a UTF-16
+    /// code-point scan loop under `HostUtf16` without `CharIndices`/`Chars`.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "internal helper mirroring scan_call_op parameters to keep scan_call_op concise"
+    )]
+    fn try_scan_host_trim_matches_call(
+        &self,
+        op: &Op,
+        cid: ItemId,
+        link_name: mires_object::jir::interns::StrId,
+        args: &[ValueId],
+        semantic: &CallSemantic,
+        call_hotness: CallHotness,
+        scan: &mut FuncScan,
+    ) -> bool {
+        if !matches!(semantic, CallSemantic::Ordinary)
+            || matches!(
+                &op.kind,
+                OpKind::Call { track_caller, .. } if track_caller.is_tracked()
+            )
+            || args.len() != 2
+            || !is_unpeeled_const_str_ref(self.types, self.func.values[args[0]].ty)
+            || !op
+                .result
+                .is_some_and(|r| is_unpeeled_const_str_ref(self.types, self.func.values[r].ty))
+            || !self.item_index.get(&cid).is_some_and(|entry| entry.is_core)
+            || self
+                .interns
+                .str(link_name)
+                .and_then(crate::lower::js::call::str_ops::is_core_str_trim_matches_link_name)
+                .is_none()
+        {
+            return false;
+        }
+        let Some(pred) = crate::lower::js::call::str_ops::classify_trim_matches_pred(
+            self.types,
+            self.func.values[args[1]].ty,
+            self.item_index,
+        ) else {
+            return false;
+        };
+        scan.has_host_win = true;
+        scan.str_presence.mark_real();
+        if let crate::lower::js::call::str_ops::TrimMatchesPred::ZstFn { name, .. } = pred {
+            scan.direct_calls.push((JsName::new(name), call_hotness));
+        }
+        true
+    }
+
+    /// Authenticated sysroot string-message runtime helpers (`js_abort`, `js_panic_error`,
+    /// `js_eprint_str`) expect host UTF-16 JS strings directly (`emit_runtime_call` passes bare
+    /// `&str` through without UTF-8 decoding in `HostUtf16` mode), so cold panic/assert calls do
+    /// not force `Bytes`.
+    fn is_safe_sysroot_str_runtime_call(
+        &self,
+        member: mires_object::jir::interns::StrId,
+        sysroot: bool,
+        args: &[ValueId],
+        result: Option<ValueId>,
+    ) -> bool {
+        sysroot
+            && self.interns.str(member).is_some_and(|m| {
+                m == crate::rt_helper::ShimHelper::JsAbort.js_name()
+                    || m == crate::rt_helper::ShimHelper::JsPanicError.js_name()
+                    || m == crate::rt_helper::ShimHelper::JsEprintStr.js_name()
+            })
+            && args.len() == 1
+            && value::is_const_str_ptr(self.types, self.func.values[args[0]].ty)
+            && !self
+                .types
+                .crosses_transparent_union(self.func.values[args[0]].ty)
+            && result.is_none_or(|r| !ty_carries_js_str(self.types, self.func.values[r].ty))
     }
 
     fn scan_cast_op(
@@ -3926,9 +4507,9 @@ impl FuncScanCx<'_> {
                         .is_some_and(|r| self.is_single_use_core_is_ascii_cast(r));
                 let is_str_empty_cast = is_str_to_u8_slice_cast
                     && !is_core_ascii_cast
-                    && op
-                        .result
-                        .is_some_and(|r| is_single_use_str_is_empty_cast(self.func, r));
+                    && op.result.is_some_and(|r| {
+                        is_single_use_str_is_empty_cast(self.func, self.interns, r, *v)
+                    });
                 if is_str_empty_cast {
                     scan.str_presence.mark_real();
                 } else if !is_elided_join_sep && !is_core_ascii_cast {
@@ -5672,7 +6253,7 @@ mod tests {
             &[ps],
             None,
             &pop_fn,
-            &interns.types,
+            &interns,
             true,
         ));
 
@@ -5728,7 +6309,7 @@ mod tests {
                     &[s, c],
                     Some(res),
                     &f,
-                    &interns.types,
+                    &interns,
                     true,
                 ),
                 !expect_bytes
@@ -5796,7 +6377,7 @@ mod tests {
                     &[s, c0, c1, rep],
                     None,
                     &f,
-                    &interns.types,
+                    &interns,
                     true,
                 ),
                 !expect_bytes
@@ -5994,7 +6575,7 @@ mod tests {
         let idx = hb.op(
             FuncBuilder::ENTRY,
             OpKind::Const(ConstTree::Scalar {
-                bits: 0,
+                bits: 1,
                 width: IntWidth::W32,
             }),
             t_u32,
@@ -6512,7 +7093,7 @@ mod tests {
         let idx = sb.op(
             FuncBuilder::ENTRY,
             OpKind::Const(ConstTree::Scalar {
-                bits: 0,
+                bits: 1,
                 width: IntWidth::W32,
             }),
             t_u32,
@@ -7376,10 +7957,10 @@ mod tests {
         let debug_fmt_func = {
             let mut b = FuncBuilder::new(debug_fmt_id, debug_fmt_sig.clone());
             let s = b.param(t_ref_str, OriginId(0));
-            let zero = b.op(
+            let idx = b.op(
                 FuncBuilder::ENTRY,
                 OpKind::Const(ConstTree::Scalar {
-                    bits: 0,
+                    bits: 1,
                     width: IntWidth::W32,
                 }),
                 t_u32,
@@ -7392,7 +7973,7 @@ mod tests {
                         item: mk_id(599),
                         link_name: sym_byte_at,
                     },
-                    args: vec![s, zero],
+                    args: vec![s, idx],
                     track_caller: CallerLocation::None,
                     semantic: CallSemantic::Standard(StandardOperation::StrByteAt),
                 },
@@ -11799,5 +12380,1429 @@ mod tests {
             run_single("chars_wrapper_sig", &f_wrap),
             HostStrRegion::Disabled
         ));
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "tests Wave 7A HostUtf16 unlock gates 1a (non-byte slice casts), 1b (sysroot panic/abort Runtime), 1c (StrByteAt/BstrFindChar/trim_matches), and fused join synergy"
+    )]
+    fn wave7a_slice_casts_sysroot_runtime_str_ops_and_trim_matches_host_utf16() {
+        use std::num::NonZeroU64;
+
+        use mires_object::jir::semantic::BinaryOp;
+        use mires_object::jir::types::{
+            AdtKind, FieldDescriptor, FieldIdx, FieldKey, HeapAllocator, NominalAbi,
+            PinnedBoundary, PointerForm, SigAbi, SigDescriptor, StructCandidate, StructMeta,
+            TransparentField,
+        };
+
+        let mut interns = Interns::default();
+        let sized = |s: u64, a: u64| LayoutFacts::sized(s, NonZeroU64::new(a).unwrap());
+        let unsized_l = |a: u64| LayoutFacts::unsized_layout(0, NonZeroU64::new(a).unwrap());
+
+        let t_bool = TypeId(1);
+        let t_u8 = TypeId(2);
+        let t_u32 = TypeId(3);
+        let t_char = TypeId(4);
+        let t_str = TypeId(5);
+        let t_ref_str = TypeId(6);
+        let t_const_str = TypeId(7);
+        let t_mut_str = TypeId(8);
+        let t_string = TypeId(9);
+        let t_slice_string = TypeId(10);
+        let t_const_slice_string = TypeId(11);
+        let t_nonnull_slice_string = TypeId(12);
+        let t_ref_slice_string = TypeId(13);
+        let t_slice_ref_str = TypeId(14);
+        let t_mut_slice_ref_str = TypeId(15);
+        let t_ref_slice_ref_str = TypeId(16);
+        let t_slice_u8 = TypeId(17);
+        let t_const_slice_u8 = TypeId(18);
+        let t_nonnull_slice_u8 = TypeId(19);
+        let t_ref_slice_u8 = TypeId(20);
+        let t_slice_u32 = TypeId(21);
+        let t_const_slice_u32 = TypeId(22);
+        let t_union_wrap_slice_string = TypeId(23);
+        let t_fndef_pred = TypeId(24);
+        let t_clos_zst_pred = TypeId(25);
+        let t_clos_cap_pred = TypeId(26);
+        let t_fndef_missing = TypeId(27);
+        let t_ref_mut_clos_zst = TypeId(28);
+        let t_unit = TypeId(29);
+        let t_vec_u8 = TypeId(30);
+
+        let s_string = interns.intern_str("String");
+        let s_nonnull = interns.intern_str("NonNull");
+        let s_vec = interns.intern_str("Vec");
+        let s_f0 = interns.intern_str("0");
+        let s_js_abort = interns.intern_str("js_abort");
+        let s_js_panic_error = interns.intern_str("js_panic_error");
+        let s_js_eprint_str = interns.intern_str("js_eprint_str");
+        let s_rt_unknown = interns.intern_str("custom_rt_str");
+        let s_byte_at = interns.intern_str("core$str$bstr_byte_at");
+        let s_find_char = interns.intern_str("core$str$bstr_find_char");
+        let s_rfind_char = interns.intern_str("core$str$bstr_rfind_char");
+        let s_trim_both = interns.intern_str("core$str$impl_0_trim_matches$h0123456789abcdef");
+        let s_trim_start =
+            interns.intern_str("core$str$impl_0_trim_start_matches$h0123456789abcdef");
+        let s_trim_end = interns.intern_str("core$str$impl_0_trim_end_matches$h0123456789abcdef");
+        let s_join_generic = interns.intern_str("alloc$str$join_generic_copy$h0123456789abcdef");
+        let s_from_vec = interns.intern_str("alloc$string$from_utf8_unchecked");
+        let s_str_len = interns.intern_str("core$str$len");
+
+        interns.types.insert(TypeDescriptor {
+            id: t_bool,
+            name: None,
+            kind: TypeKind::Bool,
+            layout: sized(1, 1),
+            js: JsFacts::plain(t_bool),
+        });
+        interns.types.insert(TypeDescriptor {
+            id: t_u8,
+            name: None,
+            kind: TypeKind::Integer {
+                signed: false,
+                width: IntWidth::W8,
+            },
+            layout: sized(1, 1),
+            js: JsFacts {
+                byte_element: true,
+                ..JsFacts::plain(t_u8)
+            },
+        });
+        interns.types.insert(TypeDescriptor {
+            id: t_u32,
+            name: None,
+            kind: TypeKind::Integer {
+                signed: false,
+                width: IntWidth::W32,
+            },
+            layout: sized(4, 4),
+            js: JsFacts::plain(t_u32),
+        });
+        interns.types.insert(TypeDescriptor {
+            id: t_char,
+            name: None,
+            kind: TypeKind::Char,
+            layout: sized(4, 4),
+            js: JsFacts::plain(t_char),
+        });
+        interns.types.insert(TypeDescriptor {
+            id: t_unit,
+            name: None,
+            kind: TypeKind::Tuple(Vec::new()),
+            layout: sized(0, 1),
+            js: JsFacts::plain(t_unit),
+        });
+        interns.types.insert(TypeDescriptor {
+            id: t_str,
+            name: None,
+            kind: TypeKind::Str,
+            layout: unsized_l(1),
+            js: JsFacts::plain(t_str),
+        });
+        interns.types.insert(TypeDescriptor {
+            id: t_ref_str,
+            name: None,
+            kind: TypeKind::Reference {
+                mutable: false,
+                pointee: t_str,
+            },
+            layout: sized(8, 4),
+            js: JsFacts {
+                shape: JsShape::Pointer(PointerForm::Str),
+                ..JsFacts::plain(t_ref_str)
+            },
+        });
+        interns.types.insert(TypeDescriptor {
+            id: t_const_str,
+            name: None,
+            kind: TypeKind::RawPointer {
+                mutable: false,
+                pointee: t_str,
+            },
+            layout: sized(8, 4),
+            js: JsFacts {
+                shape: JsShape::Pointer(PointerForm::FatSlice),
+                ..JsFacts::plain(t_const_str)
+            },
+        });
+        interns.types.insert(TypeDescriptor {
+            id: t_mut_str,
+            name: None,
+            kind: TypeKind::RawPointer {
+                mutable: true,
+                pointee: t_str,
+            },
+            layout: sized(8, 4),
+            js: JsFacts {
+                shape: JsShape::Pointer(PointerForm::FatSlice),
+                ..JsFacts::plain(t_mut_str)
+            },
+        });
+        interns.types.insert(TypeDescriptor {
+            id: t_string,
+            name: Some(s_string),
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 100,
+                },
+                args: Vec::new(),
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: s_string,
+                    fields: IndexVec::new(),
+                    meta: StructMeta {
+                        candidate: StructCandidate::String,
+                        ..StructMeta::default()
+                    },
+                },
+            },
+            layout: sized(12, 4),
+            js: JsFacts {
+                is_indirect: true,
+                ..JsFacts::plain(t_string)
+            },
+        });
+        interns.types.insert(TypeDescriptor {
+            id: t_vec_u8,
+            name: Some(s_vec),
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 101,
+                },
+                args: vec![t_u8],
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: s_vec,
+                    fields: IndexVec::new(),
+                    meta: StructMeta {
+                        candidate: StructCandidate::Vec(HeapAllocator::Global),
+                        ..StructMeta::default()
+                    },
+                },
+            },
+            layout: sized(12, 4),
+            js: JsFacts {
+                is_indirect: true,
+                ..JsFacts::plain(t_vec_u8)
+            },
+        });
+        interns.types.insert(TypeDescriptor {
+            id: t_slice_string,
+            name: None,
+            kind: TypeKind::Slice(t_string),
+            layout: unsized_l(4),
+            js: JsFacts::plain(t_slice_string),
+        });
+        interns.types.insert(TypeDescriptor {
+            id: t_const_slice_string,
+            name: None,
+            kind: TypeKind::RawPointer {
+                mutable: false,
+                pointee: t_slice_string,
+            },
+            layout: sized(8, 4),
+            js: JsFacts {
+                shape: JsShape::Pointer(PointerForm::FatSlice),
+                ..JsFacts::plain(t_const_slice_string)
+            },
+        });
+        interns.types.insert(TypeDescriptor {
+            id: t_nonnull_slice_string,
+            name: Some(s_nonnull),
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 102,
+                },
+                args: vec![t_slice_string],
+                abi: NominalAbi::Transparent,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: s_nonnull,
+                    fields: IndexVec::from(vec![FieldDescriptor {
+                        key: FieldKey::Name(s_f0),
+                        ty: t_const_slice_string,
+                        offset: 0,
+                    }]),
+                    meta: StructMeta::default(),
+                },
+            },
+            layout: sized(8, 4),
+            js: JsFacts {
+                peeled: t_const_slice_string,
+                transparent: Some(TransparentField {
+                    field: FieldIdx(0),
+                    ty: t_const_slice_string,
+                }),
+                shape: JsShape::Pointer(PointerForm::FatSlice),
+                ..JsFacts::plain(t_nonnull_slice_string)
+            },
+        });
+        interns.types.insert(TypeDescriptor {
+            id: t_ref_slice_string,
+            name: None,
+            kind: TypeKind::Reference {
+                mutable: false,
+                pointee: t_slice_string,
+            },
+            layout: sized(8, 4),
+            js: JsFacts {
+                shape: JsShape::Pointer(PointerForm::FatSlice),
+                ..JsFacts::plain(t_ref_slice_string)
+            },
+        });
+        interns.types.insert(TypeDescriptor {
+            id: t_slice_ref_str,
+            name: None,
+            kind: TypeKind::Slice(t_ref_str),
+            layout: unsized_l(4),
+            js: JsFacts::plain(t_slice_ref_str),
+        });
+        interns.types.insert(TypeDescriptor {
+            id: t_mut_slice_ref_str,
+            name: None,
+            kind: TypeKind::RawPointer {
+                mutable: true,
+                pointee: t_slice_ref_str,
+            },
+            layout: sized(8, 4),
+            js: JsFacts {
+                shape: JsShape::Pointer(PointerForm::FatSlice),
+                ..JsFacts::plain(t_mut_slice_ref_str)
+            },
+        });
+        interns.types.insert(TypeDescriptor {
+            id: t_ref_slice_ref_str,
+            name: None,
+            kind: TypeKind::Reference {
+                mutable: false,
+                pointee: t_slice_ref_str,
+            },
+            layout: sized(8, 4),
+            js: JsFacts {
+                shape: JsShape::Pointer(PointerForm::FatSlice),
+                ..JsFacts::plain(t_ref_slice_ref_str)
+            },
+        });
+        interns.types.insert(TypeDescriptor {
+            id: t_slice_u8,
+            name: None,
+            kind: TypeKind::Slice(t_u8),
+            layout: unsized_l(1),
+            js: JsFacts::plain(t_slice_u8),
+        });
+        interns.types.insert(TypeDescriptor {
+            id: t_const_slice_u8,
+            name: None,
+            kind: TypeKind::RawPointer {
+                mutable: false,
+                pointee: t_slice_u8,
+            },
+            layout: sized(8, 4),
+            js: JsFacts {
+                shape: JsShape::Pointer(PointerForm::FatSlice),
+                ..JsFacts::plain(t_const_slice_u8)
+            },
+        });
+        interns.types.insert(TypeDescriptor {
+            id: t_nonnull_slice_u8,
+            name: Some(s_nonnull),
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 103,
+                },
+                args: vec![t_slice_u8],
+                abi: NominalAbi::Transparent,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: s_nonnull,
+                    fields: IndexVec::from(vec![FieldDescriptor {
+                        key: FieldKey::Name(s_f0),
+                        ty: t_const_slice_u8,
+                        offset: 0,
+                    }]),
+                    meta: StructMeta::default(),
+                },
+            },
+            layout: sized(8, 4),
+            js: JsFacts {
+                peeled: t_const_slice_u8,
+                transparent: Some(TransparentField {
+                    field: FieldIdx(0),
+                    ty: t_const_slice_u8,
+                }),
+                shape: JsShape::Pointer(PointerForm::FatSlice),
+                ..JsFacts::plain(t_nonnull_slice_u8)
+            },
+        });
+        interns.types.insert(TypeDescriptor {
+            id: t_ref_slice_u8,
+            name: None,
+            kind: TypeKind::Reference {
+                mutable: false,
+                pointee: t_slice_u8,
+            },
+            layout: sized(8, 4),
+            js: JsFacts {
+                shape: JsShape::Pointer(PointerForm::FatSlice),
+                ..JsFacts::plain(t_ref_slice_u8)
+            },
+        });
+        interns.types.insert(TypeDescriptor {
+            id: t_slice_u32,
+            name: None,
+            kind: TypeKind::Slice(t_u32),
+            layout: unsized_l(4),
+            js: JsFacts::plain(t_slice_u32),
+        });
+        interns.types.insert(TypeDescriptor {
+            id: t_const_slice_u32,
+            name: None,
+            kind: TypeKind::RawPointer {
+                mutable: false,
+                pointee: t_slice_u32,
+            },
+            layout: sized(8, 4),
+            js: JsFacts {
+                shape: JsShape::Pointer(PointerForm::FatSlice),
+                ..JsFacts::plain(t_const_slice_u32)
+            },
+        });
+        interns.types.insert(TypeDescriptor {
+            id: t_union_wrap_slice_string,
+            name: Some(s_nonnull),
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 2,
+                    local_hash: 104,
+                },
+                args: vec![t_slice_string],
+                abi: NominalAbi::Transparent,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: s_nonnull,
+                    fields: IndexVec::from(vec![FieldDescriptor {
+                        key: FieldKey::Name(s_f0),
+                        ty: t_const_slice_string,
+                        offset: 0,
+                    }]),
+                    meta: StructMeta::default(),
+                },
+            },
+            layout: sized(8, 4),
+            js: JsFacts {
+                peeled: t_const_slice_string,
+                transparent: Some(TransparentField {
+                    field: FieldIdx(0),
+                    ty: t_const_slice_string,
+                }),
+                crosses_transparent_union: true,
+                shape: JsShape::Pointer(PointerForm::FatSlice),
+                ..JsFacts::plain(t_union_wrap_slice_string)
+            },
+        });
+
+        let pred_fn_def = DefinitionId {
+            crate_id: 2,
+            local_hash: 301,
+        };
+        let pred_clos_def = DefinitionId {
+            crate_id: 2,
+            local_hash: 302,
+        };
+        let pred_cap_def = DefinitionId {
+            crate_id: 2,
+            local_hash: 303,
+        };
+        let pred_missing_def = DefinitionId {
+            crate_id: 2,
+            local_hash: 304,
+        };
+        let pred_sig = interns.intern_sig(SigDescriptor {
+            inputs: vec![t_char],
+            output: t_bool,
+            abi: SigAbi::Rust,
+            track_caller: false,
+            unwind: false,
+        });
+        interns.types.insert(TypeDescriptor {
+            id: t_fndef_pred,
+            name: None,
+            kind: TypeKind::FnDef {
+                def: pred_fn_def,
+                sig: pred_sig,
+                instance: None,
+            },
+            layout: sized(0, 1),
+            js: JsFacts::plain(t_fndef_pred),
+        });
+        interns.types.insert(TypeDescriptor {
+            id: t_fndef_missing,
+            name: None,
+            kind: TypeKind::FnDef {
+                def: pred_missing_def,
+                sig: pred_sig,
+                instance: None,
+            },
+            layout: sized(0, 1),
+            js: JsFacts::plain(t_fndef_missing),
+        });
+        interns.types.insert(TypeDescriptor {
+            id: t_clos_zst_pred,
+            name: None,
+            kind: TypeKind::Closure {
+                def: pred_clos_def,
+                upvars: Vec::new(),
+                fn_pointer_shim: None,
+            },
+            layout: sized(0, 1),
+            js: JsFacts::plain(t_clos_zst_pred),
+        });
+        interns.types.insert(TypeDescriptor {
+            id: t_ref_mut_clos_zst,
+            name: None,
+            kind: TypeKind::Reference {
+                mutable: true,
+                pointee: t_clos_zst_pred,
+            },
+            layout: sized(4, 4),
+            js: JsFacts::plain(t_ref_mut_clos_zst),
+        });
+        interns.types.insert(TypeDescriptor {
+            id: t_clos_cap_pred,
+            name: None,
+            kind: TypeKind::Closure {
+                def: pred_cap_def,
+                upvars: vec![t_u32],
+                fn_pointer_shim: None,
+            },
+            layout: sized(4, 4),
+            js: JsFacts::plain(t_clos_cap_pred),
+        });
+
+        // === 1a: cast_requires_bytes on non-byte slice fat-pointer identity casts ===
+        assert!(
+            !cast_requires_bytes(
+                &interns.types,
+                CastKind::Transmute,
+                t_const_slice_string,
+                t_nonnull_slice_string,
+            ),
+            "1a: *const [String] -> NonNull<[String]> (core::slice::Iter) must stay HostUtf16"
+        );
+        assert!(
+            !cast_requires_bytes(
+                &interns.types,
+                CastKind::Transmute,
+                t_nonnull_slice_string,
+                t_const_slice_string,
+            ),
+            "1a: NonNull<[String]> -> *const [String] must stay HostUtf16"
+        );
+        assert!(
+            !cast_requires_bytes(
+                &interns.types,
+                CastKind::PtrToPtr,
+                t_ref_slice_string,
+                t_const_slice_string,
+            ),
+            "1a: &[String] -> *const [String] must stay HostUtf16"
+        );
+        assert!(
+            !cast_requires_bytes(
+                &interns.types,
+                CastKind::Transmute,
+                t_mut_slice_ref_str,
+                t_ref_slice_ref_str,
+            ),
+            "1a: *mut [&str] -> &[&str] must stay HostUtf16"
+        );
+        // 1a Fail-closed negatives:
+        assert!(
+            cast_requires_bytes(
+                &interns.types,
+                CastKind::Transmute,
+                t_ref_str,
+                t_ref_slice_u8
+            ),
+            "1a neg: &str -> &[u8] MUST require Bytes"
+        );
+        assert!(
+            cast_requires_bytes(
+                &interns.types,
+                CastKind::Transmute,
+                t_const_slice_string,
+                t_nonnull_slice_u8,
+            ),
+            "1a neg: *const [String] -> NonNull<[u8]> (byte slice reinterp) MUST require Bytes"
+        );
+        assert!(
+            cast_requires_bytes(
+                &interns.types,
+                CastKind::PtrToPtr,
+                t_const_slice_string,
+                t_const_slice_u8,
+            ),
+            "1a neg: *const [String] -> *const [u8] MUST require Bytes"
+        );
+        assert!(
+            cast_requires_bytes(&interns.types, CastKind::PtrToPtr, t_const_str, t_mut_str),
+            "1a neg: *const str -> *mut str MUST require Bytes"
+        );
+        assert!(
+            cast_requires_bytes(
+                &interns.types,
+                CastKind::Transmute,
+                t_const_slice_string,
+                t_const_slice_u32,
+            ),
+            "1a neg: cross-element slice cast *const [String] -> *const [u32] MUST require Bytes"
+        );
+        assert!(
+            cast_requires_bytes(
+                &interns.types,
+                CastKind::Transmute,
+                t_const_slice_string,
+                t_union_wrap_slice_string,
+            ),
+            "1a neg: transparent union crossing MUST require Bytes"
+        );
+
+        let shared = Arc::new(interns);
+        let core_trim_id = ItemId {
+            definition: DefinitionId {
+                crate_id: 1,
+                local_hash: 400,
+            },
+            instantiation: 0,
+        };
+        let spoof_trim_id = ItemId {
+            definition: DefinitionId {
+                crate_id: 2,
+                local_hash: 401,
+            },
+            instantiation: 0,
+        };
+        let mut item_index = ItemIndex::new();
+        item_index.insert(
+            core_trim_id,
+            crate::lower::js::host::ItemEntry {
+                name: "core$str$impl_0_trim_matches$h0123456789abcdef".to_owned(),
+                params: Some(2),
+                result: Some(t_ref_str),
+                arguments: vec![t_ref_str, t_char],
+                caller_location: false,
+                caller_location_def: None,
+                is_core: true,
+                is_zst_closure_receiver: false,
+                standard: None,
+            },
+        );
+        item_index.insert(
+            spoof_trim_id,
+            crate::lower::js::host::ItemEntry {
+                name: "core$str$impl_0_trim_matches$h0123456789abcdef".to_owned(),
+                params: Some(2),
+                result: Some(t_ref_str),
+                arguments: vec![t_ref_str, t_char],
+                caller_location: false,
+                caller_location_def: None,
+                is_core: false,
+                is_zst_closure_receiver: false,
+                standard: None,
+            },
+        );
+        item_index.insert(
+            ItemId {
+                definition: pred_fn_def,
+                instantiation: t_fndef_pred.0,
+            },
+            crate::lower::js::host::ItemEntry {
+                name: "user$is_space_fn".to_owned(),
+                params: Some(1),
+                result: Some(t_bool),
+                arguments: vec![t_char],
+                caller_location: false,
+                caller_location_def: None,
+                is_core: false,
+                is_zst_closure_receiver: false,
+                standard: None,
+            },
+        );
+        item_index.insert(
+            ItemId {
+                definition: pred_clos_def,
+                instantiation: t_clos_zst_pred.0,
+            },
+            crate::lower::js::host::ItemEntry {
+                name: "user$is_space_clos".to_owned(),
+                params: Some(2),
+                result: Some(t_bool),
+                arguments: vec![t_ref_mut_clos_zst, t_char],
+                caller_location: false,
+                caller_location_def: None,
+                is_core: false,
+                is_zst_closure_receiver: true,
+                standard: None,
+            },
+        );
+
+        let item_id = ItemId {
+            definition: DefinitionId {
+                crate_id: 2,
+                local_hash: 500,
+            },
+            instantiation: 0,
+        };
+        let run_export = |name: &str, f: &Func| -> HostStrRegion {
+            let mut table = BTreeMap::new();
+            let mut funcs = BTreeMap::new();
+            let jn = JsName::from(name);
+            let item = mk_test_str_link_item(name, item_id, f.sig.clone(), &shared, true);
+            table.insert(jn.clone(), item);
+            funcs.insert(jn, Ok(f));
+            compute_host_str_region(HostStrRegionInput {
+                table: &table,
+                funcs: &funcs,
+                repr_bodies: &BTreeMap::new(),
+                item_index: &item_index,
+                drop_glue: &DropGlueIndex::new(),
+                native_string_enabled: true,
+                native_vec_enabled: true,
+                string_capacity_observed: false,
+            })
+        };
+        let is_in_host = |name: &str, region: HostStrRegion| -> bool {
+            match region {
+                HostStrRegion::WholeProgram => true,
+                HostStrRegion::Partitioned(a) => a.host_items.contains(name),
+                HostStrRegion::Disabled => false,
+            }
+        };
+
+        // === 1b: RCallee::Runtime sysroot panic/abort/eprint exemption & fail-closed negatives ===
+        let mk_rt_fn = |member: mires_object::jir::interns::StrId,
+                        sysroot: bool,
+                        arg_ty: TypeId,
+                        ret_ty: TypeId| {
+            let mut b = FuncBuilder::new(
+                item_id,
+                Signature {
+                    abi: AbiSignature {
+                        parameters: 1,
+                        ..AbiSignature::default()
+                    },
+                    arguments: vec![arg_ty],
+                    result: ret_ty,
+                },
+            );
+            let e = FuncBuilder::ENTRY;
+            let p = b.param(arg_ty, OriginId(0));
+            let res = b.op(
+                e,
+                OpKind::Call {
+                    callee: RCallee::Runtime { member, sysroot },
+                    args: vec![p],
+                    semantic: CallSemantic::Ordinary,
+                    track_caller: CallerLocation::None,
+                },
+                ret_ty,
+                OriginId(0),
+            );
+            b.terminate(e, RTerm::Return(Some(res)));
+            b.finish()
+        };
+        for (label, sym) in [
+            ("rt_abort", s_js_abort),
+            ("rt_panic", s_js_panic_error),
+            ("rt_eprint", s_js_eprint_str),
+        ] {
+            let f = mk_rt_fn(sym, true, t_ref_str, t_unit);
+            assert!(
+                is_in_host(label, run_export(label, &f)),
+                "1b: sysroot {label}(&str) must stay HostUtf16"
+            );
+        }
+        assert!(
+            matches!(
+                run_export(
+                    "rt_non_sysroot",
+                    &mk_rt_fn(s_js_abort, false, t_ref_str, t_unit)
+                ),
+                HostStrRegion::Disabled
+            ),
+            "1b neg: sysroot:false js_abort MUST fail closed to Bytes"
+        );
+        assert!(
+            matches!(
+                run_export(
+                    "rt_unknown",
+                    &mk_rt_fn(s_rt_unknown, true, t_ref_str, t_unit)
+                ),
+                HostStrRegion::Disabled
+            ),
+            "1b neg: unknown sysroot runtime helper MUST fail closed to Bytes"
+        );
+        assert!(
+            matches!(
+                run_export(
+                    "rt_owned_string",
+                    &mk_rt_fn(s_js_abort, true, t_string, t_unit)
+                ),
+                HostStrRegion::Disabled
+            ),
+            "1b neg: owned String arg to js_abort MUST fail closed to Bytes"
+        );
+        assert!(
+            matches!(
+                run_export(
+                    "rt_str_ret",
+                    &mk_rt_fn(s_js_abort, true, t_ref_str, t_ref_str)
+                ),
+                HostStrRegion::Disabled
+            ),
+            "1b neg: string-returning runtime helper MUST fail closed to Bytes"
+        );
+
+        // === 1c: StrByteAt (ConstAscii / FirstByte / LastByte vs arbitrary runtime index) ===
+        {
+            // FirstByte: StrByteAt(s, 0)
+            let mut b = FuncBuilder::new(
+                item_id,
+                Signature {
+                    abi: AbiSignature {
+                        parameters: 1,
+                        ..AbiSignature::default()
+                    },
+                    arguments: vec![t_ref_str],
+                    result: t_u8,
+                },
+            );
+            let e = FuncBuilder::ENTRY;
+            let s = b.param(t_ref_str, OriginId(0));
+            let c0 = b.op(
+                e,
+                OpKind::Const(ConstTree::Scalar {
+                    bits: 0,
+                    width: IntWidth::W32,
+                }),
+                t_u32,
+                OriginId(0),
+            );
+            let byte = b.op(
+                e,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: item_id,
+                        link_name: s_byte_at,
+                    },
+                    args: vec![s, c0],
+                    semantic: CallSemantic::Standard(StandardOperation::StrByteAt),
+                    track_caller: CallerLocation::None,
+                },
+                t_u8,
+                OriginId(0),
+            );
+            b.terminate(e, RTerm::Return(Some(byte)));
+            let f_first = b.finish();
+            assert!(!func_locally_requires_bytes(&f_first, &shared));
+            assert!(is_in_host(
+                "byte_at_first",
+                run_export("byte_at_first", &f_first)
+            ));
+
+            // LastByte: StrByteAt(s, StrLen(s) - 1)
+            let mut b2 = FuncBuilder::new(
+                item_id,
+                Signature {
+                    abi: AbiSignature {
+                        parameters: 1,
+                        ..AbiSignature::default()
+                    },
+                    arguments: vec![t_ref_str],
+                    result: t_u8,
+                },
+            );
+            let e2 = FuncBuilder::ENTRY;
+            let s2 = b2.param(t_ref_str, OriginId(0));
+            let slen = b2.op(
+                e2,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: item_id,
+                        link_name: s_str_len,
+                    },
+                    args: vec![s2],
+                    semantic: CallSemantic::Standard(StandardOperation::StrLen),
+                    track_caller: CallerLocation::None,
+                },
+                t_u32,
+                OriginId(0),
+            );
+            let one = b2.op(
+                e2,
+                OpKind::Const(ConstTree::Scalar {
+                    bits: 1,
+                    width: IntWidth::W32,
+                }),
+                t_u32,
+                OriginId(0),
+            );
+            let last_idx = b2.op(
+                e2,
+                OpKind::Binary {
+                    op: BinaryOp::Sub,
+                    l: slen,
+                    r: one,
+                    ty: t_u32,
+                },
+                t_u32,
+                OriginId(0),
+            );
+            let last_b = b2.op(
+                e2,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: item_id,
+                        link_name: s_byte_at,
+                    },
+                    args: vec![s2, last_idx],
+                    semantic: CallSemantic::Standard(StandardOperation::StrByteAt),
+                    track_caller: CallerLocation::None,
+                },
+                t_u8,
+                OriginId(0),
+            );
+            b2.terminate(e2, RTerm::Return(Some(last_b)));
+            let f_last = b2.finish();
+            assert!(!func_locally_requires_bytes(&f_last, &shared));
+            assert!(is_in_host(
+                "byte_at_last",
+                run_export("byte_at_last", &f_last)
+            ));
+
+            // Fail-closed negative: StrByteAt(s, runtime_idx)
+            let mut b3 = FuncBuilder::new(
+                item_id,
+                Signature {
+                    abi: AbiSignature {
+                        parameters: 2,
+                        ..AbiSignature::default()
+                    },
+                    arguments: vec![t_ref_str, t_u32],
+                    result: t_u8,
+                },
+            );
+            let e3 = FuncBuilder::ENTRY;
+            let s3 = b3.param(t_ref_str, OriginId(0));
+            let i3 = b3.param(t_u32, OriginId(0));
+            let dyn_b = b3.op(
+                e3,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: item_id,
+                        link_name: s_byte_at,
+                    },
+                    args: vec![s3, i3],
+                    semantic: CallSemantic::Standard(StandardOperation::StrByteAt),
+                    track_caller: CallerLocation::None,
+                },
+                t_u8,
+                OriginId(0),
+            );
+            b3.terminate(e3, RTerm::Return(Some(dyn_b)));
+            let f_dyn = b3.finish();
+            assert!(func_locally_requires_bytes(&f_dyn, &shared));
+            assert!(matches!(
+                run_export("byte_at_dyn", &f_dyn),
+                HostStrRegion::Disabled
+            ));
+        }
+
+        // === 1c: BstrFindChar / BstrRfindChar (ConstAsciiHaystack & FullRangeExistsOnly vs offset) ===
+        {
+            let ascii_sym = shared.str(s_f0).map(|_| s_f0).unwrap();
+            let _ = ascii_sym;
+            let mut b_const = FuncBuilder::new(
+                item_id,
+                Signature {
+                    abi: AbiSignature {
+                        parameters: 1,
+                        ..AbiSignature::default()
+                    },
+                    arguments: vec![t_char],
+                    result: t_u32,
+                },
+            );
+            let ec = FuncBuilder::ENTRY;
+            let ch = b_const.param(t_char, OriginId(0));
+            let hay = b_const.op(
+                ec,
+                OpKind::Const(ConstTree::Str(s_f0)),
+                t_ref_str,
+                OriginId(0),
+            );
+            let c0 = b_const.op(
+                ec,
+                OpKind::Const(ConstTree::Scalar {
+                    bits: 0,
+                    width: IntWidth::W32,
+                }),
+                t_u32,
+                OriginId(0),
+            );
+            let c1 = b_const.op(
+                ec,
+                OpKind::Const(ConstTree::Scalar {
+                    bits: 1,
+                    width: IntWidth::W32,
+                }),
+                t_u32,
+                OriginId(0),
+            );
+            let pos = b_const.op(
+                ec,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: item_id,
+                        link_name: s_find_char,
+                    },
+                    args: vec![hay, c0, c1, ch],
+                    semantic: CallSemantic::Standard(StandardOperation::BstrFindChar),
+                    track_caller: CallerLocation::None,
+                },
+                t_u32,
+                OriginId(0),
+            );
+            b_const.terminate(ec, RTerm::Return(Some(pos)));
+            let f_const_hay = b_const.finish();
+            assert!(!func_locally_requires_bytes(&f_const_hay, &shared));
+
+            // FullRangeExistsOnly: BstrRfindChar(s, 0, StrLen(s), ch) != u32::MAX
+            let mut b_ex = FuncBuilder::new(
+                item_id,
+                Signature {
+                    abi: AbiSignature {
+                        parameters: 2,
+                        ..AbiSignature::default()
+                    },
+                    arguments: vec![t_ref_str, t_char],
+                    result: t_bool,
+                },
+            );
+            let ee = FuncBuilder::ENTRY;
+            let s = b_ex.param(t_ref_str, OriginId(0));
+            let c = b_ex.param(t_char, OriginId(0));
+            let z = b_ex.op(
+                ee,
+                OpKind::Const(ConstTree::Scalar {
+                    bits: 0,
+                    width: IntWidth::W32,
+                }),
+                t_u32,
+                OriginId(0),
+            );
+            let len = b_ex.op(
+                ee,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: item_id,
+                        link_name: s_str_len,
+                    },
+                    args: vec![s],
+                    semantic: CallSemantic::Standard(StandardOperation::StrLen),
+                    track_caller: CallerLocation::None,
+                },
+                t_u32,
+                OriginId(0),
+            );
+            let found = b_ex.op(
+                ee,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: item_id,
+                        link_name: s_rfind_char,
+                    },
+                    args: vec![s, z, len, c],
+                    semantic: CallSemantic::Standard(StandardOperation::BstrRfindChar),
+                    track_caller: CallerLocation::None,
+                },
+                t_u32,
+                OriginId(0),
+            );
+            let sent = b_ex.op(
+                ee,
+                OpKind::Const(ConstTree::Scalar {
+                    bits: u128::from(u32::MAX),
+                    width: IntWidth::W32,
+                }),
+                t_u32,
+                OriginId(0),
+            );
+            let ok = b_ex.op(
+                ee,
+                OpKind::Binary {
+                    op: BinaryOp::Ne,
+                    l: found,
+                    r: sent,
+                    ty: t_u32,
+                },
+                t_bool,
+                OriginId(0),
+            );
+            b_ex.terminate(ee, RTerm::Return(Some(ok)));
+            let f_exists = b_ex.finish();
+            assert!(!func_locally_requires_bytes(&f_exists, &shared));
+            assert!(is_in_host(
+                "rfind_exists",
+                run_export("rfind_exists", &f_exists)
+            ));
+
+            // Fail-closed negative: returning raw byte offset of BstrFindChar on non-ASCII param.
+            let mut b_off = FuncBuilder::new(
+                item_id,
+                Signature {
+                    abi: AbiSignature {
+                        parameters: 2,
+                        ..AbiSignature::default()
+                    },
+                    arguments: vec![t_ref_str, t_char],
+                    result: t_u32,
+                },
+            );
+            let eo = FuncBuilder::ENTRY;
+            let s = b_off.param(t_ref_str, OriginId(0));
+            let c = b_off.param(t_char, OriginId(0));
+            let z = b_off.op(
+                eo,
+                OpKind::Const(ConstTree::Scalar {
+                    bits: 0,
+                    width: IntWidth::W32,
+                }),
+                t_u32,
+                OriginId(0),
+            );
+            let len = b_off.op(
+                eo,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: item_id,
+                        link_name: s_str_len,
+                    },
+                    args: vec![s],
+                    semantic: CallSemantic::Standard(StandardOperation::StrLen),
+                    track_caller: CallerLocation::None,
+                },
+                t_u32,
+                OriginId(0),
+            );
+            let raw_pos = b_off.op(
+                eo,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: item_id,
+                        link_name: s_find_char,
+                    },
+                    args: vec![s, z, len, c],
+                    semantic: CallSemantic::Standard(StandardOperation::BstrFindChar),
+                    track_caller: CallerLocation::None,
+                },
+                t_u32,
+                OriginId(0),
+            );
+            b_off.terminate(eo, RTerm::Return(Some(raw_pos)));
+            let f_off = b_off.finish();
+            assert!(func_locally_requires_bytes(&f_off, &shared));
+            assert!(matches!(
+                run_export("find_offset", &f_off),
+                HostStrRegion::Disabled
+            ));
+        }
+
+        // === 1c: core::str::trim{,_start,_end}_matches positive & fail-closed negative ===
+        let mk_trim_fn =
+            |callee_id: ItemId, sym: mires_object::jir::interns::StrId, pred_ty: TypeId| {
+                let mut b = FuncBuilder::new(
+                    item_id,
+                    Signature {
+                        abi: AbiSignature {
+                            parameters: 2,
+                            ..AbiSignature::default()
+                        },
+                        arguments: vec![t_ref_str, pred_ty],
+                        result: t_ref_str,
+                    },
+                );
+                let e = FuncBuilder::ENTRY;
+                let s = b.param(t_ref_str, OriginId(0));
+                let p = b.param(pred_ty, OriginId(0));
+                let res = b.op(
+                    e,
+                    OpKind::Call {
+                        callee: RCallee::Direct {
+                            item: callee_id,
+                            link_name: sym,
+                        },
+                        args: vec![s, p],
+                        semantic: CallSemantic::Ordinary,
+                        track_caller: CallerLocation::None,
+                    },
+                    t_ref_str,
+                    OriginId(0),
+                );
+                b.terminate(e, RTerm::Return(Some(res)));
+                b.finish()
+            };
+        for (label, sym, pred_ty) in [
+            ("trim_char", s_trim_both, t_char),
+            ("trim_start_fndef", s_trim_start, t_fndef_pred),
+            ("trim_end_zst_clos", s_trim_end, t_clos_zst_pred),
+        ] {
+            let f = mk_trim_fn(core_trim_id, sym, pred_ty);
+            let mut table = BTreeMap::new();
+            let mut funcs = BTreeMap::new();
+            let jn = JsName::from(label);
+            let item = mk_test_str_link_item(label, item_id, f.sig.clone(), &shared, true);
+            table.insert(jn.clone(), item);
+            funcs.insert(jn, Ok(&f));
+            // Add a Bytes-only `core$str$impl_0_trim_matches` callee item to confirm interception
+            // avoids recording a direct call to the Bytes fallback!
+            let trim_callee_jn = JsName::from("core$str$impl_0_trim_matches$h0123456789abcdef");
+            let mut trim_body_b = FuncBuilder::new(
+                core_trim_id,
+                Signature {
+                    abi: AbiSignature {
+                        parameters: 2,
+                        ..AbiSignature::default()
+                    },
+                    arguments: vec![t_ref_str, t_char],
+                    result: t_ref_str,
+                },
+            );
+            let te = FuncBuilder::ENTRY;
+            let ts = trim_body_b.param(t_ref_str, OriginId(0));
+            let _tp = trim_body_b.param(t_char, OriginId(0));
+            let _bad = trim_body_b.op(
+                te,
+                OpKind::Cast {
+                    kind: CastKind::Transmute,
+                    v: ts,
+                    from: t_ref_str,
+                    to: t_ref_slice_u8,
+                },
+                t_ref_slice_u8,
+                OriginId(0),
+            );
+            trim_body_b.terminate(te, RTerm::Return(Some(ts)));
+            let trim_bytes_fn = trim_body_b.finish();
+            table.insert(
+                trim_callee_jn.clone(),
+                mk_test_str_link_item(
+                    "core$str$impl_0_trim_matches$h0123456789abcdef",
+                    core_trim_id,
+                    trim_bytes_fn.sig.clone(),
+                    &shared,
+                    false,
+                ),
+            );
+            funcs.insert(trim_callee_jn, Ok(&trim_bytes_fn));
+
+            let region = compute_host_str_region(HostStrRegionInput {
+                table: &table,
+                funcs: &funcs,
+                repr_bodies: &BTreeMap::new(),
+                item_index: &item_index,
+                drop_glue: &DropGlueIndex::new(),
+                native_string_enabled: true,
+                native_vec_enabled: true,
+                string_capacity_observed: false,
+            });
+            assert!(
+                is_in_host(label, region),
+                "1c: authenticated core {label} must stay in HostUtf16 without tainting from Bytes fallback"
+            );
+        }
+
+        // Fail-closed negatives: spoofed non-core trim_matches, capturing closure, missing FnDef.
+        for (label, cid, pred_ty) in [
+            ("trim_spoof", spoof_trim_id, t_char),
+            ("trim_cap_clos", core_trim_id, t_clos_cap_pred),
+            ("trim_missing_fndef", core_trim_id, t_fndef_missing),
+        ] {
+            let f = mk_trim_fn(cid, s_trim_both, pred_ty);
+            let mut table = BTreeMap::new();
+            let jn = JsName::from(label);
+            let item = mk_test_str_link_item(label, item_id, f.sig.clone(), &shared, true);
+            table.insert(jn, item);
+            // Make callee require Bytes via `&str -> &[u8]`; because interception fails closed,
+            // caller records a direct call to it and gets pulled into Bytes when inside a loop!
+            let trim_callee_jn = JsName::from("core$str$impl_0_trim_matches$h0123456789abcdef");
+            let mut trim_body_b = FuncBuilder::new(
+                cid,
+                Signature {
+                    abi: AbiSignature {
+                        parameters: 2,
+                        ..AbiSignature::default()
+                    },
+                    arguments: vec![t_ref_str, pred_ty],
+                    result: t_ref_str,
+                },
+            );
+            let te = FuncBuilder::ENTRY;
+            let ts = trim_body_b.param(t_ref_str, OriginId(0));
+            let _tp = trim_body_b.param(pred_ty, OriginId(0));
+            let _bad = trim_body_b.op(
+                te,
+                OpKind::Cast {
+                    kind: CastKind::Transmute,
+                    v: ts,
+                    from: t_ref_str,
+                    to: t_ref_slice_u8,
+                },
+                t_ref_slice_u8,
+                OriginId(0),
+            );
+            trim_body_b.terminate(te, RTerm::Return(Some(ts)));
+            let trim_bytes_fn = trim_body_b.finish();
+            table.insert(
+                trim_callee_jn,
+                mk_test_str_link_item(
+                    "core$str$impl_0_trim_matches$h0123456789abcdef",
+                    cid,
+                    trim_bytes_fn.sig,
+                    &shared,
+                    false,
+                ),
+            );
+            let scan_env = ScanEnv {
+                table_map: &table,
+                repr_bodies: &BTreeMap::new(),
+                item_index: &item_index,
+                drop_glue: &DropGlueIndex::new(),
+                native_vec_enabled: true,
+                encode_utf16_opaque: true,
+            };
+            let scan = scan_func(&table[&JsName::from(label)], &f, &scan_env);
+            assert!(
+                scan.direct_calls
+                    .iter()
+                    .any(|(c, _)| c.as_str() == "core$str$impl_0_trim_matches$h0123456789abcdef"),
+                "1c neg: {label} MUST fail closed and record direct call to trim_matches fallback"
+            );
+        }
+
+        // === Synergy: slice::Iter (*const [String] <-> NonNull<[String]>) + aliases.join(" ") ===
+        {
+            let mut b = FuncBuilder::new(
+                item_id,
+                Signature {
+                    abi: AbiSignature {
+                        parameters: 2,
+                        ..AbiSignature::default()
+                    },
+                    arguments: vec![t_ref_slice_string, t_ref_str],
+                    result: t_string,
+                },
+            );
+            let e = FuncBuilder::ENTRY;
+            let aliases = b.param(t_ref_slice_string, OriginId(0));
+            let sep = b.param(t_ref_str, OriginId(0));
+            let raw = b.op(
+                e,
+                OpKind::Cast {
+                    kind: CastKind::PtrToPtr,
+                    v: aliases,
+                    from: t_ref_slice_string,
+                    to: t_const_slice_string,
+                },
+                t_const_slice_string,
+                OriginId(0),
+            );
+            let _nn = b.op(
+                e,
+                OpKind::Cast {
+                    kind: CastKind::Transmute,
+                    v: raw,
+                    from: t_const_slice_string,
+                    to: t_nonnull_slice_string,
+                },
+                t_nonnull_slice_string,
+                OriginId(0),
+            );
+            let sep_bytes = b.op(
+                e,
+                OpKind::Cast {
+                    kind: CastKind::Transmute,
+                    v: sep,
+                    from: t_ref_str,
+                    to: t_ref_slice_u8,
+                },
+                t_ref_slice_u8,
+                OriginId(0),
+            );
+            let joined_vec = b.op(
+                e,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: ItemId {
+                            definition: DefinitionId {
+                                crate_id: 1,
+                                local_hash: 601,
+                            },
+                            instantiation: 0,
+                        },
+                        link_name: s_join_generic,
+                    },
+                    args: vec![aliases, sep_bytes],
+                    semantic: CallSemantic::Ordinary,
+                    track_caller: CallerLocation::None,
+                },
+                t_vec_u8,
+                OriginId(0),
+            );
+            let joined_str = b.op(
+                e,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: ItemId {
+                            definition: DefinitionId {
+                                crate_id: 1,
+                                local_hash: 602,
+                            },
+                            instantiation: 0,
+                        },
+                        link_name: s_from_vec,
+                    },
+                    args: vec![joined_vec],
+                    semantic: CallSemantic::Standard(StandardOperation::NativeStrFromVec),
+                    track_caller: CallerLocation::None,
+                },
+                t_string,
+                OriginId(0),
+            );
+            b.terminate(e, RTerm::Return(Some(joined_str)));
+            let f_join_iter = b.finish();
+            assert_eq!(
+                find_fused_str_joins(&f_join_iter, &shared).join_calls.len(),
+                1,
+                "aliases.join(\" \") must fuse in find_fused_str_joins"
+            );
+            assert!(
+                !func_locally_requires_bytes(&f_join_iter, &shared),
+                "slice::Iter cast + fused join must not locally require Bytes"
+            );
+            assert!(
+                is_in_host("rate_join_iter", run_export("rate_join_iter", &f_join_iter)),
+                "slice::Iter cast + fused join must enter HostUtf16"
+            );
+        }
     }
 }

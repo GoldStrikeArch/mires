@@ -17857,37 +17857,48 @@ globalThis.__rt.js_catch_unwind = (fn, arg) => {
 
 // Wave 2: Unified closure bridge, HostBox direct GC handles, and class FinalizationRegistry.
 // Append below, do not reorder.
-globalThis.__rt._drop_fr = () => {
-  const key = Symbol.for("mires.drop-fr.v1");
-  let reg = globalThis[key];
-  if (reg === undefined) {
-    reg = typeof FinalizationRegistry === "function"
-      ? new FinalizationRegistry((held) => {
-          if (typeof held === "function") held();
-          else if (held && typeof held.f === "function") held.f(held.p);
-        })
-      : null;
-    globalThis[key] = reg;
-  }
-  return reg;
-};
+globalThis.__rt._drop_fr = (() => {
+  let cache;
+  return () => {
+    if (cache === undefined) {
+      const key = Symbol.for("mires.drop-fr.v1");
+      let reg = globalThis[key];
+      if (reg === undefined) {
+        reg = typeof FinalizationRegistry === "function"
+          ? new FinalizationRegistry((held) => {
+              if (typeof held === "function") held();
+              else if (held && typeof held.f === "function") held.f(held.p);
+            })
+          : null;
+        globalThis[key] = reg;
+      }
+      cache = reg;
+    }
+    return cache;
+  };
+})();
 globalThis.__rt.cb_once = (fn, drop) => {
   let done = false;
+  if (drop === undefined) {
+    return (...a) => {
+      if (done) throw new Error("mires FnOnce callback was already invoked");
+      done = true;
+      return fn(...a);
+    };
+  }
   const f = (...a) => {
     if (done) throw new Error("mires FnOnce callback was already invoked");
     done = true;
     const reg = globalThis.__rt._drop_fr();
-    if (reg !== null && drop !== undefined) reg.unregister(f);
+    if (reg !== null) reg.unregister(f);
     try {
       return fn(...a);
     } finally {
-      if (drop !== undefined) drop();
+      drop();
     }
   };
-  if (drop !== undefined) {
-    const reg = globalThis.__rt._drop_fr();
-    if (reg !== null) reg.register(f, drop, f);
-  }
+  const reg = globalThis.__rt._drop_fr();
+  if (reg !== null) reg.register(f, drop, f);
   return f;
 };
 globalThis.__rt.cb_mut = (fn) => {
@@ -17919,9 +17930,11 @@ globalThis.__rt.cb_disposable = (fn, drop) => {
     if (dead) return;
     if (busy) throw new Error("mires callback cannot be disposed while running");
     dead = true;
-    const reg = globalThis.__rt._drop_fr();
-    if (reg !== null && drop !== undefined) reg.unregister(f);
-    if (drop !== undefined) drop();
+    if (drop !== undefined) {
+      const reg = globalThis.__rt._drop_fr();
+      if (reg !== null) reg.unregister(f);
+      drop();
+    }
   };
   if (drop !== undefined) {
     const reg = globalThis.__rt._drop_fr();
@@ -17994,9 +18007,9 @@ globalThis.__rt.box_replace = (cell, val, drop) => {
   if (!cell || typeof cell.$b !== "number" || cell.$b !== 0) {
     return globalThis.__rt.box_new(val, drop);
   }
-  const reg = globalThis.__rt._drop_fr();
   const old_d = cell.$d;
   const old_v = cell.$v;
+  const reg = old_d !== undefined || drop !== undefined ? globalThis.__rt._drop_fr() : null;
   if (reg !== null && old_d !== undefined) reg.unregister(cell);
   cell.$v = val;
   cell.$d = drop;
@@ -18033,8 +18046,10 @@ globalThis.__rt.box_take = (cell) => {
   if (cell.$b === -2) return { ok: false, value: undefined };
   if (cell.$b !== 0) throw new Error("mires HostBox cannot be taken while borrowed");
   cell.$b = -2;
-  const reg = globalThis.__rt._drop_fr();
-  if (reg !== null && cell.$d !== undefined) reg.unregister(cell);
+  if (cell.$d !== undefined) {
+    const reg = globalThis.__rt._drop_fr();
+    if (reg !== null) reg.unregister(cell);
+  }
   const v = cell.$v;
   cell.$v = undefined;
   cell.$d = undefined;
@@ -18045,10 +18060,12 @@ globalThis.__rt.box_drop = (cell) => {
   if (cell.$b === -2) return;
   if (cell.$b !== 0) throw new Error("mires HostBox cannot be dropped while borrowed");
   cell.$b = -2;
-  const reg = globalThis.__rt._drop_fr();
   const d = cell.$d;
   const v = cell.$v;
-  if (reg !== null && d !== undefined) reg.unregister(cell);
+  if (d !== undefined) {
+    const reg = globalThis.__rt._drop_fr();
+    if (reg !== null) reg.unregister(cell);
+  }
   cell.$v = undefined;
   cell.$d = undefined;
   if (d !== undefined) d(v);

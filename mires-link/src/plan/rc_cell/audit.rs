@@ -30,7 +30,11 @@ use crate::jir::decline::Decline;
 use crate::plan::native_types::{NativeBody, ReprCx};
 use crate::ptr_key::TypeTableKey;
 
-use super::discover::{deref_peeled, deref_unpeeled, dyn_ty_is_noop_drop, Discovery};
+use super::discover::{
+    collect_dyn_unsize_edges, deref_peeled, deref_unpeeled, direct_dyn_ty_and_principal,
+    dyn_ty_is_noop_drop, host_payload_cannot_forge_dyn_local, scan_const_tree_dyn_facts, Discovery,
+    DynUnsizeAcc,
+};
 use super::{CellKind, CellOpKind, RcMakeMutClone, RcOpKind, RcPayloadKind, RcPlanState, RcTier};
 
 fn collect_const_tree_links<'a>(
@@ -700,8 +704,10 @@ impl<F: Borrow<Func>> ReachabilityCx<'_, F> {
     }
 
     /// Returns `true` when any `BodySemantic::PanicImpl` item in `table` can unwind via catchable
-    /// `__rt.js_panic_error` (rather than aborting via `__rt.js_abort`).
-    pub(super) fn program_has_unwinding_panic(&self) -> bool {
+    /// `__rt.js_panic_error` (rather than aborting via `__rt.js_abort`). When
+    /// `!has_custom_panic_hook`, prunes dead custom-hook blocks via
+    /// [`live_blocks_without_custom_panic_hook`].
+    pub(super) fn program_has_unwinding_panic(&self, has_custom_panic_hook: bool) -> bool {
         let mut visited: BTreeSet<&str> = BTreeSet::new();
         let mut work: Vec<&str> = self
             .table
@@ -723,7 +729,12 @@ impl<F: Borrow<Func>> ReachabilityCx<'_, F> {
             };
             if let (Some(Ok(func)), Some(interns)) = (self.funcs.get(cur), item.jir.interns()) {
                 let func: &Func = func.borrow();
-                for block in &func.blocks {
+                let live_blocks = (!has_custom_panic_hook)
+                    .then(|| live_blocks_without_custom_panic_hook(func, self.table, interns));
+                for (bi, block) in func.blocks.iter().enumerate() {
+                    if live_blocks.as_ref().is_some_and(|lb| !lb[bi]) {
+                        continue;
+                    }
                     for op in block.all_ops() {
                         let OpKind::Call { callee, .. } = &op.kind else {
                             continue;
@@ -901,6 +912,11 @@ impl<'a> RcCellTypeMemo<'a> {
                 }
             }
             if let Some(&(owner, _)) = discovery.guard_option_to_cell.get(&ty) {
+                if active_cell.contains(&owner) {
+                    disq_cell.insert(owner);
+                }
+            }
+            if let Some(&(owner, _)) = discovery.guard_ref_option_to_cell.get(&ty) {
                 if active_cell.contains(&owner) {
                     disq_cell.insert(owner);
                 }
@@ -1097,6 +1113,11 @@ impl<'a> RcCellTypeMemo<'a> {
                     disq.cell.insert(owner);
                 }
             }
+            if let Some(&(owner, _)) = discovery.guard_ref_option_to_cell.get(&ty) {
+                if active_cell.contains(&owner) {
+                    disq.cell.insert(owner);
+                }
+            }
             if let Some(&owner) = discovery.guard_both_result_to_cell.get(&ty) {
                 if active_cell.contains(&owner) {
                     disq.cell.insert(owner);
@@ -1264,6 +1285,11 @@ impl<'a> RcCellTypeMemo<'a> {
                     disq_cell.insert(owner);
                 }
             }
+            if let Some(&(owner, _)) = discovery.guard_ref_option_to_cell.get(&ty) {
+                if active_cell.contains(&owner) {
+                    disq_cell.insert(owner);
+                }
+            }
             if let Some(&owner) = discovery.guard_both_result_to_cell.get(&ty) {
                 if active_cell.contains(&owner) {
                     disq_cell.insert(owner);
@@ -1391,6 +1417,12 @@ fn disq_guard_maps_for_ty(
             hit = true;
         }
     }
+    if let Some(&(owner, _)) = discovery.guard_ref_option_to_cell.get(&ty) {
+        if active_cell.contains(&owner) {
+            disq_cell.insert(owner);
+            hit = true;
+        }
+    }
     if let Some(&owners) = discovery.guard_mixed_result_to_cell.get(&ty) {
         for owner in owners.into_iter().flatten() {
             if active_cell.contains(&owner) {
@@ -1406,6 +1438,7 @@ fn is_any_guard_ty(discovery: &Discovery, ty: TypeId) -> bool {
     discovery.guard_to_cell.contains_key(&ty)
         || discovery.guard_result_to_cell.contains_key(&ty)
         || discovery.guard_option_to_cell.contains_key(&ty)
+        || discovery.guard_ref_option_to_cell.contains_key(&ty)
         || discovery.guard_both_result_to_cell.contains_key(&ty)
         || discovery.guard_mixed_result_to_cell.contains_key(&ty)
         || discovery.guard_err_to_cell.contains_key(&ty)
@@ -2837,6 +2870,47 @@ fn is_array_to_slice_coercion(types: &TypeTable, from: TypeId, to: TypeId) -> bo
     )
 }
 
+/// Recognizes direct global `Rc<[T; N]> -> Rc<[T]>` and `Arc<[T; N]> -> Arc<[T]>` unsizing
+/// coercions with identical unpeeled element type `T` and no transparent union crossing.
+///
+/// Rejects structural container coercions such as `Rc<RefCell<[T; N]>> -> Rc<RefCell<[T]>>`
+/// (which must remain fail-closed because the inner `RefCell`'s monomorphic `TypeId` changes).
+fn global_rc_array_to_slice_coercion_elem(
+    types: &TypeTable,
+    from: TypeId,
+    to: TypeId,
+) -> Option<TypeId> {
+    let (Some(fd), Some(td)) = (types.get(from), types.get(to)) else {
+        return None;
+    };
+    if fd.allocator() != AllocatorIdentity::Global || td.allocator() != AllocatorIdentity::Global {
+        return None;
+    }
+    let same_kind = matches!(
+        (fd.candidate(), td.candidate()),
+        (RepresentationCandidate::Rc, RepresentationCandidate::Rc)
+            | (RepresentationCandidate::Arc, RepresentationCandidate::Arc)
+    );
+    if !same_kind {
+        return None;
+    }
+    let (TypeKind::Adt { args: fa, .. }, TypeKind::Adt { args: ta, .. }) = (&fd.kind, &td.kind)
+    else {
+        return None;
+    };
+    let (&from_p, &to_p) = (fa.first()?, ta.first()?);
+    if types.crosses_transparent_union(from_p) || types.crosses_transparent_union(to_p) {
+        return None;
+    }
+    match (
+        types.get(from_p).map(|d| &d.kind),
+        types.get(to_p).map(|d| &d.kind),
+    ) {
+        (Some(TypeKind::Array { element: a, .. }), Some(TypeKind::Slice(b))) if a == b => Some(*a),
+        _ => None,
+    }
+}
+
 /// True when `from -> to` is a mutability-only coercion (`&mut T -> &T` or `*mut T -> *const T`)
 /// preserving the exact pointee type without unsizing or reference-to-raw conversion.
 fn is_same_pointee_mut_to_const_coercion(types: &TypeTable, from: TypeId, to: TypeId) -> bool {
@@ -3548,6 +3622,7 @@ enum GuardValClass {
     GuardRef(TypeId),
     GuardResult(TypeId),
     GuardOption(TypeId, u32),
+    GuardRefOption(TypeId, u32),
     GuardBothResult(TypeId),
     GuardMixedResult([Option<TypeId>; 2]),
     GuardErr(TypeId),
@@ -3578,6 +3653,11 @@ fn classify_guard_ty(
     if let Some(&(owner, some_v)) = discovery.guard_option_to_cell.get(&ty) {
         if active_cell.contains(&owner) {
             return GuardValClass::GuardOption(owner, some_v);
+        }
+    }
+    if let Some(&(owner, some_v)) = discovery.guard_ref_option_to_cell.get(&ty) {
+        if active_cell.contains(&owner) {
+            return GuardValClass::GuardRefOption(owner, some_v);
         }
     }
     if let Some(&owner) = discovery.guard_both_result_to_cell.get(&ty) {
@@ -3956,13 +4036,20 @@ impl GuardFlowState {
     }
 }
 
-/// Reachable vtable index for resolving `RCallee::Virtual { slot, receiver }` during `cell_form`
-/// interprocedural effect propagation and borrow-overlap checking. Fails closed to `None`
-/// (opaque) whenever the closed-world vtable set for a principal cannot be proven complete.
+/// Reachable vtable index for resolving `RCallee::Virtual { slot, receiver }`, `DropGlue::Dynamic`,
+/// and `NativeRcDrop` on `Rc<dyn Trait>` during `cell_form` interprocedural effect propagation and
+/// borrow-overlap checking. Fails closed to `None` (opaque) whenever the closed-world vtable set
+/// for a principal cannot be proven complete.
 #[derive(Default)]
 pub(super) struct CellVtableIndex {
     world_opaque: bool,
     by_principal: BTreeMap<DefinitionId, Vec<JsName>>,
+    /// Per-monomorphized `dyn_ty` vtables (`peeled_dyn_ty -> Vec<JsName>`) built from closed-world
+    /// `PointerCoercion` / `ConstTree::Dyn` / `DynUpcast` edges.
+    by_dyn_ty: BTreeMap<TypeId, Vec<JsName>>,
+    /// Principals where every live vtable is accounted for by non-opaque unsize edges so
+    /// `by_dyn_ty` narrowing is sound (otherwise falls back to `by_principal`).
+    exact_dyn_ty_principals: BTreeSet<DefinitionId>,
     /// Primary-supertrait upcast edges (`super_principal -> { sub_principals }`) for
     /// `CastKind::DynUpcast { slot: None }`, where the subtrait vtable stays live at runtime.
     primary_subtraits: BTreeMap<DefinitionId, BTreeSet<DefinitionId>>,
@@ -4049,6 +4136,10 @@ fn extract_sole_dyn_principal(types: &TypeTable, ty: TypeId) -> Option<Definitio
 }
 
 impl<F: Borrow<Func>> ReachabilityCx<'_, F> {
+    #[expect(
+        clippy::too_many_lines,
+        reason = "closed-world per-principal and per-dyn_ty vtable index builder over reachable vtables, statics, and SSA functions"
+    )]
     pub(super) fn build_vtable_index(&self, reachable: &BTreeSet<JsName>) -> CellVtableIndex {
         let table = self.table;
         let funcs = self.funcs;
@@ -4059,6 +4150,15 @@ impl<F: Borrow<Func>> ReachabilityCx<'_, F> {
         let active_rc = self.view.active_rc;
         let active_cell = self.view.active_cell;
         let mut idx = CellVtableIndex::default();
+        let mut vtable_concretes: BTreeMap<DefinitionId, Vec<(TypeId, TypeId, JsName)>> =
+            BTreeMap::new();
+        let mut unsize_edges: BTreeSet<(TypeId, DefinitionId, TypeId)> = BTreeSet::new();
+        let mut dyn_ty_upcast_edges: BTreeSet<((TypeId, DefinitionId), (TypeId, DefinitionId))> =
+            BTreeSet::new();
+        let mut upcast_principals: BTreeSet<(DefinitionId, DefinitionId)> = BTreeSet::new();
+        let mut opaque_unsize_principals: BTreeSet<DefinitionId> = BTreeSet::new();
+        let mut const_fail_closed = false;
+
         for name in reachable {
             let Some(item) = table.get(name) else {
                 idx.world_opaque = true;
@@ -4077,6 +4177,12 @@ impl<F: Borrow<Func>> ReachabilityCx<'_, F> {
                         .entry(principal)
                         .or_default()
                         .push(name.clone());
+                    let peeled_c = interns.types.peeled(vt.concrete);
+                    vtable_concretes.entry(principal).or_default().push((
+                        vt.concrete,
+                        peeled_c,
+                        name.clone(),
+                    ));
                 }
                 for m in &vt.methods {
                     if let VtableMethod::TraitVPtr(super_s) = m {
@@ -4085,6 +4191,30 @@ impl<F: Borrow<Func>> ReachabilityCx<'_, F> {
                             return idx;
                         }
                     }
+                }
+                continue;
+            }
+            if item.kind == ItemKind::Static {
+                if let (Some(st), Some(interns)) = (
+                    item.jir.body().and_then(Body::as_static),
+                    item.jir.interns(),
+                ) {
+                    if item.linkage.is_exported() || item.linkage.is_root() {
+                        collect_dyn_principals_in_ty(
+                            &interns.types,
+                            st.ty,
+                            &mut idx.opaque_principals,
+                        );
+                    }
+                    scan_const_tree_dyn_facts(
+                        &interns.types,
+                        interns,
+                        &st.init,
+                        Some(st.ty),
+                        &mut unsize_edges,
+                        &mut opaque_unsize_principals,
+                        &mut const_fail_closed,
+                    );
                 }
                 continue;
             }
@@ -4102,6 +4232,18 @@ impl<F: Borrow<Func>> ReachabilityCx<'_, F> {
             {
                 continue;
             }
+            if item.kind == ItemKind::Import {
+                if let (Some(sig), Some(interns)) = (item.jir.fn_signature(), item.jir.interns()) {
+                    for &ty in sig.arguments.iter().chain(std::iter::once(&sig.result)) {
+                        collect_dyn_principals_in_ty(
+                            &interns.types,
+                            ty,
+                            &mut idx.opaque_principals,
+                        );
+                    }
+                }
+                continue;
+            }
             if item.kind != ItemKind::Fn {
                 continue;
             }
@@ -4116,58 +4258,259 @@ impl<F: Borrow<Func>> ReachabilityCx<'_, F> {
                     }),
                 item.jir.interns(),
             ) else {
-                idx.world_opaque = true;
-                return idx;
+                let known_non_forging = matches!(
+                    item.synthesized,
+                    Some(mires_object::item::SynthesizedItem::AllocShim {
+                        body: mires_object::item::AllocShimBody::Empty
+                            | mires_object::item::AllocShimBody::Runtime { .. },
+                        ..
+                    })
+                ) || (item.jir.semantic() == Some(BodySemantic::PanicImpl)
+                    && item.refs.is_empty())
+                    || matches!(
+                        item.jir.semantic(),
+                        Some(BodySemantic::Standard(op)) if op.is_native_rc_or_weak()
+                    );
+                if !known_non_forging {
+                    idx.world_opaque = true;
+                    return idx;
+                }
+                continue;
             };
             let types = &interns.types;
             for block in &func.blocks {
                 for op in block.all_ops() {
-                    if let OpKind::Cast { kind, from, to, .. } = &op.kind {
-                        match kind {
-                            CastKind::DynUpcast { slot: None } => {
-                                match (
-                                    extract_sole_dyn_principal(types, *from),
-                                    extract_sole_dyn_principal(types, *to),
-                                ) {
-                                    (Some(from_p), Some(to_p)) if from_p != to_p => {
-                                        idx.primary_subtraits
-                                            .entry(to_p)
-                                            .or_default()
-                                            .insert(from_p);
-                                    }
-                                    (Some(_), Some(_)) => {}
-                                    _ => {
-                                        collect_dyn_principals_in_ty(
-                                            types,
-                                            *to,
-                                            &mut idx.opaque_principals,
-                                        );
-                                    }
+                    match &op.kind {
+                        OpKind::Cast { kind, from, to, .. } => match kind {
+                            CastKind::PointerCoercion => {
+                                let mut acc = DynUnsizeAcc {
+                                    unsize_edges: &mut unsize_edges,
+                                    dyn_ty_upcast_edges: &mut dyn_ty_upcast_edges,
+                                    upcast_edges: &mut upcast_principals,
+                                    opaque_unsize_principals: &mut opaque_unsize_principals,
+                                };
+                                if !collect_dyn_unsize_edges(types, *from, *to, &mut acc, 0) {
+                                    collect_dyn_principals_in_ty(
+                                        types,
+                                        *to,
+                                        &mut opaque_unsize_principals,
+                                    );
                                 }
                             }
-                            CastKind::Transmute | CastKind::PtrToPtr => {
-                                collect_dyn_principals_in_ty(
-                                    types,
-                                    *to,
-                                    &mut idx.opaque_principals,
-                                );
+                            CastKind::DynUpcast { slot } => {
+                                if let (Some((ft, fd)), Some((tt, td))) = (
+                                    direct_dyn_ty_and_principal(types, *from),
+                                    direct_dyn_ty_and_principal(types, *to),
+                                ) {
+                                    if slot.is_none() && fd != td {
+                                        idx.primary_subtraits.entry(td).or_default().insert(fd);
+                                    }
+                                    if ft != tt || fd != td {
+                                        dyn_ty_upcast_edges.insert(((ft, fd), (tt, td)));
+                                    }
+                                } else if slot.is_none() {
+                                    match (
+                                        extract_sole_dyn_principal(types, *from),
+                                        extract_sole_dyn_principal(types, *to),
+                                    ) {
+                                        (Some(from_p), Some(to_p)) if from_p != to_p => {
+                                            idx.primary_subtraits
+                                                .entry(to_p)
+                                                .or_default()
+                                                .insert(from_p);
+                                            opaque_unsize_principals.insert(to_p);
+                                        }
+                                        (Some(_), Some(_)) => {}
+                                        _ => {
+                                            collect_dyn_principals_in_ty(
+                                                types,
+                                                *to,
+                                                &mut idx.opaque_principals,
+                                            );
+                                        }
+                                    }
+                                } else {
+                                    collect_dyn_principals_in_ty(
+                                        types,
+                                        *to,
+                                        &mut opaque_unsize_principals,
+                                    );
+                                }
                             }
-                            // Secondary supertrait upcasts (`DynUpcast { slot: Some(_) }`) extract
-                            // an explicit `VtableMethod::TraitVPtr` verified reachable above;
-                            // scalar/coercion/provenance casts cannot forge a trait-object vtable.
-                            CastKind::DynUpcast { slot: Some(_) }
-                            | CastKind::PointerCoercion
-                            | CastKind::Subtype
+                            CastKind::Transmute | CastKind::PointerWithExposedProvenance => {
+                                let fp = direct_dyn_ty_and_principal(types, *from).map(|(_, d)| d);
+                                let tp = direct_dyn_ty_and_principal(types, *to).map(|(_, d)| d);
+                                if tp.is_none() || fp != tp {
+                                    collect_dyn_principals_in_ty(
+                                        types,
+                                        *to,
+                                        &mut idx.opaque_principals,
+                                    );
+                                }
+                            }
+                            CastKind::PtrToPtr => {
+                                let fp = direct_dyn_ty_and_principal(types, *from).map(|(_, d)| d);
+                                let tp = direct_dyn_ty_and_principal(types, *to).map(|(_, d)| d);
+                                let is_auth_any_downcast = fp.is_some_and(|d| {
+                                    discovery.authenticated_any_principals.contains(&d)
+                                }) && tp.is_none();
+                                if !is_auth_any_downcast && (tp.is_none() || fp != tp) {
+                                    collect_dyn_principals_in_ty(
+                                        types,
+                                        *to,
+                                        &mut idx.opaque_principals,
+                                    );
+                                }
+                            }
+                            CastKind::Subtype
                             | CastKind::IntToInt
                             | CastKind::FloatToInt
                             | CastKind::FloatToFloat
                             | CastKind::IntToFloat
                             | CastKind::PointerExposeProvenance
-                            | CastKind::PointerWithExposedProvenance
                             | CastKind::FnPtrToPtr => {}
+                        },
+                        OpKind::Const(tree) => {
+                            scan_const_tree_dyn_facts(
+                                types,
+                                interns,
+                                tree,
+                                op.result.and_then(|r| func.ty(r)),
+                                &mut unsize_edges,
+                                &mut opaque_unsize_principals,
+                                &mut const_fail_closed,
+                            );
+                        }
+                        OpKind::Host { payload, args } => {
+                            if !host_payload_cannot_forge_dyn_local(interns, payload) {
+                                for ty in args
+                                    .iter()
+                                    .filter_map(|v| func.ty(*v))
+                                    .chain(op.result.and_then(|r| func.ty(r)))
+                                {
+                                    collect_dyn_principals_in_ty(
+                                        types,
+                                        ty,
+                                        &mut idx.opaque_principals,
+                                    );
+                                }
+                            }
+                        }
+                        OpKind::Call {
+                            semantic: CallSemantic::Host(payload),
+                            args,
+                            ..
+                        } if !host_payload_cannot_forge_dyn_local(interns, payload) => {
+                            for ty in args
+                                .iter()
+                                .filter_map(|v| func.ty(*v))
+                                .chain(op.result.and_then(|r| func.ty(r)))
+                            {
+                                collect_dyn_principals_in_ty(types, ty, &mut idx.opaque_principals);
+                            }
+                        }
+                        OpKind::Copy(_)
+                        | OpKind::Move(_)
+                        | OpKind::Aggregate { .. }
+                        | OpKind::Repeat { .. }
+                        | OpKind::Field { .. }
+                        | OpKind::SetField { .. }
+                        | OpKind::Discriminant(_)
+                        | OpKind::SetDiscriminant { .. }
+                        | OpKind::CellAlloc(_)
+                        | OpKind::CellLoad(_)
+                        | OpKind::CellStore { .. }
+                        | OpKind::BorrowView { .. }
+                        | OpKind::RawView { .. }
+                        | OpKind::SliceView { .. }
+                        | OpKind::Deref(_)
+                        | OpKind::StoreThrough { .. }
+                        | OpKind::Binary { .. }
+                        | OpKind::Unary { .. }
+                        | OpKind::Call { .. }
+                        | OpKind::Intrinsic { .. }
+                        | OpKind::Drop { .. }
+                        | OpKind::Assert { .. }
+                        | OpKind::SpillRead(_)
+                        | OpKind::SpillWrite { .. }
+                        | OpKind::NativeMap(_)
+                        | OpKind::VtableEq { .. } => {}
+                    }
+                }
+            }
+        }
+
+        // Build per-monomorphized `by_dyn_ty` index when all live vtables for a principal are
+        // accounted for by non-opaque unsize edges (falling back to `by_principal` otherwise).
+        if !const_fail_closed {
+            let mut dyn_ty_sets: BTreeMap<TypeId, BTreeSet<JsName>> = BTreeMap::new();
+            let mut accounted_by_principal: BTreeMap<DefinitionId, BTreeSet<TypeId>> =
+                BTreeMap::new();
+            for &(dyn_ty, def, concrete) in &unsize_edges {
+                accounted_by_principal
+                    .entry(def)
+                    .or_default()
+                    .insert(concrete);
+                if let Some(entries) = vtable_concretes.get(&def) {
+                    for (vt_c, vt_peeled, vt_name) in entries {
+                        let c_matches = *vt_c == concrete
+                            || *vt_peeled == concrete
+                            || table
+                                .get(vt_name)
+                                .and_then(|i| i.jir.interns())
+                                .is_some_and(|vi| {
+                                    let pc = vi.types.peeled(concrete);
+                                    pc == *vt_c || pc == *vt_peeled
+                                });
+                        if c_matches {
+                            dyn_ty_sets
+                                .entry(dyn_ty)
+                                .or_default()
+                                .insert(vt_name.clone());
+                            accounted_by_principal.entry(def).or_default().insert(*vt_c);
+                            accounted_by_principal
+                                .entry(def)
+                                .or_default()
+                                .insert(*vt_peeled);
                         }
                     }
                 }
+            }
+            // Close `dyn_ty_sets` forward along `dyn_ty_upcast_edges` (`from_ty -> to_ty`).
+            loop {
+                let mut changed = false;
+                for &((from_ty, _), (to_ty, _)) in &dyn_ty_upcast_edges {
+                    if let Some(from_set) = dyn_ty_sets.get(&from_ty).cloned() {
+                        let dst = dyn_ty_sets.entry(to_ty).or_default();
+                        for vt_name in from_set {
+                            if dst.insert(vt_name) {
+                                changed = true;
+                            }
+                        }
+                    }
+                }
+                if !changed {
+                    break;
+                }
+            }
+            for (&principal, entries) in &vtable_concretes {
+                if idx.opaque_principals.contains(&principal)
+                    || opaque_unsize_principals.contains(&principal)
+                    || idx.primary_subtraits.contains_key(&principal)
+                {
+                    continue;
+                }
+                let all_accounted = accounted_by_principal.get(&principal).is_some_and(|set| {
+                    entries
+                        .iter()
+                        .all(|(c, pc, _)| set.contains(c) || set.contains(pc))
+                });
+                if all_accounted {
+                    idx.exact_dyn_ty_principals.insert(principal);
+                }
+            }
+            for (dyn_ty, vt_set) in dyn_ty_sets {
+                idx.by_dyn_ty.insert(dyn_ty, vt_set.into_iter().collect());
             }
         }
         idx
@@ -4175,23 +4518,23 @@ impl<F: Borrow<Func>> ReachabilityCx<'_, F> {
 }
 
 impl CellVtableIndex {
-    /// Resolves `RCallee::Virtual { slot, receiver }` to the complete set of reachable target
-    /// method link names across all live vtables implementing `receiver`'s principal trait (and
-    /// any transitive primary-supertrait upcast subtraits). Returns `None` if opaque.
-    fn resolve_targets<'a>(
-        &self,
-        table: &'a BTreeMap<JsName, LinkItem>,
+    /// Resolves the closed-world set of reachable vtables for a `TypeKind::Dynamic` type (using
+    /// per-monomorphized `by_dyn_ty` narrowing when every vtable for that principal is accounted
+    /// for, otherwise falling back to `by_principal` across the principal and transitive
+    /// primary-supertrait subtraits). Returns `None` if opaque.
+    fn resolve_vtables<'a>(
+        &'a self,
         caller_types: &TypeTable,
-        slot: u32,
-        receiver: TypeId,
-    ) -> Option<Vec<&'a str>> {
+        dyn_ty: TypeId,
+    ) -> Option<Vec<&'a JsName>> {
         if self.world_opaque {
             return None;
         }
+        let peeled = caller_types.peeled(dyn_ty);
         let TypeKind::Dynamic {
             principal: Some(principal),
             ..
-        } = caller_types.get(receiver)?.kind
+        } = caller_types.get(peeled)?.kind
         else {
             return None;
         };
@@ -4210,27 +4553,234 @@ impl CellVtableIndex {
                 }
             }
         }
-        let mut targets: Vec<&'a str> = Vec::new();
+        if self.exact_dyn_ty_principals.contains(&principal) {
+            if let Some(vts) = self.by_dyn_ty.get(&peeled) {
+                return Some(vts.iter().collect());
+            }
+            // No reachable unsize edge constructs this exact monomorphized `dyn_ty` (and every
+            // live vtable for `principal` is accounted for by other `dyn_ty`s).
+            return Some(Vec::new());
+        }
+        let mut vts: Vec<&'a JsName> = Vec::new();
         for p in principals {
-            let Some(vt_names) = self.by_principal.get(&p) else {
-                continue;
-            };
-            for vt_name in vt_names {
-                let vt_item = table.get(vt_name)?;
-                let vt_body = vt_item.jir.body()?.as_vtable()?;
-                let vt_interns = vt_item.jir.interns()?;
-                match vt_body.method_at_slot(slot)? {
-                    VtableMethod::Method(m) => {
-                        let link = vt_interns.str(m.link_name)?;
-                        targets.push(link);
-                    }
-                    VtableMethod::Vacant => {}
-                    VtableMethod::TraitVPtr(_) => return None,
+            if let Some(vt_names) = self.by_principal.get(&p) {
+                vts.extend(vt_names.iter());
+            }
+        }
+        Some(vts)
+    }
+
+    /// Resolves `RCallee::Virtual { slot, receiver }` to the complete set of reachable target
+    /// method link names across all live vtables implementing `receiver`'s trait object.
+    /// Returns `None` if opaque.
+    fn resolve_targets<'a>(
+        &self,
+        table: &'a BTreeMap<JsName, LinkItem>,
+        caller_types: &TypeTable,
+        slot: u32,
+        receiver: TypeId,
+    ) -> Option<Vec<&'a str>> {
+        let vt_names = self.resolve_vtables(caller_types, receiver)?;
+        let mut targets: Vec<&'a str> = Vec::new();
+        for vt_name in vt_names {
+            let vt_item = table.get(vt_name)?;
+            let vt_body = vt_item.jir.body()?.as_vtable()?;
+            let vt_interns = vt_item.jir.interns()?;
+            match vt_body.method_at_slot(slot)? {
+                VtableMethod::Method(m) => {
+                    let link = vt_interns.str(m.link_name)?;
+                    targets.push(link);
                 }
+                VtableMethod::Vacant => {}
+                VtableMethod::TraitVPtr(_) => return None,
             }
         }
         Some(targets)
     }
+
+    /// Resolves `DropGlue::Dynamic` or `NativeRcDrop` on `dyn_ty` to the complete set of reachable
+    /// concrete `drop_in_place` link names across all live vtables for `dyn_ty` (skipping vtables
+    /// whose `drop_in_place` is `None`). Fails closed (`None`) if opaque or any vtable/link name
+    /// cannot be resolved.
+    fn resolve_drop_targets<'a>(
+        &self,
+        table: &'a BTreeMap<JsName, LinkItem>,
+        caller_types: &TypeTable,
+        dyn_ty: TypeId,
+    ) -> Option<Vec<&'a str>> {
+        let vt_names = self.resolve_vtables(caller_types, dyn_ty)?;
+        let mut targets: Vec<&'a str> = Vec::new();
+        for vt_name in vt_names {
+            let vt_item = table.get(vt_name)?;
+            let vt_body = vt_item.jir.body()?.as_vtable()?;
+            let vt_interns = vt_item.jir.interns()?;
+            if let Some(drop_ref) = &vt_body.drop_in_place {
+                let link = vt_interns.str(drop_ref.link_name)?;
+                targets.push(link);
+            }
+        }
+        Some(targets)
+    }
+}
+
+/// Extracts the `TypeKind::Dynamic` `TypeId` dropped by an `OpKind::Drop { root, path, glue: DropGlue::Dynamic }`.
+fn extract_dropped_dyn_ty(
+    func: &Func,
+    types: &TypeTable,
+    root: &Root,
+    path: &[Proj],
+) -> Option<TypeId> {
+    let mut cur = root_ty_of(func, root)?;
+    for proj in path {
+        cur = step_proj_ty(types, cur, proj)?;
+    }
+    direct_dyn_ty_and_principal(types, cur).map(|(dt, _)| dt)
+}
+
+/// Resolves an `RCallee::Indirect { function, .. }` value locally when it traces solely to a known
+/// constant function item (`FnDef` coercion or `ConstTree::Global(Function)`) through copies,
+/// moves, casts, or a single-store non-addr-taken cell. Fails closed (`None`) otherwise.
+fn resolve_local_const_fn_callee<'a>(
+    func: &Func,
+    interns: &'a Interns,
+    start: ValueId,
+) -> Option<&'a str> {
+    let types = &interns.types;
+    let mut cur = start;
+    let mut seen_vals: BTreeSet<ValueId> = BTreeSet::new();
+    for _ in 0..16 {
+        if !seen_vals.insert(cur) {
+            return None;
+        }
+        if let Some(ty) = func.ty(cur) {
+            if let Some(TypeKind::FnDef {
+                instance: Some(inst),
+                ..
+            }) = types.get(types.peeled(ty)).map(|d| &d.kind)
+            {
+                return interns.str(inst.link_name);
+            }
+        }
+        let mut def_op: Option<&OpKind> = None;
+        'find: for block in &func.blocks {
+            for op in block.all_ops() {
+                if op.result == Some(cur) {
+                    def_op = Some(&op.kind);
+                    break 'find;
+                }
+            }
+        }
+        match def_op? {
+            OpKind::Copy(src) | OpKind::Move(src) => cur = *src,
+            OpKind::Cast {
+                kind:
+                    CastKind::PointerCoercion
+                    | CastKind::FnPtrToPtr
+                    | CastKind::Subtype
+                    | CastKind::Transmute,
+                v: src,
+                from,
+                ..
+            } => {
+                if let Some(TypeKind::FnDef {
+                    instance: Some(inst),
+                    ..
+                }) = types.get(types.peeled(*from)).map(|d| &d.kind)
+                {
+                    return interns.str(inst.link_name);
+                }
+                cur = *src;
+            }
+            OpKind::Const(ConstTree::Global {
+                target: GlobalReference::Function(item_ref),
+                offset: 0,
+            }) => {
+                return interns.str(item_ref.link_name);
+            }
+            OpKind::CellLoad(cell) => {
+                let mut stored: Option<ValueId> = None;
+                let mut stores = 0u32;
+                for block in &func.blocks {
+                    for op in block.all_ops() {
+                        match &op.kind {
+                            OpKind::CellStore { cell: c, v } if c == cell => {
+                                stores += 1;
+                                stored = Some(*v);
+                            }
+                            OpKind::BorrowView {
+                                root: Root::Cell(c),
+                                ..
+                            }
+                            | OpKind::RawView {
+                                root: Root::Cell(c),
+                                ..
+                            } if c == cell => return None,
+                            OpKind::Const(_)
+                            | OpKind::Copy(_)
+                            | OpKind::Move(_)
+                            | OpKind::Aggregate { .. }
+                            | OpKind::Repeat { .. }
+                            | OpKind::Field { .. }
+                            | OpKind::SetField { .. }
+                            | OpKind::Discriminant(_)
+                            | OpKind::SetDiscriminant { .. }
+                            | OpKind::CellAlloc(_)
+                            | OpKind::CellLoad(_)
+                            | OpKind::CellStore { .. }
+                            | OpKind::BorrowView { .. }
+                            | OpKind::RawView { .. }
+                            | OpKind::SliceView { .. }
+                            | OpKind::Deref(_)
+                            | OpKind::StoreThrough { .. }
+                            | OpKind::Binary { .. }
+                            | OpKind::Unary { .. }
+                            | OpKind::Cast { .. }
+                            | OpKind::Call { .. }
+                            | OpKind::Intrinsic { .. }
+                            | OpKind::Host { .. }
+                            | OpKind::Drop { .. }
+                            | OpKind::Assert { .. }
+                            | OpKind::SpillRead(_)
+                            | OpKind::SpillWrite { .. }
+                            | OpKind::NativeMap(_)
+                            | OpKind::VtableEq { .. } => {}
+                        }
+                    }
+                }
+                if stores != 1 {
+                    return None;
+                }
+                cur = stored?;
+            }
+            OpKind::Const(_)
+            | OpKind::Aggregate { .. }
+            | OpKind::Repeat { .. }
+            | OpKind::Field { .. }
+            | OpKind::SetField { .. }
+            | OpKind::Discriminant(_)
+            | OpKind::SetDiscriminant { .. }
+            | OpKind::CellAlloc(_)
+            | OpKind::CellStore { .. }
+            | OpKind::BorrowView { .. }
+            | OpKind::RawView { .. }
+            | OpKind::SliceView { .. }
+            | OpKind::Deref(_)
+            | OpKind::StoreThrough { .. }
+            | OpKind::Binary { .. }
+            | OpKind::Unary { .. }
+            | OpKind::Cast { .. }
+            | OpKind::Call { .. }
+            | OpKind::Intrinsic { .. }
+            | OpKind::Host { .. }
+            | OpKind::Drop { .. }
+            | OpKind::Assert { .. }
+            | OpKind::SpillRead(_)
+            | OpKind::SpillWrite { .. }
+            | OpKind::NativeMap(_)
+            | OpKind::VtableEq { .. } => return None,
+        }
+    }
+    None
 }
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
@@ -5721,6 +6271,10 @@ fn classify_host_payload_effect(payload: &HostPayload, interns: &Interns) -> Hos
 /// Computes the blocks reachable from `RBlockId(0)` when no custom panic hook can be installed
 /// (`StandardOperation::PanicHasCustomHook` always evaluates to `false` / `0`), pruning dead
 /// `panic_handler_with_hook` / `invoke_custom_hook` arms before `post_dce::panic_hook` runs.
+#[expect(
+    clippy::too_many_lines,
+    reason = "propagates constant has_custom_panic_hook booleans across single-store cells, block params, and switch edges"
+)]
 fn live_blocks_without_custom_panic_hook(
     func: &Func,
     table: &BTreeMap<JsName, LinkItem>,
@@ -5731,17 +6285,85 @@ fn live_blocks_without_custom_panic_hook(
     if n == 0 {
         return live;
     }
-    let mut hook_bool: HashMap<ValueId, bool> = HashMap::new();
+    // Pre-scan single-store non-addr-taken cells so `hook_bool` survives local spill cells.
+    let mut cell_store_counts: Vec<u32> = vec![0; func.cells.len()];
+    let mut cell_addr_taken: Vec<bool> = vec![false; func.cells.len()];
+    for block in &func.blocks {
+        for op in block.all_ops() {
+            match &op.kind {
+                OpKind::CellStore { cell, .. } => {
+                    cell_store_counts[cell.0 as usize] =
+                        cell_store_counts[cell.0 as usize].saturating_add(1);
+                }
+                OpKind::BorrowView {
+                    root: Root::Cell(c),
+                    ..
+                }
+                | OpKind::RawView {
+                    root: Root::Cell(c),
+                    ..
+                } => {
+                    cell_addr_taken[c.0 as usize] = true;
+                }
+                OpKind::Const(_)
+                | OpKind::Copy(_)
+                | OpKind::Move(_)
+                | OpKind::Aggregate { .. }
+                | OpKind::Repeat { .. }
+                | OpKind::Field { .. }
+                | OpKind::SetField { .. }
+                | OpKind::Discriminant(_)
+                | OpKind::SetDiscriminant { .. }
+                | OpKind::CellAlloc(_)
+                | OpKind::CellLoad(_)
+                | OpKind::BorrowView { .. }
+                | OpKind::RawView { .. }
+                | OpKind::SliceView { .. }
+                | OpKind::Deref(_)
+                | OpKind::StoreThrough { .. }
+                | OpKind::Binary { .. }
+                | OpKind::Unary { .. }
+                | OpKind::Cast { .. }
+                | OpKind::Call { .. }
+                | OpKind::Intrinsic { .. }
+                | OpKind::Host { .. }
+                | OpKind::Drop { .. }
+                | OpKind::Assert { .. }
+                | OpKind::SpillRead(_)
+                | OpKind::SpillWrite { .. }
+                | OpKind::NativeMap(_)
+                | OpKind::VtableEq { .. } => {}
+            }
+        }
+    }
+    // `Some(b)` = proven constant `b`; `None` (when key present) = conflicted / unknown.
+    let mut hook_bool: HashMap<ValueId, Option<bool>> = HashMap::new();
+    let mut cell_hook_bool: HashMap<CellId, bool> = HashMap::new();
+    let mut const_scalar_bool: HashMap<ValueId, bool> = HashMap::new();
     let mut queue = VecDeque::new();
     live[0] = true;
     queue.push_back(RBlockId(0));
     while let Some(bb) = queue.pop_front() {
         let block = &func.blocks[bb];
         for op in block.all_ops() {
+            if let OpKind::CellStore { cell, v } = &op.kind {
+                if cell_store_counts[cell.0 as usize] == 1 && !cell_addr_taken[cell.0 as usize] {
+                    if let Some(Some(val)) = hook_bool.get(v).copied() {
+                        cell_hook_bool.insert(*cell, val);
+                    }
+                }
+                continue;
+            }
             let Some(res) = op.result else {
                 continue;
             };
             match &op.kind {
+                OpKind::Const(ConstTree::Scalar { bits: 0, .. }) => {
+                    const_scalar_bool.insert(res, false);
+                }
+                OpKind::Const(ConstTree::Scalar { bits: 1, .. }) => {
+                    const_scalar_bool.insert(res, true);
+                }
                 OpKind::Call {
                     callee, semantic, ..
                 } => {
@@ -5762,12 +6384,20 @@ fn live_blocks_without_custom_panic_hook(
                                 })
                     );
                     if is_hook_check {
-                        hook_bool.insert(res, false);
+                        hook_bool.insert(res, Some(false));
+                    }
+                }
+                OpKind::CellLoad(cell) => {
+                    if let Some(&val) = cell_hook_bool.get(cell) {
+                        hook_bool.insert(res, Some(val));
                     }
                 }
                 OpKind::Copy(src) | OpKind::Move(src) => {
-                    if let Some(&val) = hook_bool.get(src) {
+                    if let Some(val) = hook_bool.get(src).copied() {
                         hook_bool.insert(res, val);
+                    }
+                    if let Some(&cb) = const_scalar_bool.get(src) {
+                        const_scalar_bool.insert(res, cb);
                     }
                 }
                 OpKind::Unary {
@@ -5775,8 +6405,33 @@ fn live_blocks_without_custom_panic_hook(
                     v,
                     ..
                 } => {
-                    if let Some(&val) = hook_bool.get(v) {
-                        hook_bool.insert(res, !val);
+                    if let Some(Some(val)) = hook_bool.get(v).copied() {
+                        hook_bool.insert(res, Some(!val));
+                    }
+                }
+                OpKind::Binary {
+                    op: bin_op @ (BinaryOp::Eq | BinaryOp::Ne),
+                    l,
+                    r,
+                    ..
+                } => {
+                    let resolved = match (
+                        hook_bool.get(l).copied().flatten(),
+                        const_scalar_bool.get(r).copied(),
+                        hook_bool.get(r).copied().flatten(),
+                        const_scalar_bool.get(l).copied(),
+                    ) {
+                        (Some(hv), Some(cv), _, _) | (_, _, Some(hv), Some(cv)) => {
+                            Some(if *bin_op == BinaryOp::Eq {
+                                hv == cv
+                            } else {
+                                hv != cv
+                            })
+                        }
+                        _ => None,
+                    };
+                    if let Some(val) = resolved {
+                        hook_bool.insert(res, Some(val));
                     }
                 }
                 OpKind::Cast {
@@ -5784,7 +6439,7 @@ fn live_blocks_without_custom_panic_hook(
                     v,
                     ..
                 } => {
-                    if let Some(&val) = hook_bool.get(v) {
+                    if let Some(val) = hook_bool.get(v).copied() {
                         hook_bool.insert(res, val);
                     }
                 }
@@ -5796,7 +6451,6 @@ fn live_blocks_without_custom_panic_hook(
                 | OpKind::Discriminant(_)
                 | OpKind::SetDiscriminant { .. }
                 | OpKind::CellAlloc(_)
-                | OpKind::CellLoad(_)
                 | OpKind::CellStore { .. }
                 | OpKind::BorrowView { .. }
                 | OpKind::RawView { .. }
@@ -5819,37 +6473,60 @@ fn live_blocks_without_custom_panic_hook(
                 | OpKind::VtableEq { .. } => {}
             }
         }
-        let mut push = |target: RBlockId| {
-            let ti = target.index();
-            if ti < n && !live[ti] {
+        let switch_scrut_val = match &block.term {
+            RTerm::Switch { scrut, .. } => hook_bool.get(scrut).copied().flatten(),
+            RTerm::Goto(_)
+            | RTerm::Return(_)
+            | RTerm::Unreachable
+            | RTerm::Throw(_)
+            | RTerm::Invoke { .. } => None,
+        };
+        let mut push_edge = |target: &BlockTarget| {
+            let ti = target.block.index();
+            if ti >= n {
+                return;
+            }
+            let target_blk = &func.blocks[target.block];
+            let mut param_changed = false;
+            for (&arg, &param) in target.args.iter().zip(target_blk.params.iter()) {
+                let incoming = hook_bool.get(&arg).copied().flatten();
+                match hook_bool.get(&param).copied() {
+                    None => {
+                        hook_bool.insert(param, incoming);
+                    }
+                    Some(prev) if prev != incoming => {
+                        if prev.is_some() {
+                            hook_bool.insert(param, None);
+                            param_changed = true;
+                        }
+                    }
+                    Some(_) => {}
+                }
+            }
+            if !live[ti] || param_changed {
                 live[ti] = true;
-                queue.push_back(target);
+                queue.push_back(target.block);
             }
         };
         match &block.term {
-            RTerm::Goto(t) => push(t.block),
+            RTerm::Goto(t) => push_edge(t),
             RTerm::Invoke { normal, unwind, .. } => {
-                push(normal.block);
-                push(unwind.block);
+                push_edge(normal);
+                push_edge(unwind);
             }
-            RTerm::Switch {
-                scrut,
-                cases,
-                default,
-                ..
-            } => {
-                if let Some(&val) = hook_bool.get(scrut) {
+            RTerm::Switch { cases, default, .. } => {
+                if let Some(val) = switch_scrut_val {
                     let expected = u128::from(val);
                     let chosen = cases
                         .iter()
                         .find(|c| c.value == expected)
-                        .map_or(default.block, |c| c.target.block);
-                    push(chosen);
+                        .map_or(default, |c| &c.target);
+                    push_edge(chosen);
                 } else {
                     for c in cases {
-                        push(c.target.block);
+                        push_edge(&c.target);
                     }
-                    push(default.block);
+                    push_edge(default);
                 }
             }
             RTerm::Return(_) | RTerm::Throw(_) | RTerm::Unreachable => {}
@@ -6000,8 +6677,11 @@ enum InterceptedStdCallEffect<'a> {
     /// whose only potential re-entrant Rust execution is `drop_glue` on dropped elements (plus
     /// bounds/capacity panic when `may_throw` is set).
     ElemDrop { drop_glue: &'a str, may_throw: bool },
-    /// Natively lowered op that may invoke dynamic or unresolved user destructors (`Rc<dyn Trait>`
-    /// drop or missing drop glue): fail closed as opaque.
+    /// Natively lowered `Rc<dyn Trait>` / `Arc<dyn Trait>` drop whose concrete `drop_in_place`
+    /// targets can be resolved via the closed-world [`CellVtableIndex`].
+    DynElemDrop { dyn_ty: TypeId },
+    /// Natively lowered op that may invoke dynamic or unresolved user destructors (missing drop
+    /// glue): fail closed as opaque.
     Opaque,
 }
 
@@ -6157,7 +6837,7 @@ fn classify_intercepted_std_call_effect<'a>(
                     if !ty_effectively_needs_drop_for_heap(types, pointee, heap, &BTreeSet::new()) {
                         return Some(InterceptedStdCallEffect::PureNonReentrant);
                     }
-                    return Some(InterceptedStdCallEffect::Opaque);
+                    return Some(InterceptedStdCallEffect::DynElemDrop { dyn_ty: pointee });
                 }
                 let check_ty = slice_elem.unwrap_or(pointee);
                 if !ty_effectively_needs_drop_for_heap(types, check_ty, heap, &BTreeSet::new()) {
@@ -6408,7 +7088,8 @@ impl<'a, F: Borrow<Func>> CallEffectGraphBuilder<'a, F> {
                         return match eff {
                             InterceptedStdCallEffect::PureNonReentrant
                             | InterceptedStdCallEffect::NonReentrantMayThrow => true,
-                            InterceptedStdCallEffect::Opaque => false,
+                            InterceptedStdCallEffect::Opaque
+                            | InterceptedStdCallEffect::DynElemDrop { .. } => false,
                             InterceptedStdCallEffect::ElemDrop { drop_glue, .. } => {
                                 if self
                                     .reach
@@ -6792,6 +7473,26 @@ impl<'a, F: Borrow<Func>> CallEffectGraphBuilder<'a, F> {
                                             is_opaque = true;
                                         }
                                     }
+                                    InterceptedStdCallEffect::DynElemDrop { dyn_ty } => {
+                                        if let Some(targets) = self.vtable_idx.resolve_drop_targets(
+                                            table,
+                                            &interns.types,
+                                            dyn_ty,
+                                        ) {
+                                            for s in targets {
+                                                if let Some(&target_idx) = self.name_to_idx.get(s) {
+                                                    self.add_edge(idx, target_idx);
+                                                } else if !table
+                                                    .get(s)
+                                                    .is_some_and(|it| heap.skips_hook(Some(it)))
+                                                {
+                                                    is_opaque = true;
+                                                }
+                                            }
+                                        } else {
+                                            is_opaque = true;
+                                        }
+                                    }
                                 }
                                 continue;
                             }
@@ -6901,8 +7602,26 @@ impl<'a, F: Borrow<Func>> CallEffectGraphBuilder<'a, F> {
                                     }
                                 }
                             }
-                            RCallee::Indirect { .. } => {
-                                is_opaque = true;
+                            RCallee::Indirect { function, .. } => {
+                                if let Some(s) =
+                                    resolve_local_const_fn_callee(func, interns, *function)
+                                {
+                                    if let Some(&target_idx) = self.name_to_idx.get(s) {
+                                        self.add_edge(idx, target_idx);
+                                    } else if table.get(s).is_some_and(|callee_item| {
+                                        crate::analysis::heap::is_dead_native_hook_item(
+                                            heap,
+                                            callee_item,
+                                        )
+                                    }) {
+                                    } else if self.is_non_opaque_diverging_panic_callee(s) {
+                                        may_throw = true;
+                                    } else {
+                                        is_opaque = true;
+                                    }
+                                } else {
+                                    is_opaque = true;
+                                }
                             }
                         }
                     }
@@ -7030,7 +7749,26 @@ impl<'a, F: Borrow<Func>> CallEffectGraphBuilder<'a, F> {
                     true
                 }
             }
-            DropGlue::Dynamic => true,
+            DropGlue::Dynamic => {
+                let Some(dyn_ty) = extract_dropped_dyn_ty(func, &interns.types, root, path) else {
+                    return true;
+                };
+                let Some(targets) =
+                    self.vtable_idx
+                        .resolve_drop_targets(table, &interns.types, dyn_ty)
+                else {
+                    return true;
+                };
+                let mut any_opaque = false;
+                for s in targets {
+                    if let Some(&target_idx) = self.name_to_idx.get(s) {
+                        self.add_edge(idx, target_idx);
+                    } else if !table.get(s).is_some_and(|it| heap.skips_hook(Some(it))) {
+                        any_opaque = true;
+                    }
+                }
+                any_opaque
+            }
         }
     }
 
@@ -8452,6 +9190,7 @@ impl<'a, 'b> RcCellAuditor<'a, 'b> {
             | GuardValClass::GuardRef(c)
             | GuardValClass::GuardResult(c)
             | GuardValClass::GuardOption(c, _)
+            | GuardValClass::GuardRefOption(c, _)
             | GuardValClass::GuardBothResult(c)
             | GuardValClass::GuardErr(c)
             | GuardValClass::GuardErrRef(c) => {
@@ -8816,6 +9555,11 @@ impl<'a, 'b> RcCellAuditor<'a, 'b> {
                     self.disq.cell.insert(c);
                 }
             }
+            GuardValClass::GuardRefOption(c, some_v) => {
+                if variant != Some(some_v) || field != 0 {
+                    self.disq.cell.insert(c);
+                }
+            }
             GuardValClass::GuardMixedResult(owners) => {
                 if !matches!((variant, field), (Some(0 | 1), 0)) {
                     for c in owners.into_iter().flatten() {
@@ -8844,6 +9588,7 @@ impl<'a, 'b> RcCellAuditor<'a, 'b> {
         match self.val_guard(base) {
             GuardValClass::GuardResult(_)
             | GuardValClass::GuardOption(_, _)
+            | GuardValClass::GuardRefOption(_, _)
             | GuardValClass::GuardBothResult(_)
             | GuardValClass::GuardMixedResult(_)
             | GuardValClass::GuardErr(_) => {}
@@ -8866,6 +9611,24 @@ impl<'a, 'b> RcCellAuditor<'a, 'b> {
             if view.active_cell.contains(&owner) {
                 let valid = if variant == some_v {
                     fields.len() == 1 && self.val_guard(fields[0]) == GuardValClass::Guard(owner)
+                } else {
+                    fields
+                        .iter()
+                        .all(|&f| self.val_guard(f) == GuardValClass::None)
+                };
+                if !valid {
+                    self.disq.cell.insert(owner);
+                    for &f in fields {
+                        self.disq_any_guard(self.val_guard(f));
+                    }
+                }
+                return;
+            }
+        }
+        if let Some(&(owner, some_v)) = view.discovery.guard_ref_option_to_cell.get(&ty) {
+            if view.active_cell.contains(&owner) {
+                let valid = if variant == some_v {
+                    fields.len() == 1 && self.val_guard(fields[0]) == GuardValClass::GuardRef(owner)
                 } else {
                     fields
                         .iter()
@@ -8939,6 +9702,7 @@ impl<'a, 'b> RcCellAuditor<'a, 'b> {
             | GuardValClass::GuardRef(c)
             | GuardValClass::GuardResult(c)
             | GuardValClass::GuardOption(c, _)
+            | GuardValClass::GuardRefOption(c, _)
             | GuardValClass::GuardBothResult(c)
             | GuardValClass::GuardErr(c) => {
                 self.disq.cell.insert(c);
@@ -8956,6 +9720,8 @@ impl<'a, 'b> RcCellAuditor<'a, 'b> {
             (GuardValClass::Guard(c1), GuardValClass::Guard(c2)) if c1 == c2 => {}
             (GuardValClass::GuardResult(c1), GuardValClass::GuardResult(c2)) if c1 == c2 => {}
             (GuardValClass::GuardOption(c1, _), GuardValClass::GuardOption(c2, _)) if c1 == c2 => {}
+            (GuardValClass::GuardRefOption(c1, _), GuardValClass::GuardRefOption(c2, _))
+                if c1 == c2 => {}
             (GuardValClass::GuardBothResult(c1), GuardValClass::GuardBothResult(c2))
                 if c1 == c2 => {}
             (GuardValClass::GuardMixedResult(a), GuardValClass::GuardMixedResult(b)) if a == b => {}
@@ -9009,6 +9775,9 @@ impl<'a, 'b> RcCellAuditor<'a, 'b> {
                 ) {
                     self.disq.cell.insert(c);
                 }
+            }
+            GuardValClass::GuardRefOption(c, _) => {
+                self.disq.cell.insert(c);
             }
             GuardValClass::GuardMixedResult(owners) => {
                 if !matches!(
@@ -9072,6 +9841,10 @@ impl<'a, 'b> RcCellAuditor<'a, 'b> {
         }
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "audits every CastKind (PointerCoercion, PtrToPtr, Transmute, DynUpcast) with fail-closed Rc/RefCell/guard checks"
+    )]
     fn audit_cast(&mut self, op: &Op, kind: &CastKind, v: ValueId, from: TypeId, to: TypeId) {
         let types = self.types();
         let view = self.cx.view;
@@ -9112,6 +9885,29 @@ impl<'a, 'b> RcCellAuditor<'a, 'b> {
                 {
                     // Preserves element/pointee types identically (no `CoerceUnsized` type change
                     // on any nested `RefCell`/`Mutex`/`RwLock`).
+                } else if let Some(elem_ty) =
+                    global_rc_array_to_slice_coercion_elem(types, from, to)
+                {
+                    // Direct `Rc<[T; N]> -> Rc<[T]>` / `Arc<[T; N]> -> Arc<[T]>` preserves element
+                    // type `T` identically (so inner `Rc<str>` / `RefCell` fields inside `T` stay
+                    // eligible!). Keep both outer `Rc<[T; N]>` and `Rc<[T]>` on baseline/`NativeRc`
+                    // because `lower/js/unsize.rs::try_coerce_rcfree_unsized` currently only lowers
+                    // `TypeKind::Dynamic` (not `TypeKind::Slice`).
+                    for outer_ty in [from, to] {
+                        if view.active_rc.contains(&outer_ty) {
+                            self.disq.rc.insert(outer_ty);
+                        }
+                        let peeled_outer = types.peeled(outer_ty);
+                        if view.active_rc.contains(&peeled_outer) {
+                            self.disq.rc.insert(peeled_outer);
+                        }
+                    }
+                    disq_guard_maps_for_ty(
+                        view.discovery,
+                        view.active_cell,
+                        elem_ty,
+                        &mut self.disq.cell,
+                    );
                 } else if let Some(outer_dyn) = classify_outer_dyn_coercion(types, from, to) {
                     match outer_dyn {
                         OuterDynCoercion::SafeRef => {
@@ -9141,6 +9937,13 @@ impl<'a, 'b> RcCellAuditor<'a, 'b> {
                                     }
                                     if let Some(&(owner, _)) =
                                         view.discovery.guard_option_to_cell.get(&check_ty)
+                                    {
+                                        if view.active_cell.contains(&owner) {
+                                            self.disq.cell.insert(owner);
+                                        }
+                                    }
+                                    if let Some(&(owner, _)) =
+                                        view.discovery.guard_ref_option_to_cell.get(&check_ty)
                                     {
                                         if view.active_cell.contains(&owner) {
                                             self.disq.cell.insert(owner);
@@ -9790,6 +10593,7 @@ impl<'a, 'b> RcCellAuditor<'a, 'b> {
                 GuardValClass::Guard(c)
                 | GuardValClass::GuardResult(c)
                 | GuardValClass::GuardOption(c, _)
+                | GuardValClass::GuardRefOption(c, _)
                 | GuardValClass::GuardBothResult(c) => {
                     self.disq.cell.insert(c);
                 }
@@ -9862,6 +10666,7 @@ impl<'a, 'b> RcCellAuditor<'a, 'b> {
                 }
                 GuardValClass::GuardRef(c)
                 | GuardValClass::GuardOption(c, _)
+                | GuardValClass::GuardRefOption(c, _)
                 | GuardValClass::GuardBothResult(c)
                 | GuardValClass::GuardErr(c)
                 | GuardValClass::GuardErrRef(c) => {
@@ -10141,6 +10946,11 @@ impl<'a, 'b> RcCellAuditor<'a, 'b> {
                     || (matches!(path, [Proj::Field { field: 0, .. }])
                         && is_cell_drop(c, CellOpKind::GuardDropGlue));
                 if !ok {
+                    self.disq.cell.insert(c);
+                }
+            }
+            GuardValClass::GuardRefOption(c, _) => {
+                if !matches!(glue, DropGlue::None) {
                     self.disq.cell.insert(c);
                 }
             }
@@ -10950,6 +11760,19 @@ impl<'a, 'b> GuardOverlapChecker<'a, 'b> {
                                 }
                                 self.check_direct_drop_glue_conflict(drop_glue, state);
                             }
+                            InterceptedStdCallEffect::DynElemDrop { dyn_ty } => {
+                                if let Some(targets) = self.cx.vtable_idx.resolve_drop_targets(
+                                    self.cx.table,
+                                    &self.interns.types,
+                                    dyn_ty,
+                                ) {
+                                    for s in targets {
+                                        self.check_direct_drop_glue_conflict(s, state);
+                                    }
+                                } else {
+                                    self.check_call_conflict(state, None, None, true, false);
+                                }
+                            }
                         }
                         return;
                     }
@@ -11047,8 +11870,14 @@ impl<'a, 'b> GuardOverlapChecker<'a, 'b> {
                             }
                         }
                     }
-                    RCallee::Indirect { .. } => {
-                        self.check_call_conflict(state, None, None, true, false);
+                    RCallee::Indirect { function, .. } => {
+                        if let Some(s) =
+                            resolve_local_const_fn_callee(self.func, self.interns, *function)
+                        {
+                            self.check_direct_callee_conflict(bi, oi, s, state);
+                        } else {
+                            self.check_call_conflict(state, None, None, true, false);
+                        }
                     }
                 }
             }
@@ -11073,6 +11902,20 @@ impl<'a, 'b> GuardOverlapChecker<'a, 'b> {
                     self.check_direct_drop_glue_conflict(s, state);
                 }
                 DropGlue::Dynamic => {
+                    if let Some(dyn_ty) =
+                        extract_dropped_dyn_ty(self.func, &self.interns.types, root, path)
+                    {
+                        if let Some(targets) = self.cx.vtable_idx.resolve_drop_targets(
+                            self.cx.table,
+                            &self.interns.types,
+                            dyn_ty,
+                        ) {
+                            for s in targets {
+                                self.check_direct_drop_glue_conflict(s, state);
+                            }
+                            return;
+                        }
+                    }
                     self.check_call_conflict(state, None, None, true, false);
                 }
             },
@@ -11333,6 +12176,7 @@ impl<'a, 'b> GuardOverlapChecker<'a, 'b> {
                         | GuardValClass::GuardRef(_)
                         | GuardValClass::GuardResult(_)
                         | GuardValClass::GuardOption(_, _)
+                        | GuardValClass::GuardRefOption(_, _)
                         | GuardValClass::GuardBothResult(_)
                         | GuardValClass::GuardMixedResult(_)
                         | GuardValClass::GuardErr(_)
@@ -11361,6 +12205,7 @@ impl<'a, 'b> GuardOverlapChecker<'a, 'b> {
                         GuardValClass::None
                         | GuardValClass::Guard(_)
                         | GuardValClass::GuardRef(_)
+                        | GuardValClass::GuardRefOption(_, _)
                         | GuardValClass::GuardErr(_)
                         | GuardValClass::GuardErrRef(_) => false,
                     };
@@ -11504,6 +12349,7 @@ impl<'a, 'b> GuardOverlapChecker<'a, 'b> {
                     | GuardValClass::GuardRef(_)
                     | GuardValClass::GuardResult(_)
                     | GuardValClass::GuardOption(_, _)
+                    | GuardValClass::GuardRefOption(_, _)
                     | GuardValClass::GuardBothResult(_)
                     | GuardValClass::GuardErr(_)
                     | GuardValClass::GuardErrRef(_) => None,
@@ -11644,6 +12490,7 @@ impl<'a, 'b> GuardOverlapChecker<'a, 'b> {
                                 | GuardValClass::Guard(_)
                                 | GuardValClass::GuardRef(_)
                                 | GuardValClass::GuardResult(_)
+                                | GuardValClass::GuardRefOption(_, _)
                                 | GuardValClass::GuardErr(_)
                                 | GuardValClass::GuardErrRef(_) => matches!(
                                     path.as_slice(),
@@ -12003,6 +12850,7 @@ fn collect_guard_option_discriminants(
                             | GuardValClass::Guard(_)
                             | GuardValClass::GuardRef(_)
                             | GuardValClass::GuardResult(_)
+                            | GuardValClass::GuardRefOption(_, _)
                             | GuardValClass::GuardBothResult(_)
                             | GuardValClass::GuardMixedResult(_)
                             | GuardValClass::GuardErr(_)

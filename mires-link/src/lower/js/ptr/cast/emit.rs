@@ -1608,6 +1608,100 @@ impl<'a> JsCx<'a> {
                     jsast::cond(cond_bare, q, jsast::cond(cond_win, q_buf, fb)),
                 );
             }
+            // 3b. `__rt.pod_window_slot(q[, w])` (e.g. `*const T -> *const [T; 1]` on a slice/slot
+            //     `O = { $b: [dep0], $o: 0, $l: 1 }`): `pod_window_slot` yields `{ $b: q.$b, $o: 0,
+            //     $w: a }` (with `a >= 1`), and `array_ref` skips the `held` branch because `$w !==
+            //     undefined` and returns `q.$b` directly whenever `q` is an unscaled, non-field-
+            //     backtracked, non-field-owned, zero-offset object whose `$b` is an `N`-element
+            //     JS `Array` (and `q.$w === undefined` when `w` is omitted so the nested-window
+            //     `[array_ref(q, q.$w)]` branch of `pod_window_slot` cannot trigger).
+            Expr::Call(callee, mut args)
+                if matches!(
+                    args.as_slice(),
+                    [jsast::ArgOrElem::Value(_)]
+                        | [jsast::ArgOrElem::Value(_), jsast::ArgOrElem::Value(_)]
+                ) && super::super::super::match_shim_member(&callee)
+                    == Some(ShimHelper::PodWindowSlot) =>
+            {
+                let mut seq = prefix;
+                let width_arg = if args.len() == 2 {
+                    let raw_w = args
+                        .pop()
+                        .and_then(jsast::ArgOrElem::into_value)
+                        .expect("2nd value arg");
+                    if matches!(raw_w, Expr::Ident(_) | Expr::Num(_)) {
+                        Some(raw_w)
+                    } else {
+                        let (w_stmt, w_id) = self.temp(raw_w);
+                        if let Stmt::ExprStmt(e) = w_stmt {
+                            seq.push(e);
+                        }
+                        Some(w_id)
+                    }
+                } else {
+                    None
+                };
+                let width_safe = width_arg
+                    .as_ref()
+                    .is_none_or(|w| matches!(w, Expr::Num(n) if n.is_finite() && *n >= 1.0));
+                let raw_q = args
+                    .pop()
+                    .and_then(jsast::ArgOrElem::into_value)
+                    .expect("1st value arg");
+                let q = if matches!(raw_q, Expr::Ident(_)) {
+                    raw_q
+                } else {
+                    let (q_stmt, q_id) = self.temp(raw_q);
+                    if let Stmt::ExprStmt(e) = q_stmt {
+                        seq.push(e);
+                    }
+                    q_id
+                };
+                let mut win_args = vec![q.clone()];
+                if let Some(w) = width_arg.clone() {
+                    win_args.push(w);
+                }
+                let fb = fallback_args(shim_call(ShimHelper::PodWindowSlot, win_args));
+                if !width_safe {
+                    return sequenced_vec(seq, fb);
+                }
+                let q_buf = ptr::slot_buf(q.clone());
+                let base_guards = and(
+                    and(
+                        and(
+                            is_obj(&q),
+                            jsast::binary(
+                                BinOp::StrictEq,
+                                ptr::prop(q.clone(), ptr::PtrProp::FieldParent),
+                                jsast::undefined(),
+                            ),
+                        ),
+                        and(
+                            jsast::binary(
+                                BinOp::StrictEq,
+                                ptr::slot_scale(q.clone()),
+                                jsast::undefined(),
+                            ),
+                            jsast::binary(
+                                BinOp::StrictNe,
+                                ptr::prop(q.clone(), ptr::PtrProp::FieldOwned),
+                                jsast::num(1),
+                            ),
+                        ),
+                    ),
+                    jsast::binary(BinOp::StrictEq, ptr::slot_off(q.clone()), jsast::num(0)),
+                );
+                let shape_guards = if width_arg.is_none() {
+                    and(
+                        base_guards,
+                        jsast::binary(BinOp::StrictEq, ptr::slot_window(q), jsast::undefined()),
+                    )
+                } else {
+                    base_guards
+                };
+                let cond = and(shape_guards, is_js_array_len(&q_buf));
+                return sequenced_vec(seq, jsast::cond(cond, q_buf, fb));
+            }
             other => sequenced_vec(prefix, other),
         };
 
@@ -2525,6 +2619,10 @@ mod tests {
     use std::num::NonZeroU64;
 
     #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "self-contained fixture verifying all identity-free plain-array fast-path shapes and fail-closed negatives"
+    )]
     fn raw_array_to_ref_elides_array_ref_for_identity_free_plain_arrays_and_fails_closed() {
         let mut interns = Interns::default();
         let t_unit = TypeId(1);
@@ -2719,6 +2817,56 @@ mod tests {
             "zero-offset window slot over plain [Dep; 1] must elide array_ref and omit 0 === 0: {win_js}"
         );
 
+        // 3b. `__rt.pod_window_slot(q)` (1-arg) and `__rt.pod_window_slot(q, 1)` (2-arg)
+        let pws1_expr = cx.raw_array_to_ref(
+            t_arr1,
+            t_dep,
+            1,
+            shim_call(ShimHelper::PodWindowSlot, vec![jsast::id("q")]),
+        );
+        let pws1_js = jsast::expr_to_string(&pws1_expr);
+        assert!(
+            pws1_js.contains("q.$fp === undefined")
+                && pws1_js.contains("q.$s === undefined")
+                && pws1_js.contains("q.$f !== 1")
+                && pws1_js.contains("q.$o === 0")
+                && pws1_js.contains("q.$w === undefined")
+                && pws1_js.contains("Array.isArray(q.$b) && q.$b.length === 1")
+                && pws1_js.contains("? q.$b :")
+                && pws1_js.contains("__rt.array_ref(__rt.pod_window_slot(q), 1, 12)"),
+            "identity-free 1-arg pod_window_slot([Dep; 1]) must fast-path q.$b and preserve fallback: {pws1_js}"
+        );
+        let pws2_expr = cx.raw_array_to_ref(
+            t_arr1,
+            t_dep,
+            1,
+            shim_call(
+                ShimHelper::PodWindowSlot,
+                vec![jsast::id("q"), jsast::num(1)],
+            ),
+        );
+        let pws2_js = jsast::expr_to_string(&pws2_expr);
+        assert!(
+            pws2_js.contains("Array.isArray(q.$b) && q.$b.length === 1")
+                && !pws2_js.contains("q.$w === undefined")
+                && pws2_js.contains("__rt.array_ref(__rt.pod_window_slot(q, 1), 1, 12)"),
+            "identity-free 2-arg pod_window_slot(q, 1) must fast-path q.$b and preserve fallback: {pws2_js}"
+        );
+        let pws_dyn_expr = cx.raw_array_to_ref(
+            t_arr1,
+            t_dep,
+            1,
+            shim_call(
+                ShimHelper::PodWindowSlot,
+                vec![jsast::id("q"), jsast::id("w")],
+            ),
+        );
+        assert_eq!(
+            jsast::expr_to_string(&pws_dyn_expr),
+            "__rt.array_ref(__rt.pod_window_slot(q, w), 1, 12)",
+            "SOUNDNESS: dynamic width pod_window_slot MUST fail closed to __rt.array_ref"
+        );
+
         // 4. General flat slice / slot `q` (`{ $b, $o, $l }` or `{ $b: obj, $o: "deps" }`)
         let slice_expr = cx.raw_array_to_ref(t_arr1, t_dep, 1, jsast::id("q"));
         let slice_js = jsast::expr_to_string(&slice_expr);
@@ -2748,6 +2896,18 @@ mod tests {
             jsast::expr_to_string(&esc_expr),
             "__rt.array_ref(__rt.unref(q), 1, 12)",
             "escaping &[Dep; 1] MUST fail closed to __rt.array_ref"
+        );
+
+        let esc_pws_expr = cx_esc.raw_array_to_ref(
+            t_arr1,
+            t_dep,
+            1,
+            shim_call(ShimHelper::PodWindowSlot, vec![jsast::id("q")]),
+        );
+        assert_eq!(
+            jsast::expr_to_string(&esc_pws_expr),
+            "__rt.array_ref(__rt.pod_window_slot(q), 1, 12)",
+            "SOUNDNESS: escaping &[Dep; 1] pod_window_slot MUST fail closed to __rt.array_ref"
         );
 
         // 6. Fail closed when `raw_byte_derefs` is active

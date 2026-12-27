@@ -45,8 +45,7 @@ pub(crate) use classify::{
     BaselineStringLayout, PackedTupleSpec,
 };
 pub(crate) use collection::{
-    emit_adaptive_promote_stmts, emit_pre_dict_stmts, rewrite_collection_with_proofs,
-    rewrite_hash_aux_with_proofs,
+    emit_adaptive_promote_stmts, rewrite_collection_with_proofs, rewrite_hash_aux_with_proofs,
 };
 #[cfg(test)]
 pub(crate) use collection::{rewrite_collection, rewrite_collection_with_config, rewrite_hash_aux};
@@ -202,6 +201,11 @@ pub(crate) struct MapProofs {
     /// have unobserved `String::capacity` (and unobserved `&String` pointer identity when `SetIter`
     /// is live), allowing `SetIntoIter`/`SetIter` to decode JS strings directly as `{ s: k, cap: k.length }`.
     pub string_key_cap_unobserved: bool,
+    /// `true` when every reachable `BTreeMap::Values::{next, next_back}` result for this map is
+    /// proven to be dereferenced immediately before any call/effect or loop back-edge (and the
+    /// iterator is never aliased or exported), allowing a single reusable per-iterator `$s` slot
+    /// object for direct values instead of allocating `{ $b, $o }` on every `.next()` step.
+    pub btree_values_reuse_slot: bool,
 }
 
 /// Whole-map lowering options chosen by `plan/native_types.rs` for one committed

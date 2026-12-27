@@ -599,6 +599,14 @@ impl<'a> JsCx<'a> {
                             operand
                         },
                     )
+                } else if *kind == mires_object::jir::semantic::CastKind::PointerCoercion {
+                    if let Some(direct) = self.try_emit_box_array_unsize(result, *v, *from, *to)? {
+                        Ok(direct)
+                    } else {
+                        let operand = self.expr_of(*v)?;
+                        let norm = self.u32_norm(result);
+                        self.cast_with_norm_val(*kind, *from, *to, operand, Some(*v), norm)
+                    }
                 } else {
                     let operand = self.expr_of(*v)?;
                     let norm = self.u32_norm(result);
@@ -3852,13 +3860,36 @@ impl<'a> JsCx<'a> {
             return false;
         }
 
+        // Helper: peel pure `Copy`/`Move`/`Subtype` aliases on a value.
+        let peel_simple = |mut x: ValueId| -> ValueId {
+            for _ in 0..6 {
+                let Some(def) = self.def_of(x) else {
+                    break;
+                };
+                match def.kind {
+                    OpKind::Copy(inner)
+                    | OpKind::Move(inner)
+                    | OpKind::Cast {
+                        kind: mires_object::jir::semantic::CastKind::Subtype,
+                        v: inner,
+                        ..
+                    } => x = inner,
+                    _ => break,
+                }
+            }
+            x
+        };
         // Helper: trace a value to the unwrapped `some_variant`/`some_field` payload of `src`.
         let matches_unwrapped = |mut v: ValueId, src: TypeofUnionDiscrSrc| -> bool {
+            let src_peeled = match src {
+                TypeofUnionDiscrSrc::Value(t) => TypeofUnionDiscrSrc::Value(peel_simple(t)),
+                TypeofUnionDiscrSrc::RefDeref(p) => TypeofUnionDiscrSrc::RefDeref(peel_simple(p)),
+            };
             let mut saw_unwrap = false;
             for _ in 0..8 {
                 if saw_unwrap {
-                    if let TypeofUnionDiscrSrc::Value(target) = src {
-                        if v == target {
+                    if let TypeofUnionDiscrSrc::Value(target) = src_peeled {
+                        if v == target || peel_simple(v) == target {
                             return true;
                         }
                     }
@@ -3867,7 +3898,13 @@ impl<'a> JsCx<'a> {
                     return false;
                 };
                 match &def.kind {
-                    OpKind::Copy(inner) | OpKind::Move(inner) => v = *inner,
+                    OpKind::Copy(inner)
+                    | OpKind::Move(inner)
+                    | OpKind::Cast {
+                        kind: mires_object::jir::semantic::CastKind::Subtype,
+                        v: inner,
+                        ..
+                    } => v = *inner,
                     OpKind::Field {
                         base,
                         variant,
@@ -3877,8 +3914,9 @@ impl<'a> JsCx<'a> {
                         v = *base;
                     }
                     OpKind::Deref(ptr) => {
-                        if let TypeofUnionDiscrSrc::RefDeref(target_ptr) = src {
-                            if saw_unwrap && *ptr == target_ptr {
+                        if let TypeofUnionDiscrSrc::RefDeref(target_ptr) = src_peeled {
+                            if saw_unwrap && (*ptr == target_ptr || peel_simple(*ptr) == target_ptr)
+                            {
                                 return true;
                             }
                         }
@@ -3916,8 +3954,8 @@ impl<'a> JsCx<'a> {
                                         ] if *dv == some_variant && *pf == some_field
                                     )
                                 {
-                                    if let TypeofUnionDiscrSrc::RefDeref(target_ptr) = src {
-                                        if *base == target_ptr {
+                                    if let TypeofUnionDiscrSrc::RefDeref(target_ptr) = src_peeled {
+                                        if *base == target_ptr || peel_simple(*base) == target_ptr {
                                             return true;
                                         }
                                     }
@@ -4305,26 +4343,33 @@ impl<'a> JsCx<'a> {
             let Some(def) = self.def_of(ptr_v) else {
                 return Ok(None);
             };
-            match def.kind {
+            match &def.kind {
                 OpKind::Copy(inner)
                 | OpKind::Move(inner)
                 | OpKind::Cast {
                     kind: CastKind::PtrToPtr | CastKind::Subtype | CastKind::Transmute,
                     v: inner,
                     ..
-                } => ptr_v = inner,
+                } => ptr_v = *inner,
+                OpKind::BorrowView {
+                    root: Root::Value(inner),
+                    path,
+                    mutable: false,
+                } if matches!(path.as_slice(), [mires_jir_ssa::repr::Proj::Deref]) => {
+                    ptr_v = *inner;
+                }
                 OpKind::Binary {
                     op: BinaryOp::Offset,
                     l,
                     r,
                     ty,
                 } => {
-                    if self.table.pointer_form(self.table.peeled(ty)) != Some(PointerForm::Slot) {
+                    if self.table.pointer_form(self.table.peeled(*ty)) != Some(PointerForm::Slot) {
                         return Ok(None);
                     }
-                    let base = self.expr_of(l)?;
+                    let base = self.expr_of(*l)?;
                     let base_id = self.bind_temp_if_needed(base, prelude);
-                    let idx = self.expr_of(r)?;
+                    let idx = self.expr_of(*r)?;
                     let off = jsast::binary(
                         BinOp::Add,
                         jsast::member(base_id.clone(), mires_jsast::ptr::OFF),
@@ -4339,6 +4384,214 @@ impl<'a> JsCx<'a> {
             }
         }
         Ok(None)
+    }
+
+    /// Direct zero-helper unsizing for `Box<[E; N]> -> Box<[E]>` (`CastKind::PointerCoercion`)
+    /// when typed SSA proves `v` originates from an unregistered `StandardOperation::BoxNew(arr)`
+    /// (`{ $b: [arr], $o: 0 }` with zero `_blk` or `_boxes` tracking), eliding
+    /// `__rt.unwindow_slice(X, N)` (and eliminating the dead wrapper `X` when `arr` itself is a
+    /// safe non-mutated local/param).
+    ///
+    /// Strictly fails closed when `!opts.is_optimized()`, `!is_unregistered_typed_heap()`,
+    /// `raw_byte_derefs`, `World2Linear`, `needs_box_tracking`, `PodFlat`/`FlatI64Array`/`SoA`,
+    /// `len == 0`, ZST element, unboxed `Box`, or non-`BoxNew` source.
+    fn try_emit_box_array_unsize(
+        &mut self,
+        result: ValueId,
+        v: ValueId,
+        from: TypeId,
+        to: TypeId,
+    ) -> Res<Option<Expr>> {
+        use mires_object::jir::semantic::{CallSemantic, CastKind, StandardOperation};
+
+        let table = self.table;
+        if !self.opts.is_optimized()
+            || !self.heap().is_unregistered_typed_heap()
+            || self.plans.byte_views.raw_byte_derefs()
+            || self.heap().is_unboxed_box_ty(table, from)
+            || !matches!(value::kind(table, from), Some(TypeKind::Adt { .. }))
+            || !matches!(value::kind(table, to), Some(TypeKind::Adt { .. }))
+        {
+            return Ok(None);
+        }
+        let sum = self.ptr_summary_of_val(Some(v));
+        if sum.world.is_world2_linear()
+            || sum.world.needs_w2_guard()
+            || sum.byte_view.raw_byte_derefs()
+        {
+            return Ok(None);
+        }
+
+        // Peel transparent wrappers (`Box -> Unique -> NonNull -> *const/*mut [E; N]` and `*const/*mut [E]`).
+        let mut cur_from = from;
+        let mut cur_to = to;
+        for _ in 0..8 {
+            if let (Some(ff), Some(tf)) = (
+                table.transparent_field(cur_from),
+                table.transparent_field(cur_to),
+            ) {
+                cur_from = ff.ty;
+                cur_to = tf.ty;
+            } else {
+                break;
+            }
+        }
+        let (
+            Some(TypeKind::RawPointer {
+                pointee: src_pt, ..
+            }),
+            Some(TypeKind::RawPointer {
+                pointee: dst_pt, ..
+            }),
+        ) = (value::kind(table, cur_from), value::kind(table, cur_to))
+        else {
+            return Ok(None);
+        };
+        let (Some(TypeKind::Array { element, length }), Some(TypeKind::Slice(slice_elem))) = (
+            value::kind(table, table.peeled(*src_pt)),
+            value::kind(table, table.peeled(*dst_pt)),
+        ) else {
+            return Ok(None);
+        };
+        let len = *length;
+        let arr_ty = *src_pt;
+        if len == 0
+            || table.peeled(*element) != table.peeled(*slice_elem)
+            || table.is_zst(*element)
+            || self.pod_flat_layout(table.peeled(arr_ty)).is_some()
+            || self.flat_i64_array_info(table.peeled(arr_ty)).is_some()
+            || self.soa_layout(*element).is_some()
+            || self.heap().needs_box_tracking(table, arr_ty)
+        {
+            return Ok(None);
+        }
+
+        // Trace `v` back through pure single-field transparent `Aggregate`/`Move`/`Copy`/
+        // `Cast(Transmute|PtrToPtr|Subtype)` hops to a `StandardOperation::BoxNew(arr_arg)`.
+        let mut cur = v;
+        let mut chain = vec![v];
+        let mut box_new_hit: Option<(ValueId, ValueId)> = None;
+        for _ in 0..8 {
+            let Some(def) = self.def_of(cur) else {
+                break;
+            };
+            match &def.kind {
+                OpKind::Copy(inner)
+                | OpKind::Move(inner)
+                | OpKind::Cast {
+                    kind: CastKind::Transmute | CastKind::PtrToPtr | CastKind::Subtype,
+                    v: inner,
+                    ..
+                } => {
+                    cur = *inner;
+                    chain.push(cur);
+                }
+                OpKind::Aggregate {
+                    active_field: None,
+                    fields,
+                    ..
+                } => {
+                    let cur_ty = self.func.values[cur].ty;
+                    let Some(tf) = table.transparent_field(cur_ty) else {
+                        break;
+                    };
+                    let Some(&inner) = fields.get(tf.field.as_usize()) else {
+                        break;
+                    };
+                    cur = inner;
+                    chain.push(cur);
+                }
+                OpKind::Call {
+                    semantic: CallSemantic::Standard(StandardOperation::BoxNew),
+                    args,
+                    ..
+                } if args.len() == 1 => {
+                    let arr_arg = args[0];
+                    if table.peeled(self.func.values[arr_arg].ty) == table.peeled(arr_ty)
+                        && self.elided_box_new_unboxed_box_target(cur).is_none()
+                        && self.elided_box_new_dyn_unsize_target(cur).is_none()
+                    {
+                        box_new_hit = Some((cur, arr_arg));
+                    }
+                    break;
+                }
+                _ => break,
+            }
+        }
+        let Some((box_val, arr_arg)) = box_new_hit else {
+            return Ok(None);
+        };
+
+        // If `box_val` and `result` sit in the same block with no intervening uses of `chain`,
+        // and `arr_arg` is a non-inline, never-reassigned local/param, emit `{ $b: arr_arg, $o: 0,
+        // $l: N }` directly so `X = { $b: [arr_arg], $o: 0 }` is dead and swept by `fn_opt`.
+        let arr_direct_safe = !self.is_inline(arr_arg)
+            && (self.func.params().contains(&arr_arg) || self.val_name_is_exclusive(arr_arg))
+            && self.func.blocks.iter().all(|blk| {
+                let mut box_idx = None;
+                let mut res_idx = None;
+                for (oi, op) in blk.plain_ops.iter().enumerate() {
+                    if op.result == Some(box_val) {
+                        box_idx = Some(oi);
+                    }
+                    if op.result == Some(result) {
+                        res_idx = Some(oi);
+                    }
+                    if matches!(
+                        &op.kind,
+                        OpKind::BorrowView {
+                            root: Root::Value(r),
+                            mutable: true,
+                            ..
+                        } | OpKind::RawView {
+                            root: Root::Value(r),
+                            mutable: true,
+                            ..
+                        } if *r == arr_arg
+                    ) || matches!(
+                        &op.kind,
+                        OpKind::SetField { base, .. } | OpKind::SetDiscriminant { base, .. }
+                            if *base == arr_arg
+                    ) {
+                        return false;
+                    }
+                }
+                if let (Some(bi), Some(ri)) = (box_idx, res_idx) {
+                    if bi >= ri {
+                        return false;
+                    }
+                    for op in &blk.plain_ops[bi + 1..ri] {
+                        let is_chain_op = op.result.is_some_and(|r| chain.contains(&r));
+                        if is_chain_op {
+                            continue;
+                        }
+                        let mut touches_chain = false;
+                        op.kind.for_each_use(|u| {
+                            if chain.contains(&u) {
+                                touches_chain = true;
+                            }
+                        });
+                        if touches_chain {
+                            return false;
+                        }
+                    }
+                } else if box_idx.is_some() || res_idx.is_some() {
+                    return false;
+                }
+                true
+            });
+
+        let buf_expr = if arr_direct_safe {
+            self.expr_of(arr_arg)?
+        } else {
+            let operand = self.expr_of(v)?;
+            jsast::index(mires_jsast::ptr::slot_buf(operand), jsast::num(0))
+        };
+        Ok(Some(mires_jsast::ptr::fat_slice(
+            buf_expr,
+            jsast::num(0),
+            jsast::num(len as f64),
+        )))
     }
 
     /// Fast path for inlined IEEE-754 `f64::total_cmp` (`bits = transmute(x: f64 -> u64/i64);
@@ -10128,6 +10381,562 @@ mod tests {
             assert!(
                 !js_extra_use.contains("1 /"),
                 "SOUNDNESS: extra use of intermediate bits MUST fail closed:\n{js_extra_use}"
+            );
+        }
+
+        // 4. Wave 7 Task 1b (`NativeRcDeref` over `BorrowView(Value(BorrowView(Transmute(Offset), [Deref])), [Deref, Downcast(1), Field(0)])`)
+        //    and Task 4b (`Box<[Dep; 2]> -> Box<[Dep]>` direct unsizing from `BoxNew` + fail-closed):
+        {
+            let a4 = NonZeroU64::new(4).unwrap();
+            let a8 = NonZeroU64::new(8).unwrap();
+            let mut interns = Interns::new();
+            let s_data = interns.intern_str("Data");
+            let s_x = interns.intern_str("x");
+            let s_rc = interns.intern_str("Rc");
+            let s_opt = interns.intern_str("Option");
+            let s_none = interns.intern_str("None");
+            let s_some = interns.intern_str("Some");
+            let s_box = interns.intern_str("Box");
+            let s_box_new = interns.intern_str("mires_box_new");
+            let s_native_rc_deref = interns.intern_str("alloc$rc$Rc$deref");
+
+            let t_u32 = TypeId(1);
+            let t_usize = TypeId(2);
+            let t_data = TypeId(3);
+            let t_ref_data = TypeId(4);
+            let t_rc = TypeId(5);
+            let t_ref_rc = TypeId(6);
+            let t_opt_rc = TypeId(7);
+            let t_raw_opt = TypeId(8);
+            let t_ref_opt = TypeId(9);
+            let t_arr2 = TypeId(10);
+            let t_slice = TypeId(11);
+            let t_raw_arr2 = TypeId(12);
+            let t_raw_slice = TypeId(13);
+            let t_box_arr2 = TypeId(14);
+            let t_box_slice = TypeId(15);
+
+            interns.types.insert(TypeDescriptor {
+                id: t_u32,
+                name: None,
+                kind: TypeKind::Integer {
+                    signed: false,
+                    width: IntWidth::W32,
+                },
+                layout: LayoutFacts::sized(4, a4),
+                js: JsFacts::plain(t_u32),
+            });
+            interns.types.insert(TypeDescriptor {
+                id: t_usize,
+                name: None,
+                kind: TypeKind::Integer {
+                    signed: false,
+                    width: IntWidth::W32,
+                },
+                layout: LayoutFacts::sized(4, a4),
+                js: JsFacts::plain(t_usize),
+            });
+            interns.types.insert(TypeDescriptor {
+                id: t_data,
+                name: Some(s_data),
+                kind: TypeKind::Adt {
+                    def: def(71),
+                    args: Vec::new(),
+                    abi: NominalAbi::Rust,
+                    boundary: PinnedBoundary::None,
+                    kind: AdtKind::Struct {
+                        name: s_data,
+                        fields: IndexVec::from(vec![FieldDescriptor {
+                            key: FieldKey::Name(s_x),
+                            ty: t_u32,
+                            offset: 0,
+                        }]),
+                        meta: StructMeta::default(),
+                    },
+                },
+                layout: LayoutFacts::sized(4, a4),
+                js: JsFacts {
+                    is_indirect: true,
+                    needs_clone: true,
+                    ..JsFacts::plain(t_data)
+                },
+            });
+            interns.types.insert(TypeDescriptor {
+                id: t_ref_data,
+                name: None,
+                kind: TypeKind::Reference {
+                    pointee: t_data,
+                    mutable: false,
+                },
+                layout: LayoutFacts::sized(8, a8),
+                js: JsFacts {
+                    shape: JsShape::Pointer(PointerForm::Thin),
+                    ..JsFacts::plain(t_ref_data)
+                },
+            });
+            interns.types.insert(TypeDescriptor {
+                id: t_rc,
+                name: Some(s_rc),
+                kind: TypeKind::Adt {
+                    def: def(72),
+                    args: vec![t_data],
+                    abi: NominalAbi::Rust,
+                    boundary: PinnedBoundary::None,
+                    kind: AdtKind::Struct {
+                        name: s_rc,
+                        fields: IndexVec::from(vec![FieldDescriptor {
+                            key: FieldKey::Index(0),
+                            ty: t_ref_data,
+                            offset: 0,
+                        }]),
+                        meta: StructMeta {
+                            candidate: StructCandidate::Rc(HeapAllocator::Global),
+                            ..StructMeta::default()
+                        },
+                    },
+                },
+                layout: LayoutFacts::sized(8, a8),
+                js: JsFacts {
+                    is_indirect: false,
+                    needs_clone: false,
+                    ..JsFacts::plain(t_rc)
+                },
+            });
+            interns.types.insert(TypeDescriptor {
+                id: t_ref_rc,
+                name: None,
+                kind: TypeKind::Reference {
+                    pointee: t_rc,
+                    mutable: false,
+                },
+                layout: LayoutFacts::sized(8, a8),
+                js: JsFacts {
+                    shape: JsShape::Pointer(PointerForm::Slot),
+                    ..JsFacts::plain(t_ref_rc)
+                },
+            });
+            interns.types.insert(TypeDescriptor {
+                id: t_opt_rc,
+                name: Some(s_opt),
+                kind: TypeKind::Adt {
+                    def: def(73),
+                    args: vec![t_rc],
+                    abi: NominalAbi::Rust,
+                    boundary: PinnedBoundary::None,
+                    kind: AdtKind::Enum {
+                        variants: IndexVec::from(vec![
+                            VariantDescriptor {
+                                name: s_none,
+                                logical_discr: 0,
+                                fields: IndexVec::new(),
+                            },
+                            VariantDescriptor {
+                                name: s_some,
+                                logical_discr: 1,
+                                fields: IndexVec::from(vec![FieldDescriptor {
+                                    key: FieldKey::Index(0),
+                                    ty: t_rc,
+                                    offset: 0,
+                                }]),
+                            },
+                        ]),
+                        tag_layout: EnumTagLayout::None,
+                        result_ok_variant: None,
+                        tag_key: None,
+                        meta: EnumMeta::default(),
+                    },
+                },
+                layout: LayoutFacts::sized(8, a8),
+                js: JsFacts {
+                    is_indirect: false,
+                    needs_clone: false,
+                    shape: JsShape::Enum(WireEnumRepr::Tag { fieldless: false }),
+                    ..JsFacts::plain(t_opt_rc)
+                },
+            });
+            interns.types.set_specialized_enum_repr(
+                t_opt_rc,
+                SpecializedEnumRepr::NullNiche {
+                    none_variant: VariantIdx(0),
+                    some_variant: VariantIdx(1),
+                },
+            );
+            interns.types.insert(TypeDescriptor {
+                id: t_raw_opt,
+                name: None,
+                kind: TypeKind::RawPointer {
+                    pointee: t_opt_rc,
+                    mutable: false,
+                },
+                layout: LayoutFacts::sized(8, a8),
+                js: JsFacts {
+                    shape: JsShape::Pointer(PointerForm::Slot),
+                    ..JsFacts::plain(t_raw_opt)
+                },
+            });
+            interns.types.insert(TypeDescriptor {
+                id: t_ref_opt,
+                name: None,
+                kind: TypeKind::Reference {
+                    pointee: t_opt_rc,
+                    mutable: false,
+                },
+                layout: LayoutFacts::sized(8, a8),
+                js: JsFacts {
+                    shape: JsShape::Pointer(PointerForm::Slot),
+                    ..JsFacts::plain(t_ref_opt)
+                },
+            });
+            interns.types.insert(TypeDescriptor {
+                id: t_arr2,
+                name: None,
+                kind: TypeKind::Array {
+                    element: t_data,
+                    length: 2,
+                },
+                layout: LayoutFacts::sized(8, a4),
+                js: JsFacts {
+                    is_indirect: true,
+                    needs_clone: true,
+                    ..JsFacts::plain(t_arr2)
+                },
+            });
+            interns.types.insert(TypeDescriptor {
+                id: t_slice,
+                name: None,
+                kind: TypeKind::Slice(t_data),
+                layout: LayoutFacts::unsized_layout(0, a4),
+                js: JsFacts {
+                    is_indirect: true,
+                    needs_clone: true,
+                    ..JsFacts::plain(t_slice)
+                },
+            });
+            interns.types.insert(TypeDescriptor {
+                id: t_raw_arr2,
+                name: None,
+                kind: TypeKind::RawPointer {
+                    pointee: t_arr2,
+                    mutable: true,
+                },
+                layout: LayoutFacts::sized(4, a4),
+                js: JsFacts {
+                    shape: JsShape::Pointer(PointerForm::Slot),
+                    ..JsFacts::plain(t_raw_arr2)
+                },
+            });
+            interns.types.insert(TypeDescriptor {
+                id: t_raw_slice,
+                name: None,
+                kind: TypeKind::RawPointer {
+                    pointee: t_slice,
+                    mutable: true,
+                },
+                layout: LayoutFacts::sized(8, a4),
+                js: JsFacts {
+                    shape: JsShape::Pointer(PointerForm::FatSlice),
+                    ..JsFacts::plain(t_raw_slice)
+                },
+            });
+            interns.types.insert(TypeDescriptor {
+                id: t_box_arr2,
+                name: Some(s_box),
+                kind: TypeKind::Adt {
+                    def: def(74),
+                    args: vec![t_arr2],
+                    abi: NominalAbi::Rust,
+                    boundary: PinnedBoundary::None,
+                    kind: AdtKind::Struct {
+                        name: s_box,
+                        fields: IndexVec::from(vec![FieldDescriptor {
+                            key: FieldKey::Index(0),
+                            ty: t_raw_arr2,
+                            offset: 0,
+                        }]),
+                        meta: StructMeta::default(),
+                    },
+                },
+                layout: LayoutFacts::sized(4, a4),
+                js: JsFacts {
+                    peeled: t_raw_arr2,
+                    transparent: Some(mires_object::jir::types::TransparentField {
+                        field: FieldIdx(0),
+                        ty: t_raw_arr2,
+                    }),
+                    shape: JsShape::Pointer(PointerForm::Slot),
+                    ..JsFacts::plain(t_box_arr2)
+                },
+            });
+            interns.types.insert(TypeDescriptor {
+                id: t_box_slice,
+                name: Some(s_box),
+                kind: TypeKind::Adt {
+                    def: def(74),
+                    args: vec![t_slice],
+                    abi: NominalAbi::Rust,
+                    boundary: PinnedBoundary::None,
+                    kind: AdtKind::Struct {
+                        name: s_box,
+                        fields: IndexVec::from(vec![FieldDescriptor {
+                            key: FieldKey::Index(0),
+                            ty: t_raw_slice,
+                            offset: 0,
+                        }]),
+                        meta: StructMeta::default(),
+                    },
+                },
+                layout: LayoutFacts::sized(8, a4),
+                js: JsFacts {
+                    peeled: t_raw_slice,
+                    transparent: Some(mires_object::jir::types::TransparentField {
+                        field: FieldIdx(0),
+                        ty: t_raw_slice,
+                    }),
+                    shape: JsShape::Pointer(PointerForm::FatSlice),
+                    ..JsFacts::plain(t_box_slice)
+                },
+            });
+
+            // Task 1b: nested `[Deref]` BorrowView over `Offset` -> `NativeRcDeref` elides `{$b,$o}`!
+            let mut b1 = FuncBuilder::new(
+                item(75),
+                Signature {
+                    abi: AbiSignature {
+                        parameters: 2,
+                        ..AbiSignature::default()
+                    },
+                    arguments: vec![t_raw_opt, t_usize],
+                    result: t_u32,
+                },
+            );
+            let e = FuncBuilder::ENTRY;
+            let ptr = b1.param(t_raw_opt, origin);
+            let idx = b1.param(t_usize, origin);
+            let off = b1.op(
+                e,
+                OpKind::Binary {
+                    op: BinaryOp::Offset,
+                    l: ptr,
+                    r: idx,
+                    ty: t_raw_opt,
+                },
+                t_raw_opt,
+                origin,
+            );
+            let bv1 = b1.op(
+                e,
+                OpKind::BorrowView {
+                    root: Root::Value(off),
+                    path: vec![Proj::Deref],
+                    mutable: false,
+                },
+                t_ref_opt,
+                origin,
+            );
+            let bv2 = b1.op(
+                e,
+                OpKind::BorrowView {
+                    root: Root::Value(bv1),
+                    path: vec![
+                        Proj::Deref,
+                        Proj::Downcast { variant: 1 },
+                        Proj::Field { field: 0, ty: t_rc },
+                    ],
+                    mutable: false,
+                },
+                t_ref_rc,
+                origin,
+            );
+            let r = b1.op(
+                e,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: item(76),
+                        link_name: s_native_rc_deref,
+                    },
+                    args: vec![bv2],
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Standard(StandardOperation::NativeRcDeref),
+                },
+                t_ref_data,
+                origin,
+            );
+            let d = b1.op(e, OpKind::Deref(r), t_data, origin);
+            let x = b1.op(
+                e,
+                OpKind::Field {
+                    base: d,
+                    variant: None,
+                    field: 0,
+                },
+                t_u32,
+                origin,
+            );
+            b1.terminate(e, RTerm::Return(Some(x)));
+            let js_rc = lower_func("wave7_nested_borrow_native_rc_deref", &interns, b1.finish());
+            assert!(
+                !js_rc.contains("$b:") && !js_rc.contains("$o:") && js_rc.contains(".$v"),
+                "nested [Deref] BorrowView over Offset into NativeRcDeref must emit direct .$b[.$o + idx].$v:\n{js_rc}"
+            );
+
+            // Task 4b positive: `Box::new(arr) as Box<[Data]>` under unregistered typed heap emits
+            // `{ $b: arr, $o: 0, $l: 2 }` without `__rt.unwindow_slice`!
+            let lower_func_with_heap = |name: &str,
+                                        interns: &Interns,
+                                        func: mires_jir_ssa::repr::Func,
+                                        heap_plan: &HeapPlan|
+             -> String {
+                let items = host::ItemIndex::new();
+                let vtables = unsize::VtableIndex::new();
+                let plans = crate::lower::WholeProgramPlans {
+                    items: &items,
+                    drop_glue: host::EMPTY_DROP_GLUE,
+                    vtables: &vtables,
+                    byte_views: ByteViewPlan::ProxyFreeElideScalar,
+                    heap: heap_plan,
+                    ..crate::lower::WholeProgramPlans::default()
+                };
+                let fn_name = JsName::new(name.to_owned());
+                let summary = ItemSummary::synthetic_available(fn_name.clone(), Some(func.item))
+                    .with_abi(Some(func.sig.abi));
+                let body = Body::Function(FnBody {
+                    item: func.item,
+                    signature: func.sig.clone(),
+                    locals: IndexVec::new(),
+                    blocks: IndexVec::new(),
+                    semantic: BodySemantic::Ordinary,
+                });
+                let input = LowerInput {
+                    name: &fn_name,
+                    summary: &summary,
+                    body: crate::item::BodyRef::Decoded(&body),
+                    origins: None,
+                    origin_object: None,
+                    interns,
+                    table: &interns.types,
+                    opts: &opts,
+                    plans: &plans,
+                    str_repr: crate::lower::StrWireRepr::Bytes,
+                    call_retargets: crate::lower::EMPTY_CALL_RETARGETS,
+                    ascii: None,
+                };
+                let verified = func
+                    .into_verified::<mires_jir_ssa::repr::PreAbi>(&interns.types)
+                    .expect("func verifies");
+                let lowered = crate::lower::lower_func_probe(&input, &verified).expect("lowers");
+                jsast::stmt_to_string(&lowered.decl)
+            };
+            let unreg_heap = HeapPlan::default()
+                .with_native_rc(true)
+                .with_typed_heap_mode(crate::analysis::heap::TypedHeapMode::Unregistered);
+            let mut b2 = FuncBuilder::new(
+                item(77),
+                Signature {
+                    abi: AbiSignature {
+                        parameters: 1,
+                        ..AbiSignature::default()
+                    },
+                    arguments: vec![t_arr2],
+                    result: t_box_slice,
+                },
+            );
+            let e = FuncBuilder::ENTRY;
+            let arr_p = b2.param(t_arr2, origin);
+            let boxed_raw = b2.op(
+                e,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: item(78),
+                        link_name: s_box_new,
+                    },
+                    args: vec![arr_p],
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Standard(StandardOperation::BoxNew),
+                },
+                t_raw_arr2,
+                origin,
+            );
+            let boxed = b2.op(
+                e,
+                OpKind::Aggregate {
+                    ty: t_box_arr2,
+                    variant: 0,
+                    active_field: None,
+                    fields: vec![boxed_raw],
+                },
+                t_box_arr2,
+                origin,
+            );
+            let unsized_box = b2.op(
+                e,
+                OpKind::Cast {
+                    kind: CastKind::PointerCoercion,
+                    v: boxed,
+                    from: t_box_arr2,
+                    to: t_box_slice,
+                },
+                t_box_slice,
+                origin,
+            );
+            b2.terminate(e, RTerm::Return(Some(unsized_box)));
+            let f_box_direct = b2.finish();
+            let js_box = lower_func_with_heap(
+                "wave7_box_array_unsize_direct",
+                &interns,
+                f_box_direct.clone(),
+                &unreg_heap,
+            );
+            assert!(
+                !js_box.contains("unwindow_slice") && js_box.contains("$l: 2"),
+                "unregistered BoxNew<[Data; 2]> -> Box<[Data]> must elide __rt.unwindow_slice:\n{js_box}"
+            );
+            // Task 4b negative 1 (fail-closed): when TypedHeapMode::Off, MUST retain unwindow_slice!
+            let js_box_off = lower_func(
+                "wave7_box_array_unsize_typed_heap_off",
+                &interns,
+                f_box_direct,
+            );
+            assert!(
+                js_box_off.contains("unwindow_slice"),
+                "TypedHeapMode::Off BoxNew<[Data; 2]> -> Box<[Data]> must fail closed to __rt.unwindow_slice:\n{js_box_off}"
+            );
+
+            // Task 4b negative 2 (fail-closed): external parameter `Box<[Data; 2]> -> Box<[Data]>`
+            // under unregistered typed heap MUST retain `__rt.unwindow_slice`!
+            let mut b3 = FuncBuilder::new(
+                item(79),
+                Signature {
+                    abi: AbiSignature {
+                        parameters: 1,
+                        ..AbiSignature::default()
+                    },
+                    arguments: vec![t_box_arr2],
+                    result: t_box_slice,
+                },
+            );
+            let e = FuncBuilder::ENTRY;
+            let ext_box = b3.param(t_box_arr2, origin);
+            let ext_unsized = b3.op(
+                e,
+                OpKind::Cast {
+                    kind: CastKind::PointerCoercion,
+                    v: ext_box,
+                    from: t_box_arr2,
+                    to: t_box_slice,
+                },
+                t_box_slice,
+                origin,
+            );
+            b3.terminate(e, RTerm::Return(Some(ext_unsized)));
+            let js_ext = lower_func_with_heap(
+                "wave7_box_array_unsize_param_fail_closed",
+                &interns,
+                b3.finish(),
+                &unreg_heap,
+            );
+            assert!(
+                js_ext.contains("unwindow_slice"),
+                "SOUNDNESS: non-BoxNew parameter Box<[Data; 2]> -> Box<[Data]> MUST fail closed to __rt.unwindow_slice:\n{js_ext}"
             );
         }
     }

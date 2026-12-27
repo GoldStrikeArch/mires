@@ -74,7 +74,12 @@ fn build_meta(
         (
             NativeCollectionKind::StdHashSet,
             MapStorage::JsMap { .. } | MapStorage::AdaptiveStrMap { .. },
-        ) => NativeMapStorage::JsSet,
+        ) => {
+            if cfg.preserve_key {
+                return None;
+            }
+            NativeMapStorage::JsSet
+        }
         (_, MapStorage::Tier1(layout)) => NativeMapStorage::Tier1Map {
             val_ty: raw_v_ty?,
             layout,

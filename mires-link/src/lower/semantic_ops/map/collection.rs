@@ -26,7 +26,7 @@ use super::tier1::{emit_tier1_aux_op, emit_tier1_i64_aux_op, emit_tier1_i64_op, 
 use super::{
     emit_rt_call, receiver, receiver_access, CollectionRewrite, HashAuxOp, HashIterFamily,
     JsMapIterMode, JsMapValueMode, MapLowerConfig, MapOp, MapProofs, MapStorage,
-    NativeCollectionKind, ValueClonePlan, ADAPTIVE_STR_PROMOTE_THRESHOLD, HASH_MAX_ITEMS_32,
+    NativeCollectionKind, ValueClonePlan, HASH_MAX_ITEMS_32,
 };
 
 /// Emits pre-dictionary-mode `Object.create(null)` initialization (`const name = Object.create(null);
@@ -85,137 +85,66 @@ pub(crate) fn emit_adaptive_promote_stmts(map_expr: Expr, is_set: bool) -> Vec<S
     stmts
 }
 
-fn emit_adaptive_new(is_set: bool) -> Expr {
-    let ctor = if is_set { "Set" } else { "Map" };
+fn emit_adaptive_new(_is_set: bool) -> Expr {
     jsast::object_of(vec![
-        ("m", jsast::new(jsast::id(ctor), vec![])),
-        ("d", jsast::null()),
+        ("m", jsast::null()),
+        (
+            "d",
+            jsast::method_call(jsast::id("Object"), "create", vec![jsast::null()]),
+        ),
         ("size", jsast::num(0)),
     ])
 }
 
 fn emit_adaptive_clear_stmts(map_expr: Expr) -> Vec<Stmt> {
-    let mut dict_reset = emit_pre_dict_stmts("$ncd");
-    dict_reset.push(jsast::assign_stmt(
-        jsast::AssignTarget::member(map_expr.clone(), "d"),
-        jsast::id("$ncd"),
-    ));
     vec![
-        jsast::if_else(
-            jsast::binary(
-                BinOp::StrictNe,
-                jsast::member(map_expr.clone(), "d"),
-                jsast::null(),
-            ),
-            dict_reset,
-            vec![jsast::expr_stmt(jsast::method_call(
-                jsast::member(map_expr.clone(), "m"),
-                "clear",
-                vec![],
-            ))],
+        jsast::assign_stmt(
+            jsast::AssignTarget::member(map_expr.clone(), "d"),
+            jsast::method_call(jsast::id("Object"), "create", vec![jsast::null()]),
         ),
         jsast::assign_stmt(jsast::AssignTarget::member(map_expr, "size"), jsast::num(0)),
     ]
 }
 
 fn emit_adaptive_get(map_expr: Expr, key: Expr) -> Expr {
-    jsast::cond(
-        jsast::binary(
-            BinOp::StrictNe,
-            jsast::member(map_expr.clone(), "d"),
-            jsast::null(),
-        ),
-        jsast::index(jsast::member(map_expr.clone(), "d"), key.clone()),
-        jsast::method_call(jsast::member(map_expr, "m"), "get", vec![key]),
-    )
+    jsast::index(jsast::member(map_expr, "d"), key)
 }
 
 fn emit_adaptive_has(map_expr: Expr, key: Expr) -> Expr {
-    jsast::cond(
-        jsast::binary(
-            BinOp::StrictNe,
-            jsast::member(map_expr.clone(), "d"),
-            jsast::null(),
-        ),
-        jsast::binary(
-            BinOp::StrictNe,
-            jsast::index(jsast::member(map_expr.clone(), "d"), key.clone()),
-            jsast::undefined(),
-        ),
-        jsast::method_call(jsast::member(map_expr, "m"), "has", vec![key]),
+    jsast::binary(
+        BinOp::StrictNe,
+        jsast::index(jsast::member(map_expr, "d"), key),
+        jsast::undefined(),
     )
 }
 
 fn emit_adaptive_set_new_key_stmts(map_expr: Expr, key: Expr, val: Expr) -> Vec<Stmt> {
-    let map_branch = vec![
-        jsast::expr_stmt(jsast::method_call(
-            jsast::member(map_expr.clone(), "m"),
-            "set",
-            vec![key.clone(), val.clone()],
-        )),
+    vec![
+        jsast::assign_stmt(
+            jsast::AssignTarget::index(jsast::member(map_expr.clone(), "d"), key),
+            val,
+        ),
         jsast::expr_stmt(jsast::compound_assign(
             CompoundOp::Add,
-            jsast::AssignTarget::member(map_expr.clone(), "size"),
+            jsast::AssignTarget::member(map_expr, "size"),
             jsast::num(1),
         )),
-        jsast::if_(
-            jsast::binary(
-                BinOp::Ge,
-                jsast::member(map_expr.clone(), "size"),
-                jsast::num(ADAPTIVE_STR_PROMOTE_THRESHOLD),
-            ),
-            emit_adaptive_promote_stmts(map_expr.clone(), false),
-        ),
-    ];
-    vec![jsast::if_else(
-        jsast::binary(
-            BinOp::StrictNe,
-            jsast::member(map_expr.clone(), "d"),
-            jsast::null(),
-        ),
-        vec![
-            jsast::assign_stmt(
-                jsast::AssignTarget::index(jsast::member(map_expr.clone(), "d"), key),
-                val,
-            ),
-            jsast::expr_stmt(jsast::compound_assign(
-                CompoundOp::Add,
-                jsast::AssignTarget::member(map_expr, "size"),
-                jsast::num(1),
-            )),
-        ],
-        map_branch,
-    )]
+    ]
 }
 
 fn emit_adaptive_delete_existing_stmts(map_expr: Expr, key: Expr) -> Vec<Stmt> {
-    vec![jsast::if_else(
-        jsast::binary(
-            BinOp::StrictNe,
-            jsast::member(map_expr.clone(), "d"),
-            jsast::null(),
-        ),
-        vec![
-            jsast::expr_stmt(jsast::method_call(
-                jsast::id("Reflect"),
-                "deleteProperty",
-                vec![jsast::member(map_expr.clone(), "d"), key.clone()],
-            )),
-            jsast::expr_stmt(jsast::compound_assign(
-                CompoundOp::Sub,
-                jsast::AssignTarget::member(map_expr.clone(), "size"),
-                jsast::num(1),
-            )),
-        ],
-        vec![jsast::if_(
-            jsast::method_call(jsast::member(map_expr.clone(), "m"), "delete", vec![key]),
-            vec![jsast::expr_stmt(jsast::compound_assign(
-                CompoundOp::Sub,
-                jsast::AssignTarget::member(map_expr, "size"),
-                jsast::num(1),
-            ))],
-        )],
-    )]
+    vec![
+        jsast::expr_stmt(jsast::method_call(
+            jsast::id("Reflect"),
+            "deleteProperty",
+            vec![jsast::member(map_expr.clone(), "d"), key],
+        )),
+        jsast::expr_stmt(jsast::compound_assign(
+            CompoundOp::Sub,
+            jsast::AssignTarget::member(map_expr, "size"),
+            jsast::num(1),
+        )),
+    ]
 }
 
 struct CollectionEmitter<'a, 'b> {
@@ -237,7 +166,7 @@ impl<'a, 'b> CollectionEmitter<'a, 'b> {
     }
 
     fn ctor_name(&self) -> &'static str {
-        if self.is_set() {
+        if self.is_set() && !self.cfg.preserve_key {
             "Set"
         } else {
             "Map"
@@ -268,26 +197,10 @@ impl<'a, 'b> CollectionEmitter<'a, 'b> {
             vec![jsast::ret_void()],
         ));
         let vals_expr = if self.adaptive_str {
-            jsast::cond(
-                jsast::binary(
-                    BinOp::StrictNe,
-                    jsast::member(map_expr.clone(), "d"),
-                    jsast::null(),
-                ),
-                jsast::method_call(
-                    jsast::id("Object"),
-                    "values",
-                    vec![jsast::member(map_expr.clone(), "d")],
-                ),
-                jsast::method_call(
-                    jsast::id("Array"),
-                    "from",
-                    vec![jsast::method_call(
-                        jsast::member(map_expr.clone(), "m"),
-                        "values",
-                        vec![],
-                    )],
-                ),
+            jsast::method_call(
+                jsast::id("Object"),
+                "values",
+                vec![jsast::member(map_expr.clone(), "d")],
             )
         } else {
             jsast::method_call(
@@ -692,19 +605,23 @@ impl CollectionEmitter<'_, '_> {
             return Err(SemanticDecline::WrongArgumentType(1));
         }
         if self.cfg.preserve_key {
-            if !matches!(
-                self.kind,
-                NativeCollectionKind::BTreeMap | NativeCollectionKind::StdHashMap
-            ) || !matches!(
-                self.validated.k_kind,
-                KeyKind::OwnedString
-                    | KeyKind::OwnedU16Vec
-                    | KeyKind::OwnedU8Vec
-                    | KeyKind::RcStr
-                    | KeyKind::CowStr
-                    | KeyKind::ThinRawPtr { .. }
-                    | KeyKind::ObjIdRawPtr(_)
-            ) {
+            let preserve_ok = match self.kind {
+                NativeCollectionKind::BTreeMap | NativeCollectionKind::StdHashMap => matches!(
+                    self.validated.k_kind,
+                    KeyKind::OwnedString
+                        | KeyKind::OwnedU16Vec
+                        | KeyKind::OwnedU8Vec
+                        | KeyKind::RcStr
+                        | KeyKind::CowStr
+                        | KeyKind::ThinRawPtr { .. }
+                        | KeyKind::ObjIdRawPtr(_)
+                ),
+                NativeCollectionKind::StdHashSet => {
+                    !self.adaptive_str && self.validated.k_kind == KeyKind::OwnedString
+                }
+                NativeCollectionKind::HostHashMap => false,
+            };
+            if !preserve_ok {
                 return Err(SemanticDecline::WrongArgumentType(0));
             }
             if self.values.is_unboxed() {
@@ -758,20 +675,6 @@ impl CollectionEmitter<'_, '_> {
             ))],
         )];
         if self.adaptive_str {
-            let mut big_branch = emit_pre_dict_stmts("$ncd");
-            big_branch.push(jsast::ret(jsast::object_of(vec![
-                ("m", jsast::null()),
-                ("d", jsast::id("$ncd")),
-                ("size", jsast::num(0)),
-            ])));
-            stmts.push(jsast::if_(
-                jsast::binary(
-                    BinOp::Ge,
-                    jsast::id("$native0"),
-                    jsast::num(ADAPTIVE_STR_PROMOTE_THRESHOLD),
-                ),
-                big_branch,
-            ));
             stmts.push(jsast::ret(emit_adaptive_new(self.is_set())));
         } else {
             stmts.push(jsast::ret(jsast::new(jsast::id(self.ctor_name()), vec![])));
@@ -785,6 +688,50 @@ impl CollectionEmitter<'_, '_> {
         }
         let (source, elem) =
             classify_from_iter_source(self.cx, self.validated.k_desc, self.validated.k_kind)?;
+        if self.cfg.preserve_key {
+            if self.adaptive_str || !matches!(elem, FromIterElem::NativeString) {
+                return Err(SemanticDecline::WrongArgumentType(0));
+            }
+            if let FromIterSource::Array { len: 0 } = source {
+                return Ok(vec![jsast::ret(jsast::new(jsast::id("Map"), vec![]))]);
+            }
+            let (buf_expr, len_expr) = match source {
+                FromIterSource::Array { len } => (jsast::id("$native0"), jsast::num(len as f64)),
+                FromIterSource::NativeVec => (
+                    jsast::member(jsast::id("$native0"), "buf"),
+                    jsast::member(jsast::id("$native0"), "len"),
+                ),
+            };
+            return Ok(vec![
+                jsast::const_("$nb", buf_expr),
+                jsast::const_("$nl", len_expr),
+                jsast::const_("$ns", jsast::new(jsast::id("Map"), vec![])),
+                jsast::let_("$ni", jsast::num(0)),
+                jsast::while_(
+                    jsast::binary(BinOp::Lt, jsast::id("$ni"), jsast::id("$nl")),
+                    vec![
+                        jsast::const_("$no", jsast::index(jsast::id("$nb"), jsast::id("$ni"))),
+                        jsast::const_("$nk", jsast::member(jsast::id("$no"), "s")),
+                        jsast::if_(
+                            jsast::unary(
+                                jsast::UnOp::Not,
+                                jsast::method_call(jsast::id("$ns"), "has", vec![jsast::id("$nk")]),
+                            ),
+                            vec![jsast::expr_stmt(jsast::method_call(
+                                jsast::id("$ns"),
+                                "set",
+                                vec![jsast::id("$nk"), jsast::id("$no")],
+                            ))],
+                        ),
+                        jsast::assign_stmt(
+                            jsast::AssignTarget::ident("$ni"),
+                            jsast::binary(BinOp::Add, jsast::id("$ni"), jsast::num(1)),
+                        ),
+                    ],
+                ),
+                jsast::ret(jsast::id("$ns")),
+            ]);
+        }
         if let FromIterSource::Array { len: 0 } = source {
             let expr = if self.adaptive_str {
                 emit_adaptive_new(true)
@@ -810,10 +757,13 @@ impl CollectionEmitter<'_, '_> {
             FromIterElem::NativeString => jsast::member(jsast::index(jsast::id("$nb"), idx), "s"),
         };
         if self.adaptive_str {
-            let mut dict_branch = emit_pre_dict_stmts("$nd");
-            dict_branch.push(jsast::let_("$nsz", jsast::num(0)));
-            dict_branch.push(jsast::let_("$ni", jsast::num(0)));
-            dict_branch.push(jsast::while_(
+            stmts.push(jsast::const_(
+                "$nd",
+                jsast::method_call(jsast::id("Object"), "create", vec![jsast::null()]),
+            ));
+            stmts.push(jsast::let_("$nsz", jsast::num(0)));
+            stmts.push(jsast::let_("$ni", jsast::num(0)));
+            stmts.push(jsast::while_(
                 jsast::binary(BinOp::Lt, jsast::id("$ni"), jsast::id("$nl")),
                 vec![
                     jsast::const_("$nk", elem_key(jsast::id("$ni"))),
@@ -841,63 +791,10 @@ impl CollectionEmitter<'_, '_> {
                     ),
                 ],
             ));
-            dict_branch.push(jsast::ret(jsast::object_of(vec![
+            stmts.push(jsast::ret(jsast::object_of(vec![
                 ("m", jsast::null()),
                 ("d", jsast::id("$nd")),
                 ("size", jsast::id("$nsz")),
-            ])));
-            stmts.push(jsast::if_(
-                jsast::binary(
-                    BinOp::Ge,
-                    jsast::id("$nl"),
-                    jsast::num(ADAPTIVE_STR_PROMOTE_THRESHOLD),
-                ),
-                dict_branch,
-            ));
-            if matches!(elem, FromIterElem::Direct) {
-                let src_expr = if exact_len {
-                    jsast::id("$nb")
-                } else {
-                    jsast::cond(
-                        jsast::binary(
-                            BinOp::StrictEq,
-                            jsast::id("$nl"),
-                            jsast::member(jsast::id("$nb"), "length"),
-                        ),
-                        jsast::id("$nb"),
-                        jsast::method_call(
-                            jsast::id("$nb"),
-                            "slice",
-                            vec![jsast::num(0), jsast::id("$nl")],
-                        ),
-                    )
-                };
-                stmts.push(jsast::const_(
-                    "$ns",
-                    jsast::new(jsast::id("Set"), vec![src_expr]),
-                ));
-            } else {
-                stmts.push(jsast::const_("$ns", jsast::new(jsast::id("Set"), vec![])));
-                stmts.push(jsast::let_("$ni", jsast::num(0)));
-                stmts.push(jsast::while_(
-                    jsast::binary(BinOp::Lt, jsast::id("$ni"), jsast::id("$nl")),
-                    vec![
-                        jsast::expr_stmt(jsast::method_call(
-                            jsast::id("$ns"),
-                            "add",
-                            vec![elem_key(jsast::id("$ni"))],
-                        )),
-                        jsast::assign_stmt(
-                            jsast::AssignTarget::ident("$ni"),
-                            jsast::binary(BinOp::Add, jsast::id("$ni"), jsast::num(1)),
-                        ),
-                    ],
-                ));
-            }
-            stmts.push(jsast::ret(jsast::object_of(vec![
-                ("m", jsast::id("$ns")),
-                ("d", jsast::null()),
-                ("size", jsast::member(jsast::id("$ns"), "size")),
             ])));
             return Ok(stmts);
         }
@@ -954,14 +851,52 @@ impl CollectionEmitter<'_, '_> {
             return Err(SemanticDecline::WrongReturnType);
         }
         if self.is_set() {
+            if self.cfg.preserve_key {
+                if self.adaptive_str
+                    || self.validated.k_kind != KeyKind::OwnedString
+                    || !cx.native_string_enabled
+                {
+                    return Err(SemanticDecline::WrongArgumentType(0));
+                }
+                let ok_s = if let Some(prop) = self.validated.newtype_wrapper_prop() {
+                    jsast::member(jsast::member(jsast::id("$nv"), prop), "s")
+                } else {
+                    jsast::member(jsast::id("$nv"), "s")
+                };
+                let cloned_inner_k = jsast::object_of(vec![
+                    ("s", ok_s.clone()),
+                    ("cap", jsast::member(ok_s, "length")),
+                ]);
+                let cloned_k = if let Some(prop) = self.validated.newtype_wrapper_prop() {
+                    jsast::object_of(vec![(prop, cloned_inner_k)])
+                } else {
+                    cloned_inner_k
+                };
+                let copy_fn = jsast::arrow_block(
+                    vec!["$nv".to_owned(), "$nk".to_owned()],
+                    vec![jsast::expr_stmt(jsast::method_call(
+                        jsast::id("$nm2"),
+                        "set",
+                        vec![jsast::id("$nk"), cloned_k],
+                    ))],
+                );
+                return Ok(vec![
+                    jsast::const_("$nm2", jsast::new(jsast::id("Map"), vec![])),
+                    jsast::expr_stmt(jsast::method_call(recv, "forEach", vec![copy_fn])),
+                    jsast::ret(jsast::id("$nm2")),
+                ]);
+            }
             if matches!(self.validated.k_kind, KeyKind::RcStr) && self.cfg.preserve_key {
                 return Err(SemanticDecline::WrongArgumentType(0));
             }
             if self.adaptive_str {
                 let mut stmts = Vec::new();
                 let m = bind_receiver(recv, recv_is_ident, &mut stmts);
-                let mut dict_branch = emit_pre_dict_stmts("$nd");
-                dict_branch.push(jsast::const_(
+                stmts.push(jsast::const_(
+                    "$nd",
+                    jsast::method_call(jsast::id("Object"), "create", vec![jsast::null()]),
+                ));
+                stmts.push(jsast::const_(
                     "$ks",
                     jsast::method_call(
                         jsast::id("Object"),
@@ -969,8 +904,8 @@ impl CollectionEmitter<'_, '_> {
                         vec![jsast::member(m.clone(), "d")],
                     ),
                 ));
-                dict_branch.push(jsast::let_("$ci", jsast::num(0)));
-                dict_branch.push(jsast::while_(
+                stmts.push(jsast::let_("$ci", jsast::num(0)));
+                stmts.push(jsast::while_(
                     jsast::binary(
                         BinOp::Lt,
                         jsast::id("$ci"),
@@ -990,25 +925,9 @@ impl CollectionEmitter<'_, '_> {
                         ),
                     ],
                 ));
-                dict_branch.push(jsast::ret(jsast::object_of(vec![
+                stmts.push(jsast::ret(jsast::object_of(vec![
                     ("m", jsast::null()),
                     ("d", jsast::id("$nd")),
-                    ("size", jsast::member(m.clone(), "size")),
-                ])));
-                stmts.push(jsast::if_(
-                    jsast::binary(
-                        BinOp::StrictNe,
-                        jsast::member(m.clone(), "d"),
-                        jsast::null(),
-                    ),
-                    dict_branch,
-                ));
-                stmts.push(jsast::ret(jsast::object_of(vec![
-                    (
-                        "m",
-                        jsast::new(jsast::id("Set"), vec![jsast::member(m.clone(), "m")]),
-                    ),
-                    ("d", jsast::null()),
                     ("size", jsast::member(m, "size")),
                 ])));
                 return Ok(stmts);
@@ -1144,7 +1063,10 @@ impl CollectionEmitter<'_, '_> {
         if self.adaptive_str {
             let mut stmts = Vec::new();
             let m = bind_receiver(recv, recv_is_ident, &mut stmts);
-            let mut dict_branch = emit_pre_dict_stmts("$nd");
+            stmts.push(jsast::const_(
+                "$nd",
+                jsast::method_call(jsast::id("Object"), "create", vec![jsast::null()]),
+            ));
             let (mut d_clone_stmts, d_cloned_entry) =
                 build_clone_entry(jsast::id("$nv"), self.refs)?;
             let mut d_loop_body = vec![
@@ -1163,7 +1085,7 @@ impl CollectionEmitter<'_, '_> {
                 jsast::AssignTarget::ident("$ci"),
                 jsast::binary(BinOp::Add, jsast::id("$ci"), jsast::num(1)),
             ));
-            dict_branch.push(jsast::const_(
+            stmts.push(jsast::const_(
                 "$ks",
                 jsast::method_call(
                     jsast::id("Object"),
@@ -1171,7 +1093,7 @@ impl CollectionEmitter<'_, '_> {
                     vec![jsast::member(m.clone(), "d")],
                 ),
             ));
-            dict_branch.push(jsast::let_("$ci", jsast::num(0)));
+            stmts.push(jsast::let_("$ci", jsast::num(0)));
             let d_loop = vec![jsast::while_(
                 jsast::binary(
                     BinOp::Lt,
@@ -1180,67 +1102,17 @@ impl CollectionEmitter<'_, '_> {
                 ),
                 d_loop_body,
             )];
-            dict_branch.extend(wrap_unwind_guard(
+            stmts.extend(wrap_unwind_guard(
                 d_loop,
                 jsast::method_call(jsast::id("Object"), "values", vec![jsast::id("$nd")]),
                 self.helpers,
                 self.refs,
             ));
-            dict_branch.push(jsast::ret(jsast::object_of(vec![
+            stmts.push(jsast::ret(jsast::object_of(vec![
                 ("m", jsast::null()),
                 ("d", jsast::id("$nd")),
-                ("size", jsast::member(m.clone(), "size")),
+                ("size", jsast::member(m, "size")),
             ])));
-            stmts.push(jsast::if_(
-                jsast::binary(
-                    BinOp::StrictNe,
-                    jsast::member(m.clone(), "d"),
-                    jsast::null(),
-                ),
-                dict_branch,
-            ));
-
-            if shallow_copy_ok {
-                stmts.push(jsast::ret(jsast::object_of(vec![
-                    (
-                        "m",
-                        jsast::new(jsast::id("Map"), vec![jsast::member(m.clone(), "m")]),
-                    ),
-                    ("d", jsast::null()),
-                    ("size", jsast::member(m, "size")),
-                ])));
-            } else {
-                let (mut m_clone_stmts, m_cloned_entry) =
-                    build_clone_entry(jsast::id("$nv"), self.refs)?;
-                m_clone_stmts.push(jsast::expr_stmt(jsast::method_call(
-                    jsast::id("$nm2"),
-                    "set",
-                    vec![jsast::id("$nk"), m_cloned_entry],
-                )));
-                let copy_fn =
-                    jsast::arrow_block(vec!["$nv".to_owned(), "$nk".to_owned()], m_clone_stmts);
-                stmts.push(jsast::const_("$nm2", jsast::new(jsast::id("Map"), vec![])));
-                let m_loop = vec![jsast::expr_stmt(jsast::method_call(
-                    jsast::member(m.clone(), "m"),
-                    "forEach",
-                    vec![copy_fn],
-                ))];
-                stmts.extend(wrap_unwind_guard(
-                    m_loop,
-                    jsast::method_call(
-                        jsast::id("Array"),
-                        "from",
-                        vec![jsast::method_call(jsast::id("$nm2"), "values", vec![])],
-                    ),
-                    self.helpers,
-                    self.refs,
-                ));
-                stmts.push(jsast::ret(jsast::object_of(vec![
-                    ("m", jsast::id("$nm2")),
-                    ("d", jsast::null()),
-                    ("size", jsast::member(m, "size")),
-                ])));
-            }
             return Ok(stmts);
         }
 
@@ -1302,53 +1174,26 @@ impl CollectionEmitter<'_, '_> {
             MapOp::Reserve => {
                 crate::lower::semantic_ops::legality_unit_return(cx)?;
                 check_usize_ty(cx.table, slot_type(cx.sig, SignatureSlot::Argument(1))?)?;
-                let (recv, recv_is_ident) = receiver_access(cx)?;
-                let mut stmts = Vec::new();
-                let map_expr = if self.adaptive_str {
-                    bind_receiver(recv, recv_is_ident, &mut stmts)
-                } else {
-                    recv
-                };
-                stmts.push(jsast::if_(
-                    jsast::binary(
-                        BinOp::Gt,
+                let (recv, _) = receiver_access(cx)?;
+                Ok(vec![
+                    jsast::if_(
                         jsast::binary(
-                            BinOp::Add,
-                            jsast::member(map_expr.clone(), "size"),
-                            jsast::id("$native1"),
+                            BinOp::Gt,
+                            jsast::binary(
+                                BinOp::Add,
+                                jsast::member(recv, "size"),
+                                jsast::id("$native1"),
+                            ),
+                            jsast::num(HASH_MAX_ITEMS_32),
                         ),
-                        jsast::num(HASH_MAX_ITEMS_32),
+                        vec![jsast::expr_stmt(emit_rt_call(
+                            self.helpers,
+                            ShimHelper::CapOverflow,
+                            vec![],
+                        ))],
                     ),
-                    vec![jsast::expr_stmt(emit_rt_call(
-                        self.helpers,
-                        ShimHelper::CapOverflow,
-                        vec![],
-                    ))],
-                ));
-                if self.adaptive_str {
-                    stmts.push(jsast::if_(
-                        jsast::binary(
-                            BinOp::And,
-                            jsast::binary(
-                                BinOp::StrictEq,
-                                jsast::member(map_expr.clone(), "d"),
-                                jsast::null(),
-                            ),
-                            jsast::binary(
-                                BinOp::Ge,
-                                jsast::binary(
-                                    BinOp::Add,
-                                    jsast::member(map_expr.clone(), "size"),
-                                    jsast::id("$native1"),
-                                ),
-                                jsast::num(ADAPTIVE_STR_PROMOTE_THRESHOLD),
-                            ),
-                        ),
-                        emit_adaptive_promote_stmts(map_expr, self.is_set()),
-                    ));
-                }
-                stmts.push(jsast::ret_void());
-                Ok(stmts)
+                    jsast::ret_void(),
+                ])
             }
             _ => unreachable!("dispatched by emit()"),
         }
@@ -1540,63 +1385,34 @@ impl CollectionEmitter<'_, '_> {
         if let Some(s) = setup {
             stmts.push(s);
         }
+        if self.cfg.preserve_key {
+            stmts.push(jsast::const_("$nmk", key));
+            stmts.push(jsast::if_(
+                jsast::method_call(set_expr.clone(), "has", vec![jsast::id("$nmk")]),
+                vec![jsast::ret(jsast::boolean(false))],
+            ));
+            stmts.push(jsast::expr_stmt(jsast::method_call(
+                set_expr,
+                "set",
+                vec![jsast::id("$nmk"), jsast::id("$native1")],
+            )));
+            stmts.push(jsast::ret(jsast::boolean(true)));
+            return Ok(stmts);
+        }
         if self.adaptive_str {
             stmts.push(jsast::const_("$nmk", key));
             stmts.push(jsast::if_(
                 jsast::binary(
                     BinOp::StrictNe,
-                    jsast::member(set_expr.clone(), "d"),
-                    jsast::null(),
-                ),
-                vec![
-                    jsast::if_(
-                        jsast::binary(
-                            BinOp::StrictNe,
-                            jsast::index(jsast::member(set_expr.clone(), "d"), jsast::id("$nmk")),
-                            jsast::undefined(),
-                        ),
-                        vec![jsast::ret(jsast::boolean(false))],
-                    ),
-                    jsast::assign_stmt(
-                        jsast::AssignTarget::index(
-                            jsast::member(set_expr.clone(), "d"),
-                            jsast::id("$nmk"),
-                        ),
-                        jsast::num(1),
-                    ),
-                    jsast::expr_stmt(jsast::compound_assign(
-                        CompoundOp::Add,
-                        jsast::AssignTarget::member(set_expr.clone(), "size"),
-                        jsast::num(1),
-                    )),
-                    jsast::ret(jsast::boolean(true)),
-                ],
-            ));
-            stmts.push(jsast::if_(
-                jsast::method_call(
-                    jsast::member(set_expr.clone(), "m"),
-                    "has",
-                    vec![jsast::id("$nmk")],
+                    jsast::index(jsast::member(set_expr.clone(), "d"), jsast::id("$nmk")),
+                    jsast::undefined(),
                 ),
                 vec![jsast::ret(jsast::boolean(false))],
             ));
-            stmts.push(jsast::expr_stmt(jsast::method_call(
-                jsast::member(set_expr.clone(), "m"),
-                "add",
-                vec![jsast::id("$nmk")],
-            )));
-            stmts.push(jsast::expr_stmt(jsast::compound_assign(
-                CompoundOp::Add,
-                jsast::AssignTarget::member(set_expr.clone(), "size"),
+            stmts.extend(emit_adaptive_set_new_key_stmts(
+                set_expr,
+                jsast::id("$nmk"),
                 jsast::num(1),
-            )));
-            stmts.push(jsast::if_(
-                jsast::binary(
-                    BinOp::Ge,
-                    jsast::member(set_expr.clone(), "size"),
-                    jsast::num(ADAPTIVE_STR_PROMOTE_THRESHOLD),
-                ),
-                emit_adaptive_promote_stmts(set_expr, true),
             ));
             stmts.push(jsast::ret(jsast::boolean(true)));
             return Ok(stmts);
@@ -1760,24 +1576,9 @@ impl CollectionEmitter<'_, '_> {
                     jsast::binary(BinOp::StrictEq, jsast::id("$nmp"), jsast::undefined()),
                     miss_stmts,
                 ));
-                stmts.push(jsast::if_else(
-                    jsast::binary(
-                        BinOp::StrictNe,
-                        jsast::member(map_expr.clone(), "d"),
-                        jsast::null(),
-                    ),
-                    vec![jsast::assign_stmt(
-                        jsast::AssignTarget::index(
-                            jsast::member(map_expr.clone(), "d"),
-                            jsast::id("$nmk"),
-                        ),
-                        insert_val_expr.clone(),
-                    )],
-                    vec![jsast::expr_stmt(jsast::method_call(
-                        jsast::member(map_expr, "m"),
-                        "set",
-                        vec![jsast::id("$nmk"), insert_val_expr],
-                    ))],
+                stmts.push(jsast::assign_stmt(
+                    jsast::AssignTarget::index(jsast::member(map_expr, "d"), jsast::id("$nmk")),
+                    insert_val_expr,
                 ));
                 let old_payload = if val_is_zst {
                     jsast::undefined()
@@ -1863,48 +1664,17 @@ impl CollectionEmitter<'_, '_> {
             stmts.push(jsast::const_("$nmk", key));
             stmts.push(jsast::if_(
                 jsast::binary(
-                    BinOp::StrictNe,
-                    jsast::member(set_expr.clone(), "d"),
-                    jsast::null(),
+                    BinOp::StrictEq,
+                    jsast::index(jsast::member(set_expr.clone(), "d"), jsast::id("$nmk")),
+                    jsast::undefined(),
                 ),
-                vec![
-                    jsast::if_(
-                        jsast::binary(
-                            BinOp::StrictEq,
-                            jsast::index(jsast::member(set_expr.clone(), "d"), jsast::id("$nmk")),
-                            jsast::undefined(),
-                        ),
-                        vec![jsast::ret(jsast::boolean(false))],
-                    ),
-                    jsast::expr_stmt(jsast::method_call(
-                        jsast::id("Reflect"),
-                        "deleteProperty",
-                        vec![jsast::member(set_expr.clone(), "d"), jsast::id("$nmk")],
-                    )),
-                    jsast::expr_stmt(jsast::compound_assign(
-                        CompoundOp::Sub,
-                        jsast::AssignTarget::member(set_expr.clone(), "size"),
-                        jsast::num(1),
-                    )),
-                    jsast::ret(jsast::boolean(true)),
-                ],
+                vec![jsast::ret(jsast::boolean(false))],
             ));
-            stmts.push(jsast::if_(
-                jsast::method_call(
-                    jsast::member(set_expr.clone(), "m"),
-                    "delete",
-                    vec![jsast::id("$nmk")],
-                ),
-                vec![
-                    jsast::expr_stmt(jsast::compound_assign(
-                        CompoundOp::Sub,
-                        jsast::AssignTarget::member(set_expr, "size"),
-                        jsast::num(1),
-                    )),
-                    jsast::ret(jsast::boolean(true)),
-                ],
+            stmts.extend(emit_adaptive_delete_existing_stmts(
+                set_expr,
+                jsast::id("$nmk"),
             ));
-            stmts.push(jsast::ret(jsast::boolean(false)));
+            stmts.push(jsast::ret(jsast::boolean(true)));
             return Ok(stmts);
         }
         stmts.push(jsast::ret(jsast::method_call(recv, "delete", vec![key])));
@@ -2136,27 +1906,11 @@ impl CollectionEmitter<'_, '_> {
                 let arr = jsast::cond(
                     jsast::binary(
                         BinOp::StrictEq,
-                        jsast::member(map_expr.clone(), "size"),
+                        jsast::member(map_expr, "size"),
                         jsast::num(0),
                     ),
                     jsast::array(vec![]),
-                    jsast::cond(
-                        jsast::binary(
-                            BinOp::StrictNe,
-                            jsast::member(map_expr.clone(), "d"),
-                            jsast::null(),
-                        ),
-                        dict_arr,
-                        jsast::method_call(
-                            jsast::id("Array"),
-                            "from",
-                            vec![jsast::method_call(
-                                jsast::member(map_expr, "m"),
-                                method,
-                                vec![],
-                            )],
-                        ),
-                    ),
+                    dict_arr,
                 );
                 stmts.push(jsast::ret(jsast::object_of(vec![
                     ("a", arr),
@@ -2170,15 +1924,7 @@ impl CollectionEmitter<'_, '_> {
                         jsast::num(0),
                     ),
                     jsast::null(),
-                    jsast::cond(
-                        jsast::binary(
-                            BinOp::StrictNe,
-                            jsast::member(map_expr.clone(), "d"),
-                            jsast::null(),
-                        ),
-                        jsast::method_call(dict_arr, "values", vec![]),
-                        jsast::method_call(jsast::member(map_expr.clone(), "m"), method, vec![]),
-                    ),
+                    jsast::method_call(dict_arr, "values", vec![]),
                 );
                 stmts.push(jsast::ret(jsast::object_of(vec![
                     ("it", it),
@@ -2254,24 +2000,9 @@ impl CollectionEmitter<'_, '_> {
                 ));
             }
             if self.adaptive_str {
-                set_stmts.push(jsast::if_else(
-                    jsast::binary(
-                        BinOp::StrictNe,
-                        jsast::member(map_expr.clone(), "d"),
-                        jsast::null(),
-                    ),
-                    vec![jsast::assign_stmt(
-                        jsast::AssignTarget::index(
-                            jsast::member(map_expr.clone(), "d"),
-                            key_expr.clone(),
-                        ),
-                        jsast::id("$v"),
-                    )],
-                    vec![jsast::expr_stmt(jsast::method_call(
-                        jsast::member(map_expr, "m"),
-                        "set",
-                        vec![key_expr, jsast::id("$v")],
-                    ))],
+                set_stmts.push(jsast::assign_stmt(
+                    jsast::AssignTarget::index(jsast::member(map_expr, "d"), key_expr),
+                    jsast::id("$v"),
                 ));
             } else {
                 set_stmts.push(jsast::expr_stmt(jsast::method_call(
@@ -2597,25 +2328,12 @@ impl CollectionEmitter<'_, '_> {
                     ])
                 } else {
                     let set_stmt = if self.adaptive_str {
-                        let m_expr = jsast::member(e.clone(), "m");
-                        jsast::if_else(
-                            jsast::binary(
-                                BinOp::StrictNe,
-                                jsast::member(m_expr.clone(), "d"),
-                                jsast::null(),
+                        jsast::assign_stmt(
+                            jsast::AssignTarget::index(
+                                jsast::member(jsast::member(e.clone(), "m"), "d"),
+                                jsast::member(e.clone(), "k"),
                             ),
-                            vec![jsast::assign_stmt(
-                                jsast::AssignTarget::index(
-                                    jsast::member(m_expr.clone(), "d"),
-                                    jsast::member(e.clone(), "k"),
-                                ),
-                                jsast::id("$native1"),
-                            )],
-                            vec![jsast::expr_stmt(jsast::method_call(
-                                jsast::member(m_expr, "m"),
-                                "set",
-                                vec![jsast::member(e.clone(), "k"), jsast::id("$native1")],
-                            ))],
+                            jsast::id("$native1"),
                         )
                     } else {
                         jsast::expr_stmt(jsast::method_call(
@@ -3169,11 +2887,26 @@ impl CollectionEmitter<'_, '_> {
                 };
                 jsast::array(vec![k_ref, v_ref])
             }
-            HashIterFamily::MapKeys | HashIterFamily::SetIter => {
+            HashIterFamily::MapKeys => {
                 if direct_snapshot_key_slot {
                     ptr::slot(jsast::id("$na"), jsast::id("$ni"))
                 } else if cfg.preserve_key {
                     tier2_key_ref(cx, jsast::undefined(), raw_item, validated, cfg)?
+                } else {
+                    tier2_key_ref(cx, raw_item, jsast::undefined(), validated, cfg)?
+                }
+            }
+            HashIterFamily::SetIter => {
+                if direct_snapshot_key_slot {
+                    ptr::slot(jsast::id("$na"), jsast::id("$ni"))
+                } else if cfg.preserve_key {
+                    // `StdHashSet` with `preserve_key` stores `key_str -> orig_k` directly in a JS
+                    // `Map`, so `values()` yields `orig_k` directly (not `[v, orig_k]`).
+                    if validated.k_outer_desc.js.is_indirect {
+                        raw_item
+                    } else {
+                        ptr::slot(jsast::array(vec![raw_item]), jsast::num(0))
+                    }
                 } else {
                     tier2_key_ref(cx, raw_item, jsast::undefined(), validated, cfg)?
                 }
@@ -3196,9 +2929,16 @@ impl CollectionEmitter<'_, '_> {
                 let owned_v = tier2_val_owned(v_entry, v_desc, values, cfg);
                 jsast::array(vec![owned_k, owned_v])
             }
-            HashIterFamily::MapIntoKeys | HashIterFamily::SetIntoIter => {
+            HashIterFamily::MapIntoKeys => {
                 if cfg.preserve_key {
                     tier2_key_owned(cx, jsast::undefined(), raw_item, validated, cfg)?
+                } else {
+                    tier2_key_owned(cx, raw_item, jsast::undefined(), validated, cfg)?
+                }
+            }
+            HashIterFamily::SetIntoIter => {
+                if cfg.preserve_key {
+                    raw_item
                 } else {
                     tier2_key_owned(cx, raw_item, jsast::undefined(), validated, cfg)?
                 }

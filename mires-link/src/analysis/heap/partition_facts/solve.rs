@@ -449,6 +449,10 @@ fn solve_packed_and_smi_vecs_dense(
     (packed, smi)
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "assembles the complete PartitionHeapSolveResult from converged partition facts, ptr-world, native-rc, and array-identity solvers"
+)]
 fn finalize_partition_heap_solve(
     input: FinalizePartitionInput<'_>,
     conv: ReachFixpointConverged,
@@ -561,6 +565,11 @@ fn finalize_partition_heap_solve(
         )
     } else {
         BTreeSet::new()
+    };
+    let identity_free_array_params = if opts.is_optimized() && !byte_views.raw_byte_derefs() {
+        solve_id_free_array_params_dense(facts, index, &scratch.reachable_jir_list)
+    } else {
+        BTreeMap::new()
     };
     let SolvedAddrFreeRefParams {
         params,
@@ -680,6 +689,7 @@ fn finalize_partition_heap_solve(
         smi_arr_vec_types,
         bare_arr_vec_types,
         unboxed_box_types,
+        identity_free_array_params,
         addr_free_ref_params,
         unsize_vtables,
         std_crate_ids,
@@ -718,6 +728,7 @@ struct FinalHeapPlanParts {
     smi_arr_vec_types: BTreeSet<TypeId>,
     bare_arr_vec_types: BTreeSet<TypeId>,
     unboxed_box_types: BTreeSet<TypeId>,
+    identity_free_array_params: BTreeMap<JsName, u64>,
     addr_free_ref_params: AddrFreeRefParams,
     unsize_vtables: BTreeMap<(TypeId, Option<DefinitionId>), u8>,
     std_crate_ids: BTreeSet<u64>,
@@ -780,7 +791,7 @@ fn build_final_heap_plan(parts: FinalHeapPlanParts) -> HeapPlan {
         smi_arr_vec_types: parts.smi_arr_vec_types,
         bare_arr_vec_types: parts.bare_arr_vec_types,
         unboxed_box_types: parts.unboxed_box_types,
-        identity_free_array_params: BTreeMap::new(),
+        identity_free_array_params: parts.identity_free_array_params,
         addr_free_ref_params: parts.addr_free_ref_params,
         unsize_vtables: parts.unsize_vtables,
         std_crate_ids: parts.std_crate_ids,
@@ -1691,6 +1702,106 @@ fn solve_safe_field_ref_params_dense(
     reachable_jir_list: &[u32],
 ) -> (Vec<u64>, Vec<u64>) {
     solve_param_summaries_dense(index, reachable_jir_list, |f| &f.field_ref_params)
+}
+
+fn solve_id_free_array_params_dense(
+    facts: &[&PartitionHeapFacts],
+    index: &DenseHeapIndex<'_>,
+    reachable_jir_list: &[u32],
+) -> BTreeMap<JsName, u64> {
+    let n = index.items.len();
+    let mut id_free: Vec<u64> = vec![0; n];
+    let mut ret_ok: Vec<u64> = vec![0; n];
+    let mut active_fns: Vec<u32> = Vec::new();
+
+    for &idx in reachable_jir_list {
+        let item = &index.items[idx as usize];
+        let Some(params) = facts[item.part_idx as usize]
+            .id_free_array_params
+            .get(&item.local_idx)
+        else {
+            continue;
+        };
+        if params.is_empty() {
+            continue;
+        }
+        let mut init_may = 0u64;
+        let mut init_no = 0u64;
+        for p in params {
+            if p.param_idx >= 64 {
+                continue;
+            }
+            let bit = 1u64 << p.param_idx;
+            init_may |= bit;
+            if p.deps_no_ret.is_some() {
+                init_no |= bit;
+            }
+        }
+        if init_may != 0 || init_no != 0 {
+            ret_ok[idx as usize] = init_may;
+            id_free[idx as usize] = init_no;
+            active_fns.push(idx);
+        }
+    }
+
+    if active_fns.is_empty() {
+        return BTreeMap::new();
+    }
+
+    loop {
+        let mut changed = false;
+        for &idx in &active_fns {
+            let cur_may = ret_ok[idx as usize];
+            let cur_no = id_free[idx as usize];
+            if cur_may == 0 && cur_no == 0 {
+                continue;
+            }
+            let item = &index.items[idx as usize];
+            let str_map = &index.part_str_maps[item.part_idx as usize];
+            let params = &facts[item.part_idx as usize].id_free_array_params[&item.local_idx];
+            let mut next_may = cur_may;
+            let mut next_no = cur_no;
+            for p in params {
+                if p.param_idx >= 64 {
+                    continue;
+                }
+                let bit = 1u64 << p.param_idx;
+                if (cur_may & bit) != 0
+                    && !p
+                        .deps_may_ret
+                        .iter()
+                        .all(|&d| dep_satisfied_dense(d, str_map, &id_free, &ret_ok))
+                {
+                    next_may &= !bit;
+                    next_no &= !bit;
+                } else if (cur_no & bit) != 0
+                    && !p.deps_no_ret.as_ref().is_some_and(|deps| {
+                        deps.iter()
+                            .all(|&d| dep_satisfied_dense(d, str_map, &id_free, &ret_ok))
+                    })
+                {
+                    next_no &= !bit;
+                }
+            }
+            if next_may != cur_may || next_no != cur_no {
+                ret_ok[idx as usize] = next_may;
+                id_free[idx as usize] = next_no;
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+
+    let mut out = BTreeMap::new();
+    for &idx in &active_fns {
+        let mask = id_free[idx as usize];
+        if mask != 0 {
+            out.insert(index.items[idx as usize].name.clone(), mask);
+        }
+    }
+    out
 }
 
 #[inline]

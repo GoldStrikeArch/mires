@@ -9,7 +9,9 @@ use mires_object::jir::interns::{Interns, StrId};
 use mires_object::jir::semantic::{
     BinaryOp, CallSemantic, CastKind, ConstTree, GlobalReference, StandardOperation,
 };
-use mires_object::jir::types::{BoundaryKind, TypeId, TypeKind, TypeTable};
+use mires_object::jir::types::{
+    AllocatorIdentity, BoundaryKind, RepresentationCandidate, TypeId, TypeKind, TypeTable,
+};
 
 use crate::analysis::intrinsic::IntrinsicId;
 use crate::lower::js::value;
@@ -326,8 +328,10 @@ impl<'a> BoxFuncScanner<'a> {
 
     /// Returns `true` iff `start` (an immutable `*const T` produced by casting `*const dyn Trait`
     /// -> `*const T` for concrete sized non-`dyn` `T`) is used exclusively for immutable reborrows
-    /// (`BorrowView([Proj::Deref, ..], mutable: false)`) or `Deref` reads (matching
-    /// `dyn Any::downcast_ref::<T>`), never mutating, offsetting, comparing, or escaping.
+    /// (`BorrowView([Proj::Deref, ..], mutable: false)`), `Deref` reads (matching
+    /// `dyn Any::downcast_ref::<T>`), or authenticated `Global` `Rc::from_raw` / `Arc::from_raw`
+    /// (`StandardOperation::NativeRcFromRaw` recovering `Rc<T>` / `Arc<T>` without taking any
+    /// sub-field/element raw pointer), never mutating, offsetting, comparing, or escaping.
     ///
     /// Sized ZST and direct non-ZST targets are also safe because `__rt.unref` never calls
     /// `__rt.box` for ZST/direct values and `_field_view` never requires `_boxes`/`_track_field`.
@@ -342,10 +346,11 @@ impl<'a> BoxFuncScanner<'a> {
         {
             return false;
         }
+        let target_peeled = table.peeled(target_ty);
         let uses = self.ref_uses.get_or_insert_with(|| FnRefUses::build(func));
         let mut stack = vec![start];
         let mut seen = BTreeSet::new();
-        let mut saw_deref = false;
+        let mut saw_valid_sink = false;
         while let Some(cur) = stack.pop() {
             if !seen.insert(cur) {
                 continue;
@@ -381,10 +386,36 @@ impl<'a> BoxFuncScanner<'a> {
                             path,
                             mutable: false,
                         } if *r == cur && path.first() == Some(&Proj::Deref) => {
-                            saw_deref = true;
+                            saw_valid_sink = true;
                         }
                         OpKind::Deref(p) if *p == cur => {
-                            saw_deref = true;
+                            saw_valid_sink = true;
+                        }
+                        OpKind::Call {
+                            semantic: CallSemantic::Standard(StandardOperation::NativeRcFromRaw),
+                            args,
+                            ..
+                        } if args.len() == 1
+                            && args[0] == cur
+                            && uop.result.and_then(|r| func.ty(r)).is_some_and(|res_ty| {
+                                table.get(table.peeled(res_ty)).is_some_and(|desc| {
+                                    matches!(
+                                        desc.candidate(),
+                                        RepresentationCandidate::Rc | RepresentationCandidate::Arc
+                                    ) && desc.allocator() == AllocatorIdentity::Global
+                                        && matches!(
+                                            &desc.kind,
+                                            TypeKind::Adt { args: rc_args, .. }
+                                                if rc_args
+                                                    .first()
+                                                    .is_some_and(|&payload| {
+                                                        table.peeled(payload) == target_peeled
+                                                    })
+                                        )
+                                })
+                            }) =>
+                        {
+                            saw_valid_sink = true;
                         }
                         OpKind::Const(_)
                         | OpKind::Copy(_)
@@ -419,7 +450,7 @@ impl<'a> BoxFuncScanner<'a> {
                 }
             }
         }
-        saw_deref
+        saw_valid_sink
     }
 
     /// Recognizes `dyn Any::downcast_ref::<T>` step 1 from an immutable `*const dyn Trait` SSA

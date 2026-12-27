@@ -109,6 +109,21 @@ pub(super) fn plan_and_screen_miss_partitions(
         BTreeSet::new()
     };
 
+    // Under all-or-nothing WholeProgramB1 (where every offered partition is present and every
+    // partition cache key hashes `program_b1_key`), compute one shared cross-partition
+    // `EffectsSummaries` over all `part_pre_abi` funcs so cross-partition read-only callees
+    // (e.g. sort comparators calling into another crate/module partition) preserve `Purity::Read`.
+    // Outside WholeProgramB1 (incremental / PartitionOnly), compute strictly partition-local
+    // effects so cached partition outputs never depend on which sibling partitions missed.
+    let whole_effects = compute_whole_program_miss_effects(
+        table,
+        partitions,
+        plan.b1_plan.is_whole_program(),
+        plan.track_panic_unwind(),
+        part_pre_abi,
+        has_custom_allocator,
+    );
+
     let run_one = |pos: usize, entry: &PartitionPreAbi| {
         let part_funcs = &entry.funcs;
         if !part_funcs.values().any(Result::is_ok) {
@@ -116,25 +131,31 @@ pub(super) fn plan_and_screen_miss_partitions(
         }
         let work = &partitions[entry.part_idx];
         let part_owned: BTreeSet<JsName> = work.slice.items.iter().cloned().collect();
-        let interns: BTreeMap<JsName, &Interns> = part_funcs
-            .keys()
-            .filter_map(|name| {
-                table
-                    .get(name)
-                    .and_then(|item| item.jir.interns())
-                    .map(|interns| (name.clone(), interns))
-            })
-            .collect();
-        let graph = callgraph::build(part_funcs, &interns);
-        let part_effects = crate::analysis::effects::compute_with_options(
-            part_funcs,
-            &interns,
-            &graph,
-            crate::analysis::effects::EffectsOptions {
-                has_custom_allocator,
-                has_unwinding_panic: plan.track_panic_unwind(),
-            },
-        );
+        let local_effects_owned;
+        let active_effects = if let Some(whole) = whole_effects.as_ref() {
+            whole
+        } else {
+            let interns: BTreeMap<JsName, &Interns> = part_funcs
+                .keys()
+                .filter_map(|name| {
+                    table
+                        .get(name)
+                        .and_then(|item| item.jir.interns())
+                        .map(|interns| (name.clone(), interns))
+                })
+                .collect();
+            let graph = callgraph::build(part_funcs, &interns);
+            local_effects_owned = crate::analysis::effects::compute_with_options(
+                part_funcs,
+                &interns,
+                &graph,
+                crate::analysis::effects::EffectsOptions {
+                    has_custom_allocator,
+                    has_unwinding_panic: plan.track_panic_unwind(),
+                },
+            );
+            &local_effects_owned
+        };
         let part_windowed = part_array_params.get(pos).map(|(_, w)| w);
         let has_extra_excluded =
             !str_join_excluded.is_empty() || part_windowed.is_some_and(|w| !w.is_empty());
@@ -154,7 +175,7 @@ pub(super) fn plan_and_screen_miss_partitions(
         let candidate = AbiPlan::plan_partition_local(
             AbiPlan::input(table, part_funcs, env.opts, abi_excluded, op_policy)
                 .with_opaque_types(opaque_types.as_ref())
-                .with_precomputed_effects(Some(&part_effects))
+                .with_precomputed_effects(Some(active_effects))
                 .with_host_str(host_str),
             AbiPlan::partition_scope(
                 &part_owned,
@@ -203,6 +224,58 @@ pub(super) fn plan_and_screen_miss_partitions(
         .into_iter()
         .map(|slot| slot.expect("invariant: every miss partition ABI slot populated"))
         .collect()
+}
+
+/// Computes a shared whole-program [`crate::analysis::effects::Summaries`] across all decoded
+/// miss partitions when `is_whole_program` holds and every offered partition is present in
+/// `part_pre_abi` (zero hit partitions). Returns `None` in incremental / `PartitionOnly` mode so
+/// partition-local ABI decisions stay 100% cache-deterministic.
+fn compute_whole_program_miss_effects(
+    table: &BTreeMap<JsName, LinkItem>,
+    partitions: &IndexVec<PartIdx, PartitionWork>,
+    is_whole_program: bool,
+    has_unwinding_panic: bool,
+    part_pre_abi: &[PartitionPreAbi],
+    has_custom_allocator: bool,
+) -> Option<crate::analysis::effects::Summaries> {
+    if !is_whole_program {
+        return None;
+    }
+    let present: BTreeSet<PartIdx> = part_pre_abi.iter().map(|e| e.part_idx).collect();
+    let all_offered_present = partitions
+        .iter_enumerated()
+        .all(|(pid, work)| work.offered_items.is_empty() || present.contains(&pid));
+    if !all_offered_present {
+        return None;
+    }
+    let mut all_funcs: BTreeMap<JsName, Result<&Func, crate::jir::decline::Decline>> =
+        BTreeMap::new();
+    let mut all_interns: BTreeMap<JsName, &Interns> = BTreeMap::new();
+    for entry in part_pre_abi {
+        for (name, res) in &entry.funcs {
+            match res {
+                Ok(vf) => {
+                    all_funcs.insert(name.clone(), Ok(vf.as_func()));
+                    if let Some(interns) = table.get(name).and_then(|item| item.jir.interns()) {
+                        all_interns.insert(name.clone(), interns);
+                    }
+                }
+                Err(d) => {
+                    all_funcs.insert(name.clone(), Err(d.clone()));
+                }
+            }
+        }
+    }
+    let graph = callgraph::build(&all_funcs, &all_interns);
+    Some(crate::analysis::effects::compute_with_options(
+        &all_funcs,
+        &all_interns,
+        &graph,
+        crate::analysis::effects::EffectsOptions {
+            has_custom_allocator,
+            has_unwinding_panic,
+        },
+    ))
 }
 
 pub(super) struct PostAbiWindowedCfg<'a> {
@@ -564,4 +637,234 @@ pub(super) fn install_and_rewrite_partition_abis(
         });
     }
     (rewritten_funcs, miss_groups)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::num::NonZeroU64;
+    use std::sync::Arc;
+
+    use mires_jir_ssa::repr::{FuncBuilder, PreAbi, RTerm};
+    use mires_object::index_vec::Idx;
+    use mires_object::item::{LinkJir, Linkage};
+    use mires_object::jir::hash::Hash128;
+    use mires_object::jir::interns::StrId;
+    use mires_object::jir::origin::{CallerLocation, OriginId, OriginTable};
+    use mires_object::jir::semantic::{
+        AbiSignature, BasicBlock, Body, BodySemantic, CallSemantic, DefinitionId, FnBody,
+        InlineHint, Signature, Terminator,
+    };
+    use mires_object::jir::summary::{ItemClass, ItemSummary, PhysicalSummary};
+    use mires_object::jir::types::{
+        IntFacts, IntWidth, JsFacts, JsShape, LayoutFacts, TypeDescriptor, TypeKind,
+    };
+
+    use super::*;
+    use crate::analysis::effects::Purity;
+    use crate::link::partition::cache::FullKey;
+    use crate::link::partition::PartitionId;
+    use crate::link::thin_lto::stage1::ThinLtoPartitionSlice;
+
+    #[test]
+    fn compute_whole_program_miss_effects_merges_cross_partition_read_and_gates_on_completeness() {
+        let mut interns = Interns::new();
+        let u32_ty = TypeId(1);
+        interns.types.insert(TypeDescriptor {
+            id: u32_ty,
+            name: None,
+            kind: TypeKind::Integer {
+                signed: false,
+                width: IntWidth::W32,
+            },
+            layout: LayoutFacts::sized(4, NonZeroU64::new(4).expect("non-zero")),
+            js: JsFacts {
+                shape: JsShape::Int(IntFacts {
+                    signed: false,
+                    width: IntWidth::W32,
+                }),
+                ..JsFacts::plain(u32_ty)
+            },
+        });
+        let helper_sym = interns.intern_str("ext_read_helper");
+        let caller_sym = interns.intern_str("sort_cmp_caller");
+        let id_helper = ItemId {
+            definition: DefinitionId {
+                crate_id: 1,
+                local_hash: 11,
+            },
+            instantiation: 11,
+        };
+        let id_caller = ItemId {
+            definition: DefinitionId {
+                crate_id: 2,
+                local_hash: 22,
+            },
+            instantiation: 22,
+        };
+        let sig1 = Signature {
+            arguments: vec![u32_ty],
+            result: u32_ty,
+            abi: AbiSignature {
+                parameters: 1,
+                spread: None,
+                caller_location: false,
+                inline: InlineHint::None,
+            },
+        };
+        let helper_fn = {
+            let mut b = FuncBuilder::new(id_helper, sig1.clone());
+            let x = b.param(u32_ty, OriginId(0));
+            b.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(x)));
+            b.finish()
+                .into_verified::<PreAbi>(&interns.types)
+                .expect("verified helper")
+        };
+        let caller_fn = {
+            let mut b = FuncBuilder::new(id_caller, sig1.clone());
+            let x = b.param(u32_ty, OriginId(0));
+            let r = b.op(
+                FuncBuilder::ENTRY,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: id_helper,
+                        link_name: helper_sym,
+                    },
+                    args: vec![x],
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Ordinary,
+                },
+                u32_ty,
+                OriginId(0),
+            );
+            b.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(r)));
+            b.finish()
+                .into_verified::<PreAbi>(&interns.types)
+                .expect("verified caller")
+        };
+
+        let shared = Arc::new(interns);
+        let mk_link_item = |name: &str, id: ItemId, refs: &[&str]| {
+            let body = Body::Function(FnBody {
+                item: id,
+                locals: IndexVec::new(),
+                blocks: IndexVec::from(vec![BasicBlock {
+                    cleanup: false,
+                    statements: Vec::new(),
+                    terminator: Terminator::Return,
+                }]),
+                semantic: BodySemantic::Ordinary,
+                signature: sig1.clone(),
+            });
+            let hash = crate::jir::summary::semantic_hash(&body, &shared);
+            let physical = PhysicalSummary::of(&body, &shared.types, hash);
+            let summary = ItemSummary::synthetic_available(JsName::from(name), Some(id))
+                .with_hashes(hash, hash)
+                .with_deps(refs.iter().map(|r| JsName::from(*r)).collect())
+                .with_physical(physical)
+                .with_linkage(Linkage::internal())
+                .with_class(ItemClass::AGGREGATE);
+            LinkItem {
+                kind: ItemKind::Fn,
+                name: JsName::from(name),
+                js: String::new(),
+                refs: refs.iter().map(|r| JsName::from(*r)).collect(),
+                zombies: Vec::new(),
+                linkage: Linkage::internal(),
+                debug_path: String::new(),
+                crate_name: "test".to_owned(),
+                synthesized: None,
+                map: crate::item::ItemMap::default(),
+                dts: None,
+                optimization: Default::default(),
+                allocator_provider: Default::default(),
+                jir: LinkJir::from_decoded(
+                    summary,
+                    body,
+                    OriginTable::empty(StrId(0)),
+                    Arc::clone(&shared),
+                ),
+            }
+        };
+
+        let helper_name = JsName::from("ext_read_helper");
+        let caller_name = JsName::from("sort_cmp_caller");
+        let table = BTreeMap::from([
+            (
+                helper_name.clone(),
+                mk_link_item("ext_read_helper", id_helper, &[]),
+            ),
+            (
+                caller_name.clone(),
+                mk_link_item("sort_cmp_caller", id_caller, &["ext_read_helper"]),
+            ),
+        ]);
+
+        let mk_work = |bucket: u32, name: &JsName| PartitionWork {
+            slice: ThinLtoPartitionSlice {
+                partition: PartitionId {
+                    crate_name: format!("c{bucket}"),
+                    bucket,
+                },
+                items: vec![name.clone()],
+                inline_imports: BTreeSet::new(),
+                imported_sole_callers: BTreeMap::new(),
+                external_deps: BTreeSet::new(),
+                relevant_cha: BTreeMap::new(),
+                local_only_callees: BTreeSet::new(),
+                full_key: FullKey::from_hash(Hash128 {
+                    lo: u64::from(bucket),
+                    hi: 0,
+                }),
+            },
+            offered_items: vec![name.clone()],
+        };
+        let partitions: IndexVec<PartIdx, PartitionWork> =
+            IndexVec::from(vec![mk_work(0, &helper_name), mk_work(1, &caller_name)]);
+
+        let p0 = PartitionPreAbi {
+            part_idx: PartIdx::new(0),
+            funcs: BTreeMap::from([(helper_name, Ok(helper_fn))]),
+        };
+        let p1 = PartitionPreAbi {
+            part_idx: PartIdx::new(1),
+            funcs: BTreeMap::from([(caller_name, Ok(caller_fn))]),
+        };
+
+        // 1. Positive: WholeProgram + all offered partitions present resolves cross-partition
+        //    callee purity (`sort_cmp_caller` calling `ext_read_helper` stays `<= Purity::Read`).
+        let both = [p0, p1];
+        let whole =
+            compute_whole_program_miss_effects(&table, &partitions, true, false, &both, false)
+                .expect(
+                    "all offered partitions present in WholeProgram mode must build shared effects",
+                );
+        assert!(
+            whole
+                .callee(&shared, helper_sym)
+                .is_some_and(|s| s.purity <= Purity::Read),
+            "cross-partition read helper must resolve to <= Purity::Read"
+        );
+        assert!(
+            whole
+                .callee(&shared, caller_sym)
+                .is_some_and(|s| s.purity <= Purity::Read),
+            "caller invoking cross-partition read helper must stay <= Purity::Read, got {:?}",
+            whole.callee(&shared, caller_sym)
+        );
+
+        // 2. Fail-closed: incremental partial miss (Partition 0 hit, only Partition 1 in
+        //    `part_pre_abi`) must return `None` so cached partition outputs stay deterministic.
+        assert!(
+            compute_whole_program_miss_effects(&table, &partitions, true, false, &both[1..], false)
+                .is_none(),
+            "partial miss must fail closed to partition-local effects"
+        );
+
+        // 3. Fail-closed: `PartitionOnly` (`is_whole_program == false`) must always return `None`.
+        assert!(
+            compute_whole_program_miss_effects(&table, &partitions, false, false, &both, false)
+                .is_none(),
+            "PartitionOnly mode must fail closed to partition-local effects"
+        );
+    }
 }

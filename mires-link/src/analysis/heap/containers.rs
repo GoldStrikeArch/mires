@@ -2405,6 +2405,7 @@ fn host_payload_cannot_forge_dyn(interns: &Interns, payload: &HostPayload) -> bo
                         | HostIntrinsic::Uint8ArrayLength
                         | HostIntrinsic::Uint8ArrayIntoBytes
                         | HostIntrinsic::OpaqueToJs
+                        | HostIntrinsic::OpaqueFromJs
                         | HostIntrinsic::Map(_)
                 )
             }),
@@ -9668,6 +9669,50 @@ mod packed_drop_loop_tests {
                 &empty_rcfree,
             ),
             "struct holding uncommitted non-noop Rc<dyn Trait> MUST fail closed"
+        );
+    }
+
+    #[test]
+    fn host_payload_opaque_from_js_cannot_forge_dyn_while_raw_from_js_fails_closed() {
+        let mut interns = Interns::new();
+        let mk_marker = |section| HostPayload::Marker {
+            section,
+            def: DefinitionId {
+                crate_id: 9,
+                local_hash: 1,
+            },
+            helpers: vec![],
+        };
+        let opaque_to = mk_marker(interns.intern_str("mires.host.opaquetojs"));
+        let opaque_from = mk_marker(interns.intern_str("mires.host.opaquefromjs"));
+        let raw_to = mk_marker(interns.intern_str("mires.host.rawtojs"));
+        let raw_from = mk_marker(interns.intern_str("mires.host.rawfromjs"));
+        let extern_payload = HostPayload::Extern(mires_object::jir::BytesId(0));
+        let block_payload = HostPayload::Block(mires_object::jir::BytesId(1));
+
+        assert!(
+            host_payload_cannot_forge_dyn(&interns, &opaque_to),
+            "OpaqueToJs transports a closed-world Rust value without forging a dyn vtable"
+        );
+        assert!(
+            host_payload_cannot_forge_dyn(&interns, &opaque_from),
+            "OpaqueFromJs recovers a closed-world Rust value without forging a dyn vtable"
+        );
+        assert!(
+            !host_payload_cannot_forge_dyn(&interns, &raw_to),
+            "SOUNDNESS: RawToJs MUST fail closed for dyn vtable forging"
+        );
+        assert!(
+            !host_payload_cannot_forge_dyn(&interns, &raw_from),
+            "SOUNDNESS: RawFromJs MUST fail closed for dyn vtable forging"
+        );
+        assert!(
+            !host_payload_cannot_forge_dyn(&interns, &extern_payload),
+            "SOUNDNESS: HostPayload::Extern MUST fail closed"
+        );
+        assert!(
+            !host_payload_cannot_forge_dyn(&interns, &block_payload),
+            "SOUNDNESS: HostPayload::Block MUST fail closed"
         );
     }
 }

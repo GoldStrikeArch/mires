@@ -1387,6 +1387,10 @@ impl PartitionHeapFacts {
                             })
                             .collect::<Vec<_>>(),
                     ),
+                    self.id_free_array_params
+                        .iter()
+                        .map(|(&idx, ps)| (idx, encode_param_summaries(ps)))
+                        .collect::<Vec<_>>(),
                 ),
             ),
         );
@@ -1594,6 +1598,7 @@ impl PartitionHeapFacts {
             referenced_dyn_tys,
             dyn_drop_funcs,
             dyn_drop_vtables,
+            id_free_array_params,
         } = decode_native_rc_wire_extra(native_rc_extra_raw, items.len(), &resolver)?;
 
         Some(Self {
@@ -1633,6 +1638,7 @@ impl PartitionHeapFacts {
             referenced_dyn_tys,
             dyn_drop_funcs,
             dyn_drop_vtables,
+            id_free_array_params,
         })
     }
 }
@@ -1703,6 +1709,7 @@ type WireNativeRcExtra = (
     WireRcCallEdgesRaw,
     WireNativeRcAuditRaw,
     WireDynDropExtra,
+    Vec<(u32, Vec<WireFieldRefParamSummary>)>,
 );
 
 struct DecodedNativeRcExtra {
@@ -1716,8 +1723,13 @@ struct DecodedNativeRcExtra {
     referenced_dyn_tys: Vec<TypeId>,
     dyn_drop_funcs: BTreeMap<u32, DynDropFuncFacts>,
     dyn_drop_vtables: BTreeMap<u32, DynDropVtableFact<u32>>,
+    id_free_array_params: BTreeMap<u32, Vec<PartFieldRefParamSummary>>,
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "decodes and validates every wire side-table in WireNativeRcExtra into DecodedNativeRcExtra"
+)]
 fn decode_native_rc_wire_extra(
     raw: WireNativeRcExtra,
     item_count: usize,
@@ -1731,6 +1743,7 @@ fn decode_native_rc_wire_extra(
         item_rc_call_edges_raw,
         native_rc_audit_raw,
         (ref_dyn_raw, ref_dyn_tys_raw, dyn_funcs_raw, dyn_vtables_raw),
+        id_free_raw,
     ) = raw;
     let drop_glues = try_map_vec(drop_glues_raw, |(ty_idx, name_idx)| {
         Some((resolver.ty(ty_idx)?, resolver.check_str(name_idx)?))
@@ -1955,6 +1968,13 @@ fn decode_native_rc_wire_extra(
             },
         );
     }
+    let mut id_free_array_params = BTreeMap::new();
+    for (idx, ps_raw) in id_free_raw {
+        if (idx as usize) >= item_count {
+            return None;
+        }
+        id_free_array_params.insert(idx, decode_param_summaries(ps_raw, resolver)?);
+    }
     Some(DecodedNativeRcExtra {
         drop_glues,
         rc_tables,
@@ -1966,6 +1986,7 @@ fn decode_native_rc_wire_extra(
         referenced_dyn_tys,
         dyn_drop_funcs,
         dyn_drop_vtables,
+        id_free_array_params,
     })
 }
 

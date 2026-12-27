@@ -90,8 +90,17 @@ fn contract_variant_switch_trampolines(
         if claimed[merge_id] {
             continue;
         }
+        let is_noop_drop = |op: &Op| {
+            matches!(
+                op.kind,
+                OpKind::Drop {
+                    glue: DropGlue::None,
+                    ..
+                }
+            )
+        };
         let merge = &func.blocks[merge_id];
-        if merge.params.is_empty() || !merge.plain_ops.is_empty() {
+        if merge.params.is_empty() || !merge.plain_ops.iter().all(is_noop_drop) {
             continue;
         }
         let RTerm::Goto(target) = &merge.term else {
@@ -111,7 +120,7 @@ fn contract_variant_switch_trampolines(
             if !blk.params.is_empty() {
                 break;
             }
-            if blk.plain_ops.is_empty() {
+            if blk.plain_ops.iter().all(is_noop_drop) {
                 if let RTerm::Goto(next) = &blk.term {
                     if next.args.is_empty()
                         && next.block != merge_id
@@ -125,9 +134,35 @@ fn contract_variant_switch_trampolines(
                 }
                 break;
             }
-            if let [op] = blk.plain_ops.as_slice() {
-                if let (Some(discr), OpKind::Discriminant(base)) = (op.result, &op.kind) {
-                    if merge.params.contains(base) {
+            let mut discr_op: Option<(ValueId, ValueId)> = None;
+            let mut only_discr_and_noop_drop = true;
+            for op in &blk.plain_ops {
+                match &op.kind {
+                    OpKind::Discriminant(base) => {
+                        if discr_op.is_some() {
+                            only_discr_and_noop_drop = false;
+                            break;
+                        }
+                        if let Some(res) = op.result {
+                            discr_op = Some((res, *base));
+                        } else {
+                            only_discr_and_noop_drop = false;
+                            break;
+                        }
+                    }
+                    OpKind::Drop {
+                        glue: DropGlue::None,
+                        ..
+                    } => {}
+                    _ => {
+                        only_discr_and_noop_drop = false;
+                        break;
+                    }
+                }
+            }
+            if only_discr_and_noop_drop {
+                if let Some((discr, base)) = discr_op {
+                    if merge.params.contains(&base) {
                         if let RTerm::Switch { scrut, .. } = &blk.term {
                             if *scrut == discr {
                                 let _ = table;
@@ -153,9 +188,19 @@ fn contract_variant_switch_trampolines(
     }
     let raw = func.raw_mut();
     for (merge_id, sw_id, chain) in plans {
-        let ops = std::mem::take(&mut raw.blocks[sw_id].plain_ops);
+        let mut ops = std::mem::take(&mut raw.blocks[sw_id].plain_ops);
+        ops.retain(|op| {
+            !matches!(
+                op.kind,
+                OpKind::Drop {
+                    glue: DropGlue::None,
+                    ..
+                }
+            )
+        });
         let term = std::mem::replace(&mut raw.blocks[sw_id].term, RTerm::Unreachable);
         for mid in chain {
+            raw.blocks[mid].plain_ops.clear();
             raw.blocks[mid].term = RTerm::Unreachable;
         }
         raw.blocks[merge_id].plain_ops = ops;

@@ -1703,6 +1703,96 @@ fn audit_dead_temp_assign_src(cx: &JsCx<'_>, src_root: ValueId) -> Option<DeadTe
     })
 }
 
+/// Walks from `(target_bb, target_oi)` through `target_bb` and any bounded chain of
+/// single-predecessor unconditional `Goto` blocks (with zero block parameters, no `Invoke`, and
+/// only pure non-aliasing intervening ops) to locate the first bound immutable SSA alias of
+/// `target_root` (e.g. `ObjLit {}` in `bb7` -> `Field` / `RawToJs` in `bb12` -> bound `RawFromJs`
+/// in `bb13`). Fails closed (`None`) on any branch, merge, cycle, call, or mutation along the
+/// cross-block chain.
+fn find_bound_target_alias_along_goto_chain(
+    cx: &JsCx<'_>,
+    cfg: &crate::opt::cfg::Cfg,
+    target_root: ValueId,
+    target_bb: mires_jir_ssa::repr::RBlockId,
+    target_oi: usize,
+    assign_bb: mires_jir_ssa::repr::RBlockId,
+    assign_oi: usize,
+) -> Option<(ValueId, mires_jir_ssa::repr::RBlockId, usize)> {
+    let mut aliases = BTreeSet::from([target_root]);
+    let mut visited = BTreeSet::from([target_bb]);
+    let mut cur_bb = target_bb;
+    let mut start_oi = target_oi + 1;
+
+    for hop in 0..16usize {
+        let blk = &cx.func.blocks[cur_bb];
+        let limit = if cur_bb == assign_bb {
+            assign_oi
+        } else {
+            blk.plain_ops.len()
+        };
+        let mut can_cross_goto = true;
+        for (oi, op) in blk.plain_ops.iter().enumerate().take(limit).skip(start_oi) {
+            if let Some(s) = transparent_obj_alias_src_strict(cx, op) {
+                if aliases.contains(&s) {
+                    if let Some(res) = op.result {
+                        aliases.insert(res);
+                        if is_bound_immutable_ssa_root(cx, res) {
+                            return Some((res, cur_bb, oi));
+                        }
+                    }
+                    continue;
+                }
+            }
+            let mut touches_alias = false;
+            op.kind.for_each_use(|u| {
+                if aliases.contains(&u) {
+                    touches_alias = true;
+                }
+            });
+            let harmless_drop = matches!(
+                op.kind,
+                OpKind::Drop {
+                    glue: mires_object::jir::semantic::DropGlue::None,
+                    ..
+                }
+            );
+            let pure_non_aliasing = !touches_alias
+                && matches!(
+                    op.kind,
+                    OpKind::Const(_)
+                        | OpKind::Copy(_)
+                        | OpKind::Move(_)
+                        | OpKind::Field { .. }
+                        | OpKind::Aggregate { .. }
+                        | OpKind::CellAlloc(_)
+                        | OpKind::Cast {
+                            kind: CastKind::Subtype,
+                            ..
+                        }
+                );
+            if !(harmless_drop || pure_non_aliasing) {
+                if hop > 0 {
+                    return None;
+                }
+                can_cross_goto = false;
+            }
+        }
+        if !can_cross_goto || cur_bb == assign_bb || blk.invoke_op().is_some() {
+            return None;
+        }
+        let mires_jir_ssa::repr::RTerm::Goto(next) = &blk.term else {
+            return None;
+        };
+        if !next.args.is_empty() || cfg.preds[next.block].len() != 1 || !visited.insert(next.block)
+        {
+            return None;
+        }
+        cur_bb = next.block;
+        start_oi = 0;
+    }
+    None
+}
+
 /// Audits whether `src_root` is a dead temporary `ObjLit` that is only populated via static
 /// non-`"__proto__"` `PropSet` writes and merged into an unescaped dominating `ObjLit`
 /// `target_root` via `Object.assign(target, src)`.
@@ -1730,41 +1820,31 @@ fn dead_temp_assign_target_for_obj_lit(cx: &JsCx<'_>, src_root: ValueId) -> Opti
             .position(|o| o.result == Some(target_root))
             .map(|oi| (b, oi))
     })?;
-    // `target_root` (`ObjLit`) may itself be bound, or it may be single-use and inlined into a
-    // chain of same-block pure transparent wrappers (e.g. `RestProps(JsObject(HostHandle(ObjLit)))`)
-    // whose outer bound SSA variable holds the exact same JS object.
-    let (target_emit, target_emit_oi) = if is_bound_immutable_ssa_root(cx, target_root) {
-        (target_root, target_oi)
-    } else {
-        let mut same_bb_aliases = BTreeSet::from([target_root]);
-        let mut found = None;
-        for (oi, op) in cx.func.blocks[target_bb]
-            .plain_ops
-            .iter()
-            .enumerate()
-            .skip(target_oi + 1)
-        {
-            if let Some(s) = transparent_obj_alias_src_strict(cx, op) {
-                if same_bb_aliases.contains(&s) {
-                    if let Some(res) = op.result {
-                        same_bb_aliases.insert(res);
-                        if is_bound_immutable_ssa_root(cx, res) {
-                            found = Some((res, oi));
-                            break;
-                        }
-                    }
-                }
-            }
-        }
-        found?
-    };
-
     let cfg = crate::opt::cfg::Cfg::of(cx.func);
+    // `target_root` (`ObjLit`) may itself be bound, or it may be single-use and inlined into a
+    // chain of pure transparent wrappers (e.g. `RestProps(JsObject(HostHandle(ObjLit)))`, or
+    // `Field -> RawToJs -> RawFromJs`) within `target_bb` or across single-predecessor
+    // unconditional `Goto` blocks whose outer bound SSA variable holds the exact same JS object.
+    let (target_emit, target_emit_bb, target_emit_oi) =
+        if is_bound_immutable_ssa_root(cx, target_root) {
+            (target_root, target_bb, target_oi)
+        } else {
+            find_bound_target_alias_along_goto_chain(
+                cx,
+                &cfg,
+                target_root,
+                target_bb,
+                target_oi,
+                audit.assign_bb,
+                audit.assign_oi,
+            )?
+        };
+
     let target_dominates_point = |bb: mires_jir_ssa::repr::RBlockId, oi: usize| -> bool {
-        if target_bb == bb {
+        if target_emit_bb == bb {
             target_emit_oi < oi
         } else {
-            cfg.doms.dominates(target_bb, bb)
+            cfg.doms.dominates(target_emit_bb, bb)
         }
     };
     if !target_dominates_point(audit.assign_bb, audit.assign_oi) {
@@ -2782,7 +2862,12 @@ fn ty_needs_observable_drop_in_cx(
     }
     let committed_collections = cx.plans.repr.committed_collections;
     let utf16_enabled = cx.utf16_str_enabled();
-    if committed_collections.is_none_or(BTreeMap::is_empty) && !utf16_enabled {
+    let has_extra_native_vec =
+        cx.plans.heap.native_vec_enabled() && !effective_heap.native_vec_enabled();
+    if committed_collections.is_none_or(BTreeMap::is_empty)
+        && !utf16_enabled
+        && !has_extra_native_vec
+    {
         return true;
     }
     let mut visited = BTreeSet::new();
@@ -15735,6 +15820,505 @@ console.log("FAST_AST_MARKERS_OK");
                 )
             ),
             "4d: &mut Owner.fields MUST fail closed and not collapse to a shared field-slice key: {mfka:?}"
+        );
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "tests cross-block Goto alias chain forwarding positive and 5 fail-closed negatives plus ty_needs_observable_drop_in_cx native-vec fix"
+    )]
+    fn wave7a_goto_chain_dead_temp_assign_and_drop_none_native_vec() {
+        use std::num::NonZeroU64;
+
+        use mires_jir_ssa::repr::{BlockTarget, SwitchCase};
+        use mires_object::index_vec::IndexVec;
+        use mires_object::jir::interns::StrId;
+        use mires_object::jir::types::{
+            AdtKind, DropKind, FieldDescriptor, FieldIdx, FieldKey, HeapAllocator, IntWidth,
+            JsShape, NominalAbi, PinnedBoundary, PointerForm, StructCandidate, StructMeta,
+            TransparentField,
+        };
+
+        use crate::analysis::heap::RawAllocReach;
+
+        let mut interns = Interns::default();
+        let t_bool = TypeId(1);
+        let t_u32 = TypeId(2);
+        let t_str = TypeId(3);
+        let t_ref_str = TypeId(4);
+        let t_js = TypeId(5);
+        let t_wrap = TypeId(6);
+        let t_vec_u32 = TypeId(7);
+        let t_has_drop = TypeId(8);
+        let t_vec_drop = TypeId(9);
+        let t_clos_nodrop = TypeId(10);
+        let t_clos_drop = TypeId(11);
+
+        let def = |h: u64| DefinitionId {
+            crate_id: 2,
+            local_hash: h,
+        };
+        let item = |h: u64| ItemId {
+            definition: def(h),
+            instantiation: 0,
+        };
+        let sized = |s: u64, a: u64| LayoutFacts::sized(s, NonZeroU64::new(a).unwrap());
+
+        interns.intern_type(TypeDescriptor {
+            id: t_bool,
+            name: None,
+            kind: TypeKind::Bool,
+            layout: sized(1, 1),
+            js: JsFacts::plain(t_bool),
+        });
+        interns.intern_type(TypeDescriptor {
+            id: t_u32,
+            name: None,
+            kind: TypeKind::Integer {
+                signed: false,
+                width: IntWidth::W32,
+            },
+            layout: sized(4, 4),
+            js: JsFacts::plain(t_u32),
+        });
+        interns.intern_type(TypeDescriptor {
+            id: t_str,
+            name: None,
+            kind: TypeKind::Str,
+            layout: LayoutFacts::unsized_layout(0, NonZeroU64::new(1).unwrap()),
+            js: JsFacts::plain(t_str),
+        });
+        interns.intern_type(TypeDescriptor {
+            id: t_ref_str,
+            name: None,
+            kind: TypeKind::Reference {
+                mutable: false,
+                pointee: t_str,
+            },
+            layout: sized(8, 4),
+            js: JsFacts {
+                shape: JsShape::Pointer(PointerForm::Str),
+                ..JsFacts::plain(t_ref_str)
+            },
+        });
+        let s_js = interns.intern_str("JsValue");
+        interns.intern_type(TypeDescriptor {
+            id: t_js,
+            name: Some(s_js),
+            kind: TypeKind::Adt {
+                def: def(1),
+                args: Vec::new(),
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::Host,
+                kind: AdtKind::Struct {
+                    name: s_js,
+                    fields: IndexVec::new(),
+                    meta: StructMeta::default(),
+                },
+            },
+            layout: sized(4, 4),
+            js: JsFacts::plain(t_js),
+        });
+        let s_wrap = interns.intern_str("RestWrap");
+        let s_f0 = interns.intern_str("0");
+        interns.intern_type(TypeDescriptor {
+            id: t_wrap,
+            name: Some(s_wrap),
+            kind: TypeKind::Adt {
+                def: def(2),
+                args: Vec::new(),
+                abi: NominalAbi::Transparent,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: s_wrap,
+                    fields: IndexVec::from(vec![FieldDescriptor {
+                        key: FieldKey::Name(s_f0),
+                        ty: t_js,
+                        offset: 0,
+                    }]),
+                    meta: StructMeta::default(),
+                },
+            },
+            layout: sized(4, 4),
+            js: JsFacts {
+                peeled: t_js,
+                transparent: Some(TransparentField {
+                    field: FieldIdx(0),
+                    ty: t_js,
+                }),
+                ..JsFacts::plain(t_wrap)
+            },
+        });
+
+        let s_obj = interns.intern_str(HostIntrinsic::ObjLit.section_name());
+        let s_pset = interns.intern_str(HostIntrinsic::PropSet.section_name());
+        let s_to_js = interns.intern_str(HostIntrinsic::RawToJs.section_name());
+        let s_from_js = interns.intern_str(HostIntrinsic::RawFromJs.section_name());
+        let s_assign = interns.intern_str("ext$Object$assign");
+        let s_side = interns.intern_str("user$side_effect");
+        let k_id = interns.intern_str("data-k");
+        let b_assign = interns.intern_bytes(b"3.c-.-.0,13.Object.assign");
+
+        let mk_marker = |h: u64, section: StrId, args: Vec<ValueId>| OpKind::Call {
+            callee: RCallee::Direct {
+                item: item(h),
+                link_name: section,
+            },
+            args,
+            semantic: CallSemantic::Host(HostPayload::Marker {
+                section,
+                def: def(h),
+                helpers: Vec::new(),
+            }),
+            track_caller: CallerLocation::None,
+        };
+
+        #[derive(Clone, Copy)]
+        enum GotoCase {
+            ValidChain,
+            MergePredecessor,
+            BlockParam,
+            SideEffectBetween,
+            Cycle,
+            NonDominatingTargetAlias,
+        }
+
+        let run_goto_case = |case: GotoCase| -> Option<ValueId> {
+            let mut b = FuncBuilder::new(
+                item(50),
+                Signature {
+                    arguments: vec![t_bool, t_u32],
+                    result: t_js,
+                    abi: AbiSignature {
+                        parameters: 2,
+                        ..AbiSignature::default()
+                    },
+                },
+            );
+            let e = FuncBuilder::ENTRY;
+            let p_cond = b.param(t_bool, NO_ORIGIN);
+            let p_val = b.param(t_u32, NO_ORIGIN);
+            let bb1 = b.block();
+            let bb2 = b.block();
+            let bb3 = b.block();
+
+            // `target_root` (ObjLit {}) alone in `e`, inlined (not bound in `plan.names`).
+            let target_root = b.op(e, mk_marker(10, s_obj, Vec::new()), t_js, NO_ORIGIN);
+            let mut src_early: Option<ValueId> = None;
+            if matches!(case, GotoCase::NonDominatingTargetAlias) {
+                // Create `src` and write to it BEFORE `target_emit` is materialized in `bb2`.
+                let s0 = b.op(e, mk_marker(10, s_obj, Vec::new()), t_js, NO_ORIGIN);
+                let k = b.op(e, OpKind::Const(ConstTree::Str(k_id)), t_ref_str, NO_ORIGIN);
+                b.effect(e, mk_marker(11, s_pset, vec![s0, k, p_val]), NO_ORIGIN);
+                src_early = Some(s0);
+            }
+
+            let mut param_v = None;
+            match case {
+                GotoCase::MergePredecessor => {
+                    let bb_alt = b.block();
+                    b.terminate(
+                        e,
+                        RTerm::Switch {
+                            scrut: p_cond,
+                            scrut_ty: t_bool,
+                            cases: vec![SwitchCase::bare(1, bb1)],
+                            default: BlockTarget::bare(bb_alt),
+                        },
+                    );
+                    b.terminate(bb_alt, RTerm::Goto(BlockTarget::bare(bb1)));
+                }
+                GotoCase::BlockParam => {
+                    let bp = b.block_param(bb1, t_js, NO_ORIGIN);
+                    param_v = Some(bp);
+                    b.terminate(
+                        e,
+                        RTerm::Goto(BlockTarget {
+                            block: bb1,
+                            args: vec![target_root],
+                        }),
+                    );
+                }
+                _ => {
+                    b.terminate(e, RTerm::Goto(BlockTarget::bare(bb1)));
+                }
+            }
+
+            // `bb1`: transparent alias steps (`Aggregate -> Field -> RawToJs`).
+            let base_in_bb1 = param_v.unwrap_or(target_root);
+            let wrapped = b.op(
+                bb1,
+                OpKind::Aggregate {
+                    ty: t_wrap,
+                    variant: 0,
+                    active_field: None,
+                    fields: vec![base_in_bb1],
+                },
+                t_wrap,
+                NO_ORIGIN,
+            );
+            let unwrapped = b.op(
+                bb1,
+                OpKind::Field {
+                    base: wrapped,
+                    variant: None,
+                    field: 0,
+                },
+                t_js,
+                NO_ORIGIN,
+            );
+            if matches!(case, GotoCase::SideEffectBetween) {
+                b.effect(
+                    bb1,
+                    OpKind::Call {
+                        callee: RCallee::Direct {
+                            item: item(99),
+                            link_name: s_side,
+                        },
+                        args: Vec::new(),
+                        semantic: CallSemantic::Ordinary,
+                        track_caller: CallerLocation::None,
+                    },
+                    NO_ORIGIN,
+                );
+            }
+            let raw_js = b.op(
+                bb1,
+                mk_marker(12, s_to_js, vec![unwrapped]),
+                t_js,
+                NO_ORIGIN,
+            );
+            if matches!(case, GotoCase::Cycle) {
+                b.terminate(bb1, RTerm::Goto(BlockTarget::bare(bb1)));
+            } else {
+                b.terminate(bb1, RTerm::Goto(BlockTarget::bare(bb2)));
+            }
+
+            // `bb2`: bound alias `target_bound = RawFromJs(raw_js)`.
+            let target_bound = b.op(bb2, mk_marker(13, s_from_js, vec![raw_js]), t_js, NO_ORIGIN);
+            b.terminate(bb2, RTerm::Goto(BlockTarget::bare(bb3)));
+
+            // `bb3`: `src = ObjLit {}`, `PropSet`, `Object.assign(target_bound, src)`.
+            let src = if let Some(s0) = src_early {
+                s0
+            } else {
+                let s0 = b.op(bb3, mk_marker(10, s_obj, Vec::new()), t_js, NO_ORIGIN);
+                let k = b.op(
+                    bb3,
+                    OpKind::Const(ConstTree::Str(k_id)),
+                    t_ref_str,
+                    NO_ORIGIN,
+                );
+                b.effect(bb3, mk_marker(11, s_pset, vec![s0, k, p_val]), NO_ORIGIN);
+                s0
+            };
+            let assigned = b.op(
+                bb3,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: item(14),
+                        link_name: s_assign,
+                    },
+                    args: vec![target_bound, src],
+                    semantic: CallSemantic::Host(HostPayload::Extern(b_assign)),
+                    track_caller: CallerLocation::None,
+                },
+                t_js,
+                NO_ORIGIN,
+            );
+            b.terminate(bb3, RTerm::Return(Some(assigned)));
+
+            let func = b.finish();
+            let mut plan = Plan::default();
+            // Simulate JS planner: `target_root`, `wrapped`, `unwrapped`, `raw_js` are inlined;
+            // ONLY `target_bound` in `bb2` is bound to an SSA local (`d`), mirroring RSX spreads!
+            plan.inline.insert(target_root);
+            plan.inline.insert(wrapped);
+            plan.inline.insert(unwrapped);
+            plan.inline.insert(raw_js);
+            plan.names.insert(target_bound, "d".to_owned());
+            let opts = Opts::default().with_optimized();
+            let summary = empty_summary();
+            let plans = crate::lower::WholeProgramPlans::default();
+            let cx = JsCx::for_test(
+                &func,
+                &plan,
+                &interns.types,
+                &interns,
+                &opts,
+                &summary,
+                crate::lower::js::TestLowerConfig {
+                    plans: &plans,
+                    ..crate::lower::js::TestLowerConfig::default()
+                },
+            );
+            dead_temp_assign_target_for_obj_lit(&cx, src)
+        };
+
+        assert!(
+            run_goto_case(GotoCase::ValidChain).is_some(),
+            "2b: unconditional single-predecessor Goto alias chain must locate bound target alias"
+        );
+        assert!(
+            run_goto_case(GotoCase::MergePredecessor).is_none(),
+            "2b: merge block (preds > 1) along Goto alias chain MUST fail closed"
+        );
+        assert!(
+            run_goto_case(GotoCase::BlockParam).is_none(),
+            "2b: non-empty Goto block arguments along alias chain MUST fail closed"
+        );
+        assert!(
+            run_goto_case(GotoCase::SideEffectBetween).is_none(),
+            "2b: side-effecting call along Goto alias chain MUST fail closed"
+        );
+        assert!(
+            run_goto_case(GotoCase::Cycle).is_none(),
+            "2b: cyclic Goto chain MUST fail closed"
+        );
+        assert!(
+            run_goto_case(GotoCase::NonDominatingTargetAlias).is_none(),
+            "2b: src write occurring before target_emit_bb MUST fail closed (dominance)"
+        );
+
+        // --- 3b: ty_needs_observable_drop_in_cx skips FinalizationRegistry for Vec<NoDrop> under
+        // native_vec_enabled even when committed_collections is empty, !utf16_enabled, and
+        // non_rc_raw_alloc_reachable is true; still requires drop for Vec<HasDrop>. ---
+        let s_vec = interns.intern_str("Vec");
+        let s_drop = interns.intern_str("HasDrop");
+        interns.intern_type(TypeDescriptor {
+            id: t_has_drop,
+            name: Some(s_drop),
+            kind: TypeKind::Adt {
+                def: def(20),
+                args: Vec::new(),
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: s_drop,
+                    fields: IndexVec::new(),
+                    meta: StructMeta::default(),
+                },
+            },
+            layout: sized(4, 4).with_drop(DropKind::Own),
+            js: JsFacts::plain(t_has_drop),
+        });
+        let mk_vec_desc = |id: TypeId, elem: TypeId| TypeDescriptor {
+            id,
+            name: Some(s_vec),
+            kind: TypeKind::Adt {
+                def: def(21),
+                args: vec![elem],
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: s_vec,
+                    fields: IndexVec::new(),
+                    meta: StructMeta {
+                        candidate: StructCandidate::Vec(HeapAllocator::Global),
+                        ..StructMeta::default()
+                    },
+                },
+            },
+            layout: sized(12, 4).with_drop(DropKind::Own),
+            js: JsFacts::plain(id),
+        };
+        interns.intern_type(mk_vec_desc(t_vec_u32, t_u32));
+        interns.intern_type(mk_vec_desc(t_vec_drop, t_has_drop));
+        interns.intern_type(TypeDescriptor {
+            id: t_clos_nodrop,
+            name: None,
+            kind: TypeKind::Closure {
+                def: def(22),
+                upvars: vec![t_vec_u32],
+                fn_pointer_shim: None,
+            },
+            layout: sized(12, 4).with_drop(DropKind::Structural),
+            js: JsFacts::plain(t_clos_nodrop),
+        });
+        interns.intern_type(TypeDescriptor {
+            id: t_clos_drop,
+            name: None,
+            kind: TypeKind::Closure {
+                def: def(23),
+                upvars: vec![t_vec_drop],
+                fn_pointer_shim: None,
+            },
+            layout: sized(12, 4).with_drop(DropKind::Structural),
+            js: JsFacts::plain(t_clos_drop),
+        });
+
+        let mut b_drop = FuncBuilder::new(
+            item(51),
+            Signature {
+                arguments: Vec::new(),
+                result: t_u32,
+                abi: AbiSignature::default(),
+            },
+        );
+        let z = b_drop.op(
+            FuncBuilder::ENTRY,
+            OpKind::Const(ConstTree::Scalar {
+                bits: 0,
+                width: IntWidth::W32,
+            }),
+            t_u32,
+            NO_ORIGIN,
+        );
+        b_drop.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(z)));
+        let f_drop = b_drop.finish();
+        let plan_drop = Plan::default();
+        let opts_drop = Opts::default().with_optimized();
+        let summary_drop = empty_summary();
+        let heap_native_vec = crate::analysis::heap::HeapPlan::default()
+            .with_native_vec(true)
+            .with_raw_alloc_reach(RawAllocReach::General);
+        let plans_drop = crate::lower::WholeProgramPlans {
+            heap: &heap_native_vec,
+            ..crate::lower::WholeProgramPlans::default()
+        };
+        let cx_drop = JsCx::for_test(
+            &f_drop,
+            &plan_drop,
+            &interns.types,
+            &interns,
+            &opts_drop,
+            &summary_drop,
+            crate::lower::js::TestLowerConfig {
+                plans: &plans_drop,
+                ..crate::lower::js::TestLowerConfig::default()
+            },
+        );
+        assert!(
+            !needs_observable_drop(&cx_drop, t_clos_nodrop),
+            "3b: closure capturing Vec<u32> under native_vec_enabled (empty committed_collections) must skip FinalizationRegistry drop"
+        );
+        assert!(
+            needs_observable_drop(&cx_drop, t_clos_drop),
+            "3b: closure capturing Vec<HasDrop> MUST keep observable drop"
+        );
+        let heap_no_native_vec = crate::analysis::heap::HeapPlan::default()
+            .with_native_vec(false)
+            .with_raw_alloc_reach(RawAllocReach::General);
+        let plans_no_nv = crate::lower::WholeProgramPlans {
+            heap: &heap_no_native_vec,
+            ..crate::lower::WholeProgramPlans::default()
+        };
+        let cx_no_nv = JsCx::for_test(
+            &f_drop,
+            &plan_drop,
+            &interns.types,
+            &interns,
+            &opts_drop,
+            &summary_drop,
+            crate::lower::js::TestLowerConfig {
+                plans: &plans_no_nv,
+                ..crate::lower::js::TestLowerConfig::default()
+            },
+        );
+        assert!(
+            needs_observable_drop(&cx_no_nv, t_clos_nodrop),
+            "3b neg: closure capturing Vec<u32> without native_vec_enabled MUST keep observable drop under General raw alloc"
         );
     }
 }

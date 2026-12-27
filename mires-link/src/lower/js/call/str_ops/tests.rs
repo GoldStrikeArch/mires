@@ -2370,3 +2370,788 @@ fn str_is_ascii_and_core_slice_is_ascii_runtime_lower_and_run_in_node() {
         String::from_utf8_lossy(&out.stderr)
     );
 }
+
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "end-to-end Node verification of HostUtf16 StrByteAt, BstrFindChar/RfindChar, and trim{,_start,_end}_matches across BMP, astral surrogate pairs, and predicate call order"
+)]
+fn wave7a_host_utf16_str_byte_at_find_char_and_trim_matches_execute_in_node() {
+    use mires_object::jir::semantic::BinaryOp;
+    use mires_object::jir::types::{IntWidth, SigAbi, SigDescriptor};
+
+    let mut interns = Interns::new();
+    let bool_ty = TypeId(1);
+    let u8_ty = TypeId(2);
+    let u32_ty = TypeId(3);
+    let char_ty = TypeId(4);
+    let str_ty = TypeId(5);
+    let ref_str_ty = TypeId(6);
+    let fndef_ty = TypeId(7);
+    let clos_ty = TypeId(8);
+    let ref_mut_clos_ty = TypeId(9);
+
+    interns.types.insert(mk_desc(1, TypeKind::Bool, 1, false));
+    interns.types.insert(mk_desc(
+        2,
+        TypeKind::Integer {
+            signed: false,
+            width: IntWidth::W8,
+        },
+        1,
+        false,
+    ));
+    interns.types.insert(mk_desc(
+        3,
+        TypeKind::Integer {
+            signed: false,
+            width: IntWidth::W32,
+        },
+        4,
+        false,
+    ));
+    interns.types.insert(mk_desc(4, TypeKind::Char, 4, false));
+    let mut str_desc = mk_desc(5, TypeKind::Str, 0, false);
+    str_desc.layout = mires_object::jir::types::LayoutFacts::unknown(false);
+    interns.types.insert(str_desc);
+    let mut ref_str_desc = mk_desc(
+        6,
+        TypeKind::Reference {
+            pointee: str_ty,
+            mutable: false,
+        },
+        8,
+        false,
+    );
+    ref_str_desc.js.shape = mires_object::jir::types::JsShape::Pointer(PointerForm::Str);
+    interns.types.insert(ref_str_desc);
+
+    let fndef_def = DefinitionId {
+        crate_id: 2,
+        local_hash: 701,
+    };
+    let clos_def = DefinitionId {
+        crate_id: 2,
+        local_hash: 702,
+    };
+    let pred_sig = interns.intern_sig(SigDescriptor {
+        inputs: vec![char_ty],
+        output: bool_ty,
+        abi: SigAbi::Rust,
+        track_caller: false,
+        unwind: false,
+    });
+    interns.types.insert(mk_desc(
+        7,
+        TypeKind::FnDef {
+            def: fndef_def,
+            sig: pred_sig,
+            instance: None,
+        },
+        0,
+        false,
+    ));
+    interns.types.insert(mk_desc(
+        8,
+        TypeKind::Closure {
+            def: clos_def,
+            upvars: Vec::new(),
+            fn_pointer_shim: None,
+        },
+        0,
+        false,
+    ));
+    interns.types.insert(mk_desc(
+        9,
+        TypeKind::Reference {
+            pointee: clos_ty,
+            mutable: true,
+        },
+        4,
+        false,
+    ));
+
+    let s_ascii_lit = interns.intern_str("\\/_+.#\"@[({&");
+    let s_byte_at = interns.intern_str("core$str$bstr_byte_at");
+    let s_str_len = interns.intern_str("core$str$len");
+    let s_find_char = interns.intern_str("core$str$bstr_find_char");
+    let s_rfind_char = interns.intern_str("core$str$bstr_rfind_char");
+    let s_trim_both = interns.intern_str("core$str$impl_0_trim_matches$h0123456789abcdef");
+    let s_trim_start = interns.intern_str("core$str$impl_0_trim_start_matches$h0123456789abcdef");
+    let s_trim_end = interns.intern_str("core$str$impl_0_trim_end_matches$h0123456789abcdef");
+
+    let item_trim_core = mk_item(801);
+    let item_trim_spoof = mk_item(802);
+
+    let mut items = host::ItemIndex::new();
+    items.insert(
+        item_trim_core,
+        mk_entry("core$str$impl_0_trim_matches$h0123456789abcdef", 2, true),
+    );
+    items.insert(
+        item_trim_spoof,
+        mk_entry("core$str$impl_0_trim_matches$h0123456789abcdef", 2, false),
+    );
+    items.insert(
+        ItemId {
+            definition: fndef_def,
+            instantiation: fndef_ty.0,
+        },
+        host::ItemEntry {
+            name: "pred_fn".to_owned(),
+            params: Some(1),
+            result: Some(bool_ty),
+            arguments: vec![char_ty],
+            caller_location: false,
+            caller_location_def: None,
+            is_core: false,
+            is_zst_closure_receiver: false,
+            standard: None,
+        },
+    );
+    items.insert(
+        ItemId {
+            definition: clos_def,
+            instantiation: clos_ty.0,
+        },
+        host::ItemEntry {
+            name: "pred_clos".to_owned(),
+            params: Some(2),
+            result: Some(bool_ty),
+            arguments: vec![ref_mut_clos_ty, char_ty],
+            caller_location: false,
+            caller_location_def: None,
+            is_core: false,
+            is_zst_closure_receiver: true,
+            standard: None,
+        },
+    );
+
+    let lower_host = |name: &str, func: &Func| -> String {
+        let body = Body::Function(FnBody {
+            item: func.item,
+            locals: IndexVec::new(),
+            blocks: IndexVec::new(),
+            semantic: BodySemantic::Ordinary,
+            signature: func.sig.clone(),
+        });
+        let summary = ItemSummary::synthetic_available(JsName::from(name), None);
+        let js_name = JsName::new(name.to_owned());
+        let opts = Opts::default()
+            .with_optimizer(OptimizerConfig::on())
+            .with_profile(Some(Profile::ReleaseSpeed));
+        let vtables = unsize::VtableIndex::new();
+        let plans = crate::lower::WholeProgramPlans {
+            items: &items,
+            drop_glue: host::EMPTY_DROP_GLUE,
+            vtables: &vtables,
+            byte_views: ByteViewPlan::ProxyFreeElideScalar,
+            track_panic_unwind: false,
+            ..crate::lower::WholeProgramPlans::default()
+        };
+        let input = LowerInput {
+            name: &js_name,
+            summary: &summary,
+            body: crate::item::BodyRef::Decoded(&body),
+            origins: None,
+            interns: &interns,
+            table: &interns.types,
+            opts: &opts,
+            call_retargets: crate::lower::EMPTY_CALL_RETARGETS,
+            str_repr: crate::lower::StrWireRepr::HostUtf16,
+            origin_object: None,
+            plans: &plans,
+            ascii: None,
+        };
+        let verified = func
+            .clone()
+            .into_verified::<crate::jir::repr::AnyStage>(input.table)
+            .expect("valid test func");
+        jsast::stmt_to_string(
+            &crate::lower::lower_func_probe(&input, &verified)
+                .expect("lower")
+                .decl,
+        )
+    };
+
+    let vd = |ty| ValueDef {
+        ty,
+        carrier: Carrier::Baseline,
+        origin: OriginId(0),
+    };
+
+    // 1. StrByteAt: FirstByte (idx 0), LastByte (len - 1), ConstAscii, and fail-closed dynamic idx.
+    let f_first_byte = Func {
+        item: mk_item(1),
+        sig: Signature {
+            arguments: vec![ref_str_ty],
+            result: u8_ty,
+            abi: AbiSignature {
+                parameters: 1,
+                ..AbiSignature::default()
+            },
+        },
+        cells: IndexVec::new(),
+        values: IndexVec::from(vec![vd(ref_str_ty), vd(u32_ty), vd(u8_ty)]),
+        blocks: IndexVec::from(vec![RBlock {
+            params: vec![ValueId(0)],
+            plain_ops: vec![
+                mk_op(
+                    Some(ValueId(1)),
+                    OpKind::Const(ConstTree::Scalar {
+                        bits: 0,
+                        width: IntWidth::W32,
+                    }),
+                ),
+                mk_op(
+                    Some(ValueId(2)),
+                    OpKind::Call {
+                        callee: RCallee::Direct {
+                            item: mk_item(901),
+                            link_name: s_byte_at,
+                        },
+                        args: vec![ValueId(0), ValueId(1)],
+                        track_caller: CallerLocation::None,
+                        semantic: CallSemantic::Standard(StandardOperation::StrByteAt),
+                    },
+                ),
+            ],
+            term: RTerm::Return(Some(ValueId(2))),
+        }]),
+    };
+
+    let f_last_byte = Func {
+        item: mk_item(2),
+        sig: Signature {
+            arguments: vec![ref_str_ty],
+            result: u8_ty,
+            abi: AbiSignature {
+                parameters: 1,
+                ..AbiSignature::default()
+            },
+        },
+        cells: IndexVec::new(),
+        values: IndexVec::from(vec![
+            vd(ref_str_ty),
+            vd(u32_ty),
+            vd(u32_ty),
+            vd(u32_ty),
+            vd(u8_ty),
+        ]),
+        blocks: IndexVec::from(vec![RBlock {
+            params: vec![ValueId(0)],
+            plain_ops: vec![
+                mk_op(
+                    Some(ValueId(1)),
+                    OpKind::Call {
+                        callee: RCallee::Direct {
+                            item: mk_item(902),
+                            link_name: s_str_len,
+                        },
+                        args: vec![ValueId(0)],
+                        track_caller: CallerLocation::None,
+                        semantic: CallSemantic::Standard(StandardOperation::StrLen),
+                    },
+                ),
+                mk_op(
+                    Some(ValueId(2)),
+                    OpKind::Const(ConstTree::Scalar {
+                        bits: 1,
+                        width: IntWidth::W32,
+                    }),
+                ),
+                mk_op(
+                    Some(ValueId(3)),
+                    OpKind::Binary {
+                        op: BinaryOp::Sub,
+                        l: ValueId(1),
+                        r: ValueId(2),
+                        ty: u32_ty,
+                    },
+                ),
+                mk_op(
+                    Some(ValueId(4)),
+                    OpKind::Call {
+                        callee: RCallee::Direct {
+                            item: mk_item(903),
+                            link_name: s_byte_at,
+                        },
+                        args: vec![ValueId(0), ValueId(3)],
+                        track_caller: CallerLocation::None,
+                        semantic: CallSemantic::Standard(StandardOperation::StrByteAt),
+                    },
+                ),
+            ],
+            term: RTerm::Return(Some(ValueId(4))),
+        }]),
+    };
+
+    let f_const_ascii_byte = Func {
+        item: mk_item(3),
+        sig: Signature {
+            arguments: vec![u32_ty],
+            result: u8_ty,
+            abi: AbiSignature {
+                parameters: 1,
+                ..AbiSignature::default()
+            },
+        },
+        cells: IndexVec::new(),
+        values: IndexVec::from(vec![vd(u32_ty), vd(ref_str_ty), vd(u8_ty)]),
+        blocks: IndexVec::from(vec![RBlock {
+            params: vec![ValueId(0)],
+            plain_ops: vec![
+                mk_op(Some(ValueId(1)), OpKind::Const(ConstTree::Str(s_ascii_lit))),
+                mk_op(
+                    Some(ValueId(2)),
+                    OpKind::Call {
+                        callee: RCallee::Direct {
+                            item: mk_item(904),
+                            link_name: s_byte_at,
+                        },
+                        args: vec![ValueId(1), ValueId(0)],
+                        track_caller: CallerLocation::None,
+                        semantic: CallSemantic::Standard(StandardOperation::StrByteAt),
+                    },
+                ),
+            ],
+            term: RTerm::Return(Some(ValueId(2))),
+        }]),
+    };
+
+    let f_dyn_byte_fail = Func {
+        item: mk_item(4),
+        sig: Signature {
+            arguments: vec![ref_str_ty, u32_ty],
+            result: u8_ty,
+            abi: AbiSignature {
+                parameters: 2,
+                ..AbiSignature::default()
+            },
+        },
+        cells: IndexVec::new(),
+        values: IndexVec::from(vec![vd(ref_str_ty), vd(u32_ty), vd(u8_ty)]),
+        blocks: IndexVec::from(vec![RBlock {
+            params: vec![ValueId(0), ValueId(1)],
+            plain_ops: vec![mk_op(
+                Some(ValueId(2)),
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: mk_item(905),
+                        link_name: s_byte_at,
+                    },
+                    args: vec![ValueId(0), ValueId(1)],
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Standard(StandardOperation::StrByteAt),
+                },
+            )],
+            term: RTerm::Return(Some(ValueId(2))),
+        }]),
+    };
+
+    // 2. BstrFindChar / BstrRfindChar: ConstAsciiHaystack, FullRangeExistsOnly, fail-closed offset.
+    let f_find_const_ascii = Func {
+        item: mk_item(5),
+        sig: Signature {
+            arguments: vec![char_ty],
+            result: u32_ty,
+            abi: AbiSignature {
+                parameters: 1,
+                ..AbiSignature::default()
+            },
+        },
+        cells: IndexVec::new(),
+        values: IndexVec::from(vec![
+            vd(char_ty),
+            vd(ref_str_ty),
+            vd(u32_ty),
+            vd(u32_ty),
+            vd(u32_ty),
+        ]),
+        blocks: IndexVec::from(vec![RBlock {
+            params: vec![ValueId(0)],
+            plain_ops: vec![
+                mk_op(Some(ValueId(1)), OpKind::Const(ConstTree::Str(s_ascii_lit))),
+                mk_op(
+                    Some(ValueId(2)),
+                    OpKind::Const(ConstTree::Scalar {
+                        bits: 0,
+                        width: IntWidth::W32,
+                    }),
+                ),
+                mk_op(
+                    Some(ValueId(3)),
+                    OpKind::Const(ConstTree::Scalar {
+                        bits: 12,
+                        width: IntWidth::W32,
+                    }),
+                ),
+                mk_op(
+                    Some(ValueId(4)),
+                    OpKind::Call {
+                        callee: RCallee::Direct {
+                            item: mk_item(906),
+                            link_name: s_find_char,
+                        },
+                        args: vec![ValueId(1), ValueId(2), ValueId(3), ValueId(0)],
+                        track_caller: CallerLocation::None,
+                        semantic: CallSemantic::Standard(StandardOperation::BstrFindChar),
+                    },
+                ),
+            ],
+            term: RTerm::Return(Some(ValueId(4))),
+        }]),
+    };
+
+    let f_rfind_exists = Func {
+        item: mk_item(6),
+        sig: Signature {
+            arguments: vec![ref_str_ty, char_ty],
+            result: bool_ty,
+            abi: AbiSignature {
+                parameters: 2,
+                ..AbiSignature::default()
+            },
+        },
+        cells: IndexVec::new(),
+        values: IndexVec::from(vec![
+            vd(ref_str_ty),
+            vd(char_ty),
+            vd(u32_ty),
+            vd(u32_ty),
+            vd(u32_ty),
+            vd(u32_ty),
+            vd(bool_ty),
+        ]),
+        blocks: IndexVec::from(vec![RBlock {
+            params: vec![ValueId(0), ValueId(1)],
+            plain_ops: vec![
+                mk_op(
+                    Some(ValueId(2)),
+                    OpKind::Const(ConstTree::Scalar {
+                        bits: 0,
+                        width: IntWidth::W32,
+                    }),
+                ),
+                mk_op(
+                    Some(ValueId(3)),
+                    OpKind::Call {
+                        callee: RCallee::Direct {
+                            item: mk_item(907),
+                            link_name: s_str_len,
+                        },
+                        args: vec![ValueId(0)],
+                        track_caller: CallerLocation::None,
+                        semantic: CallSemantic::Standard(StandardOperation::StrLen),
+                    },
+                ),
+                mk_op(
+                    Some(ValueId(4)),
+                    OpKind::Call {
+                        callee: RCallee::Direct {
+                            item: mk_item(908),
+                            link_name: s_rfind_char,
+                        },
+                        args: vec![ValueId(0), ValueId(2), ValueId(3), ValueId(1)],
+                        track_caller: CallerLocation::None,
+                        semantic: CallSemantic::Standard(StandardOperation::BstrRfindChar),
+                    },
+                ),
+                mk_op(
+                    Some(ValueId(5)),
+                    OpKind::Const(ConstTree::Scalar {
+                        bits: u128::from(u32::MAX),
+                        width: IntWidth::W32,
+                    }),
+                ),
+                mk_op(
+                    Some(ValueId(6)),
+                    OpKind::Binary {
+                        op: BinaryOp::Ne,
+                        l: ValueId(4),
+                        r: ValueId(5),
+                        ty: u32_ty,
+                    },
+                ),
+            ],
+            term: RTerm::Return(Some(ValueId(6))),
+        }]),
+    };
+
+    let f_find_offset_fail = Func {
+        item: mk_item(7),
+        sig: Signature {
+            arguments: vec![ref_str_ty, char_ty],
+            result: u32_ty,
+            abi: AbiSignature {
+                parameters: 2,
+                ..AbiSignature::default()
+            },
+        },
+        cells: IndexVec::new(),
+        values: IndexVec::from(vec![
+            vd(ref_str_ty),
+            vd(char_ty),
+            vd(u32_ty),
+            vd(u32_ty),
+            vd(u32_ty),
+        ]),
+        blocks: IndexVec::from(vec![RBlock {
+            params: vec![ValueId(0), ValueId(1)],
+            plain_ops: vec![
+                mk_op(
+                    Some(ValueId(2)),
+                    OpKind::Const(ConstTree::Scalar {
+                        bits: 0,
+                        width: IntWidth::W32,
+                    }),
+                ),
+                mk_op(
+                    Some(ValueId(3)),
+                    OpKind::Call {
+                        callee: RCallee::Direct {
+                            item: mk_item(909),
+                            link_name: s_str_len,
+                        },
+                        args: vec![ValueId(0)],
+                        track_caller: CallerLocation::None,
+                        semantic: CallSemantic::Standard(StandardOperation::StrLen),
+                    },
+                ),
+                mk_op(
+                    Some(ValueId(4)),
+                    OpKind::Call {
+                        callee: RCallee::Direct {
+                            item: mk_item(910),
+                            link_name: s_find_char,
+                        },
+                        args: vec![ValueId(0), ValueId(2), ValueId(3), ValueId(1)],
+                        track_caller: CallerLocation::None,
+                        semantic: CallSemantic::Standard(StandardOperation::BstrFindChar),
+                    },
+                ),
+            ],
+            term: RTerm::Return(Some(ValueId(4))),
+        }]),
+    };
+
+    // 3. trim_matches / trim_start_matches / trim_end_matches (const BMP, const astral, runtime char, FnDef, ZST Closure, spoof).
+    let mk_const_char_trim = |id: u64, sym: mires_object::jir::interns::StrId, ch: char| Func {
+        item: mk_item(id),
+        sig: Signature {
+            arguments: vec![ref_str_ty],
+            result: ref_str_ty,
+            abi: AbiSignature {
+                parameters: 1,
+                ..AbiSignature::default()
+            },
+        },
+        cells: IndexVec::new(),
+        values: IndexVec::from(vec![vd(ref_str_ty), vd(char_ty), vd(ref_str_ty)]),
+        blocks: IndexVec::from(vec![RBlock {
+            params: vec![ValueId(0)],
+            plain_ops: vec![
+                mk_op(
+                    Some(ValueId(1)),
+                    OpKind::Const(ConstTree::Scalar {
+                        bits: u128::from(ch as u32),
+                        width: IntWidth::W32,
+                    }),
+                ),
+                mk_op(
+                    Some(ValueId(2)),
+                    OpKind::Call {
+                        callee: RCallee::Direct {
+                            item: item_trim_core,
+                            link_name: sym,
+                        },
+                        args: vec![ValueId(0), ValueId(1)],
+                        track_caller: CallerLocation::None,
+                        semantic: CallSemantic::Ordinary,
+                    },
+                ),
+            ],
+            term: RTerm::Return(Some(ValueId(2))),
+        }]),
+    };
+
+    let mk_param_trim =
+        |id: u64, callee_item: ItemId, sym: mires_object::jir::interns::StrId, pred_ty: TypeId| {
+            Func {
+                item: mk_item(id),
+                sig: Signature {
+                    arguments: vec![ref_str_ty, pred_ty],
+                    result: ref_str_ty,
+                    abi: AbiSignature {
+                        parameters: 2,
+                        ..AbiSignature::default()
+                    },
+                },
+                cells: IndexVec::new(),
+                values: IndexVec::from(vec![vd(ref_str_ty), vd(pred_ty), vd(ref_str_ty)]),
+                blocks: IndexVec::from(vec![RBlock {
+                    params: vec![ValueId(0), ValueId(1)],
+                    plain_ops: vec![mk_op(
+                        Some(ValueId(2)),
+                        OpKind::Call {
+                            callee: RCallee::Direct {
+                                item: callee_item,
+                                link_name: sym,
+                            },
+                            args: vec![ValueId(0), ValueId(1)],
+                            track_caller: CallerLocation::None,
+                            semantic: CallSemantic::Ordinary,
+                        },
+                    )],
+                    term: RTerm::Return(Some(ValueId(2))),
+                }]),
+            }
+        };
+
+    let js_first = lower_host("first_byte", &f_first_byte);
+    let js_last = lower_host("last_byte", &f_last_byte);
+    let js_const_b = lower_host("const_ascii_byte", &f_const_ascii_byte);
+    let js_dyn_fail = lower_host("dyn_byte_fail", &f_dyn_byte_fail);
+    let js_find_const = lower_host("find_const_ascii", &f_find_const_ascii);
+    let js_rfind_ex = lower_host("rfind_exists", &f_rfind_exists);
+    let js_find_off_fail = lower_host("find_off_fail", &f_find_offset_fail);
+
+    let js_trim_bmp = lower_host("trim_bmp", &mk_const_char_trim(10, s_trim_both, '€'));
+    let js_trim_astral = lower_host("trim_astral", &mk_const_char_trim(11, s_trim_both, '🎉'));
+    let js_trim_start_astral = lower_host(
+        "trim_start_astral",
+        &mk_const_char_trim(12, s_trim_start, '🎉'),
+    );
+    let js_trim_end_astral =
+        lower_host("trim_end_astral", &mk_const_char_trim(13, s_trim_end, '🎉'));
+    let js_trim_dyn_char = lower_host(
+        "trim_dyn_char",
+        &mk_param_trim(14, item_trim_core, s_trim_both, char_ty),
+    );
+    let js_trim_fndef = lower_host(
+        "trim_fndef",
+        &mk_param_trim(15, item_trim_core, s_trim_both, fndef_ty),
+    );
+    let js_trim_clos = lower_host(
+        "trim_clos",
+        &mk_param_trim(16, item_trim_core, s_trim_both, clos_ty),
+    );
+    let js_trim_start_clos = lower_host(
+        "trim_start_clos",
+        &mk_param_trim(17, item_trim_core, s_trim_start, clos_ty),
+    );
+    let js_trim_end_clos = lower_host(
+        "trim_end_clos",
+        &mk_param_trim(18, item_trim_core, s_trim_end, clos_ty),
+    );
+    let js_trim_spoof = lower_host(
+        "trim_spoof",
+        &mk_param_trim(19, item_trim_spoof, s_trim_both, char_ty),
+    );
+
+    // Structural assertions: direct lowering on positive cases, fail-closed on negatives.
+    assert!(
+        !js_first.contains("bstr_byte_at") && js_first.contains("charCodeAt(0)"),
+        "HostUtf16 FirstByte must lower inline via charCodeAt(0):\n{js_first}"
+    );
+    assert!(
+        !js_last.contains("bstr_byte_at") && !js_last.contains("utf8_byte_len"),
+        "HostUtf16 LastByte must lower inline via O(1) UTF-16 trailing unit:\n{js_last}"
+    );
+    assert!(
+        !js_const_b.contains("bstr_byte_at") && js_const_b.contains("charCodeAt("),
+        "HostUtf16 ConstAscii StrByteAt must lower via charCodeAt:\n{js_const_b}"
+    );
+    assert!(
+        js_dyn_fail.contains("core$str$bstr_byte_at"),
+        "HostUtf16 arbitrary-index StrByteAt MUST fail closed:\n{js_dyn_fail}"
+    );
+    assert!(
+        !js_find_const.contains("bstr_find_char") && js_find_const.contains("indexOf("),
+        "HostUtf16 ConstAsciiHaystack BstrFindChar must lower via indexOf:\n{js_find_const}"
+    );
+    assert!(
+        !js_rfind_ex.contains("bstr_rfind_char")
+            && !js_rfind_ex.contains("utf8_byte_len")
+            && (js_rfind_ex.contains("indexOf(") || js_rfind_ex.contains("includes(")),
+        "HostUtf16 FullRangeExistsOnly BstrRfindChar must lower via indexOf/includes without utf8_byte_len:\n{js_rfind_ex}"
+    );
+    assert!(
+        js_find_off_fail.contains("core$str$bstr_find_char"),
+        "HostUtf16 offset-exposing BstrFindChar MUST fail closed:\n{js_find_off_fail}"
+    );
+    assert!(
+        !js_trim_bmp.contains("trim_matches")
+            && !js_trim_astral.contains("trim_matches")
+            && !js_trim_fndef.contains("trim_matches")
+            && !js_trim_clos.contains("trim_matches"),
+        "HostUtf16 authenticated trim_matches must lower directly without calling Bytes fallback"
+    );
+    assert!(
+        js_trim_spoof.contains("core$str$impl_0_trim_matches$h0123456789abcdef"),
+        "non-core spoofed trim_matches MUST fail closed:\n{js_trim_spoof}"
+    );
+
+    // Behavioral Node execution matching exact Rust UTF-8 semantics across BMP + astral scalars.
+    let script = format!(
+        "{js_first}\n{js_last}\n{js_const_b}\n{js_find_const}\n{js_rfind_ex}\n\
+         {js_trim_bmp}\n{js_trim_astral}\n{js_trim_start_astral}\n{js_trim_end_astral}\n\
+         {js_trim_dyn_char}\n{js_trim_fndef}\n{js_trim_clos}\n{js_trim_start_clos}\n{js_trim_end_clos}\n\
+         const te = new TextEncoder();\n\
+         // 1. StrByteAt FirstByte / LastByte across 1B, 2B, 3B, and 4B astral boundaries\n\
+         const byteCases = ['A', 'hello', '\\x7f', '\\u0080', 'é', '\\u07ff', '\\u0800', '€', '\\u3000', '\\uffff', '\\u{{10000}}', '🎉', '\\u{{10ffff}}', '🎉aé', 'é🎉'];\n\
+         for (const s of byteCases) {{\n\
+           const u8 = te.encode(s);\n\
+           if (first_byte(s) !== u8[0]) throw new Error('first_byte mismatch for ' + s + ': got ' + first_byte(s) + ' want ' + u8[0]);\n\
+           if (last_byte(s) !== u8[u8.length - 1]) throw new Error('last_byte mismatch for ' + s + ': got ' + last_byte(s) + ' want ' + u8[u8.length - 1]);\n\
+         }}\n\
+         if (const_ascii_byte(0) !== 92 || const_ascii_byte(11) !== 38) throw new Error('const_ascii_byte');\n\
+         // 2. BstrFindChar ConstAsciiHaystack + FullRangeExistsOnly\n\
+         if (find_const_ascii(47) !== 1) throw new Error('find slash');\n\
+         if (find_const_ascii(38) !== 11) throw new Error('find amp');\n\
+         if (find_const_ascii(0x20ac) !== 4294967295) throw new Error('find non-ascii in ascii');\n\
+         if (find_const_ascii(0x1f389) !== 4294967295) throw new Error('find emoji in ascii');\n\
+         if (!rfind_exists('a🎉b€c', 0x1f389) || !rfind_exists('a🎉b€c', 0x20ac) || !rfind_exists('a🎉b€c', 99)) throw new Error('rfind hit');\n\
+         if (rfind_exists('a🎉b€c', 0x1f600) || rfind_exists('', 97)) throw new Error('rfind miss');\n\
+         // 3. trim_matches / trim_start_matches / trim_end_matches const BMP / astral / runtime char\n\
+         if (trim_bmp('€€hi€') !== 'hi' || trim_bmp('€€') !== '' || trim_bmp('') !== '') throw new Error('trim_bmp');\n\
+         if (trim_astral('🎉🎉a🎉b🎉') !== 'a🎉b' || trim_astral('🎉🎉') !== '' || trim_astral('a') !== 'a') throw new Error('trim_astral');\n\
+         if (trim_start_astral('🎉🎉a🎉') !== 'a🎉' || trim_end_astral('🎉a🎉🎉') !== '🎉a') throw new Error('trim_start_end_astral');\n\
+         if (trim_dyn_char('🎉🎉x🎉', 0x1f389) !== 'x' || trim_dyn_char('  x  ', 32) !== 'x') throw new Error('trim_dyn_char');\n\
+         // 4. Predicate evaluation order & exact call count (first rejected char NEVER called twice!)\n\
+         let log = [];\n\
+         function pred_fn(cp) {{ log.push(cp); return cp === 0x1f389 || cp === 32; }}\n\
+         function pred_clos(env, cp) {{ if (env !== void 0) throw new Error('bad env'); log.push(cp); return cp === 0x1f389 || cp === 32; }}\n\
+         if (trim_fndef('🎉 a 🎉', void 0) !== 'a') throw new Error('trim_fndef basic');\n\
+         // Exact Rust CharPredicateSearcher call order: front matches 🎉, ' ', rejects 'a'; back matches 🎉, ' ', stops at bound!\n\
+         const want1 = [0x1f389, 32, 97, 0x1f389, 32];\n\
+         if (JSON.stringify(log) !== JSON.stringify(want1)) throw new Error('fndef order: ' + JSON.stringify(log));\n\
+         // Single non-matching astral char: predicate called ONCE (not twice!)\n\
+         log = [];\n\
+         if (trim_clos('😀', void 0) !== '😀') throw new Error('trim_clos single astral');\n\
+         if (JSON.stringify(log) !== JSON.stringify([0x1f600])) throw new Error('single astral called twice: ' + JSON.stringify(log));\n\
+         // All-matching string: backward scan skipped!\n\
+         log = [];\n\
+         if (trim_clos('🎉 ', void 0) !== '') throw new Error('trim_clos all match');\n\
+         if (JSON.stringify(log) !== JSON.stringify([0x1f389, 32])) throw new Error('all match order: ' + JSON.stringify(log));\n\
+         // Empty string: zero predicate calls!\n\
+         log = [];\n\
+         if (trim_clos('', void 0) !== '') throw new Error('trim_clos empty');\n\
+         if (log.length !== 0) throw new Error('empty called pred');\n\
+         // Start & end with ZST closure over astral pairs\n\
+         if (trim_start_clos('🎉 😀🎉', void 0) !== '😀🎉') throw new Error('trim_start_clos');\n\
+         if (trim_end_clos('🎉😀 🎉', void 0) !== '🎉😀') throw new Error('trim_end_clos');\n\
+         console.log('OK');\n"
+    );
+    let out = std::process::Command::new("node")
+        .arg("-e")
+        .arg(&script)
+        .output()
+        .expect("node execution");
+    assert!(
+        out.status.success(),
+        "node failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "OK");
+}

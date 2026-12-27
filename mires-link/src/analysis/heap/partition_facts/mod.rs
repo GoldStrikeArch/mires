@@ -224,7 +224,7 @@ fn try_map_vec<T, U>(src: Vec<T>, mut f: impl FnMut(T) -> Option<U>) -> Option<V
 }
 
 /// Wire schema version embedded in [`PartitionHeapFacts::to_wire_bytes`].
-pub const PARTITION_HEAP_FACTS_SCHEMA: u32 = 22;
+pub const PARTITION_HEAP_FACTS_SCHEMA: u32 = 23;
 
 // Bitflags packed into `ItemHeapFact::flags`.
 const FLAG_IS_ROOT: u64 = 1 << 0;
@@ -884,6 +884,8 @@ pub struct PartitionHeapFacts {
     /// Per-item closed-world `dyn Trait` vtable drop dependencies and supertrait vtable names
     /// (indexed into `self.str_pool`).
     dyn_drop_vtables: BTreeMap<u32, DynDropVtableFact<u32>>,
+    /// Per-item identity-free array parameter summaries keyed by item index in `self.items`.
+    id_free_array_params: BTreeMap<u32, Vec<PartFieldRefParamSummary>>,
 }
 
 /// Result of whole-program [`ByteViewPlan`] and [`HeapAnalysis`] solving from merged

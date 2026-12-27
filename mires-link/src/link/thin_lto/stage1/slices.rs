@@ -3,12 +3,17 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use mires_object::jir::hash::Hash128;
+use mires_object::jir::interns::Interns;
+use mires_object::jir::semantic::{
+    Body, BodySemantic, CallSemantic, Callee, FnBody, HostPayload, Terminator,
+};
 use mires_object::jir::types::TypeId;
 use mires_object::object::ItemKind;
 
 use crate::analysis::heap::partition_facts::PartitionHeapFacts;
+use crate::descriptor::{Descriptor, Root as DescriptorRoot};
 use crate::item::{JsName, LinkItem};
-use crate::jir::summary::{ItemSummary, ThinFlags};
+use crate::jir::summary::{ItemSummary, ThinFlags, ThinSummary};
 use crate::link::partition::PartitionId;
 use crate::lower::js::ptr::ErasedCastFacts;
 use crate::opt::devirtualize::MAX_PIC_TARGETS;
@@ -705,6 +710,120 @@ pub(super) fn finish_partition_slice(
     }
 }
 
+/// Whether a decoded `FnBody` contains only independent `HostPayload::Marker | Extern` host ops
+/// (matching `opt/inline/eligibility.rs::independent_host` in speed mode, while strictly excluding
+/// `HostPayload::Block`, `HostPayload::Map`, module-scoped `Extern`, helper-bearing markers,
+/// JS export/marshal semantics, and non-sysroot runtime calls).
+fn fn_body_has_only_independent_host_ops(fb: &FnBody, interns: &Interns) -> bool {
+    if fb.semantic != BodySemantic::Ordinary {
+        return false;
+    }
+    for block in &fb.blocks {
+        let Terminator::Call(call) = &block.terminator else {
+            continue;
+        };
+        if matches!(call.callee, Callee::Runtime { sysroot: false, .. }) {
+            return false;
+        }
+        let CallSemantic::Host(payload) = &call.semantic else {
+            continue;
+        };
+        let allowed = match payload {
+            HostPayload::Marker {
+                section, helpers, ..
+            } if helpers.is_empty() => interns
+                .str(*section)
+                .and_then(|sec| sec.strip_prefix("mires.host."))
+                .is_some_and(|marker| {
+                    mires_jsast::host::HostOperation::from_marker(marker).is_some()
+                        || matches!(
+                            marker,
+                            "objlit"
+                                | "arrlit"
+                                | "slotget"
+                                | "slotset"
+                                | "propget"
+                                | "propset"
+                                | "rawtojs"
+                                | "rawfromjs"
+                                | "opaquetojs"
+                                | "opaquefromjs"
+                                | "init"
+                                | "read"
+                                | "add"
+                                | "iserror"
+                                | "throw"
+                                | "badread"
+                                | "base64url"
+                                | "base64urlnative"
+                                | "base64urlsupported"
+                                | "boxval"
+                                | "boxref"
+                                | "boxmut"
+                                | "vecarr"
+                        )
+                }),
+            HostPayload::Extern(bytes_id) => interns
+                .bytes(*bytes_id)
+                .and_then(|bytes| std::str::from_utf8(bytes).ok())
+                .and_then(|text| Descriptor::decode(text).ok())
+                .is_some_and(|desc| desc.root() != DescriptorRoot::Module),
+            HostPayload::Marker { .. } | HostPayload::Block(_) | HostPayload::Map { .. } => false,
+        };
+        if !allowed {
+            return false;
+        }
+    }
+    true
+}
+
+/// Whether an item flagged `ThinFlags::HAS_HOST_OR_ZOMBIE` is a compact, zombie-free,
+/// `#[inline(always)]` or tiny-block wrapper over independent `HostPayload::Marker | Extern` ops
+/// that can safely be imported across ThinLTO partitions in speed mode.
+///
+/// Fails closed (`false`) whenever zombies exist, `HAS_HOST_BLOCK` or `IS_DIVERGING` is set, the
+/// profile is not `ReleaseSpeed`, or the body is undecodable / `SummaryOnly`.
+fn is_importable_independent_host_fn(
+    callee_item: &LinkItem,
+    callee_thin: &ThinSummary,
+    speed: bool,
+) -> bool {
+    if !speed
+        || !callee_item.zombies.is_empty()
+        || callee_thin.flags.contains(ThinFlags::HAS_HOST_BLOCK)
+        || callee_thin.flags.contains(ThinFlags::IS_DIVERGING)
+    {
+        return false;
+    }
+    let compact_host_wrapper = callee_thin.inline_hint().is_always()
+        || (callee_thin.as_fn().is_some_and(|f| f.block_count <= 4)
+            && u64::from(callee_thin.est_bytes) <= 256);
+    if !compact_host_wrapper {
+        return false;
+    }
+    let decoded_owned;
+    let (fb, interns): (&FnBody, &Interns) =
+        match (callee_item.jir.body(), callee_item.jir.interns()) {
+            (Some(Body::Function(fb)), Some(interns)) => (fb, interns),
+            _ => {
+                let (Some(obj), Some(summary)) =
+                    (callee_item.jir.object(), callee_item.jir.summary())
+                else {
+                    return false;
+                };
+                let Ok(interns) = obj.interns() else {
+                    return false;
+                };
+                let Ok(Some(Body::Function(fb))) = obj.body(summary) else {
+                    return false;
+                };
+                decoded_owned = fb;
+                (&decoded_owned, interns)
+            }
+        };
+    fn_body_has_only_independent_host_ops(fb, interns)
+}
+
 /// Whether a partition-local function is compact and inlinable enough to propagate `in_loop`
 /// transitively to its callees when invoked inside an enclosing loop (local or imported adapter).
 fn is_local_in_loop_bridge(
@@ -736,7 +855,11 @@ fn is_local_in_loop_bridge(
         return false;
     }
     let flags = callee_thin.flags;
-    if flags.contains(ThinFlags::HAS_HOST_OR_ZOMBIE) || flags.contains(ThinFlags::IS_DIVERGING) {
+    let speed = matches!(ctx.opts.profile(), Some(Profile::ReleaseSpeed));
+    if flags.contains(ThinFlags::IS_DIVERGING)
+        || (flags.contains(ThinFlags::HAS_HOST_OR_ZOMBIE)
+            && !is_importable_independent_host_fn(callee_item, callee_thin, speed))
+    {
         return false;
     }
     let est_bytes = u64::from(callee_thin.est_bytes);
@@ -899,7 +1022,11 @@ pub(super) fn consider_import_edge(
     }
     let flags = callee_thin.flags;
     let est_bytes = u64::from(callee_thin.est_bytes);
-    if flags.contains(ThinFlags::HAS_HOST_OR_ZOMBIE) || flags.contains(ThinFlags::IS_DIVERGING) {
+    let speed = matches!(ctx.opts.profile(), Some(Profile::ReleaseSpeed));
+    if flags.contains(ThinFlags::IS_DIVERGING)
+        || (flags.contains(ThinFlags::HAS_HOST_OR_ZOMBIE)
+            && !is_importable_independent_host_fn(callee_item, callee_thin, speed))
+    {
         return;
     }
 
@@ -1064,4 +1191,547 @@ fn select_final_imports(
         selected.insert(cand.callee_idx, cand);
     }
     selected
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::{BTreeMap, BTreeSet};
+    use std::sync::Arc;
+
+    use mires_object::index_vec::IndexVec;
+    use mires_object::item::Zombie;
+    use mires_object::item::{AllocatorProvider, ItemSummary, JsName};
+    use mires_object::jir::hash::Hash128;
+    use mires_object::jir::interns::Interns;
+    use mires_object::jir::origin::{CallerLocation, OriginTable};
+    use mires_object::jir::semantic::{
+        AbiSignature, BasicBlock, BlockId, Body, BodySemantic, Call, CallSemantic, Callee,
+        DefinitionId, DirectItemRef, FnBody, HostPayload, InlineHint, ItemId, Local, LocalId,
+        LocalRole, Place, Signature, Terminator, Unwind,
+    };
+    use mires_object::jir::summary::{
+        ItemClass, ThinCallEdge, ThinFlags, ThinFnSummary, ThinSummary, ThinSummaryKind,
+    };
+    use mires_object::jir::types::TypeId;
+    use mires_object::object::ItemKind;
+
+    use crate::item::{ItemMap, LinkItem, LinkJir, Linkage};
+    use crate::link::partition::partition_id_for;
+    use crate::link::thin_lto::stage1::{solve_stage1_with_str_prov_mode, StrProvenanceMode};
+    use crate::opts::{Opts, Profile};
+
+    fn mk_fn_body(
+        local_hash: u64,
+        semantic: BodySemantic,
+        callee: Callee,
+        call_sem: CallSemantic,
+    ) -> FnBody {
+        let block = BasicBlock {
+            cleanup: false,
+            statements: Vec::new(),
+            terminator: Terminator::Call(Call {
+                callee,
+                semantic: call_sem,
+                arguments: Vec::new(),
+                destination: Place {
+                    local: LocalId(0),
+                    projection: Vec::new(),
+                    ty: TypeId(1),
+                },
+                target: Some(BlockId(1)),
+                unwind: Unwind::Continue,
+                track_caller: CallerLocation::None,
+            }),
+        };
+        let ret_block = BasicBlock {
+            cleanup: false,
+            statements: Vec::new(),
+            terminator: Terminator::Return,
+        };
+        FnBody {
+            item: ItemId {
+                definition: DefinitionId {
+                    crate_id: 2,
+                    local_hash,
+                },
+                instantiation: 0,
+            },
+            locals: IndexVec::from(vec![Local {
+                ty: TypeId(1),
+                role: LocalRole::Return,
+            }]),
+            blocks: IndexVec::from(vec![block, ret_block]),
+            semantic,
+            signature: Signature {
+                arguments: Vec::new(),
+                result: TypeId(1),
+                abi: AbiSignature::default(),
+            },
+        }
+    }
+
+    fn mk_host_item(
+        name: &str,
+        crate_name: &str,
+        debug_path: &str,
+        thin: ThinSummary,
+        body: Option<(FnBody, Interns)>,
+        zombies: Vec<Zombie>,
+        refs: &[&str],
+    ) -> LinkItem {
+        let js_name = JsName::new(name.to_owned());
+        let h = Hash128::of(name.as_bytes());
+        let abi = AbiSignature {
+            parameters: u16::from(thin.param_count()),
+            spread: None,
+            caller_location: false,
+            inline: thin.inline_hint(),
+        };
+        let summary = ItemSummary::synthetic_available(js_name.clone(), None)
+            .with_hashes(h, h)
+            .with_abi(Some(abi))
+            .with_class(ItemClass::SCALAR_LEAF)
+            .with_thin(Some(thin));
+        let jir = match body {
+            Some((fb, interns)) => LinkJir::from_decoded(
+                summary,
+                Body::Function(fb),
+                OriginTable::empty(mires_object::jir::interns::StrId(0)),
+                Arc::new(interns),
+            ),
+            None => LinkJir::from_summary(summary),
+        };
+        LinkItem {
+            name: js_name,
+            kind: ItemKind::Fn,
+            js: String::new(),
+            refs: refs.iter().map(|r| JsName::new((*r).to_owned())).collect(),
+            zombies,
+            linkage: Linkage::internal(),
+            debug_path: debug_path.to_owned(),
+            crate_name: crate_name.to_owned(),
+            synthesized: None,
+            map: ItemMap::default(),
+            dts: None,
+            optimization: Default::default(),
+            allocator_provider: AllocatorProvider::Unknown,
+            jir,
+        }
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "exercises positive and fail-closed negative ThinLTO independent-host import gates"
+    )]
+    fn thin_lto_imports_compact_independent_host_wrappers_and_fails_closed_on_unsafe_cases() {
+        let mk_thin = |flags: ThinFlags, est_bytes: u32, hint: InlineHint, block_count: u16| {
+            ThinSummary::new(
+                flags,
+                est_bytes,
+                ThinSummaryKind::Function(ThinFnSummary {
+                    inline_hint: hint,
+                    block_count,
+                    op_count: 4,
+                    param_count: 0,
+                    call_edges: Vec::new(),
+                    dyn_disqualified_traits: Vec::new(),
+                    enum_escape_types: Vec::new(),
+                    drop_glue_ty: None,
+                }),
+            )
+        };
+
+        let make_direct_callee = |interns: &mut Interns, hash: u64, sym: &str| {
+            Callee::Direct(DirectItemRef {
+                item: ItemId {
+                    definition: DefinitionId {
+                        crate_id: 2,
+                        local_hash: hash,
+                    },
+                    instantiation: 0,
+                },
+                link_name: interns.intern_str(sym),
+            })
+        };
+
+        let mut table: BTreeMap<JsName, LinkItem> = BTreeMap::new();
+        let mut callee_names: Vec<&str> = Vec::new();
+        let mut insert_b = |name: &'static str, item: LinkItem| {
+            callee_names.push(name);
+            table.insert(item.name.clone(), item);
+        };
+
+        // Positive 1: #[inline(always)] HostPayload::Extern(Object.assign) (non-Module root).
+        {
+            let mut interns = Interns::new();
+            let desc = interns.intern_bytes(b"3.c-.-.0,13.Object.assign");
+            let callee = make_direct_callee(&mut interns, 1, "ext_assign");
+            let fb = mk_fn_body(
+                10,
+                BodySemantic::Ordinary,
+                callee,
+                CallSemantic::Host(HostPayload::Extern(desc)),
+            );
+            insert_b(
+                "host_extern_always",
+                mk_host_item(
+                    "host_extern_always",
+                    "crate_b",
+                    "crate_b::host::apply_spread",
+                    mk_thin(ThinFlags::HAS_HOST_OR_ZOMBIE, 180, InlineHint::Always, 2),
+                    Some((fb, interns)),
+                    Vec::new(),
+                    &[],
+                ),
+            );
+        }
+
+        // Positive 2: tiny-block (<= 4 blocks, <= 256 B) HostPayload::Marker with empty helpers.
+        {
+            let mut interns = Interns::new();
+            let section = interns.intern_str("mires.host.propget");
+            let callee = make_direct_callee(&mut interns, 2, "marker_prop_get");
+            let fb = mk_fn_body(
+                11,
+                BodySemantic::Ordinary,
+                callee,
+                CallSemantic::Host(HostPayload::Marker {
+                    section,
+                    def: DefinitionId {
+                        crate_id: 2,
+                        local_hash: 2,
+                    },
+                    helpers: Vec::new(),
+                }),
+            );
+            insert_b(
+                "host_marker_tiny",
+                mk_host_item(
+                    "host_marker_tiny",
+                    "crate_b",
+                    "crate_b::host::get_attr",
+                    mk_thin(ThinFlags::HAS_HOST_OR_ZOMBIE, 120, InlineHint::None, 2),
+                    Some((fb, interns)),
+                    Vec::new(),
+                    &[],
+                ),
+            );
+        }
+
+        // Fail-closed 0: unrecognized HostPayload::Marker section name.
+        {
+            let mut interns = Interns::new();
+            let section = interns.intern_str("mires.host.unknown_marker");
+            let callee = make_direct_callee(&mut interns, 20, "marker_unknown");
+            let fb = mk_fn_body(
+                20,
+                BodySemantic::Ordinary,
+                callee,
+                CallSemantic::Host(HostPayload::Marker {
+                    section,
+                    def: DefinitionId {
+                        crate_id: 2,
+                        local_hash: 20,
+                    },
+                    helpers: Vec::new(),
+                }),
+            );
+            insert_b(
+                "host_marker_unknown",
+                mk_host_item(
+                    "host_marker_unknown",
+                    "crate_b",
+                    "crate_b::host::unknown_marker",
+                    mk_thin(ThinFlags::HAS_HOST_OR_ZOMBIE, 96, InlineHint::Always, 2),
+                    Some((fb, interns)),
+                    Vec::new(),
+                    &[],
+                ),
+            );
+        }
+
+        // Fail-closed 1: HostPayload::Extern with Root::Module import.
+        {
+            let mut interns = Interns::new();
+            let desc = interns.intern_bytes(b"3.cv.-.5,13.reactcreateElement");
+            let callee = make_direct_callee(&mut interns, 3, "ext_mod");
+            let fb = mk_fn_body(
+                12,
+                BodySemantic::Ordinary,
+                callee,
+                CallSemantic::Host(HostPayload::Extern(desc)),
+            );
+            insert_b(
+                "host_extern_module",
+                mk_host_item(
+                    "host_extern_module",
+                    "crate_b",
+                    "crate_b::host::mod_extern",
+                    mk_thin(ThinFlags::HAS_HOST_OR_ZOMBIE, 96, InlineHint::Always, 2),
+                    Some((fb, interns)),
+                    Vec::new(),
+                    &[],
+                ),
+            );
+        }
+
+        // Fail-closed 2: HostPayload::Marker with non-empty helpers.
+        {
+            let mut interns = Interns::new();
+            let section = interns.intern_str("mires.host.callback");
+            let helper_key = interns.intern_str("drop");
+            let helper_sym = interns.intern_str("helper_cb");
+            let callee = make_direct_callee(&mut interns, 4, "marker_cb");
+            let fb = mk_fn_body(
+                13,
+                BodySemantic::Ordinary,
+                callee,
+                CallSemantic::Host(HostPayload::Marker {
+                    section,
+                    def: DefinitionId {
+                        crate_id: 2,
+                        local_hash: 4,
+                    },
+                    helpers: vec![(
+                        helper_key,
+                        DirectItemRef {
+                            item: ItemId {
+                                definition: DefinitionId {
+                                    crate_id: 2,
+                                    local_hash: 40,
+                                },
+                                instantiation: 0,
+                            },
+                            link_name: helper_sym,
+                        },
+                    )],
+                }),
+            );
+            insert_b(
+                "host_marker_helpers",
+                mk_host_item(
+                    "host_marker_helpers",
+                    "crate_b",
+                    "crate_b::host::marker_helpers",
+                    mk_thin(ThinFlags::HAS_HOST_OR_ZOMBIE, 96, InlineHint::Always, 2),
+                    Some((fb, interns)),
+                    Vec::new(),
+                    &[],
+                ),
+            );
+        }
+
+        // Fail-closed 3: HostPayload::Block (and HAS_HOST_BLOCK flag).
+        {
+            let mut interns = Interns::new();
+            let src = interns.intern_bytes(b"return 1;");
+            let callee = make_direct_callee(&mut interns, 5, "host_blk");
+            let fb = mk_fn_body(
+                14,
+                BodySemantic::Ordinary,
+                callee,
+                CallSemantic::Host(HostPayload::Block(src)),
+            );
+            insert_b(
+                "host_block_fn",
+                mk_host_item(
+                    "host_block_fn",
+                    "crate_b",
+                    "crate_b::host::blk",
+                    mk_thin(
+                        ThinFlags::HAS_HOST_OR_ZOMBIE.union(ThinFlags::HAS_HOST_BLOCK),
+                        96,
+                        InlineHint::Always,
+                        2,
+                    ),
+                    Some((fb, interns)),
+                    Vec::new(),
+                    &[],
+                ),
+            );
+        }
+
+        // Fail-closed 4: HostPayload::Map.
+        {
+            let mut interns = Interns::new();
+            let marker = interns.intern_str("get");
+            let callee = make_direct_callee(&mut interns, 6, "host_map");
+            let fb = mk_fn_body(
+                15,
+                BodySemantic::Ordinary,
+                callee,
+                CallSemantic::Host(HostPayload::Map { marker }),
+            );
+            insert_b(
+                "host_map_fn",
+                mk_host_item(
+                    "host_map_fn",
+                    "crate_b",
+                    "crate_b::host::map",
+                    mk_thin(ThinFlags::HAS_HOST_OR_ZOMBIE, 96, InlineHint::Always, 2),
+                    Some((fb, interns)),
+                    Vec::new(),
+                    &[],
+                ),
+            );
+        }
+
+        // Fail-closed 5: non-empty zombies.
+        {
+            let mut interns = Interns::new();
+            let desc = interns.intern_bytes(b"3.c-.-.0,13.Object.assign");
+            let callee = make_direct_callee(&mut interns, 7, "ext_assign");
+            let fb = mk_fn_body(
+                16,
+                BodySemantic::Ordinary,
+                callee,
+                CallSemantic::Host(HostPayload::Extern(desc)),
+            );
+            insert_b(
+                "host_with_zombie",
+                mk_host_item(
+                    "host_with_zombie",
+                    "crate_b",
+                    "crate_b::host::zombie",
+                    mk_thin(ThinFlags::HAS_HOST_OR_ZOMBIE, 96, InlineHint::Always, 2),
+                    Some((fb, interns)),
+                    vec![Zombie {
+                        loc: "test.rs:1:1".to_owned(),
+                        message: "unsupported".to_owned(),
+                    }],
+                    &[],
+                ),
+            );
+        }
+
+        // Fail-closed 6: non-Ordinary BodySemantic (JsExport).
+        {
+            let mut interns = Interns::new();
+            let desc = interns.intern_bytes(b"3.c-.-.0,13.Object.assign");
+            let callee = make_direct_callee(&mut interns, 8, "ext_assign");
+            let fb = mk_fn_body(
+                17,
+                BodySemantic::JsExport,
+                callee,
+                CallSemantic::Host(HostPayload::Extern(desc)),
+            );
+            insert_b(
+                "host_js_export",
+                mk_host_item(
+                    "host_js_export",
+                    "crate_b",
+                    "crate_b::host::export",
+                    mk_thin(ThinFlags::HAS_HOST_OR_ZOMBIE, 96, InlineHint::Always, 2),
+                    Some((fb, interns)),
+                    Vec::new(),
+                    &[],
+                ),
+            );
+        }
+
+        // Fail-closed 7: non-sysroot Callee::Runtime.
+        {
+            let mut interns = Interns::new();
+            let member = interns.intern_str("custom_rt");
+            let fb = mk_fn_body(
+                18,
+                BodySemantic::Ordinary,
+                Callee::Runtime {
+                    member,
+                    sysroot: false,
+                },
+                CallSemantic::Ordinary,
+            );
+            insert_b(
+                "host_user_runtime",
+                mk_host_item(
+                    "host_user_runtime",
+                    "crate_b",
+                    "crate_b::host::user_rt",
+                    mk_thin(ThinFlags::HAS_HOST_OR_ZOMBIE, 96, InlineHint::Always, 2),
+                    Some((fb, interns)),
+                    Vec::new(),
+                    &[],
+                ),
+            );
+        }
+
+        // Fail-closed 8: SummaryOnly stub (no body available to inspect).
+        insert_b(
+            "host_summary_only",
+            mk_host_item(
+                "host_summary_only",
+                "crate_b",
+                "crate_b::host::summary_only",
+                mk_thin(ThinFlags::HAS_HOST_OR_ZOMBIE, 64, InlineHint::Always, 1),
+                None,
+                Vec::new(),
+                &[],
+            ),
+        );
+
+        // Caller in crate_a referencing all crate_b candidates.
+        let mut caller_thin = mk_thin(ThinFlags::empty(), 120, InlineHint::None, 2);
+        caller_thin.as_fn_mut().unwrap().call_edges = callee_names
+            .iter()
+            .map(|name| ThinCallEdge {
+                callee: JsName::new((*name).to_owned()),
+                in_loop: false,
+                const_arg_mask: 0,
+                call_count: 1,
+            })
+            .collect();
+        let caller = mk_host_item(
+            "caller_a",
+            "crate_a",
+            "crate_a::entry::main",
+            caller_thin,
+            None,
+            Vec::new(),
+            &callee_names,
+        );
+        let pid_a = partition_id_for(&caller);
+        table.insert(caller.name.clone(), caller);
+        let reachable: Vec<JsName> = table.keys().cloned().collect();
+
+        // ReleaseSpeed imports ONLY the two valid compact independent-host wrappers.
+        let speed_opts = Opts::for_profile(Profile::ReleaseSpeed);
+        let speed_plan = solve_stage1_with_str_prov_mode(
+            &table,
+            &reachable,
+            &speed_opts,
+            None,
+            StrProvenanceMode::Auto,
+        );
+        let expected: BTreeSet<JsName> = ["host_extern_always", "host_marker_tiny"]
+            .into_iter()
+            .map(|s| JsName::new(s.to_owned()))
+            .collect();
+        assert_eq!(speed_plan.slices[&pid_a].inline_imports, expected);
+
+        // Determinism: identical inputs produce identical slice full_key.
+        let speed_plan_2 = solve_stage1_with_str_prov_mode(
+            &table,
+            &reachable,
+            &speed_opts,
+            None,
+            StrProvenanceMode::Auto,
+        );
+        assert_eq!(
+            speed_plan.slices[&pid_a].full_key,
+            speed_plan_2.slices[&pid_a].full_key
+        );
+
+        // ReleaseSize fails closed and imports none of the HAS_HOST_OR_ZOMBIE wrappers.
+        let size_opts = Opts::for_profile(Profile::ReleaseSize);
+        let size_plan = solve_stage1_with_str_prov_mode(
+            &table,
+            &reachable,
+            &size_opts,
+            None,
+            StrProvenanceMode::Auto,
+        );
+        assert!(size_plan.slices[&pid_a].inline_imports.is_empty());
+    }
 }

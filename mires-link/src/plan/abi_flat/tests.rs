@@ -11301,3 +11301,543 @@ fn shared_scalar_ref_flattens_with_diverging_panic_call_and_rejects_returning_ef
         "&u32 callee with returning effectful call must fail closed"
     );
 }
+
+#[test]
+fn shared_scalar_ref_flattens_with_read_only_std_ops_and_cross_partition_read_callee_and_fails_closed(
+) {
+    use std::sync::Arc;
+
+    use crate::analysis::callgraph;
+    use crate::analysis::effects::{self, EffectsOptions};
+    use crate::analysis::reach::InterceptedOpPolicy;
+    use crate::item::LinkJir;
+    use crate::jir::semantic::{BasicBlock, CallSemantic, StandardOperation, Terminator};
+    use crate::jir::summary::{ItemSummary, PhysicalSummary};
+    use crate::jir::types::IntFacts;
+    use crate::jir::{Body, FnBody};
+
+    let mut interns = Interns::new();
+    let align4 = std::num::NonZeroU64::new(4).unwrap();
+    let t_u32 = U32;
+    let t_ref_u32 = TypeId(760);
+    let t_unit = TypeId(761);
+
+    interns.types.insert(TypeDescriptor {
+        id: t_u32,
+        name: None,
+        kind: TypeKind::Integer {
+            signed: false,
+            width: IntWidth::W32,
+        },
+        layout: LayoutFacts::sized(4, align4),
+        js: JsFacts {
+            shape: JsShape::Int(IntFacts {
+                signed: false,
+                width: IntWidth::W32,
+            }),
+            ..JsFacts::plain(t_u32)
+        },
+    });
+    interns.types.insert(TypeDescriptor {
+        id: t_ref_u32,
+        name: None,
+        kind: TypeKind::Reference {
+            pointee: t_u32,
+            mutable: false,
+        },
+        layout: LayoutFacts::sized(4, align4),
+        js: JsFacts {
+            shape: JsShape::Pointer(PointerForm::Slot),
+            ..JsFacts::plain(t_ref_u32)
+        },
+    });
+    interns.types.insert(TypeDescriptor {
+        id: t_unit,
+        name: None,
+        kind: TypeKind::Tuple(Vec::new()),
+        layout: LayoutFacts::sized(0, std::num::NonZeroU64::new(1).unwrap()),
+        js: JsFacts::plain(t_unit),
+    });
+
+    let id_panic = item(770);
+    let id_std_stub = item(771);
+    let id_ext_read = item(772);
+    let id_ext_effect = item(773);
+    let id_ext_missing = item(774);
+    let id_cmp_ok = item(775);
+    let id_cmp_push = item(776);
+    let id_cmp_drop = item(777);
+    let id_cmp_clone = item(778);
+    let id_cmp_ext_eff = item(779);
+    let id_cmp_ext_miss = item(780);
+    let id_caller = item(781);
+
+    let s_panic = interns.intern_str("panic_helper");
+    let s_std_stub = interns.intern_str("std_op_stub");
+    let s_ext_read = interns.intern_str("ext_read_helper");
+    let s_ext_effect = interns.intern_str("ext_effect_helper");
+    let s_ext_missing = interns.intern_str("ext_missing_helper");
+    let s_cmp_ok = interns.intern_str("cmp_ok_std_and_ext_read");
+    let s_cmp_push = interns.intern_str("cmp_bad_vec_push");
+    let s_cmp_drop = interns.intern_str("cmp_bad_rc_drop");
+    let s_cmp_clone = interns.intern_str("cmp_bad_rc_clone");
+    let s_cmp_ext_eff = interns.intern_str("cmp_bad_ext_eff");
+    let s_cmp_ext_miss = interns.intern_str("cmp_bad_ext_miss");
+    let host_bytes = interns.intern_bytes(b"throw new Error('oob');");
+
+    let panic_fn = {
+        let mut b = FuncBuilder::new(id_panic, signature(vec![], t_unit));
+        b.effect(
+            FuncBuilder::ENTRY,
+            OpKind::Host {
+                payload: HostPayload::Block(host_bytes),
+                args: Vec::new(),
+            },
+            NO_ORIGIN,
+        );
+        b.terminate(FuncBuilder::ENTRY, RTerm::Unreachable);
+        b.finish()
+    };
+    let ext_read_fn = {
+        let mut b = FuncBuilder::new(id_ext_read, signature(vec![t_u32], t_u32));
+        let x = b.param(t_u32, NO_ORIGIN);
+        b.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(x)));
+        b.finish()
+    };
+    let ext_effect_fn = {
+        let mut b = FuncBuilder::new(id_ext_effect, signature(vec![t_u32], t_u32));
+        let x = b.param(t_u32, NO_ORIGIN);
+        b.effect(
+            FuncBuilder::ENTRY,
+            OpKind::Host {
+                payload: HostPayload::Block(host_bytes),
+                args: Vec::new(),
+            },
+            NO_ORIGIN,
+        );
+        b.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(x)));
+        b.finish()
+    };
+
+    // Positive: `&u32` callee invoking read-only `StandardOperation::{NativeVecAsSlice,
+    // NativeRcDeref}`, a cross-partition `Purity::Read` direct callee (`ext_read_helper`, absent
+    // from partition-local `part_funcs` and known only via `precomputed_effects`), plus a
+    // diverging panic call before `RTerm::Unreachable`.
+    let cmp_ok = {
+        let mut b = FuncBuilder::new(id_cmp_ok, signature(vec![t_ref_u32], t_u32));
+        let p = b.param(t_ref_u32, NO_ORIGIN);
+        let bb_ok = b.block();
+        let bb_oob = b.block();
+        let v = b.op(FuncBuilder::ENTRY, OpKind::Deref(p), t_u32, NO_ORIGIN);
+        let v1 = b.op(
+            FuncBuilder::ENTRY,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: id_std_stub,
+                    link_name: s_std_stub,
+                },
+                args: vec![v],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Standard(StandardOperation::NativeVecAsSlice),
+            },
+            t_u32,
+            NO_ORIGIN,
+        );
+        let v2 = b.op(
+            FuncBuilder::ENTRY,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: id_std_stub,
+                    link_name: s_std_stub,
+                },
+                args: vec![v1],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Standard(StandardOperation::NativeRcDeref),
+            },
+            t_u32,
+            NO_ORIGIN,
+        );
+        let v3 = b.op(
+            FuncBuilder::ENTRY,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: id_ext_read,
+                    link_name: s_ext_read,
+                },
+                args: vec![v2],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Ordinary,
+            },
+            t_u32,
+            NO_ORIGIN,
+        );
+        b.terminate(
+            FuncBuilder::ENTRY,
+            RTerm::Switch {
+                scrut: v3,
+                scrut_ty: t_u32,
+                cases: vec![SwitchCase::bare(0, bb_oob)],
+                default: BlockTarget::bare(bb_ok),
+            },
+        );
+        b.effect(
+            bb_oob,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: id_panic,
+                    link_name: s_panic,
+                },
+                args: Vec::new(),
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Ordinary,
+            },
+            NO_ORIGIN,
+        );
+        b.terminate(bb_oob, RTerm::Unreachable);
+        b.terminate(bb_ok, RTerm::Return(Some(v3)));
+        b.finish()
+    };
+
+    let mk_bad_std = |id: ItemId, std_op: StandardOperation| {
+        let mut b = FuncBuilder::new(id, signature(vec![t_ref_u32], t_u32));
+        let p = b.param(t_ref_u32, NO_ORIGIN);
+        let v = b.op(FuncBuilder::ENTRY, OpKind::Deref(p), t_u32, NO_ORIGIN);
+        let r = b.op(
+            FuncBuilder::ENTRY,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: id_std_stub,
+                    link_name: s_std_stub,
+                },
+                args: vec![v],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Standard(std_op),
+            },
+            t_u32,
+            NO_ORIGIN,
+        );
+        b.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(r)));
+        b.finish()
+    };
+    let mk_bad_ext = |id: ItemId, target_id: ItemId, target_sym: StrId| {
+        let mut b = FuncBuilder::new(id, signature(vec![t_ref_u32], t_u32));
+        let p = b.param(t_ref_u32, NO_ORIGIN);
+        let v = b.op(FuncBuilder::ENTRY, OpKind::Deref(p), t_u32, NO_ORIGIN);
+        let r = b.op(
+            FuncBuilder::ENTRY,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: target_id,
+                    link_name: target_sym,
+                },
+                args: vec![v],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Ordinary,
+            },
+            t_u32,
+            NO_ORIGIN,
+        );
+        b.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(r)));
+        b.finish()
+    };
+
+    let cmp_push = mk_bad_std(id_cmp_push, StandardOperation::NativeVecPush);
+    let cmp_drop = mk_bad_std(id_cmp_drop, StandardOperation::NativeRcDrop);
+    let cmp_clone = mk_bad_std(id_cmp_clone, StandardOperation::NativeRcClone);
+    let cmp_ext_eff = mk_bad_ext(id_cmp_ext_eff, id_ext_effect, s_ext_effect);
+    let cmp_ext_miss = mk_bad_ext(id_cmp_ext_miss, id_ext_missing, s_ext_missing);
+
+    let caller = {
+        let mut b = FuncBuilder::new(id_caller, signature(vec![t_u32], t_u32));
+        let x = b.param(t_u32, NO_ORIGIN);
+        let cell = b.cell(t_u32, true, NO_ORIGIN);
+        b.effect(FuncBuilder::ENTRY, OpKind::CellAlloc(cell), NO_ORIGIN);
+        b.effect(
+            FuncBuilder::ENTRY,
+            OpKind::CellStore { cell, v: x },
+            NO_ORIGIN,
+        );
+        let r = b.op(
+            FuncBuilder::ENTRY,
+            OpKind::BorrowView {
+                root: Root::Cell(cell),
+                path: Vec::new(),
+                mutable: false,
+            },
+            t_ref_u32,
+            NO_ORIGIN,
+        );
+        let mut last = x;
+        for (cid, cname) in [
+            (id_cmp_ok, s_cmp_ok),
+            (id_cmp_push, s_cmp_push),
+            (id_cmp_drop, s_cmp_drop),
+            (id_cmp_clone, s_cmp_clone),
+            (id_cmp_ext_eff, s_cmp_ext_eff),
+            (id_cmp_ext_miss, s_cmp_ext_miss),
+        ] {
+            last = b.op(
+                FuncBuilder::ENTRY,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: cid,
+                        link_name: cname,
+                    },
+                    args: vec![r],
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Ordinary,
+                },
+                t_u32,
+                NO_ORIGIN,
+            );
+        }
+        b.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(last)));
+        b.finish()
+    };
+
+    for f in [
+        &panic_fn,
+        &ext_read_fn,
+        &ext_effect_fn,
+        &cmp_ok,
+        &cmp_push,
+        &cmp_drop,
+        &cmp_clone,
+        &cmp_ext_eff,
+        &cmp_ext_miss,
+        &caller,
+    ] {
+        f.verify(&interns.types).unwrap();
+    }
+
+    let shared = Arc::new(interns);
+    let mk_item = |name: &str, id: ItemId, sig: Signature, exported: bool, refs: &[&str]| {
+        let mut it = link_item(name, refs);
+        if exported {
+            it.linkage = Linkage::exported(name.into());
+        }
+        let body = Body::Function(FnBody {
+            item: id,
+            locals: IndexVec::new(),
+            blocks: IndexVec::from(vec![BasicBlock {
+                cleanup: false,
+                statements: Vec::new(),
+                terminator: Terminator::Return,
+            }]),
+            semantic: BodySemantic::Ordinary,
+            signature: sig,
+        });
+        let hash = crate::jir::summary::semantic_hash(&body, &shared);
+        let physical = PhysicalSummary::of(&body, &shared.types, hash);
+        let summary = ItemSummary::synthetic_available(JsName::from(name), Some(id))
+            .with_hashes(hash, hash)
+            .with_deps(refs.iter().map(|r| JsName::from(*r)).collect())
+            .with_physical(physical)
+            .with_linkage(it.linkage.clone())
+            .with_class(ItemClass::AGGREGATE);
+        it.jir = LinkJir::from_decoded(
+            summary,
+            body,
+            crate::jir::origin::OriginTable::empty(StrId(0)),
+            Arc::clone(&shared),
+        );
+        it
+    };
+
+    let table = BTreeMap::from([
+        (
+            JsName::from("panic_helper"),
+            mk_item("panic_helper", id_panic, panic_fn.sig.clone(), false, &[]),
+        ),
+        (
+            JsName::from("ext_read_helper"),
+            mk_item(
+                "ext_read_helper",
+                id_ext_read,
+                ext_read_fn.sig.clone(),
+                false,
+                &[],
+            ),
+        ),
+        (
+            JsName::from("ext_effect_helper"),
+            mk_item(
+                "ext_effect_helper",
+                id_ext_effect,
+                ext_effect_fn.sig.clone(),
+                false,
+                &[],
+            ),
+        ),
+        (
+            JsName::from("cmp_ok_std_and_ext_read"),
+            mk_item(
+                "cmp_ok_std_and_ext_read",
+                id_cmp_ok,
+                cmp_ok.sig.clone(),
+                false,
+                &["panic_helper", "ext_read_helper"],
+            ),
+        ),
+        (
+            JsName::from("cmp_bad_vec_push"),
+            mk_item(
+                "cmp_bad_vec_push",
+                id_cmp_push,
+                cmp_push.sig.clone(),
+                false,
+                &[],
+            ),
+        ),
+        (
+            JsName::from("cmp_bad_rc_drop"),
+            mk_item(
+                "cmp_bad_rc_drop",
+                id_cmp_drop,
+                cmp_drop.sig.clone(),
+                false,
+                &[],
+            ),
+        ),
+        (
+            JsName::from("cmp_bad_rc_clone"),
+            mk_item(
+                "cmp_bad_rc_clone",
+                id_cmp_clone,
+                cmp_clone.sig.clone(),
+                false,
+                &[],
+            ),
+        ),
+        (
+            JsName::from("cmp_bad_ext_eff"),
+            mk_item(
+                "cmp_bad_ext_eff",
+                id_cmp_ext_eff,
+                cmp_ext_eff.sig.clone(),
+                false,
+                &["ext_effect_helper"],
+            ),
+        ),
+        (
+            JsName::from("cmp_bad_ext_miss"),
+            mk_item(
+                "cmp_bad_ext_miss",
+                id_cmp_ext_miss,
+                cmp_ext_miss.sig.clone(),
+                false,
+                &["ext_missing_helper"],
+            ),
+        ),
+        (
+            JsName::from("caller"),
+            mk_item(
+                "caller",
+                id_caller,
+                caller.sig.clone(),
+                true,
+                &[
+                    "cmp_ok_std_and_ext_read",
+                    "cmp_bad_vec_push",
+                    "cmp_bad_rc_drop",
+                    "cmp_bad_rc_clone",
+                    "cmp_bad_ext_eff",
+                    "cmp_bad_ext_miss",
+                ],
+            ),
+        ),
+    ]);
+
+    // Precompute whole-program effects across BOTH partitions (including `ext_read_helper` and
+    // `ext_effect_helper`, while leaving `ext_missing_helper` absent).
+    let whole_funcs: BTreeMap<JsName, Result<&Func, Decline>> = BTreeMap::from([
+        (JsName::from("panic_helper"), Ok(&panic_fn)),
+        (JsName::from("ext_read_helper"), Ok(&ext_read_fn)),
+        (JsName::from("ext_effect_helper"), Ok(&ext_effect_fn)),
+        (JsName::from("cmp_ok_std_and_ext_read"), Ok(&cmp_ok)),
+        (JsName::from("cmp_bad_vec_push"), Ok(&cmp_push)),
+        (JsName::from("cmp_bad_rc_drop"), Ok(&cmp_drop)),
+        (JsName::from("cmp_bad_rc_clone"), Ok(&cmp_clone)),
+        (JsName::from("cmp_bad_ext_eff"), Ok(&cmp_ext_eff)),
+        (JsName::from("cmp_bad_ext_miss"), Ok(&cmp_ext_miss)),
+        (JsName::from("caller"), Ok(&caller)),
+    ]);
+    let whole_interns: BTreeMap<JsName, &Interns> = whole_funcs
+        .keys()
+        .map(|k| (k.clone(), shared.as_ref()))
+        .collect();
+    let whole_graph = callgraph::build(&whole_funcs, &whole_interns);
+    let precomputed = effects::compute_with_options(
+        &whole_funcs,
+        &whole_interns,
+        &whole_graph,
+        EffectsOptions {
+            has_custom_allocator: false,
+            has_unwinding_panic: false,
+        },
+    );
+
+    // Partition-local `part_funcs` omits `ext_read_helper` and `ext_effect_helper` (they live in a
+    // sibling ThinLTO partition!), forcing `callee_is_read_only_modulo_diverging_panics` to rely
+    // on `precomputed` for cross-partition callees.
+    let part_funcs: BTreeMap<JsName, Result<Func, Decline>> = BTreeMap::from([
+        (JsName::from("panic_helper"), Ok(panic_fn)),
+        (JsName::from("cmp_ok_std_and_ext_read"), Ok(cmp_ok)),
+        (JsName::from("cmp_bad_vec_push"), Ok(cmp_push)),
+        (JsName::from("cmp_bad_rc_drop"), Ok(cmp_drop)),
+        (JsName::from("cmp_bad_rc_clone"), Ok(cmp_clone)),
+        (JsName::from("cmp_bad_ext_eff"), Ok(cmp_ext_eff)),
+        (JsName::from("cmp_bad_ext_miss"), Ok(cmp_ext_miss)),
+        (JsName::from("caller"), Ok(caller)),
+    ]);
+    let part_owned: BTreeSet<JsName> = part_funcs.keys().cloned().collect();
+    let local_only: BTreeSet<JsName> = [
+        "panic_helper",
+        "cmp_ok_std_and_ext_read",
+        "cmp_bad_vec_push",
+        "cmp_bad_rc_drop",
+        "cmp_bad_rc_clone",
+        "cmp_bad_ext_eff",
+        "cmp_bad_ext_miss",
+    ]
+    .into_iter()
+    .map(JsName::from)
+    .collect();
+    let speed_opts = Opts::default()
+        .with_optimized()
+        .with_profile(Some(crate::opts::Profile::ReleaseSpeed))
+        .with_flat_abi(true);
+    let excluded = BTreeSet::new();
+    let sentinel = JsName::from("$se");
+    let plan = AbiPlan::plan_partition_local(
+        AbiPlan::input(
+            &table,
+            &part_funcs,
+            &speed_opts,
+            &excluded,
+            InterceptedOpPolicy::baseline(),
+        )
+        .with_precomputed_effects(Some(&precomputed)),
+        AbiPlan::partition_scope(&part_owned, &local_only, "$r", &sentinel),
+    );
+
+    assert!(
+        plan.call_signature(id_cmp_ok)
+            .and_then(|sig| sig.params.first())
+            .and_then(Option::as_ref)
+            .is_some_and(|p| p.is_scalar_ref() && !p.mutable()),
+        "read-only NativeVecAsSlice + NativeRcDeref + cross-partition Purity::Read callee + diverging panic must flatten ScalarRef {{ Shared }}"
+    );
+    for (bad_id, label) in [
+        (id_cmp_push, "NativeVecPush"),
+        (id_cmp_drop, "NativeRcDrop"),
+        (id_cmp_clone, "NativeRcClone"),
+        (id_cmp_ext_eff, "cross-partition Purity::Effect callee"),
+        (id_cmp_ext_miss, "unknown cross-partition callee"),
+    ] {
+        assert!(
+            plan.call_signature(bad_id).is_none(),
+            "&u32 callee calling {label} must fail closed"
+        );
+    }
+}

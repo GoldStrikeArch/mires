@@ -143,10 +143,20 @@ pub(super) const SPEED_EARLY_EXIT_SINGLE_LOOP_MAX_BYTES: u64 = 896;
 /// Strict caller size ceiling for non-loop inlining of a compact entry-early-exit single-loop
 /// leaf under `ReleaseSpeed`.
 pub(super) const SPEED_EARLY_EXIT_SINGLE_LOOP_CALLER_CAP: u64 = 2_048;
+/// Maximum JS byte footprint for a compact non-recursive single-loop inline leaf called with a
+/// small constant integer argument (`0..=SPEED_CONST_BOUND_MAX_VAL`, e.g. `equal_same_length`
+/// with `N = 0, 1, 2`), exposing zero-trip elimination and small-array scalarization.
+pub(super) const SPEED_CONST_BOUND_SINGLE_LOOP_MAX_BYTES: u64 = 1_536;
+/// Caller size ceiling for non-loop inlining of a compact single-loop inline leaf invoked with a
+/// small constant integer argument under `ReleaseSpeed`.
+pub(super) const SPEED_CONST_BOUND_SINGLE_LOOP_CALLER_CAP: u64 = 8_192;
+/// Maximum constant integer argument value qualifying a compact single-loop leaf for
+/// constant-bound specialization under `ReleaseSpeed`.
+pub(super) const SPEED_CONST_BOUND_MAX_VAL: u128 = 4;
 /// Maximum JS byte footprint for an acyclic, loop-free, low-fanout aggregate constructor
 /// (returning a PEA-eligible indirect struct/tuple/enum) whose return value is consumed by a loop
 /// in the caller, allowing expansion past `SPEED_NON_LOOP_GROWTH_CAP` up to `SPEED_CALLER_CAP`.
-pub(super) const SPEED_LOOP_AGG_CTOR_MAX_BYTES: u64 = 768;
+pub(super) const SPEED_LOOP_AGG_CTOR_MAX_BYTES: u64 = 1_280;
 /// Maximum direct caller fanout for [`SPEED_LOOP_AGG_CTOR_MAX_BYTES`] aggregate constructors.
 pub(super) const SPEED_LOOP_AGG_CTOR_MAX_CALLERS: u8 = 4;
 /// Maximum JS byte footprint for a shared acyclic closure-taking helper with a fast-exit branch

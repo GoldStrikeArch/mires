@@ -5995,3 +5995,441 @@ fn raw_view_immut_dyn_downcast_field_proj_direct_and_zst_vs_fail_closed() {
         );
     }
 }
+
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "covers immutable *const dyn Any -> *const T -> NativeRcFromRaw (Rc & Arc) plus arbitrary call, mutable, raw-field, mismatched-payload, and custom-allocator fail-closed negatives"
+)]
+fn immut_dyn_any_downcast_to_native_rc_from_raw_avoids_dyn_unref_and_fails_closed() {
+    use mires_jir_ssa::repr::{FuncBuilder, OpKind, Proj, RCallee, RTerm, Root};
+    use mires_object::index_vec::IndexVec;
+    use mires_object::jir::interns::Interns;
+    use mires_object::jir::origin::{CallerLocation, OriginId};
+    use mires_object::jir::semantic::{
+        AbiSignature, CallSemantic, CastKind, ConstTree, DefinitionId, ItemId, Signature,
+        StandardOperation,
+    };
+    use mires_object::jir::types::{
+        AdtKind, FieldDescriptor, FieldKey, HeapAllocator, IntWidth, JsFacts, LayoutFacts,
+        NominalAbi, PinnedBoundary, StructCandidate, StructMeta, TypeDescriptor, TypeId, TypeKind,
+    };
+
+    #[derive(Clone, Copy)]
+    enum Mode {
+        RcFromRaw,
+        ArcFromRaw,
+        FailArbitraryCall,
+        FailMutDowncast,
+        FailSubFieldRawView,
+        FailMismatchedPayload,
+        FailCustomAlloc,
+    }
+
+    let run = |mode: Mode| {
+        let mut interns = Interns::new();
+        let nz4 = std::num::NonZeroU64::new(4).unwrap();
+        let o0 = OriginId(0);
+        let s_memo = interns.intern_str("Memo");
+        let s_other = interns.intern_str("Other");
+        let s_rc = interns.intern_str("Rc");
+        let s_arc = interns.intern_str("Arc");
+        let s_field = interns.intern_str("x");
+        let s_callee = interns.intern_str("mires_rc_from_raw");
+
+        let tr_any = DefinitionId {
+            crate_id: 2,
+            local_hash: 1001,
+        };
+        let def_memo = DefinitionId {
+            crate_id: 1,
+            local_hash: 2001,
+        };
+        let def_other = DefinitionId {
+            crate_id: 1,
+            local_hash: 2002,
+        };
+        let def_rc = DefinitionId {
+            crate_id: 3,
+            local_hash: 3001,
+        };
+
+        let unit_ty = TypeId(1);
+        let u32_ty = TypeId(2);
+        let memo_ty = TypeId(3);
+        let other_ty = TypeId(4);
+        let ref_memo_ty = TypeId(5);
+        let dyn_any_ty = TypeId(6);
+        let ref_dyn_any_ty = TypeId(7);
+        let raw_const_dyn_ty = TypeId(8);
+        let raw_mut_dyn_ty = TypeId(9);
+        let raw_const_memo_ty = TypeId(10);
+        let raw_mut_memo_ty = TypeId(11);
+        let raw_const_u32_ty = TypeId(12);
+        let rc_memo_global_ty = TypeId(13);
+        let arc_memo_global_ty = TypeId(14);
+        let rc_other_global_ty = TypeId(15);
+        let rc_memo_custom_ty = TypeId(16);
+
+        interns.types.insert(TypeDescriptor {
+            id: unit_ty,
+            name: None,
+            kind: TypeKind::Tuple(vec![]),
+            layout: LayoutFacts::sized(0, std::num::NonZeroU64::new(1).unwrap()),
+            js: JsFacts::plain(unit_ty),
+        });
+        interns.types.insert(TypeDescriptor {
+            id: u32_ty,
+            name: None,
+            kind: TypeKind::Integer {
+                signed: false,
+                width: IntWidth::W32,
+            },
+            layout: LayoutFacts::sized(4, nz4),
+            js: JsFacts::plain(u32_ty),
+        });
+        for (tid, def, name) in [(memo_ty, def_memo, s_memo), (other_ty, def_other, s_other)] {
+            interns.types.insert(TypeDescriptor {
+                id: tid,
+                name: None,
+                kind: TypeKind::Adt {
+                    def,
+                    args: vec![],
+                    abi: NominalAbi::Rust,
+                    boundary: PinnedBoundary::None,
+                    kind: AdtKind::Struct {
+                        name,
+                        fields: IndexVec::from(vec![FieldDescriptor {
+                            key: FieldKey::Name(s_field),
+                            ty: u32_ty,
+                            offset: 0,
+                        }]),
+                        meta: StructMeta::default(),
+                    },
+                },
+                layout: LayoutFacts::sized(4, nz4),
+                js: JsFacts {
+                    is_indirect: true,
+                    ..JsFacts::plain(tid)
+                },
+            });
+        }
+        interns.types.insert(TypeDescriptor {
+            id: ref_memo_ty,
+            name: None,
+            kind: TypeKind::Reference {
+                pointee: memo_ty,
+                mutable: false,
+            },
+            layout: LayoutFacts::sized(4, nz4),
+            js: JsFacts::plain(ref_memo_ty),
+        });
+        interns.types.insert(TypeDescriptor {
+            id: dyn_any_ty,
+            name: None,
+            kind: TypeKind::Dynamic {
+                principal: Some(tr_any),
+                auto: vec![],
+            },
+            layout: LayoutFacts::unsized_layout(0, nz4),
+            js: JsFacts::plain(dyn_any_ty),
+        });
+        interns.types.insert(TypeDescriptor {
+            id: ref_dyn_any_ty,
+            name: None,
+            kind: TypeKind::Reference {
+                pointee: dyn_any_ty,
+                mutable: false,
+            },
+            layout: LayoutFacts::sized(8, nz4),
+            js: JsFacts::plain(ref_dyn_any_ty),
+        });
+        for (tid, pt, mutable, sz) in [
+            (raw_const_dyn_ty, dyn_any_ty, false, 8),
+            (raw_mut_dyn_ty, dyn_any_ty, true, 8),
+            (raw_const_memo_ty, memo_ty, false, 4),
+            (raw_mut_memo_ty, memo_ty, true, 4),
+            (raw_const_u32_ty, u32_ty, false, 4),
+        ] {
+            interns.types.insert(TypeDescriptor {
+                id: tid,
+                name: None,
+                kind: TypeKind::RawPointer {
+                    pointee: pt,
+                    mutable,
+                },
+                layout: LayoutFacts::sized(sz, nz4),
+                js: JsFacts::plain(tid),
+            });
+        }
+        for (tid, name, cand, payload) in [
+            (
+                rc_memo_global_ty,
+                s_rc,
+                StructCandidate::Rc(HeapAllocator::Global),
+                memo_ty,
+            ),
+            (
+                arc_memo_global_ty,
+                s_arc,
+                StructCandidate::Arc(HeapAllocator::Global),
+                memo_ty,
+            ),
+            (
+                rc_other_global_ty,
+                s_rc,
+                StructCandidate::Rc(HeapAllocator::Global),
+                other_ty,
+            ),
+            (
+                rc_memo_custom_ty,
+                s_rc,
+                StructCandidate::Rc(HeapAllocator::Custom),
+                memo_ty,
+            ),
+        ] {
+            interns.types.insert(TypeDescriptor {
+                id: tid,
+                name: None,
+                kind: TypeKind::Adt {
+                    def: def_rc,
+                    args: vec![payload],
+                    abi: NominalAbi::Rust,
+                    boundary: PinnedBoundary::None,
+                    kind: AdtKind::Struct {
+                        name,
+                        fields: IndexVec::new(),
+                        meta: StructMeta {
+                            candidate: cand,
+                            ..StructMeta::default()
+                        },
+                    },
+                },
+                layout: LayoutFacts::sized(4, nz4),
+                js: JsFacts::plain(tid),
+            });
+        }
+
+        let in_raw_ty = if matches!(mode, Mode::FailMutDowncast) {
+            raw_mut_dyn_ty
+        } else {
+            raw_const_dyn_ty
+        };
+        let mut fb = FuncBuilder::new(
+            ItemId {
+                definition: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 99,
+                },
+                instantiation: 0,
+            },
+            Signature {
+                arguments: vec![ref_memo_ty, in_raw_ty],
+                result: unit_ty,
+                abi: AbiSignature {
+                    parameters: 2,
+                    ..AbiSignature::default()
+                },
+            },
+        );
+        let p_memo = fb.param(ref_memo_ty, o0);
+        let p_raw_dyn = fb.param(in_raw_ty, o0);
+        let e = FuncBuilder::ENTRY;
+        // Unsize `&Memo -> &dyn Any` so `def_memo` is registered under `dyn_unsized_by_principal[tr_any]`.
+        let _unsized = fb.op(
+            e,
+            OpKind::Cast {
+                kind: CastKind::PointerCoercion,
+                v: p_memo,
+                from: ref_memo_ty,
+                to: ref_dyn_any_ty,
+            },
+            ref_dyn_any_ty,
+            o0,
+        );
+        let cast_to_ty = if matches!(mode, Mode::FailMutDowncast) {
+            raw_mut_memo_ty
+        } else {
+            raw_const_memo_ty
+        };
+        let raw_memo = fb.op(
+            e,
+            OpKind::Cast {
+                kind: CastKind::PtrToPtr,
+                v: p_raw_dyn,
+                from: in_raw_ty,
+                to: cast_to_ty,
+            },
+            cast_to_ty,
+            o0,
+        );
+        let callee = RCallee::Direct {
+            item: ItemId {
+                definition: DefinitionId {
+                    crate_id: 3,
+                    local_hash: 77,
+                },
+                instantiation: 0,
+            },
+            link_name: s_callee,
+        };
+        match mode {
+            Mode::RcFromRaw => {
+                let _rc = fb.op(
+                    e,
+                    OpKind::Call {
+                        callee,
+                        semantic: CallSemantic::Standard(StandardOperation::NativeRcFromRaw),
+                        args: vec![raw_memo],
+                        track_caller: CallerLocation::None,
+                    },
+                    rc_memo_global_ty,
+                    o0,
+                );
+            }
+            Mode::ArcFromRaw => {
+                let _arc = fb.op(
+                    e,
+                    OpKind::Call {
+                        callee,
+                        semantic: CallSemantic::Standard(StandardOperation::NativeRcFromRaw),
+                        args: vec![raw_memo],
+                        track_caller: CallerLocation::None,
+                    },
+                    arc_memo_global_ty,
+                    o0,
+                );
+            }
+            Mode::FailArbitraryCall => {
+                let _rc = fb.op(
+                    e,
+                    OpKind::Call {
+                        callee,
+                        semantic: CallSemantic::Ordinary,
+                        args: vec![raw_memo],
+                        track_caller: CallerLocation::None,
+                    },
+                    rc_memo_global_ty,
+                    o0,
+                );
+            }
+            Mode::FailMutDowncast => {
+                let _rc = fb.op(
+                    e,
+                    OpKind::Call {
+                        callee,
+                        semantic: CallSemantic::Standard(StandardOperation::NativeRcFromRaw),
+                        args: vec![raw_memo],
+                        track_caller: CallerLocation::None,
+                    },
+                    rc_memo_global_ty,
+                    o0,
+                );
+            }
+            Mode::FailSubFieldRawView => {
+                let _sub = fb.op(
+                    e,
+                    OpKind::RawView {
+                        root: Root::Value(raw_memo),
+                        path: vec![
+                            Proj::Deref,
+                            Proj::Field {
+                                field: 0,
+                                ty: u32_ty,
+                            },
+                        ],
+                        mutable: false,
+                    },
+                    raw_const_u32_ty,
+                    o0,
+                );
+                let _rc = fb.op(
+                    e,
+                    OpKind::Call {
+                        callee,
+                        semantic: CallSemantic::Standard(StandardOperation::NativeRcFromRaw),
+                        args: vec![raw_memo],
+                        track_caller: CallerLocation::None,
+                    },
+                    rc_memo_global_ty,
+                    o0,
+                );
+            }
+            Mode::FailMismatchedPayload => {
+                let _rc = fb.op(
+                    e,
+                    OpKind::Call {
+                        callee,
+                        semantic: CallSemantic::Standard(StandardOperation::NativeRcFromRaw),
+                        args: vec![raw_memo],
+                        track_caller: CallerLocation::None,
+                    },
+                    rc_other_global_ty,
+                    o0,
+                );
+            }
+            Mode::FailCustomAlloc => {
+                let _rc = fb.op(
+                    e,
+                    OpKind::Call {
+                        callee,
+                        semantic: CallSemantic::Standard(StandardOperation::NativeRcFromRaw),
+                        args: vec![raw_memo],
+                        track_caller: CallerLocation::None,
+                    },
+                    rc_memo_custom_ty,
+                    o0,
+                );
+            }
+        }
+        let u = fb.op(e, OpKind::Const(ConstTree::Unit), unit_ty, o0);
+        fb.terminate(e, RTerm::Return(Some(u)));
+        let func = fb.finish();
+
+        let mut acc = BoxScanAcc::default();
+        scan_func_for_boxes(&func, &interns.types, &interns, false, &mut acc);
+        let plan = acc.clone().finalize(BoxFinalizeCtx {
+            typed_heap_enabled: true,
+            raw_alloc_reach: RawAllocReach::None,
+            byte_views: ByteViewPlan::proxy_free_elide_scalar(),
+            has_fallback_fn: false,
+        });
+        (acc, plan, def_memo, tr_any)
+    };
+
+    for (label, mode) in [
+        ("global Rc::from_raw on immut downcast", Mode::RcFromRaw),
+        ("global Arc::from_raw on immut downcast", Mode::ArcFromRaw),
+    ] {
+        let (acc, plan, def_memo, tr_any) = run(mode);
+        assert!(
+            !acc.dyn_unref_principals.contains(&tr_any),
+            "{label} must NOT poison dyn_unref_principals"
+        );
+        assert!(
+            !plan.boxed_defs.contains(&def_memo),
+            "{label} must leave Memo unboxed"
+        );
+    }
+
+    for (label, mode) in [
+        ("arbitrary Ordinary call", Mode::FailArbitraryCall),
+        ("mutable *mut dyn Any -> *mut Memo", Mode::FailMutDowncast),
+        (
+            "sub-field RawView on *const Memo",
+            Mode::FailSubFieldRawView,
+        ),
+        ("mismatched Rc<Other> return", Mode::FailMismatchedPayload),
+        ("custom allocator Rc<Memo, Custom>", Mode::FailCustomAlloc),
+    ] {
+        let (acc, plan, def_memo, tr_any) = run(mode);
+        assert!(
+            acc.dyn_unref_principals.contains(&tr_any),
+            "SOUNDNESS: {label} MUST fail closed and record dyn_unref_principals"
+        );
+        assert!(
+            plan.boxed_defs.contains(&def_memo),
+            "SOUNDNESS: {label} MUST box Memo"
+        );
+    }
+}

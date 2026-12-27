@@ -1087,7 +1087,7 @@ fn run_pre_comparison_folds(
     }
     let p = cache.presence(func, table);
     if p.has(OpPresence::DISCR) {
-        let step = const_fold::fold_constant_discriminants(func, table, cache);
+        let step = const_fold::fold_constant_discriminants(func, table, interns, cache);
         round |= cache.record_ops(step, OpPresence::SCALAR_CONST);
         if p.has(OpPresence::SWITCH) && func.blocks.len() > 1 {
             let dom_step = const_fold::fold_dominating_discriminants(func, table, interns, cfg);

@@ -1633,7 +1633,91 @@ fn run_plan_and_commit_once<F: std::borrow::Borrow<Func>>(
                 }
             }
         }
+        // Unlock zero-allocation reusable per-iterator `$s` slot on Hybrid `BTreeMap::Values`
+        // when every reachable `Values::{next, next_back}` call site dereferences immediately
+        // before any call/effect or loop back-edge and no `Values` item is exported or copied.
+        for &m in &surviving {
+            if index.maps[&m].kind != NativeCollectionKind::BTreeMap {
+                continue;
+            }
+            if audit.maps_with_values_next_reuse_unsafe.contains(&m) {
+                continue;
+            }
+            let values_aux_safe = index.iter_to_maps.iter().all(|(aux_ty, owners)| {
+                if !owners.contains(&m) {
+                    return true;
+                }
+                let is_values_aux = reachable_aux_items.get(aux_ty).is_some_and(|items| {
+                    items.iter().any(|name| {
+                        index.supported_map_items.get(name).is_some_and(|info| {
+                            matches!(
+                                info.op,
+                                CollectionItemOp::BTreeOrdered(
+                                    StandardOperation::BTreeMapValuesNext
+                                        | StandardOperation::BTreeMapValuesNextBack
+                                        | StandardOperation::BTreeMapValuesClone
+                                        | StandardOperation::BTreeMapValuesDefault
+                                        | StandardOperation::BTreeMapValuesSizeHint
+                                        | StandardOperation::BTreeMapValuesLen
+                                )
+                            )
+                        })
+                    })
+                });
+                if !is_values_aux {
+                    return true;
+                }
+                !audit.copied_iter_types.contains(aux_ty)
+                    && reachable_aux_items.get(aux_ty).is_some_and(|items| {
+                        items
+                            .iter()
+                            .all(|name| table.get(name).is_some_and(|it| !it.linkage.is_exported()))
+                    })
+            });
+            let values_ctor_safe = direct_map_items.get(&m).is_none_or(|items| {
+                items.iter().all(|name| {
+                    let is_values = index.supported_map_items.get(name).is_some_and(|info| {
+                        matches!(
+                            info.op,
+                            CollectionItemOp::BTreeOrdered(StandardOperation::BTreeMapValues)
+                        )
+                    });
+                    !is_values || table.get(name).is_some_and(|it| !it.linkage.is_exported())
+                })
+            });
+            if values_aux_safe && values_ctor_safe {
+                map_proofs.entry(m).or_default().btree_values_reuse_slot = true;
+            }
+        }
         let groups = build_shared_map_groups(&surviving, &index.iter_to_maps);
+        // Normalize group-wide proof flags conservatively so a shared iterator group never
+        // declines merely because one member is stricter than another.
+        for group in &groups {
+            if group.len() > 1 {
+                let all_str_cap = group.iter().all(|m| {
+                    map_proofs
+                        .get(m)
+                        .is_some_and(|p| p.string_key_cap_unobserved)
+                });
+                if !all_str_cap {
+                    for &m in group {
+                        if let Some(p) = map_proofs.get_mut(&m) {
+                            p.string_key_cap_unobserved = false;
+                        }
+                    }
+                }
+                let all_bt_reuse = group
+                    .iter()
+                    .all(|m| map_proofs.get(m).is_some_and(|p| p.btree_values_reuse_slot));
+                if !all_bt_reuse {
+                    for &m in group {
+                        if let Some(p) = map_proofs.get_mut(&m) {
+                            p.btree_values_reuse_slot = false;
+                        }
+                    }
+                }
+            }
+        }
         let mut map_items: BTreeMap<TypeId, Vec<JsName>> = BTreeMap::new();
         let mut next_rewrites: BTreeMap<TypeId, ValidatedMapRewrites> = BTreeMap::new();
         for group in &groups {
@@ -1647,6 +1731,9 @@ fn run_plan_and_commit_once<F: std::borrow::Borrow<Func>>(
             let first_str_cap = map_proofs
                 .get(&canon)
                 .is_some_and(|p| p.string_key_cap_unobserved);
+            let first_bt_reuse = map_proofs
+                .get(&canon)
+                .is_some_and(|p| p.btree_values_reuse_slot);
             let glue_compatible = group.iter().all(|m| {
                 let e = &index.maps[m];
                 e.kind == kind
@@ -1659,6 +1746,8 @@ fn run_plan_and_commit_once<F: std::borrow::Borrow<Func>>(
                         .get(m)
                         .is_some_and(|p| p.string_key_cap_unobserved)
                         == first_str_cap
+                    && map_proofs.get(m).is_some_and(|p| p.btree_values_reuse_slot)
+                        == first_bt_reuse
             });
             if !glue_compatible {
                 for &m in group {
@@ -3602,6 +3691,7 @@ fn compute_group_iter_mode(
 
 #[expect(
     clippy::too_many_arguments,
+    clippy::too_many_lines,
     reason = "storage planner combines collection group, audit facts, proofs, and repr context"
 )]
 fn compute_group_storage(
@@ -3619,6 +3709,16 @@ fn compute_group_storage(
     let proofs_for = |m: TypeId| map_proofs.get(&m).unwrap_or(&default_proofs);
     let supported_map_items = &index.supported_map_items;
     let into_iter_drop_glues = &index.into_iter_drop_glues;
+    let sample_interns_for = |m: TypeId| {
+        items_for_group
+            .iter()
+            .filter_map(|name| table.get(name)?.jir.interns())
+            .find(|interns| interns.types.get(m).is_some())
+    };
+    let is_str_pair = group.iter().all(|&m| {
+        sample_interns_for(m)
+            .is_some_and(|interns| map::is_str_pair_key_map(&interns.types, kind, m))
+    });
     let needs_key = match kind {
         NativeCollectionKind::BTreeMap => items_for_group.iter().any(|name| {
             into_iter_drop_glues.contains(name)
@@ -3633,7 +3733,19 @@ fn compute_group_storage(
                 .get(name)
                 .is_some_and(|info| hash_op_needs_preserved_key(info.op))
         }),
-        NativeCollectionKind::StdHashSet | NativeCollectionKind::HostHashMap => false,
+        NativeCollectionKind::StdHashSet => items_for_group.iter().any(|name| {
+            supported_map_items.get(name).is_some_and(|info| {
+                matches!(
+                    info.op,
+                    CollectionItemOp::Retain
+                        | CollectionItemOp::Basic(MapOp::Iter | MapOp::IntoIter)
+                        | CollectionItemOp::HashAux(HashAuxOp::IterNext(
+                            HashIterFamily::SetIter | HashIterFamily::SetIntoIter
+                        ))
+                )
+            })
+        }),
+        NativeCollectionKind::HostHashMap => false,
     };
     let has_key_drop_glue = group.iter().any(|m| {
         index
@@ -3644,16 +3756,38 @@ fn compute_group_storage(
     });
     let preserve_key = has_key_drop_glue
         || (needs_key
-            && group.iter().any(|&m| {
-                map_has_owned_heap_key(
-                    table,
-                    m,
-                    items_for_group,
-                    kind == NativeCollectionKind::StdHashMap,
-                    proofs_for(m),
-                    assumed_rcfree,
-                )
-            }));
+            && match kind {
+                // `StdHashSet<String>` stays on pure JS `Set<string>` whenever
+                // `string_key_cap_unobserved` holds; when `&String` escapes/is identity-observed
+                // or `String::capacity()` is observed, preserve the exact `String` object in a JS
+                // `Map<string, String>` so `SetIter`/`SetIntoIter`/`Retain` are 100% sound.
+                NativeCollectionKind::StdHashSet => {
+                    !is_str_pair
+                        && group.iter().any(|&m| {
+                            !proofs_for(m).string_key_cap_unobserved
+                                && map_has_owned_heap_key(
+                                    table,
+                                    m,
+                                    items_for_group,
+                                    false,
+                                    proofs_for(m),
+                                    assumed_rcfree,
+                                )
+                        })
+                }
+                NativeCollectionKind::BTreeMap
+                | NativeCollectionKind::StdHashMap
+                | NativeCollectionKind::HostHashMap => group.iter().any(|&m| {
+                    map_has_owned_heap_key(
+                        table,
+                        m,
+                        items_for_group,
+                        kind == NativeCollectionKind::StdHashMap,
+                        proofs_for(m),
+                        assumed_rcfree,
+                    )
+                }),
+            });
     let str_repr = StrWireRepr::from_fat(cx.heap.fat_str());
     let map_cfg = MapLowerConfig {
         str_repr,
@@ -3694,16 +3828,6 @@ fn compute_group_storage(
     let any_inlined_raw_map = group
         .iter()
         .any(|m| audit.maps_with_inlined_raw_map.contains(m));
-    let sample_interns_for = |m: TypeId| {
-        items_for_group
-            .iter()
-            .filter_map(|name| table.get(name)?.jir.interns())
-            .find(|interns| interns.types.get(m).is_some())
-    };
-    let is_str_pair = group.iter().all(|&m| {
-        sample_interns_for(m)
-            .is_some_and(|interns| map::is_str_pair_key_map(&interns.types, kind, m))
-    });
     // `BTreeMap` ordered snapshot iterators decline `UnboxedDirect` on `Iter`/`Values`, while
     // `StdHashMap` and `HostHashMap` lower shared-ref iterators (`HostIter`/`MapIter`/`MapValues`)
     // and `GetKeyValue` directly under `UnboxedDirect` once `audit.maps_with_get_identity` proves
@@ -6578,45 +6702,68 @@ fn emit_retain_js_map(
     f_ref: Expr,
 ) -> Result<Vec<Stmt>, String> {
     let nm = jsast::id("$nm");
-    let emit_delete_stmt = || -> Stmt {
+    let emit_delete_stmts = || -> Vec<Stmt> {
         if adaptive_str {
-            let dec_size = jsast::expr_stmt(jsast::compound_assign(
-                CompoundOp::Sub,
-                jsast::AssignTarget::member(nm.clone(), "size"),
-                jsast::num(1),
-            ));
-            jsast::if_else(
-                jsast::binary(
-                    BinOp::StrictNe,
-                    jsast::member(nm.clone(), "d"),
-                    jsast::null(),
-                ),
-                vec![
-                    jsast::expr_stmt(jsast::method_call(
-                        jsast::id("Reflect"),
-                        "deleteProperty",
-                        vec![jsast::member(nm.clone(), "d"), jsast::id("$rk")],
-                    )),
-                    dec_size.clone(),
-                ],
-                vec![jsast::if_(
-                    jsast::method_call(
-                        jsast::member(nm.clone(), "m"),
-                        "delete",
-                        vec![jsast::id("$rk")],
-                    ),
-                    vec![dec_size],
-                )],
-            )
+            vec![
+                jsast::expr_stmt(jsast::method_call(
+                    jsast::id("Reflect"),
+                    "deleteProperty",
+                    vec![jsast::member(nm.clone(), "d"), jsast::id("$rk")],
+                )),
+                jsast::expr_stmt(jsast::compound_assign(
+                    CompoundOp::Sub,
+                    jsast::AssignTarget::member(nm.clone(), "size"),
+                    jsast::num(1),
+                )),
+            ]
         } else {
-            jsast::expr_stmt(jsast::method_call(
+            vec![jsast::expr_stmt(jsast::method_call(
                 nm.clone(),
                 "delete",
                 vec![jsast::id("$rk")],
-            ))
+            ))]
         }
     };
     if kind == NativeCollectionKind::StdHashSet {
+        if map_cfg.preserve_key {
+            if adaptive_str || matches!(plan.pred, RetainPredicate::Inline(_)) {
+                return Err(
+                    "legality.unsupported-retain preserve_key StdHashSet requires JsMap + call predicate"
+                        .to_owned(),
+                );
+            }
+            let k_ref = if k_outer_desc.js.is_indirect {
+                jsast::id("$rv")
+            } else {
+                crate::ptr::slot(jsast::array(vec![jsast::id("$rv")]), jsast::num(0))
+            };
+            let call_expr = emit_retain_predicate_call(plan, f_ref, k_ref, None, None)?;
+            let body = vec![
+                jsast::const_("$ns", jsast::method_call(jsast::id("$nit"), "next", vec![])),
+                jsast::if_(
+                    jsast::member(jsast::id("$ns"), "done"),
+                    vec![Stmt::Break(None)],
+                ),
+                jsast::const_("$np", jsast::member(jsast::id("$ns"), "value")),
+                jsast::const_("$rk", jsast::index(jsast::id("$np"), jsast::num(0))),
+                jsast::const_("$rv", jsast::index(jsast::id("$np"), jsast::num(1))),
+                jsast::if_(
+                    jsast::unary(jsast::UnOp::Not, call_expr),
+                    emit_delete_stmts(),
+                ),
+            ];
+            return Ok(vec![jsast::if_(
+                jsast::binary(
+                    BinOp::StrictNe,
+                    jsast::member(nm.clone(), "size"),
+                    jsast::num(0),
+                ),
+                vec![
+                    jsast::const_("$nit", jsast::method_call(nm, "entries", vec![])),
+                    jsast::while_(jsast::boolean(true), body),
+                ],
+            )]);
+        }
         let mut body = vec![
             jsast::const_("$ns", jsast::method_call(jsast::id("$nit"), "next", vec![])),
             jsast::if_(
@@ -6654,25 +6801,17 @@ fn emit_retain_js_map(
         let call_expr = emit_retain_predicate_call(plan, f_ref, k_ref, None, inline_key)?;
         body.push(jsast::if_(
             jsast::unary(jsast::UnOp::Not, call_expr),
-            vec![emit_delete_stmt()],
+            emit_delete_stmts(),
         ));
         let iter_init = if adaptive_str {
-            jsast::cond(
-                jsast::binary(
-                    BinOp::StrictNe,
-                    jsast::member(nm.clone(), "d"),
-                    jsast::null(),
-                ),
+            jsast::method_call(
                 jsast::method_call(
-                    jsast::method_call(
-                        jsast::id("Object"),
-                        "keys",
-                        vec![jsast::member(nm.clone(), "d")],
-                    ),
-                    "values",
-                    vec![],
+                    jsast::id("Object"),
+                    "keys",
+                    vec![jsast::member(nm.clone(), "d")],
                 ),
-                jsast::method_call(jsast::member(nm.clone(), "m"), "values", vec![]),
+                "values",
+                vec![],
             )
         } else {
             jsast::method_call(nm.clone(), "values", vec![])
@@ -6746,7 +6885,7 @@ fn emit_retain_js_map(
         crate::ptr::slot(jsast::id("$rv"), jsast::num(0))
     };
     let call_expr = emit_retain_predicate_call(plan, f_ref, k_ref, Some(v_ref), inline_key)?;
-    let mut remove_stmts = vec![emit_delete_stmt()];
+    let mut remove_stmts = emit_delete_stmts();
     let v_drop = element_glue.map(|g| {
         let arg = if v_desc.js.is_indirect {
             if preserve {
@@ -6775,22 +6914,14 @@ fn emit_retain_js_map(
         remove_stmts,
     ));
     let iter_init = if adaptive_str {
-        jsast::cond(
-            jsast::binary(
-                BinOp::StrictNe,
-                jsast::member(nm.clone(), "d"),
-                jsast::null(),
-            ),
+        jsast::method_call(
             jsast::method_call(
-                jsast::method_call(
-                    jsast::id("Object"),
-                    "entries",
-                    vec![jsast::member(nm.clone(), "d")],
-                ),
-                "values",
-                vec![],
+                jsast::id("Object"),
+                "entries",
+                vec![jsast::member(nm.clone(), "d")],
             ),
-            jsast::method_call(jsast::member(nm.clone(), "m"), "entries", vec![]),
+            "values",
+            vec![],
         )
     } else {
         jsast::method_call(nm.clone(), "entries", vec![])
@@ -7898,6 +8029,7 @@ struct HybridBTreeMeta<'a> {
     v_repr: HybridValRepr,
     preserve_key: bool,
     use_utf8_cmp: bool,
+    reuse_values_slot: bool,
     str_repr: StrWireRepr,
 }
 
@@ -8012,6 +8144,7 @@ fn hybrid_btree_meta<'a>(
     map_ty: TypeId,
     preserve_key: bool,
     use_utf8_cmp: bool,
+    reuse_values_slot: bool,
 ) -> Result<HybridBTreeMeta<'a>, String> {
     let types = lcx.table;
     let map_desc = types
@@ -8124,6 +8257,7 @@ fn hybrid_btree_meta<'a>(
         v_repr,
         preserve_key,
         use_utf8_cmp,
+        reuse_values_slot,
         str_repr: lcx.str_repr,
     })
 }
@@ -9070,6 +9204,30 @@ fn emit_hybrid_iter_next(
             hybrid_val_ref(nn, ni, meta),
         ]),
         HybridIterFamily::Keys => hybrid_key_ref(nn, ni, meta)?,
+        HybridIterFamily::Values
+            if meta.reuse_values_slot && meta.v_repr == HybridValRepr::Direct =>
+        {
+            // Reuse the iterator's pre-allocated own-property `$s` slot record (proven
+            // immediate-deref-only, non-escaping, and unaliased by `plan::native_types::audit`).
+            let (buf_expr, off_expr) = if meta.preserve_key {
+                (jsast::index(jsast::member(nn, "v"), ni), jsast::num(0))
+            } else {
+                (jsast::member(nn, "v"), ni)
+            };
+            stmts.push(jsast::const_(
+                "$ns",
+                jsast::member(jsast::id("$native0"), "$s"),
+            ));
+            stmts.push(jsast::assign_stmt(
+                jsast::AssignTarget::member(jsast::id("$ns"), crate::ptr::BUF),
+                buf_expr,
+            ));
+            stmts.push(jsast::assign_stmt(
+                jsast::AssignTarget::member(jsast::id("$ns"), crate::ptr::OFF),
+                off_expr,
+            ));
+            jsast::id("$ns")
+        }
         HybridIterFamily::Values | HybridIterFamily::ValuesMut => hybrid_val_ref(nn, ni, meta),
         HybridIterFamily::IntoIter => jsast::array(vec![
             hybrid_owned_key_from_node(nn.clone(), ni.clone(), meta)?,
@@ -9745,12 +9903,25 @@ fn emit_hybrid_btree_ordered(
                 return Err("legality.unsupported-btree iter requires preserve_key".to_owned());
             }
             hybrid_check_kv_struct(lcx.table, lcx.sig.result, meta.k_desc.id, meta.v_desc.id)?;
+            let iter_expr = bt_rt_call(ShimHelper::BtIter, vec![hybrid_recv(meta)]);
+            let statements = if family == HybridIterFamily::Values
+                && meta.reuse_values_slot
+                && meta.v_repr == HybridValRepr::Direct
+            {
+                vec![
+                    jsast::const_("$nit", iter_expr),
+                    jsast::assign_stmt(
+                        jsast::AssignTarget::member(jsast::id("$nit"), "$s"),
+                        crate::ptr::slot(jsast::null(), jsast::num(0)),
+                    ),
+                    jsast::ret(jsast::id("$nit")),
+                ]
+            } else {
+                vec![jsast::ret(iter_expr)]
+            };
             Ok(NativeBody {
                 parameters: hybrid_params(1),
-                statements: vec![jsast::ret(bt_rt_call(
-                    ShimHelper::BtIter,
-                    vec![hybrid_recv(meta)],
-                ))],
+                statements,
             })
         }
         HybridOrderedOp::Next(family) => emit_hybrid_iter_next(cx, family, false),
@@ -9767,20 +9938,49 @@ fn emit_hybrid_btree_ordered(
         HybridOrderedOp::IterClone => {
             hybrid_check_sig(lcx.sig, 1)?;
             hybrid_check_kv_struct(lcx.table, lcx.sig.result, meta.k_desc.id, meta.v_desc.id)?;
+            let clone_expr = bt_rt_call(ShimHelper::BtIterClone, vec![jsast::id("$native0")]);
+            let statements = if std_op == StandardOperation::BTreeMapValuesClone
+                && meta.reuse_values_slot
+                && meta.v_repr == HybridValRepr::Direct
+            {
+                vec![
+                    jsast::const_("$nit", clone_expr),
+                    jsast::assign_stmt(
+                        jsast::AssignTarget::member(jsast::id("$nit"), "$s"),
+                        crate::ptr::slot(jsast::null(), jsast::num(0)),
+                    ),
+                    jsast::ret(jsast::id("$nit")),
+                ]
+            } else {
+                vec![jsast::ret(clone_expr)]
+            };
             Ok(NativeBody {
                 parameters: hybrid_params(1),
-                statements: vec![jsast::ret(bt_rt_call(
-                    ShimHelper::BtIterClone,
-                    vec![jsast::id("$native0")],
-                ))],
+                statements,
             })
         }
         HybridOrderedOp::IterDefault => {
             hybrid_check_sig(lcx.sig, 0)?;
             hybrid_check_kv_struct(lcx.table, lcx.sig.result, meta.k_desc.id, meta.v_desc.id)?;
+            let empty_expr = bt_rt_call(ShimHelper::BtIterEmpty, vec![]);
+            let statements = if std_op == StandardOperation::BTreeMapValuesDefault
+                && meta.reuse_values_slot
+                && meta.v_repr == HybridValRepr::Direct
+            {
+                vec![
+                    jsast::const_("$nit", empty_expr),
+                    jsast::assign_stmt(
+                        jsast::AssignTarget::member(jsast::id("$nit"), "$s"),
+                        crate::ptr::slot(jsast::null(), jsast::num(0)),
+                    ),
+                    jsast::ret(jsast::id("$nit")),
+                ]
+            } else {
+                vec![jsast::ret(empty_expr)]
+            };
             Ok(NativeBody {
                 parameters: Vec::new(),
-                statements: vec![jsast::ret(bt_rt_call(ShimHelper::BtIterEmpty, vec![]))],
+                statements,
             })
         }
         HybridOrderedOp::IntoIterDrop => emit_hybrid_iter_drop(cx),
@@ -10228,9 +10428,10 @@ fn emit_hybrid_btree_item(
     op: CollectionItemOp,
     preserve_key: bool,
     use_utf8_cmp: bool,
+    reuse_values_slot: bool,
     core_crate_id: Option<u64>,
 ) -> Result<NativeBody, String> {
-    let meta = hybrid_btree_meta(lcx, map_ty, preserve_key, use_utf8_cmp)?;
+    let meta = hybrid_btree_meta(lcx, map_ty, preserve_key, use_utf8_cmp, reuse_values_slot)?;
     let cx = HybridBTreeCx {
         lcx,
         meta,
@@ -10375,12 +10576,17 @@ fn rewrite_hybrid_btree_group_item(
     params: &GroupRewriteParams<'_>,
     out: &mut ValidatedMapRewrites,
 ) -> Result<(), String> {
+    let reuse_values_slot = params
+        .map_proofs
+        .get(&item_map_ty)
+        .is_some_and(|p| p.btree_values_reuse_slot);
     let body = emit_hybrid_btree_item(
         lcx,
         item_map_ty,
         op,
         params.map_cfg.preserve_key,
         use_utf8_cmp,
+        reuse_values_slot,
         params.core_crate_id,
     )?;
     let is_noop_drop = params.element_glue.is_none()
@@ -12360,12 +12566,16 @@ fn refine_drops_after_rcfree(
                                 .find(|&m| interns.types.get(m).is_some())
                         })
                         .unwrap_or(map_ty);
+                    let reuse_values_slot = map_proofs
+                        .get(&target_map_ty)
+                        .is_some_and(|p| p.btree_values_reuse_slot);
                     if let Ok(body) = emit_hybrid_btree_item(
                         &lcx,
                         target_map_ty,
                         effective_op,
                         map_cfg.preserve_key,
                         hybrid_use_utf8_cmp,
+                        reuse_values_slot,
                         core_crate_id,
                     ) {
                         outcome.bodies.insert(name.clone(), body);

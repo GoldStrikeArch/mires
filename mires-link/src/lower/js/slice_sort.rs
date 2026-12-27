@@ -52,6 +52,7 @@ struct ValidatedSliceSortSig<'a> {
     elem_desc: &'a mires_object::jir::types::TypeDescriptor,
     capture_count: usize,
     capture_params: Vec<String>,
+    capture_is_zst: Vec<bool>,
     params: Vec<String>,
 }
 
@@ -96,6 +97,14 @@ fn validate_slice_sort_sig<'a>(
             .map(|i| format!("_is_less_{i}"))
             .collect()
     };
+    let capture_is_zst: Vec<bool> = func
+        .sig
+        .arguments
+        .iter()
+        .skip(1)
+        .take(capture_count)
+        .map(|&arg_ty| input.table.is_zst(arg_ty))
+        .collect();
     let params: Vec<String> = std::iter::once("_v".to_owned())
         .chain(capture_params.iter().cloned())
         .collect();
@@ -104,6 +113,7 @@ fn validate_slice_sort_sig<'a>(
         elem_desc,
         capture_count,
         capture_params,
+        capture_is_zst,
         params,
     })
 }
@@ -1141,6 +1151,7 @@ fn build_int_typed_array_sort_body(
     ctor: &str,
     cmp_name: String,
     capture_params: &[String],
+    capture_is_zst: &[bool],
     elem_arg_mode: SliceSortElemArgMode,
 ) -> Vec<Stmt> {
     // Unboxed integer TypedArray fast path:
@@ -1216,6 +1227,7 @@ fn build_int_typed_array_sort_body(
         SliceSortElemArgMode::DirectValue => build_monomorphized_direct_value_slice_sort_with(
             &cmp_name,
             capture_params,
+            capture_is_zst,
             SliceSortCmpKind::Bool,
             None,
         ),
@@ -1311,6 +1323,7 @@ fn build_runtime_helper_sort_body(
     is_indirect: bool,
     capture_count: usize,
     capture_params: &[String],
+    capture_is_zst: &[bool],
     cmp_name: &str,
     cmp_kind: SliceSortCmpKind,
     native_3way: Option<Tier1Native3Way>,
@@ -1319,13 +1332,14 @@ fn build_runtime_helper_sort_body(
         let emit = SortEmit {
             cmp_name,
             capture_params,
+            capture_is_zst,
             cmp_kind,
             emit_dw: dynamic_witness::enabled(),
             bounds_msg: "native 3-way slice_sort bounds violated",
             invariant_msg: "native 3-way slice_sort length/buffer invariant violated",
         };
         let mut stmts = emit.prelude();
-        stmts.push(emit.tier1_native_3way_if(is_indirect, tier1));
+        stmts.push(emit.tier1_native_3way_if(is_indirect, tier1, true));
         stmts.push(jsast::expr_stmt(build_runtime_helper_sort_call(
             is_indirect,
             capture_count,
@@ -1442,7 +1456,13 @@ pub(super) fn try_lower_slice_sort_verified(
         _ => None,
     };
     let body = if let Some(ctor) = int_typed_array_ctor(sig.elem_desc).filter(|_| is_std_lt) {
-        build_int_typed_array_sort_body(ctor, cmp.name, &sig.capture_params, cmp.elem_arg_mode)
+        build_int_typed_array_sort_body(
+            ctor,
+            cmp.name,
+            &sig.capture_params,
+            &sig.capture_is_zst,
+            cmp.elem_arg_mode,
+        )
     } else if let Some(is_native_str) =
         str_slice_sort_kind(input, sig.elem_desc).filter(|_| is_std_lt)
     {
@@ -1451,6 +1471,7 @@ pub(super) fn try_lower_slice_sort_verified(
         build_monomorphized_direct_value_slice_sort_with(
             &cmp.name,
             &sig.capture_params,
+            &sig.capture_is_zst,
             cmp.kind,
             native_3way,
         )
@@ -1458,6 +1479,7 @@ pub(super) fn try_lower_slice_sort_verified(
         build_monomorphized_direct_slice_sort_with(
             &cmp.name,
             &sig.capture_params,
+            &sig.capture_is_zst,
             cmp.kind,
             native_3way,
         )
@@ -1469,6 +1491,7 @@ pub(super) fn try_lower_slice_sort_verified(
         build_monomorphized_indirect_slice_sort_with(
             &cmp.name,
             &sig.capture_params,
+            &sig.capture_is_zst,
             cmp.kind,
             native_3way,
             needs_sync_boxes,
@@ -1478,6 +1501,7 @@ pub(super) fn try_lower_slice_sort_verified(
             is_indirect,
             sig.capture_count,
             &sig.capture_params,
+            &sig.capture_is_zst,
             &cmp.name,
             cmp.kind,
             native_3way,
@@ -1645,10 +1669,16 @@ fn sync_boxes(len_expr: Expr) -> Stmt {
     ))
 }
 
+/// Maximum slice length sorted via in-place zero-alloc insertion sort before entering Tier-1
+/// `Array.prototype.sort` (avoiding closure allocation, Torque TimSort entry, and over-capacity
+/// `Vec` `.slice()` + copy-back on small slices while staying 100% spec-stable and panic-safe).
+const SMALL_MONOMORPHIZED_INSERTION_SORT_MAX: f64 = 24.0;
+
 /// Shared AST builder for monomorphized direct and indirect slice-sort bodies.
 struct SortEmit<'a> {
     cmp_name: &'a str,
     capture_params: &'a [String],
+    capture_is_zst: &'a [bool],
     cmp_kind: SliceSortCmpKind,
     emit_dw: bool,
     bounds_msg: &'static str,
@@ -1657,7 +1687,18 @@ struct SortEmit<'a> {
 
 impl<'a> SortEmit<'a> {
     fn cmp_raw_call(&self, a: Expr, b: Expr) -> Expr {
-        let mut args: Vec<Expr> = self.capture_params.iter().map(|p| id(p)).collect();
+        let mut args: Vec<Expr> = self
+            .capture_params
+            .iter()
+            .enumerate()
+            .map(|(i, p)| {
+                if self.capture_is_zst.get(i).copied().unwrap_or(false) {
+                    Expr::Undefined
+                } else {
+                    id(p)
+                }
+            })
+            .collect();
         args.push(a);
         args.push(b);
         jsast::call(id(self.cmp_name), args)
@@ -1698,7 +1739,12 @@ impl<'a> SortEmit<'a> {
     ///   merge buffers).
     /// - Tiny sub-slices (`_sl < 16`) and TypedArrays fall through cleanly to Tier-2's zero-alloc
     ///   inline insertion sort / TypedArray path.
-    fn tier1_native_3way_if(&self, pass_direct_elem: bool, tier1: Tier1Native3Way) -> Stmt {
+    fn tier1_native_3way_if(
+        &self,
+        pass_direct_elem: bool,
+        tier1: Tier1Native3Way,
+        guard_small_sub_slice: bool,
+    ) -> Stmt {
         let ord = tier1.ord;
         let is_arr = jsast::method_call(id("Array"), "isArray", vec![id("_sb")]);
         let is_full = jsast::binary(
@@ -1802,25 +1848,31 @@ impl<'a> SortEmit<'a> {
         full_sort_body.push(jsast::ret_void());
         let full_body = wrap_undef_guard(jsast::index(id("_sb"), id("_sk")), full_sort_body);
 
-        let mut sub_sort_body = vec![jsast::const_(
+        let mut sub_sort_body = Vec::new();
+        // Zero-alloc already-sorted pre-check before `.slice()` + copy-back on over-capacity
+        // `Vec`s / sub-slices (skipped when `guard_undef` is active to avoid extra host calls).
+        if pass_direct_elem && !tier1.guard_undef && !guard_small_sub_slice {
+            sub_sort_body.extend(self.indirect_sorted_precheck());
+        }
+        sub_sort_body.push(jsast::const_(
             "_st",
             jsast::method_call(
                 id("_sb"),
                 "slice",
                 vec![id("_so"), jsast::binary(BinOp::Add, id("_so"), id("_sl"))],
             ),
-        )];
+        ));
         sub_sort_body.extend(build_sort_stmts("_st", "_sf2"));
-        sub_sort_body.push(jsast::let_("_si", jsast::num(0.0)));
+        sub_sort_body.push(jsast::let_("_sc", jsast::num(0.0)));
         sub_sort_body.push(jsast::while_(
-            jsast::binary(BinOp::Lt, id("_si"), id("_sl")),
+            jsast::binary(BinOp::Lt, id("_sc"), id("_sl")),
             vec![
                 set_idx(
                     "_sb",
-                    jsast::binary(BinOp::Add, id("_so"), id("_si")),
-                    jsast::index(id("_st"), id("_si")),
+                    jsast::binary(BinOp::Add, id("_so"), id("_sc")),
+                    jsast::index(id("_st"), id("_sc")),
                 ),
-                add_assign("_si", jsast::num(1.0)),
+                add_assign("_sc", jsast::num(1.0)),
             ],
         ));
         if self.emit_dw {
@@ -1832,16 +1884,18 @@ impl<'a> SortEmit<'a> {
             sub_sort_body,
         );
 
+        let else_branch = if guard_small_sub_slice {
+            vec![jsast::if_(
+                jsast::binary(BinOp::Ge, id("_sl"), jsast::num(16.0)),
+                sub_body,
+            )]
+        } else {
+            sub_body
+        };
+
         jsast::if_(
             is_arr,
-            vec![jsast::if_else(
-                is_full,
-                full_body,
-                vec![jsast::if_(
-                    jsast::binary(BinOp::Ge, id("_sl"), jsast::num(16.0)),
-                    sub_body,
-                )],
-            )],
+            vec![jsast::if_else(is_full, full_body, else_branch)],
         )
     }
 
@@ -1928,11 +1982,11 @@ impl<'a> SortEmit<'a> {
         jsast::if_(bin(BinOp::StrictEq, id("_sl"), num(2.0)), len2_body)
     }
 
-    fn direct_small_if(&self) -> Stmt {
+    fn direct_small_body(&self) -> Vec<Stmt> {
         let bin = jsast::binary;
         let idx = jsast::index;
         let num = jsast::num;
-        // len <= 16 zero-alloc find-then-shift insertion sort (panic-safe valid permutation on throw)
+        // len <= 24 zero-alloc find-then-shift insertion sort (panic-safe valid permutation on throw)
         let mut small_body = vec![
             jsast::let_("_se", bin(BinOp::Add, id("_so"), id("_sl"))),
             jsast::let_("_si", bin(BinOp::Add, id("_so"), num(1.0))),
@@ -1980,7 +2034,18 @@ impl<'a> SortEmit<'a> {
             small_body.push(self.post_invariant_check());
         }
         small_body.push(jsast::ret_void());
-        jsast::if_(bin(BinOp::Le, id("_sl"), num(16.0)), small_body)
+        small_body
+    }
+
+    fn direct_small_if(&self) -> Stmt {
+        jsast::if_(
+            jsast::binary(
+                BinOp::Le,
+                id("_sl"),
+                jsast::num(SMALL_MONOMORPHIZED_INSERTION_SORT_MAX),
+            ),
+            self.direct_small_body(),
+        )
     }
 
     fn direct_sorted_precheck(&self) -> Vec<Stmt> {
@@ -2369,7 +2434,14 @@ impl<'a> SortEmit<'a> {
             small_body.push(self.post_invariant_check());
         }
         small_body.push(jsast::ret_void());
-        jsast::if_(bin(BinOp::Le, id("_sl"), num(16.0)), small_body)
+        jsast::if_(
+            bin(
+                BinOp::Le,
+                id("_sl"),
+                num(SMALL_MONOMORPHIZED_INSERTION_SORT_MAX),
+            ),
+            small_body,
+        )
     }
 
     fn indirect_sorted_precheck(&self) -> Vec<Stmt> {
@@ -2638,6 +2710,7 @@ pub(crate) fn build_monomorphized_direct_slice_sort(
     build_monomorphized_direct_slice_sort_with(
         cmp_name,
         capture_params,
+        &[],
         SliceSortCmpKind::Bool,
         None,
     )
@@ -2646,36 +2719,54 @@ pub(crate) fn build_monomorphized_direct_slice_sort(
 fn build_monomorphized_direct_slice_sort_with(
     cmp_name: &str,
     capture_params: &[String],
+    capture_is_zst: &[bool],
     cmp_kind: SliceSortCmpKind,
     native_3way: Option<Tier1Native3Way>,
 ) -> Vec<Stmt> {
     let emit = SortEmit {
         cmp_name,
         capture_params,
+        capture_is_zst,
         cmp_kind,
         emit_dw: dynamic_witness::enabled(),
         bounds_msg: "monomorphized direct slice_sort bounds violated",
         invariant_msg: "monomorphized direct slice_sort length/buffer invariant violated",
     };
     let mut stmts = emit.prelude();
+    let slot_decls = || {
+        vec![
+            jsast::let_(
+                "_sra",
+                jsast::object_of(vec![(BUF, id("_sb")), (OFF, id("_so"))]),
+            ),
+            jsast::let_(
+                "_srb",
+                jsast::object_of(vec![
+                    (BUF, id("_sb")),
+                    (OFF, jsast::binary(BinOp::Add, id("_so"), jsast::num(1.0))),
+                ]),
+            ),
+        ]
+    };
     if let Some(tier1) = native_3way {
-        stmts.push(emit.tier1_native_3way_if(false, tier1));
+        let mut small_guard_body = slot_decls();
+        small_guard_body.push(emit.direct_len2_if());
+        small_guard_body.extend(emit.direct_small_body());
+        stmts.push(jsast::if_(
+            jsast::binary(
+                BinOp::Le,
+                id("_sl"),
+                jsast::num(SMALL_MONOMORPHIZED_INSERTION_SORT_MAX),
+            ),
+            small_guard_body,
+        ));
+        stmts.push(emit.tier1_native_3way_if(false, tier1, false));
+        stmts.extend(slot_decls());
+    } else {
+        stmts.extend(slot_decls());
+        stmts.push(emit.direct_len2_if());
+        stmts.push(emit.direct_small_if());
     }
-    stmts.extend([
-        jsast::let_(
-            "_sra",
-            jsast::object_of(vec![(BUF, id("_sb")), (OFF, id("_so"))]),
-        ),
-        jsast::let_(
-            "_srb",
-            jsast::object_of(vec![
-                (BUF, id("_sb")),
-                (OFF, jsast::binary(BinOp::Add, id("_so"), jsast::num(1.0))),
-            ]),
-        ),
-        emit.direct_len2_if(),
-        emit.direct_small_if(),
-    ]);
     stmts.extend(emit.direct_sorted_precheck());
     stmts.extend(emit.direct_init_indices());
     stmts.extend(emit.direct_run_sort());
@@ -2699,6 +2790,7 @@ pub(crate) fn build_monomorphized_indirect_slice_sort(
     build_monomorphized_indirect_slice_sort_with(
         cmp_name,
         capture_params,
+        &[],
         SliceSortCmpKind::Bool,
         None,
         true,
@@ -2708,22 +2800,24 @@ pub(crate) fn build_monomorphized_indirect_slice_sort(
 fn build_monomorphized_direct_value_slice_sort_with(
     cmp_name: &str,
     capture_params: &[String],
+    capture_is_zst: &[bool],
     cmp_kind: SliceSortCmpKind,
     native_3way: Option<Tier1Native3Way>,
 ) -> Vec<Stmt> {
     let emit = SortEmit {
         cmp_name,
         capture_params,
+        capture_is_zst,
         cmp_kind,
         emit_dw: dynamic_witness::enabled(),
         bounds_msg: "monomorphized direct-value slice_sort bounds violated",
         invariant_msg: "monomorphized direct-value slice_sort length/buffer invariant violated",
     };
     let mut stmts = emit.prelude();
-    if let Some(tier1) = native_3way {
-        stmts.push(emit.tier1_native_3way_if(true, tier1));
-    }
     stmts.extend([emit.indirect_len2_if(false), emit.indirect_small_if(false)]);
+    if let Some(tier1) = native_3way {
+        stmts.push(emit.tier1_native_3way_if(true, tier1, false));
+    }
     stmts.extend(emit.indirect_sorted_precheck());
     stmts.extend(emit.indirect_init_elems());
     stmts.extend(emit.indirect_run_sort());
@@ -2738,6 +2832,7 @@ fn build_monomorphized_direct_value_slice_sort_with(
 fn build_monomorphized_indirect_slice_sort_with(
     cmp_name: &str,
     capture_params: &[String],
+    capture_is_zst: &[bool],
     cmp_kind: SliceSortCmpKind,
     native_3way: Option<Tier1Native3Way>,
     needs_sync_boxes: bool,
@@ -2745,19 +2840,20 @@ fn build_monomorphized_indirect_slice_sort_with(
     let emit = SortEmit {
         cmp_name,
         capture_params,
+        capture_is_zst,
         cmp_kind,
         emit_dw: dynamic_witness::enabled(),
         bounds_msg: "monomorphized indirect slice_sort bounds violated",
         invariant_msg: "monomorphized indirect slice_sort length/buffer invariant violated",
     };
     let mut stmts = emit.prelude();
-    if let Some(tier1) = native_3way {
-        stmts.push(emit.tier1_native_3way_if(true, tier1));
-    }
     stmts.extend([
         emit.indirect_len2_if(needs_sync_boxes),
         emit.indirect_small_if(needs_sync_boxes),
     ]);
+    if let Some(tier1) = native_3way {
+        stmts.push(emit.tier1_native_3way_if(true, tier1, false));
+    }
     stmts.extend(emit.indirect_sorted_precheck());
     stmts.extend(emit.indirect_init_elems());
     stmts.extend(emit.indirect_run_sort());
@@ -4652,12 +4748,12 @@ mod tests {
                 && ind_num.contains("function _sf1(_sx, _sy)")
                 && ind_num.contains("return cmp_3way(_is_less, _sx, _sy);")
                 && ind_num.contains("_sb.sort(_sf1)")
-                && ind_num.contains("_sl >= 16")
+                && ind_num.contains("_sl <= 24")
                 && ind_num.contains("_sb.slice(_so, _so + _sl)")
                 && ind_num.contains("function _sf2(_sx, _sy)")
                 && ind_num.contains("_st.sort(_sf2)")
                 && ind_num.contains("=== -1"),
-            "expected Tier-1 full + sub-slice 3-way sort + Tier-2 === -1, got:\n{ind_num}"
+            "expected small <=24 in-place + Tier-1 full & sub-slice 3-way sort + Tier-2 === -1, got:\n{ind_num}"
         );
 
         // Positive 2: Indirect + Ordering::IntTag {0, 1, 2} + Latest + abort -> Tier-1 `- 1`
@@ -5054,14 +5150,14 @@ mod tests {
                return origProtoSort.call(this, cb);\n\
              }};\n\
              try {{\n\
-               for (const [fn, label, expectNative] of [\n\
-                 [sort_ind_num, 'ind_num', true],\n\
-                 [sort_ind_inttag, 'ind_inttag', true],\n\
-                 [sort_es2018_num, 'es2018_num', false],\n\
-                 [sort_size_inttag, 'size_inttag', true],\n\
+               for (const [fn, label, expectNative, smallCutoff] of [\n\
+                 [sort_ind_num, 'ind_num', true, 24],\n\
+                 [sort_ind_inttag, 'ind_inttag', true, 24],\n\
+                 [sort_es2018_num, 'es2018_num', false, 24],\n\
+                 [sort_size_inttag, 'size_inttag', true, 1],\n\
                ]) {{\n\
-                 for (const len of [0, 1, 2, 5, 15, 16, 17, 40, 128]) {{\n\
-                   // 1. Full plain JS Array (Tier-1 in-place when expectNative, Tier-2 for Es2018)\n\
+                 for (const len of [0, 1, 2, 5, 15, 16, 24, 25, 40, 128]) {{\n\
+                   // 1. Full plain JS Array (ReleaseSpeed <= 24 runs in-place insertion sort; ReleaseSize / > 24 uses Tier-1 when expectNative, Tier-2 for Es2018)\n\
                    const full = Array.from({{ length: len }}, (_, i) => ({{ k: ((len - i) * 5) % 7, id: i }}));\n\
                    let nativeCalls = 0;\n\
                    Object.defineProperty(full, 'sort', {{\n\
@@ -5071,13 +5167,13 @@ mod tests {
                    protoSortCalls = 0;\n\
                    fn({{ $b: full, $o: 0, $l: len }}, null);\n\
                    checkStable(full, 0, len, label + '_full');\n\
-                   if (len >= 2) {{\n\
+                   if (len > smallCutoff) {{\n\
                      if (expectNative && nativeCalls !== 1) throw new Error(label + ' expected Tier-1 sort');\n\
                      if (!expectNative && nativeCalls !== 0) throw new Error(label + ' must not call native sort');\n\
+                   }} else {{\n\
+                     if (nativeCalls !== 0) throw new Error(label + ' <=cutoff must run in-place insertion sort');\n\
                    }}\n\
                    // 2. Non-packed Vec prefix slice (`o = 0`, `l < b.length`, trailing `undefined` cap slots):\n\
-                   //    len >= 16 uses Tier-1 `_st = _sb.slice(...)` without mutating `_sb.length`;\n\
-                   //    len < 16 falls through to Tier-2 zero-alloc insertion sort.\n\
                    const prefix = [...Array.from({{ length: len }}, (_, i) => ({{ k: ((len - i) * 7) % 9, id: i }})), undefined, undefined, undefined, undefined];\n\
                    let prefixDirectCalls = 0;\n\
                    Object.defineProperty(prefix, 'sort', {{\n\
@@ -5090,10 +5186,10 @@ mod tests {
                    if (prefix.length !== len + 4) throw new Error(label + ' prefix mutated length');\n\
                    for (let k = len; k < len + 4; k++) if (prefix[k] !== undefined) throw new Error(label + ' prefix cap clobbered');\n\
                    checkStable(prefix, 0, len, label + '_prefix');\n\
-                   const wantSubNative = expectNative && len >= 16 ? 1 : 0;\n\
+                   const wantSubNative = expectNative && len > (smallCutoff === 1 ? 15 : smallCutoff) ? 1 : 0;\n\
                    if (protoSortCalls !== wantSubNative) throw new Error(label + '_prefix protoSortCalls=' + protoSortCalls + ' want=' + wantSubNative + ' len=' + len);\n\
-                   // 3. Mid sub-slice (`o = 1`, `l < b.length`): len >= 16 uses Tier-1 slice-sort-copy;\n\
-                   //    len < 16 falls through to Tier-2; both preserve sentinels and length.\n\
+                   // 3. Mid sub-slice (`o = 1`, `l < b.length`): len > 24 uses Tier-1 slice-sort-copy;\n\
+                   //    len <= 24 runs zero-alloc in-place insertion sort; both preserve sentinels and length.\n\
                    const pad = {{ k: -999, id: -1 }};\n\
                    const sub = [pad, ...Array.from({{ length: len }}, (_, i) => ({{ k: ((len - i) * 3) % 5, id: i }})), pad];\n\
                    let subDirectCalls = 0;\n\
@@ -5109,8 +5205,8 @@ mod tests {
                    if (protoSortCalls !== wantSubNative) throw new Error(label + '_sub protoSortCalls=' + protoSortCalls + ' want=' + wantSubNative + ' len=' + len);\n\
                  }}\n\
                }}\n\
-               // Direct 3-way sort: full Array (Tier-1 + reentrancy), Vec prefix & sub-slice (Tier-1 >= 16, Tier-2 < 16), TypedArray (Tier-2).\n\
-               for (const len of [0, 1, 2, 5, 15, 16, 17, 48]) {{\n\
+               // Direct 3-way sort: <= 24 in-place insertion sort; > 24 full Array (Tier-1 + reentrancy), Vec prefix & sub-slice (Tier-1), TypedArray (Tier-2).\n\
+               for (const len of [0, 1, 2, 5, 15, 24, 25, 48]) {{\n\
                  const raw = Array.from({{ length: len }}, (_, i) => ((len - i) * 11) % 19 - 9);\n\
                  const full = [...raw];\n\
                  let dirNative = 0;\n\
@@ -5118,26 +5214,27 @@ mod tests {
                    value(cb) {{ dirNative++; return origProtoSort.call(this, cb); }},\n\
                    configurable: true,\n\
                  }});\n\
-                 reenterBudget = len === 17 ? 2 : 0;\n\
+                 reenterBudget = len === 25 ? 2 : 0;\n\
                  sort_dir_num({{ $b: full, $o: 0, $l: len }}, 1);\n\
                  const want = [...raw].sort((a, b) => a - b);\n\
-                 if (len >= 2 && dirNative !== 1) throw new Error('dir expected Tier-1');\n\
+                 if (len > 24 && dirNative !== 1) throw new Error('dir expected Tier-1');\n\
+                 if (len <= 24 && dirNative !== 0) throw new Error('dir <=24 must run in-place');\n\
                  for (let i = 0; i < len; i++) if (full[i] !== want[i]) throw new Error('dir full ' + len);\n\
                  const prefix = [...raw, undefined, undefined, undefined];\n\
                  protoSortCalls = 0;\n\
                  sort_dir_num({{ $b: prefix, $o: 0, $l: len }}, 1);\n\
                  if (prefix.length !== len + 3) throw new Error('dir prefix length');\n\
-                 if (protoSortCalls !== (len >= 16 ? 1 : 0)) throw new Error('dir prefix protoSortCalls ' + len + '=' + protoSortCalls);\n\
+                 if (protoSortCalls !== (len > 24 ? 1 : 0)) throw new Error('dir prefix protoSortCalls ' + len + '=' + protoSortCalls);\n\
                  for (let i = 0; i < len; i++) if (prefix[i] !== want[i]) throw new Error('dir prefix ' + len);\n\
                  for (let k = len; k < len + 3; k++) if (prefix[k] !== undefined) throw new Error('dir prefix cap');\n\
                  const sub = [999, ...raw, -999];\n\
                  const wantDesc = [...raw].sort((a, b) => b - a);\n\
                  protoSortCalls = 0;\n\
-                 reenterBudget = len === 17 ? 2 : 0;\n\
+                 reenterBudget = len === 25 ? 2 : 0;\n\
                  sort_dir_num({{ $b: sub, $o: 1, $l: len }}, -1);\n\
                  if (sub.length !== len + 2 || sub[0] !== 999 || sub[len + 1] !== -999) throw new Error('dir sub sentinel');\n\
-                 if (len !== 17 && protoSortCalls !== (len >= 16 ? 1 : 0)) throw new Error('dir sub protoSortCalls ' + len + '=' + protoSortCalls);\n\
-                 if (len === 17 && protoSortCalls < 1) throw new Error('dir sub reentrant must use Tier-1');\n\
+                 if (len !== 25 && protoSortCalls !== (len > 24 ? 1 : 0)) throw new Error('dir sub protoSortCalls ' + len + '=' + protoSortCalls);\n\
+                 if (len === 25 && protoSortCalls < 1) throw new Error('dir sub reentrant must use Tier-1');\n\
                  for (let i = 0; i < len; i++) if (sub[1 + i] !== wantDesc[i]) throw new Error('dir sub ' + len);\n\
                  const ta = Int32Array.from(raw);\n\
                  protoSortCalls = 0;\n\
@@ -5163,6 +5260,7 @@ mod tests {
         let emit = SortEmit {
             cmp_name: "cmp_ord",
             capture_params: &[],
+            capture_is_zst: &[],
             cmp_kind: SliceSortCmpKind::Ordering(OrderingCmpRepr {
                 less: -1.0,
                 equal: 0.0,
@@ -5180,6 +5278,7 @@ mod tests {
                 },
                 guard_undef: false,
             },
+            true,
         ));
         assert_eq!(
             js_ind.matches("post_inv_marker").count(),
@@ -5195,6 +5294,7 @@ mod tests {
                 },
                 guard_undef: false,
             },
+            true,
         ));
         assert_eq!(
             js_dir.matches("post_inv_marker").count(),
@@ -6287,6 +6387,7 @@ mod tests {
                 ctor,
                 "__fallback_cmp".to_owned(),
                 &["_is_less".to_owned()],
+                &[],
                 SliceSortElemArgMode::Canonical,
             );
             let decl =
@@ -6816,6 +6917,7 @@ mod tests {
         let stmts = build_monomorphized_direct_value_slice_sort_with(
             "cmp3",
             &[],
+            &[],
             SliceSortCmpKind::Ordering(ord),
             Some(Tier1Native3Way {
                 ord,
@@ -6856,37 +6958,43 @@ mod tests {
              sort_handles({{ $b: [{{ k: 5 }}], $o: 0, $l: 1 }});\n\
              assert.strictEqual(cmpCalls, 0);\n\
              assert.strictEqual(nativeSortCalls, 0);\n\
-             // 2. Clean HostHandle full array uses Tier-1 Array.prototype.sort & preserves stability.\n\
-             const items = [\n\
+             // 2a. Small slices (len <= 24) run in-place insertion sort with 0 native .sort() calls & preserve stability.\n\
+             const smallItems = [\n\
                {{ k: 3, id: 'a' }}, {{ k: 1, id: 'b' }}, {{ k: 2, id: 'c' }},\n\
                {{ k: 1, id: 'd' }}, {{ k: 3, id: 'e' }}, {{ k: 0, id: 'f' }},\n\
              ];\n\
              nativeSortCalls = 0;\n\
+             sort_handles({{ $b: smallItems, $o: 0, $l: smallItems.length }});\n\
+             assert.strictEqual(nativeSortCalls, 0, 'small <=24 slice must run in-place insertion sort');\n\
+             assert.deepStrictEqual(smallItems.map(x => x.id), ['f', 'b', 'd', 'c', 'a', 'e']);\n\
+             // 2b. Clean HostHandle full array (> 24) uses Tier-1 Array.prototype.sort & preserves stability.\n\
+             const items = Array.from({{ length: 30 }}, (_, i) => ({{ k: (30 - i) % 5, id: i }}));\n\
+             const snapItems = items.slice();\n\
+             nativeSortCalls = 0;\n\
              sort_handles({{ $b: items, $o: 0, $l: items.length }});\n\
-             assert.strictEqual(nativeSortCalls, 1, 'clean HostHandle array must use Tier-1 .sort');\n\
-             assert.deepStrictEqual(items.map(x => x.id), ['f', 'b', 'd', 'c', 'a', 'e']);\n\
-             // 3. Hostile undefined in full array falls back to Tier-2 (does NOT mis-sort undefined to end!).\n\
-             const hostile = [{{ k: 2, id: 'a' }}, undefined, {{ k: 0, id: 'b' }}, {{ k: 1, id: 'c' }}];\n\
+             assert.strictEqual(nativeSortCalls, 1, 'clean HostHandle >24 array must use Tier-1 .sort');\n\
+             assert.deepStrictEqual(items, snapItems.sort(cmp3));\n\
+             // 3. Hostile undefined in >24 full array falls back to Tier-2 (does NOT mis-sort undefined to end!).\n\
+             const hostile = Array.from({{ length: 28 }}, (_, i) => i === 13 ? undefined : ({{ k: 28 - i, id: i }}));\n\
              nativeSortCalls = 0;\n\
              sort_handles({{ $b: hostile, $o: 0, $l: hostile.length }});\n\
              assert.strictEqual(nativeSortCalls, 0, 'hostile undefined must skip Tier-1 .sort');\n\
              assert.strictEqual(hostile[0], undefined, 'undefined (key -1) must sort FIRST, not last');\n\
-             assert.deepStrictEqual(hostile.slice(1).map(x => x.id), ['b', 'c', 'a']);\n\
-             // 4. Clean >= 16 sub-slice uses Tier-1 .slice().sort(); hostile undefined sub-slice falls back to Tier-2.\n\
-             const subClean = Array.from({{ length: 24 }}, (_, i) => ({{ k: (24 - i) % 7, id: i }}));\n\
+             // 4. Clean > 24 sub-slice uses Tier-1 .slice().sort(); hostile undefined > 24 sub-slice falls back to Tier-2.\n\
+             const subClean = Array.from({{ length: 34 }}, (_, i) => ({{ k: (34 - i) % 7, id: i }}));\n\
              const snapClean = subClean.slice();\n\
              nativeSortCalls = 0;\n\
-             sort_handles({{ $b: subClean, $o: 2, $l: 20 }});\n\
-             assert.strictEqual(nativeSortCalls, 1, 'clean >=16 sub-slice must use Tier-1 .sort');\n\
+             sort_handles({{ $b: subClean, $o: 2, $l: 28 }});\n\
+             assert.strictEqual(nativeSortCalls, 1, 'clean >24 sub-slice must use Tier-1 .sort');\n\
              assert.strictEqual(subClean[0], snapClean[0]);\n\
              assert.strictEqual(subClean[1], snapClean[1]);\n\
-             assert.strictEqual(subClean[22], snapClean[22]);\n\
-             assert.strictEqual(subClean[23], snapClean[23]);\n\
-             const expectedSub = snapClean.slice(2, 22).sort(cmp3);\n\
-             assert.deepStrictEqual(subClean.slice(2, 22), expectedSub);\n\
-             const subHostile = Array.from({{ length: 24 }}, (_, i) => i === 10 ? undefined : ({{ k: 24 - i, id: i }}));\n\
+             assert.strictEqual(subClean[30], snapClean[30]);\n\
+             assert.strictEqual(subClean[33], snapClean[33]);\n\
+             const expectedSub = snapClean.slice(2, 30).sort(cmp3);\n\
+             assert.deepStrictEqual(subClean.slice(2, 30), expectedSub);\n\
+             const subHostile = Array.from({{ length: 34 }}, (_, i) => i === 12 ? undefined : ({{ k: 34 - i, id: i }}));\n\
              nativeSortCalls = 0;\n\
-             sort_handles({{ $b: subHostile, $o: 2, $l: 20 }});\n\
+             sort_handles({{ $b: subHostile, $o: 2, $l: 28 }});\n\
              assert.strictEqual(nativeSortCalls, 0, 'hostile undefined sub-slice must skip Tier-1 .sort');\n\
              assert.strictEqual(subHostile[2], undefined, 'undefined in sub-slice must sort to offset 2');\n"
         );
@@ -6895,6 +7003,150 @@ mod tests {
             .arg(&script)
             .output()
             .expect("node must run host_handle_tier1_undef_policy test");
+        assert!(
+            out.status.success(),
+            "Node execution failed:\nstdout: {}\nstderr: {}\nscript:\n{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr),
+            script
+        );
+    }
+
+    #[test]
+    fn wave7a_slice_sort_small_inplace_sorted_precheck_and_zst_capture_node() {
+        let ord = OrderingCmpRepr {
+            less: -1.0,
+            equal: 0.0,
+        };
+        let stmts = build_monomorphized_indirect_slice_sort_with(
+            "cmp3",
+            &[],
+            &[],
+            SliceSortCmpKind::Ordering(ord),
+            Some(Tier1Native3Way {
+                ord,
+                guard_undef: false,
+            }),
+            false,
+        );
+        let js_sort =
+            jsast::stmt_to_string(&jsast::function("sort_items", vec!["_v".to_owned()], stmts));
+
+        // ZST capture elision: comparator closure passes `void 0` instead of capturing `_is_less`.
+        let stmts_zst = build_monomorphized_indirect_slice_sort_with(
+            "cmp3_cap",
+            &["_is_less".to_owned()],
+            &[true],
+            SliceSortCmpKind::Ordering(ord),
+            Some(Tier1Native3Way {
+                ord,
+                guard_undef: false,
+            }),
+            false,
+        );
+        let js_zst = jsast::stmt_to_string(&jsast::function(
+            "sort_zst_cap",
+            vec!["_v".to_owned(), "_is_less".to_owned()],
+            stmts_zst,
+        ));
+        assert!(
+            js_zst.contains("cmp3_cap(undefined,") && !js_zst.contains("cmp3_cap(_is_less,"),
+            "ZST closure capture must pass undefined instead of capturing _is_less:\n{js_zst}"
+        );
+
+        let stmts_non_zst = build_monomorphized_indirect_slice_sort_with(
+            "cmp3_cap",
+            &["_is_less".to_owned()],
+            &[false],
+            SliceSortCmpKind::Ordering(ord),
+            Some(Tier1Native3Way {
+                ord,
+                guard_undef: false,
+            }),
+            false,
+        );
+        let js_non_zst = jsast::stmt_to_string(&jsast::function(
+            "sort_non_zst_cap",
+            vec!["_v".to_owned(), "_is_less".to_owned()],
+            stmts_non_zst,
+        ));
+        assert!(
+            js_non_zst.contains("cmp3_cap(_is_less,"),
+            "non-ZST closure capture must forward _is_less:\n{js_non_zst}"
+        );
+
+        let script = format!(
+            "'use strict';\n\
+             const assert = require('node:assert/strict');\n\
+             let nativeSortCalls = 0;\n\
+             let sliceCalls = 0;\n\
+             const origSort = Array.prototype.sort;\n\
+             const origSlice = Array.prototype.slice;\n\
+             Array.prototype.sort = function(fn) {{\n\
+               nativeSortCalls++;\n\
+               return origSort.call(this, fn);\n\
+             }};\n\
+             Array.prototype.slice = function(...a) {{\n\
+               sliceCalls++;\n\
+               return origSlice.apply(this, a);\n\
+             }};\n\
+             function cmp3(a, b) {{ return a.k < b.k ? -1 : a.k > b.k ? 1 : 0; }}\n\
+             function cmp3_cap(_c, a, b) {{ return cmp3(a, b); }}\n\
+             {js_sort}\n{js_zst}\n\
+             // 1. Over-capacity Vec with len=24 sorts in-place with ZERO .sort() and ZERO .slice().\n\
+             const buf24 = Array.from({{ length: 48 }}, (_, i) => ({{ k: i < 24 ? (24 - i) % 6 : 999 - i, id: i }}));\n\
+             const tail24 = origSlice.call(buf24, 24);\n\
+             nativeSortCalls = 0; sliceCalls = 0;\n\
+             sort_items({{ $b: buf24, $o: 0, $l: 24 }});\n\
+             assert.strictEqual(nativeSortCalls, 0, 'len=24 over-capacity Vec must sort in-place');\n\
+             assert.strictEqual(sliceCalls, 0, 'len=24 over-capacity Vec must not call .slice()');\n\
+             for (let i = 1; i < 24; i++) {{\n\
+               assert(buf24[i - 1].k < buf24[i].k || (buf24[i - 1].k === buf24[i].k && buf24[i - 1].id < buf24[i].id));\n\
+             }}\n\
+             assert.deepStrictEqual(origSlice.call(buf24, 24), tail24, 'elements past len must stay untouched');\n\
+             // 2. Non-zero sub-slice with len=16 sorts in-place with ZERO .sort() / .slice().\n\
+             const sub16 = Array.from({{ length: 30 }}, (_, i) => ({{ k: (30 - i) % 5, id: i }}));\n\
+             const head16 = origSlice.call(sub16, 0, 5);\n\
+             const back16 = origSlice.call(sub16, 21);\n\
+             nativeSortCalls = 0; sliceCalls = 0;\n\
+             sort_items({{ $b: sub16, $o: 5, $l: 16 }});\n\
+             assert.strictEqual(nativeSortCalls, 0);\n\
+             assert.strictEqual(sliceCalls, 0);\n\
+             assert.deepStrictEqual(origSlice.call(sub16, 0, 5), head16);\n\
+             assert.deepStrictEqual(origSlice.call(sub16, 21), back16);\n\
+             for (let i = 6; i < 21; i++) {{\n\
+               assert(sub16[i - 1].k < sub16[i].k || (sub16[i - 1].k === sub16[i].k && sub16[i - 1].id < sub16[i].id));\n\
+             }}\n\
+             // 3. Over-capacity Vec with len=40 ALREADY SORTED exits with ZERO .sort() and ZERO .slice()!\n\
+             const sorted40 = Array.from({{ length: 64 }}, (_, i) => ({{ k: i < 40 ? (i >> 1) : 1000 - i, id: i }}));\n\
+             const tail40s = origSlice.call(sorted40, 40);\n\
+             nativeSortCalls = 0; sliceCalls = 0;\n\
+             sort_items({{ $b: sorted40, $o: 0, $l: 40 }});\n\
+             assert.strictEqual(nativeSortCalls, 0, 'already-sorted >24 over-capacity Vec must skip .sort()');\n\
+             assert.strictEqual(sliceCalls, 0, 'already-sorted >24 over-capacity Vec must skip .slice()');\n\
+             assert.deepStrictEqual(origSlice.call(sorted40, 40), tail40s);\n\
+             // 4. Over-capacity Vec with len=40 UNSORTED uses .slice().sort() and preserves stability + tail [40..64].\n\
+             const unsorted40 = Array.from({{ length: 64 }}, (_, i) => ({{ k: i < 40 ? (40 - i) % 8 : 500 - i, id: i }}));\n\
+             const tail40u = origSlice.call(unsorted40, 40);\n\
+             nativeSortCalls = 0; sliceCalls = 0;\n\
+             sort_items({{ $b: unsorted40, $o: 0, $l: 40 }});\n\
+             assert.strictEqual(nativeSortCalls, 1);\n\
+             assert.strictEqual(sliceCalls, 1);\n\
+             assert.deepStrictEqual(origSlice.call(unsorted40, 40), tail40u);\n\
+             for (let i = 1; i < 40; i++) {{\n\
+               assert(unsorted40[i - 1].k < unsorted40[i].k || (unsorted40[i - 1].k === unsorted40[i].k && unsorted40[i - 1].id < unsorted40[i].id));\n\
+             }}\n\
+             // 5. ZST capture sort executes cleanly on >24 unsorted slice.\n\
+             const zbuf = Array.from({{ length: 30 }}, (_, i) => ({{ k: 30 - i, id: i }}));\n\
+             sort_zst_cap({{ $b: zbuf, $o: 0, $l: 30 }}, undefined);\n\
+             assert.strictEqual(zbuf[0].k, 1);\n\
+             assert.strictEqual(zbuf[29].k, 30);\n"
+        );
+        let out = std::process::Command::new("node")
+            .arg("-e")
+            .arg(&script)
+            .output()
+            .expect("node must run wave7a slice_sort test");
         assert!(
             out.status.success(),
             "Node execution failed:\nstdout: {}\nstderr: {}\nscript:\n{}",

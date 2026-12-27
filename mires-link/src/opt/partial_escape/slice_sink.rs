@@ -8546,7 +8546,7 @@ fn forward_dominated_slot_rc_derefs(func: &mut FuncMut<'_>, table: &TypeTable, c
     }
 
     let peel_ptr_alias = |mut v: ValueId| -> ValueId {
-        for _ in 0..6 {
+        for _ in 0..8 {
             let Some((bb, oi)) = def_plain[v] else {
                 break;
             };
@@ -8562,6 +8562,18 @@ fn forward_dominated_slot_rc_derefs(func: &mut FuncMut<'_>, table: &TypeTable, c
                 {
                     v = *src;
                 }
+                OpKind::Cast {
+                    kind: CastKind::Transmute,
+                    v: src,
+                    from,
+                    to,
+                } if table.pointer_form(table.peeled(*from)) == Some(PointerForm::Slot)
+                    && table.pointer_form(table.peeled(*to)) == Some(PointerForm::Slot)
+                    && table.pointee(table.peeled(*from)).is_some()
+                    && table.pointee(table.peeled(*from)) == table.pointee(table.peeled(*to)) =>
+                {
+                    v = *src;
+                }
                 OpKind::BorrowView {
                     root: Root::Value(src),
                     path,
@@ -8573,11 +8585,36 @@ fn forward_dominated_slot_rc_derefs(func: &mut FuncMut<'_>, table: &TypeTable, c
         v
     };
 
-    // Re-index `derefs_by_ptr` under peeled pointer roots so aliases match cleanly.
-    let mut peeled_derefs: BTreeMap<ValueId, Vec<(ValueId, RBlockId, usize)>> = BTreeMap::new();
+    #[derive(Clone, Copy, Eq, PartialEq, Ord, PartialOrd)]
+    enum SlotPtrKey {
+        Val(ValueId),
+        Offset(ValueId, ValueId, TypeId),
+    }
+
+    let slot_ptr_key = |v: ValueId| -> SlotPtrKey {
+        let p = peel_ptr_alias(v);
+        if let Some((bb, oi)) = def_plain[p] {
+            if let OpKind::Binary {
+                op: BinaryOp::Offset,
+                l,
+                r,
+                ty,
+            } = func.blocks[bb].plain_ops[oi].kind
+            {
+                if table.pointer_form(table.peeled(ty)) == Some(PointerForm::Slot) {
+                    return SlotPtrKey::Offset(peel_ptr_alias(l), r, ty);
+                }
+            }
+        }
+        SlotPtrKey::Val(p)
+    };
+
+    // Re-index `derefs_by_ptr` under peeled pointer roots (including structurally identical
+    // `Slot` `Offset(base, idx)` pairs) so aliases match cleanly.
+    let mut peeled_derefs: BTreeMap<SlotPtrKey, Vec<(ValueId, RBlockId, usize)>> = BTreeMap::new();
     for (ptr, entries) in derefs_by_ptr {
         peeled_derefs
-            .entry(peel_ptr_alias(ptr))
+            .entry(slot_ptr_key(ptr))
             .or_default()
             .extend(entries);
     }
@@ -8638,7 +8675,7 @@ fn forward_dominated_slot_rc_derefs(func: &mut FuncMut<'_>, table: &TypeTable, c
             // `[Downcast(some_v), Field(some_f)]` or transparent `Field` projection so the
             // resulting `BorrowView(Value(u), tail)` stays a pure direct-value borrow with zero
             // wrapper allocation.
-            let Some(cands) = peeled_derefs.get(&peel_ptr_alias(*src_ptr)) else {
+            let Some(cands) = peeled_derefs.get(&slot_ptr_key(*src_ptr)) else {
                 continue;
             };
             let matched = cands.iter().copied().find(|&(u_val, u_bb, u_oi)| {
