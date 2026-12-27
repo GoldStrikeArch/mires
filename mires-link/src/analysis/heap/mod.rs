@@ -2141,6 +2141,15 @@ impl HeapPlan {
         self
     }
 
+    /// Builder helper for tests overriding the per-family [`NativeRcPlan`].
+    #[cfg(test)]
+    pub(crate) fn with_native_rc_plan(mut self, plan: NativeRcPlan) -> Self {
+        self.flags.set_to(HeapPlanFlags::NATIVE_RC, true);
+        let ext = self.ensure_test_ext();
+        ext.native_rc = plan;
+        self
+    }
+
     pub fn with_rc_retype_reachable(mut self, reachable: bool) -> Self {
         self.flags
             .set_to(HeapPlanFlags::RC_RETYPE_REACHABLE, reachable);

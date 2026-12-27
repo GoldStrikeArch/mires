@@ -503,6 +503,67 @@ pub(super) fn is_compact_inline_always_non_loop_helper(
         && callee_bytes <= SPEED_NON_LOOP_INLINE_ALWAYS_FOOTPRINT
 }
 
+/// Whether `callee_func` is a straight-line acyclic `#[inline(always)]` single-`HostPayload::Extern`
+/// forwarding wrapper (`<= SPEED_NON_LOOP_INLINE_ALWAYS_FOOTPRINT` bytes, `<= 16` blocks, `<= 64`
+/// ops, no invokes or branches — e.g. `Object.assign(target, source)` whose ThinLTO unsimplified
+/// probe includes thin marker/codec wrappers before post-inline collapse).
+///
+/// Allowing these wrappers past `SPEED_NON_LOOP_GROWTH_CAP` up to `SPEED_CALLER_CAP` (bounded by
+/// `delta <= SPEED_NON_LOOP_INLINE_ALWAYS_FOOTPRINT`) unlocks downstream host-object literal
+/// fusion without opening regular non-extern callees past `SPEED_NON_LOOP_INLINE_ALWAYS_DELTA`.
+pub(super) fn is_straight_line_host_extern_inline_always_wrapper(
+    callee_func: &Func,
+    callee_bytes: u64,
+) -> bool {
+    use crate::jir::repr::{OpKind, RBlockId, RTerm};
+    use crate::jir::semantic::{CallSemantic, HostPayload};
+
+    if !callee_func.sig.abi.inline.is_always()
+        || callee_bytes > SPEED_NON_LOOP_INLINE_ALWAYS_FOOTPRINT
+        || callee_func.blocks.is_empty()
+        || callee_func.blocks.len() > 16
+        || callee_func.has_invoke()
+    {
+        return false;
+    }
+    let mut visited = vec![false; callee_func.blocks.len()];
+    let mut cur = RBlockId(0);
+    let mut extern_host_ops = 0usize;
+    let mut total_ops = 0usize;
+    loop {
+        let idx = cur.0 as usize;
+        if idx >= visited.len() || visited[idx] {
+            return false;
+        }
+        visited[idx] = true;
+        let block = &callee_func.blocks[cur];
+        total_ops += block.plain_ops.len();
+        if total_ops > 64 {
+            return false;
+        }
+        for op in &block.plain_ops {
+            if matches!(
+                op.kind,
+                OpKind::Call {
+                    semantic: CallSemantic::Host(HostPayload::Extern(_)),
+                    ..
+                } | OpKind::Host {
+                    payload: HostPayload::Extern(_),
+                    ..
+                }
+            ) {
+                extern_host_ops += 1;
+            }
+        }
+        match &block.term {
+            RTerm::Goto(target) => cur = target.block,
+            RTerm::Return(_) => break,
+            _ => return false,
+        }
+    }
+    extern_host_ops == 1
+}
+
 const SPEED_SOLE_RECURSIVE_FOOTPRINT: u64 = 1_024;
 
 /// Inlining cost policy: compact size-first vs TurboFan speed-first.
@@ -1092,9 +1153,14 @@ impl CostModel {
             && delta <= 512
             && input.after <= SPEED_CALLER_CAP;
         let compact_inline_always =
-            is_compact_inline_always_non_loop_helper(input.callee_func, input.callee_bytes)
+            (is_compact_inline_always_non_loop_helper(input.callee_func, input.callee_bytes)
                 && delta <= SPEED_NON_LOOP_INLINE_ALWAYS_DELTA
-                && input.after <= SPEED_CALLER_CAP;
+                && input.after <= SPEED_CALLER_CAP)
+                || (is_straight_line_host_extern_inline_always_wrapper(
+                    input.callee_func,
+                    input.callee_bytes,
+                ) && delta <= SPEED_NON_LOOP_INLINE_ALWAYS_FOOTPRINT as i64
+                    && input.after <= SPEED_CALLER_CAP);
         let sole_wrapper_collapse = is_sole
             && net <= 0
             && input.bytes <= SPEED_SOLE_WRAPPER_CALLER_CAP
@@ -3227,6 +3293,210 @@ mod tests {
                     bytes: SPEED_CONST_BOUND_SINGLE_LOOP_CALLER_CAP + 1,
                     after: SPEED_CONST_BOUND_SINGLE_LOOP_CALLER_CAP + 1_101,
                     ..input
+                })
+                .err(),
+            Some(InlineDecline::CostRejected)
+        );
+    }
+
+    #[test]
+    fn wave8_straight_line_host_extern_inline_always_wrapper_passes_non_loop_cap_and_fails_closed()
+    {
+        use crate::jir::interns::{BytesId, StrId};
+        use crate::jir::origin::CallerLocation;
+        use crate::jir::repr::{BlockTarget, OpKind, RCallee};
+        use crate::jir::semantic::{CallSemantic, HostPayload};
+
+        let ty = TypeId(1);
+        let mk_item = |h: u64| ItemId {
+            definition: DefinitionId {
+                crate_id: 7,
+                local_hash: h,
+            },
+            instantiation: 0,
+        };
+        let mk_wrapper = |hint: InlineHint,
+                          extern_calls: usize,
+                          branching: bool,
+                          with_ordinary_helper: bool|
+         -> Func {
+            let sig = Signature {
+                abi: AbiSignature {
+                    parameters: 2,
+                    spread: None,
+                    caller_location: false,
+                    inline: hint,
+                },
+                arguments: vec![ty, ty],
+                result: ty,
+            };
+            let mut b = FuncBuilder::new(mk_item(1), sig);
+            let e = FuncBuilder::ENTRY;
+            let p0 = b.param(ty, OriginId(0));
+            let p1 = b.param(ty, OriginId(0));
+            let mut cur_val = p0;
+            if with_ordinary_helper {
+                cur_val = b.op(
+                    e,
+                    OpKind::Call {
+                        callee: RCallee::Direct {
+                            item: mk_item(2),
+                            link_name: StrId(1),
+                        },
+                        args: vec![cur_val],
+                        track_caller: CallerLocation::None,
+                        semantic: CallSemantic::Ordinary,
+                    },
+                    ty,
+                    OriginId(0),
+                );
+            }
+            for i in 0..extern_calls {
+                let _ = b.op(
+                    e,
+                    OpKind::Call {
+                        callee: RCallee::Direct {
+                            item: mk_item(10 + i as u64),
+                            link_name: StrId(2),
+                        },
+                        args: vec![p1, cur_val],
+                        track_caller: CallerLocation::None,
+                        semantic: CallSemantic::Host(HostPayload::Extern(BytesId(1))),
+                    },
+                    ty,
+                    OriginId(0),
+                );
+            }
+            if branching {
+                let b_then = b.block();
+                let b_else = b.block();
+                b.terminate(
+                    e,
+                    RTerm::Switch {
+                        scrut: p0,
+                        scrut_ty: ty,
+                        cases: vec![crate::jir::repr::SwitchCase {
+                            value: 0,
+                            target: BlockTarget::bare(b_then),
+                        }],
+                        default: BlockTarget::bare(b_else),
+                    },
+                );
+                b.terminate(b_then, RTerm::Return(Some(p1)));
+                b.terminate(b_else, RTerm::Return(Some(p0)));
+            } else {
+                let b_ret = b.block();
+                b.terminate(e, RTerm::Goto(BlockTarget::bare(b_ret)));
+                b.terminate(b_ret, RTerm::Return(Some(p1)));
+            }
+            b.finish()
+        };
+
+        // Positive: straight-line #[inline(always)] single-HostPayload::Extern wrapper (even with
+        // an un-inlined codec helper call, ThinLTO probe 490 B, delta 332 B) passes non-loop cap
+        // in a 4_753 B caller (`after = 5_085 > SPEED_NON_LOOP_GROWTH_CAP`).
+        let extern_wrapper = mk_wrapper(InlineHint::Always, 1, false, true);
+        assert!(is_straight_line_host_extern_inline_always_wrapper(
+            &extern_wrapper,
+            490
+        ));
+        let speed_cost = CostModel::new(CostPolicy::SpeedFirst, 200_000);
+        let caller = JsName::new("CommandItem".to_owned());
+        let site = Site {
+            block: RBlockId(0),
+            op: 0,
+            callee: JsName::new("apply_spread".to_owned()),
+            has_track_caller: false,
+            host_boundary: false,
+        };
+        let base_input = SiteCostInput {
+            caller: &caller,
+            site: &site,
+            criterion: Criterion::InlineHint,
+            flags: SiteFlags::default(),
+            limit: speed_cost.caller_limit(4_753),
+            bytes: 4_753,
+            after: 5_085,
+            callee_bytes: 490,
+            removed: 0,
+            callee_func: &extern_wrapper,
+        };
+        assert!(
+            speed_cost.evaluate_site(&base_input).is_ok(),
+            "straight-line #[inline(always)] single-HostPayload::Extern wrapper (490 B, delta 332 B) must inline past SPEED_NON_LOOP_GROWTH_CAP"
+        );
+
+        // Negatives (fail closed):
+        // 1. Regular non-extern #[inline(always)] helper with delta=332 (> 256) stays rejected.
+        let non_extern_always = mk_wrapper(InlineHint::Always, 0, false, true);
+        assert!(!is_straight_line_host_extern_inline_always_wrapper(
+            &non_extern_always,
+            490
+        ));
+        assert_eq!(
+            speed_cost
+                .evaluate_site(&SiteCostInput {
+                    callee_func: &non_extern_always,
+                    ..base_input
+                })
+                .err(),
+            Some(InlineDecline::CostRejected)
+        );
+        // 2. InlineHint::Hint (not Always) fails closed.
+        let hint_wrapper = mk_wrapper(InlineHint::Hint, 1, false, true);
+        assert!(!is_straight_line_host_extern_inline_always_wrapper(
+            &hint_wrapper,
+            490
+        ));
+        assert_eq!(
+            speed_cost
+                .evaluate_site(&SiteCostInput {
+                    callee_func: &hint_wrapper,
+                    ..base_input
+                })
+                .err(),
+            Some(InlineDecline::CostRejected)
+        );
+        // 3. Branching callee fails closed.
+        let branch_wrapper = mk_wrapper(InlineHint::Always, 1, true, false);
+        assert!(!is_straight_line_host_extern_inline_always_wrapper(
+            &branch_wrapper,
+            490
+        ));
+        assert_eq!(
+            speed_cost
+                .evaluate_site(&SiteCostInput {
+                    callee_func: &branch_wrapper,
+                    ..base_input
+                })
+                .err(),
+            Some(InlineDecline::CostRejected)
+        );
+        // 4. Two HostPayload::Extern calls fail closed.
+        let two_extern = mk_wrapper(InlineHint::Always, 2, false, false);
+        assert!(!is_straight_line_host_extern_inline_always_wrapper(
+            &two_extern,
+            490
+        ));
+        assert_eq!(
+            speed_cost
+                .evaluate_site(&SiteCostInput {
+                    callee_func: &two_extern,
+                    ..base_input
+                })
+                .err(),
+            Some(InlineDecline::CostRejected)
+        );
+        // 5. Callee exceeding SPEED_NON_LOOP_INLINE_ALWAYS_FOOTPRINT (513 B) fails closed.
+        assert!(!is_straight_line_host_extern_inline_always_wrapper(
+            &extern_wrapper,
+            SPEED_NON_LOOP_INLINE_ALWAYS_FOOTPRINT + 1
+        ));
+        assert_eq!(
+            speed_cost
+                .evaluate_site(&SiteCostInput {
+                    callee_bytes: SPEED_NON_LOOP_INLINE_ALWAYS_FOOTPRINT + 1,
+                    ..base_input
                 })
                 .err(),
             Some(InlineDecline::CostRejected)

@@ -196,6 +196,19 @@ impl HeapPlan {
         self.native_rc_plan()
             .is_none_or(|plan| plan.needs_raw_map(handle_ty))
     }
+
+    /// Whether `handle_ty` (`Rc<T>`, `Arc<T>`, or `Weak<T>`) has any reachable refcount-observing
+    /// or `Weak` operation.
+    ///
+    /// Fails closed (`true`) when `NativeRc` is disabled or [`NativeRcPlan`] is absent.
+    #[inline]
+    pub fn native_rc_is_count_observed(&self, handle_ty: TypeId) -> bool {
+        if !self.native_rc_enabled() {
+            return true;
+        }
+        self.native_rc_plan()
+            .is_none_or(|plan| plan.is_count_observed(handle_ty))
+    }
 }
 
 /// Property names reserved by mires runtime carriers, pointers, enums, or JS prototypes that
@@ -1570,9 +1583,13 @@ fn is_indirect_struct_ty(table: &TypeTable, peeled: TypeId) -> bool {
     })
 }
 
-/// Whether `payload` is an internal host marker that treats Rust values opaquely (callbacks,
-/// `HostBox`, tasks, `mires.map.*`) without reflecting on JS object property keys (`Object.keys`,
-/// `for..in`, `JSON.stringify`, `rawtojs`, `opaquetojs`, `#[js_extern]`, or `js!{}` blocks).
+/// Whether `payload` is a representation-opaque host carrier (callbacks, `HostBox`, tasks,
+/// `mires.map.*`, `opaquetojs`/`opaquefromjs`) that never inspects or reflects on JS object
+/// property keys (`Object.keys`, `for..in`, `JSON.stringify`), matching
+/// `plan::rc_cell::audit::is_repr_opaque_host_payload` and
+/// `plan::flat_fields::is_opaque_flat_fields_host_payload`.
+/// `rawtojs`/`rawfromjs`, dynamic JS ops (`propget`, `invoke`, etc.), `#[js_extern]`, and
+/// `js!{}` blocks MUST return `false`.
 fn is_intrusive_safe_host_payload(interns: &Interns, payload: &HostPayload) -> bool {
     match payload {
         HostPayload::Map { .. } => true,
@@ -1591,6 +1608,9 @@ fn is_intrusive_safe_host_payload(interns: &Interns, payload: &HostPayload) -> b
                     | "mires.host.callbackscopedmut"
                     | "mires.host.callbackscopedonce"
                     | "mires.host.task"
+                    | "mires.host.spawn"
+                    | "mires.host.futurepromise"
+                    | "mires.host.settled"
                     | "mires.host.try"
                     | "mires.host.once"
                     | "mires.host.init"
@@ -1601,6 +1621,8 @@ fn is_intrusive_safe_host_payload(interns: &Interns, payload: &HostPayload) -> b
                     | "mires.host.boxtake"
                     | "mires.host.boxdrop"
                     | "mires.host.boxalive"
+                    | "mires.host.opaquetojs"
+                    | "mires.host.opaquefromjs"
             )
         ),
         HostPayload::Extern(_) | HostPayload::Block(_) => false,
@@ -6697,6 +6719,10 @@ mod tests {
             intrusive_handles.contains(&rc_good_drop),
             "custom Drop struct without StoreThrough must remain intrusive"
         );
+        assert!(
+            intrusive_handles.contains(&rc_bad_opaquetojs),
+            "repr-opaque mires.host.opaquetojs must preserve intrusive NativeRc"
+        );
 
         // Negatives (all MUST fail closed!):
         for (label, h) in [
@@ -6709,7 +6735,6 @@ mod tests {
             ("custom Drop + StoreThrough", rc_bad_drop_mut),
             ("exported fn signature", rc_bad_exported_sig),
             ("mires.host.rawtojs", rc_bad_rawtojs),
-            ("mires.host.opaquetojs", rc_bad_opaquetojs),
             ("HostPayload::Extern", rc_bad_extern),
             ("export_schemas struct", rc_bad_schema),
             ("$rc colliding field", rc_bad_rc_field),

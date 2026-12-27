@@ -23,8 +23,8 @@ use mires_object::item::JsName;
 use mires_object::jir::interns::Interns;
 use mires_object::jir::semantic::{CallSemantic, CastKind, DropGlue, StandardOperation};
 use mires_object::jir::types::{
-    AdtKind, BoundaryKind, EnumRepr, FieldKey, RepresentationCandidate, SpecializedEnumRepr,
-    TypeId, TypeKind, TypeTable,
+    AdtKind, BoundaryKind, EnumRepr, FieldKey, PinnedBoundary, RepresentationCandidate,
+    SpecializedEnumRepr, TypeId, TypeKind, TypeTable,
 };
 use mires_runtime::rt_helper::ShimHelper;
 
@@ -655,6 +655,11 @@ const RC_VAL: &str = "$v";
 const RC_RAW_SENTINEL: &str = "$rp";
 pub(in super::super) const VTABLE_DIRECT_FLAG: &str = "$r";
 
+/// Maximum number of GC-holding payload fields cleared inline at a `try_lower_inline_native_rc_drop`
+/// site for a count-observed intrusive `NativeRc` struct before delegating the cold `$rc === 1`
+/// path to canonical `DropGlue(Rc<T>)`.
+const INTRUSIVE_INLINE_GC_CLEAR_LIMIT: usize = 4;
+
 const DANGLING_PTR_NUM: f64 = 4_294_967_295.0;
 
 /// Pointee layout classification for a `NativeRc` / `NativeWeak` handle.
@@ -667,6 +672,9 @@ pub(in super::super) enum NativeRcPointee {
         /// Exact JS property keys in declaration order when `ty` structurally qualifies for
         /// intrusive `NativeRc { $rc, $wc, ...fields }`.
         field_keys: Option<Vec<String>>,
+        /// Subset of `field_keys` whose runtime JS values may retain GC-managed objects and must
+        /// be cleared to `undefined` on intrusive drop when `$wc > 0`.
+        gc_field_keys: Vec<String>,
     },
     Slice {
         elem_ty: TypeId,
@@ -728,6 +736,147 @@ pub(in super::super) enum NativeRcDropGlue {
     Unavailable,
 }
 
+/// Returns `true` iff values of `ty` are guaranteed at JS runtime to hold only JS primitives
+/// (`boolean`, `number`, `bigint`, `null`, `undefined`, or a module-level static sentinel /
+/// constant tag string) that CANNOT retain any dynamically allocated JS object graph.
+///
+/// Used exclusively when clearing intrusive `NativeRc { $rc, $wc, ...fields }` fields after `$rc`
+/// hits `0` while `$wc > 0`. Because `Weak::upgrade` checks `$rc > 0`, no Rust code can ever read
+/// a dropped intrusive cell's payload fields again; clearing exists solely to keep surviving
+/// `Weak` handles from retaining dropped subtrees in JS GC.
+///
+/// Walks transparent wrappers one layer at a time (never jumping straight to `table.peeled(ty)`),
+/// checking `PinnedBoundary`, `BoundaryKind`, and `RepresentationCandidate` at EVERY layer so
+/// host handles (e.g. `Cell<Option<Dom(Node(JsValue(HostHandle(u32))))>>` whose `peeled` is
+/// `u32`) are NEVER misclassified as non-GC primitives.
+///
+/// Fails closed (`false`) on any indirect type (heap object / TypedArray / Array), `str`/`String`,
+/// references/pointers, slices/arrays/structs/tuples/closures/dyn/host handles, or unknown types.
+fn field_cannot_retain_gc(table: &TypeTable, ty: TypeId, depth: u8) -> bool {
+    if depth > 12 {
+        return false;
+    }
+    let Some(desc) = table.get(ty) else {
+        return false;
+    };
+    if desc.boundary() != PinnedBoundary::None
+        || !matches!(
+            desc.boundary_kind(),
+            BoundaryKind::None | BoundaryKind::Option | BoundaryKind::Result
+        )
+        || !matches!(
+            desc.candidate(),
+            RepresentationCandidate::None | RepresentationCandidate::StructuralEqEnum
+        )
+    {
+        return false;
+    }
+    if desc.layout.is_zst() {
+        return true;
+    }
+    if desc.js.is_indirect || desc.js.crosses_transparent_union {
+        return false;
+    }
+    if let Some(trans) = desc.js.transparent {
+        let declared_inner = match &desc.kind {
+            TypeKind::Adt {
+                kind: AdtKind::Struct { fields, .. },
+                ..
+            } => fields.get(trans.field).map(|f| f.ty),
+            TypeKind::Tuple(elems) => elems.get(trans.field.0 as usize).copied(),
+            _ => None,
+        };
+        let Some(inner_ty) = declared_inner else {
+            return false;
+        };
+        if inner_ty == ty || !field_cannot_retain_gc(table, inner_ty, depth + 1) {
+            return false;
+        }
+        return trans.ty == inner_ty
+            || (trans.ty != ty && field_cannot_retain_gc(table, trans.ty, depth + 1));
+    }
+    match &desc.kind {
+        TypeKind::Bool
+        | TypeKind::Char
+        | TypeKind::Integer { .. }
+        | TypeKind::Float(_)
+        | TypeKind::Never => true,
+        TypeKind::Pattern(inner) => {
+            *inner != ty && field_cannot_retain_gc(table, *inner, depth + 1)
+        }
+        TypeKind::Adt {
+            kind: AdtKind::Enum { variants, .. },
+            ..
+        } if desc.js.peeled == ty => {
+            if variants.iter().all(|v| {
+                v.fields
+                    .iter()
+                    .all(|f| table.is_zst(f.ty) && field_cannot_retain_gc(table, f.ty, depth + 1))
+            }) {
+                return true;
+            }
+            match table.enum_repr(ty) {
+                Some(EnumRepr::Specialized(
+                    SpecializedEnumRepr::ZeroNicheU32 { .. }
+                    | SpecializedEnumRepr::TaggedInt(_)
+                    | SpecializedEnumRepr::TypeofUnion(_),
+                )) => variants.iter().all(|v| {
+                    v.fields
+                        .iter()
+                        .filter(|f| !table.is_zst(f.ty))
+                        .all(|f| f.ty != ty && field_cannot_retain_gc(table, f.ty, depth + 1))
+                }),
+                Some(EnumRepr::Specialized(
+                    SpecializedEnumRepr::NullNiche { some_variant, .. }
+                    | SpecializedEnumRepr::SentinelNiche { some_variant, .. },
+                )) => variants.get(some_variant).is_some_and(|v| {
+                    let mut non_zst = v.fields.iter().filter(|f| !table.is_zst(f.ty));
+                    let Some(f) = non_zst.next() else {
+                        return true;
+                    };
+                    non_zst.next().is_none()
+                        && f.ty != ty
+                        && field_cannot_retain_gc(table, f.ty, depth + 1)
+                }),
+                _ => false,
+            }
+        }
+        _ => false,
+    }
+}
+
+/// Extracts the subset of intrusive struct JS property keys (in declaration order) whose field
+/// types may retain JS GC object graphs and therefore must be cleared on `$wc > 0`.
+fn extract_intrusive_struct_gc_field_keys(
+    table: &TypeTable,
+    interns: &Interns,
+    pointee_ty: TypeId,
+) -> Vec<String> {
+    let Some(TypeKind::Adt {
+        kind: AdtKind::Struct { fields, .. },
+        ..
+    }) = table.get(pointee_ty).map(|d| &d.kind)
+    else {
+        return Vec::new();
+    };
+    let omit_zst = value::can_omit_zst_struct_fields(table, interns, pointee_ty);
+    let mut gc_keys = Vec::new();
+    for field in fields {
+        let is_zst = table.is_zst(field.ty);
+        if (omit_zst && is_zst) || field_cannot_retain_gc(table, field.ty, 0) {
+            continue;
+        }
+        if let Some(key) = match field.key {
+            FieldKey::Name(id) => interns.str(id).map(str::to_owned),
+            FieldKey::Index(i) => Some(i.to_string()),
+            FieldKey::Transparent => None,
+        } {
+            gc_keys.push(key);
+        }
+    }
+    gc_keys
+}
+
 /// Classifies the pointee `T` of a `NativeRc` / `NativeWeak` type into one of the four supported
 /// runtime layouts (`Sized`, `Slice`, `Str`, `Dyn`), returning `None` (fail-closed) for custom DSTs.
 pub(in super::super) fn classify_native_rc_pointee(
@@ -745,11 +894,17 @@ pub(in super::super) fn classify_native_rc_pointee(
         } else {
             None
         };
+        let gc_field_keys = if field_keys.is_some() {
+            extract_intrusive_struct_gc_field_keys(table, interns, pointee_ty)
+        } else {
+            Vec::new()
+        };
         return Some(NativeRcPointee::Sized {
             ty: pointee_ty,
             indirect,
             zst,
             field_keys,
+            gc_field_keys,
         });
     }
     match value::kind(table, table.peeled(pointee_ty))? {
@@ -1130,13 +1285,18 @@ fn cell_release_stmts(cell: &Expr) -> Vec<Stmt> {
     ]
 }
 
-/// `if ((c.$wc -= 1) > 0) { c.f0 = undefined; c.f1 = undefined; ... }`
+/// `if ((c.$wc -= 1) > 0) { c.gc0 = undefined; c.gc1 = undefined; ... }` (or simply `c.$wc -= 1;`
+/// when all payload fields are non-GC primitives).
 ///
 /// When `$wc` hits `0`, no `Weak` handles survive and `c` is GC'd immediately without clearing
-/// fields. When `$wc > 0`, clearing payload fields to `undefined` prevents GC leaks while
-/// preserving the monomorphic V8 Hidden Class (`$rc, $wc, f0, f1, ...`).
-fn intrusive_cell_release_stmts(cell: &Expr, field_keys: &[String]) -> Vec<Stmt> {
-    let clear_stmts: Vec<Stmt> = field_keys
+/// fields. When `$wc > 0`, clearing only GC-holding payload fields to `undefined` prevents GC
+/// leaks while skipping primitive fields (saving code size, GC writes, and avoiding V8
+/// double-field hidden-class deprecation).
+fn intrusive_cell_release_stmts(cell: &Expr, gc_field_keys: &[String]) -> Vec<Stmt> {
+    if gc_field_keys.is_empty() {
+        return vec![jsast::expr_stmt(native_rc_cell_dec_weak(cell.clone()))];
+    }
+    let clear_stmts: Vec<Stmt> = gc_field_keys
         .iter()
         .map(|k| jsast::assign_prop_stmt(cell.clone(), k.clone(), jsast::undefined()))
         .collect();
@@ -1150,40 +1310,73 @@ fn intrusive_cell_release_stmts(cell: &Expr, field_keys: &[String]) -> Vec<Stmt>
     )]
 }
 
-fn release_stmts_for(cell: &Expr, intrusive_keys: Option<&[String]>) -> Vec<Stmt> {
-    match intrusive_keys {
-        Some(keys) => intrusive_cell_release_stmts(cell, keys),
+fn release_stmts_for(
+    cell: &Expr,
+    intrusive_gc_keys: Option<&[String]>,
+    count_observed: bool,
+) -> Vec<Stmt> {
+    if !count_observed {
+        return Vec::new();
+    }
+    match intrusive_gc_keys {
+        Some(gc_keys) => intrusive_cell_release_stmts(cell, gc_keys),
         None => cell_release_stmts(cell),
     }
 }
 
 fn wrap_drop_with_release(
     cell: &Expr,
-    intrusive_keys: Option<&[String]>,
+    intrusive_gc_keys: Option<&[String]>,
+    count_observed: bool,
     drop_stmts: Vec<Stmt>,
     track_panic_unwind: bool,
     alloc_temp: &mut impl FnMut() -> String,
 ) -> Vec<Stmt> {
+    let release = release_stmts_for(cell, intrusive_gc_keys, count_observed);
     if drop_stmts.is_empty() {
-        return release_stmts_for(cell, intrusive_keys);
+        return release;
+    }
+    if release.is_empty() {
+        return drop_stmts;
     }
     let mut body = Vec::new();
     if track_panic_unwind {
         let err_name = alloc_temp();
         let err_id = jsast::id(err_name.clone());
-        let mut handler = release_stmts_for(cell, intrusive_keys);
+        let mut handler = release_stmts_for(cell, intrusive_gc_keys, count_observed);
         handler.push(jsast::throw(err_id));
         body.push(Stmt::TryCatch {
             body: drop_stmts,
             binding: err_name,
             handler,
         });
-        body.extend(release_stmts_for(cell, intrusive_keys));
+        body.extend(release);
     } else {
         body.extend(drop_stmts);
-        body.extend(release_stmts_for(cell, intrusive_keys));
+        body.extend(release);
     }
     body
+}
+
+fn strip_zst_intrusive_expr(table: &TypeTable, interns: &Interns, ty: TypeId, expr: Expr) -> Expr {
+    match expr {
+        Expr::Object(_) => value::strip_zst_struct_fields(table, interns, ty, expr),
+        Expr::Cond(c, t, e) => Expr::Cond(
+            c,
+            Box::new(strip_zst_intrusive_expr(table, interns, ty, *t)),
+            Box::new(strip_zst_intrusive_expr(table, interns, ty, *e)),
+        ),
+        Expr::Seq(mut xs) => {
+            if let Some(last) = xs.last_mut() {
+                if matches!(last, Expr::Object(_) | Expr::Cond(..) | Expr::Seq(_)) {
+                    let taken = std::mem::replace(last, Expr::Undefined);
+                    *last = strip_zst_intrusive_expr(table, interns, ty, taken);
+                }
+            }
+            Expr::Seq(xs)
+        }
+        other => other,
+    }
 }
 
 fn can_prepend_intrusive_native_rc(expr: &Expr, field_keys: &[String]) -> bool {
@@ -1199,6 +1392,9 @@ fn can_prepend_intrusive_native_rc(expr: &Expr, field_keys: &[String]) -> bool {
             can_prepend_intrusive_native_rc(t, field_keys)
                 && can_prepend_intrusive_native_rc(e, field_keys)
         }
+        Expr::Seq(xs) => xs
+            .last()
+            .is_some_and(|last| can_prepend_intrusive_native_rc(last, field_keys)),
         _ => false,
     }
 }
@@ -1212,6 +1408,11 @@ fn prepend_intrusive_native_rc_to_expr(expr: &mut Expr) {
         Expr::Cond(_, t, e) => {
             prepend_intrusive_native_rc_to_expr(t);
             prepend_intrusive_native_rc_to_expr(e);
+        }
+        Expr::Seq(xs) => {
+            if let Some(last) = xs.last_mut() {
+                prepend_intrusive_native_rc_to_expr(last);
+            }
         }
         _ => unreachable!("guarded by can_prepend_intrusive_native_rc"),
     }
@@ -1248,37 +1449,45 @@ pub(in super::super) fn build_native_rc_drop_stmts(
     cell: &Expr,
     alloc_temp: &mut impl FnMut() -> String,
 ) -> Option<Vec<Stmt>> {
-    build_native_rc_drop_stmts_with_dyn_noop(
-        table, plans, pointee, false, carrier, cell, alloc_temp,
+    build_native_rc_drop_stmts_with_options(
+        table, plans, pointee, false, true, carrier, cell, alloc_temp,
     )
 }
 
-fn build_native_rc_drop_stmts_with_dyn_noop(
+#[expect(
+    clippy::too_many_arguments,
+    reason = "shared drop-stmt builder parameterized by pointee layout, dyn noop, count_observed, and bound exprs"
+)]
+fn build_native_rc_drop_stmts_with_options(
     table: &TypeTable,
     plans: &WholeProgramPlans<'_>,
     pointee: NativeRcPointee,
     dyn_noop: bool,
+    count_observed: bool,
     carrier: &Expr,
     cell: &Expr,
     alloc_temp: &mut impl FnMut() -> String,
 ) -> Option<Vec<Stmt>> {
     let track_unwind = plans.track_panic_unwind;
     let zero_branch = match pointee {
-        NativeRcPointee::Str => cell_release_stmts(cell),
+        NativeRcPointee::Str => release_stmts_for(cell, None, count_observed),
         NativeRcPointee::Sized {
             ty,
             indirect,
             field_keys,
+            gc_field_keys,
             ..
         } => {
-            let intrusive_keys = is_intrusive_native_rc_pointee_in_plans(table, plans, ty)
-                .then_some(field_keys.as_deref())
-                .flatten();
+            let is_intrusive =
+                field_keys.is_some() && is_intrusive_native_rc_pointee_in_plans(table, plans, ty);
+            let intrusive_gc_keys = is_intrusive.then_some(gc_field_keys.as_slice());
             match resolve_native_rc_drop_glue_inner(table, plans, ty) {
-                NativeRcDropGlue::Noop => release_stmts_for(cell, intrusive_keys),
+                NativeRcDropGlue::Noop => {
+                    release_stmts_for(cell, intrusive_gc_keys, count_observed)
+                }
                 NativeRcDropGlue::Unavailable => return None,
                 NativeRcDropGlue::Call(glue) => {
-                    let arg = if intrusive_keys.is_some() {
+                    let arg = if is_intrusive {
                         cell.clone()
                     } else if indirect {
                         jsast::member(cell.clone(), RC_VAL)
@@ -1288,7 +1497,8 @@ fn build_native_rc_drop_stmts_with_dyn_noop(
                     let drop_stmt = jsast::expr_stmt(jsast::call(jsast::id(glue), vec![arg]));
                     wrap_drop_with_release(
                         cell,
-                        intrusive_keys,
+                        intrusive_gc_keys,
+                        count_observed,
                         vec![drop_stmt],
                         track_unwind,
                         alloc_temp,
@@ -1302,21 +1512,27 @@ fn build_native_rc_drop_stmts_with_dyn_noop(
             elem_indirect,
             ..
         } => match resolve_native_rc_drop_glue_inner(table, plans, elem_ty) {
-            NativeRcDropGlue::Noop => cell_release_stmts(cell),
+            NativeRcDropGlue::Noop => release_stmts_for(cell, None, count_observed),
             NativeRcDropGlue::Unavailable => return None,
             NativeRcDropGlue::Call(elem_glue) => build_native_rc_slice_drop_zero_branch(
                 carrier,
                 cell,
                 SliceDropSpec {
                     elem_glue: &elem_glue,
-                    elem_zst,
-                    elem_indirect,
+                    elem_layout: if elem_zst {
+                        SliceElemLayout::Zst
+                    } else if elem_indirect {
+                        SliceElemLayout::Indirect
+                    } else {
+                        SliceElemLayout::Direct
+                    },
                     track_unwind,
+                    count_observed,
                 },
                 alloc_temp,
             ),
         },
-        NativeRcPointee::Dyn if dyn_noop => cell_release_stmts(cell),
+        NativeRcPointee::Dyn if dyn_noop => release_stmts_for(cell, None, count_observed),
         NativeRcPointee::Dyn => {
             let m_name = alloc_temp();
             let m_id = jsast::id(m_name.clone());
@@ -1338,9 +1554,21 @@ fn build_native_rc_drop_stmts_with_dyn_noop(
                     vec![jsast::expr_stmt(jsast::call(d_id, vec![receiver]))],
                 ),
             ];
-            wrap_drop_with_release(cell, None, call_drop, track_unwind, alloc_temp)
+            wrap_drop_with_release(
+                cell,
+                None,
+                count_observed,
+                call_drop,
+                track_unwind,
+                alloc_temp,
+            )
         }
     };
+    if zero_branch.is_empty() {
+        return Some(vec![jsast::expr_stmt(native_rc_cell_dec_strong(
+            cell.clone(),
+        ))]);
+    }
     Some(vec![jsast::if_(
         jsast::binary(
             BinOp::StrictEq,
@@ -1351,11 +1579,18 @@ fn build_native_rc_drop_stmts_with_dyn_noop(
     )])
 }
 
+#[derive(Clone, Copy)]
+enum SliceElemLayout {
+    Zst,
+    Direct,
+    Indirect,
+}
+
 struct SliceDropSpec<'a> {
     elem_glue: &'a str,
-    elem_zst: bool,
-    elem_indirect: bool,
+    elem_layout: SliceElemLayout,
     track_unwind: bool,
+    count_observed: bool,
 }
 
 fn build_native_rc_slice_drop_zero_branch(
@@ -1366,9 +1601,9 @@ fn build_native_rc_slice_drop_zero_branch(
 ) -> Vec<Stmt> {
     let SliceDropSpec {
         elem_glue,
-        elem_zst,
-        elem_indirect,
+        elem_layout,
         track_unwind,
+        count_observed,
     } = spec;
     let mut body = Vec::new();
     let len_name = alloc_temp();
@@ -1377,22 +1612,23 @@ fn build_native_rc_slice_drop_zero_branch(
         len_name,
         jsast::member(carrier.clone(), ptr::META),
     ));
-    let buf_id = if elem_zst {
-        None
-    } else {
-        let buf_name = alloc_temp();
-        let id = jsast::id(buf_name.clone());
-        body.push(jsast::const_(buf_name, jsast::member(cell.clone(), RC_VAL)));
-        Some(id)
+    let buf_id = match elem_layout {
+        SliceElemLayout::Zst => None,
+        SliceElemLayout::Direct | SliceElemLayout::Indirect => {
+            let buf_name = alloc_temp();
+            let id = jsast::id(buf_name.clone());
+            body.push(jsast::const_(buf_name, jsast::member(cell.clone(), RC_VAL)));
+            Some(id)
+        }
     };
     let i_name = alloc_temp();
     let i_id = jsast::id(i_name.clone());
     body.push(jsast::let_(i_name.clone(), jsast::num(0)));
     let make_drop_call = |idx: Expr| -> Stmt {
-        let arg = match &buf_id {
-            None => jsast::undefined(),
-            Some(b) if elem_indirect => jsast::index(b.clone(), idx),
-            Some(b) => ptr::slot(b.clone(), idx),
+        let arg = match (elem_layout, &buf_id) {
+            (SliceElemLayout::Zst, _) | (_, None) => jsast::undefined(),
+            (SliceElemLayout::Indirect, Some(b)) => jsast::index(b.clone(), idx),
+            (SliceElemLayout::Direct, Some(b)) => ptr::slot(b.clone(), idx),
         };
         jsast::expr_stmt(jsast::call(jsast::id(elem_glue), vec![arg]))
     };
@@ -1408,7 +1644,7 @@ fn build_native_rc_slice_drop_zero_branch(
                 )),
             ],
         ));
-        body.extend(cell_release_stmts(cell));
+        body.extend(release_stmts_for(cell, None, count_observed));
     } else {
         let err_name = alloc_temp();
         let err_id = jsast::id(err_name.clone());
@@ -1451,7 +1687,7 @@ fn build_native_rc_slice_drop_zero_branch(
                 },
             ],
         ));
-        body.extend(cell_release_stmts(cell));
+        body.extend(release_stmts_for(cell, None, count_observed));
         body.push(jsast::if_(
             pan_id,
             vec![
@@ -1903,11 +2139,7 @@ impl JsCx<'_> {
         let mut prelude = Vec::new();
         let val_expr = self.expr_of(*val_v)?;
         if let Some(keys) = self.intrusive_field_keys_for_sized(ty, &field_keys) {
-            let mut candidate = if matches!(val_expr, Expr::Object(_) | Expr::Cond(..)) {
-                value::strip_zst_struct_fields(self.table, self.interns, ty, val_expr)
-            } else {
-                val_expr
-            };
+            let mut candidate = strip_zst_intrusive_expr(self.table, self.interns, ty, val_expr);
             let cell = if can_prepend_intrusive_native_rc(&candidate, keys) {
                 prepend_intrusive_native_rc_to_expr(&mut candidate);
                 candidate
@@ -2108,6 +2340,54 @@ impl JsCx<'_> {
         };
         let r_expr = self.expr_of(*recv)?;
         let mut stmts = Vec::new();
+        let count_observed = self.plans.heap.native_rc_is_count_observed(rc_ty);
+        let large_intrusive_gc_clear = count_observed
+            && matches!(
+                &pointee,
+                NativeRcPointee::Sized {
+                    ty,
+                    field_keys: Some(_),
+                    gc_field_keys,
+                    ..
+                } if gc_field_keys.len() > INTRUSIVE_INLINE_GC_CLEAR_LIMIT
+                    && is_intrusive_native_rc_pointee_in_plans(self.table, self.plans, *ty)
+            );
+        let in_rc_drop_impl = self
+            .summary
+            .key
+            .item
+            .and_then(|id| self.plans.items.get(&id))
+            .is_some_and(|e| {
+                matches!(
+                    e.standard,
+                    Some(StandardOperation::RcDrop | StandardOperation::NativeRcDrop)
+                )
+            });
+        if large_intrusive_gc_clear && !in_rc_drop_impl {
+            if let Some((rc_glue, pass_by_value)) = self.resolve_canonical_rc_drop_glue(rc_ty) {
+                let r_ref = self.bind_ident_or_temp(r_expr, &mut stmts);
+                let c_id = self
+                    .bind_ident_or_temp(self.unwrap_native_rc_ref_bound(rc_ty, &r_ref), &mut stmts);
+                let call_arg = if pass_by_value && !self.table.is_indirect(rc_ty) {
+                    c_id.clone()
+                } else {
+                    r_ref
+                };
+                stmts.push(jsast::if_else(
+                    jsast::binary(
+                        BinOp::StrictEq,
+                        jsast::member(c_id.clone(), RC_STRONG),
+                        jsast::num(1),
+                    ),
+                    vec![jsast::expr_stmt(jsast::call(
+                        jsast::id(rc_glue),
+                        vec![call_arg],
+                    ))],
+                    vec![jsast::expr_stmt(native_rc_cell_dec_strong(c_id))],
+                ));
+                return Ok(Some(Lowered::Done(stmts)));
+            }
+        }
         let carrier = self.unwrap_native_rc_ref(rc_ty, r_expr, &mut stmts);
         let r_id = self.bind_ident_or_temp(carrier, &mut stmts);
         let c_id = if pointee.is_fat() {
@@ -2121,11 +2401,12 @@ impl JsCx<'_> {
         let plans = self.plans;
         let dyn_noop = matches!(pointee, NativeRcPointee::Dyn)
             && dyn_pointee_is_noop_drop(table, plans.heap, rc_ty);
-        let Some(drop_stmts) = build_native_rc_drop_stmts_with_dyn_noop(
+        let Some(drop_stmts) = build_native_rc_drop_stmts_with_options(
             table,
             plans,
             pointee,
             dyn_noop,
+            count_observed,
             &r_id,
             &c_id,
             &mut || self.alloc_temp(),
@@ -2309,6 +2590,7 @@ impl JsCx<'_> {
             ty,
             zst,
             field_keys,
+            gc_field_keys,
             ..
         }) = self.classify_rc_ty(rc_ty)
         else {
@@ -2321,6 +2603,7 @@ impl JsCx<'_> {
         let out_id = jsast::id(out_name.clone());
 
         let intrusive_keys = self.intrusive_field_keys_for_sized(ty, &field_keys);
+        let intrusive_gc_keys = intrusive_keys.is_some().then_some(gc_field_keys.as_slice());
         let mut ok_stmts = Vec::new();
         let val_expr = if let Some(keys) = intrusive_keys {
             let unwrapped = jsast::object(
@@ -2356,7 +2639,7 @@ impl JsCx<'_> {
             jsast::AssignTarget::member(c_id.clone(), RC_STRONG),
             jsast::num(0),
         ));
-        ok_stmts.extend(release_stmts_for(&c_id, intrusive_keys));
+        ok_stmts.extend(release_stmts_for(&c_id, intrusive_gc_keys, true));
         ok_stmts.push(jsast::assign_stmt(
             jsast::AssignTarget::ident(out_name.clone()),
             ok_wrapped,
@@ -2998,11 +3281,12 @@ impl JsCx<'_> {
         let plans = self.plans;
         let dyn_noop = matches!(pointee, NativeRcPointee::Dyn)
             && dyn_pointee_is_noop_drop(table, plans.heap, pointee_ty);
-        let Some(drop_stmts) = build_native_rc_drop_stmts_with_dyn_noop(
+        let Some(drop_stmts) = build_native_rc_drop_stmts_with_options(
             table,
             plans,
             pointee,
             dyn_noop,
+            true,
             &r_id,
             &c_id,
             &mut || self.alloc_temp(),
@@ -3972,16 +4256,63 @@ impl JsCx<'_> {
         };
         let table = self.table;
         let plans = self.plans;
-        let Some(drop_stmts) = build_native_rc_drop_stmts_with_dyn_noop(
-            table,
-            plans,
-            pointee,
-            dyn_noop,
-            &carrier,
-            &c_id,
-            &mut || self.alloc_temp(),
-        ) else {
-            return Ok(None);
+        let count_observed = plans.heap.native_rc_is_count_observed(target_ty);
+        let large_intrusive_gc_clear = count_observed
+            && matches!(
+                &pointee,
+                NativeRcPointee::Sized {
+                    ty,
+                    field_keys: Some(_),
+                    gc_field_keys,
+                    ..
+                } if gc_field_keys.len() > INTRUSIVE_INLINE_GC_CLEAR_LIMIT
+                    && is_intrusive_native_rc_pointee_in_plans(table, plans, *ty)
+            );
+        let drop_stmts = if large_intrusive_gc_clear {
+            if let Some((rc_glue, pass_by_value)) = self.resolve_canonical_rc_drop_glue(target_ty) {
+                let arg = if !self.table.is_indirect(target_ty) && !pass_by_value {
+                    ptr::slot(jsast::array(vec![val_id.clone()]), jsast::num(0))
+                } else {
+                    val_id.clone()
+                };
+                vec![jsast::if_else(
+                    jsast::binary(
+                        BinOp::StrictEq,
+                        jsast::member(c_id.clone(), RC_STRONG),
+                        jsast::num(1),
+                    ),
+                    vec![jsast::expr_stmt(jsast::call(jsast::id(rc_glue), vec![arg]))],
+                    vec![jsast::expr_stmt(native_rc_cell_dec_strong(c_id))],
+                )]
+            } else {
+                let Some(stmts) = build_native_rc_drop_stmts_with_options(
+                    table,
+                    plans,
+                    pointee,
+                    dyn_noop,
+                    count_observed,
+                    &carrier,
+                    &c_id,
+                    &mut || self.alloc_temp(),
+                ) else {
+                    return Ok(None);
+                };
+                stmts
+            }
+        } else {
+            let Some(stmts) = build_native_rc_drop_stmts_with_options(
+                table,
+                plans,
+                pointee,
+                dyn_noop,
+                count_observed,
+                &carrier,
+                &c_id,
+                &mut || self.alloc_temp(),
+            ) else {
+                return Ok(None);
+            };
+            stmts
         };
         inner_stmts.extend(drop_stmts);
         if nullable {
@@ -3993,6 +4324,46 @@ impl JsCx<'_> {
             stmts.extend(inner_stmts);
         }
         Ok(Some(Lowered::Done(stmts)))
+    }
+
+    /// Resolves the canonical `DropGlue(Rc<T>)` callee name and calling convention
+    /// (`pass_by_value`) for compact cold-path delegation on large intrusive `NativeRc` structs.
+    ///
+    /// Fails closed (`None`) when `DropGlue(Rc<T>)` is absent from `plans.drop_glue`, equals the
+    /// function currently being lowered (preventing self-recursion), or records an incompatible ABI
+    /// in `plans.items`. Tolerates cross-CGU `TypeId`s (`*mut Rc<T>` or `()` absent from the
+    /// caller CGU's `self.table`) and undecoded ThinLTO summary entries (`arguments` empty), since
+    /// `BodySemantic::DropGlue` is excluded from `abi_flat` and always has canonical ABI
+    /// `fn(*mut Rc<T>)`.
+    fn resolve_canonical_rc_drop_glue(&self, rc_ty: TypeId) -> Option<(String, bool)> {
+        let glue = self.plans.drop_glue.get(&rc_ty)?;
+        if glue.as_str() == self.summary.key.link_name.as_str() {
+            return None;
+        }
+        if let Some(entry) = self.plans.items.values().find(|e| e.name == *glue) {
+            if entry.caller_location || entry.params.is_some_and(|p| p != 1) {
+                return None;
+            }
+            if let Some(res) = entry.result {
+                if self.table.get(res).is_some() && !self.table.is_zst(res) {
+                    return None;
+                }
+            }
+            return match entry.arguments.as_slice() {
+                [arg0] if *arg0 == rc_ty => Some((glue.clone(), true)),
+                [arg0] => {
+                    if self.table.get(*arg0).is_some()
+                        && value::pointee_of(self.table, *arg0) != Some(rc_ty)
+                    {
+                        return None;
+                    }
+                    Some((glue.clone(), false))
+                }
+                [] => Some((glue.clone(), false)),
+                _ => None,
+            };
+        }
+        Some((glue.clone(), false))
     }
 
     fn place_ty_of(&self, root: &Root, path: &[Proj]) -> Option<TypeId> {
@@ -4126,12 +4497,14 @@ mod tests {
             indirect: true,
             zst: false,
             field_keys: None,
+            gc_field_keys: Vec::new(),
         };
         let dir_pt = NativeRcPointee::Sized {
             ty: TypeId(2),
             indirect: false,
             zst: false,
             field_keys: None,
+            gc_field_keys: Vec::new(),
         };
         let slice_pt = NativeRcPointee::Slice {
             elem_ty: TypeId(2),
@@ -6173,8 +6546,10 @@ mod tests {
         let opt_rc_ty = TypeId(15);
         let res_unwrap_ty = TypeId(16);
         let ptr_vnode_ty = TypeId(17);
+        let dom_ty = TypeId(18);
 
         let s_vnode = interns.intern_str("VNode");
+        let s_dom_ty = interns.intern_str("Dom");
         let s_kind = interns.intern_str("kind");
         let s_dom = interns.intern_str("dom");
         let s_global = interns.intern_str("Global");
@@ -6225,6 +6600,29 @@ mod tests {
             },
         });
         interns.types.insert(TypeDescriptor {
+            id: dom_ty,
+            name: Some(s_dom_ty),
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 7,
+                    local_hash: 9,
+                },
+                args: Vec::new(),
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: s_dom_ty,
+                    fields: IndexVec::new(),
+                    meta: StructMeta {
+                        boundary_kind: mires_object::jir::types::StructBoundaryKind::Opaque,
+                        ..StructMeta::default()
+                    },
+                },
+            },
+            layout: LayoutFacts::sized(4, nz4),
+            js: JsFacts::plain(dom_ty),
+        });
+        interns.types.insert(TypeDescriptor {
             id: vnode_ty,
             name: Some(s_vnode),
             kind: TypeKind::Adt {
@@ -6245,7 +6643,7 @@ mod tests {
                         },
                         FieldDescriptor {
                             key: FieldKey::Name(s_dom),
-                            ty: u32_ty,
+                            ty: dom_ty,
                             offset: 4,
                         },
                     ]),
@@ -6664,7 +7062,7 @@ mod tests {
             let mut b = FuncBuilder::new(
                 mk_item(100),
                 Signature {
-                    arguments: vec![u32_ty, u32_ty],
+                    arguments: vec![u32_ty, dom_ty],
                     result: rc_ty,
                     abi: AbiSignature {
                         parameters: 2,
@@ -6674,7 +7072,7 @@ mod tests {
             );
             let e = FuncBuilder::ENTRY;
             let k = b.param(u32_ty, O);
-            let d = b.param(u32_ty, O);
+            let d = b.param(dom_ty, O);
             let agg = b.op(
                 e,
                 OpKind::Aggregate {
@@ -6801,7 +7199,7 @@ mod tests {
             let mut b = FuncBuilder::new(
                 mk_item(104),
                 Signature {
-                    arguments: vec![weak_ty, u32_ty, u32_ty],
+                    arguments: vec![weak_ty, u32_ty, dom_ty],
                     result: rc_ty,
                     abi: AbiSignature {
                         parameters: 3,
@@ -6812,7 +7210,7 @@ mod tests {
             let e = FuncBuilder::ENTRY;
             let w = b.param(weak_ty, O);
             let k = b.param(u32_ty, O);
-            let d = b.param(u32_ty, O);
+            let d = b.param(dom_ty, O);
             let agg = b.op(
                 e,
                 OpKind::Aggregate {
@@ -7295,6 +7693,12 @@ mod tests {
             );
         }
 
+        // Assert primitive `kind: u32` is NOT cleared on intrusive drop, while GC-holding `dom` IS!
+        assert!(
+            !js_drop.contains(".kind = undefined") && js_drop.contains(".dom = undefined"),
+            "intrusive drop must skip primitive `kind` clear and clear GC-holding `dom`:\n{js_drop}"
+        );
+
         // Execute the complete intrusive lifecycle in Node.js!
         let script = format!(
             "'use strict';\n\
@@ -7363,8 +7767,8 @@ mod tests {
              assert.deepStrictEqual(dropEvents[0], {{ rc: 0, wc: 2, kind: 111, dom: 222, upg: null }});\n\
              assert.strictEqual(rDrop.$rc, 0);\n\
              assert.strictEqual(rDrop.$wc, 1);\n\
-             assert.strictEqual(rDrop.kind, undefined, 'live Weak must not retain cleared payload fields');\n\
-             assert.strictEqual(rDrop.dom, undefined);\n\
+             assert.strictEqual(rDrop.kind, 111, 'primitive u32 field must be skipped on clear');\n\
+             assert.strictEqual(rDrop.dom, undefined, 'live Weak must not retain GC-holding dom field');\n\
              assert.deepStrictEqual(Object.keys(rDrop), ['$rc', '$wc', 'kind', 'dom']);\n\
              assert.strictEqual(wk_upgrade(slot(wDrop)), null);\n\
              assert.strictEqual(wk_as_ptr(slot(wDrop)), pBefore, 'Weak::as_ptr keeps exact identity after Rc::drop');\n\
@@ -7373,7 +7777,7 @@ mod tests {
              wk_drop(slot(wDrop));\n\
              assert.strictEqual(wDrop.$wc, 0);\n\
              assert.strictEqual('$v' in wDrop, false, 'Weak::drop must never add $v onto intrusive cell');\n\
-             // 4. Rc::drop with panic unwind still decrements $wc and clears fields\n\
+             // 4. Rc::drop with panic unwind still decrements $wc and clears GC fields\n\
              const rPan = rc_new_fused(5, 6);\n\
              const wPan = rc_downgrade(slot(rPan));\n\
              shouldThrowInDrop = true;\n\
@@ -7381,10 +7785,10 @@ mod tests {
              shouldThrowInDrop = false;\n\
              assert.strictEqual(rPan.$rc, 0);\n\
              assert.strictEqual(rPan.$wc, 1);\n\
-             assert.strictEqual(rPan.kind, undefined);\n\
+             assert.strictEqual(rPan.kind, 5);\n\
              assert.strictEqual(rPan.dom, undefined);\n\
              assert.strictEqual(wk_upgrade(slot(wPan)), null);\n\
-             // 5. Rc::try_unwrap: Ok has NO $rc/$wc keys; Err keeps rc intact; live Weak cleared\n\
+             // 5. Rc::try_unwrap: Ok has NO $rc/$wc keys; Err keeps rc intact; live Weak clears GC fields\n\
              const rUnwrap = rc_new_fused(90, 91);\n\
              const wUnwrap = rc_downgrade(slot(rUnwrap));\n\
              rUnwrap.$rc = 2;\n\
@@ -7402,7 +7806,7 @@ mod tests {
              assert.strictEqual(okRes[0].dom, 91);\n\
              assert.strictEqual(rUnwrap.$rc, 0);\n\
              assert.strictEqual(rUnwrap.$wc, 1);\n\
-             assert.strictEqual(rUnwrap.kind, undefined);\n\
+             assert.strictEqual(rUnwrap.kind, 90);\n\
              assert.strictEqual(rUnwrap.dom, undefined);\n\
              assert.strictEqual(wk_upgrade(slot(wUnwrap)), null);\n\
              // 6. Rc::from_raw succeeds on intrusive cell and aborts on non-cell object\n\
@@ -7416,6 +7820,1810 @@ mod tests {
             "Intrusive NativeRc Node lifecycle test failed:\nstdout: {}\nstderr: {}",
             String::from_utf8_lossy(&out.stdout),
             String::from_utf8_lossy(&out.stderr),
+        );
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Wave 8 Batch 2 Node.js verification of GC-only field clearing, compact inline drop delegation, non-weak fast path, and fail-closed guards"
+    )]
+    fn node_exec_intrusive_native_rc_gc_clear_compact_drop_and_non_weak_fast_path() {
+        use crate::analysis::byte_views::ByteViewPlan;
+        use crate::analysis::heap::native_rc::NativeRcPlan;
+        use crate::analysis::heap::HeapPlan;
+        use crate::lower::js::host::{DropGlueIndex, ItemEntry, ItemIndex};
+        use crate::lower::js::unsize::VtableIndex;
+        use crate::lower::{LowerInput, WholeProgramPlans};
+        use mires_jir_ssa::repr::{FuncBuilder, OpKind, RCallee};
+        use mires_object::jir::origin::{CallerLocation, OriginId};
+        use mires_object::jir::semantic::{
+            Body, BodySemantic, CallSemantic, DirectItemRef, DropGlue, DropGlueLoop, FnBody,
+            StandardOperation,
+        };
+        use mires_object::jir::types::{
+            AdtKind, DropKind, EnumBoundaryKind, EnumMeta, EnumTagLayout, FieldDescriptor,
+            FieldIdx, FieldKey, FloatWidth, HeapAllocator, IntFacts, IntWidth, JsFacts, JsShape,
+            LayoutFacts, NominalAbi, PinnedBoundary, PointerForm, StructCandidate, StructMeta,
+            TypeDescriptor, TypeKind, VariantDescriptor, VariantIdx, WireEnumRepr,
+        };
+        use std::num::NonZeroU64;
+
+        let mut interns = Interns::new();
+        let nz1 = NonZeroU64::new(1).unwrap();
+        let nz4 = NonZeroU64::new(4).unwrap();
+        let nz8 = NonZeroU64::new(8).unwrap();
+        const O: OriginId = OriginId(0);
+
+        let unit_ty = TypeId(1);
+        let bool_ty = TypeId(2);
+        let u32_ty = TypeId(3);
+        let f64_ty = TypeId(4);
+        let char_ty = TypeId(5);
+        let fieldless_ty = TypeId(6);
+        let opt_u32_ty = TypeId(7);
+        let gc_obj_ty = TypeId(8);
+        let ind_cell_bool_ty = TypeId(9);
+        let opt_gc_ty = TypeId(10);
+        let opaque_js_ty = TypeId(11);
+        let ref_str_ty = TypeId(12);
+        let str_ty = TypeId(13);
+        let errbox_ty = TypeId(14);
+        let big_struct_ty = TypeId(20);
+        let small_struct_ty = TypeId(21);
+        let prim_only_ty = TypeId(22);
+        let global_ty = TypeId(30);
+        let inner_big_ty = TypeId(31);
+        let ptr_inner_big_ty = TypeId(32);
+        let rc_big_ty = TypeId(33);
+        let mut_rc_big_ty = TypeId(34);
+        let opt_rc_big_ty = TypeId(35);
+        let inner_small_ty = TypeId(36);
+        let ptr_inner_small_ty = TypeId(37);
+        let rc_small_ty = TypeId(38);
+        let inner_prim_ty = TypeId(39);
+        let ptr_inner_prim_ty = TypeId(40);
+        let rc_prim_ty = TypeId(41);
+
+        let s_global = interns.intern_str("Global");
+        let s_inner = interns.intern_str("RcInner");
+        let s_rc = interns.intern_str("Rc");
+        let s_strong = interns.intern_str("strong");
+        let s_weak_f = interns.intern_str("weak");
+        let s_val = interns.intern_str("value");
+        let s_ptr = interns.intern_str("ptr");
+        let s_alloc = interns.intern_str("alloc");
+        let s_opt = interns.intern_str("Option");
+        let s_none = interns.intern_str("None");
+        let s_some = interns.intern_str("Some");
+        let s_res = interns.intern_str("Result");
+        let s_ok = interns.intern_str("Ok");
+        let s_err = interns.intern_str("Err");
+        let s_fl = interns.intern_str("FlagEnum");
+        let s_a = interns.intern_str("A");
+        let s_b = interns.intern_str("B");
+        let s_gc = interns.intern_str("GcObj");
+        let s_cell = interns.intern_str("IndirectCellBool");
+        let s_opaque = interns.intern_str("JsVal");
+        let s_big = interns.intern_str("BigIntrusive");
+        let s_small = interns.intern_str("SmallIntrusive");
+        let s_prim = interns.intern_str("PrimOnly");
+        let s_hook = interns.intern_str("rc_hook");
+        let s_dg_rc_big = interns.intern_str("drop_rc_big");
+        let s_dg_opt_rc_big = interns.intern_str("drop_opt_rc_big");
+        let s_dg_rc_small = interns.intern_str("drop_rc_small");
+        let s_dg_rc_prim = interns.intern_str("drop_rc_prim");
+
+        // Field names
+        let f_u32 = interns.intern_str("p_u32");
+        let f_f64 = interns.intern_str("p_f64");
+        let f_bool = interns.intern_str("p_bool");
+        let f_char = interns.intern_str("p_char");
+        let f_fl = interns.intern_str("p_fl");
+        let f_opt_u32 = interns.intern_str("p_opt_u32");
+        let f_gc0 = interns.intern_str("gc_obj");
+        let f_gc1 = interns.intern_str("gc_cell");
+        let f_gc2 = interns.intern_str("gc_opt");
+        let f_gc3 = interns.intern_str("gc_opaque");
+        let f_gc4 = interns.intern_str("gc_str");
+        let f_gc5 = interns.intern_str("gc_errbox");
+
+        interns.types.insert(TypeDescriptor {
+            id: unit_ty,
+            name: None,
+            kind: TypeKind::Tuple(Vec::new()),
+            layout: LayoutFacts::zst(),
+            js: JsFacts::plain(unit_ty),
+        });
+        interns.types.insert(TypeDescriptor {
+            id: bool_ty,
+            name: None,
+            kind: TypeKind::Bool,
+            layout: LayoutFacts::sized(1, nz1),
+            js: JsFacts::plain(bool_ty),
+        });
+        interns.types.insert(TypeDescriptor {
+            id: u32_ty,
+            name: None,
+            kind: TypeKind::Integer {
+                signed: false,
+                width: IntWidth::W32,
+            },
+            layout: LayoutFacts::sized(4, nz4),
+            js: JsFacts {
+                shape: JsShape::Int(IntFacts {
+                    signed: false,
+                    width: IntWidth::W32,
+                }),
+                ..JsFacts::plain(u32_ty)
+            },
+        });
+        interns.types.insert(TypeDescriptor {
+            id: f64_ty,
+            name: None,
+            kind: TypeKind::Float(FloatWidth::F64),
+            layout: LayoutFacts::sized(8, nz8),
+            js: JsFacts::plain(f64_ty),
+        });
+        interns.types.insert(TypeDescriptor {
+            id: char_ty,
+            name: None,
+            kind: TypeKind::Char,
+            layout: LayoutFacts::sized(4, nz4),
+            js: JsFacts::plain(char_ty),
+        });
+        interns.types.insert(TypeDescriptor {
+            id: fieldless_ty,
+            name: Some(s_fl),
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 7,
+                    local_hash: 1,
+                },
+                args: Vec::new(),
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Enum {
+                    variants: IndexVec::from(vec![
+                        VariantDescriptor {
+                            name: s_a,
+                            logical_discr: 0,
+                            fields: IndexVec::new(),
+                        },
+                        VariantDescriptor {
+                            name: s_b,
+                            logical_discr: 1,
+                            fields: IndexVec::new(),
+                        },
+                    ]),
+                    tag_layout: EnumTagLayout::None,
+                    result_ok_variant: None,
+                    tag_key: None,
+                    meta: EnumMeta::default(),
+                },
+            },
+            layout: LayoutFacts::sized(1, nz1),
+            js: JsFacts {
+                shape: JsShape::Enum(WireEnumRepr::Tag { fieldless: true }),
+                ..JsFacts::plain(fieldless_ty)
+            },
+        });
+        interns.types.insert(TypeDescriptor {
+            id: opt_u32_ty,
+            name: Some(s_opt),
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 40,
+                },
+                args: vec![u32_ty],
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Enum {
+                    variants: IndexVec::from(vec![
+                        VariantDescriptor {
+                            name: s_none,
+                            logical_discr: 0,
+                            fields: IndexVec::new(),
+                        },
+                        VariantDescriptor {
+                            name: s_some,
+                            logical_discr: 1,
+                            fields: IndexVec::from(vec![FieldDescriptor {
+                                key: FieldKey::Index(0),
+                                ty: u32_ty,
+                                offset: 0,
+                            }]),
+                        },
+                    ]),
+                    tag_layout: EnumTagLayout::None,
+                    result_ok_variant: None,
+                    tag_key: None,
+                    meta: EnumMeta {
+                        boundary_kind: EnumBoundaryKind::Option,
+                        ..EnumMeta::default()
+                    },
+                },
+            },
+            layout: LayoutFacts::sized(8, nz4),
+            js: JsFacts {
+                shape: JsShape::Enum(WireEnumRepr::Tag { fieldless: false }),
+                ..JsFacts::plain(opt_u32_ty)
+            },
+        });
+        interns.types.insert(TypeDescriptor {
+            id: gc_obj_ty,
+            name: Some(s_gc),
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 7,
+                    local_hash: 2,
+                },
+                args: Vec::new(),
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: s_gc,
+                    fields: IndexVec::from(vec![FieldDescriptor {
+                        key: FieldKey::Name(s_val),
+                        ty: u32_ty,
+                        offset: 0,
+                    }]),
+                    meta: StructMeta::default(),
+                },
+            },
+            layout: LayoutFacts::sized(4, nz4),
+            js: JsFacts {
+                is_indirect: true,
+                ..JsFacts::plain(gc_obj_ty)
+            },
+        });
+        // Non-unboxed indirect `Cell<bool>` (`is_indirect: true`): MUST be treated as GC-holding!
+        interns.types.insert(TypeDescriptor {
+            id: ind_cell_bool_ty,
+            name: Some(s_cell),
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 7,
+                    local_hash: 3,
+                },
+                args: vec![bool_ty],
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: s_cell,
+                    fields: IndexVec::from(vec![FieldDescriptor {
+                        key: FieldKey::Name(s_val),
+                        ty: bool_ty,
+                        offset: 0,
+                    }]),
+                    meta: StructMeta::default(),
+                },
+            },
+            layout: LayoutFacts::sized(1, nz1),
+            js: JsFacts {
+                is_indirect: true,
+                ..JsFacts::plain(ind_cell_bool_ty)
+            },
+        });
+        interns.types.insert(TypeDescriptor {
+            id: opt_gc_ty,
+            name: Some(s_opt),
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 40,
+                },
+                args: vec![gc_obj_ty],
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Enum {
+                    variants: IndexVec::from(vec![
+                        VariantDescriptor {
+                            name: s_none,
+                            logical_discr: 0,
+                            fields: IndexVec::new(),
+                        },
+                        VariantDescriptor {
+                            name: s_some,
+                            logical_discr: 1,
+                            fields: IndexVec::from(vec![FieldDescriptor {
+                                key: FieldKey::Index(0),
+                                ty: gc_obj_ty,
+                                offset: 0,
+                            }]),
+                        },
+                    ]),
+                    tag_layout: EnumTagLayout::None,
+                    result_ok_variant: None,
+                    tag_key: None,
+                    meta: EnumMeta {
+                        boundary_kind: EnumBoundaryKind::Option,
+                        ..EnumMeta::default()
+                    },
+                },
+            },
+            layout: LayoutFacts::sized(4, nz4),
+            js: JsFacts {
+                shape: JsShape::Enum(WireEnumRepr::Tag { fieldless: false }),
+                ..JsFacts::plain(opt_gc_ty)
+            },
+        });
+        interns.types.insert(TypeDescriptor {
+            id: opaque_js_ty,
+            name: Some(s_opaque),
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 7,
+                    local_hash: 4,
+                },
+                args: Vec::new(),
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: s_opaque,
+                    fields: IndexVec::new(),
+                    meta: StructMeta {
+                        boundary_kind: mires_object::jir::types::StructBoundaryKind::Opaque,
+                        ..StructMeta::default()
+                    },
+                },
+            },
+            layout: LayoutFacts::sized(4, nz4),
+            js: JsFacts::plain(opaque_js_ty),
+        });
+        interns.types.insert(TypeDescriptor {
+            id: str_ty,
+            name: None,
+            kind: TypeKind::Str,
+            layout: LayoutFacts::unsized_layout(0, nz1),
+            js: JsFacts::plain(str_ty),
+        });
+        interns.types.insert(TypeDescriptor {
+            id: ref_str_ty,
+            name: None,
+            kind: TypeKind::Reference {
+                mutable: false,
+                pointee: str_ty,
+            },
+            layout: LayoutFacts::sized(8, nz4),
+            js: JsFacts {
+                shape: JsShape::Pointer(PointerForm::FatSlice),
+                ..JsFacts::plain(ref_str_ty)
+            },
+        });
+        interns.types.insert(TypeDescriptor {
+            id: errbox_ty,
+            name: Some(s_res),
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 41,
+                },
+                args: vec![u32_ty, gc_obj_ty],
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Enum {
+                    variants: IndexVec::from(vec![
+                        VariantDescriptor {
+                            name: s_ok,
+                            logical_discr: 0,
+                            fields: IndexVec::from(vec![FieldDescriptor {
+                                key: FieldKey::Index(0),
+                                ty: u32_ty,
+                                offset: 0,
+                            }]),
+                        },
+                        VariantDescriptor {
+                            name: s_err,
+                            logical_discr: 1,
+                            fields: IndexVec::from(vec![FieldDescriptor {
+                                key: FieldKey::Index(0),
+                                ty: gc_obj_ty,
+                                offset: 0,
+                            }]),
+                        },
+                    ]),
+                    tag_layout: EnumTagLayout::None,
+                    result_ok_variant: Some(VariantIdx(0)),
+                    tag_key: None,
+                    meta: EnumMeta {
+                        boundary_kind: EnumBoundaryKind::Result,
+                        ..EnumMeta::default()
+                    },
+                },
+            },
+            layout: LayoutFacts::sized(8, nz4),
+            js: JsFacts {
+                shape: JsShape::Enum(WireEnumRepr::Tag { fieldless: false }),
+                ..JsFacts::plain(errbox_ty)
+            },
+        });
+
+        // BigIntrusive: 6 primitive fields (skipped) + 6 GC-holding fields (> 4 -> compact drop!)
+        interns.types.insert(TypeDescriptor {
+            id: big_struct_ty,
+            name: Some(s_big),
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 7,
+                    local_hash: 20,
+                },
+                args: Vec::new(),
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: s_big,
+                    fields: IndexVec::from(vec![
+                        FieldDescriptor {
+                            key: FieldKey::Name(f_u32),
+                            ty: u32_ty,
+                            offset: 0,
+                        },
+                        FieldDescriptor {
+                            key: FieldKey::Name(f_f64),
+                            ty: f64_ty,
+                            offset: 8,
+                        },
+                        FieldDescriptor {
+                            key: FieldKey::Name(f_bool),
+                            ty: bool_ty,
+                            offset: 16,
+                        },
+                        FieldDescriptor {
+                            key: FieldKey::Name(f_char),
+                            ty: char_ty,
+                            offset: 20,
+                        },
+                        FieldDescriptor {
+                            key: FieldKey::Name(f_fl),
+                            ty: fieldless_ty,
+                            offset: 24,
+                        },
+                        FieldDescriptor {
+                            key: FieldKey::Name(f_opt_u32),
+                            ty: opt_u32_ty,
+                            offset: 28,
+                        },
+                        FieldDescriptor {
+                            key: FieldKey::Name(f_gc0),
+                            ty: gc_obj_ty,
+                            offset: 36,
+                        },
+                        FieldDescriptor {
+                            key: FieldKey::Name(f_gc1),
+                            ty: ind_cell_bool_ty,
+                            offset: 40,
+                        },
+                        FieldDescriptor {
+                            key: FieldKey::Name(f_gc2),
+                            ty: opt_gc_ty,
+                            offset: 44,
+                        },
+                        FieldDescriptor {
+                            key: FieldKey::Name(f_gc3),
+                            ty: opaque_js_ty,
+                            offset: 48,
+                        },
+                        FieldDescriptor {
+                            key: FieldKey::Name(f_gc4),
+                            ty: ref_str_ty,
+                            offset: 52,
+                        },
+                        FieldDescriptor {
+                            key: FieldKey::Name(f_gc5),
+                            ty: errbox_ty,
+                            offset: 60,
+                        },
+                    ]),
+                    meta: StructMeta::default(),
+                },
+            },
+            layout: LayoutFacts::sized(68, nz8).with_drop(DropKind::Own),
+            js: JsFacts {
+                is_indirect: true,
+                needs_clone: true,
+                ..JsFacts::plain(big_struct_ty)
+            },
+        });
+        // SmallIntrusive: 2 primitive fields + 2 GC fields (<= 4 -> stays inline!)
+        interns.types.insert(TypeDescriptor {
+            id: small_struct_ty,
+            name: Some(s_small),
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 7,
+                    local_hash: 21,
+                },
+                args: Vec::new(),
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: s_small,
+                    fields: IndexVec::from(vec![
+                        FieldDescriptor {
+                            key: FieldKey::Name(f_u32),
+                            ty: u32_ty,
+                            offset: 0,
+                        },
+                        FieldDescriptor {
+                            key: FieldKey::Name(f_bool),
+                            ty: bool_ty,
+                            offset: 4,
+                        },
+                        FieldDescriptor {
+                            key: FieldKey::Name(f_gc0),
+                            ty: gc_obj_ty,
+                            offset: 8,
+                        },
+                        FieldDescriptor {
+                            key: FieldKey::Name(f_gc3),
+                            ty: opaque_js_ty,
+                            offset: 12,
+                        },
+                    ]),
+                    meta: StructMeta::default(),
+                },
+            },
+            layout: LayoutFacts::sized(16, nz4).with_drop(DropKind::Own),
+            js: JsFacts {
+                is_indirect: true,
+                needs_clone: true,
+                ..JsFacts::plain(small_struct_ty)
+            },
+        });
+        // PrimOnly: 2 primitive fields, 0 GC fields (no `if ((c.$wc -= 1) > 0)` clear block!)
+        interns.types.insert(TypeDescriptor {
+            id: prim_only_ty,
+            name: Some(s_prim),
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 7,
+                    local_hash: 22,
+                },
+                args: Vec::new(),
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: s_prim,
+                    fields: IndexVec::from(vec![
+                        FieldDescriptor {
+                            key: FieldKey::Name(f_u32),
+                            ty: u32_ty,
+                            offset: 0,
+                        },
+                        FieldDescriptor {
+                            key: FieldKey::Name(f_f64),
+                            ty: f64_ty,
+                            offset: 8,
+                        },
+                    ]),
+                    meta: StructMeta::default(),
+                },
+            },
+            layout: LayoutFacts::sized(16, nz8).with_drop(DropKind::Own),
+            js: JsFacts {
+                is_indirect: true,
+                needs_clone: true,
+                ..JsFacts::plain(prim_only_ty)
+            },
+        });
+
+        interns.types.insert(TypeDescriptor {
+            id: global_ty,
+            name: Some(s_global),
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 2,
+                    local_hash: 1,
+                },
+                args: Vec::new(),
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: s_global,
+                    fields: IndexVec::new(),
+                    meta: StructMeta::default(),
+                },
+            },
+            layout: LayoutFacts::zst(),
+            js: JsFacts::plain(global_ty),
+        });
+
+        let mut add_rc = |inner_id: TypeId, ptr_id: TypeId, rc_id: TypeId, pt_ty: TypeId| {
+            interns.types.insert(TypeDescriptor {
+                id: inner_id,
+                name: Some(s_inner),
+                kind: TypeKind::Adt {
+                    def: DefinitionId {
+                        crate_id: 2,
+                        local_hash: 2,
+                    },
+                    args: vec![pt_ty],
+                    abi: NominalAbi::C,
+                    boundary: PinnedBoundary::None,
+                    kind: AdtKind::Struct {
+                        name: s_inner,
+                        fields: IndexVec::from(vec![
+                            FieldDescriptor {
+                                key: FieldKey::Name(s_strong),
+                                ty: u32_ty,
+                                offset: 0,
+                            },
+                            FieldDescriptor {
+                                key: FieldKey::Name(s_weak_f),
+                                ty: u32_ty,
+                                offset: 4,
+                            },
+                            FieldDescriptor {
+                                key: FieldKey::Name(s_val),
+                                ty: pt_ty,
+                                offset: 8,
+                            },
+                        ]),
+                        meta: StructMeta::default(),
+                    },
+                },
+                layout: LayoutFacts::sized(16, nz4),
+                js: JsFacts {
+                    is_indirect: true,
+                    ..JsFacts::plain(inner_id)
+                },
+            });
+            interns.types.insert(TypeDescriptor {
+                id: ptr_id,
+                name: None,
+                kind: TypeKind::RawPointer {
+                    mutable: false,
+                    pointee: inner_id,
+                },
+                layout: LayoutFacts::sized(4, nz4),
+                js: JsFacts {
+                    shape: JsShape::Pointer(PointerForm::Slot),
+                    ..JsFacts::plain(ptr_id)
+                },
+            });
+            interns.types.insert(TypeDescriptor {
+                id: rc_id,
+                name: Some(s_rc),
+                kind: TypeKind::Adt {
+                    def: DefinitionId {
+                        crate_id: 2,
+                        local_hash: 3,
+                    },
+                    args: vec![pt_ty, global_ty],
+                    abi: NominalAbi::Rust,
+                    boundary: PinnedBoundary::None,
+                    kind: AdtKind::Struct {
+                        name: s_rc,
+                        fields: IndexVec::from(vec![
+                            FieldDescriptor {
+                                key: FieldKey::Name(s_ptr),
+                                ty: ptr_id,
+                                offset: 0,
+                            },
+                            FieldDescriptor {
+                                key: FieldKey::Name(s_alloc),
+                                ty: global_ty,
+                                offset: 4,
+                            },
+                        ]),
+                        meta: StructMeta {
+                            candidate: StructCandidate::Rc(HeapAllocator::Global),
+                            ..StructMeta::default()
+                        },
+                    },
+                },
+                layout: LayoutFacts::sized(4, nz4).with_drop(DropKind::Own),
+                js: JsFacts {
+                    is_indirect: false,
+                    ..JsFacts::plain(rc_id)
+                },
+            });
+        };
+        add_rc(inner_big_ty, ptr_inner_big_ty, rc_big_ty, big_struct_ty);
+        add_rc(
+            inner_small_ty,
+            ptr_inner_small_ty,
+            rc_small_ty,
+            small_struct_ty,
+        );
+        add_rc(inner_prim_ty, ptr_inner_prim_ty, rc_prim_ty, prim_only_ty);
+
+        interns.types.insert(TypeDescriptor {
+            id: mut_rc_big_ty,
+            name: None,
+            kind: TypeKind::Reference {
+                mutable: true,
+                pointee: rc_big_ty,
+            },
+            layout: LayoutFacts::sized(4, nz4),
+            js: JsFacts {
+                shape: JsShape::Pointer(PointerForm::Slot),
+                ..JsFacts::plain(mut_rc_big_ty)
+            },
+        });
+        interns.types.insert(TypeDescriptor {
+            id: opt_rc_big_ty,
+            name: Some(s_opt),
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 40,
+                },
+                args: vec![rc_big_ty],
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Enum {
+                    variants: IndexVec::from(vec![
+                        VariantDescriptor {
+                            name: s_none,
+                            logical_discr: 0,
+                            fields: IndexVec::new(),
+                        },
+                        VariantDescriptor {
+                            name: s_some,
+                            logical_discr: 1,
+                            fields: IndexVec::from(vec![FieldDescriptor {
+                                key: FieldKey::Index(0),
+                                ty: rc_big_ty,
+                                offset: 0,
+                            }]),
+                        },
+                    ]),
+                    tag_layout: EnumTagLayout::None,
+                    result_ok_variant: None,
+                    tag_key: None,
+                    meta: EnumMeta {
+                        boundary_kind: EnumBoundaryKind::Option,
+                        ..EnumMeta::default()
+                    },
+                },
+            },
+            layout: LayoutFacts::sized(4, nz4).with_drop(DropKind::Structural),
+            js: JsFacts {
+                is_indirect: false,
+                shape: JsShape::Enum(WireEnumRepr::Tag { fieldless: false }),
+                ..JsFacts::plain(opt_rc_big_ty)
+            },
+        });
+        interns.types.set_specialized_enum_repr(
+            opt_u32_ty,
+            SpecializedEnumRepr::NullNiche {
+                none_variant: VariantIdx(0),
+                some_variant: VariantIdx(1),
+            },
+        );
+        interns.types.set_specialized_enum_repr(
+            opt_gc_ty,
+            SpecializedEnumRepr::NullNiche {
+                none_variant: VariantIdx(0),
+                some_variant: VariantIdx(1),
+            },
+        );
+        interns.types.set_specialized_enum_repr(
+            errbox_ty,
+            SpecializedEnumRepr::ErrBox {
+                ok_variant: VariantIdx(0),
+                ok_field: FieldIdx(0),
+                err_variant: VariantIdx(1),
+                err_field: FieldIdx(0),
+            },
+        );
+        interns.types.set_specialized_enum_repr(
+            opt_rc_big_ty,
+            SpecializedEnumRepr::NullNiche {
+                none_variant: VariantIdx(0),
+                some_variant: VariantIdx(1),
+            },
+        );
+
+        // Verify exact GC-field classification!
+        assert_eq!(
+            extract_intrusive_struct_gc_field_keys(&interns.types, &interns, big_struct_ty),
+            vec![
+                "gc_obj",
+                "gc_cell",
+                "gc_opt",
+                "gc_opaque",
+                "gc_str",
+                "gc_errbox",
+            ],
+            "only GC-holding fields (indirect struct, indirect Cell<bool>, NullNiche<GcObj>, Opaque, &str, ErrBox) must be cleared; primitives & NullNiche<u32> must be skipped"
+        );
+        assert_eq!(
+            extract_intrusive_struct_gc_field_keys(&interns.types, &interns, small_struct_ty),
+            vec!["gc_obj", "gc_opaque"]
+        );
+        assert!(
+            extract_intrusive_struct_gc_field_keys(&interns.types, &interns, prim_only_ty)
+                .is_empty(),
+            "all-primitive struct must have 0 GC-holding fields"
+        );
+
+        let mk_item = |h: u64| ItemId {
+            definition: DefinitionId {
+                crate_id: 7,
+                local_hash: h,
+            },
+            instantiation: 0,
+        };
+
+        let heap_observed = HeapPlan::test_unregistered().with_intrusive_native_rc(
+            BTreeSet::from([rc_big_ty, rc_small_ty, rc_prim_ty]),
+            BTreeSet::from([big_struct_ty, small_struct_ty, prim_only_ty]),
+        );
+        let heap_unobserved = heap_observed
+            .clone()
+            .with_native_rc_plan(NativeRcPlan::empty());
+
+        let mut drop_glue = DropGlueIndex::new();
+        drop_glue.insert(big_struct_ty, "drop_big_payload".to_owned());
+        drop_glue.insert(small_struct_ty, "drop_small_payload".to_owned());
+        drop_glue.insert(prim_only_ty, "drop_prim_payload".to_owned());
+        drop_glue.insert(rc_big_ty, "drop_rc_big".to_owned());
+        drop_glue.insert(rc_small_ty, "drop_rc_small".to_owned());
+        drop_glue.insert(rc_prim_ty, "drop_rc_prim".to_owned());
+
+        let mut items = ItemIndex::new();
+        items.insert(
+            mk_item(500),
+            ItemEntry {
+                name: "drop_rc_big".to_owned(),
+                params: Some(1),
+                result: Some(unit_ty),
+                arguments: vec![mut_rc_big_ty],
+                caller_location: false,
+                caller_location_def: None,
+                is_core: true,
+                is_zst_closure_receiver: false,
+                standard: None,
+            },
+        );
+        let mut items_bad_abi = ItemIndex::new();
+        items_bad_abi.insert(
+            mk_item(500),
+            ItemEntry {
+                name: "drop_rc_big".to_owned(),
+                params: Some(2),
+                result: Some(unit_ty),
+                arguments: vec![mut_rc_big_ty],
+                caller_location: true,
+                caller_location_def: None,
+                is_core: true,
+                is_zst_closure_receiver: false,
+                standard: None,
+            },
+        );
+
+        let empty_vtables = VtableIndex::new();
+        let opts = crate::opts::Opts::default()
+            .with_optimizer(crate::opts::OptimizerConfig::on())
+            .with_profile(Some(Profile::ReleaseSpeed));
+
+        let plans_obs = WholeProgramPlans {
+            items: &items,
+            drop_glue: &drop_glue,
+            vtables: &empty_vtables,
+            byte_views: ByteViewPlan::ProxyFreeElideScalar,
+            heap: &heap_observed,
+            track_panic_unwind: false,
+            ..WholeProgramPlans::default()
+        };
+        let plans_unobs_unwind = WholeProgramPlans {
+            heap: &heap_unobserved,
+            track_panic_unwind: true,
+            ..plans_obs
+        };
+        let plans_bad_abi = WholeProgramPlans {
+            items: &items_bad_abi,
+            ..plans_obs
+        };
+
+        let lower_one =
+            |name: &str, func: Func, semantic: BodySemantic, plans: &WholeProgramPlans<'_>| {
+                let body = Body::Function(FnBody {
+                    item: func.item,
+                    locals: IndexVec::new(),
+                    blocks: IndexVec::new(),
+                    semantic,
+                    signature: func.sig.clone(),
+                });
+                let summary = ItemSummary::synthetic_available(JsName::from(name), None);
+                let js_name = JsName::new(name.to_owned());
+                let input = LowerInput {
+                    name: &js_name,
+                    summary: &summary,
+                    body: crate::item::BodyRef::Decoded(&body),
+                    origins: None,
+                    interns: &interns,
+                    table: &interns.types,
+                    opts: &opts,
+                    call_retargets: crate::lower::EMPTY_CALL_RETARGETS,
+                    str_repr: crate::lower::StrWireRepr::Bytes,
+                    origin_object: None,
+                    plans,
+                    ascii: None,
+                };
+                let verified = func
+                    .into_verified::<crate::jir::repr::AnyStage>(input.table)
+                    .expect("valid func");
+                let lowered = crate::lower::lower_func_probe(&input, &verified).expect("lower");
+                jsast::stmt_to_string(&lowered.decl)
+            };
+
+        // Canonical `DropGlue(Rc<BigIntrusive>)` lowered via `try_lower_native_rc_drop_glue`
+        let f_canon_rc_big = {
+            let mut b = FuncBuilder::new(
+                mk_item(500),
+                Signature {
+                    arguments: vec![mut_rc_big_ty],
+                    result: unit_ty,
+                    abi: AbiSignature {
+                        parameters: 1,
+                        ..AbiSignature::default()
+                    },
+                },
+            );
+            let e = FuncBuilder::ENTRY;
+            let p = b.param(mut_rc_big_ty, O);
+            b.effect(
+                e,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: mk_item(501),
+                        link_name: s_hook,
+                    },
+                    args: vec![p],
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Standard(StandardOperation::NativeRcDrop),
+                },
+                O,
+            );
+            b.terminate(e, RTerm::Return(None));
+            b.finish()
+        };
+
+        let mk_drop_op_fn =
+            |hash: u64, arg_ty: TypeId, dg_sym: mires_object::jir::interns::StrId| {
+                let mut b = FuncBuilder::new(
+                    mk_item(hash),
+                    Signature {
+                        arguments: vec![arg_ty],
+                        result: unit_ty,
+                        abi: AbiSignature {
+                            parameters: 1,
+                            ..AbiSignature::default()
+                        },
+                    },
+                );
+                let e = FuncBuilder::ENTRY;
+                let p = b.param(arg_ty, O);
+                let cell = b.cell(arg_ty, false, O);
+                b.effect(e, OpKind::CellAlloc(cell), O);
+                b.effect(e, OpKind::CellStore { cell, v: p }, O);
+                b.effect(
+                    e,
+                    OpKind::Drop {
+                        root: Root::Cell(cell),
+                        path: Vec::new(),
+                        glue: DropGlue::Direct(DirectItemRef {
+                            item: mk_item(hash + 100),
+                            link_name: dg_sym,
+                        }),
+                    },
+                    O,
+                );
+                b.terminate(e, RTerm::Return(None));
+                b.finish()
+            };
+
+        let js_canon_rc_big = lower_one(
+            "drop_rc_big",
+            f_canon_rc_big,
+            BodySemantic::DropGlue {
+                ty: rc_big_ty,
+                loop_bound: DropGlueLoop::General,
+            },
+            &plans_obs,
+        );
+        let js_inline_big = lower_one(
+            "inline_drop_big",
+            mk_drop_op_fn(600, rc_big_ty, s_dg_rc_big),
+            BodySemantic::Ordinary,
+            &plans_obs,
+        );
+        let js_inline_opt_big = lower_one(
+            "inline_drop_opt_big",
+            mk_drop_op_fn(601, opt_rc_big_ty, s_dg_opt_rc_big),
+            BodySemantic::Ordinary,
+            &plans_obs,
+        );
+        let js_inline_small = lower_one(
+            "inline_drop_small",
+            mk_drop_op_fn(602, rc_small_ty, s_dg_rc_small),
+            BodySemantic::Ordinary,
+            &plans_obs,
+        );
+        let js_inline_prim = lower_one(
+            "inline_drop_prim",
+            mk_drop_op_fn(603, rc_prim_ty, s_dg_rc_prim),
+            BodySemantic::Ordinary,
+            &plans_obs,
+        );
+        let js_inline_big_unobs = lower_one(
+            "inline_drop_big_unobs",
+            mk_drop_op_fn(604, rc_big_ty, s_dg_rc_big),
+            BodySemantic::Ordinary,
+            &plans_unobs_unwind,
+        );
+        // Fail-closed negative: self-recursion guard & bad ABI fall back to inline drop.
+        let js_self_guard = lower_one(
+            "drop_rc_big",
+            mk_drop_op_fn(605, rc_big_ty, s_dg_rc_big),
+            BodySemantic::Ordinary,
+            &plans_obs,
+        );
+        let js_bad_abi = lower_one(
+            "inline_drop_big_bad_abi",
+            mk_drop_op_fn(606, rc_big_ty, s_dg_rc_big),
+            BodySemantic::Ordinary,
+            &plans_bad_abi,
+        );
+        // Cross-CGU DropGlue(Rc<Big>): `*mut Rc<Big>` TypeId absent from caller's `TypeTable`,
+        // AND ThinLTO summary entry with empty `arguments` / `result: None` MUST both delegate!
+        let mut items_cross_cgu = ItemIndex::new();
+        items_cross_cgu.insert(
+            mk_item(500),
+            ItemEntry {
+                name: "drop_rc_big".to_owned(),
+                params: Some(1),
+                result: Some(TypeId(99_998)),
+                arguments: vec![TypeId(99_999)],
+                caller_location: false,
+                caller_location_def: None,
+                is_core: true,
+                is_zst_closure_receiver: false,
+                standard: None,
+            },
+        );
+        let plans_cross_cgu = WholeProgramPlans {
+            items: &items_cross_cgu,
+            ..plans_obs
+        };
+        let js_cross_cgu = lower_one(
+            "inline_drop_big_cross_cgu",
+            mk_drop_op_fn(607, rc_big_ty, s_dg_rc_big),
+            BodySemantic::Ordinary,
+            &plans_cross_cgu,
+        );
+        let mut items_thin_summary = ItemIndex::new();
+        items_thin_summary.insert(
+            mk_item(500),
+            ItemEntry {
+                name: "drop_rc_big".to_owned(),
+                params: Some(1),
+                result: None,
+                arguments: Vec::new(),
+                caller_location: false,
+                caller_location_def: None,
+                is_core: true,
+                is_zst_closure_receiver: false,
+                standard: None,
+            },
+        );
+        let plans_thin_summary = WholeProgramPlans {
+            items: &items_thin_summary,
+            ..plans_obs
+        };
+        let js_thin_summary = lower_one(
+            "inline_drop_big_thin_summary",
+            mk_drop_op_fn(608, rc_big_ty, s_dg_rc_big),
+            BodySemantic::Ordinary,
+            &plans_thin_summary,
+        );
+        // Negative: known wrong-pointee `arg0` present in `self.table` MUST fail closed!
+        let mut items_wrong_arg = ItemIndex::new();
+        items_wrong_arg.insert(
+            mk_item(500),
+            ItemEntry {
+                name: "drop_rc_big".to_owned(),
+                params: Some(1),
+                result: Some(unit_ty),
+                arguments: vec![u32_ty],
+                caller_location: false,
+                caller_location_def: None,
+                is_core: true,
+                is_zst_closure_receiver: false,
+                standard: None,
+            },
+        );
+        let plans_wrong_arg = WholeProgramPlans {
+            items: &items_wrong_arg,
+            ..plans_obs
+        };
+        let js_wrong_arg = lower_one(
+            "inline_drop_big_wrong_arg",
+            mk_drop_op_fn(609, rc_big_ty, s_dg_rc_big),
+            BodySemantic::Ordinary,
+            &plans_wrong_arg,
+        );
+        // `NativeRcDrop` call inside an ordinary caller delegates to `drop_rc_big` directly
+        // without slot boxing; inside `StandardOperation::RcDrop` itself it stays inline.
+        let mk_native_rc_drop_call_fn = |hash: u64| {
+            let mut b = FuncBuilder::new(
+                mk_item(hash),
+                Signature {
+                    arguments: vec![mut_rc_big_ty],
+                    result: unit_ty,
+                    abi: AbiSignature {
+                        parameters: 1,
+                        ..AbiSignature::default()
+                    },
+                },
+            );
+            let e = FuncBuilder::ENTRY;
+            let p = b.param(mut_rc_big_ty, O);
+            b.effect(
+                e,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: mk_item(501),
+                        link_name: s_hook,
+                    },
+                    args: vec![p],
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Standard(StandardOperation::NativeRcDrop),
+                },
+                O,
+            );
+            b.terminate(e, RTerm::Return(None));
+            b.finish()
+        };
+        let js_call_drop_big = lower_one(
+            "call_native_rc_drop_big",
+            mk_native_rc_drop_call_fn(610),
+            BodySemantic::Ordinary,
+            &plans_obs,
+        );
+        let mut items_with_rc_drop_self = items.clone();
+        items_with_rc_drop_self.insert(
+            mk_item(611),
+            ItemEntry {
+                name: "alloc_rc_drop_big".to_owned(),
+                params: Some(1),
+                result: Some(unit_ty),
+                arguments: vec![mut_rc_big_ty],
+                caller_location: false,
+                caller_location_def: None,
+                is_core: true,
+                is_zst_closure_receiver: false,
+                standard: Some(StandardOperation::RcDrop),
+            },
+        );
+        let js_rc_drop_self = {
+            let func = mk_native_rc_drop_call_fn(611);
+            let body = Body::Function(FnBody {
+                item: func.item,
+                locals: IndexVec::new(),
+                blocks: IndexVec::new(),
+                semantic: BodySemantic::Standard(StandardOperation::RcDrop),
+                signature: func.sig.clone(),
+            });
+            let summary = ItemSummary::synthetic_available(
+                JsName::from("alloc_rc_drop_big"),
+                Some(mk_item(611)),
+            );
+            let js_name = JsName::new("alloc_rc_drop_big".to_owned());
+            let plans_self = WholeProgramPlans {
+                items: &items_with_rc_drop_self,
+                ..plans_obs
+            };
+            let input = LowerInput {
+                name: &js_name,
+                summary: &summary,
+                body: crate::item::BodyRef::Decoded(&body),
+                origins: None,
+                interns: &interns,
+                table: &interns.types,
+                opts: &opts,
+                call_retargets: crate::lower::EMPTY_CALL_RETARGETS,
+                str_repr: crate::lower::StrWireRepr::Bytes,
+                origin_object: None,
+                plans: &plans_self,
+                ascii: None,
+            };
+            let verified = func
+                .into_verified::<crate::jir::repr::AnyStage>(input.table)
+                .expect("valid func");
+            let lowered = crate::lower::lower_func_probe(&input, &verified).expect("lower");
+            jsast::stmt_to_string(&lowered.decl)
+        };
+
+        // 1. Canonical DropGlue(Rc<BigIntrusive>) clears ONLY GC fields, NEVER primitive fields!
+        for prim_key in ["p_u32", "p_f64", "p_bool", "p_char", "p_fl", "p_opt_u32"] {
+            assert!(
+                !js_canon_rc_big.contains(&format!(".{prim_key} = undefined")),
+                "canonical DropGlue must NOT clear primitive field {prim_key}:\n{js_canon_rc_big}"
+            );
+        }
+        for gc_key in [
+            "gc_obj",
+            "gc_cell",
+            "gc_opt",
+            "gc_opaque",
+            "gc_str",
+            "gc_errbox",
+        ] {
+            assert!(
+                js_canon_rc_big.contains(&format!(".{gc_key} = undefined")),
+                "canonical DropGlue MUST clear GC field {gc_key}:\n{js_canon_rc_big}"
+            );
+        }
+
+        // 2. Large intrusive inline drops delegate cold `$rc === 1` path to `drop_rc_big`!
+        assert!(
+            js_inline_big.contains("drop_rc_big(") && !js_inline_big.contains(".gc_obj = undefined"),
+            "large intrusive Rc<Big> inline drop must delegate cold path to drop_rc_big:\n{js_inline_big}"
+        );
+        assert!(
+            js_inline_opt_big.contains("drop_rc_big(")
+                && !js_inline_opt_big.contains(".gc_obj = undefined"),
+            "large intrusive Option<Rc<Big>> inline drop must delegate cold path to drop_rc_big:\n{js_inline_opt_big}"
+        );
+
+        // 3. Small intrusive struct (2 GC fields <= 4) stays inline with NO call to `drop_rc_small`!
+        assert!(
+            !js_inline_small.contains("drop_rc_small(")
+                && js_inline_small.contains("drop_small_payload(")
+                && js_inline_small.contains(".gc_obj = undefined")
+                && !js_inline_small.contains(".p_u32 = undefined"),
+            "small intrusive Rc<Small> must stay inline and skip primitive clears:\n{js_inline_small}"
+        );
+
+        // 4. All-primitive intrusive struct skips `> 0` clear block altogether!
+        assert!(
+            !js_inline_prim.contains("drop_rc_prim(")
+                && js_inline_prim.contains("drop_prim_payload(")
+                && js_inline_prim.contains(".$wc -= 1")
+                && !js_inline_prim.contains("> 0")
+                && !js_inline_prim.contains(".p_u32 = undefined"),
+            "all-primitive intrusive struct must emit bare $wc -= 1 without field clears:\n{js_inline_prim}"
+        );
+
+        // 5. Non-count-observed large intrusive struct emits compact inline drop with ZERO $wc/clears/try!
+        assert!(
+            !js_inline_big_unobs.contains("drop_rc_big(")
+                && js_inline_big_unobs.contains("drop_big_payload(")
+                && !js_inline_big_unobs.contains("$wc")
+                && !js_inline_big_unobs.contains("try")
+                && !js_inline_big_unobs.contains("undefined"),
+            "non-count-observed Rc<Big> must skip $wc, field clears, try/catch, and delegation:\n{js_inline_big_unobs}"
+        );
+
+        // 6. Fail-closed negative checks: self-recursion guard & bad ABI stay inline!
+        assert!(
+            js_self_guard.matches("drop_rc_big(").count() == 1
+                && js_self_guard.contains("drop_big_payload("),
+            "self-recursion guard must prevent drop_rc_big from calling itself:\n{js_self_guard}"
+        );
+        assert!(
+            !js_bad_abi.contains("drop_rc_big(") && js_bad_abi.contains("drop_big_payload("),
+            "incompatible DropGlue ABI must fail closed to inline drop:\n{js_bad_abi}"
+        );
+        assert!(
+            js_cross_cgu.contains("drop_rc_big(") && !js_cross_cgu.contains(".gc_obj = undefined"),
+            "cross-CGU DropGlue(Rc<Big>) with foreign arg/ret TypeIds MUST delegate:\n{js_cross_cgu}"
+        );
+        assert!(
+            js_thin_summary.contains("drop_rc_big(")
+                && !js_thin_summary.contains(".gc_obj = undefined"),
+            "ThinLTO summary DropGlue(Rc<Big>) with empty arguments MUST delegate:\n{js_thin_summary}"
+        );
+        assert!(
+            !js_wrong_arg.contains("drop_rc_big(") && js_wrong_arg.contains("drop_big_payload("),
+            "known wrong-pointee arg0 in self.table MUST fail closed:\n{js_wrong_arg}"
+        );
+        assert!(
+            js_call_drop_big.contains("drop_rc_big(")
+                && !js_call_drop_big.contains("$b:")
+                && !js_call_drop_big.contains(".gc_obj = undefined"),
+            "ordinary NativeRcDrop call must delegate directly to drop_rc_big without re-boxing slot:\n{js_call_drop_big}"
+        );
+        assert!(
+            !js_rc_drop_self.contains("drop_rc_big(")
+                && js_rc_drop_self.contains("drop_big_payload("),
+            "Rc::drop standard impl must NOT delegate back to DropGlue:\n{js_rc_drop_self}"
+        );
+
+        // 7. Execute canonical + compact inline + Option + small + prim + non-weak drops in Node.js!
+        let script = format!(
+            "'use strict';\n\
+             const assert = require('node:assert/strict');\n\
+             let bigDrops = 0, smallDrops = 0, primDrops = 0;\n\
+             function drop_big_payload(x) {{ assert.strictEqual(x.$rc, 0); bigDrops++; }}\n\
+             function drop_small_payload(x) {{ assert.strictEqual(x.$rc, 0); smallDrops++; }}\n\
+             function drop_prim_payload(x) {{ assert.strictEqual(x.$rc, 0); primDrops++; }}\n\
+             {js_canon_rc_big}\n{js_inline_big}\n{js_inline_opt_big}\n\
+             {js_inline_small}\n{js_inline_prim}\n{js_inline_big_unobs}\n\
+             {js_call_drop_big}\n\
+             const mkBig = (rc, wc) => ({{ $rc: rc, $wc: wc, p_u32: 7, p_f64: 3.5, p_bool: true, p_char: 65, p_fl: 1, p_opt_u32: 99, gc_obj: {{ v: 1 }}, gc_cell: {{ value: true }}, gc_opt: {{ v: 2 }}, gc_opaque: {{ dom: 1 }}, gc_str: 'hello', gc_errbox: {{ e: 1 }} }});\n\
+             // Hot path ($rc = 2 -> 1): does not drop or clear\n\
+             const b1 = mkBig(2, 2);\n\
+             inline_drop_big(b1);\n\
+             assert.strictEqual(b1.$rc, 1);\n\
+             assert.strictEqual(b1.$wc, 2);\n\
+             assert.strictEqual(bigDrops, 0);\n\
+             assert.notStrictEqual(b1.gc_obj, undefined);\n\
+             // Cold path ($rc = 1 -> 0, $wc = 2 -> 1): delegates to drop_rc_big, drops payload, clears ONLY GC fields\n\
+             inline_drop_big(b1);\n\
+             assert.strictEqual(b1.$rc, 0);\n\
+             assert.strictEqual(b1.$wc, 1);\n\
+             assert.strictEqual(bigDrops, 1);\n\
+             assert.strictEqual(b1.p_u32, 7);\n\
+             assert.strictEqual(b1.p_f64, 3.5);\n\
+             assert.strictEqual(b1.p_bool, true);\n\
+             assert.strictEqual(b1.p_char, 65);\n\
+             assert.strictEqual(b1.p_fl, 1);\n\
+             assert.strictEqual(b1.p_opt_u32, 99);\n\
+             assert.strictEqual(b1.gc_obj, undefined);\n\
+             assert.strictEqual(b1.gc_cell, undefined);\n\
+             assert.strictEqual(b1.gc_opt, undefined);\n\
+             assert.strictEqual(b1.gc_opaque, undefined);\n\
+             assert.strictEqual(b1.gc_str, undefined);\n\
+             assert.strictEqual(b1.gc_errbox, undefined);\n\
+             // Cold path with NO live Weak ($wc = 1 -> 0): skips field clearing altogether\n\
+             const bNoWeak = mkBig(1, 1);\n\
+             inline_drop_big(bNoWeak);\n\
+             assert.strictEqual(bNoWeak.$rc, 0);\n\
+             assert.strictEqual(bNoWeak.$wc, 0);\n\
+             assert.strictEqual(bigDrops, 2);\n\
+             assert.notStrictEqual(bNoWeak.gc_obj, undefined);\n\
+             // Direct NativeRcDrop call via slot delegates cleanly\n\
+             const bCall = mkBig(2, 2);\n\
+             const bSlot = {{ $b: [bCall], $o: 0 }};\n\
+             call_native_rc_drop_big(bSlot);\n\
+             assert.strictEqual(bCall.$rc, 1);\n\
+             assert.strictEqual(bigDrops, 2);\n\
+             call_native_rc_drop_big(bSlot);\n\
+             assert.strictEqual(bCall.$rc, 0);\n\
+             assert.strictEqual(bCall.$wc, 1);\n\
+             assert.strictEqual(bigDrops, 3);\n\
+             assert.strictEqual(bCall.gc_obj, undefined);\n\
+             assert.strictEqual(bCall.p_u32, 7);\n\
+             // Nullable Option<Rc<Big>>: None is no-op, Some hot/cold match\n\
+             inline_drop_opt_big(null);\n\
+             assert.strictEqual(bigDrops, 3);\n\
+             const bOpt = mkBig(2, 2);\n\
+             inline_drop_opt_big(bOpt);\n\
+             assert.strictEqual(bOpt.$rc, 1);\n\
+             inline_drop_opt_big(bOpt);\n\
+             assert.strictEqual(bOpt.$rc, 0);\n\
+             assert.strictEqual(bOpt.$wc, 1);\n\
+             assert.strictEqual(bigDrops, 4);\n\
+             assert.strictEqual(bOpt.gc_obj, undefined);\n\
+             assert.strictEqual(bOpt.p_u32, 7);\n\
+             // Small intrusive inline drop\n\
+             const s1 = {{ $rc: 1, $wc: 2, p_u32: 42, p_bool: false, gc_obj: {{}}, gc_opaque: {{}} }};\n\
+             inline_drop_small(s1);\n\
+             assert.strictEqual(smallDrops, 1);\n\
+             assert.strictEqual(s1.$wc, 1);\n\
+             assert.strictEqual(s1.p_u32, 42);\n\
+             assert.strictEqual(s1.gc_obj, undefined);\n\
+             assert.strictEqual(s1.gc_opaque, undefined);\n\
+             // All-primitive intrusive inline drop\n\
+             const p1 = {{ $rc: 1, $wc: 2, p_u32: 11, p_f64: 2.25 }};\n\
+             inline_drop_prim(p1);\n\
+             assert.strictEqual(primDrops, 1);\n\
+             assert.strictEqual(p1.$wc, 1);\n\
+             assert.strictEqual(p1.p_u32, 11);\n\
+             assert.strictEqual(p1.p_f64, 2.25);\n\
+             // Non-count-observed large intrusive drop\n\
+             const bUnobs = mkBig(1, 1);\n\
+             inline_drop_big_unobs(bUnobs);\n\
+             assert.strictEqual(bUnobs.$rc, 0);\n\
+             assert.strictEqual(bigDrops, 5);\n"
+        );
+        let out = test_node::run(test_node::Node::Stdin(&script)).expect("node");
+        assert!(
+            out.status.success(),
+            "Wave 8 Batch 2 Node execution test failed:\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr),
+        );
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "constructs full Cell<Option<Dom(Node(HostHandle(u32)))>> TypeTable fixture"
+    )]
+    fn intrusive_gc_clear_fails_closed_on_transparent_host_handle_chains() {
+        use mires_object::index_vec::IndexVec;
+        use mires_object::jir::interns::Interns;
+        use mires_object::jir::semantic::DefinitionId;
+        use mires_object::jir::types::{
+            AdtKind, EnumBoundaryKind, EnumMeta, EnumTagLayout, FieldDescriptor, FieldIdx,
+            FieldKey, IntFacts, IntWidth, JsFacts, JsShape, LayoutFacts, NominalAbi,
+            PinnedBoundary, SpecializedEnumRepr, StructBoundaryKind, StructMeta, TransparentField,
+            TypeDescriptor, TypeId, TypeKind, VariantDescriptor, VariantIdx, WireEnumRepr,
+        };
+        use std::num::NonZeroU64;
+
+        let nz4 = NonZeroU64::new(4).unwrap();
+        let mut interns = Interns::default();
+        let s_hh = interns.intern_str("HostHandle");
+        let s_node = interns.intern_str("Node");
+        let s_dom = interns.intern_str("Dom");
+        let s_dom_flat = interns.intern_str("DomCollapsed");
+        let s_opt = interns.intern_str("Option");
+        let s_none = interns.intern_str("None");
+        let s_some = interns.intern_str("Some");
+        let s_uc = interns.intern_str("UnsafeCell");
+        let s_cell = interns.intern_str("Cell");
+        let s_vnode = interns.intern_str("VNode");
+        let s_val = interns.intern_str("value");
+        let f_depth = interns.intern_str("depth");
+        let f_opt_idx = interns.intern_str("opt_idx");
+        let f_dom = interns.intern_str("dom");
+        let f_dom_flat = interns.intern_str("dom_collapsed");
+        let f_hh = interns.intern_str("raw_hh");
+
+        let u32_ty = TypeId(1);
+        let hh_ty = TypeId(2);
+        let node_ty = TypeId(3);
+        let dom_ty = TypeId(4);
+        let dom_collapsed_ty = TypeId(5);
+        let opt_dom_ty = TypeId(6);
+        let uc_opt_dom_ty = TypeId(7);
+        let cell_opt_dom_ty = TypeId(8);
+        let opt_u32_ty = TypeId(9);
+        let uc_opt_u32_ty = TypeId(10);
+        let cell_opt_u32_ty = TypeId(11);
+        let uc_u32_ty = TypeId(12);
+        let cell_u32_ty = TypeId(13);
+        let vnode_ty = TypeId(14);
+
+        interns.types.insert(TypeDescriptor {
+            id: u32_ty,
+            name: None,
+            kind: TypeKind::Integer {
+                signed: false,
+                width: IntWidth::W32,
+            },
+            layout: LayoutFacts::sized(4, nz4),
+            js: JsFacts {
+                shape: JsShape::Int(IntFacts {
+                    signed: false,
+                    width: IntWidth::W32,
+                }),
+                ..JsFacts::plain(u32_ty)
+            },
+        });
+        // `#[repr(transparent)] struct HostHandle(u32)` with `PinnedBoundary::Host` + `HostAny`,
+        // whose `js.peeled` peels all the way to `u32` (exact mirror of `mires::HostHandle`).
+        interns.types.insert(TypeDescriptor {
+            id: hh_ty,
+            name: Some(s_hh),
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 3,
+                    local_hash: 1,
+                },
+                args: Vec::new(),
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::Host,
+                kind: AdtKind::Struct {
+                    name: s_hh,
+                    fields: IndexVec::from(vec![FieldDescriptor {
+                        key: FieldKey::Index(0),
+                        ty: u32_ty,
+                        offset: 0,
+                    }]),
+                    meta: StructMeta {
+                        boundary_kind: StructBoundaryKind::HostAny,
+                        ..StructMeta::default()
+                    },
+                },
+            },
+            layout: LayoutFacts::sized(4, nz4),
+            js: JsFacts {
+                peeled: u32_ty,
+                transparent: Some(TransparentField {
+                    field: FieldIdx(0),
+                    ty: u32_ty,
+                }),
+                ..JsFacts::plain(hh_ty)
+            },
+        });
+        // `#[js_opaque] struct Node(HostHandle)` with `peeled = u32`.
+        interns.types.insert(TypeDescriptor {
+            id: node_ty,
+            name: Some(s_node),
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 3,
+                    local_hash: 2,
+                },
+                args: Vec::new(),
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::Host,
+                kind: AdtKind::Struct {
+                    name: s_node,
+                    fields: IndexVec::from(vec![FieldDescriptor {
+                        key: FieldKey::Index(0),
+                        ty: hh_ty,
+                        offset: 0,
+                    }]),
+                    meta: StructMeta {
+                        boundary_kind: StructBoundaryKind::Opaque,
+                        ..StructMeta::default()
+                    },
+                },
+            },
+            layout: LayoutFacts::sized(4, nz4),
+            js: JsFacts {
+                peeled: u32_ty,
+                transparent: Some(TransparentField {
+                    field: FieldIdx(0),
+                    ty: hh_ty,
+                }),
+                ..JsFacts::plain(node_ty)
+            },
+        });
+        // `struct Dom(Node)` — user newtype with NO boundary attribute of its own, `peeled = u32`.
+        interns.types.insert(TypeDescriptor {
+            id: dom_ty,
+            name: Some(s_dom),
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 7,
+                    local_hash: 1,
+                },
+                args: Vec::new(),
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: s_dom,
+                    fields: IndexVec::from(vec![FieldDescriptor {
+                        key: FieldKey::Index(0),
+                        ty: node_ty,
+                        offset: 0,
+                    }]),
+                    meta: StructMeta::default(),
+                },
+            },
+            layout: LayoutFacts::sized(4, nz4),
+            js: JsFacts {
+                peeled: u32_ty,
+                transparent: Some(TransparentField {
+                    field: FieldIdx(0),
+                    ty: node_ty,
+                }),
+                ..JsFacts::plain(dom_ty)
+            },
+        });
+        // Stress case: even if `js.transparent.ty` were collapsed directly to `u32`, walking the
+        // declared struct field (`fields[0].ty == node_ty`) STILL catches `Node`/`HostHandle`!
+        interns.types.insert(TypeDescriptor {
+            id: dom_collapsed_ty,
+            name: Some(s_dom_flat),
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 7,
+                    local_hash: 2,
+                },
+                args: Vec::new(),
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: s_dom_flat,
+                    fields: IndexVec::from(vec![FieldDescriptor {
+                        key: FieldKey::Index(0),
+                        ty: node_ty,
+                        offset: 0,
+                    }]),
+                    meta: StructMeta::default(),
+                },
+            },
+            layout: LayoutFacts::sized(4, nz4),
+            js: JsFacts {
+                peeled: u32_ty,
+                transparent: Some(TransparentField {
+                    field: FieldIdx(0),
+                    ty: u32_ty,
+                }),
+                ..JsFacts::plain(dom_collapsed_ty)
+            },
+        });
+
+        let mut add_opt = |id: TypeId, inner: TypeId, hash: u64| {
+            interns.types.insert(TypeDescriptor {
+                id,
+                name: Some(s_opt),
+                kind: TypeKind::Adt {
+                    def: DefinitionId {
+                        crate_id: 1,
+                        local_hash: hash,
+                    },
+                    args: vec![inner],
+                    abi: NominalAbi::Rust,
+                    boundary: PinnedBoundary::None,
+                    kind: AdtKind::Enum {
+                        variants: IndexVec::from(vec![
+                            VariantDescriptor {
+                                name: s_none,
+                                logical_discr: 0,
+                                fields: IndexVec::new(),
+                            },
+                            VariantDescriptor {
+                                name: s_some,
+                                logical_discr: 1,
+                                fields: IndexVec::from(vec![FieldDescriptor {
+                                    key: FieldKey::Index(0),
+                                    ty: inner,
+                                    offset: 0,
+                                }]),
+                            },
+                        ]),
+                        tag_layout: EnumTagLayout::None,
+                        result_ok_variant: None,
+                        tag_key: None,
+                        meta: EnumMeta {
+                            boundary_kind: EnumBoundaryKind::Option,
+                            ..EnumMeta::default()
+                        },
+                    },
+                },
+                layout: LayoutFacts::sized(4, nz4),
+                js: JsFacts {
+                    is_indirect: false,
+                    shape: JsShape::Enum(WireEnumRepr::Tag { fieldless: false }),
+                    ..JsFacts::plain(id)
+                },
+            });
+            interns.types.set_specialized_enum_repr(
+                id,
+                SpecializedEnumRepr::NullNiche {
+                    none_variant: VariantIdx(0),
+                    some_variant: VariantIdx(1),
+                },
+            );
+        };
+        add_opt(opt_dom_ty, dom_ty, 10);
+        add_opt(opt_u32_ty, u32_ty, 11);
+
+        let mut add_cell_pair = |uc_id: TypeId, cell_id: TypeId, inner: TypeId, hash: u64| {
+            interns.types.insert(TypeDescriptor {
+                id: uc_id,
+                name: Some(s_uc),
+                kind: TypeKind::Adt {
+                    def: DefinitionId {
+                        crate_id: 1,
+                        local_hash: hash,
+                    },
+                    args: vec![inner],
+                    abi: NominalAbi::Rust,
+                    boundary: PinnedBoundary::None,
+                    kind: AdtKind::Struct {
+                        name: s_uc,
+                        fields: IndexVec::from(vec![FieldDescriptor {
+                            key: FieldKey::Name(s_val),
+                            ty: inner,
+                            offset: 0,
+                        }]),
+                        meta: StructMeta::default(),
+                    },
+                },
+                layout: LayoutFacts::sized(4, nz4),
+                js: JsFacts {
+                    peeled: inner,
+                    transparent: Some(TransparentField {
+                        field: FieldIdx(0),
+                        ty: inner,
+                    }),
+                    ..JsFacts::plain(uc_id)
+                },
+            });
+            interns.types.insert(TypeDescriptor {
+                id: cell_id,
+                name: Some(s_cell),
+                kind: TypeKind::Adt {
+                    def: DefinitionId {
+                        crate_id: 1,
+                        local_hash: hash + 100,
+                    },
+                    args: vec![inner],
+                    abi: NominalAbi::Rust,
+                    boundary: PinnedBoundary::None,
+                    kind: AdtKind::Struct {
+                        name: s_cell,
+                        fields: IndexVec::from(vec![FieldDescriptor {
+                            key: FieldKey::Name(s_val),
+                            ty: uc_id,
+                            offset: 0,
+                        }]),
+                        meta: StructMeta::default(),
+                    },
+                },
+                layout: LayoutFacts::sized(4, nz4),
+                js: JsFacts {
+                    peeled: inner,
+                    transparent: Some(TransparentField {
+                        field: FieldIdx(0),
+                        ty: uc_id,
+                    }),
+                    ..JsFacts::plain(cell_id)
+                },
+            });
+        };
+        add_cell_pair(uc_opt_dom_ty, cell_opt_dom_ty, opt_dom_ty, 20);
+        add_cell_pair(uc_opt_u32_ty, cell_opt_u32_ty, opt_u32_ty, 21);
+        add_cell_pair(uc_u32_ty, cell_u32_ty, u32_ty, 22);
+
+        interns.types.insert(TypeDescriptor {
+            id: vnode_ty,
+            name: Some(s_vnode),
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 7,
+                    local_hash: 99,
+                },
+                args: Vec::new(),
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: s_vnode,
+                    fields: IndexVec::from(vec![
+                        FieldDescriptor {
+                            key: FieldKey::Name(f_depth),
+                            ty: cell_u32_ty,
+                            offset: 0,
+                        },
+                        FieldDescriptor {
+                            key: FieldKey::Name(f_opt_idx),
+                            ty: cell_opt_u32_ty,
+                            offset: 4,
+                        },
+                        FieldDescriptor {
+                            key: FieldKey::Name(f_dom),
+                            ty: cell_opt_dom_ty,
+                            offset: 8,
+                        },
+                        FieldDescriptor {
+                            key: FieldKey::Name(f_dom_flat),
+                            ty: dom_collapsed_ty,
+                            offset: 12,
+                        },
+                        FieldDescriptor {
+                            key: FieldKey::Name(f_hh),
+                            ty: hh_ty,
+                            offset: 16,
+                        },
+                    ]),
+                    meta: StructMeta::default(),
+                },
+            },
+            layout: LayoutFacts::sized(20, nz4),
+            js: JsFacts {
+                is_indirect: true,
+                needs_clone: true,
+                ..JsFacts::plain(vnode_ty)
+            },
+        });
+
+        assert!(field_cannot_retain_gc(&interns.types, cell_u32_ty, 0));
+        assert!(field_cannot_retain_gc(&interns.types, cell_opt_u32_ty, 0));
+        assert!(!field_cannot_retain_gc(&interns.types, hh_ty, 0));
+        assert!(!field_cannot_retain_gc(&interns.types, node_ty, 0));
+        assert!(!field_cannot_retain_gc(&interns.types, dom_ty, 0));
+        assert!(!field_cannot_retain_gc(&interns.types, dom_collapsed_ty, 0));
+        assert!(!field_cannot_retain_gc(&interns.types, opt_dom_ty, 0));
+        assert!(!field_cannot_retain_gc(&interns.types, cell_opt_dom_ty, 0));
+        assert_eq!(
+            extract_intrusive_struct_gc_field_keys(&interns.types, &interns, vnode_ty),
+            vec!["dom", "dom_collapsed", "raw_hh"],
+            "Cell<Option<Dom>>, collapsed Dom, and HostHandle MUST be cleared; Cell<u32> and Cell<Option<u32>> must be skipped"
         );
     }
 }

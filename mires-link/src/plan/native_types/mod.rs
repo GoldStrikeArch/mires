@@ -1549,6 +1549,40 @@ fn run_plan_and_commit_once<F: std::borrow::Borrow<Func>>(
                 }
             }
         }
+        // Always include every `live` `DropGlue` / `Drop` item for any already-reachable native
+        // collection or auxiliary type. Pre-`rc_cell` reachability stops at transparent wrapper
+        // drop glues (`DropGlue(UnsafeCell<BTreeMap>)`), so when `rc_cell::plan_and_commit`
+        // subsequently synthesizes `DropGlue(RefCell<BTreeMap>)` calling `cx.drop_glue[BTreeMap]`,
+        // `DropGlue(BTreeMap)` must already be validated and lowered into `outcome.bodies` rather
+        // than emitting raw Rust `BTreeMap` drop MIR (`a.root` / `drop_tree`) on a native carrier.
+        for (name, info) in &index.supported_map_items {
+            match info.aux_ty {
+                None if info.op == CollectionItemOp::Basic(MapOp::Drop)
+                    && direct_map_items.contains_key(&info.map_ty) =>
+                {
+                    let list = direct_map_items.entry(info.map_ty).or_default();
+                    if !list.contains(name) {
+                        list.push(name.clone());
+                    }
+                }
+                Some(aux_ty)
+                    if matches!(
+                        info.op,
+                        CollectionItemOp::HashAux(HashAuxOp::IterDrop(_))
+                            | CollectionItemOp::BTreeOrdered(
+                                StandardOperation::BTreeMapIntoIterDrop
+                            )
+                            | CollectionItemOp::BTreeExt(BTreeExtOp::IterDrop(_))
+                    ) && reachable_aux_items.contains_key(&aux_ty) =>
+                {
+                    let list = reachable_aux_items.entry(aux_ty).or_default();
+                    if !list.contains(name) {
+                        list.push(name.clone());
+                    }
+                }
+                _ => {}
+            }
+        }
 
         let live_declined_maps: BTreeSet<TypeId> = index
             .maps

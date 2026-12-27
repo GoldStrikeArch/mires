@@ -38010,3 +38010,250 @@ fn wave7a_hybrid_btree_values_next_slot_reuse_positive_negative_and_node() {
         String::from_utf8_lossy(&out.stderr)
     );
 }
+
+#[test]
+fn committed_btree_lowers_live_drop_glue_even_when_unreferenced_pre_rc_cell() {
+    let mut interns = Interns::new();
+    let alloc_crate = 1u64;
+    let unit = TypeId(1);
+    let u32_ty = TypeId(2);
+    let drop_val_ty = TypeId(3);
+    let map_ty = TypeId(4);
+
+    let bt_name = interns.intern_str("BTreeMap");
+    let dv_name = interns.intern_str("DropVal");
+    let p_def = "<alloc::collections::btree::map::BTreeMap as core::default::Default>::default";
+    let id_def = interns.intern_str(p_def);
+
+    interns
+        .types
+        .insert(mk_desc(1, TypeKind::Tuple(vec![]), 0, false));
+    interns.types.insert(mk_desc(
+        2,
+        TypeKind::Integer {
+            signed: false,
+            width: IntWidth::W32,
+        },
+        4,
+        false,
+    ));
+    let mut dv_d = mk_desc(
+        3,
+        TypeKind::Adt {
+            def: DefinitionId {
+                crate_id: 2,
+                local_hash: 3,
+            },
+            args: vec![],
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
+            kind: AdtKind::Struct {
+                name: dv_name,
+                fields: IndexVec::new(),
+                meta: StructMeta::default(),
+            },
+        },
+        8,
+        true,
+    );
+    dv_d.layout = dv_d
+        .layout
+        .with_drop(mires_object::jir::types::DropKind::Own);
+    interns.types.insert(dv_d);
+
+    let mut bt_d = mk_desc(
+        4,
+        TypeKind::Adt {
+            def: DefinitionId {
+                crate_id: alloc_crate,
+                local_hash: 4,
+            },
+            args: vec![u32_ty, drop_val_ty],
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
+            kind: AdtKind::Struct {
+                name: bt_name,
+                fields: IndexVec::new(),
+                meta: StructMeta {
+                    candidate: StructCandidate::BTreeMap(HeapAllocator::Global),
+                    ..StructMeta::default()
+                },
+            },
+        },
+        24,
+        true,
+    );
+    bt_d.layout = bt_d
+        .layout
+        .with_drop(mires_object::jir::types::DropKind::Own);
+    interns.types.insert(bt_d);
+
+    let dv_mut = mk_ref(&mut interns, 20, drop_val_ty, true);
+    let map_mut = mk_ref(&mut interns, 22, map_ty, true);
+    let opt_dv = mk_option(&mut interns, 30, drop_val_ty);
+
+    let s_bt_def = interns.intern_str("bt_def");
+    let s_bt_ins = interns.intern_str("bt_ins");
+    let entry_sig = mk_sig(vec![u32_ty, drop_val_ty], unit);
+    let mut eb = FuncBuilder::new(
+        ItemId {
+            definition: DefinitionId {
+                crate_id: 2,
+                local_hash: 1,
+            },
+            instantiation: 1,
+        },
+        entry_sig.clone(),
+    );
+    let k = eb.param(u32_ty, O);
+    let v = eb.param(drop_val_ty, O);
+    let m_val = eb.op(
+        FuncBuilder::ENTRY,
+        OpKind::Call {
+            callee: RCallee::Direct {
+                item: ItemId {
+                    definition: DefinitionId {
+                        crate_id: alloc_crate,
+                        local_hash: 201,
+                    },
+                    instantiation: 201,
+                },
+                link_name: s_bt_def,
+            },
+            args: vec![],
+            semantic: CallSemantic::Ordinary,
+            track_caller: CallerLocation::None,
+        },
+        map_ty,
+        O,
+    );
+    let m_ref = eb.op(
+        FuncBuilder::ENTRY,
+        OpKind::BorrowView {
+            root: Root::Value(m_val),
+            path: vec![],
+            mutable: true,
+        },
+        map_mut,
+        O,
+    );
+    let _old = eb.op(
+        FuncBuilder::ENTRY,
+        OpKind::Call {
+            callee: RCallee::Direct {
+                item: ItemId {
+                    definition: DefinitionId {
+                        crate_id: alloc_crate,
+                        local_hash: 202,
+                    },
+                    instantiation: 202,
+                },
+                link_name: s_bt_ins,
+            },
+            args: vec![m_ref, k, v],
+            semantic: CallSemantic::Standard(StandardOperation::BTreeMapInsert),
+            track_caller: CallerLocation::None,
+        },
+        opt_dv,
+        O,
+    );
+    // Deliberately omit any direct call to `bt_drp` in `entry`: simulates `RefCell<BTreeMap>`
+    // whose pre-`rc_cell` drop glue goes through `UnsafeCell<BTreeMap>`, while `bt_drp` is
+    // present in `live` and referenced once `rc_cell::plan_and_commit` synthesizes `cell_form`.
+    eb.terminate(FuncBuilder::ENTRY, RTerm::Return(None));
+
+    let items = vec![
+        mk_item(
+            "entry",
+            1,
+            &interns,
+            BodySemantic::Ordinary,
+            entry_sig,
+            vec!["bt_def", "bt_ins"],
+            true,
+        ),
+        mk_item_with_path(
+            &interns,
+            ItemPathSpec {
+                name: "bt_def",
+                crate_id: alloc_crate,
+                id_hash: 201,
+                debug_path: p_def,
+                path_id: id_def,
+                semantic: BodySemantic::Ordinary,
+                sig: mk_sig(vec![], map_ty),
+                refs: vec![],
+                root: false,
+            },
+        ),
+        mk_item(
+            "bt_ins",
+            202,
+            &interns,
+            BodySemantic::Standard(StandardOperation::BTreeMapInsert),
+            mk_sig(vec![map_mut, u32_ty, drop_val_ty], opt_dv),
+            vec![],
+            false,
+        ),
+        mk_item(
+            "bt_drp",
+            203,
+            &interns,
+            BodySemantic::DropGlue {
+                ty: map_ty,
+                loop_bound: DropGlueLoop::General,
+            },
+            mk_sig(vec![map_mut], unit),
+            vec!["dv_dg"],
+            false,
+        ),
+        mk_item(
+            "dv_dg",
+            210,
+            &interns,
+            BodySemantic::DropGlue {
+                ty: drop_val_ty,
+                loop_bound: DropGlueLoop::General,
+            },
+            mk_sig(vec![dv_mut], unit),
+            vec![],
+            false,
+        ),
+    ];
+    let mut table = BTreeMap::new();
+    let mut live = BTreeSet::new();
+    for it in items {
+        live.insert(it.name.clone());
+        table.insert(it.name.clone(), it);
+    }
+    let mut funcs: BTreeMap<JsName, Result<Func, Decline>> = BTreeMap::new();
+    funcs.insert(JsName::new("entry".to_owned()), Ok(eb.finish()));
+    let mut drop_glue = DropGlueIndex::default();
+    drop_glue.insert(drop_val_ty, "dv_dg".to_owned());
+    drop_glue.insert(map_ty, "bt_drp".to_owned());
+    let opts = Opts::for_profile(mires_object::opts::Profile::ReleaseSpeed);
+    let heap = HeapPlan::default();
+    let cx = ReprCx {
+        opts: &opts,
+        heap: &heap,
+        drop_glue: &drop_glue,
+    };
+
+    let out = plan_and_commit(&table, &funcs, &live, &cx);
+    assert!(
+        out.committed_hybrid_btrees.contains(&map_ty),
+        "BTreeMap<u32, DropVal> must commit as Hybrid B-Tree"
+    );
+    let drp = out.bodies.get("bt_drp").expect(
+        "live DropGlue(BTreeMap) MUST be lowered into outcome.bodies even when unreferenced pre-rc_cell",
+    );
+    let drp_js = mires_jsast::jsast::stmt_to_string(&mires_jsast::jsast::function(
+        "bt_drp",
+        drp.parameters.clone(),
+        drp.statements.clone(),
+    ));
+    assert!(
+        drp_js.contains("__rt.bt_clear(") && drp_js.contains("dv_dg("),
+        "unreferenced live DropGlue(BTreeMap) must lower via __rt.bt_clear + dv_dg:\n{drp_js}"
+    );
+}

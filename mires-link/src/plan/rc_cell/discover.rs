@@ -5168,7 +5168,17 @@ fn build_local_noop_drop_dyn_graph<F: Borrow<Func>>(
                     return fail_closed();
                 };
                 let types = &interns.types;
-                for block in &func.blocks {
+                let live_blocks = super::audit::live_blocks_with_const_switches(
+                    func,
+                    table,
+                    interns,
+                    super::audit::func_returns_never(func, types),
+                    false,
+                );
+                for (bi, block) in func.blocks.iter().enumerate() {
+                    if !live_blocks[bi] {
+                        continue;
+                    }
                     for op in block.all_ops() {
                         match &op.kind {
                             OpKind::Host { payload, args } => {
@@ -5251,7 +5261,7 @@ fn build_local_noop_drop_dyn_graph<F: Borrow<Func>>(
                                     }
                                 }
                             }
-                            OpKind::Cast { kind, from, to, .. } => match kind {
+                            OpKind::Cast { kind, v, from, to } => match kind {
                                 CastKind::PointerCoercion => {
                                     let mut acc = DynUnsizeAcc {
                                         unsize_edges: &mut graph.unsize_edges,
@@ -5271,7 +5281,33 @@ fn build_local_noop_drop_dyn_graph<F: Borrow<Func>>(
                                         return fail_closed();
                                     }
                                 }
-                                CastKind::Transmute | CastKind::PointerWithExposedProvenance => {
+                                CastKind::Transmute => {
+                                    let fp = direct_dyn_principal_local(types, *from);
+                                    let tp = direct_dyn_principal_local(types, *to);
+                                    let harmless = super::audit::is_harmless_dyn_cast(
+                                        item,
+                                        func,
+                                        interns,
+                                        cx.heap.std_crate_ids(),
+                                        Some(*v),
+                                        op.result,
+                                        kind,
+                                        *from,
+                                        *to,
+                                    );
+                                    if !harmless
+                                        && (tp.is_none() || fp != tp)
+                                        && !collect_dyn_principals_strict(
+                                            types,
+                                            interns,
+                                            [*from, *to],
+                                            &mut graph.disqualified_principals,
+                                        )
+                                    {
+                                        return fail_closed();
+                                    }
+                                }
+                                CastKind::PointerWithExposedProvenance => {
                                     let fp = direct_dyn_principal_local(types, *from);
                                     let tp = direct_dyn_principal_local(types, *to);
                                     if (tp.is_none() || fp != tp)
@@ -5291,7 +5327,19 @@ fn build_local_noop_drop_dyn_graph<F: Borrow<Func>>(
                                     let is_auth_any_downcast = fp
                                         .is_some_and(|d| authenticated_any_principals.contains(&d))
                                         && tp.is_none();
+                                    let harmless = super::audit::is_harmless_dyn_cast(
+                                        item,
+                                        func,
+                                        interns,
+                                        cx.heap.std_crate_ids(),
+                                        Some(*v),
+                                        op.result,
+                                        kind,
+                                        *from,
+                                        *to,
+                                    );
                                     if !is_auth_any_downcast
+                                        && !harmless
                                         && (tp.is_none() || fp != tp)
                                         && !collect_dyn_principals_strict(
                                             types,
@@ -5339,15 +5387,60 @@ fn build_local_noop_drop_dyn_graph<F: Borrow<Func>>(
                                 | CastKind::FnPtrToPtr => {}
                             },
                             OpKind::Intrinsic {
-                                name,
+                                name: iname,
                                 types: ity,
                                 args,
                                 ..
                             } => {
                                 if matches!(
-                                    interns.str(*name),
-                                    Some("transmute" | "transmute_unchecked" | "aggregate_raw_ptr")
+                                    interns.str(*iname),
+                                    Some("transmute" | "transmute_unchecked")
                                 ) {
+                                    let harmless = args.len() == 1
+                                        && (ity.is_empty() || ity.len() == 2)
+                                        && func
+                                            .ty(args[0])
+                                            .zip(op.result.and_then(|r| func.ty(r)))
+                                            .is_some_and(|(s, d)| {
+                                                super::audit::is_harmless_dyn_cast(
+                                                    item,
+                                                    func,
+                                                    interns,
+                                                    cx.heap.std_crate_ids(),
+                                                    Some(args[0]),
+                                                    op.result,
+                                                    &CastKind::Transmute,
+                                                    s,
+                                                    d,
+                                                ) && (ity.len() != 2
+                                                    || super::audit::is_harmless_dyn_cast(
+                                                        item,
+                                                        func,
+                                                        interns,
+                                                        cx.heap.std_crate_ids(),
+                                                        Some(args[0]),
+                                                        op.result,
+                                                        &CastKind::Transmute,
+                                                        ity[0],
+                                                        ity[1],
+                                                    ))
+                                            });
+                                    if !harmless {
+                                        let tys = args
+                                            .iter()
+                                            .filter_map(|v| func.ty(*v))
+                                            .chain(op.result.and_then(|r| func.ty(r)))
+                                            .chain(ity.iter().copied());
+                                        if !collect_dyn_principals_strict(
+                                            types,
+                                            interns,
+                                            tys,
+                                            &mut graph.disqualified_principals,
+                                        ) {
+                                            return fail_closed();
+                                        }
+                                    }
+                                } else if interns.str(*iname) == Some("aggregate_raw_ptr") {
                                     let tys = args
                                         .iter()
                                         .filter_map(|v| func.ty(*v))
@@ -6356,18 +6449,32 @@ fn build_local_count_observed_rc<F: Borrow<Func>>(
         };
         match item.kind {
             ItemKind::Import => {
-                let (Some(sig), Some(interns)) = (item.jir.fn_signature(), item.jir.interns())
-                else {
-                    return fail_closed();
-                };
-                for &ty in sig.arguments.iter().chain(std::iter::once(&sig.result)) {
-                    collect_rc_or_inner_mentioned(
-                        &interns.types,
-                        ty,
-                        std_crate_ids,
-                        &mut obs_handles,
-                        &mut obs_inners,
-                    );
+                // Untyped JS ESM value/module imports (e.g. `import { Fragment } from "react/jsx-runtime"`)
+                // carry no JIR body/signature and can only be accessed via `OpKind::Host` /
+                // `CallSemantic::Host` ops which are scanned directly at every use site.
+                if let Some(body) = item.jir.body_ref() {
+                    let Some(interns) = item.jir.interns() else {
+                        return fail_closed();
+                    };
+                    if let Some(sig) = body.fn_signature() {
+                        for &ty in sig.arguments.iter().chain(std::iter::once(&sig.result)) {
+                            collect_rc_or_inner_mentioned(
+                                &interns.types,
+                                ty,
+                                std_crate_ids,
+                                &mut obs_handles,
+                                &mut obs_inners,
+                            );
+                        }
+                    } else if let Some(st) = body.as_static() {
+                        collect_rc_or_inner_mentioned(
+                            &interns.types,
+                            st.ty,
+                            std_crate_ids,
+                            &mut obs_handles,
+                            &mut obs_inners,
+                        );
+                    }
                 }
             }
             ItemKind::Static => {
@@ -6762,7 +6869,7 @@ fn build_local_count_observed_rc<F: Borrow<Func>>(
                                     }
                                 }
                             }
-                            OpKind::Cast { kind, from, to, .. } => match kind {
+                            OpKind::Cast { kind, v, from, to } => match kind {
                                 CastKind::PointerCoercion | CastKind::DynUpcast { .. } => {
                                     if let Some(TypeKind::FnDef {
                                         instance: Some(inst),
@@ -6868,8 +6975,20 @@ fn build_local_count_observed_rc<F: Borrow<Func>>(
                                                         types, tpt,
                                                     ),
                                                 )));
+                                        let repr_c_prefix = !crate::analysis::heap::native_rc::is_rc_or_arc_inner_ty(
+                                            types,
+                                            p_fpt,
+                                            std_crate_ids,
+                                        ) && !crate::analysis::heap::native_rc::is_rc_or_arc_inner_ty(
+                                            types,
+                                            p_tpt,
+                                            std_crate_ids,
+                                        ) && super::audit::is_repr_c_struct_prefix_pair(
+                                            types, fpt, tpt,
+                                        );
                                         if !is_auth_any_downcast
                                             && !same_or_maybe_uninit
+                                            && !repr_c_prefix
                                             && !harmless_zst_target
                                             && !harmless_u8_dealloc
                                             && !alloc_backing_u8
@@ -6907,6 +7026,44 @@ fn build_local_count_observed_rc<F: Borrow<Func>>(
                                     }
                                 }
                                 CastKind::Transmute => {
+                                    let ptr_to_int = matches!(
+                                        types
+                                            .get(super::audit::peel_pattern_ty(types, *to))
+                                            .map(|d| &d.kind),
+                                        Some(TypeKind::Integer { .. })
+                                    ) && crate::analysis::heap::native_rc::global_rc_or_weak_pointee_and_inner(
+                                        types,
+                                        *from,
+                                        std_crate_ids,
+                                    )
+                                    .is_none()
+                                        && super::audit::ptr_or_niche_option_elem(types, *from)
+                                            .is_some_and(|(e, _)| {
+                                                !crate::analysis::heap::native_rc::is_rc_or_arc_inner_ty(
+                                                    types,
+                                                    types.peeled(e),
+                                                    std_crate_ids,
+                                                )
+                                            });
+                                    let dangling_int_to_raw_ptr =
+                                        super::audit::is_int_or_numeric_enum_ty(types, *from)
+                                            && matches!(
+                                                types
+                                                    .get(super::audit::peel_pattern_ty(types, *to))
+                                                    .map(|d| &d.kind),
+                                                Some(TypeKind::RawPointer { pointee, .. })
+                                                    if types
+                                                        .get(*pointee)
+                                                        .is_some_and(|d| d.layout.is_sized())
+                                                        && !crate::analysis::heap::native_rc::is_rc_or_arc_inner_ty(
+                                                            types,
+                                                            types.peeled(*pointee),
+                                                            std_crate_ids,
+                                                        )
+                                            )
+                                            && super::audit::is_provenance_free_int(
+                                                func, types, *v,
+                                            );
                                     if let Some(tpt) = extract_raw_pt(types, *to) {
                                         if let Some(fpt) = extract_raw_pt(types, *from) {
                                             let p_fpt = types.peeled(fpt);
@@ -6914,13 +7071,15 @@ fn build_local_count_observed_rc<F: Borrow<Func>>(
                                             if p_fpt != p_tpt {
                                                 raw_ptr_cast_edges.insert((p_fpt, p_tpt));
                                             }
-                                        } else {
+                                        } else if !dangling_int_to_raw_ptr {
                                             raw_int_to_ptr_pointees.insert(types.peeled(tpt));
                                         }
                                     }
                                     if !is_identity_or_maybe_uninit_transmute_discover(
                                         types, *from, *to,
-                                    ) {
+                                    ) && !ptr_to_int
+                                        && !dangling_int_to_raw_ptr
+                                    {
                                         collect_rc_or_inner_mentioned(
                                             types,
                                             *from,

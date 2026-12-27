@@ -193,6 +193,22 @@ impl PartitionPhaseOState {
                         self.dce_items.insert(name);
                     }
                 }
+                if run_inline {
+                    let (simplified, rec, fail) =
+                        run_partition_pre_simplify_compact_inline_always_wrappers(
+                            &self.part_scope,
+                            table,
+                            &self.interns,
+                            &mut self.funcs,
+                        );
+                    self.witnesses_recorded += rec;
+                    self.witnesses_failed += fail;
+                    for name in simplified {
+                        if self.own_fn_set.contains(&name) {
+                            self.dce_items.insert(name);
+                        }
+                    }
+                }
             }
         }
 
@@ -825,6 +841,86 @@ pub(super) fn run_partition_pre_atomic_switch_collapse(
     (modified, witnesses_recorded, witnesses_failed)
 }
 
+/// Simplifies compact multi-block `#[inline(always)]` wrappers across `part_scope` (including
+/// read-only `inline_imports` clones) before inlining, collapsing redundant MIR `Goto` chains so
+/// ThinLTO inliner cost probes match monolithic post-DCE sizes (e.g. straight-line host-extern
+/// forwarding wrappers such as `Object.assign(b, a); return b`).
+pub(super) fn run_partition_pre_simplify_compact_inline_always_wrappers(
+    part_scope: &BTreeSet<JsName>,
+    table: &BTreeMap<JsName, LinkItem>,
+    part_interns: &BTreeMap<JsName, Arc<Interns>>,
+    part_funcs: &mut BTreeMap<JsName, Result<VerifiedFunc<PreAbi>, Decline>>,
+) -> (BTreeSet<JsName>, u32, u32) {
+    const MAX_BLOCKS: usize = 16;
+    const MAX_OPS: usize = 64;
+
+    let no_constant_params = !crate::opt::pass_config::JirPassMask::from_env()
+        .contains(crate::opt::pass_config::JirPass::Constprop);
+    let check_witnesses = crate::opt::witness::enabled();
+    let dce_options = crate::opt::dce::Options {
+        no_constant_params,
+        no_deletions: false,
+        pure_call: None,
+    };
+    let mut modified = BTreeSet::new();
+    let mut witnesses_recorded = 0u32;
+    let mut witnesses_failed = 0u32;
+    for name in part_scope {
+        let Some(Ok(func)) = part_funcs.get(name) else {
+            continue;
+        };
+        let raw = func.as_func();
+        if !raw.sig.abi.inline.is_always()
+            || raw.blocks.len() <= 1
+            || raw.blocks.len() > MAX_BLOCKS
+            || raw.has_invoke()
+            || raw.blocks.iter().map(|b| b.op_count()).sum::<usize>() > MAX_OPS
+        {
+            continue;
+        }
+        let Some(interns) = part_interns
+            .get(name)
+            .map(Arc::as_ref)
+            .or_else(|| table.get(name).and_then(|it| it.jir.interns()))
+        else {
+            continue;
+        };
+        let mut witnesses = Vec::new();
+        let blocks_before = raw.blocks.len();
+        let Ok((verified, changed, _)) =
+            func.clone().try_pass_tracked_with_interns(interns, |fm| {
+                crate::opt::cfg::collapse_forwarders(fm.raw_mut());
+                let dce_changed = crate::opt::dce::run_tracked_with_interns(
+                    fm,
+                    &interns.types,
+                    interns,
+                    &dce_options,
+                    &mut witnesses,
+                );
+                dce_changed || fm.as_func().blocks.len() != blocks_before
+            })
+        else {
+            continue;
+        };
+        if !changed {
+            continue;
+        }
+        witnesses_recorded += witnesses.len() as u32;
+        if check_witnesses && !witnesses.is_empty() {
+            if let Err(err) = crate::opt::witness::check_closed(&witnesses, &interns.types) {
+                if crate::opt::witness::strict_zero_failures() {
+                    eprintln!("[witness] failure ({}): {err:?}", name.as_str());
+                }
+                witnesses_failed += 1;
+                continue;
+            }
+        }
+        modified.insert(name.clone());
+        part_funcs.insert(name.clone(), Ok(verified));
+    }
+    (modified, witnesses_recorded, witnesses_failed)
+}
+
 /// Runs `devirtualize::run_with_world_and_config` strictly on `own_fn_set` using
 /// `slice.relevant_cha`, temporarily exposing CHA/PIC target method and drop-glue signatures and
 /// removing non-scope targets immediately afterwards so downstream inlining never touches targets
@@ -1413,4 +1509,213 @@ fn run_partition_inline(
     }
 
     total_stats
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::num::NonZeroU64;
+
+    use mires_jir_ssa::repr::{BlockTarget, FuncBuilder, RTerm};
+    use mires_object::jir::origin::{CallerLocation, OriginId};
+    use mires_object::jir::semantic::{CallSemantic, HostPayload, InlineHint};
+    use mires_object::jir::types::{IntWidth, JsFacts, LayoutFacts, TypeDescriptor, TypeKind};
+
+    #[test]
+    fn wave8_pre_simplify_compact_inline_always_wrappers_collapses_goto_chains() {
+        let mut interns = Interns::new();
+        let nz4 = NonZeroU64::new(4).expect("non-zero");
+        let t_obj = TypeId(1);
+        interns.types.insert(TypeDescriptor {
+            id: t_obj,
+            name: None,
+            kind: TypeKind::Integer {
+                signed: false,
+                width: IntWidth::W32,
+            },
+            layout: LayoutFacts::sized(4, nz4),
+            js: JsFacts::plain(t_obj),
+        });
+        let s_marker_fn = interns.intern_str("mires$host$marker$h0123456789abcdef");
+        let s_marker_sec = interns.intern_str("mires.host.rawfromjs");
+        let s_assign_fn = interns.intern_str("mires_react$__private$assign$h0123456789abcdef");
+        let b_assign = interns.intern_bytes(b"3.c-.-.0,13.Object.assign");
+
+        let mk_wrapper = |hint: InlineHint, with_invoke: bool, extra_blocks: usize| -> Func {
+            let mut b = FuncBuilder::new(
+                ItemId {
+                    definition: DefinitionId {
+                        crate_id: 7,
+                        local_hash: 42,
+                    },
+                    instantiation: 0,
+                },
+                Signature {
+                    abi: AbiSignature {
+                        parameters: 2,
+                        spread: None,
+                        caller_location: false,
+                        inline: hint,
+                    },
+                    arguments: vec![t_obj, t_obj],
+                    result: t_obj,
+                },
+            );
+            let e = FuncBuilder::ENTRY;
+            let p_src = b.param(t_obj, OriginId(0));
+            let p_dst = b.param(t_obj, OriginId(0));
+            let mut cur_bb = e;
+            let mut cur_src = p_src;
+            for step in 0..extra_blocks {
+                let next_bb = b.block();
+                if step == 0 && with_invoke {
+                    let uw_bb = b.block();
+                    b.terminate(uw_bb, RTerm::Unreachable);
+                    cur_src = b.invoke_op(
+                        cur_bb,
+                        mires_jir_ssa::repr::CallLikeThrowingOpKind::Call {
+                            callee: RCallee::Direct {
+                                item: ItemId {
+                                    definition: DefinitionId {
+                                        crate_id: 1,
+                                        local_hash: 100 + step as u64,
+                                    },
+                                    instantiation: 0,
+                                },
+                                link_name: s_marker_fn,
+                            },
+                            args: vec![cur_src],
+                            track_caller: CallerLocation::None,
+                            semantic: CallSemantic::Host(HostPayload::Marker {
+                                section: s_marker_sec,
+                                def: DefinitionId {
+                                    crate_id: 1,
+                                    local_hash: 100,
+                                },
+                                helpers: Vec::new(),
+                            }),
+                        },
+                        t_obj,
+                        OriginId(0),
+                        BlockTarget::bare(next_bb),
+                        BlockTarget::bare(uw_bb),
+                    );
+                } else {
+                    cur_src = b.op(
+                        cur_bb,
+                        OpKind::Call {
+                            callee: RCallee::Direct {
+                                item: ItemId {
+                                    definition: DefinitionId {
+                                        crate_id: 1,
+                                        local_hash: 100 + step as u64,
+                                    },
+                                    instantiation: 0,
+                                },
+                                link_name: s_marker_fn,
+                            },
+                            args: vec![cur_src],
+                            track_caller: CallerLocation::None,
+                            semantic: CallSemantic::Host(HostPayload::Marker {
+                                section: s_marker_sec,
+                                def: DefinitionId {
+                                    crate_id: 1,
+                                    local_hash: 100,
+                                },
+                                helpers: Vec::new(),
+                            }),
+                        },
+                        t_obj,
+                        OriginId(0),
+                    );
+                    b.terminate(cur_bb, RTerm::Goto(BlockTarget::bare(next_bb)));
+                }
+                cur_bb = next_bb;
+            }
+            let _ = b.op(
+                cur_bb,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: ItemId {
+                            definition: DefinitionId {
+                                crate_id: 2,
+                                local_hash: 200,
+                            },
+                            instantiation: 0,
+                        },
+                        link_name: s_assign_fn,
+                    },
+                    args: vec![p_dst, cur_src],
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Host(HostPayload::Extern(b_assign)),
+                },
+                t_obj,
+                OriginId(0),
+            );
+            b.terminate(cur_bb, RTerm::Return(Some(p_dst)));
+            b.finish()
+        };
+
+        let shared = Arc::new(interns);
+        let opts = crate::opts::Opts::for_profile(mires_object::opts::Profile::ReleaseSpeed);
+        let empty_renames = BTreeMap::new();
+        let table = BTreeMap::new();
+
+        let n_ok = JsName::from("spread_always");
+        let n_hint = JsName::from("spread_hint");
+        let n_invoke = JsName::from("spread_invoke");
+        let n_huge = JsName::from("spread_many_blocks");
+
+        let f_ok = mk_wrapper(InlineHint::Always, false, 4);
+        let f_hint = mk_wrapper(InlineHint::Hint, false, 4);
+        let f_invoke = mk_wrapper(InlineHint::Always, true, 4);
+        let f_huge = mk_wrapper(InlineHint::Always, false, 18);
+
+        let before_bytes = estimate_inline_cost(&f_ok, &shared, &empty_renames, &opts).0;
+        let mut part_funcs = BTreeMap::new();
+        let mut part_interns = BTreeMap::new();
+        let mut part_scope = BTreeSet::new();
+        for (name, func) in [
+            (n_ok.clone(), f_ok),
+            (n_hint.clone(), f_hint),
+            (n_invoke.clone(), f_invoke),
+            (n_huge.clone(), f_huge),
+        ] {
+            let vf = func
+                .into_verified::<PreAbi>(&shared.types)
+                .expect("verifies");
+            part_scope.insert(name.clone());
+            part_interns.insert(name.clone(), Arc::clone(&shared));
+            part_funcs.insert(name, Ok(vf));
+        }
+
+        let (modified, _, failed) = run_partition_pre_simplify_compact_inline_always_wrappers(
+            &part_scope,
+            &table,
+            &part_interns,
+            &mut part_funcs,
+        );
+        assert_eq!(failed, 0);
+        assert!(
+            modified.contains(&n_ok),
+            "compact 5-block #[inline(always)] wrapper must be pre-simplified"
+        );
+        assert!(
+            !modified.contains(&n_hint)
+                && !modified.contains(&n_invoke)
+                && !modified.contains(&n_huge),
+            "non-#[inline(always)], invoke-bearing, and >16-block functions MUST be skipped"
+        );
+        let after_fn = part_funcs[&n_ok].as_ref().expect("ok").as_func();
+        assert_eq!(
+            after_fn.blocks.len(),
+            1,
+            "straight-line Goto chain must collapse to 1 block"
+        );
+        let after_bytes = estimate_inline_cost(after_fn, &shared, &empty_renames, &opts).0;
+        assert!(
+            after_bytes < before_bytes,
+            "collapsed wrapper must have strictly smaller inline cost ({after_bytes} < {before_bytes})"
+        );
+    }
 }

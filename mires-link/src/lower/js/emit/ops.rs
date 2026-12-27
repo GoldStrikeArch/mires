@@ -469,6 +469,29 @@ impl<'a> JsCx<'a> {
                     if let Some(&vec_ref) = self.utf16_chains.as_mut_slice_len_roots.get(v) {
                         return Ok(jsast::member(self.expr_of(vec_ref)?, "len"));
                     }
+                    if self.is_host_utf16()
+                        && self.heap().native_string_enabled()
+                        && !self.is_fat_str()
+                    {
+                        let v_ty = self.ty_of(*v)?;
+                        let is_str_or_u8_slice_ref = value::is_const_str_ptr(table, v_ty)
+                            || value::pointee_of(table, v_ty).is_some_and(|pt| {
+                                matches!(
+                                    value::kind(table, table.peeled(pt)),
+                                    Some(TypeKind::Slice(el)) if value::is_u8(table, table.peeled(*el))
+                                )
+                            });
+                        if is_str_or_u8_slice_ref
+                            && crate::analysis::host_str_region::is_elided_fresh_chars_len_meta(
+                                self.func,
+                                self.interns,
+                                result,
+                                *v,
+                            )
+                        {
+                            return Ok(jsast::num(0));
+                        }
+                    }
                 }
                 let is_32_num = table.int_repr(*ty) == IntRepr::Number
                     && table.int_info(*ty).is_some_and(|(_, bits)| bits == 32);
@@ -507,7 +530,7 @@ impl<'a> JsCx<'a> {
                     )
                     && value::is_const_str_ptr(table, *from)
                     && !value::is_const_str_ptr(table, *to)
-                    && crate::analysis::host_str_region::find_fused_str_joins(
+                    && (crate::analysis::host_str_region::find_fused_str_joins(
                         self.func,
                         self.interns,
                     )
@@ -516,7 +539,11 @@ impl<'a> JsCx<'a> {
                     .is_some_and(|&join_item| {
                         self.abi_plan()
                             .is_none_or(|abi| abi.call_signature(join_item).is_none())
-                    })
+                    }) || crate::analysis::host_str_region::is_elided_fresh_chars_len_cast(
+                        self.func,
+                        self.interns,
+                        result,
+                    ))
                 {
                     Ok(jsast::undefined())
                 } else if let Some(super::super::ptr::PtrToIntRootPlan::AlignMask {
@@ -2061,6 +2088,42 @@ impl<'a> JsCx<'a> {
         if let Some(s_v) = encode_utf16_src {
             if let Some(expr) = self.lower_str_encode_utf16_aggregate_expr(ty, s_v)? {
                 return Ok(expr);
+            }
+        }
+        if self.is_host_utf16() && self.heap().native_string_enabled() && !self.is_fat_str() {
+            if let Some(s_v) = crate::analysis::host_str_region::match_fresh_str_chars_aggregate(
+                self.func,
+                self.interns,
+                ty,
+                variant,
+                active_field,
+                fields,
+            ) {
+                if value::is_const_str_ptr(self.table, self.ty_of(s_v)?) {
+                    let s_expr = self.expr_of(s_v)?;
+                    let (setup_expr, s_id) = match s_expr {
+                        Expr::Ident(_) | Expr::Str(_) => (None, s_expr),
+                        other => {
+                            let tmp = self.alloc_temp();
+                            (
+                                Some(jsast::assign(
+                                    jsast::AssignTarget::ident(tmp.clone()),
+                                    other,
+                                )),
+                                jsast::id(tmp),
+                            )
+                        }
+                    };
+                    let chars_obj = jsast::object_of(vec![
+                        ("s", s_id.clone()),
+                        ("i", jsast::num(0)),
+                        ("e", jsast::member(s_id, "length")),
+                    ]);
+                    return Ok(match setup_expr {
+                        Some(bind) => jsast::seq(vec![bind, chars_obj]),
+                        None => chars_obj,
+                    });
+                }
             }
         }
         if self.is_local_i32_u32_array(result) {
@@ -11335,6 +11398,434 @@ mod tests {
         assert!(
             out.status.success(),
             "direct NativeRcDeref Node test failed:\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "verifies HostUtf16 vs Bytes lowering and Node.js execution for fused, unfused, and fail-closed Chars aggregates"
+    )]
+    fn wave8_fresh_mir_inlined_chars_aggregate_lowers_to_host_utf16_and_executes_in_node() {
+        use std::num::NonZeroU64;
+
+        use mires_jir_ssa::repr::{BlockTarget, FuncBuilder, OpKind, RCallee, RTerm, Root};
+        use mires_object::index_vec::IndexVec;
+        use mires_object::jir::interns::Interns;
+        use mires_object::jir::origin::{CallerLocation, OriginId};
+        use mires_object::jir::semantic::{
+            AbiSignature, Body, BodySemantic, CallSemantic, CastKind, ConstTree, DefinitionId,
+            FnBody, ItemId, Signature, StandardOperation, UnaryOp,
+        };
+        use mires_object::jir::summary::ItemSummary;
+        use mires_object::jir::types::{
+            AdtKind, EnumMeta, EnumTagLayout, FieldDescriptor, FieldKey, IntFacts, IntWidth,
+            JsFacts, JsShape, LayoutFacts, NominalAbi, PinnedBoundary, PointerForm, StructMeta,
+            TypeDescriptor, TypeId, TypeKind, VariantDescriptor, WireEnumRepr,
+        };
+
+        use crate::analysis::byte_views::ByteViewPlan;
+        use crate::analysis::heap::HeapPlan;
+        use crate::item::JsName;
+        use crate::lower::js::host::{DropGlueIndex, ItemIndex};
+        use crate::lower::js::unsize::VtableIndex;
+        use crate::lower::{LowerInput, StrWireRepr, WholeProgramPlans};
+
+        let mut interns = Interns::new();
+        let nz1 = NonZeroU64::new(1).expect("non-zero");
+        let nz4 = NonZeroU64::new(4).expect("non-zero");
+        let o = OriginId(0);
+
+        let t_u8 = TypeId(1);
+        let t_u32 = TypeId(2);
+        let t_char = TypeId(3);
+        let t_str = TypeId(10);
+        let t_ref_str = TypeId(11);
+        let t_slice_u8 = TypeId(12);
+        let t_ref_u8 = TypeId(13);
+        let t_chars = TypeId(20);
+        let t_mut_chars = TypeId(21);
+        let t_opt_char = TypeId(22);
+
+        let s_chars = interns.intern_str("Chars");
+        let s_s = interns.intern_str("s");
+        let s_start = interns.intern_str("start");
+        let s_end = interns.intern_str("end");
+        let s_none = interns.intern_str("None");
+        let s_some = interns.intern_str("Some");
+        let s_0 = interns.intern_str("_0");
+        let s_next_back = interns.intern_str("core$str$iter$impl_2_next_back$h0123456789abcdef");
+
+        interns.types.insert(TypeDescriptor {
+            id: t_u8,
+            name: None,
+            kind: TypeKind::Integer {
+                signed: false,
+                width: IntWidth::W8,
+            },
+            layout: LayoutFacts::sized(1, nz1),
+            js: JsFacts {
+                byte_element: true,
+                shape: JsShape::Int(IntFacts {
+                    signed: false,
+                    width: IntWidth::W8,
+                }),
+                ..JsFacts::plain(t_u8)
+            },
+        });
+        interns.types.insert(TypeDescriptor {
+            id: t_u32,
+            name: None,
+            kind: TypeKind::Integer {
+                signed: false,
+                width: IntWidth::W32,
+            },
+            layout: LayoutFacts::sized(4, nz4),
+            js: JsFacts {
+                shape: JsShape::Int(IntFacts {
+                    signed: false,
+                    width: IntWidth::W32,
+                }),
+                ..JsFacts::plain(t_u32)
+            },
+        });
+        interns.types.insert(TypeDescriptor {
+            id: t_char,
+            name: None,
+            kind: TypeKind::Char,
+            layout: LayoutFacts::sized(4, nz4),
+            js: JsFacts {
+                shape: JsShape::Int(IntFacts {
+                    signed: false,
+                    width: IntWidth::W32,
+                }),
+                ..JsFacts::plain(t_char)
+            },
+        });
+        interns.types.insert(TypeDescriptor {
+            id: t_str,
+            name: None,
+            kind: TypeKind::Str,
+            layout: LayoutFacts::unsized_layout(0, nz1),
+            js: JsFacts::plain(t_str),
+        });
+        interns.types.insert(TypeDescriptor {
+            id: t_ref_str,
+            name: None,
+            kind: TypeKind::Reference {
+                pointee: t_str,
+                mutable: false,
+            },
+            layout: LayoutFacts::sized(8, nz4),
+            js: JsFacts {
+                shape: JsShape::Pointer(PointerForm::Str),
+                ..JsFacts::plain(t_ref_str)
+            },
+        });
+        interns.types.insert(TypeDescriptor {
+            id: t_slice_u8,
+            name: None,
+            kind: TypeKind::Slice(t_u8),
+            layout: LayoutFacts::unsized_layout(0, nz1),
+            js: JsFacts::plain(t_slice_u8),
+        });
+        interns.types.insert(TypeDescriptor {
+            id: t_ref_u8,
+            name: None,
+            kind: TypeKind::Reference {
+                pointee: t_slice_u8,
+                mutable: false,
+            },
+            layout: LayoutFacts::sized(8, nz4),
+            js: JsFacts {
+                shape: JsShape::Pointer(PointerForm::FatSlice),
+                ..JsFacts::plain(t_ref_u8)
+            },
+        });
+        interns.types.insert(TypeDescriptor {
+            id: t_chars,
+            name: Some(s_chars),
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 20,
+                },
+                args: Vec::new(),
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: s_chars,
+                    fields: IndexVec::from(vec![
+                        FieldDescriptor {
+                            key: FieldKey::Name(s_s),
+                            ty: t_ref_str,
+                            offset: 0,
+                        },
+                        FieldDescriptor {
+                            key: FieldKey::Name(s_start),
+                            ty: t_u32,
+                            offset: 8,
+                        },
+                        FieldDescriptor {
+                            key: FieldKey::Name(s_end),
+                            ty: t_u32,
+                            offset: 12,
+                        },
+                    ]),
+                    meta: StructMeta::default(),
+                },
+            },
+            layout: LayoutFacts::sized(16, nz4),
+            js: JsFacts {
+                is_indirect: true,
+                ..JsFacts::plain(t_chars)
+            },
+        });
+        interns.types.insert(TypeDescriptor {
+            id: t_mut_chars,
+            name: None,
+            kind: TypeKind::Reference {
+                pointee: t_chars,
+                mutable: true,
+            },
+            layout: LayoutFacts::sized(4, nz4),
+            js: JsFacts {
+                shape: JsShape::Pointer(PointerForm::Thin),
+                ..JsFacts::plain(t_mut_chars)
+            },
+        });
+        interns.types.insert(TypeDescriptor {
+            id: t_opt_char,
+            name: None,
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 22,
+                },
+                args: vec![t_char],
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Enum {
+                    tag_key: None,
+                    variants: IndexVec::from(vec![
+                        VariantDescriptor {
+                            name: s_none,
+                            logical_discr: 0,
+                            fields: IndexVec::new(),
+                        },
+                        VariantDescriptor {
+                            name: s_some,
+                            logical_discr: 1,
+                            fields: IndexVec::from(vec![FieldDescriptor {
+                                key: FieldKey::Name(s_0),
+                                ty: t_char,
+                                offset: 0,
+                            }]),
+                        },
+                    ]),
+                    tag_layout: EnumTagLayout::Direct(IntWidth::W8),
+                    result_ok_variant: None,
+                    meta: EnumMeta::default(),
+                },
+            },
+            layout: LayoutFacts::sized(4, nz4),
+            js: JsFacts {
+                shape: JsShape::Enum(WireEnumRepr::Tag { fieldless: false }),
+                ..JsFacts::plain(t_opt_char)
+            },
+        });
+
+        let mk_item = |h: u64| ItemId {
+            definition: DefinitionId {
+                crate_id: 7,
+                local_hash: h,
+            },
+            instantiation: 0,
+        };
+        let build_chars_fn = |start_bits: u128, split_blocks: bool| {
+            let mut b = FuncBuilder::new(
+                mk_item(300),
+                Signature {
+                    arguments: vec![t_ref_str],
+                    result: t_opt_char,
+                    abi: AbiSignature {
+                        parameters: 1,
+                        ..AbiSignature::default()
+                    },
+                },
+            );
+            let e = FuncBuilder::ENTRY;
+            let s = b.param(t_ref_str, o);
+            let bytes = b.op(
+                e,
+                OpKind::Cast {
+                    kind: CastKind::Transmute,
+                    v: s,
+                    from: t_ref_str,
+                    to: t_ref_u8,
+                },
+                t_ref_u8,
+                o,
+            );
+            let len = b.op(
+                e,
+                OpKind::Unary {
+                    op: UnaryOp::PtrMetadata,
+                    v: bytes,
+                    ty: t_ref_u8,
+                },
+                t_u32,
+                o,
+            );
+            let zero = b.op(
+                e,
+                OpKind::Const(ConstTree::Scalar {
+                    bits: start_bits,
+                    width: IntWidth::W32,
+                }),
+                t_u32,
+                o,
+            );
+            let agg_bb = if split_blocks {
+                let bb1 = b.block();
+                b.terminate(e, RTerm::Goto(BlockTarget::bare(bb1)));
+                bb1
+            } else {
+                e
+            };
+            let chars = b.op(
+                agg_bb,
+                OpKind::Aggregate {
+                    ty: t_chars,
+                    variant: 0,
+                    active_field: None,
+                    fields: vec![s, zero, len],
+                },
+                t_chars,
+                o,
+            );
+            let cell = b.cell(t_chars, false, o);
+            b.effect(agg_bb, OpKind::CellAlloc(cell), o);
+            b.effect(agg_bb, OpKind::CellStore { cell, v: chars }, o);
+            let r_chars = b.op(
+                agg_bb,
+                OpKind::BorrowView {
+                    root: Root::Cell(cell),
+                    path: Vec::new(),
+                    mutable: true,
+                },
+                t_mut_chars,
+                o,
+            );
+            let res = b.op(
+                agg_bb,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: mk_item(301),
+                        link_name: s_next_back,
+                    },
+                    args: vec![r_chars],
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Standard(StandardOperation::CharsNextBack),
+                },
+                t_opt_char,
+                o,
+            );
+            b.terminate(agg_bb, RTerm::Return(Some(res)));
+            b.finish()
+        };
+
+        let lower_fn = |name: &str, func: &mires_jir_ssa::repr::Func, str_repr: StrWireRepr| {
+            let items = ItemIndex::new();
+            let drop_glue = DropGlueIndex::new();
+            let vtables = VtableIndex::new();
+            let heap = HeapPlan::test_unregistered();
+            let plans = WholeProgramPlans {
+                items: &items,
+                drop_glue: &drop_glue,
+                vtables: &vtables,
+                byte_views: ByteViewPlan::ProxyFreeElideScalar,
+                heap: &heap,
+                ..WholeProgramPlans::default()
+            };
+            let body = Body::Function(FnBody {
+                item: func.item,
+                locals: IndexVec::new(),
+                blocks: IndexVec::new(),
+                semantic: BodySemantic::Ordinary,
+                signature: func.sig.clone(),
+            });
+            let summary = ItemSummary::synthetic_available(JsName::from(name), None);
+            let js_name = JsName::new(name.to_owned());
+            let opts = crate::opts::Opts::for_profile(mires_object::opts::Profile::ReleaseSpeed);
+            let input = LowerInput {
+                name: &js_name,
+                summary: &summary,
+                body: crate::item::BodyRef::Decoded(&body),
+                origins: None,
+                interns: &interns,
+                table: &interns.types,
+                opts: &opts,
+                call_retargets: crate::lower::EMPTY_CALL_RETARGETS,
+                str_repr,
+                origin_object: None,
+                plans: &plans,
+                ascii: None,
+            };
+            let verified = func
+                .clone()
+                .into_verified::<crate::jir::repr::AnyStage>(input.table)
+                .expect("verifies");
+            let lowered = crate::lower::lower_func_probe(&input, &verified).expect("lowers");
+            jsast::stmt_to_string(&lowered.decl)
+        };
+
+        let f_fused = build_chars_fn(0, false);
+        let f_split = build_chars_fn(0, true);
+        let f_nonzero = build_chars_fn(1, false);
+
+        let js_host_fused = lower_fn("last_char_fused", &f_fused, StrWireRepr::HostUtf16);
+        let js_host_split = lower_fn("last_char_split", &f_split, StrWireRepr::HostUtf16);
+        let js_bytes = lower_fn("last_char_bytes", &f_fused, StrWireRepr::Bytes);
+        let js_nonzero = lower_fn("last_char_nonzero", &f_nonzero, StrWireRepr::HostUtf16);
+
+        for (label, js) in [("fused", &js_host_fused), ("split", &js_host_split)] {
+            assert!(
+                js.contains("hstr_chars_next_back")
+                    && js.contains("i: 0")
+                    && !js.contains("bstr_utf8_bytes")
+                    && !js.contains("utf8_byte_len"),
+                "{label} HostUtf16 fresh Chars aggregate must emit {{ s, i: 0, e: s.length }} with zero UTF-8 scan:\n{js}"
+            );
+        }
+        assert!(
+            js_bytes.contains("start: 0") && !js_bytes.contains("hstr_chars_next_back"),
+            "Bytes mode must retain {{ s, start, end }} struct aggregate:\n{js_bytes}"
+        );
+        assert!(
+            js_nonzero.contains("start: 1") && !js_nonzero.contains("i: 0"),
+            "non-zero start Chars aggregate MUST fail closed and not rewrite to i: 0:\n{js_nonzero}"
+        );
+
+        let shim_code = mires_runtime::runtime_shim::SHIM;
+        let script = format!(
+            "'use strict';\n\
+             const assert = require('node:assert/strict');\n\
+             {shim_code}\n\
+             {js_host_fused}\n\
+             {js_host_split}\n\
+             for (const fn of [last_char_fused, last_char_split]) {{\n\
+               assert.strictEqual(fn('').TAG, 'None');\n\
+               assert.strictEqual(fn('abc')._0, 0x63);\n\
+               assert.strictEqual(fn('caf\\u00e9')._0, 0xe9);\n\
+               assert.strictEqual(fn('a\\u{{1F680}}')._0, 0x1F680);\n\
+             }}\n"
+        );
+        let out = test_node::run(test_node::Node::Stdin(&script)).expect("node");
+        assert!(
+            out.status.success(),
+            "HostUtf16 fresh Chars aggregate Node test failed:\n{}",
             String::from_utf8_lossy(&out.stderr)
         );
     }

@@ -336,14 +336,78 @@ impl<F: Borrow<Func>> ReachabilityCx<'_, F> {
         }
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "scans live and dead-pruned SSA blocks for reachability edges and dead fallback symbols"
+    )]
     fn collect_func_reach_edges<'b>(
         &self,
         func: &Func,
         interns: &'b Interns,
     ) -> (Vec<&'b str>, Vec<&'b str>) {
+        let fold_const = func_returns_never(func, &interns.types);
+        let live_blocks = if fold_const {
+            Some(live_blocks_with_const_switches(
+                func, self.table, interns, true, false,
+            ))
+        } else {
+            None
+        };
         let mut dead_fallbacks: Vec<&'b str> = Vec::new();
         let mut direct_targets: Vec<&'b str> = Vec::new();
-        for block in &func.blocks {
+        for (bi, block) in func.blocks.iter().enumerate() {
+            if live_blocks.as_ref().is_some_and(|lb| !lb[bi]) {
+                for op in block.all_ops() {
+                    match &op.kind {
+                        OpKind::Call {
+                            callee: RCallee::Direct { link_name, .. },
+                            ..
+                        } => {
+                            if let Some(s) = interns.str(*link_name) {
+                                dead_fallbacks.push(s);
+                            }
+                        }
+                        OpKind::Drop {
+                            glue: DropGlue::Direct(target),
+                            ..
+                        } => {
+                            if let Some(s) = interns.str(target.link_name) {
+                                dead_fallbacks.push(s);
+                            }
+                        }
+                        OpKind::Const(_)
+                        | OpKind::Copy(_)
+                        | OpKind::Move(_)
+                        | OpKind::Aggregate { .. }
+                        | OpKind::Repeat { .. }
+                        | OpKind::Field { .. }
+                        | OpKind::SetField { .. }
+                        | OpKind::Discriminant(_)
+                        | OpKind::SetDiscriminant { .. }
+                        | OpKind::CellAlloc(_)
+                        | OpKind::CellLoad(_)
+                        | OpKind::CellStore { .. }
+                        | OpKind::BorrowView { .. }
+                        | OpKind::RawView { .. }
+                        | OpKind::SliceView { .. }
+                        | OpKind::Deref(_)
+                        | OpKind::StoreThrough { .. }
+                        | OpKind::Binary { .. }
+                        | OpKind::Unary { .. }
+                        | OpKind::Cast { .. }
+                        | OpKind::Call { .. }
+                        | OpKind::Intrinsic { .. }
+                        | OpKind::Host { .. }
+                        | OpKind::Drop { .. }
+                        | OpKind::Assert { .. }
+                        | OpKind::SpillRead(_)
+                        | OpKind::SpillWrite { .. }
+                        | OpKind::NativeMap(_)
+                        | OpKind::VtableEq { .. } => {}
+                    }
+                }
+                continue;
+            }
             for op in block.all_ops() {
                 match &op.kind {
                     OpKind::Intrinsic {
@@ -497,7 +561,10 @@ impl<F: Borrow<Func>> ReachabilityCx<'_, F> {
         }
         if !dead_fallbacks.is_empty() {
             let mut live_in_func: BTreeSet<&'b str> = direct_targets.iter().copied().collect();
-            for block in &func.blocks {
+            for (bi, block) in func.blocks.iter().enumerate() {
+                if live_blocks.as_ref().is_some_and(|lb| !lb[bi]) {
+                    continue;
+                }
                 for op in block.all_ops() {
                     match &op.kind {
                         OpKind::Intrinsic {
@@ -745,9 +812,9 @@ impl<F: Borrow<Func>> ReachabilityCx<'_, F> {
     }
 
     /// Returns `true` when any `BodySemantic::PanicImpl` item in `table` can unwind via catchable
-    /// `__rt.js_panic_error` (rather than aborting via `__rt.js_abort`). When
-    /// `!has_custom_panic_hook`, prunes dead custom-hook blocks via
-    /// [`live_blocks_without_custom_panic_hook`].
+    /// `__rt.js_panic_error` (rather than aborting via `__rt.js_abort`). Prunes unconditionally
+    /// dead constant-`Switch` blocks and, when `!has_custom_panic_hook`, dead custom-hook blocks
+    /// via [`live_blocks_with_const_switches`].
     pub(super) fn program_has_unwinding_panic(&self, has_custom_panic_hook: bool) -> bool {
         let mut visited: BTreeSet<&str> = BTreeSet::new();
         let mut work: Vec<&str> = self
@@ -770,10 +837,15 @@ impl<F: Borrow<Func>> ReachabilityCx<'_, F> {
             };
             if let (Some(Ok(func)), Some(interns)) = (self.funcs.get(cur), item.jir.interns()) {
                 let func: &Func = func.borrow();
-                let live_blocks = (!has_custom_panic_hook)
-                    .then(|| live_blocks_without_custom_panic_hook(func, self.table, interns));
+                let live_blocks = live_blocks_with_const_switches(
+                    func,
+                    self.table,
+                    interns,
+                    func_returns_never(func, &interns.types),
+                    !has_custom_panic_hook,
+                );
                 for (bi, block) in func.blocks.iter().enumerate() {
-                    if live_blocks.as_ref().is_some_and(|lb| !lb[bi]) {
+                    if !live_blocks[bi] {
                         continue;
                     }
                     for op in block.all_ops() {
@@ -1934,7 +2006,7 @@ pub(super) fn audit_const_tree<'a>(
 
 /// Peels transparent wrappers and `TypeKind::Pattern` (`pattern_type!(*const T is !null)`
 /// inside `NonNull<T>` and `NonZero<usize>`) with a strict cycle bound.
-fn peel_pattern_ty(types: &TypeTable, mut ty: TypeId) -> TypeId {
+pub(super) fn peel_pattern_ty(types: &TypeTable, mut ty: TypeId) -> TypeId {
     for _ in 0..8 {
         let p = types.peeled(ty);
         if let Some(TypeKind::Pattern(base)) = types.get(p).map(|d| &d.kind) {
@@ -2142,7 +2214,7 @@ fn unwrap_seq_and_maybe_uninit(types: &TypeTable, mut ty: TypeId) -> TypeId {
 /// Extracts `(unwrapped_pointee_elem, is_raw_ptr)` for a pointer, reference, transparent pointer
 /// wrapper (`NonNull<T>`, `Unique<T>`, `Box<T>`, including `TypeKind::Pattern` inside `NonNull`),
 /// or niche `Option<NonNull<T>>` / `Option<&T>`.
-fn ptr_or_niche_option_elem(types: &TypeTable, ty: TypeId) -> Option<(TypeId, bool)> {
+pub(super) fn ptr_or_niche_option_elem(types: &TypeTable, ty: TypeId) -> Option<(TypeId, bool)> {
     let p = peel_pattern_ty(types, ty);
     match types.get(p).map(|d| &d.kind)? {
         TypeKind::RawPointer { pointee, .. } => {
@@ -2544,6 +2616,159 @@ fn same_struct_up_to_zst_markers(
         }
     }
     non_zst_count >= 1
+}
+
+/// Returns `true` when one side is a `#[repr(C)]` struct whose field 0 at offset 0 (peeling
+/// transparent/`MaybeUninit` wrappers) has the same peeled type as the other side (which must
+/// itself be an ADT struct, e.g. `alloc::collections::btree::node::LeafNode<K, V>` <->
+/// `InternalNode<K, V>`).
+pub(super) fn is_repr_c_struct_prefix_pair(types: &TypeTable, ea: TypeId, eb: TypeId) -> bool {
+    let check = |outer: TypeId, prefix: TypeId| -> bool {
+        let p_outer = types.peeled(outer);
+        let p_prefix = types.peeled(prefix);
+        if p_outer == p_prefix {
+            return false;
+        }
+        let prefix_is_struct = !types.is_zst(p_prefix)
+            && matches!(
+                types.get(p_prefix).map(|d| &d.kind),
+                Some(TypeKind::Adt {
+                    kind: AdtKind::Struct { .. },
+                    ..
+                })
+            );
+        if !prefix_is_struct {
+            return false;
+        }
+        let Some(TypeKind::Adt {
+            abi: mires_object::jir::types::NominalAbi::C,
+            kind: AdtKind::Struct { fields, .. },
+            ..
+        }) = types.get(p_outer).map(|d| &d.kind)
+        else {
+            return false;
+        };
+        fields.first().is_some_and(|f0| {
+            f0.offset == 0 && types.peeled(unwrap_maybe_uninit_plain(types, f0.ty)) == p_prefix
+        })
+    };
+    check(ea, eb) || check(eb, ea)
+}
+
+/// Returns `true` when `ty` (after peeling transparent/`TypeKind::Pattern` wrappers) is an
+/// integer or fieldless numeric enum (e.g. `usize`, `NonZero<usize>`, `core::mem::Alignment`).
+pub(super) fn is_int_or_numeric_enum_ty(types: &TypeTable, ty: TypeId) -> bool {
+    types.get(peel_pattern_ty(types, ty)).is_some_and(|d| {
+        matches!(d.kind, TypeKind::Integer { .. })
+            || matches!(
+                d.js.enum_repr(),
+                Some(mires_object::jir::WireEnumRepr::Number { .. })
+            )
+    })
+}
+
+/// Returns `true` when a `PtrToPtr` or `Transmute` cast provably cannot forge a `dyn Trait`
+/// fat pointer or mutate an existing `dyn Trait` through a type-punned pointer.
+///
+/// Permits only:
+/// 1. Same-element pointer / reference / `Option<NonNull<T>>` / `UnsafeCell<T>` / `MaybeUninit<T>`
+///    / sequence-element casts (`RefCell::borrow`, `NonNull::new`, `Unique -> NonNull -> *mut T`,
+///    `alloc_elems` / `dealloc_elems`), and `#[repr(C)]` offset-0 struct prefix casts
+///    (`LeafNode<K, V> <-> InternalNode<K, V>`).
+/// 2. Raw `*const T -> *const ()` (ZST target, e.g. `NonNull::cast::<()>()`, `fmt::rt::Argument`:
+///    0-byte pointee cannot read/write bytes; casting back from `*const ()` fails closed), raw
+///    `*mut T -> *mut u8` casts whose result strictly flows to deallocation (`Box::drop`,
+///    `RawVec::deallocate`), or `u8 <-> T` casts inside authenticated non-zeroed allocator-backing
+///    items (`alloc::alloc::*`, `alloc::raw_vec::*`, `ManagedAlloc`).
+/// 3. Direct identity or `MaybeUninit<T> <-> T` value transmutes.
+/// 4. Pointer-to-integer address/nullness transmutes (`ptr.is_null()`, `ptr.addr()`,
+///    `fmt::Arguments::as_str`): scalar output can neither forge a `dyn Trait` nor mutate memory.
+/// 5. Provenance-free integer / fieldless numeric enum to thin sized raw-pointer transmutes
+///    (`NonNull::dangling::<T>()` transmuting `core::mem::Alignment` -> `NonNull<T>`, or
+///    `Arguments::from_str`'s tagged `(len << 1) | 1`): a dangling provenance-free address has no
+///    JS allocation and cannot forge a `dyn Trait` fat pointer.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "verifies cast soundness against item origin, authenticated std crates, SSA uses, and type table"
+)]
+pub(super) fn is_harmless_dyn_cast(
+    item: &LinkItem,
+    func: &Func,
+    interns: &Interns,
+    std_crate_ids: &BTreeSet<u64>,
+    src_val: Option<ValueId>,
+    op_result: Option<ValueId>,
+    kind: &CastKind,
+    from: TypeId,
+    to: TypeId,
+) -> bool {
+    let types = &interns.types;
+    if let (Some((ea, a_raw)), Some((eb, b_raw))) = (
+        ptr_or_niche_option_elem(types, from),
+        ptr_or_niche_option_elem(types, to),
+    ) {
+        if types.peeled(ea) == types.peeled(eb)
+            || (a_raw && b_raw && same_struct_up_to_maybe_uninit(types, ea, eb))
+            || (a_raw && b_raw && is_repr_c_struct_prefix_pair(types, ea, eb))
+        {
+            return true;
+        }
+        if a_raw && b_raw && types.is_zst(types.peeled(eb)) && !types.is_zst(types.peeled(ea)) {
+            return true;
+        }
+        if a_raw && b_raw {
+            let ea_byte = types.byte_element(types.peeled(ea));
+            let eb_byte = types.byte_element(types.peeled(eb));
+            if eb_byte && !ea_byte && u8_ptr_only_flows_to_dealloc(func, interns, op_result) {
+                return true;
+            }
+            if ea_byte != eb_byte
+                && is_alloc_backing_fn_ptr_item(item, interns)
+                && (std_crate_ids.is_empty()
+                    || matches!(
+                        item.jir.semantic(),
+                        Some(BodySemantic::Standard(
+                            StandardOperation::BoxNew
+                                | StandardOperation::TypedAlloc
+                                | StandardOperation::TypedRealloc
+                                | StandardOperation::TypedDealloc
+                                | StandardOperation::ManagedDealloc
+                        ))
+                    )
+                    || item
+                        .jir
+                        .body_ref()
+                        .is_some_and(|b| std_crate_ids.contains(&b.item().definition.crate_id)))
+            {
+                return true;
+            }
+        }
+    }
+    if *kind == CastKind::Transmute && is_identity_or_maybe_uninit_fn_ptr_transmute(types, from, to)
+    {
+        return true;
+    }
+    if *kind == CastKind::Transmute
+        && matches!(
+            types.get(peel_pattern_ty(types, to)).map(|d| &d.kind),
+            Some(TypeKind::Integer { .. })
+        )
+        && ptr_or_niche_option_elem(types, from).is_some()
+    {
+        return true;
+    }
+    if *kind == CastKind::Transmute
+        && is_int_or_numeric_enum_ty(types, from)
+        && matches!(
+            types.get(peel_pattern_ty(types, to)).map(|d| &d.kind),
+            Some(TypeKind::RawPointer { pointee, .. })
+                if types.get(*pointee).is_some_and(|d| d.layout.is_sized())
+        )
+        && src_val.is_some_and(|v| is_provenance_free_int(func, types, v))
+    {
+        return true;
+    }
+    false
 }
 
 /// True when `root_val` (the result of a `*const T -> *const u8` / `*mut T -> *mut u8` cast)
@@ -4181,7 +4406,11 @@ impl<F: Borrow<Func>> ReachabilityCx<'_, F> {
         clippy::too_many_lines,
         reason = "closed-world per-principal and per-dyn_ty vtable index builder over reachable vtables, statics, and SSA functions"
     )]
-    pub(super) fn build_vtable_index(&self, reachable: &BTreeSet<JsName>) -> CellVtableIndex {
+    pub(super) fn build_vtable_index(
+        &self,
+        reachable: &BTreeSet<JsName>,
+        has_custom_panic_hook: bool,
+    ) -> CellVtableIndex {
         let table = self.table;
         let funcs = self.funcs;
         let heap = self.cx.heap;
@@ -4319,10 +4548,20 @@ impl<F: Borrow<Func>> ReachabilityCx<'_, F> {
                 continue;
             };
             let types = &interns.types;
-            for block in &func.blocks {
+            let live_blocks = live_blocks_with_const_switches(
+                func,
+                table,
+                interns,
+                func_returns_never(func, types),
+                !has_custom_panic_hook,
+            );
+            for (bi, block) in func.blocks.iter().enumerate() {
+                if !live_blocks[bi] {
+                    continue;
+                }
                 for op in block.all_ops() {
                     match &op.kind {
-                        OpKind::Cast { kind, from, to, .. } => match kind {
+                        OpKind::Cast { kind, v, from, to } => match kind {
                             CastKind::PointerCoercion => {
                                 let mut acc = DynUnsizeAcc {
                                     unsize_edges: &mut unsize_edges,
@@ -4378,10 +4617,42 @@ impl<F: Borrow<Func>> ReachabilityCx<'_, F> {
                                     );
                                 }
                             }
-                            CastKind::Transmute | CastKind::PointerWithExposedProvenance => {
+                            CastKind::Transmute => {
+                                let fp = direct_dyn_ty_and_principal(types, *from).map(|(_, d)| d);
+                                let tp = direct_dyn_ty_and_principal(types, *to).map(|(_, d)| d);
+                                let harmless = is_harmless_dyn_cast(
+                                    item,
+                                    func,
+                                    interns,
+                                    heap.std_crate_ids(),
+                                    Some(*v),
+                                    op.result,
+                                    kind,
+                                    *from,
+                                    *to,
+                                );
+                                if !harmless && (tp.is_none() || fp != tp) {
+                                    collect_dyn_principals_in_ty(
+                                        types,
+                                        *from,
+                                        &mut idx.opaque_principals,
+                                    );
+                                    collect_dyn_principals_in_ty(
+                                        types,
+                                        *to,
+                                        &mut idx.opaque_principals,
+                                    );
+                                }
+                            }
+                            CastKind::PointerWithExposedProvenance => {
                                 let fp = direct_dyn_ty_and_principal(types, *from).map(|(_, d)| d);
                                 let tp = direct_dyn_ty_and_principal(types, *to).map(|(_, d)| d);
                                 if tp.is_none() || fp != tp {
+                                    collect_dyn_principals_in_ty(
+                                        types,
+                                        *from,
+                                        &mut idx.opaque_principals,
+                                    );
                                     collect_dyn_principals_in_ty(
                                         types,
                                         *to,
@@ -4395,7 +4666,24 @@ impl<F: Borrow<Func>> ReachabilityCx<'_, F> {
                                 let is_auth_any_downcast = fp.is_some_and(|d| {
                                     discovery.authenticated_any_principals.contains(&d)
                                 }) && tp.is_none();
-                                if !is_auth_any_downcast && (tp.is_none() || fp != tp) {
+                                let harmless = is_harmless_dyn_cast(
+                                    item,
+                                    func,
+                                    interns,
+                                    heap.std_crate_ids(),
+                                    Some(*v),
+                                    op.result,
+                                    kind,
+                                    *from,
+                                    *to,
+                                );
+                                if !is_auth_any_downcast && !harmless && (tp.is_none() || fp != tp)
+                                {
+                                    collect_dyn_principals_in_ty(
+                                        types,
+                                        *from,
+                                        &mut idx.opaque_principals,
+                                    );
                                     collect_dyn_principals_in_ty(
                                         types,
                                         *to,
@@ -4863,6 +5151,161 @@ fn ptr_pointee_unpeeled_fn_ptr(types: &TypeTable, ty: TypeId) -> Option<TypeId> 
         }
         _ => None,
     }
+}
+
+/// Returns `true` iff `root` is computed purely from compile-time `ConstTree::Scalar` literals
+/// and/or slice/`str` lengths (`UnaryOp::PtrMetadata` on `str`/`[T]` pointers/refs, or
+/// `StandardOperation::StrLen`) via copies, moves, integer casts, and integer ops — carrying zero
+/// pointer provenance (e.g. `NonNull::dangling()` alignment constants or
+/// `core::fmt::Arguments::from_str`'s `(s.len() << 1) | 1` tagged pointer).
+pub(super) fn is_provenance_free_int(func: &Func, types: &TypeTable, root: ValueId) -> bool {
+    let mut def_op: HashMap<ValueId, &mires_jir_ssa::repr::OpKind> = HashMap::new();
+    for block in &func.blocks {
+        for op in block.all_ops() {
+            if let Some(res) = op.result {
+                def_op.insert(res, &op.kind);
+            }
+        }
+    }
+    let mut stack = vec![root];
+    let mut seen: BTreeSet<ValueId> = BTreeSet::new();
+    let mut steps = 0usize;
+    while let Some(v) = stack.pop() {
+        if !seen.insert(v) {
+            continue;
+        }
+        steps += 1;
+        if steps > 24 {
+            return false;
+        }
+        let Some(kind) = def_op.get(&v) else {
+            return false;
+        };
+        match kind {
+            OpKind::Const(ConstTree::Scalar { .. }) => {}
+            OpKind::Const(ConstTree::Variant { fields, .. }) if fields.is_empty() => {}
+            OpKind::Const(ConstTree::Aggregate(fields)) if fields.len() == 1 => {
+                // Transparent wrapper around a provenance-free scalar or fieldless enum constant
+                // (e.g. `core::mem::Alignment(AlignmentEnum::_Align1Shl2)`).
+                match &fields[0] {
+                    ConstTree::Scalar { .. } => {}
+                    ConstTree::Variant { fields: vf, .. } if vf.is_empty() => {}
+                    ConstTree::Unit
+                    | ConstTree::Str(_)
+                    | ConstTree::Aggregate(_)
+                    | ConstTree::Variant { .. }
+                    | ConstTree::Reference(_)
+                    | ConstTree::Slice(_)
+                    | ConstTree::Global { .. }
+                    | ConstTree::Address(_)
+                    | ConstTree::Dyn { .. }
+                    | ConstTree::SliceAddress { .. }
+                    | ConstTree::StaticField { .. }
+                    | ConstTree::StaticSlice { .. }
+                    | ConstTree::ConstSlot { .. } => return false,
+                }
+            }
+            OpKind::Aggregate { ty, fields, .. }
+                if fields.len() == 1
+                    && types.get(*ty).is_some_and(|d| d.js.transparent.is_some()) =>
+            {
+                stack.push(fields[0]);
+            }
+            OpKind::Call {
+                semantic: CallSemantic::Standard(StandardOperation::StrLen),
+                ..
+            } => {}
+            OpKind::Unary {
+                op: UnaryOp::PtrMetadata,
+                v: ptr_v,
+                ..
+            } => {
+                // Slice / `str` metadata is a plain `usize` length with zero pointer provenance.
+                let is_seq_meta = func.ty(*ptr_v).is_some_and(|t| {
+                    matches!(
+                        types.get(peel_pattern_ty(types, t)).map(|d| &d.kind),
+                        Some(
+                            TypeKind::Reference { pointee, .. }
+                                | TypeKind::RawPointer { pointee, .. }
+                        ) if matches!(
+                            types.get(types.peeled(*pointee)).map(|d| &d.kind),
+                            Some(TypeKind::Str | TypeKind::Slice(_))
+                        )
+                    )
+                });
+                if !is_seq_meta {
+                    return false;
+                }
+            }
+            OpKind::Copy(s)
+            | OpKind::Move(s)
+            | OpKind::Cast {
+                kind: CastKind::IntToInt | CastKind::Subtype,
+                v: s,
+                ..
+            }
+            | OpKind::Unary {
+                op: UnaryOp::Not | UnaryOp::Neg,
+                v: s,
+                ..
+            } => stack.push(*s),
+            OpKind::Binary {
+                op:
+                    BinaryOp::Add
+                    | BinaryOp::AddUnchecked
+                    | BinaryOp::Sub
+                    | BinaryOp::SubUnchecked
+                    | BinaryOp::Mul
+                    | BinaryOp::MulUnchecked
+                    | BinaryOp::Div
+                    | BinaryOp::Rem
+                    | BinaryOp::BitXor
+                    | BinaryOp::BitAnd
+                    | BinaryOp::BitOr
+                    | BinaryOp::Shl
+                    | BinaryOp::ShlUnchecked
+                    | BinaryOp::Shr
+                    | BinaryOp::ShrUnchecked,
+                l,
+                r,
+                ty,
+            } if matches!(
+                types.get(peel_pattern_ty(types, *ty)).map(|d| &d.kind),
+                Some(TypeKind::Integer { .. })
+            ) =>
+            {
+                stack.push(*l);
+                stack.push(*r);
+            }
+            OpKind::Binary { .. }
+            | OpKind::Const(_)
+            | OpKind::Aggregate { .. }
+            | OpKind::Repeat { .. }
+            | OpKind::Field { .. }
+            | OpKind::SetField { .. }
+            | OpKind::Discriminant(_)
+            | OpKind::SetDiscriminant { .. }
+            | OpKind::CellAlloc(_)
+            | OpKind::CellLoad(_)
+            | OpKind::CellStore { .. }
+            | OpKind::BorrowView { .. }
+            | OpKind::RawView { .. }
+            | OpKind::SliceView { .. }
+            | OpKind::Deref(_)
+            | OpKind::StoreThrough { .. }
+            | OpKind::Cast { .. }
+            | OpKind::Call { .. }
+            | OpKind::Intrinsic { .. }
+            | OpKind::Host { .. }
+            | OpKind::Drop { .. }
+            | OpKind::Assert { .. }
+            | OpKind::SpillRead(_)
+            | OpKind::SpillWrite { .. }
+            | OpKind::NativeMap(_)
+            | OpKind::VtableEq { .. } => return false,
+        }
+    }
+    true
 }
 
 fn is_same_pointee_fn_ptr_cast(types: &TypeTable, from: TypeId, to: TypeId) -> bool {
@@ -5446,15 +5889,26 @@ impl CellFnPtrConstScanner<'_> {
             }
             match tree {
                 ConstTree::Unit => {}
-                ConstTree::Address(_) => {
-                    let zst_pointee = matches!(
+                ConstTree::Address(_) | ConstTree::Scalar { .. } => {
+                    // `peeled` is already known not to be `TypeKind::FnPtr` (checked above).
+                    // A bare compile-time provenance-less `Address`/`Scalar` stored in a raw
+                    // pointer (e.g. `ptr::null()`, `NonNull::dangling()`, or
+                    // `core::fmt::Arguments::from_str`'s tagged `(len << 1 | 1)`
+                    // `NonNull<rt::Argument>`) has no backing JS allocation and cannot hold or
+                    // forge a function pointer.
+                    let harmless_raw_addr = matches!(
                         self.types.get(peeled).map(|d| &d.kind),
-                        Some(
-                            TypeKind::Reference { pointee, .. }
-                                | TypeKind::RawPointer { pointee, .. }
-                        ) if self.types.is_zst(*pointee)
-                    );
-                    if !zst_pointee {
+                        Some(TypeKind::RawPointer { pointee, .. })
+                            if self
+                                .types
+                                .get(*pointee)
+                                .is_some_and(|d| d.layout.is_sized())
+                    ) || (matches!(tree, ConstTree::Address(_))
+                        && matches!(
+                            self.types.get(peeled).map(|d| &d.kind),
+                            Some(TypeKind::Reference { pointee, .. }) if self.types.is_zst(*pointee)
+                        ));
+                    if !harmless_raw_addr {
                         collect_fn_ptrs_in_ty(
                             self.types,
                             self.interns,
@@ -5568,10 +6022,7 @@ impl CellFnPtrConstScanner<'_> {
                         );
                     }
                 }
-                ConstTree::Scalar { .. }
-                | ConstTree::Str(_)
-                | ConstTree::SliceAddress { .. }
-                | ConstTree::Global { .. } => {
+                ConstTree::Str(_) | ConstTree::SliceAddress { .. } | ConstTree::Global { .. } => {
                     collect_fn_ptrs_in_ty(self.types, self.interns, ty, &mut self.out.opaque_keys);
                 }
                 ConstTree::Aggregate(fields) => match self.types.get(peeled).map(|d| &d.kind) {
@@ -5725,7 +6176,12 @@ impl<F: Borrow<Func>> ReachabilityCx<'_, F> {
             if crate::link::compile::is_weak_getrandom_fallback(item) {
                 continue;
             }
-            if item.linkage.is_exported() || item.linkage.is_root() {
+            // Rust's internal `#[lang = "panic_impl"]` (`rust_begin_unwind`) is `Linkage::Rooted`
+            // solely to survive DCE for internal Rust panics; external JS cannot call it or pass
+            // forged `PanicInfo` / `fmt::Arguments` formatter function pointers.
+            let is_external_root_sig = item.linkage.is_exported()
+                || (item.linkage.is_root() && item.jir.semantic() != Some(BodySemantic::PanicImpl));
+            if is_external_root_sig {
                 if let (Some(body), Some(interns)) = (item.jir.body_ref(), item.jir.interns()) {
                     let types = &interns.types;
                     if let Some(sig) = body.fn_signature() {
@@ -5835,7 +6291,17 @@ impl<F: Borrow<Func>> ReachabilityCx<'_, F> {
             };
             let types = &interns.types;
             let is_alloc_backing = is_alloc_backing_fn_ptr_item(item, interns);
-            for block in &func.blocks {
+            let live_blocks = live_blocks_with_const_switches(
+                func,
+                table,
+                interns,
+                func_returns_never(func, types),
+                !has_custom_panic_hook,
+            );
+            for (bi, block) in func.blocks.iter().enumerate() {
+                if !live_blocks[bi] {
+                    continue;
+                }
                 for op in block.all_ops() {
                     let res_ty = op.result.and_then(|r| func.ty(r));
                     match &op.kind {
@@ -5852,7 +6318,7 @@ impl<F: Borrow<Func>> ReachabilityCx<'_, F> {
                                 .scan(tree, ty);
                             }
                         }
-                        OpKind::Cast { kind, from, to, .. } => match kind {
+                        OpKind::Cast { kind, v, from, to } => match kind {
                             CastKind::PointerCoercion => {
                                 if let Some(to_key) = fn_ptr_key_of(types, interns, *to) {
                                     if let Some(from_key) = fn_ptr_key_of(types, interns, *from) {
@@ -5908,11 +6374,74 @@ impl<F: Borrow<Func>> ReachabilityCx<'_, F> {
                                 collect_fn_ptrs_in_ty(types, interns, *to, &mut idx.opaque_keys);
                             }
                             CastKind::Transmute => {
-                                let safe = is_same_pointee_fn_ptr_cast(types, *from, *to)
+                                let ptr_to_int = matches!(
+                                    types.get(peel_pattern_ty(types, *to)).map(|d| &d.kind),
+                                    Some(TypeKind::Integer { .. })
+                                ) && ptr_or_niche_option_elem(types, *from)
+                                    .is_some();
+                                let const_int_to_raw_ptr = is_int_or_numeric_enum_ty(types, *from)
+                                    && matches!(
+                                        types.get(peel_pattern_ty(types, *to)).map(|d| &d.kind),
+                                        Some(TypeKind::RawPointer { pointee, .. })
+                                            if types.get(*pointee).is_some_and(|d| d.layout.is_sized())
+                                    )
+                                    && is_provenance_free_int(func, types, *v);
+                                let safe = ptr_to_int
+                                    || const_int_to_raw_ptr
+                                    || is_same_pointee_fn_ptr_cast(types, *from, *to)
                                     || is_identity_or_maybe_uninit_fn_ptr_transmute(
                                         types, *from, *to,
                                     );
-                                if !safe {
+                                if safe {
+                                    // Identity / same-pointee / MaybeUninit transmute preserves fn-ptr provenance.
+                                } else if let Some(to_key) = fn_ptr_key_of(types, interns, *to) {
+                                    // Direct `FnPtr -> FnPtr` or `FnDef -> FnPtr` transmute (e.g.
+                                    // `core::fmt::rt::Argument` erasing `fn(&T, &mut Formatter)` to
+                                    // `fn(NonNull<()>, &mut Formatter)`): record exact provenance edge
+                                    // instead of tainting `to_key` opaque; opacity still propagates if
+                                    // `from_key` is opaque.
+                                    if let Some(from_key) = fn_ptr_key_of(types, interns, *from) {
+                                        if from_key != to_key {
+                                            subtype_edges
+                                                .entry(from_key)
+                                                .or_default()
+                                                .insert(to_key);
+                                        }
+                                    } else {
+                                        let target =
+                                            match types.get(types.peeled(*from)).map(|d| &d.kind) {
+                                                Some(
+                                                    TypeKind::FnDef {
+                                                        instance: Some(r), ..
+                                                    }
+                                                    | TypeKind::Closure {
+                                                        fn_pointer_shim: Some(r),
+                                                        ..
+                                                    },
+                                                ) => interns.str(r.link_name),
+                                                _ => None,
+                                            };
+                                        if let Some(sym) = target {
+                                            idx.targets
+                                                .entry(to_key)
+                                                .or_default()
+                                                .insert(JsName::from(sym));
+                                        } else {
+                                            collect_fn_ptrs_in_ty(
+                                                types,
+                                                interns,
+                                                *from,
+                                                &mut idx.opaque_keys,
+                                            );
+                                            collect_fn_ptrs_in_ty(
+                                                types,
+                                                interns,
+                                                *to,
+                                                &mut idx.opaque_keys,
+                                            );
+                                        }
+                                    }
+                                } else {
                                     collect_fn_ptrs_in_ty(
                                         types,
                                         interns,
@@ -5928,7 +6457,17 @@ impl<F: Borrow<Func>> ReachabilityCx<'_, F> {
                                 }
                             }
                             CastKind::PtrToPtr => {
-                                let safe = is_same_pointee_fn_ptr_cast(types, *from, *to)
+                                let repr_c_prefix = match (
+                                    ptr_or_niche_option_elem(types, *from),
+                                    ptr_or_niche_option_elem(types, *to),
+                                ) {
+                                    (Some((ea, true)), Some((eb, true))) => {
+                                        is_repr_c_struct_prefix_pair(types, ea, eb)
+                                    }
+                                    _ => false,
+                                };
+                                let safe = repr_c_prefix
+                                    || is_same_pointee_fn_ptr_cast(types, *from, *to)
                                     || (is_alloc_backing
                                         && is_alloc_u8_fn_ptr_cast(types, *from, *to))
                                     || ptr_pointee_unpeeled_fn_ptr(types, *to).is_some_and(|pt| {
@@ -5971,21 +6510,86 @@ impl<F: Borrow<Func>> ReachabilityCx<'_, F> {
                             ..
                         } => {
                             if IntrinsicId::from_interns(interns, *iname).is_transmute() {
-                                let safe = args.len() == 1
+                                let fn_ptr_transmute_handled = args.len() == 1
                                     && (targs.is_empty() || targs.len() == 2)
                                     && func.ty(args[0]).zip(res_ty).is_some_and(|(s, d)| {
-                                        (is_same_pointee_fn_ptr_cast(types, s, d)
-                                            || is_identity_or_maybe_uninit_fn_ptr_transmute(
-                                                types, s, d,
-                                            ))
-                                            && (targs.len() != 2
-                                                || is_same_pointee_fn_ptr_cast(
-                                                    types, targs[0], targs[1],
-                                                )
-                                                || is_identity_or_maybe_uninit_fn_ptr_transmute(
-                                                    types, targs[0], targs[1],
-                                                ))
+                                        let targs_match = targs.is_empty()
+                                            || (types.peeled(targs[0]) == types.peeled(s)
+                                                && types.peeled(targs[1]) == types.peeled(d));
+                                        if !targs_match {
+                                            return false;
+                                        }
+                                        let Some(to_key) = fn_ptr_key_of(types, interns, d) else {
+                                            return false;
+                                        };
+                                        if let Some(from_key) = fn_ptr_key_of(types, interns, s) {
+                                            if from_key != to_key {
+                                                subtype_edges
+                                                    .entry(from_key)
+                                                    .or_default()
+                                                    .insert(to_key);
+                                            }
+                                            true
+                                        } else {
+                                            let target = match types
+                                                .get(types.peeled(s))
+                                                .map(|desc| &desc.kind)
+                                            {
+                                                Some(
+                                                    TypeKind::FnDef {
+                                                        instance: Some(r), ..
+                                                    }
+                                                    | TypeKind::Closure {
+                                                        fn_pointer_shim: Some(r),
+                                                        ..
+                                                    },
+                                                ) => interns.str(r.link_name),
+                                                _ => None,
+                                            };
+                                            if let Some(sym) = target {
+                                                idx.targets
+                                                    .entry(to_key)
+                                                    .or_default()
+                                                    .insert(JsName::from(sym));
+                                                true
+                                            } else {
+                                                false
+                                            }
+                                        }
                                     });
+                                let safe = fn_ptr_transmute_handled
+                                    || (args.len() == 1
+                                        && (targs.is_empty() || targs.len() == 2)
+                                        && func.ty(args[0]).zip(res_ty).is_some_and(|(s, d)| {
+                                            let pair_ok = |a: TypeId, b: TypeId| {
+                                                let ptr_to_int = matches!(
+                                                    types
+                                                        .get(peel_pattern_ty(types, b))
+                                                        .map(|desc| &desc.kind),
+                                                    Some(TypeKind::Integer { .. })
+                                                ) && ptr_or_niche_option_elem(types, a).is_some();
+                                                let const_int_to_raw_ptr = is_int_or_numeric_enum_ty(
+                                                    types, a,
+                                                ) && matches!(
+                                                    types
+                                                        .get(peel_pattern_ty(types, b))
+                                                        .map(|desc| &desc.kind),
+                                                    Some(TypeKind::RawPointer { pointee, .. })
+                                                        if types
+                                                            .get(*pointee)
+                                                            .is_some_and(|desc| desc.layout.is_sized())
+                                                ) && is_provenance_free_int(func, types, args[0]);
+                                                ptr_to_int
+                                                    || const_int_to_raw_ptr
+                                                    || is_same_pointee_fn_ptr_cast(types, a, b)
+                                                    || is_identity_or_maybe_uninit_fn_ptr_transmute(
+                                                        types, a, b,
+                                                    )
+                                            };
+                                            pair_ok(s, d)
+                                                && (targs.len() != 2
+                                                    || pair_ok(targs[0], targs[1]))
+                                        }));
                                 if !safe {
                                     for &ty in targs {
                                         collect_fn_ptrs_in_ty(
@@ -7949,24 +8553,41 @@ fn classify_host_payload_effect(payload: &HostPayload, interns: &Interns) -> Hos
     }
 }
 
-/// Computes the blocks reachable from `RBlockId(0)` when no custom panic hook can be installed
-/// (`StandardOperation::PanicHasCustomHook` always evaluates to `false` / `0`), pruning dead
-/// `panic_handler_with_hook` / `invoke_custom_hook` arms before `post_dce::panic_hook` runs.
+pub(super) fn func_returns_never(func: &Func, types: &TypeTable) -> bool {
+    matches!(
+        types.get(types.peeled(func.sig.result)).map(|d| &d.kind),
+        Some(TypeKind::Never)
+    )
+}
+
+/// Computes the blocks reachable from `RBlockId(0)` after pruning unreachable `Switch` arms whose
+/// scrutinee is a proven constant:
+/// - When `fold_custom_panic_hook_false` is `true`, calls to `StandardOperation::PanicHasCustomHook`
+///   fold to `0` (`false`), pruning dead `panic_handler_with_hook` / `invoke_custom_hook` arms.
+/// - When `fold_const_scalars` is `true` (used on diverging `-> !` panic functions where
+///   `post_dce::fold_unused_custom_panic_hook` has already replaced `has_custom_hook()` calls with
+///   `ConstTree::Scalar { bits: 0 }`), `ConstTree::Scalar` values also fold `Switch` arms directly.
 #[expect(
     clippy::too_many_lines,
-    reason = "propagates constant has_custom_panic_hook booleans across single-store cells, block params, and switch edges"
+    reason = "propagates constant scalars and PanicHasCustomHook booleans across single-store cells, block params, and switch edges"
 )]
-fn live_blocks_without_custom_panic_hook(
+pub(super) fn live_blocks_with_const_switches(
     func: &Func,
     table: &BTreeMap<JsName, LinkItem>,
     interns: &Interns,
+    fold_const_scalars: bool,
+    fold_custom_panic_hook_false: bool,
 ) -> Vec<bool> {
     let n = func.blocks.len();
     let mut live = vec![false; n];
     if n == 0 {
         return live;
     }
-    // Pre-scan single-store non-addr-taken cells so `hook_bool` survives local spill cells.
+    if !fold_const_scalars && !fold_custom_panic_hook_false {
+        return vec![true; n];
+    }
+    let types = &interns.types;
+    // Pre-scan single-store non-addr-taken cells so constant scalars survive local spill cells.
     let mut cell_store_counts: Vec<u32> = vec![0; func.cells.len()];
     let mut cell_addr_taken: Vec<bool> = vec![false; func.cells.len()];
     for block in &func.blocks {
@@ -8017,10 +8638,14 @@ fn live_blocks_without_custom_panic_hook(
             }
         }
     }
-    // `Some(b)` = proven constant `b`; `None` (when key present) = conflicted / unknown.
-    let mut hook_bool: HashMap<ValueId, Option<bool>> = HashMap::new();
-    let mut cell_hook_bool: HashMap<CellId, bool> = HashMap::new();
-    let mut const_scalar_bool: HashMap<ValueId, bool> = HashMap::new();
+    // `Some(k)` = proven constant scalar `k` (from `PanicHasCustomHook`, or also `Const(Scalar)`
+    // when `fold_const_scalars` is enabled); `None` (when key present) = conflicted / unknown.
+    let mut known_scalar: HashMap<ValueId, Option<u128>> = HashMap::new();
+    let mut cell_known_scalar: HashMap<CellId, u128> = HashMap::new();
+    // Plain `Const(Scalar)` map used solely for `Eq`/`Ne` comparisons against `known_scalar` when
+    // `!fold_const_scalars` (preserves `has_custom_hook() == false` folding without pruning
+    // unrelated non-diverging constant switches).
+    let mut literal_scalar: HashMap<ValueId, u128> = HashMap::new();
     let mut queue = VecDeque::new();
     live[0] = true;
     queue.push_back(RBlockId(0));
@@ -8029,8 +8654,8 @@ fn live_blocks_without_custom_panic_hook(
         for op in block.all_ops() {
             if let OpKind::CellStore { cell, v } = &op.kind {
                 if cell_store_counts[cell.0 as usize] == 1 && !cell_addr_taken[cell.0 as usize] {
-                    if let Some(Some(val)) = hook_bool.get(v).copied() {
-                        cell_hook_bool.insert(*cell, val);
+                    if let Some(Some(val)) = known_scalar.get(v).copied() {
+                        cell_known_scalar.insert(*cell, val);
                     }
                 }
                 continue;
@@ -8039,15 +8664,15 @@ fn live_blocks_without_custom_panic_hook(
                 continue;
             };
             match &op.kind {
-                OpKind::Const(ConstTree::Scalar { bits: 0, .. }) => {
-                    const_scalar_bool.insert(res, false);
-                }
-                OpKind::Const(ConstTree::Scalar { bits: 1, .. }) => {
-                    const_scalar_bool.insert(res, true);
+                OpKind::Const(ConstTree::Scalar { bits, .. }) => {
+                    literal_scalar.insert(res, *bits);
+                    if fold_const_scalars {
+                        known_scalar.insert(res, Some(*bits));
+                    }
                 }
                 OpKind::Call {
                     callee, semantic, ..
-                } => {
+                } if fold_custom_panic_hook_false => {
                     let is_hook_check = matches!(
                         semantic,
                         CallSemantic::Standard(StandardOperation::PanicHasCustomHook)
@@ -8065,20 +8690,20 @@ fn live_blocks_without_custom_panic_hook(
                                 })
                     );
                     if is_hook_check {
-                        hook_bool.insert(res, Some(false));
+                        known_scalar.insert(res, Some(0));
                     }
                 }
                 OpKind::CellLoad(cell) => {
-                    if let Some(&val) = cell_hook_bool.get(cell) {
-                        hook_bool.insert(res, Some(val));
+                    if let Some(&val) = cell_known_scalar.get(cell) {
+                        known_scalar.insert(res, Some(val));
                     }
                 }
                 OpKind::Copy(src) | OpKind::Move(src) => {
-                    if let Some(val) = hook_bool.get(src).copied() {
-                        hook_bool.insert(res, val);
+                    if let Some(val) = known_scalar.get(src).copied() {
+                        known_scalar.insert(res, val);
                     }
-                    if let Some(&cb) = const_scalar_bool.get(src) {
-                        const_scalar_bool.insert(res, cb);
+                    if let Some(&lit) = literal_scalar.get(src) {
+                        literal_scalar.insert(res, lit);
                     }
                 }
                 OpKind::Unary {
@@ -8086,8 +8711,16 @@ fn live_blocks_without_custom_panic_hook(
                     v,
                     ..
                 } => {
-                    if let Some(Some(val)) = hook_bool.get(v).copied() {
-                        hook_bool.insert(res, Some(!val));
+                    let is_bool = func.ty(*v).is_some_and(|t| {
+                        matches!(
+                            types.get(types.peeled(t)).map(|d| &d.kind),
+                            Some(TypeKind::Bool)
+                        )
+                    });
+                    if is_bool {
+                        if let Some(Some(val)) = known_scalar.get(v).copied() {
+                            known_scalar.insert(res, Some(u128::from((val & 1) == 0)));
+                        }
                     }
                 }
                 OpKind::Binary {
@@ -8097,34 +8730,50 @@ fn live_blocks_without_custom_panic_hook(
                     ..
                 } => {
                     let resolved = match (
-                        hook_bool.get(l).copied().flatten(),
-                        const_scalar_bool.get(r).copied(),
-                        hook_bool.get(r).copied().flatten(),
-                        const_scalar_bool.get(l).copied(),
+                        known_scalar.get(l).copied().flatten(),
+                        known_scalar
+                            .get(r)
+                            .copied()
+                            .flatten()
+                            .or_else(|| literal_scalar.get(r).copied()),
+                        known_scalar.get(r).copied().flatten(),
+                        known_scalar
+                            .get(l)
+                            .copied()
+                            .flatten()
+                            .or_else(|| literal_scalar.get(l).copied()),
                     ) {
-                        (Some(hv), Some(cv), _, _) | (_, _, Some(hv), Some(cv)) => {
-                            Some(if *bin_op == BinaryOp::Eq {
-                                hv == cv
+                        (Some(lv), Some(rv), _, _) | (_, _, Some(rv), Some(lv)) => {
+                            Some(u128::from(if *bin_op == BinaryOp::Eq {
+                                lv == rv
                             } else {
-                                hv != cv
-                            })
+                                lv != rv
+                            }))
                         }
                         _ => None,
                     };
                     if let Some(val) = resolved {
-                        hook_bool.insert(res, Some(val));
+                        known_scalar.insert(res, Some(val));
                     }
                 }
                 OpKind::Cast {
                     kind: CastKind::IntToInt,
                     v,
+                    from,
                     ..
                 } => {
-                    if let Some(val) = hook_bool.get(v).copied() {
-                        hook_bool.insert(res, val);
+                    let from_is_bool = matches!(
+                        types.get(types.peeled(*from)).map(|d| &d.kind),
+                        Some(TypeKind::Bool)
+                    );
+                    if let Some(Some(val)) = known_scalar.get(v).copied() {
+                        if from_is_bool || val == 0 {
+                            known_scalar.insert(res, Some(val));
+                        }
                     }
                 }
                 OpKind::Const(_)
+                | OpKind::Call { .. }
                 | OpKind::Aggregate { .. }
                 | OpKind::Repeat { .. }
                 | OpKind::Field { .. }
@@ -8155,7 +8804,7 @@ fn live_blocks_without_custom_panic_hook(
             }
         }
         let switch_scrut_val = match &block.term {
-            RTerm::Switch { scrut, .. } => hook_bool.get(scrut).copied().flatten(),
+            RTerm::Switch { scrut, .. } => known_scalar.get(scrut).copied().flatten(),
             RTerm::Goto(_)
             | RTerm::Return(_)
             | RTerm::Unreachable
@@ -8170,14 +8819,14 @@ fn live_blocks_without_custom_panic_hook(
             let target_blk = &func.blocks[target.block];
             let mut param_changed = false;
             for (&arg, &param) in target.args.iter().zip(target_blk.params.iter()) {
-                let incoming = hook_bool.get(&arg).copied().flatten();
-                match hook_bool.get(&param).copied() {
+                let incoming = known_scalar.get(&arg).copied().flatten();
+                match known_scalar.get(&param).copied() {
                     None => {
-                        hook_bool.insert(param, incoming);
+                        known_scalar.insert(param, incoming);
                     }
                     Some(prev) if prev != incoming => {
                         if prev.is_some() {
-                            hook_bool.insert(param, None);
+                            known_scalar.insert(param, None);
                             param_changed = true;
                         }
                     }
@@ -8196,8 +8845,7 @@ fn live_blocks_without_custom_panic_hook(
                 push_edge(unwind);
             }
             RTerm::Switch { cases, default, .. } => {
-                if let Some(val) = switch_scrut_val {
-                    let expected = u128::from(val);
+                if let Some(expected) = switch_scrut_val {
                     let chosen = cases
                         .iter()
                         .find(|c| c.value == expected)
@@ -8398,9 +9046,14 @@ fn classify_intercepted_std_call_effect<'a>(
                 VecMethodIntercept::NativeVecAndString => heap.native_string_enabled(),
             };
         if guard_ok {
+            if matches!(std_op, SO::VecLen | SO::VecIsEmpty) {
+                return Some(InterceptedStdCallEffect::PureNonReentrant);
+            }
             if matches!(
                 std_op,
-                SO::VecRemove
+                SO::VecShrinkToFit
+                    | SO::VecFromElem
+                    | SO::VecRemove
                     | SO::VecSwapRemove
                     | SO::VecSplitOff
                     | SO::VecAppend
@@ -9268,8 +9921,13 @@ impl<'a, F: Borrow<Func>> CallEffectGraphBuilder<'a, F> {
                 ok = false;
                 break;
             };
-            let live_blocks =
-                live_blocks_without_custom_panic_hook(callee_func, self.reach.table, interns);
+            let live_blocks = live_blocks_with_const_switches(
+                callee_func,
+                self.reach.table,
+                interns,
+                func_returns_never(callee_func, &interns.types),
+                true,
+            );
             for (bi, block) in callee_func.blocks.iter().enumerate() {
                 if !live_blocks[bi] {
                     continue;
@@ -9311,16 +9969,19 @@ impl<'a, F: Borrow<Func>> CallEffectGraphBuilder<'a, F> {
     fn scan_func_ops(&mut self, idx: EffectFnIdx, func: &Func, interns: &Interns) -> (bool, bool) {
         let heap = self.reach.cx.heap;
         let table = self.reach.table;
-        let live_blocks = (!self.has_custom_panic_hook)
-            .then(|| live_blocks_without_custom_panic_hook(func, table, interns));
+        let live_blocks = live_blocks_with_const_switches(
+            func,
+            table,
+            interns,
+            func_returns_never(func, &interns.types),
+            !self.has_custom_panic_hook,
+        );
         let mut val_provs: Option<HashMap<ValueId, CollectionProv>> = None;
         let mut is_opaque = false;
         let mut may_throw = false;
         for (bi, block) in func.blocks.iter().enumerate() {
-            if let Some(live) = &live_blocks {
-                if !live[bi] {
-                    continue;
-                }
+            if !live_blocks[bi] {
+                continue;
             }
             for op in block.all_ops() {
                 match &op.kind {

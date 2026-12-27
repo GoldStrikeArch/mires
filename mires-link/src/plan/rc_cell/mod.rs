@@ -2309,7 +2309,7 @@ pub(crate) fn plan_and_commit<F: Borrow<Func>>(
                 CallEffects::default(),
             )
         } else {
-            let vtable_idx = reach_cx.build_vtable_index(&reachable);
+            let vtable_idx = reach_cx.build_vtable_index(&reachable, has_custom_panic_hook);
             let fn_ptr_idx = reach_cx.build_fn_ptr_index(&reachable, has_custom_panic_hook);
             let effects = reach_cx.compute_call_effects(
                 &reachable,
