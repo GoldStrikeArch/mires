@@ -394,6 +394,7 @@ pub(super) fn emit_props_support(
         builder_ident: format_ident!("__MiresBuilder_{fn_raw_name}"),
         lit_builder_ident: format_ident!("__MiresLitBuilder_{fn_raw_name}"),
         closure_builder_ident: format_ident!("__MiresClosureBuilder_{fn_raw_name}"),
+        closure0_builder_ident: format_ident!("__MiresClosure0Builder_{fn_raw_name}"),
         missing_ident: format_ident!("__MiresMissing_{fn_raw_name}"),
         set_ident: format_ident!("__MiresSet_{fn_raw_name}"),
         spread_trait_ident: format_ident!("__MiresSpread_{fn_raw_name}"),

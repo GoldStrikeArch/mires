@@ -333,13 +333,19 @@ pub(crate) fn verify_npm_package_static(
     pkg_dir: &Path,
     require_declared_deps: bool,
 ) -> Result<NpmVerifyReport> {
-    verify_npm_package_static_with_bundled(pkg_dir, require_declared_deps, &BTreeSet::new())
+    verify_npm_package_static_with_bundled(
+        pkg_dir,
+        require_declared_deps,
+        &BTreeSet::new(),
+        &BTreeSet::new(),
+    )
 }
 
 pub(crate) fn verify_npm_package_static_with_bundled(
     pkg_dir: &Path,
     require_declared_deps: bool,
     bundled_alias_pkgs: &BTreeSet<String>,
+    user_declared_deps: &BTreeSet<String>,
 ) -> Result<NpmVerifyReport> {
     let manifest = parse_package_manifest(pkg_dir)?;
     let mut violations: Vec<String> = Vec::new();
@@ -530,7 +536,10 @@ pub(crate) fn verify_npm_package_static_with_bundled(
 
     if !bundled_alias_pkgs.is_empty() {
         for (section, dep) in &manifest.declared_dep_entries {
-            if bundled_alias_pkgs.contains(dep) && !actual_imported_pkgs.contains(dep) {
+            if bundled_alias_pkgs.contains(dep)
+                && !user_declared_deps.contains(dep)
+                && !actual_imported_pkgs.contains(dep)
+            {
                 violations.push(format!(
                     "`package.json` `{section}` declares bundled local alias `{dep}`, which was already rewritten to `./_mires_local/...` and is no longer imported externally"
                 ));
@@ -1289,9 +1298,19 @@ mod tests {
         )
         .unwrap();
         let bundled_aliases = BTreeSet::from(["@app/fmt".to_owned()]);
-        let alias_err = verify_npm_package_static_with_bundled(dir.path(), true, &bundled_aliases)
-            .expect_err("bundled alias in peerDependencies must fail verification")
-            .to_string();
+        let alias_err = verify_npm_package_static_with_bundled(
+            dir.path(),
+            true,
+            &bundled_aliases,
+            &BTreeSet::new(),
+        )
+        .expect_err("bundled alias in peerDependencies must fail verification")
+        .to_string();
         assert!(alias_err.contains("@app/fmt"), "{alias_err}");
+
+        // Explicitly user-declared dependency sharing a bundled alias package name MUST pass.
+        let user_declared = BTreeSet::from(["@app/fmt".to_owned()]);
+        verify_npm_package_static_with_bundled(dir.path(), true, &bundled_aliases, &user_declared)
+            .expect("explicitly user-declared dependency sharing a bundled alias name must pass");
     }
 }

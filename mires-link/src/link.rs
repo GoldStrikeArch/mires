@@ -35,6 +35,7 @@ pub(crate) mod thin_lto;
 )]
 pub(crate) use chunks::has_discovered_chunks;
 pub(crate) use chunks::is_chunked;
+pub(crate) use chunks::DevirtWorldPolicy;
 pub(crate) use emit::is_namer_name;
 pub(crate) use emit::EmittedItem;
 pub(crate) use facades::{collect_panic_location_context, item_caller_location_def};
@@ -1283,6 +1284,7 @@ impl<'a> SelectedLane<'a> {
                     &mut prog.core.table,
                     &prog.core.reachable,
                     &prog.core.config.opts,
+                    prog.core.config.devirt_policy,
                 );
                 prog.core.finish_lane(
                     dcx,
@@ -1302,6 +1304,7 @@ impl<'a> SelectedLane<'a> {
                     &mut prog.core.table,
                     &prog.core.reachable,
                     &prog.core.config.opts,
+                    prog.core.config.devirt_policy,
                 );
                 prog.core.finish_lane(
                     dcx,
@@ -1344,6 +1347,7 @@ impl<'a> SelectedLane<'a> {
                     &mut program.core.table,
                     &program.core.reachable,
                     &program.core.config.opts,
+                    program.core.config.devirt_policy,
                     cache_dir.as_deref(),
                     &program.core.cgu_map,
                     program.core.caches,
@@ -10106,6 +10110,492 @@ assert.strictEqual(get_drops(), 2);
                 "{tag}: single-unit ReleaseSpeed eval_pricer should emit both vtable PIC arms:\n{eval_js}\n--- FULL ---\n{single_js}"
             );
         }
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    fn extract_js_function_slice<'a>(js: &'a str, fn_name: &str, tag: &str) -> &'a str {
+        let needle = format!("function {fn_name}(");
+        let idx = js
+            .find(&needle)
+            .unwrap_or_else(|| panic!("{tag}: expected `{needle}` in output:\n{js}"));
+        let slice = &js[idx..];
+        let end = slice[1..]
+            .find("\nfunction ")
+            .map_or(slice.len(), |i| i + 1);
+        &slice[..end]
+    }
+
+    fn pure_dyn_two_vtable_program_items() -> Vec<LinkItem> {
+        use crate::item::LinkJir;
+        use crate::jir::semantic::{
+            AbiSignature, BasicBlock, Body, BodySemantic, Constant, FnBody, InlineHint, Local,
+            LocalId, LocalRole, Operand, OperandKind, Place, Rvalue, Signature, Statement,
+            StatementKind, Terminator,
+        };
+        use crate::jir::types::IntWidth;
+        use mires_object::index_vec::IndexVec;
+
+        let ctx = rsc_dyn_parity_ctx();
+        let mut rt_item = duplicate("__rt", "", Some(90), Some(90));
+        rt_item.kind = ItemKind::Import;
+        rt_item.linkage = Linkage::internal();
+        rt_item.jir = LinkJir::default();
+
+        // Replace `hook_compute` with a pure Rust concrete impl (no React import) so the whole
+        // program has zero React-client taint while retaining two live vtables (`vt_fixed`, `vt_hook`).
+        let mut concrete = ctx.concrete_methods_and_vtables();
+        let pure_second = ctx.item(
+            "hook_compute",
+            RscDynParityCtx::id_of(11),
+            ctx.s_hook_compute,
+            Linkage::internal(),
+            BTreeSet::new(),
+            Body::Function(FnBody {
+                item: RscDynParityCtx::id_of(11),
+                semantic: BodySemantic::Ordinary,
+                signature: Signature {
+                    arguments: vec![ctx.t_ref_hook],
+                    result: ctx.t_i32,
+                    abi: AbiSignature {
+                        parameters: 1,
+                        spread: None,
+                        caller_location: false,
+                        inline: InlineHint::Never,
+                    },
+                },
+                locals: IndexVec::from(vec![
+                    Local {
+                        ty: ctx.t_i32,
+                        role: LocalRole::Return,
+                    },
+                    Local {
+                        ty: ctx.t_ref_hook,
+                        role: LocalRole::Argument,
+                    },
+                ]),
+                blocks: IndexVec::from(vec![BasicBlock {
+                    cleanup: false,
+                    statements: vec![Statement {
+                        kind: StatementKind::Assign {
+                            destination: Place {
+                                local: LocalId(0),
+                                projection: Vec::new(),
+                                ty: ctx.t_i32,
+                            },
+                            value: Rvalue::Use(Operand {
+                                ty: ctx.t_i32,
+                                kind: OperandKind::Constant(Constant::Scalar {
+                                    bits: 99,
+                                    width: IntWidth::W32,
+                                }),
+                            }),
+                        },
+                    }],
+                    terminator: Terminator::Return,
+                }]),
+            }),
+        );
+        concrete[1] = pure_second;
+
+        let mut items = vec![rt_item];
+        items.extend(concrete);
+        items.push(ctx.eval_pricer());
+        items.push(ctx.caller(RscDynCallerSpec {
+            name: "fixedTotal",
+            sym: ctx.s_fixed_total,
+            id: RscDynParityCtx::id_of(15),
+            concrete_ty: ctx.t_fixed,
+            ref_ty: ctx.t_ref_fixed,
+            vt_name: "vt_fixed",
+            extra_jsx: false,
+        }));
+        let mut heavy_caller = ctx.caller(RscDynCallerSpec {
+            name: "LivePanel",
+            sym: ctx.s_live_panel,
+            id: RscDynParityCtx::id_of(16),
+            concrete_ty: ctx.t_hook,
+            ref_ty: ctx.t_ref_hook,
+            vt_name: "vt_hook",
+            extra_jsx: false,
+        });
+        heavy_caller.linkage = Linkage::exported("LivePanel".into()).with_chunk("heavy".to_owned());
+        items.push(heavy_caller);
+        items
+    }
+
+    #[test]
+    fn chunked_release_speed_restores_vtable_pic_when_rsc_boundary_inactive() {
+        use crate::opts::{ChunkExt, DiscoverChunks, Opts, Profile, RuntimeDelivery, ThinLtoMode};
+
+        let dir = rsc_test_temp_dir("chunked_vtable_pic_restored");
+        let empty_specs = BTreeSet::new();
+
+        // 1. Plain `chunk = "heavy"` crate (`RscSplitMode::Off`) MUST run full whole-program
+        //    CHA / `ssa_pic` / `vtable_pics` in both Monolithic and ThinLTO `ReleaseSpeed`.
+        for (tag, thin_lto) in [
+            ("plain_chunk_mono", ThinLtoMode::Off),
+            ("plain_chunk_thin", ThinLtoMode::On),
+        ] {
+            let sub = dir.join(tag);
+            fs::create_dir_all(&sub).unwrap();
+            let out_path = sub.join("heavy_app.mjs");
+            let opts = Opts::for_profile(Profile::ReleaseSpeed)
+                .with_thin_lto(thin_lto)
+                .with_discover_chunks(DiscoverChunks::Auto)
+                .with_chunk_ext(ChunkExt::Mjs)
+                .with_runtime(RuntimeDelivery::None)
+                .with_minify(crate::opts::MinifyMode::Off);
+            let dcx = Sink::new();
+            let _primary = resolve_with_rsc_mode_and_specs(
+                &dcx,
+                &opts,
+                &BTreeMap::new(),
+                pure_dyn_two_vtable_program_items(),
+                "heavy_app",
+                Some(&out_path),
+                crate::env::RscSplitMode::Off,
+                &empty_specs,
+                &[],
+            );
+            assert_eq!(dcx.errors(), 0, "{tag}: unexpected errors");
+            let shared_js = fs::read_to_string(sub.join("shared.mjs")).unwrap();
+            let eval_js = extract_js_function_slice(&shared_js, "eval_pricer", tag);
+            assert!(
+                eval_js.contains("fixed_compute") && eval_js.contains("hook_compute"),
+                "{tag}: plain chunked ReleaseSpeed eval_pricer must emit both vtable PIC arms:\n{eval_js}\n--- FULL ---\n{shared_js}"
+            );
+        }
+
+        // 2. SSR-chunked crate (`chunk = "ssr"` importing `react-dom/server`, ZERO client taint)
+        //    under `RscSplitMode::Auto` MUST also run full whole-program CHA / PIC.
+        for (tag, thin_lto) in [
+            ("ssr_chunk_mono", ThinLtoMode::Off),
+            ("ssr_chunk_thin", ThinLtoMode::On),
+        ] {
+            let sub = dir.join(tag);
+            fs::create_dir_all(&sub).unwrap();
+            let out_path = sub.join("ssr_app.mjs");
+            let mut items = pure_dyn_two_vtable_program_items();
+            // Build `renderSsr` with a real JIR body + ThinSummary calling `$__ext_renderToString`
+            // from `react-dom/server`, matching compiled Rust SSR exports so ThinLTO Stage 1 has
+            // complete summaries (zero `ANY_MISSING_SUMMARY`).
+            let mut imp_ssr = duplicate(
+                "$__ext_jsx",
+                "import { renderToString as $__ext_jsx } from \"react-dom/server\";\n",
+                Some(301),
+                Some(301),
+            );
+            imp_ssr.kind = ItemKind::Import;
+            imp_ssr.linkage = Linkage::internal();
+            imp_ssr.debug_path = "react-dom/server".to_owned();
+            imp_ssr.jir = crate::item::LinkJir::default();
+
+            let ctx = rsc_dyn_parity_ctx();
+            let mut render_ssr = ctx.caller(RscDynCallerSpec {
+                name: "renderSsr",
+                sym: ctx.s_live_panel,
+                id: RscDynParityCtx::id_of(17),
+                concrete_ty: ctx.t_fixed,
+                ref_ty: ctx.t_ref_fixed,
+                vt_name: "vt_fixed",
+                extra_jsx: true,
+            });
+            render_ssr.linkage = Linkage::exported("renderSsr".into()).with_chunk("ssr".to_owned());
+            items.push(imp_ssr);
+            items.push(render_ssr);
+
+            let opts = Opts::for_profile(Profile::ReleaseSpeed)
+                .with_thin_lto(thin_lto)
+                .with_discover_chunks(DiscoverChunks::Auto)
+                .with_chunk_ext(ChunkExt::Mjs)
+                .with_runtime(RuntimeDelivery::None)
+                .with_minify(crate::opts::MinifyMode::Off);
+            let dcx = Sink::new();
+            let _primary = resolve_with_rsc_mode_and_specs(
+                &dcx,
+                &opts,
+                &BTreeMap::new(),
+                items,
+                "ssr_app",
+                Some(&out_path),
+                crate::env::RscSplitMode::Auto,
+                &empty_specs,
+                &[],
+            );
+            assert_eq!(dcx.errors(), 0, "{tag}: unexpected errors");
+            let shared_js = fs::read_to_string(sub.join("ssr_app.shared.mjs")).unwrap();
+            let eval_js = extract_js_function_slice(&shared_js, "eval_pricer", tag);
+            assert!(
+                eval_js.contains("fixed_compute") && eval_js.contains("hook_compute"),
+                "{tag}: SSR-chunked crate with zero client taint must emit both vtable PIC arms:\n{eval_js}\n--- FULL ---\n{shared_js}"
+            );
+        }
+
+        // 3. `use-client = true` (`RscSplitMode::AlwaysPrimary`) chunked crate with a client
+        //    primary export and a plain `chunk = "heavy"` export MUST run full CHA / PIC.
+        for (tag, thin_lto) in [
+            ("always_primary_chunk_mono", ThinLtoMode::Off),
+            ("always_primary_chunk_thin", ThinLtoMode::On),
+        ] {
+            let sub = dir.join(tag);
+            fs::create_dir_all(&sub).unwrap();
+            let out_path = sub.join("client_app.mjs");
+            let mut items = rsc_dyn_parity_program_items();
+            for item in &mut items {
+                if item.name.as_str() == "fixedTotal" {
+                    item.linkage =
+                        Linkage::exported("fixedTotal".into()).with_chunk("heavy".to_owned());
+                }
+            }
+            let opts = Opts::for_profile(Profile::ReleaseSpeed)
+                .with_thin_lto(thin_lto)
+                .with_discover_chunks(DiscoverChunks::Auto)
+                .with_chunk_ext(ChunkExt::Mjs)
+                .with_runtime(RuntimeDelivery::None)
+                .with_minify(crate::opts::MinifyMode::Off);
+            let dcx = Sink::new();
+            let primary = resolve_with_rsc_mode_and_specs(
+                &dcx,
+                &opts,
+                &BTreeMap::new(),
+                items,
+                "client_app",
+                Some(&out_path),
+                crate::env::RscSplitMode::AlwaysPrimary,
+                &empty_specs,
+                &[],
+            );
+            assert_eq!(dcx.errors(), 0, "{tag}: unexpected errors");
+            assert!(
+                primary.starts_with("\"use client\";\n"),
+                "{tag}: AlwaysPrimary primary must keep use client:\n{primary}"
+            );
+            let shared_js = fs::read_to_string(sub.join("client_app.shared.mjs")).unwrap();
+            let eval_js = extract_js_function_slice(&shared_js, "eval_pricer", tag);
+            assert!(
+                eval_js.contains("fixed_compute") && eval_js.contains("hook_compute"),
+                "{tag}: AlwaysPrimary chunked crate must emit both vtable PIC arms:\n{eval_js}\n--- FULL ---\n{shared_js}"
+            );
+        }
+
+        // 4. `RscSplitMode::Auto` crate where ALL exports are `AllClient` MUST run full CHA / PIC.
+        for (tag, thin_lto) in [
+            ("all_client_auto_mono", ThinLtoMode::Off),
+            ("all_client_auto_thin", ThinLtoMode::On),
+        ] {
+            let sub = dir.join(tag);
+            fs::create_dir_all(&sub).unwrap();
+            let out_path = sub.join("all_client.mjs");
+            let mut items = rsc_dyn_parity_program_items();
+            for item in &mut items {
+                if item.name.as_str() == "fixedTotal" {
+                    item.linkage = Linkage::exported("fixedTotal".into())
+                        .with_chunk(mires_marker_abi::export::LINKAGE_CLIENT_MARKER.to_owned());
+                }
+            }
+            let opts = Opts::for_profile(Profile::ReleaseSpeed)
+                .with_thin_lto(thin_lto)
+                .with_discover_chunks(DiscoverChunks::Auto)
+                .with_chunk_ext(ChunkExt::Mjs)
+                .with_runtime(RuntimeDelivery::None)
+                .with_minify(crate::opts::MinifyMode::Off);
+            let dcx = Sink::new();
+            let primary = resolve_with_rsc_mode_and_specs(
+                &dcx,
+                &opts,
+                &BTreeMap::new(),
+                items,
+                "all_client",
+                Some(&out_path),
+                crate::env::RscSplitMode::Auto,
+                &empty_specs,
+                &[],
+            );
+            assert_eq!(dcx.errors(), 0, "{tag}: unexpected errors");
+            assert!(
+                primary.starts_with("\"use client\";\n"),
+                "{tag}: AllClient primary must keep use client:\n{primary}"
+            );
+            let eval_js = extract_js_function_slice(&primary, "eval_pricer", tag);
+            assert!(
+                eval_js.contains("fixed_compute") && eval_js.contains("hook_compute"),
+                "{tag}: AllClient auto crate must emit both vtable PIC arms:\n{eval_js}\n--- FULL ---\n{primary}"
+            );
+        }
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn rsc_split_runtime_external_has_no_false_warning_and_suggests_js_export_client() {
+        use crate::opts::{ChunkExt, DiscoverChunks, Opts, RuntimeDelivery};
+
+        let dir = rsc_test_temp_dir("runtime_external_rsc_warning");
+        let empty_specs = BTreeSet::new();
+
+        // 1. Mixed crate (pure Rust export calling `__rt.bstr_out` + React client component) under
+        //    `--runtime external` (`./mires_runtime.mjs` and `mires-runtime`) MUST produce ZERO
+        //    false RSC split warnings on the pure Rust export.
+        for (tag, shim_spec) in [
+            ("relative_shim", "./mires_runtime.mjs"),
+            ("bare_shim", "mires-runtime"),
+        ] {
+            let sub = dir.join(tag);
+            fs::create_dir_all(&sub).unwrap();
+            let out_path = sub.join("ext_rt_app.mjs");
+            let (imp_use_state, _) = rsc_test_react_imports();
+            let mut pure_export = duplicate(
+                "formatGreeting",
+                "function formatGreeting(s) { return __rt.bstr_out(s); }\n",
+                Some(401),
+                Some(401),
+            );
+            pure_export
+                .refs
+                .insert(JsName::new(SHIM_NAMESPACE.to_owned()));
+            pure_export.linkage = Linkage::exported("formatGreeting".into());
+
+            let mut counter = duplicate(
+                "Counter",
+                "function Counter() { return $__ext_useState(0); }\n",
+                Some(402),
+                Some(402),
+            );
+            counter
+                .refs
+                .insert(JsName::new("$__ext_useState".to_owned()));
+            counter.linkage = Linkage::exported("Counter".into());
+
+            let opts = Opts::default()
+                .with_discover_chunks(DiscoverChunks::Auto)
+                .with_chunk_ext(ChunkExt::Mjs)
+                .with_runtime(RuntimeDelivery::External {
+                    shim_module: shim_spec.to_owned(),
+                })
+                .with_minify(crate::opts::MinifyMode::Off);
+            let dcx = Sink::new();
+            let barrel = resolve_with_rsc_mode_and_specs(
+                &dcx,
+                &opts,
+                &BTreeMap::new(),
+                vec![imp_use_state, pure_export, counter],
+                "ext_rt_app",
+                Some(&out_path),
+                crate::env::RscSplitMode::Auto,
+                &empty_specs,
+                &[],
+            );
+            assert_eq!(dcx.errors(), 0, "{tag}: unexpected errors");
+            let warnings = dcx.warning_messages();
+            assert!(
+                warnings.is_empty(),
+                "{tag}: `--runtime external` ({shim_spec}) must not falsely flag pure Rust exports, got: {warnings:?}"
+            );
+            assert!(
+                barrel.contains("export { Counter } from \"./ext_rt_app.client.mjs\";")
+                    && barrel.contains("function formatGreeting("),
+                "{tag}: mixed barrel should keep pure export server-safe and split Counter:\n{barrel}"
+            );
+        }
+
+        // 2. When a mixed crate under `--runtime external` ALSO has a real untagged non-React
+        //    external import (`zustand`), the warning must flag ONLY `zustand` (never the runtime
+        //    shim), recommend `#[js_export(client)]` and `use-client = true`, and NEVER suggest
+        //    the invalid `#[component(export, client)]`.
+        let sub = dir.join("real_external_warn");
+        fs::create_dir_all(&sub).unwrap();
+        let out_path = sub.join("warn_app.mjs");
+        let (imp_use_state, _) = rsc_test_react_imports();
+        let mut imp_zustand = duplicate(
+            "$__ext_createStore",
+            "import { create as $__ext_createStore } from \"zustand\";\n",
+            Some(410),
+            Some(410),
+        );
+        imp_zustand.kind = ItemKind::Import;
+        imp_zustand.linkage = Linkage::internal();
+        imp_zustand.debug_path = "zustand".to_owned();
+
+        let mut pure_export = duplicate(
+            "formatGreeting",
+            "function formatGreeting(s) { return __rt.bstr_out(s); }\n",
+            Some(411),
+            Some(411),
+        );
+        pure_export
+            .refs
+            .insert(JsName::new(SHIM_NAMESPACE.to_owned()));
+        pure_export.linkage = Linkage::exported("formatGreeting".into());
+
+        let mut untagged_store = duplicate(
+            "useStore",
+            "function useStore() { return $__ext_createStore(__rt.bstr_out(\"x\")); }\n",
+            Some(412),
+            Some(412),
+        );
+        untagged_store
+            .refs
+            .insert(JsName::new("$__ext_createStore".to_owned()));
+        untagged_store
+            .refs
+            .insert(JsName::new(SHIM_NAMESPACE.to_owned()));
+        untagged_store.linkage = Linkage::exported("useStore".into());
+
+        let mut counter = duplicate(
+            "Counter",
+            "function Counter() { return $__ext_useState(0); }\n",
+            Some(413),
+            Some(413),
+        );
+        counter
+            .refs
+            .insert(JsName::new("$__ext_useState".to_owned()));
+        counter.linkage = Linkage::exported("Counter".into());
+
+        let opts = Opts::default()
+            .with_discover_chunks(DiscoverChunks::Auto)
+            .with_chunk_ext(ChunkExt::Mjs)
+            .with_runtime(RuntimeDelivery::External {
+                shim_module: "./mires_runtime.mjs".to_owned(),
+            })
+            .with_minify(crate::opts::MinifyMode::Off);
+        let dcx = Sink::new();
+        let _barrel = resolve_with_rsc_mode_and_specs(
+            &dcx,
+            &opts,
+            &BTreeMap::new(),
+            vec![
+                imp_use_state,
+                imp_zustand,
+                pure_export,
+                untagged_store,
+                counter,
+            ],
+            "warn_app",
+            Some(&out_path),
+            crate::env::RscSplitMode::Auto,
+            &empty_specs,
+            &[],
+        );
+        assert_eq!(dcx.errors(), 0);
+        let warnings = dcx.warning_messages();
+        assert_eq!(
+            warnings.len(),
+            1,
+            "expected exactly 1 warning: {warnings:?}"
+        );
+        let warn = &warnings[0];
+        assert!(
+            warn.contains("useStore")
+                && warn.contains("zustand")
+                && !warn.contains("formatGreeting")
+                && !warn.contains("./mires_runtime.mjs")
+                && warn.contains("#[js_export(client)]")
+                && warn.contains("use-client = true")
+                && !warn.contains("#[component(export, client)]"),
+            "unexpected RSC split warning text: {warn}"
+        );
 
         fs::remove_dir_all(&dir).unwrap();
     }

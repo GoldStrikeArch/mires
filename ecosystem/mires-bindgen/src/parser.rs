@@ -45,6 +45,16 @@ impl ParsedDtsFile {
         &self.file.warnings
     }
 
+    pub(crate) fn push_decl_warnings(
+        &mut self,
+        warnings: impl IntoIterator<Item = (Option<String>, String)>,
+    ) {
+        for (owner, msg) in warnings {
+            self.file.warnings.push(msg.clone());
+            self.file.decl_warnings.push((owner, msg));
+        }
+    }
+
     pub(crate) fn into_inner(self) -> DtsFile {
         self.file
     }

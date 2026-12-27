@@ -74,6 +74,7 @@ pub(super) struct ExternBuilderLayout<'a> {
     pub(super) builder: &'a Ident,
     pub(super) lit_builder: &'a Ident,
     pub(super) closure_builder: &'a Ident,
+    pub(super) closure0_builder: &'a Ident,
     pub(super) missing: &'a Ident,
     pub(super) set: &'a Ident,
     pub(super) slot_trait: &'a Ident,
@@ -219,6 +220,7 @@ fn emit_extern_companion_builders(layout: &ExternBuilderLayout<'_>) -> TokenStre
     let builder_ident = layout.builder;
     let lit_builder_ident = layout.lit_builder;
     let closure_builder_ident = layout.closure_builder;
+    let closure0_builder_ident = layout.closure0_builder;
     let builder_ty = quote! { #builder_ident #builder_self_args };
 
     quote! {
@@ -267,6 +269,29 @@ fn emit_extern_companion_builders(layout: &ExternBuilderLayout<'_>) -> TokenStre
                 #closure_builder_ident(self)
             }
         }
+
+        #(#cfg_attrs)*
+        #[doc(hidden)]
+        #[repr(transparent)]
+        #[allow(
+            non_camel_case_types,
+            dead_code,
+            reason = "generated external React component zero-arg closure props builder"
+        )]
+        #vis struct #closure0_builder_ident<__MiresB>(__MiresB);
+
+        #(#cfg_attrs)*
+        impl #builder_decl_generics ::mires_react::__private::IntoClosure0Builder
+            for #builder_ty
+        #where_clause
+        {
+            type Closure0Builder = #closure0_builder_ident<Self>;
+
+            #[inline(always)]
+            fn into_closure0_builder(self) -> Self::Closure0Builder {
+                #closure0_builder_ident(self)
+            }
+        }
     }
 }
 
@@ -289,6 +314,7 @@ pub(super) fn emit_extern_component(
     let builder_ident = format_ident!("__MiresExtBuilder_{raw_name}");
     let lit_builder_ident = format_ident!("__MiresExtLitBuilder_{raw_name}");
     let closure_builder_ident = format_ident!("__MiresExtClosureBuilder_{raw_name}");
+    let closure0_builder_ident = format_ident!("__MiresExtClosure0Builder_{raw_name}");
     let missing_ident = format_ident!("__MiresExtMissing_{raw_name}");
     let set_ident = format_ident!("__MiresExtSet_{raw_name}");
     let slot_trait_ident = format_ident!("__MiresExtSlot_{raw_name}");
@@ -342,6 +368,7 @@ pub(super) fn emit_extern_component(
         builder: &builder_ident,
         lit_builder: &lit_builder_ident,
         closure_builder: &closure_builder_ident,
+        closure0_builder: &closure0_builder_ident,
         missing: &missing_ident,
         set: &set_ident,
         slot_trait: &slot_trait_ident,
@@ -387,12 +414,15 @@ pub(super) fn emit_extern_component(
     let required_main_impls = &setter_blocks.required_main_impls;
     let required_lit_impls = &setter_blocks.required_lit_impls;
     let required_closure_impls = &setter_blocks.required_closure_impls;
+    let required_closure0_impls = &setter_blocks.required_closure0_impls;
     let optional_main_methods = &setter_blocks.optional_main_methods;
     let optional_lit_methods = &setter_blocks.optional_lit_methods;
     let optional_closure_methods = &setter_blocks.optional_closure_methods;
+    let optional_closure0_methods = &setter_blocks.optional_closure0_methods;
     let mixin_main_methods = &mixin_methods.main;
     let mixin_lit_methods = &mixin_methods.lit;
     let mixin_closure_methods = &mixin_methods.closure;
+    let mixin_closure0_methods = &mixin_methods.closure0;
 
     let optional_lit_impl = if !optional_lit_methods.is_empty() || !mixin_lit_methods.is_empty() {
         quote! {
@@ -412,6 +442,18 @@ pub(super) fn emit_extern_component(
                 impl #builder_decl_generics #closure_builder_ident<#builder_ty> #where_clause {
                     #(#optional_closure_methods)*
                     #(#mixin_closure_methods)*
+                }
+            }
+        } else {
+            quote! {}
+        };
+    let optional_closure0_impl =
+        if !optional_closure0_methods.is_empty() || !mixin_closure0_methods.is_empty() {
+            quote! {
+                #(#cfg_attrs)*
+                impl #builder_decl_generics #closure0_builder_ident<#builder_ty> #where_clause {
+                    #(#optional_closure0_methods)*
+                    #(#mixin_closure0_methods)*
                 }
             }
         } else {
@@ -461,6 +503,7 @@ pub(super) fn emit_extern_component(
         #(#required_main_impls)*
         #(#required_lit_impls)*
         #(#required_closure_impls)*
+        #(#required_closure0_impls)*
 
         #(#cfg_attrs)*
         impl #builder_decl_generics #builder_ty #where_clause {
@@ -471,6 +514,7 @@ pub(super) fn emit_extern_component(
 
         #optional_lit_impl
         #optional_closure_impl
+        #optional_closure0_impl
 
         #build_impl
 

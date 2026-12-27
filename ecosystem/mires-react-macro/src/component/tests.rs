@@ -362,11 +362,11 @@ fn prop_doc_comments_into_default_spread_ssr_and_hook_sig_expand_cleanly() {
     );
     // #[prop(into)] on required & optional props, plus __mires_spread and From<ProfileCardProps>.
     assert!(
-        out.contains("IntoComponentPropInto < String , __MiresM >"),
+        out.contains("__mires_value : impl :: core :: convert :: Into < String >"),
         "{out}"
     );
     assert!(
-        out.contains("IntoOptionalComponentPropInto < String , __MiresM >"),
+        out.contains("IntoOptionalPropInto < String , __MiresM >"),
         "{out}"
     );
     assert!(out.contains("pub fn __mires_spread"), "{out}");
@@ -1098,10 +1098,10 @@ fn rest_props_internal_and_exported_components_expand_cleanly() {
             && internal.contains("pub fn on_click")
             && internal.contains("pub fn class")
             && internal.contains("pub fn rest")
-            && internal.matches("pub fn disabled").count() == 3
+            && internal.matches("pub fn disabled").count() == 4
             && !internal.contains("__mires_lit_disabled")
             && !internal.contains("__mires_lit_label"),
-        "rest-prop button builder must expose mixins and 3 `disabled` views without __mires_lit_*:\n{internal}"
+        "rest-prop button builder must expose mixins and 4 `disabled` views without __mires_lit_*:\n{internal}"
     );
     assert!(
         internal.contains("match props . 1")
@@ -2073,27 +2073,56 @@ fn component_callbacks_and_lit_builder_emit_clean_setters_without_lit_prefix() {
         out.contains("pub struct __MiresClosureBuilder_Controls"),
         "{out}"
     );
+    assert!(
+        out.contains("pub struct __MiresClosure0Builder_Controls"),
+        "{out}"
+    );
     assert!(out.contains("IntoLitBuilder"), "{out}");
     assert!(out.contains("IntoClosureBuilder"), "{out}");
+    assert!(out.contains("IntoClosure0Builder"), "{out}");
+    // Main setters take concrete declared types (or `Into<T>` ONLY when `#[prop(into)]` is set)
+    // so Rust expected-type inference (`"x".into()`, `.collect()`, `Default::default()`, etc.) works.
     assert!(
-        out.contains("IntoComponentProp < Callback < i32 > , __MiresM >"),
+        out.contains("pub fn title (self , __mires_value : String ,)"),
         "{out}"
     );
     assert!(
-        out.contains("IntoComponentProp < Callback < () > , __MiresM >"),
+        out.contains("pub fn on_change (self , __mires_value : Callback < i32 > ,)"),
         "{out}"
     );
     assert!(
-        out.contains("IntoOptionalComponentProp < Callback < String > , __MiresM >"),
+        out.contains("pub fn on_click (self , __mires_value : Callback < () > ,)"),
         "{out}"
     );
     assert!(
-        out.contains("IntoComponentPropInto < Callback < String > , __MiresM >"),
+        out.contains("pub fn on_reset (mut self , __mires_value : Callback < () >)"),
         "{out}"
     );
     assert!(
         out.contains(
+            "pub fn on_hover < __MiresV : :: core :: convert :: Into < :: core :: option :: Option < Callback < String > >> , >"
+        ),
+        "{out}"
+    );
+    assert!(
+        out.contains(
+            "pub fn on_submit (self , __mires_value : impl :: core :: convert :: Into < Callback < String > > ,)"
+        ),
+        "{out}"
+    );
+    assert!(
+        !out.contains("IntoComponentProp"),
+        "main setters must never use generic IntoComponentProp:\n{out}"
+    );
+    assert!(
+        out.contains(
             "Callback < i32 > : :: mires_react :: __private :: ComponentClosureTarget < __MiresF >"
+        ),
+        "{out}"
+    );
+    assert!(
+        out.contains(
+            "Callback < () > : :: mires_react :: __private :: ComponentClosure0Target < __MiresF >"
         ),
         "{out}"
     );
@@ -2128,12 +2157,18 @@ fn component_callbacks_and_lit_builder_emit_clean_setters_without_lit_prefix() {
         ),
         "{generic}"
     );
+    assert!(
+        generic.contains(
+            "Callback < () > : :: mires_react :: __private :: ComponentClosure0Target < __MiresF >"
+        ),
+        "{generic}"
+    );
     assert!(!generic.contains("where () : 'static"), "{generic}");
     assert!(!generic.contains("__mires_lit_"), "{generic}");
 
-    // Component macro emits identical type-based dispatch for bare `Callback`, generic
-    // `Callback<T>`, qualified `mires_react::Callback`, and type aliases — zero syntactic
-    // `Callback` name matching or `JsCallback` rewrites.
+    // Component macro emits concrete main setters and closure-only trait bounds for bare
+    // `Callback`, generic `Callback<T>`, qualified `mires_react::Callback`, and type aliases —
+    // zero syntactic `Callback` name matching or `JsCallback` rewrites.
     let user_cb = expand_ok(
         "",
         r#"pub fn UserComp(cb: Callback, gen_cb: Callback<i32>, opt: Option<Callback>) -> Element {
@@ -2142,12 +2177,14 @@ fn component_callbacks_and_lit_builder_emit_clean_setters_without_lit_prefix() {
         }"#,
     );
     assert!(
-        user_cb.contains("IntoComponentProp < Callback , __MiresM >")
-            && user_cb.contains("IntoComponentProp < Callback < i32 > , __MiresM >")
-            && user_cb.contains("IntoOptionalComponentProp < Callback , __MiresM >")
+        user_cb.contains("pub fn cb (self , __mires_value : Callback ,)")
+            && user_cb.contains("pub fn gen_cb (self , __mires_value : Callback < i32 > ,)")
+            && user_cb.contains("Callback : :: mires_react :: __private :: ComponentClosureTarget < __MiresF >")
+            && user_cb.contains("Callback : :: mires_react :: __private :: ComponentClosure0Target < __MiresF >")
+            && !user_cb.contains("IntoComponentProp")
             && !user_cb.contains("IntoCallback")
             && !user_cb.contains("IntoOptionalCallback"),
-        "component props must use type-based traits, never syntactic IntoCallback:\n{user_cb}"
+        "component props must keep concrete main setters and closure-only trait dispatch:\n{user_cb}"
     );
     let user_cb_export = expand_ok(
         "export",
@@ -2172,7 +2209,8 @@ fn component_callbacks_and_lit_builder_emit_clean_setters_without_lit_prefix() {
     );
     assert!(
         fn_prop.contains("pub fn f (self , __mires_value : fn (i32) -> i32 ,)")
-            && !fn_prop.contains("IntoComponentProp < fn"),
+            && !fn_prop.contains("ComponentClosureTarget")
+            && !fn_prop.contains("ComponentClosure0Target"),
         "bare fn pointer props must keep direct coercion parameter types:\n{fn_prop}"
     );
 }

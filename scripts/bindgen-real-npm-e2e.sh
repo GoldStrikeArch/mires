@@ -382,7 +382,8 @@ pub fn verify_real_npm_dx_ergonomics(
     let mut_opts = crate::tanstack_react_query::UseMutationOptions::<JsValue>::builder()
         .mutation_fn(|_vars: JsValue| TypedPromise::<JsValue>::resolve(JsValue::from(true)))
         .build();
-    let _mut_res = crate::tanstack_react_query::use_mutation(mut_opts);
+    let mut_res = crate::tanstack_react_query::use_mutation(mut_opts);
+    mut_res.mutate("x".into());
 
     // dayjs: default call, plain-string arg, and default namespace member
     let _now = crate::dayjs::dayjs();

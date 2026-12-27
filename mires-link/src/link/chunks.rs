@@ -260,6 +260,36 @@ pub(crate) struct RscReconcileConfig {
     pub(crate) pre_opt_client_items: BTreeSet<JsName>,
 }
 
+/// Controls whether whole-program closed-world CHA, multi-target `ssa_pic`, and Phase C
+/// `vtable_pics` may specialize indirect `dyn Trait` dispatch during lowering.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) enum DevirtWorldPolicy {
+    /// Whole-program closed-world CHA + speculative vtable PICs (normal single-unit links, plain
+    /// `chunk = "..."` code-split crates, `use-client = true` all-client crates, and
+    /// `RscSplitMode::Auto` crates without an active or pending mixed server/client boundary).
+    #[default]
+    WholeProgram,
+    /// Open-world CHA without speculative vtable PICs: an active or pending mixed RSC
+    /// server/client boundary exists, so shared `dyn Trait` helpers must not acquire speculative
+    /// call edges to client-only vtable methods in release builds.
+    OpenForRscBoundary,
+}
+
+impl DevirtWorldPolicy {
+    #[must_use]
+    pub(crate) const fn allows_whole_program(self) -> bool {
+        matches!(self, Self::WholeProgram)
+    }
+
+    #[must_use]
+    pub(crate) const fn cache_tag(self) -> u8 {
+        match self {
+            Self::WholeProgram => 0,
+            Self::OpenForRscBoundary => 1,
+        }
+    }
+}
+
 /// Upfront-validated effective options and single-vs-split target for one link run.
 pub(crate) struct ResolvedLinkConfig<'a> {
     /// Effective options with attribute-discovered chunks and roles merged.
@@ -268,6 +298,8 @@ pub(crate) struct ResolvedLinkConfig<'a> {
     pub(crate) target: LinkTarget<'a>,
     /// Present when `--rsc-split` is active and `test_main` is `None`.
     pub(crate) rsc_reconcile: Option<RscReconcileConfig>,
+    /// Whether whole-program CHA and speculative vtable PICs are allowed for this link.
+    pub(crate) devirt_policy: DevirtWorldPolicy,
 }
 
 impl<'a> ResolvedLinkConfig<'a> {
@@ -338,6 +370,7 @@ impl<'a> ResolvedLinkConfig<'a> {
                     use_client: false,
                 },
                 rsc_reconcile: None,
+                devirt_policy: DevirtWorldPolicy::WholeProgram,
             });
         }
 
@@ -430,6 +463,7 @@ impl<'a> ResolvedLinkConfig<'a> {
 
         let mut split_rsc_mode = SplitRscMode::Off;
         let mut rsc_reconcile: Option<RscReconcileConfig> = None;
+        let mut devirt_policy = DevirtWorldPolicy::WholeProgram;
         if rsc_split.is_enabled() {
             let resolved_client_specs = resolve_local_client_specifiers(
                 table,
@@ -451,6 +485,7 @@ impl<'a> ResolvedLinkConfig<'a> {
                     out_path,
                     rsc_split,
                     &ctx.client_specifiers,
+                    opts.esm_shim_module(),
                     &BTreeSet::new(),
                     false,
                     false,
@@ -462,14 +497,17 @@ impl<'a> ResolvedLinkConfig<'a> {
                         // the table (e.g. a hook-using trait impl behind dynamic dispatch), keep
                         // optimization passes chunk-safe so post-opt devirtualization/inlining can
                         // promote `Single` -> `Split` without leaking single-unit sentinels or ABI.
-                        if chunks.is_empty()
-                            && analysis.primary_export_count > 1
-                            && analysis.has_any_client_taint
-                            && opts.optimization_report().is_none()
-                        {
-                            let marker_name =
-                                alloc_internal_rsc_chunk_name(esm.shared_chunk(), &unique_chunks);
-                            unique_chunks.push((marker_name, "$mires_rsc_pending".to_owned()));
+                        if analysis.primary_export_count > 1 && analysis.has_any_client_taint {
+                            if rsc_split == RscSplitMode::Auto {
+                                devirt_policy = DevirtWorldPolicy::OpenForRscBoundary;
+                            }
+                            if chunks.is_empty() && opts.optimization_report().is_none() {
+                                let marker_name = alloc_internal_rsc_chunk_name(
+                                    esm.shared_chunk(),
+                                    &unique_chunks,
+                                );
+                                unique_chunks.push((marker_name, "$mires_rsc_pending".to_owned()));
+                            }
                         }
                     }
                     PrimaryRscPlan::AllClient => {
@@ -479,6 +517,7 @@ impl<'a> ResolvedLinkConfig<'a> {
                         split,
                         client_entries,
                     } => {
+                        devirt_policy = DevirtWorldPolicy::OpenForRscBoundary;
                         let marker_name =
                             alloc_internal_rsc_chunk_name(esm.shared_chunk(), &unique_chunks);
                         let first_entry = client_entries
@@ -520,6 +559,7 @@ impl<'a> ResolvedLinkConfig<'a> {
                     use_client: split_rsc_mode.primary_use_client(),
                 },
                 rsc_reconcile,
+                devirt_policy,
             });
         }
 
@@ -565,6 +605,7 @@ impl<'a> ResolvedLinkConfig<'a> {
                 rsc_mode: split_rsc_mode,
             },
             rsc_reconcile,
+            devirt_policy,
         })
     }
 
@@ -608,6 +649,7 @@ impl<'a> ResolvedLinkConfig<'a> {
             out_path,
             reconcile.rsc_split,
             &reconcile.ctx.client_specifiers,
+            self.opts.esm_shim_module(),
             &reconcile.pre_opt_client_items,
             emit_warnings,
             true,
@@ -859,7 +901,7 @@ impl<'a> RscChunkIsolation<'a> {
         let rsc_split = rsc_mode.is_active();
         let empty_specs = BTreeSet::new();
         let client_specifiers = rsc_mode.client_specifiers().unwrap_or(&empty_specs);
-        let taint = RscTaintAnalysis::compute(table, client_specifiers, false);
+        let taint = RscTaintAnalysis::compute(table, client_specifiers, None, false);
         let mut has_universal = false;
         let mut universal_reachable: HashSet<&'a str> = HashSet::new();
         let mut non_client_reachable: HashSet<&'a str> = HashSet::new();
@@ -1538,7 +1580,7 @@ fn extract_import_specifier_from_js(js: &str) -> Option<String> {
 }
 
 fn import_module_specifier(item: &LinkItem) -> Option<Cow<'_, str>> {
-    if item.kind != ItemKind::Import {
+    if item.kind != ItemKind::Import || item.name.as_str() == super::SHIM_NAMESPACE {
         return None;
     }
     if let Some(SynthesizedItem::ExternImport { module, .. }) = item.synthesized.as_ref() {
@@ -1893,11 +1935,32 @@ fn matches_client_specifier(spec: &str, client_specifiers: &BTreeSet<String>) ->
         .is_some_and(|normalized| client_specifiers.contains(&normalized))
 }
 
-fn is_non_react_external_specifier(spec: &str, client_specifiers: &BTreeSet<String>) -> bool {
+fn matches_shim_specifier(spec: &str, shim_module: Option<&str>) -> bool {
+    let Some(shim) = shim_module.filter(|s| !s.is_empty()) else {
+        return false;
+    };
+    if spec == shim {
+        return true;
+    }
+    match (
+        normalize_relative_specifier(spec),
+        normalize_relative_specifier(shim),
+    ) {
+        (Some(a), Some(b)) => a == b,
+        _ => false,
+    }
+}
+
+fn is_non_react_external_specifier(
+    spec: &str,
+    client_specifiers: &BTreeSet<String>,
+    shim_module: Option<&str>,
+) -> bool {
     !spec.is_empty()
         && !is_react_server_specifier(spec)
         && !is_react_client_specifier(spec)
         && !matches_client_specifier(spec, client_specifiers)
+        && !matches_shim_specifier(spec, shim_module)
         && !is_node_builtin_specifier(spec)
 }
 
@@ -2111,6 +2174,7 @@ impl<'a> RscTaintAnalysis<'a> {
     fn compute(
         table: &'a BTreeMap<JsName, LinkItem>,
         client_specifiers: &BTreeSet<String>,
+        shim_module: Option<&str>,
         track_non_react_ext: bool,
     ) -> Self {
         let mut reverse_refs: HashMap<&'a str, Vec<&'a str>> = HashMap::with_capacity(table.len());
@@ -2129,7 +2193,7 @@ impl<'a> RscTaintAnalysis<'a> {
                 {
                     import_client_seeds.push(name_str);
                 } else if track_non_react_ext
-                    && is_non_react_external_specifier(&spec, client_specifiers)
+                    && is_non_react_external_specifier(&spec, client_specifiers, shim_module)
                 {
                     non_react_ext_seeds.push(name_str);
                 }
@@ -2334,6 +2398,7 @@ fn plan_rsc_client_split(
         output,
         RscSplitMode::Auto,
         client_specifiers,
+        None,
         &BTreeSet::new(),
         true,
         false,
@@ -2373,6 +2438,7 @@ fn plan_rsc_client_split_with_hints(
     output: &Path,
     rsc_split: RscSplitMode,
     client_specifiers: &BTreeSet<String>,
+    shim_module: Option<&str>,
     pre_opt_client_items: &BTreeSet<JsName>,
     emit_warnings: bool,
     is_post_opt: bool,
@@ -2413,7 +2479,7 @@ fn plan_rsc_client_split_with_hints(
     }
 
     let primary_export_count = grouped.len();
-    let taint = RscTaintAnalysis::compute(table, client_specifiers, true);
+    let taint = RscTaintAnalysis::compute(table, client_specifiers, shim_module, true);
     let has_any_client_taint = !taint.client_tainted.is_empty();
 
     if emit_warnings {
@@ -2586,7 +2652,7 @@ fn plan_rsc_client_split_with_hints(
         for name in &reached {
             if let Some(item) = table.get(name) {
                 if let Some(spec) = import_module_specifier(item) {
-                    if is_non_react_external_specifier(&spec, client_specifiers) {
+                    if is_non_react_external_specifier(&spec, client_specifiers, shim_module) {
                         ext_specs.insert(spec.into_owned());
                     }
                 }
@@ -2601,7 +2667,8 @@ fn plan_rsc_client_split_with_hints(
             dcx.warn(format!(
                 "mires: RSC auto-split left export(s) ({}) with non-React external import(s) \
                  ({}) in the server barrel; if they call a client-only hook or store, annotate \
-                 them with `#[js_export(client)]` (or add `\"use client\";` to local JS/TS modules)",
+                 them with `#[js_export(client)]`, set `use-client = true` in `Cargo.toml`, \
+                 or add `\"use client\";` to local JS/TS modules",
                 exports_fmt.join(", "),
                 specs_fmt.join(", "),
             ));
@@ -2898,7 +2965,7 @@ mod tests {
         .collect();
 
         let empty_specs = BTreeSet::new();
-        let taint = RscTaintAnalysis::compute(&table, &empty_specs, false);
+        let taint = RscTaintAnalysis::compute(&table, &empty_specs, None, false);
         assert_eq!(
             taint.classify_name(&JsName::new("computeTax".to_owned())),
             RscExportKind::Universal,
@@ -3035,7 +3102,7 @@ mod tests {
         }
 
         let start = std::time::Instant::now();
-        let taint = RscTaintAnalysis::compute(&table, &client_specifiers, true);
+        let taint = RscTaintAnalysis::compute(&table, &client_specifiers, None, true);
         let elapsed = start.elapsed();
         assert!(
             elapsed.as_secs_f64() < 2.0,

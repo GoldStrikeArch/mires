@@ -1133,6 +1133,10 @@ fn expand_component_ssr(comp: &ComponentElement) -> TokenStream {
                             builder_expr = quote! {
                                 ::mires_react::__private::into_closure_builder(#builder_expr) .#ident(#rewritten)
                             };
+                        } else if crate::props_common::is_zero_arg_closure_expr(expr) {
+                            builder_expr = quote! {
+                                ::mires_react::__private::into_closure0_builder(#builder_expr) .#ident(#rewritten)
+                            };
                         } else {
                             builder_expr = quote! { #builder_expr .#ident(#rewritten) };
                         }

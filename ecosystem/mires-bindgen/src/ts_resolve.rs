@@ -11,6 +11,12 @@ use std::path::Path;
 use std::process::{Command, Stdio};
 
 const TS_RESOLVE_SCRIPT: &str = include_str!("ts_resolve.cjs");
+const TSC_WARN_PREFIX: &str = "MIRES_TSC_WARN:";
+
+pub(crate) struct TscResolveOutput {
+    pub(crate) dts: String,
+    pub(crate) decl_warnings: Vec<(Option<String>, String)>,
+}
 
 #[cfg(test)]
 pub(crate) fn resolve_with_tsc(
@@ -18,7 +24,7 @@ pub(crate) fn resolve_with_tsc(
     use_mires_react: bool,
     include: &[String],
 ) -> Result<String, String> {
-    resolve_with_tsc_in(entry_path, use_mires_react, false, include, None)
+    resolve_with_tsc_in(entry_path, use_mires_react, false, include, None).map(|out| out.dts)
 }
 
 #[cfg(test)]
@@ -29,6 +35,7 @@ pub(crate) fn resolve_with_tsc_web(
     include: &[String],
 ) -> Result<String, String> {
     resolve_with_tsc_in(entry_path, use_mires_react, use_mires_web, include, None)
+        .map(|out| out.dts)
 }
 
 pub(crate) fn resolve_with_tsc_in(
@@ -37,7 +44,7 @@ pub(crate) fn resolve_with_tsc_in(
     use_mires_web: bool,
     include: &[String],
     js_root: Option<&Path>,
-) -> Result<String, String> {
+) -> Result<TscResolveOutput, String> {
     let mut cmd = Command::new("node");
     cmd.arg("--no-warnings")
         .arg("-")
@@ -85,7 +92,22 @@ pub(crate) fn resolve_with_tsc_in(
             reason.trim().to_owned()
         });
     }
-    String::from_utf8(output.stdout).map_err(|err| err.to_string())
+    let dts = String::from_utf8(output.stdout).map_err(|err| err.to_string())?;
+    let stderr_text = String::from_utf8_lossy(&output.stderr);
+    let mut decl_warnings = Vec::new();
+    for line in stderr_text.lines() {
+        let Some(rest) = line.strip_prefix(TSC_WARN_PREFIX) else {
+            continue;
+        };
+        if let Some((owner, msg)) = rest.split_once('\t') {
+            let msg = msg.trim();
+            if !msg.is_empty() {
+                let owner_opt = (!owner.trim().is_empty()).then(|| owner.trim().to_owned());
+                decl_warnings.push((owner_opt, msg.to_owned()));
+            }
+        }
+    }
+    Ok(TscResolveOutput { dts, decl_warnings })
 }
 
 #[cfg(test)]
@@ -160,7 +182,8 @@ mod tests {
             )
             .expect(
                 "with js_root, ts_resolve.cjs should find web/tsconfig.json and resolve @/theme",
-            );
+            )
+            .dts;
             assert!(flattened.contains("function applyTheme("), "{flattened}");
             assert!(flattened.contains("mode"), "{flattened}");
         }

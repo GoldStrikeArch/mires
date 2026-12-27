@@ -6676,3 +6676,97 @@ test("runCargoMiresBuild, runCargoMiresBuildSync, and turbopack-loader forward l
     tmp.cleanup();
   }
 });
+
+test("unknown --use-client-default CLI failure surfaces actionable upgrade hint in core and turbopack-loader", async () => {
+  const tmp = makeTempWorkspace("unplugin-cli-version-hint-");
+  try {
+    const fx = writeFixtureArtifacts(tmp.dir);
+    const oldCliStderr = "error: unknown option `--use-client-default=auto` for `build`\n";
+    const unexpectedArgStderr = "error: unexpected argument '--use-client-default' found\n";
+
+    // 1. Direct `formatCargoBuildError` appends upgrade hint for both unknown/unexpected forms,
+    //    and omits it for ordinary Rust compile errors.
+    const formattedUnknown = formatCargoBuildError("`cargo-mires build`", "exit code 2", oldCliStderr);
+    assert.match(formattedUnknown, /older than `unplugin-mires`/);
+    assert.match(formattedUnknown, /@mires\/cli@latest/);
+    assert.match(formattedUnknown, /cargo-mires setup|cargo mires setup/);
+
+    const formattedUnexpected = formatCargoBuildError("`cargo-mires build`", "exit code 2", unexpectedArgStderr);
+    assert.match(formattedUnexpected, /older than `unplugin-mires`/);
+
+    const normalRustErr = formatCargoBuildError(
+      "`cargo-mires build`",
+      "exit code 101",
+      "error[E0425]: cannot find value `x` in this scope\n --> src/lib.rs:3:5\n"
+    );
+    assert.ok(!normalRustErr.includes("older than `unplugin-mires`"));
+
+    // 2. `runCargoMiresBuild` (async), `runCargoMiresBuildSync` (sync), and `turbopack-loader.cjs`
+    //    all surface the upgrade hint when an older `cargo-mires` rejects `--use-client-default`.
+    const mockOldCli = path.join(tmp.dir, "mock-old-022-cli.cjs");
+    fs.writeFileSync(
+      mockOldCli,
+      `process.stderr.write(${JSON.stringify(oldCliStderr)});\nprocess.exit(2);\n`,
+      "utf8"
+    );
+
+    await assert.rejects(
+      () =>
+        runCargoMiresBuild({
+          crateDir: tmp.dir,
+          useClientDefault: "auto",
+          cargoMiresBin: [process.execPath, mockOldCli],
+        }),
+      (err) => {
+        assert.match(err.message, /--use-client-default/);
+        assert.match(err.message, /older than `unplugin-mires`/);
+        assert.match(err.message, /@mires\/cli@latest/);
+        return true;
+      }
+    );
+
+    assert.throws(
+      () =>
+        runCargoMiresBuildSync({
+          crateDir: tmp.dir,
+          useClientDefault: "auto",
+          cargoMiresBin: [process.execPath, mockOldCli],
+        }),
+      (err) => {
+        assert.match(err.message, /--use-client-default/);
+        assert.match(err.message, /older than `unplugin-mires`/);
+        assert.match(err.message, /@mires\/cli@latest/);
+        return true;
+      }
+    );
+
+    const turboLoader = require(path.join(__dirname, "turbopack-loader.cjs"));
+    assert.throws(
+      () =>
+        turboLoader.call(
+          {
+            resourcePath: fx.programPath,
+            getOptions: () => ({
+              crateDir: tmp.dir,
+              projectRoot: tmp.dir,
+              useClientDefault: "auto",
+              cargoMiresBin: [process.execPath, mockOldCli],
+              cacheFile: path.join(tmp.dir, "old-cli-cache.json"),
+            }),
+            addDependency: () => {},
+            addContextDependency: () => {},
+            callback: () => {},
+          },
+          '// mires-turbopack-sentinel:{"chunk":null}\n'
+        ),
+      (err) => {
+        assert.match(err.message, /--use-client-default/);
+        assert.match(err.message, /older than `unplugin-mires`/);
+        assert.match(err.message, /@mires\/cli@latest/);
+        return true;
+      }
+    );
+  } finally {
+    tmp.cleanup();
+  }
+});

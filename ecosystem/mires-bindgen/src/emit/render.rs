@@ -3307,7 +3307,7 @@ impl<'a> EmitContext<'a> {
             );
             let _ = writeln!(
                 inherent_out,
-                "{pad}        ::mires::TypedPromise::from_promise(self.as_value().read::<::mires::Promise>())"
+                "{pad}        ::mires::TypedPromise::from_promise(::mires::Promise::resolve(self.as_value()))"
             );
             let _ = writeln!(inherent_out, "{pad}    }}");
             let _ = writeln!(inherent_out, "{pad}}}\n");
@@ -3323,7 +3323,7 @@ impl<'a> EmitContext<'a> {
         );
         let _ = writeln!(
             trait_out,
-            "{pad}        ::mires::TypedPromise::from_promise(value.as_value().read::<::mires::Promise>())"
+            "{pad}        ::mires::TypedPromise::from_promise(::mires::Promise::resolve(value.as_value()))"
         );
         let _ = writeln!(trait_out, "{pad}    }}");
         let _ = writeln!(trait_out, "{pad}}}\n");
@@ -3338,7 +3338,7 @@ impl<'a> EmitContext<'a> {
         );
         let _ = writeln!(
             trait_out,
-            "{pad}        value.as_value().read::<::mires::Promise>()"
+            "{pad}        ::mires::Promise::resolve(value.as_value())"
         );
         let _ = writeln!(trait_out, "{pad}    }}");
         let _ = writeln!(trait_out, "{pad}}}\n");
@@ -3376,7 +3376,7 @@ impl<'a> EmitContext<'a> {
         );
         let _ = writeln!(
             trait_out,
-            "{pad}        ::core::future::IntoFuture::into_future(::mires::TypedPromise::<{await_inner}>::from_promise(self.as_value().read::<::mires::Promise>()))"
+            "{pad}        ::core::future::IntoFuture::into_future(::mires::TypedPromise::<{await_inner}>::from_promise(::mires::Promise::resolve(self.as_value())))"
         );
         let _ = writeln!(trait_out, "{pad}    }}");
         let _ = writeln!(trait_out, "{pad}}}\n");

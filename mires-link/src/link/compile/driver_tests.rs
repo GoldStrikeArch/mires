@@ -234,6 +234,7 @@ mod phase_state_tests {
             fault: None,
             indexes: LaneIndexes {
                 opts: &opts,
+                devirt_policy: crate::link::DevirtWorldPolicy::WholeProgram,
                 items,
                 drop_glue: DropGlueIndex::new(),
                 vec_oob_asserts: crate::lower::js::host::VecOobAssertIndex::new(),
@@ -1262,6 +1263,7 @@ mod phase_state_tests {
         let heap = HeapPlan::default();
         let ctx = super::Ctx {
             opts: &opts,
+            devirt_policy: crate::link::DevirtWorldPolicy::WholeProgram,
             items: &items,
             drop_glue: &drop_glue,
             vec_oob_asserts: crate::lower::js::host::EMPTY_VEC_OOB_ASSERTS,
@@ -2595,6 +2597,7 @@ mod phase_state_tests {
         let heap = crate::analysis::heap::HeapPlan::default();
         let ctx = super::Ctx {
             opts: &opts,
+            devirt_policy: crate::link::DevirtWorldPolicy::WholeProgram,
             items: &items_idx,
             drop_glue: &drop_glue_idx,
             vec_oob_asserts: &vec_oob_asserts,

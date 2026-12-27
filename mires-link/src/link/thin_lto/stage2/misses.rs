@@ -71,6 +71,7 @@ pub(super) struct ThinLtoMissCtx<'a> {
     pub(super) partitions: &'a IndexVec<PartIdx, PartitionWork>,
     pub(super) plan: &'a mut ThinLtoPlan,
     pub(super) opts: &'a Opts,
+    pub(super) devirt_policy: crate::link::DevirtWorldPolicy,
     pub(super) runner: &'a dyn ThinLtoLowerer,
     pub(super) cache: Option<&'a PartitionCache>,
     pub(super) bigint_names: Option<&'a BigIntNames>,
@@ -236,6 +237,7 @@ pub(super) struct ThinLtoMissRunner<'a> {
     partitions: &'a IndexVec<PartIdx, PartitionWork>,
     plan: &'a mut ThinLtoPlan,
     opts: &'a Opts,
+    devirt_policy: crate::link::DevirtWorldPolicy,
     runner: &'a dyn ThinLtoLowerer,
     cache: Option<&'a PartitionCache>,
     bigint_names: Option<&'a BigIntNames>,
@@ -274,6 +276,7 @@ impl<'a> ThinLtoMissRunner<'a> {
             partitions,
             plan,
             opts,
+            devirt_policy,
             runner,
             cache,
             bigint_names,
@@ -291,6 +294,7 @@ impl<'a> ThinLtoMissRunner<'a> {
             partitions,
             plan,
             opts,
+            devirt_policy,
             runner,
             cache,
             bigint_names,
@@ -406,6 +410,7 @@ impl<'a> ThinLtoMissRunner<'a> {
         if !missing_build_list.is_empty() {
             let build_env = ThinLtoLowerEnv {
                 opts: self.opts,
+                devirt_policy: self.devirt_policy,
                 items: &item_index,
                 drop_glue: &drop_glue_index,
                 vec_oob_asserts: &vec_oob_asserts,
@@ -586,6 +591,7 @@ impl<'a> ThinLtoMissRunner<'a> {
         let phase_o_results = {
             let phase_o_env = ThinLtoLowerEnv {
                 opts: self.opts,
+                devirt_policy: self.devirt_policy,
                 items: &work.item_index,
                 drop_glue: &work.drop_glue_index,
                 vec_oob_asserts: &work.vec_oob_asserts,
@@ -971,6 +977,7 @@ impl<'a> ThinLtoMissRunner<'a> {
             );
             let phase_b2_env = ThinLtoLowerEnv {
                 opts: self.opts,
+                devirt_policy: self.devirt_policy,
                 items: &work.item_index,
                 drop_glue: &work.drop_glue_index,
                 vec_oob_asserts: &work.vec_oob_asserts,
@@ -1158,6 +1165,7 @@ impl<'a> ThinLtoMissRunner<'a> {
                 funcs: rewritten_funcs,
                 env: ThinLtoLowerEnv {
                     opts: self.opts,
+                    devirt_policy: self.devirt_policy,
                     items: &work.item_index,
                     drop_glue: &work.drop_glue_index,
                     vec_oob_asserts: &work.vec_oob_asserts,

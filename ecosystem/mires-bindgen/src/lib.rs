@@ -322,8 +322,12 @@ pub fn generate_from_file(
                 &options.include,
                 options.js_root.as_deref(),
             )
-            .and_then(|dts| ParsedDtsFile::parse_str(&dts).map_err(|err| err.to_string()))
-            {
+            .and_then(|resolved_tsc| {
+                let mut file =
+                    ParsedDtsFile::parse_str(&resolved_tsc.dts).map_err(|err| err.to_string())?;
+                file.push_decl_warnings(resolved_tsc.decl_warnings);
+                Ok(file)
+            }) {
                 Ok(file) => file.resolve_single(),
                 Err(reason) => {
                     if is_ts_source {

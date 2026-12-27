@@ -10,17 +10,49 @@ use mires_react::prelude::*;
 use crate::bindings::lucide::Sparkles;
 
 // Compile-time regression guard: a user-defined generic `struct Callback<T>` must not collide
-// with `mires_react::Callback<T>` inside `#[component]` props.
+// with `mires_react::Callback<T>` inside `#[component]` props, and standard Rust expressions
+// (`.into()`, `.collect()`, `Default::default()`, `Rc::new(|n| ...)`, and inferred `let v`) must
+// infer their type directly from the declared prop type.
 mod user_callback_shadow {
+    use std::rc::Rc;
+
     use mires_react::prelude::{component, rsx, Element};
 
     #[derive(Clone)]
     pub struct Callback<T>(pub T);
 
+    #[derive(Clone, Default)]
+    pub struct BadgeCfg {
+        pub prefix: String,
+    }
+
+    #[component]
+    pub fn InferredPropsBadge(
+        title: String,
+        items: Vec<i32>,
+        cfg: BadgeCfg,
+        render: Rc<dyn Fn(i32) -> i32>,
+    ) -> Element {
+        let total: i32 = items.iter().copied().map(|n| render(n)).sum();
+        let text = format!("{}{title}:{total}", cfg.prefix);
+        rsx! { <span data-testid="inferred-props">{text}</span> }
+    }
+
     #[component]
     pub fn ShadowedCallbackBadge(cb: Callback<i32>) -> Element {
         let label = format!("shadow-{}", cb.0);
-        rsx! { <span data-testid="shadow-cb">{label}</span> }
+        let nums = [1_i32, 2].into_iter().collect();
+        rsx! {
+            <span>
+                <span data-testid="shadow-cb">{label}</span>
+                <InferredPropsBadge
+                    title={"ok".into()}
+                    items={nums}
+                    cfg={Default::default()}
+                    render={Rc::new(|n| n + 1)}
+                />
+            </span>
+        }
     }
 }
 

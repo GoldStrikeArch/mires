@@ -65,18 +65,35 @@ function extractRustErrorHeadline(detail) {
   return fallback;
 }
 
+const CLI_USE_CLIENT_DEFAULT_MISMATCH_RE =
+  /(?:unknown|unexpected)\s+(?:option|argument|flag)[^\n]*--use-client-default/i;
+
+function formatCliVersionMismatchHint(detail) {
+  const clean = stripAnsiEscapes(detail);
+  if (!CLI_USE_CLIENT_DEFAULT_MISMATCH_RE.test(clean)) {
+    return null;
+  }
+  return (
+    "hint: your installed `cargo-mires` CLI is older than `unplugin-mires` and does not support `--use-client-default`. " +
+    "Upgrade `cargo-mires` to match `unplugin-mires` (for example `npm i -D @mires/cli@latest && npx cargo-mires setup`, " +
+    "`cargo binstall cargo-mires && cargo mires setup`, or re-run the Mires installer)."
+  );
+}
+
 function formatTurbopackBuildError(exitDesc, detail) {
   const trimmed = typeof detail === "string" ? detail.trim() : "";
   const prefix = `mires-turbopack-loader: build failed (${exitDesc})`;
   if (!trimmed) {
     return prefix;
   }
+  const mismatchHint = formatCliVersionMismatchHint(trimmed);
+  const hintSuffix = mismatchHint ? `\n\n${mismatchHint}` : "";
   const headline = extractRustErrorHeadline(trimmed);
   const firstLine = stripAnsiEscapes(trimmed.split(/\r?\n/, 1)[0] ?? "").trim();
   if (headline && headline !== firstLine) {
-    return `${prefix}:\n${headline}\n\n${trimmed}`;
+    return `${prefix}:\n${headline}\n\n${trimmed}${hintSuffix}`;
   }
-  return `${prefix}:\n${trimmed}`;
+  return `${prefix}:\n${trimmed}${hintSuffix}`;
 }
 const LOCK_POLL_MS = 25;
 const LOCK_MAX_WAIT_MS = 120000;

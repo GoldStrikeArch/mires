@@ -5,7 +5,9 @@ use quote::{format_ident, quote, quote_spanned};
 use syn::spanned::Spanned;
 use syn::{Expr, Ident};
 
-use crate::props_common::{is_single_arg_closure_expr, strip_raw_ident, MAX_INLINE_OBJ_ENTRIES};
+use crate::props_common::{
+    is_single_arg_closure_expr, is_zero_arg_closure_expr, strip_raw_ident, MAX_INLINE_OBJ_ENTRIES,
+};
 
 use super::ast::{
     AttrValue, ComponentAttr, ComponentElement, Fragment, HtmlAttr, HtmlElement, KeyValue,
@@ -490,6 +492,10 @@ fn expand_component_props_inner<E: NodeExpander>(
                         if is_single_arg_closure_expr(expr) {
                             builder_expr = quote! {
                                 ::mires_react::__private::into_closure_builder(#builder_expr) .#ident(#expr_tokens)
+                            };
+                        } else if is_zero_arg_closure_expr(expr) {
+                            builder_expr = quote! {
+                                ::mires_react::__private::into_closure0_builder(#builder_expr) .#ident(#expr_tokens)
                             };
                         } else {
                             builder_expr = quote! { #builder_expr .#ident(#expr_tokens) };

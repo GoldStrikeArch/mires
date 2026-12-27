@@ -63,11 +63,113 @@ function isValidJsIdentifier(name) {
   );
 }
 
+const REGEX_PREFIX_KEYWORDS = new Set([
+  "return",
+  "case",
+  "throw",
+  "typeof",
+  "void",
+  "delete",
+  "in",
+  "instanceof",
+  "new",
+  "of",
+  "await",
+  "yield",
+  "else",
+  "do",
+  "export",
+  "default",
+  "from",
+  "as",
+]);
+
+function isJsIdentStartChar(code) {
+  return (
+    (code >= 65 && code <= 90) ||
+    (code >= 97 && code <= 122) ||
+    code === 95 ||
+    code === 36 ||
+    code >= 0x80
+  );
+}
+
+function isJsIdentPartChar(code) {
+  return isJsIdentStartChar(code) || (code >= 48 && code <= 57);
+}
+
+function tryScanJsRegex(src, start) {
+  let i = start + 1;
+  const len = src.length;
+  let inClass = false;
+  while (i < len) {
+    const ch = src[i];
+    if (ch === "\\") {
+      if (i + 1 >= len || src[i + 1] === "\n" || src[i + 1] === "\r") {
+        return -1;
+      }
+      i += 2;
+      continue;
+    }
+    if (ch === "\n" || ch === "\r") {
+      return -1;
+    }
+    if (ch === "[") {
+      inClass = true;
+      i += 1;
+      continue;
+    }
+    if (ch === "]") {
+      inClass = false;
+      i += 1;
+      continue;
+    }
+    if (ch === "/" && !inClass) {
+      i += 1;
+      while (i < len && isJsIdentPartChar(src.charCodeAt(i))) {
+        i += 1;
+      }
+      return i;
+    }
+    i += 1;
+  }
+  return -1;
+}
+
 function stripJsCommentsAndStrings(src) {
   let out = "";
   let i = 0;
   const len = src.length;
+  let prevAllowsRegex = true;
+  const tplStack = [];
+
   while (i < len) {
+    if (tplStack.length > 0 && tplStack[tplStack.length - 1].kind === "text") {
+      const ch = src[i];
+      if (ch === "\\" && i + 1 < len) {
+        if (src[i + 1] === "\n") out += "\n";
+        i += 2;
+        continue;
+      }
+      if (ch === "`") {
+        tplStack.pop();
+        out += " 0 ";
+        prevAllowsRegex = false;
+        i += 1;
+        continue;
+      }
+      if (ch === "$" && i + 1 < len && src[i + 1] === "{") {
+        tplStack.push({ kind: "interp", braces: 1 });
+        out += " ";
+        prevAllowsRegex = true;
+        i += 2;
+        continue;
+      }
+      if (ch === "\n") out += "\n";
+      i += 1;
+      continue;
+    }
+
     const ch = src[i];
     if (ch === "/" && i + 1 < len && src[i + 1] === "/") {
       i += 2;
@@ -83,13 +185,23 @@ function stripJsCommentsAndStrings(src) {
       i += 2;
       continue;
     }
-    if (ch === '"' || ch === "'" || ch === "`") {
+    if (ch === "/" && prevAllowsRegex) {
+      const regexEnd = tryScanJsRegex(src, i);
+      if (regexEnd !== -1) {
+        out += " 0 ";
+        prevAllowsRegex = false;
+        i = regexEnd;
+        continue;
+      }
+    }
+    if (ch === '"' || ch === "'") {
       const quote = ch;
-      out += " ";
+      out += " 0 ";
       i += 1;
       while (i < len) {
         const c = src[i];
         if (c === "\\" && i + 1 < len) {
+          if (src[i + 1] === "\n") out += "\n";
           i += 2;
           continue;
         }
@@ -100,9 +212,60 @@ function stripJsCommentsAndStrings(src) {
         if (c === "\n") out += "\n";
         i += 1;
       }
+      prevAllowsRegex = false;
+      continue;
+    }
+    if (ch === "`") {
+      tplStack.push({ kind: "text" });
+      out += " ";
+      i += 1;
+      continue;
+    }
+    if (ch === " " || ch === "\t" || ch === "\r" || ch === "\n") {
+      out += ch;
+      i += 1;
+      continue;
+    }
+    const code = src.charCodeAt(i);
+    if (isJsIdentStartChar(code)) {
+      const start = i;
+      i += 1;
+      while (i < len && isJsIdentPartChar(src.charCodeAt(i))) i += 1;
+      const ident = src.slice(start, i);
+      out += ident;
+      prevAllowsRegex = REGEX_PREFIX_KEYWORDS.has(ident);
+      continue;
+    }
+    if (code >= 48 && code <= 57) {
+      const start = i;
+      i += 1;
+      while (i < len && (isJsIdentPartChar(src.charCodeAt(i)) || src[i] === ".")) {
+        i += 1;
+      }
+      out += src.slice(start, i);
+      prevAllowsRegex = false;
+      continue;
+    }
+    if (tplStack.length > 0 && tplStack[tplStack.length - 1].kind === "interp") {
+      if (ch === "{") {
+        tplStack[tplStack.length - 1].braces += 1;
+      } else if (ch === "}") {
+        tplStack[tplStack.length - 1].braces -= 1;
+        if (tplStack[tplStack.length - 1].braces === 0) {
+          tplStack.pop();
+          out += " ";
+          i += 1;
+          continue;
+        }
+      }
+    }
+    if ((ch === "+" || ch === "-") && i + 1 < len && src[i + 1] === ch) {
+      out += ch + ch;
+      i += 2;
       continue;
     }
     out += ch;
+    prevAllowsRegex = ch !== ")" && ch !== "]";
     i += 1;
   }
   return out;
@@ -147,9 +310,7 @@ function extractStaticCjsExportNames(filePath) {
   } catch {
     return [];
   }
-  const stripped = raw
-    .replace(/\/\*[\s\S]*?\*\//g, " ")
-    .replace(/(^|[^:\\])\/\/[^\n]*/g, "$1");
+  const stripped = stripJsCommentsAndStrings(raw);
   const names = new Set();
 
   // `exports.foo = ...` / `module.exports.foo = ...`
@@ -195,21 +356,26 @@ function extractStaticCjsExportNames(filePath) {
   return Array.from(names).sort();
 }
 
-function prepareCjsFacades(entries, absOutDir, configuredFacadeDir) {
-  let facadeDir = null;
-  const facadeRealPaths = new Set();
-  const facadeToOrigReal = new Map();
+const CJS_FACADE_NAMESPACE = "mires-cjs-facade";
+const CJS_FACADE_PREFIX = `${CJS_FACADE_NAMESPACE}:`;
+
+function prepareCjsFacades(entries) {
+  const facadesByVirtualId = new Map();
+  const facadesByVirtualPath = new Map();
+  const facadesByRolldownId = new Map();
   const preparedEntries = [];
 
   for (const entry of entries) {
     const requested = Array.isArray(entry.namedExports) ? entry.namedExports : [];
     const namespaceImport = Boolean(entry.namespaceImport);
+    const origRealPath = realpathOrResolve(entry.inputPath);
 
     if (!needsCjsFacade(entry.inputPath)) {
       preparedEntries.push({
         ...entry,
         effectiveInputPath: entry.inputPath,
-        origRealPath: realpathOrResolve(entry.inputPath),
+        virtualFacade: null,
+        origRealPath,
       });
       continue;
     }
@@ -229,66 +395,60 @@ function prepareCjsFacades(entries, absOutDir, configuredFacadeDir) {
       }
     }
 
-    const origRealPath = realpathOrResolve(entry.inputPath);
     if (exportNames.size === 0) {
       preparedEntries.push({
         ...entry,
         effectiveInputPath: entry.inputPath,
+        virtualFacade: null,
         origRealPath,
       });
       continue;
     }
 
-    if (!facadeDir) {
-      if (typeof configuredFacadeDir === "string" && configuredFacadeDir.trim().length > 0) {
-        facadeDir = path.resolve(configuredFacadeDir);
-        fs.mkdirSync(facadeDir, { recursive: true });
-      } else {
-        facadeDir = fs.mkdtempSync(path.join(absOutDir, ".mires-cjs-facades-"));
-      }
-    }
     const sortedNames = Array.from(exportNames).sort();
     const safeName = String(entry.name || "entry").replace(/[^A-Za-z0-9_-]/g, "_");
-    const relFromOut = toPosix(path.relative(absOutDir, origRealPath));
     const digest = crypto
       .createHash("sha256")
-      .update(`${safeName}\0${relFromOut}\0${sortedNames.join(",")}`)
+      .update(`${safeName}\0${sortedNames.join(",")}`)
       .digest("hex")
       .slice(0, 12);
-    const facadePath = path.join(facadeDir, `${safeName}-${digest}.facade.mjs`);
-    let importSpec = toPosix(path.relative(facadeDir, origRealPath));
-    if (!path.isAbsolute(importSpec) && !importSpec.startsWith("./") && !importSpec.startsWith("../")) {
-      importSpec = `./${importSpec}`;
-    } else if (path.isAbsolute(importSpec)) {
-      importSpec = origRealPath;
-    }
+    const virtualPath = `${safeName}-${digest}.facade.mjs`;
+    const virtualId = `${CJS_FACADE_PREFIX}${virtualPath}`;
+    const rolldownId = `\0${virtualId}`;
+    const importSpec = `./${path.basename(origRealPath)}`;
     const facadeSource = [
       `import __mires_cjs from ${JSON.stringify(importSpec)};`,
       "export default __mires_cjs;",
       `export const { ${sortedNames.join(", ")} } = __mires_cjs;`,
       "",
     ].join("\n");
-    fs.writeFileSync(facadePath, facadeSource, "utf8");
 
-    const facadeReal = realpathOrResolve(facadePath);
-    facadeRealPaths.add(facadeReal);
-    facadeToOrigReal.set(facadeReal, origRealPath);
+    const virtualFacade = {
+      virtualId,
+      virtualPath,
+      rolldownId,
+      importSpec,
+      source: facadeSource,
+      origRealPath,
+      entryName: entry.name,
+    };
+    facadesByVirtualId.set(virtualId, virtualFacade);
+    facadesByVirtualPath.set(virtualPath, virtualFacade);
+    facadesByRolldownId.set(rolldownId, virtualFacade);
     preparedEntries.push({
       ...entry,
-      effectiveInputPath: facadePath,
+      effectiveInputPath: virtualId,
+      virtualFacade,
       origRealPath,
     });
   }
 
   return {
     preparedEntries,
-    facadeRealPaths,
-    facadeToOrigReal,
-    cleanup() {
-      if (facadeDir) {
-        fs.rmSync(facadeDir, { recursive: true, force: true });
-      }
-    },
+    facadesByVirtualId,
+    facadesByVirtualPath,
+    facadesByRolldownId,
+    cleanup() {},
   };
 }
 
@@ -485,53 +645,79 @@ function resolveRefConfigPath(baseDir, refPath) {
   return null;
 }
 
-function loadMergedTsConfigData(configPath, visited = new Set()) {
+function extractTsConfigExtends(doc) {
+  if (!doc || typeof doc !== "object") return [];
+  if (typeof doc.extends === "string") return [doc.extends];
+  if (Array.isArray(doc.extends)) {
+    return doc.extends.filter((item) => typeof item === "string");
+  }
+  return [];
+}
+
+function loadMergedTsConfigData(configPath, activeStack = new Set()) {
   const resolved = path.resolve(configPath);
-  if (visited.has(resolved)) return null;
-  visited.add(resolved);
-  const doc = readJsoncFile(resolved);
-  if (!doc || typeof doc !== "object") return null;
-  const dir = path.dirname(resolved);
-  let mergedBaseUrl = null;
-  let mergedPaths = null;
-  let pathsBaseDir = dir;
+  if (activeStack.has(resolved)) return null;
+  activeStack.add(resolved);
+  try {
+    const doc = readJsoncFile(resolved);
+    if (!doc || typeof doc !== "object") return null;
+    const dir = path.dirname(resolved);
+    let mergedBaseUrl = null;
+    let mergedPaths = null;
+    let pathsBaseDir = dir;
 
-  if (typeof doc.extends === "string" && doc.extends.startsWith(".")) {
-    const parentPath = resolveRefConfigPath(dir, doc.extends);
-    if (parentPath) {
-      const parentData = loadMergedTsConfigData(parentPath, visited);
-      if (parentData) {
+    for (const extRaw of extractTsConfigExtends(doc)) {
+      if (!extRaw.startsWith(".")) continue;
+      const parentPath = resolveRefConfigPath(dir, extRaw);
+      if (!parentPath) continue;
+      const parentData = loadMergedTsConfigData(parentPath, activeStack);
+      if (!parentData) continue;
+      if (parentData.baseUrl) {
         mergedBaseUrl = parentData.baseUrl;
-        mergedPaths = parentData.paths ? { ...parentData.paths } : null;
-        pathsBaseDir = parentData.pathsBaseDir;
+        pathsBaseDir = parentData.baseUrl;
+      }
+      if (parentData.paths && Object.keys(parentData.paths).length > 0) {
+        mergedPaths = { ...(mergedPaths || {}), ...parentData.paths };
+        if (!mergedBaseUrl) {
+          pathsBaseDir = parentData.pathsBaseDir;
+        }
       }
     }
-  }
 
-  const opts = doc.compilerOptions && typeof doc.compilerOptions === "object"
-    ? doc.compilerOptions
-    : null;
-  if (opts) {
-    if (typeof opts.baseUrl === "string" && opts.baseUrl.trim()) {
-      mergedBaseUrl = path.resolve(dir, opts.baseUrl);
-      pathsBaseDir = mergedBaseUrl;
-    }
-    if (opts.paths && typeof opts.paths === "object") {
-      mergedPaths = { ...(mergedPaths || {}), ...opts.paths };
-      if (!opts.baseUrl) {
-        pathsBaseDir = mergedBaseUrl || dir;
+    const opts =
+      doc.compilerOptions && typeof doc.compilerOptions === "object"
+        ? doc.compilerOptions
+        : null;
+    if (opts) {
+      if (typeof opts.baseUrl === "string" && opts.baseUrl.trim()) {
+        mergedBaseUrl = path.resolve(dir, opts.baseUrl);
+        pathsBaseDir = mergedBaseUrl;
+      }
+      if (opts.paths && typeof opts.paths === "object") {
+        const nextPaths = { ...(mergedPaths || {}) };
+        for (const [pattern, targets] of Object.entries(opts.paths)) {
+          if (Array.isArray(targets)) {
+            nextPaths[pattern] = { baseDir: dir, targets };
+          }
+        }
+        mergedPaths = nextPaths;
+        if (!mergedBaseUrl) {
+          pathsBaseDir = dir;
+        }
       }
     }
-  }
 
-  return {
-    path: resolved,
-    dir,
-    doc,
-    baseUrl: mergedBaseUrl,
-    paths: mergedPaths,
-    pathsBaseDir,
-  };
+    return {
+      path: resolved,
+      dir,
+      doc,
+      baseUrl: mergedBaseUrl,
+      paths: mergedPaths,
+      pathsBaseDir,
+    };
+  } finally {
+    activeStack.delete(resolved);
+  }
 }
 
 function hasPathOptions(data) {
@@ -597,15 +783,35 @@ function resolveFileWithExtensions(candidatePath) {
   if (fs.existsSync(candidatePath) && fs.statSync(candidatePath).isFile()) {
     return candidatePath;
   }
-  for (const ext of RESOLVE_EXTENSIONS) {
-    const withExt = `${candidatePath}${ext}`;
+  const ext = path.extname(candidatePath).toLowerCase();
+  const tsFallbacks =
+    ext === ".js"
+      ? [".ts", ".tsx"]
+      : ext === ".jsx"
+        ? [".tsx", ".ts"]
+        : ext === ".mjs"
+          ? [".mts", ".ts", ".tsx"]
+          : ext === ".cjs"
+            ? [".cts", ".ts"]
+            : [];
+  if (tsFallbacks.length > 0) {
+    const stem = candidatePath.slice(0, -ext.length);
+    for (const fallbackExt of tsFallbacks) {
+      const alt = `${stem}${fallbackExt}`;
+      if (fs.existsSync(alt) && fs.statSync(alt).isFile()) {
+        return alt;
+      }
+    }
+  }
+  for (const extOpt of RESOLVE_EXTENSIONS) {
+    const withExt = `${candidatePath}${extOpt}`;
     if (fs.existsSync(withExt) && fs.statSync(withExt).isFile()) {
       return withExt;
     }
   }
   if (fs.existsSync(candidatePath) && fs.statSync(candidatePath).isDirectory()) {
-    for (const ext of RESOLVE_EXTENSIONS) {
-      const idx = path.join(candidatePath, `index${ext}`);
+    for (const extOpt of RESOLVE_EXTENSIONS) {
+      const idx = path.join(candidatePath, `index${extOpt}`);
       if (fs.existsSync(idx) && fs.statSync(idx).isFile()) {
         return idx;
       }
@@ -627,8 +833,17 @@ function isNodeModulesOrDtsTarget(target) {
 function getOrderedMatchingTsConfigEntries(specifier, tsConfig) {
   if (!tsConfig || !tsConfig.paths) return [];
   const matches = [];
-  for (const [pattern, targets] of Object.entries(tsConfig.paths)) {
-    if (!Array.isArray(targets)) continue;
+  for (const [pattern, rawEntry] of Object.entries(tsConfig.paths)) {
+    const targets = Array.isArray(rawEntry)
+      ? rawEntry
+      : rawEntry && Array.isArray(rawEntry.targets)
+        ? rawEntry.targets
+        : null;
+    const baseDir =
+      rawEntry && typeof rawEntry.baseDir === "string"
+        ? rawEntry.baseDir
+        : tsConfig.pathsBaseDir || tsConfig.dir;
+    if (!targets) continue;
     const starIdx = pattern.indexOf("*");
     if (starIdx === -1) {
       if (specifier !== pattern) continue;
@@ -637,6 +852,7 @@ function getOrderedMatchingTsConfigEntries(specifier, tsConfig) {
         staticLen: pattern.length,
         pattern,
         wildcard: null,
+        baseDir,
         targets,
       });
     } else {
@@ -654,6 +870,7 @@ function getOrderedMatchingTsConfigEntries(specifier, tsConfig) {
         staticLen: prefix.length + suffix.length,
         pattern,
         wildcard: specifier.slice(prefix.length, specifier.length - suffix.length),
+        baseDir,
         targets,
       });
     }
@@ -683,8 +900,8 @@ function matchesTsConfigPathPattern(specifier, tsConfig) {
 
 function matchTsConfigPath(specifier, tsConfig) {
   if (!tsConfig || !tsConfig.paths) return null;
-  const baseDir = tsConfig.pathsBaseDir || tsConfig.baseUrl || tsConfig.dir;
   for (const entry of getOrderedMatchingTsConfigEntries(specifier, tsConfig)) {
+    const baseDir = tsConfig.baseUrl || entry.baseDir || tsConfig.dir;
     for (const target of entry.targets) {
       if (isNodeModulesOrDtsTarget(target)) continue;
       const mapped =
@@ -695,6 +912,112 @@ function matchTsConfigPath(specifier, tsConfig) {
     }
   }
   return null;
+}
+
+function isExactNodeBuiltinForBaseUrl(spec) {
+  if (spec.startsWith("node:")) return true;
+  if (typeof Module.isBuiltin === "function") {
+    return Module.isBuiltin(spec);
+  }
+  return !spec.includes("/") && NODE_BUILTINS.has(spec);
+}
+
+function matchTsConfigBaseUrl(specifier, tsConfig) {
+  if (!tsConfig || !tsConfig.baseUrl) return null;
+  if (
+    typeof specifier !== "string" ||
+    !specifier ||
+    specifier.trim() !== specifier ||
+    specifier.startsWith(".") ||
+    specifier.startsWith("/") ||
+    specifier.startsWith("\\") ||
+    specifier.startsWith("#") ||
+    specifier.startsWith("~") ||
+    specifier.includes(":") ||
+    specifier.includes("\\") ||
+    isExactNodeBuiltinForBaseUrl(specifier)
+  ) {
+    return null;
+  }
+  const baseReal = realpathOrResolve(tsConfig.baseUrl);
+  const full = path.resolve(baseReal, specifier);
+  const relLex = path.relative(baseReal, full);
+  if (!relLex || relLex.startsWith("..") || path.isAbsolute(relLex)) {
+    return null;
+  }
+  const found = resolveFileWithExtensions(full);
+  if (!found || isNodeModulesOrDtsTarget(found) || isInsideNodeModules(found)) {
+    return null;
+  }
+  if (!isWithinRoot(found, baseReal)) {
+    return null;
+  }
+  return found;
+}
+
+function findNearestPackageJsonName(filePath) {
+  let cur = path.dirname(realpathOrResolve(filePath));
+  while (true) {
+    const pkgPath = path.join(cur, "package.json");
+    if (fs.existsSync(pkgPath) && fs.statSync(pkgPath).isFile()) {
+      try {
+        const parsed = JSON.parse(fs.readFileSync(pkgPath, "utf8"));
+        if (parsed && typeof parsed.name === "string" && parsed.name.trim()) {
+          return { dir: realpathOrResolve(cur), name: parsed.name.trim() };
+        }
+      } catch {
+        // ignore invalid package.json
+      }
+      return null;
+    }
+    const parent = path.dirname(cur);
+    if (parent === cur) break;
+    cur = parent;
+  }
+  return null;
+}
+
+function isDeclaredOrInstalledPackage(specifier, declaredPackageSet, searchDirs) {
+  const pkgName = extractNpmPackageName(specifier);
+  if (!pkgName) return false;
+  if (declaredPackageSet && declaredPackageSet.has(pkgName)) {
+    return true;
+  }
+  return isResolvableInNodeModules(specifier, pkgName, searchDirs);
+}
+
+function isExternalSiblingPackageTarget(
+  mappedPath,
+  specifier,
+  config,
+  declaredPackageSet,
+  nodeModulesSearchDirs
+) {
+  const pkgName = extractNpmPackageName(specifier);
+  if (!pkgName) return false;
+  if (!isDeclaredOrInstalledPackage(specifier, declaredPackageSet, nodeModulesSearchDirs)) {
+    return false;
+  }
+  const mappedReal = realpathOrResolve(mappedPath);
+  if (
+    Array.isArray(config.allowedRoots) &&
+    config.allowedRoots.length > 0 &&
+    !isWithinAllowedRoots(mappedReal, config.allowedRoots)
+  ) {
+    return true;
+  }
+  const ownPkgDirs = Array.isArray(config.ownPackageDirs) ? config.ownPackageDirs : [];
+  if (ownPkgDirs.length > 0 && !isWithinAllowedRoots(mappedReal, ownPkgDirs)) {
+    return true;
+  }
+  const nearest = findNearestPackageJsonName(mappedReal);
+  if (nearest && nearest.name === pkgName) {
+    const isOwnPkg = ownPkgDirs.some((d) => realpathOrResolve(d) === nearest.dir);
+    if (!isOwnPkg) {
+      return true;
+    }
+  }
+  return false;
 }
 
 function isNodeBuiltinSpecifier(spec) {
@@ -891,10 +1214,12 @@ function validateExternalSpecifiers({
   adjacency,
   tsConfig,
   searchDirs,
+  declaredPackages,
 }) {
   const errors = [];
   const reported = new Set();
   const tsconfigPath = tsConfig ? tsConfig.path : null;
+  const declaredPackageSet = new Set(Array.isArray(declaredPackages) ? declaredPackages : []);
   const nodeModulesSearchDirs = [
     ...(Array.isArray(searchDirs) ? searchDirs : []),
     ...(tsConfig && tsConfig.dir ? [tsConfig.dir] : []),
@@ -925,11 +1250,7 @@ function validateExternalSpecifiers({
 
     const matchedPattern = matchesTsConfigPathPattern(specifier, tsConfig);
     if (matchedPattern) {
-      const pkgName = extractNpmPackageName(specifier);
-      if (
-        !pkgName ||
-        !isResolvableInNodeModules(specifier, pkgName, nodeModulesSearchDirs)
-      ) {
+      if (!isDeclaredOrInstalledPackage(specifier, declaredPackageSet, nodeModulesSearchDirs)) {
         reported.add(key);
         errors.push(
           `unresolved tsconfig path alias \`${specifier}\` (matched \`${matchedPattern}\` in \`${tsconfigPath}\`, import chain: ${chainStr}): no target file exists.`
@@ -1002,17 +1323,25 @@ async function bundleWithEsbuild(esbuild, config, tsConfig, facadeState) {
   const absOutDir = realpathOrResolve(path.resolve(config.outDir));
   const outParentDir = path.dirname(absOutDir);
   const entryPoints = {};
-  const entryByRealPath = new Map();
+  const entryByKey = new Map();
   const entryMap = new Map();
+  const declaredPackageSet = new Set(
+    Array.isArray(config.declaredPackages) ? config.declaredPackages : []
+  );
 
   for (const entry of facadeState.preparedEntries) {
     entryPoints[entry.name] = entry.effectiveInputPath;
-    const effReal = realpathOrResolve(entry.effectiveInputPath);
-    entryByRealPath.set(effReal, entry.name);
-    entryByRealPath.set(entry.origRealPath, entry.name);
     const label =
       (entry.specifiers && entry.specifiers[0]) || path.basename(entry.inputPath);
-    entryMap.set(effReal, label);
+    if (entry.virtualFacade) {
+      entryByKey.set(entry.virtualFacade.virtualId, entry.name);
+      entryMap.set(entry.virtualFacade.virtualId, label);
+    } else {
+      const effReal = realpathOrResolve(entry.effectiveInputPath);
+      entryByKey.set(effReal, entry.name);
+      entryMap.set(effReal, label);
+    }
+    entryByKey.set(entry.origRealPath, entry.name);
     entryMap.set(entry.origRealPath, label);
   }
 
@@ -1023,24 +1352,78 @@ async function bundleWithEsbuild(esbuild, config, tsConfig, facadeState) {
       ...(tsConfig && tsConfig.dir ? [tsConfig.dir] : []),
     ];
     const esbuildPlugins = [];
-    if (tsConfig && tsConfig.paths) {
+    if (facadeState.facadesByVirtualId.size > 0) {
       esbuildPlugins.push({
-        name: "mires-sibling-pkg-fallback",
+        name: "mires-cjs-facade",
+        setup(build) {
+          build.onResolve({ filter: /^mires-cjs-facade:/ }, (args) => {
+            const facade = facadeState.facadesByVirtualId.get(args.path);
+            if (!facade) return null;
+            return {
+              path: facade.virtualPath,
+              namespace: CJS_FACADE_NAMESPACE,
+            };
+          });
+          build.onLoad({ filter: /.*/, namespace: CJS_FACADE_NAMESPACE }, (args) => {
+            const facade = facadeState.facadesByVirtualPath.get(args.path);
+            if (!facade) return null;
+            return {
+              contents: facade.source,
+              loader: "js",
+              resolveDir: path.dirname(facade.origRealPath),
+            };
+          });
+        },
+      });
+    }
+    if (tsConfig && (tsConfig.paths || tsConfig.baseUrl)) {
+      esbuildPlugins.push({
+        name: "mires-tsconfig-resolve",
         setup(build) {
           build.onResolve({ filter: /^[^./\\]/ }, (args) => {
-            const mapped = matchTsConfigPath(args.path, tsConfig);
-            if (
-              mapped &&
-              Array.isArray(config.allowedRoots) &&
-              config.allowedRoots.length > 0 &&
-              !isWithinAllowedRoots(mapped, config.allowedRoots)
-            ) {
-              const pkgName = extractNpmPackageName(args.path);
+            if (args.path.startsWith(CJS_FACADE_PREFIX)) {
+              return null;
+            }
+            const mappedByPath = matchTsConfigPath(args.path, tsConfig);
+            if (mappedByPath) {
               if (
-                pkgName &&
-                isResolvableInNodeModules(args.path, pkgName, nodeModulesSearchDirs)
+                isExternalSiblingPackageTarget(
+                  mappedByPath,
+                  args.path,
+                  config,
+                  declaredPackageSet,
+                  nodeModulesSearchDirs
+                )
               ) {
                 return { path: args.path, external: true };
+              }
+              return { path: mappedByPath };
+            }
+            if (
+              matchesTsConfigPathPattern(args.path, tsConfig) &&
+              isDeclaredOrInstalledPackage(args.path, declaredPackageSet, nodeModulesSearchDirs)
+            ) {
+              return { path: args.path, external: true };
+            }
+            const mappedByBaseUrl = matchTsConfigBaseUrl(args.path, tsConfig);
+            if (mappedByBaseUrl) {
+              if (
+                isExternalSiblingPackageTarget(
+                  mappedByBaseUrl,
+                  args.path,
+                  config,
+                  declaredPackageSet,
+                  nodeModulesSearchDirs
+                )
+              ) {
+                return { path: args.path, external: true };
+              }
+              if (
+                !Array.isArray(config.allowedRoots) ||
+                config.allowedRoots.length === 0 ||
+                isWithinAllowedRoots(mappedByBaseUrl, config.allowedRoots)
+              ) {
+                return { path: mappedByBaseUrl };
               }
             }
             return null;
@@ -1095,28 +1478,34 @@ async function bundleWithEsbuild(esbuild, config, tsConfig, facadeState) {
   const externalFromInputs = [];
 
   for (const [relInput, info] of Object.entries(metafile.inputs || {})) {
-    const absInput = realpathOrResolve(path.resolve(outParentDir, relInput));
-    if (!facadeState.facadeRealPaths.has(absInput)) {
-      inputFiles.push(absInput);
-    } else if (facadeState.facadeToOrigReal.has(absInput)) {
-      inputFiles.push(facadeState.facadeToOrigReal.get(absInput));
+    const virtualFacade = facadeState.facadesByVirtualId.get(relInput);
+    const nodeKey = virtualFacade
+      ? relInput
+      : realpathOrResolve(path.resolve(outParentDir, relInput));
+    if (virtualFacade) {
+      inputFiles.push(virtualFacade.origRealPath);
+    } else {
+      inputFiles.push(nodeKey);
     }
     const edges = [];
     for (const imp of info.imports || []) {
       if (imp.external) {
         const spec = imp.original || imp.path;
         edges.push({ target: spec, specifier: spec, label: spec });
-        externalFromInputs.push({ specifier: spec, importer: absInput });
+        externalFromInputs.push({ specifier: spec, importer: nodeKey });
       } else if (imp.path) {
-        const targetAbs = realpathOrResolve(path.resolve(outParentDir, imp.path));
+        const targetFacade = facadeState.facadesByVirtualId.get(imp.path);
+        const targetKey = targetFacade
+          ? imp.path
+          : realpathOrResolve(path.resolve(outParentDir, imp.path));
         edges.push({
-          target: targetAbs,
+          target: targetKey,
           specifier: imp.original || imp.path,
-          label: imp.original || path.basename(targetAbs),
+          label: imp.original || path.basename(targetKey),
         });
       }
     }
-    adjacency.set(absInput, edges);
+    adjacency.set(nodeKey, edges);
   }
 
   validateInputBoundaries({
@@ -1124,7 +1513,7 @@ async function bundleWithEsbuild(esbuild, config, tsConfig, facadeState) {
     allowedRoots: config.allowedRoots,
     entryMap,
     adjacency,
-    ignoredPaths: facadeState.facadeRealPaths,
+    ignoredPaths: null,
   });
 
   const emittedFiles = [];
@@ -1140,10 +1529,9 @@ async function bundleWithEsbuild(esbuild, config, tsConfig, facadeState) {
       cssFiles.push(relOut);
     }
     if (outInfo.entryPoint) {
-      const entryReal = realpathOrResolve(
-        path.resolve(outParentDir, outInfo.entryPoint)
-      );
-      const entryName = entryByRealPath.get(entryReal);
+      const entryName =
+        entryByKey.get(outInfo.entryPoint) ||
+        entryByKey.get(realpathOrResolve(path.resolve(outParentDir, outInfo.entryPoint)));
       if (entryName) {
         // Prefer `.mjs`/`.js` output as the JS entry mapping over sidecar `.css`.
         if (!entryOutputs[entryName] || !relOut.endsWith(".css")) {
@@ -1166,6 +1554,7 @@ async function bundleWithEsbuild(esbuild, config, tsConfig, facadeState) {
     adjacency,
     tsConfig,
     searchDirs: config.searchDirs,
+    declaredPackages: config.declaredPackages,
   });
 
   emittedFiles.sort();
@@ -1198,22 +1587,38 @@ async function bundleWithRolldown(rolldownApi, config, tsConfig, facadeState) {
   const outSubDirRel = toPosix(path.relative(outParentDir, absOutDir));
   const input = {};
   const entryMap = new Map();
-  const entryNameByRealPath = new Map();
+  const entryNameByKey = new Map();
+  const declaredPackageSet = new Set(
+    Array.isArray(config.declaredPackages) ? config.declaredPackages : []
+  );
+  const nodeModulesSearchDirs = [
+    ...(Array.isArray(config.searchDirs) ? config.searchDirs : []),
+    ...(tsConfig && tsConfig.dir ? [tsConfig.dir] : []),
+  ];
 
   for (const entry of facadeState.preparedEntries) {
     input[entry.name] = entry.effectiveInputPath;
-    const effReal = realpathOrResolve(entry.effectiveInputPath);
-    entryNameByRealPath.set(effReal, entry.name);
-    entryNameByRealPath.set(entry.origRealPath, entry.name);
     const label =
       (entry.specifiers && entry.specifiers[0]) || path.basename(entry.inputPath);
-    entryMap.set(effReal, label);
+    if (entry.virtualFacade) {
+      entryNameByKey.set(entry.virtualFacade.virtualId, entry.name);
+      entryNameByKey.set(entry.virtualFacade.rolldownId, entry.name);
+      entryMap.set(entry.virtualFacade.virtualId, label);
+      entryMap.set(entry.virtualFacade.rolldownId, label);
+    } else {
+      const effReal = realpathOrResolve(entry.effectiveInputPath);
+      entryNameByKey.set(effReal, entry.name);
+      entryMap.set(effReal, label);
+    }
+    entryNameByKey.set(entry.origRealPath, entry.name);
     entryMap.set(entry.origRealPath, label);
   }
 
   const adjacency = new Map();
   const recordEdge = (importer, edge) => {
-    const key = realpathOrResolve(importer);
+    const key = facadeState.facadesByRolldownId.has(importer)
+      ? importer
+      : realpathOrResolve(importer);
     if (!adjacency.has(key)) adjacency.set(key, []);
     adjacency.get(key).push(edge);
   };
@@ -1221,6 +1626,21 @@ async function bundleWithRolldown(rolldownApi, config, tsConfig, facadeState) {
   const miresPlugin = {
     name: "mires-local-assets",
     resolveId(source, importer) {
+      const entryFacade = facadeState.facadesByVirtualId.get(source);
+      if (entryFacade) {
+        return entryFacade.rolldownId;
+      }
+      if (importer) {
+        const importerFacade = facadeState.facadesByRolldownId.get(importer);
+        if (importerFacade && source === importerFacade.importSpec) {
+          recordEdge(importer, {
+            target: importerFacade.origRealPath,
+            specifier: source,
+            label: source,
+          });
+          return importerFacade.origRealPath;
+        }
+      }
       if (!importer) return null;
       if (
         source.startsWith("./") ||
@@ -1238,35 +1658,63 @@ async function bundleWithRolldown(rolldownApi, config, tsConfig, facadeState) {
         }
         return null;
       }
-      const mapped = matchTsConfigPath(source, tsConfig);
-      if (mapped) {
-        const escapesRoots =
-          Array.isArray(config.allowedRoots) &&
-          config.allowedRoots.length > 0 &&
-          !isWithinAllowedRoots(mapped, config.allowedRoots);
-        if (escapesRoots) {
-          const pkgName = extractNpmPackageName(source);
-          const nodeModulesSearchDirs = [
-            ...(Array.isArray(config.searchDirs) ? config.searchDirs : []),
-            ...(tsConfig && tsConfig.dir ? [tsConfig.dir] : []),
-          ];
-          if (
-            pkgName &&
-            isResolvableInNodeModules(source, pkgName, nodeModulesSearchDirs)
-          ) {
-            recordEdge(importer, { target: source, specifier: source, label: source });
-            return { id: source, external: true };
-          }
+      const mappedByPath = matchTsConfigPath(source, tsConfig);
+      if (mappedByPath) {
+        if (
+          isExternalSiblingPackageTarget(
+            mappedByPath,
+            source,
+            config,
+            declaredPackageSet,
+            nodeModulesSearchDirs
+          )
+        ) {
+          recordEdge(importer, { target: source, specifier: source, label: source });
+          return { id: source, external: true };
         }
         recordEdge(importer, {
-          target: realpathOrResolve(mapped),
+          target: realpathOrResolve(mappedByPath),
           specifier: source,
           label: source,
         });
-        return mapped;
+        return mappedByPath;
+      }
+      const mappedByBaseUrl = matchTsConfigBaseUrl(source, tsConfig);
+      if (mappedByBaseUrl) {
+        if (
+          isExternalSiblingPackageTarget(
+            mappedByBaseUrl,
+            source,
+            config,
+            declaredPackageSet,
+            nodeModulesSearchDirs
+          )
+        ) {
+          recordEdge(importer, { target: source, specifier: source, label: source });
+          return { id: source, external: true };
+        }
+        if (
+          !Array.isArray(config.allowedRoots) ||
+          config.allowedRoots.length === 0 ||
+          isWithinAllowedRoots(mappedByBaseUrl, config.allowedRoots)
+        ) {
+          recordEdge(importer, {
+            target: realpathOrResolve(mappedByBaseUrl),
+            specifier: source,
+            label: source,
+          });
+          return mappedByBaseUrl;
+        }
       }
       recordEdge(importer, { target: source, specifier: source, label: source });
       return { id: source, external: true };
+    },
+    load(id) {
+      const facade = facadeState.facadesByRolldownId.get(id);
+      if (facade) {
+        return facade.source;
+      }
+      return null;
     },
   };
 
@@ -1338,17 +1786,19 @@ async function bundleWithRolldown(rolldownApi, config, tsConfig, facadeState) {
         const entryName =
           item.name ||
           (item.facadeModuleId &&
-            entryNameByRealPath.get(realpathOrResolve(item.facadeModuleId)));
+            (entryNameByKey.get(item.facadeModuleId) ||
+              entryNameByKey.get(realpathOrResolve(item.facadeModuleId))));
         if (entryName) {
           entryOutputs[entryName] = relOut;
         }
       }
       for (const modId of Object.keys(item.modules || {})) {
-        if (!modId.startsWith("\0") && fs.existsSync(modId)) {
-          const realMod = realpathOrResolve(modId);
-          if (!facadeState.facadeRealPaths.has(realMod)) {
-            inputFiles.add(realMod);
-          }
+        if (
+          !modId.startsWith("\0") &&
+          !modId.startsWith(CJS_FACADE_PREFIX) &&
+          fs.existsSync(modId)
+        ) {
+          inputFiles.add(realpathOrResolve(modId));
         }
       }
       const allImports = [
@@ -1376,7 +1826,7 @@ async function bundleWithRolldown(rolldownApi, config, tsConfig, facadeState) {
     allowedRoots: config.allowedRoots,
     entryMap,
     adjacency,
-    ignoredPaths: facadeState.facadeRealPaths,
+    ignoredPaths: null,
   });
 
   validateExternalSpecifiers({
@@ -1385,6 +1835,7 @@ async function bundleWithRolldown(rolldownApi, config, tsConfig, facadeState) {
     adjacency,
     tsConfig,
     searchDirs: config.searchDirs,
+    declaredPackages: config.declaredPackages,
   });
 
   emittedFiles.sort();
@@ -1424,7 +1875,7 @@ async function main() {
     config.tsconfigPath || null
   );
 
-  const facadeState = prepareCjsFacades(config.entries, config.outDir, config.facadeDir);
+  const facadeState = prepareCjsFacades(config.entries);
   try {
     const esbuild = await resolvePackageApi(
       "esbuild",

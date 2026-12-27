@@ -268,10 +268,17 @@ impl<'a> ArtifactPublisher<'a> {
                 published_manifest.as_ref(),
                 &css_files,
             )?;
+            let user_declared_deps: BTreeSet<String> = npm_config
+                .dependencies
+                .keys()
+                .chain(npm_config.peer_dependencies.keys())
+                .cloned()
+                .collect();
             if let Err(err) = verify_npm_package_static_with_bundled(
                 self.out_dir(),
                 npm_config.infer_peer_dependencies,
                 &bundled_alias_pkgs,
+                &user_declared_deps,
             ) {
                 if pkg_path.is_file() {
                     if let Err(rm_err) = fs::remove_file(&pkg_path) {

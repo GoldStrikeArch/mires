@@ -2136,6 +2136,27 @@ fn thin_lto_opts_hash_distinguishes_all_ecma_targets() {
         );
     }
 
+    let env_default = crate::env::LinkEnv::default();
+    let chunked_opts = Opts::for_profile(Profile::ReleaseSpeed)
+        .try_with_chunks(vec![(
+            mires_object::opts::ChunkName::parse("heavy").unwrap(),
+            "benchShapes".to_owned(),
+        )])
+        .unwrap();
+    assert_ne!(
+        thin_lto_opts_hash_with_env_and_policy(
+            &chunked_opts,
+            &env_default,
+            crate::link::DevirtWorldPolicy::WholeProgram,
+        ),
+        thin_lto_opts_hash_with_env_and_policy(
+            &chunked_opts,
+            &env_default,
+            crate::link::DevirtWorldPolicy::OpenForRscBoundary,
+        ),
+        "ThinLTO opts hash must distinguish DevirtWorldPolicy even when opts.chunks() is non-empty"
+    );
+
     // `HostBlockCheck` fails closed on undecoded/non-fn bodies and distinguishes decoded
     // host blocks from host-free decoded functions.
     assert!(HostBlockCheck::DecodedHasHostBlock.may_have_host_block());
@@ -2608,6 +2629,7 @@ fn stage1_precise_fat_str_proves_false_on_non_str_sink_and_caches_hint() {
             reachable: &reach,
             opts: &opts,
             bigint_prefix: None,
+            devirt_policy: crate::link::DevirtWorldPolicy::WholeProgram,
             cgu_map: &cgu,
             cache: Some(&cache),
         },
@@ -2639,6 +2661,7 @@ fn stage1_precise_fat_str_proves_false_on_non_str_sink_and_caches_hint() {
             reachable: &warm_reach,
             opts: &opts,
             bigint_prefix: None,
+            devirt_policy: crate::link::DevirtWorldPolicy::WholeProgram,
             cgu_map: &cgu,
             cache: Some(&cache),
         },
@@ -2868,6 +2891,7 @@ fn stage1_precise_fat_str_proves_false_on_non_str_sink_and_caches_hint() {
             reachable: &leak_reach,
             opts: &opts,
             bigint_prefix: None,
+            devirt_policy: crate::link::DevirtWorldPolicy::WholeProgram,
             cgu_map: &cgu,
             cache: Some(&cache),
         },
@@ -2899,6 +2923,7 @@ fn stage1_precise_fat_str_proves_false_on_non_str_sink_and_caches_hint() {
             reachable: &leak_reach_warm,
             opts: &opts,
             bigint_prefix: None,
+            devirt_policy: crate::link::DevirtWorldPolicy::WholeProgram,
             cgu_map: &cgu,
             cache: Some(&cache),
         },
@@ -2931,6 +2956,7 @@ fn stage1_precise_fat_str_proves_false_on_non_str_sink_and_caches_hint() {
             reachable: &leak_reach_v2,
             opts: &opts,
             bigint_prefix: None,
+            devirt_policy: crate::link::DevirtWorldPolicy::WholeProgram,
             cgu_map: &cgu,
             cache: Some(&cache),
         },
@@ -3300,6 +3326,7 @@ fn stage1_repr_facts_cache_hits_without_decode_and_isolates_unrelated_partition_
             reachable: &reach,
             opts: &opts,
             bigint_prefix: None,
+            devirt_policy: crate::link::DevirtWorldPolicy::WholeProgram,
             cgu_map: &cgu,
             cache: Some(&cache),
         },
@@ -3334,6 +3361,7 @@ fn stage1_repr_facts_cache_hits_without_decode_and_isolates_unrelated_partition_
             reachable: &warm_reach,
             opts: &opts,
             bigint_prefix: None,
+            devirt_policy: crate::link::DevirtWorldPolicy::WholeProgram,
             cgu_map: &cgu,
             cache: Some(&cache),
         },
@@ -3372,6 +3400,7 @@ fn stage1_repr_facts_cache_hits_without_decode_and_isolates_unrelated_partition_
             reachable: &v2_reach,
             opts: &opts,
             bigint_prefix: None,
+            devirt_policy: crate::link::DevirtWorldPolicy::WholeProgram,
             cgu_map: &cgu,
             cache: Some(&cache),
         },
@@ -4058,6 +4087,7 @@ fn stage1_heap_facts_solves_exact_heap_plan_caches_warm_and_isolates_unrelated_b
             reachable: &cold_reach,
             opts: &opts,
             bigint_prefix: None,
+            devirt_policy: crate::link::DevirtWorldPolicy::WholeProgram,
             cgu_map: &cgu,
             cache: Some(&cache),
         },
@@ -4093,6 +4123,7 @@ fn stage1_heap_facts_solves_exact_heap_plan_caches_warm_and_isolates_unrelated_b
             reachable: &warm_reach,
             opts: &opts,
             bigint_prefix: None,
+            devirt_policy: crate::link::DevirtWorldPolicy::WholeProgram,
             cgu_map: &cgu,
             cache: Some(&cache),
         },
@@ -4124,6 +4155,7 @@ fn stage1_heap_facts_solves_exact_heap_plan_caches_warm_and_isolates_unrelated_b
             reachable: &v2_reach,
             opts: &opts,
             bigint_prefix: None,
+            devirt_policy: crate::link::DevirtWorldPolicy::WholeProgram,
             cgu_map: &cgu,
             cache: Some(&cache),
         },
@@ -4493,6 +4525,7 @@ fn stage1_fat_decoupled_relative_str_offset_caches_state_hint_and_keeps_native_s
             reachable: &cold_reach,
             opts: &opts,
             bigint_prefix: None,
+            devirt_policy: crate::link::DevirtWorldPolicy::WholeProgram,
             cgu_map: &cgu,
             cache: Some(&cache),
         },
@@ -4528,6 +4561,7 @@ fn stage1_fat_decoupled_relative_str_offset_caches_state_hint_and_keeps_native_s
             reachable: &warm_reach,
             opts: &opts,
             bigint_prefix: None,
+            devirt_policy: crate::link::DevirtWorldPolicy::WholeProgram,
             cgu_map: &cgu,
             cache: Some(&cache),
         },
@@ -4786,6 +4820,7 @@ fn whole_program_b1_active_enables_for_bounded_release_size_and_speed_profiles()
             reachable: &reach,
             opts: &Opts::for_profile(Profile::ReleaseFast),
             bigint_prefix: None,
+            devirt_policy: crate::link::DevirtWorldPolicy::WholeProgram,
             cgu_map: &cgu,
             cache: None,
         },
@@ -4804,6 +4839,7 @@ fn whole_program_b1_active_enables_for_bounded_release_size_and_speed_profiles()
             reachable: &reach,
             opts: &Opts::for_profile(Profile::ReleaseSize),
             bigint_prefix: None,
+            devirt_policy: crate::link::DevirtWorldPolicy::WholeProgram,
             cgu_map: &cgu,
             cache: None,
         },
@@ -4825,6 +4861,7 @@ fn whole_program_b1_active_enables_for_bounded_release_size_and_speed_profiles()
             reachable: &reach,
             opts: &Opts::for_profile(Profile::ReleaseSpeed),
             bigint_prefix: None,
+            devirt_policy: crate::link::DevirtWorldPolicy::WholeProgram,
             cgu_map: &cgu,
             cache: None,
         },
@@ -4843,6 +4880,7 @@ fn whole_program_b1_active_enables_for_bounded_release_size_and_speed_profiles()
             reachable: &reach,
             opts: &Opts::for_profile(Profile::ReleaseSize),
             bigint_prefix: None,
+            devirt_policy: crate::link::DevirtWorldPolicy::WholeProgram,
             cgu_map: &cgu,
             cache: None,
         },

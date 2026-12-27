@@ -3026,7 +3026,8 @@ mod tests {
         let log_unit0 = Rc::clone(&log);
         let log_unit1 = Rc::clone(&log);
         let unit_props = crate::__private::into_closure_builder(
-            UnitButton::__mires_props_builder().on_click(move || log_unit0.borrow_mut().push(100)),
+            crate::__private::into_closure0_builder(UnitButton::__mires_props_builder())
+                .on_click(move || log_unit0.borrow_mut().push(100)),
         )
         .on_bare(move |_| log_unit1.borrow_mut().push(200))
         .build();
@@ -3035,10 +3036,12 @@ mod tests {
 
         let log_opt = Rc::clone(&log);
         let log_opt_unit = Rc::clone(&log);
-        let opt_props = crate::__private::into_closure_builder(OptCounter::__mires_props_builder())
-            .on_change(move |n| log_opt.borrow_mut().push(n + 1))
-            .on_click(move || log_opt_unit.borrow_mut().push(300))
-            .build();
+        let opt_props = crate::__private::into_closure0_builder(
+            crate::__private::into_closure_builder(OptCounter::__mires_props_builder())
+                .on_change(move |n| log_opt.borrow_mut().push(n + 1)),
+        )
+        .on_click(move || log_opt_unit.borrow_mut().push(300))
+        .build();
         opt_props.on_change.expect("some on_change").emit(7);
         opt_props.on_click.expect("some on_click").emit(());
 
@@ -3060,13 +3063,18 @@ mod tests {
 
         assert_eq!(&*log.borrow(), &[40, 100, 200, 8, 300, 99]);
 
-        // Zero-overhead representation check: LitBuilder and ClosureBuilder are transparent.
+        // Zero-overhead representation check: LitBuilder and ClosureBuilders are transparent.
         assert_eq!(
             size_of::<__MiresLitBuilder_Counter<__MiresBuilder_Counter<__MiresMissing_Counter>>>(),
             size_of::<__MiresBuilder_Counter<__MiresMissing_Counter>>()
         );
         assert_eq!(
             size_of::<__MiresClosureBuilder_Counter<__MiresBuilder_Counter<__MiresMissing_Counter>>>(
+            ),
+            size_of::<__MiresBuilder_Counter<__MiresMissing_Counter>>()
+        );
+        assert_eq!(
+            size_of::<__MiresClosure0Builder_Counter<__MiresBuilder_Counter<__MiresMissing_Counter>>>(
             ),
             size_of::<__MiresBuilder_Counter<__MiresMissing_Counter>>()
         );
@@ -3313,20 +3321,23 @@ mod tests {
         let log = Rc::new(RefCell::new(Vec::<i32>::new()));
         let l1 = Rc::clone(&log);
         let l2 = Rc::clone(&log);
-        let dlg_props = BareDialog::__mires_props_builder()
-            .on_close(move || l1.borrow_mut().push(1))
-            .opt_close(move || l2.borrow_mut().push(2))
-            .build();
+        let dlg_props = crate::__private::into_closure0_builder(
+            crate::__private::into_closure0_builder(BareDialog::__mires_props_builder())
+                .on_close(move || l1.borrow_mut().push(1)),
+        )
+        .opt_close(move || l2.borrow_mut().push(2))
+        .build();
         dlg_props.on_close.emit(());
         dlg_props.opt_close.expect("some opt_close").emit(());
 
         let l3 = Rc::clone(&log);
         let l4 = Rc::clone(&log);
-        let alias_props =
+        let alias_props = crate::__private::into_closure0_builder(
             crate::__private::into_closure_builder(AliasComp::__mires_props_builder())
-                .cb(move |n| l3.borrow_mut().push(n))
-                .on_close(move || l4.borrow_mut().push(4))
-                .build();
+                .cb(move |n| l3.borrow_mut().push(n)),
+        )
+        .on_close(move || l4.borrow_mut().push(4))
+        .build();
         alias_props.cb.emit(3);
         alias_props.on_close.emit(());
 
@@ -3420,5 +3431,183 @@ mod tests {
         }
 
         let _keep: fn(FormHandlers) -> Element = check_handlers;
+    }
+
+    #[test]
+    fn expected_type_inference_preserved_for_component_default_option_and_extern_props() {
+        #[derive(Clone, Default)]
+        struct Config {
+            retries: u32,
+        }
+
+        #[derive(Clone)]
+        struct RawItem {
+            id: u32,
+        }
+
+        #[derive(Clone)]
+        struct DisplayItem {
+            id: u32,
+        }
+
+        impl From<RawItem> for DisplayItem {
+            fn from(item: RawItem) -> Self {
+                Self { id: item.id }
+            }
+        }
+
+        #[component]
+        fn ReqProps(
+            title: String,
+            s: i32,
+            v: Vec<i32>,
+            c: Config,
+            r: Rc<dyn Fn(i32) -> i32>,
+            item: DisplayItem,
+        ) -> Element {
+            let _ = (title, s, v, c.retries, r(1), item.id);
+            rsx! { <div /> }
+        }
+
+        #[component]
+        fn DefProps(
+            #[prop(default)] title: String,
+            #[prop(default)] s: i32,
+            #[prop(default)] v: Vec<i32>,
+            #[prop(default)] c: Config,
+            #[prop(default = Rc::new(|n| n))] r: Rc<dyn Fn(i32) -> i32>,
+            #[prop(default = DisplayItem { id: 0 })] item: DisplayItem,
+        ) -> Element {
+            let _ = (title, s, v, c.retries, r(1), item.id);
+            rsx! { <div /> }
+        }
+
+        #[component]
+        fn OptProps(
+            title: Option<String>,
+            s: Option<i32>,
+            v: Option<Vec<i32>>,
+            c: Option<Config>,
+            item: Option<DisplayItem>,
+        ) -> Element {
+            let _ = (title, s, v, c, item);
+            rsx! { <div /> }
+        }
+
+        #[component]
+        fn List(v: Vec<i32>) -> Element {
+            let _ = v;
+            rsx! { <ul /> }
+        }
+
+        type OnUser = Callback<i32>;
+
+        crate::extern_components! {
+            module = "ui-inference";
+
+            pub fn ExtReq(
+                title: String,
+                s: i32,
+                items: Vec<i32>,
+                cfg: Config,
+                render: Rc<dyn Fn(i32) -> i32>,
+                item: DisplayItem,
+                raw: JsValue,
+                on_close: Callback,
+                on_user: OnUser,
+            );
+
+            pub fn ExtOpt(
+                items: Option<Vec<i32>>,
+                cfg: Option<Config>,
+                item: Option<DisplayItem>,
+                raw: Option<JsValue>,
+                on_close: Option<Callback>,
+                on_user: Option<OnUser>,
+            );
+        }
+
+        fn check_all_inference_sites(raw_num: &str) -> Element {
+            let v_req = [1_i32, 2, 3].into_iter().collect();
+            let v_def = [4_i32, 5].into_iter().collect();
+            let v_opt = [6_i32, 7].into_iter().collect();
+            let v_ext = [8_i32, 9].into_iter().collect();
+            let v_ext_opt = [10_i32, 11].into_iter().collect();
+            rsx! {
+                <div>
+                    <ReqProps
+                        title={"x".into()}
+                        s={raw_num.parse().unwrap()}
+                        v={[1_i32, 2].into_iter().collect()}
+                        c={Default::default()}
+                        r={Rc::new(|n| n + 1)}
+                        item={RawItem { id: 1 }.into()}
+                    />
+                    <List v={v_req} />
+
+                    <DefProps
+                        title={"x".into()}
+                        s={raw_num.parse().unwrap()}
+                        v={[1_i32, 2].into_iter().collect()}
+                        c={Default::default()}
+                        r={Rc::new(|n| n + 1)}
+                        item={RawItem { id: 2 }.into()}
+                    />
+                    <DefProps v={v_def} />
+
+                    <OptProps
+                        title={Some("x".into())}
+                        s={Some(raw_num.parse().unwrap())}
+                        v={Some([1_i32, 2].into_iter().collect())}
+                        c={Some(Default::default())}
+                        item={Some(RawItem { id: 3 }.into())}
+                    />
+                    <OptProps v={Some(v_opt)} />
+                    <OptProps title={String::from("bare")} c={Config::default()} />
+                    <OptProps title={None} s={None} v={None} c={None} item={None} />
+
+                    <ExtReq
+                        title={"x".into()}
+                        s={raw_num.parse().unwrap()}
+                        items={[1_i32, 2].into_iter().collect()}
+                        cfg={Default::default()}
+                        render={Rc::new(|n| n + 1)}
+                        item={RawItem { id: 4 }.into()}
+                        raw="ergonomic-js-val"
+                        on_close={move || {}}
+                        on_user={move |n| { let _ = n.abs(); }}
+                    />
+                    <ExtReq
+                        title="lit"
+                        s={1}
+                        items={v_ext}
+                        cfg={Config::default()}
+                        render={Rc::new(|n| n * 2)}
+                        item={DisplayItem { id: 5 }}
+                        raw={42_i32}
+                        on_close={move |_| {}}
+                        on_user={Callback::new(|_n: i32| {})}
+                    />
+                    <ExtOpt
+                        items={Some([1_i32, 2].into_iter().collect())}
+                        cfg={Some(Default::default())}
+                        item={Some(RawItem { id: 6 }.into())}
+                        raw="opt-js"
+                        on_close={move || {}}
+                        on_user={move |n| { let _ = n.abs(); }}
+                    />
+                    <ExtOpt
+                        items={Some(v_ext_opt)}
+                        cfg={None}
+                        item={None}
+                        raw={None}
+                        on_close={None}
+                        on_user={None}
+                    />
+                </div>
+            }
+        }
+
+        let _keep: fn(&str) -> Element = check_all_inference_sites;
     }
 }

@@ -1385,222 +1385,6 @@ pub fn decode_spread_callback_opt<T: DecodeSpreadCallbackProp<N, M>, const N: us
     T::decode_spread_opt(raw, component, prop)
 }
 
-#[doc(hidden)]
-pub struct PropDirect;
-
-#[doc(hidden)]
-pub struct PropInto;
-
-#[doc(hidden)]
-pub struct PropCbFn;
-
-#[doc(hidden)]
-pub struct PropCbFn0;
-
-#[doc(hidden)]
-pub struct PropCbJsCb;
-
-#[doc(hidden)]
-pub struct PropCbJsCb0;
-
-#[doc(hidden)]
-pub struct PropCbJsFn;
-
-#[doc(hidden)]
-pub struct PropCbJsFnAny;
-
-#[doc(hidden)]
-pub struct PropCbJsFn0;
-
-#[doc(hidden)]
-pub struct OptCompPropSome<M>(core::marker::PhantomData<M>);
-
-#[doc(hidden)]
-pub struct OptCompPropOption;
-
-#[doc(hidden)]
-pub struct OptCompPropIntoSome<M>(core::marker::PhantomData<M>);
-
-#[doc(hidden)]
-pub struct OptCompPropIntoOption;
-
-/// Type-based conversion for required and defaulted `#[component]` props: accepts `Target`
-/// directly for every type (including user-defined `struct Callback` / `struct Callback<T>`),
-/// and additionally accepts closures, `JsCallback`, and `JsFn` when `Target` resolves to
-/// `mires_react::Callback<T>` (including bare `Callback` and type aliases).
-#[doc(hidden)]
-#[diagnostic::on_unimplemented(
-    message = "`{Self}` cannot be passed for a `{Target}` component prop",
-    label = "expected `{Target}`"
-)]
-pub trait IntoComponentProp<Target, M> {
-    fn into_component_prop(self) -> Target;
-}
-
-impl<T> IntoComponentProp<T, PropDirect> for T {
-    #[inline(always)]
-    fn into_component_prop(self) -> T {
-        self
-    }
-}
-
-impl<T: 'static, F: Fn(T) + 'static> IntoComponentProp<Callback<T>, PropCbFn> for F {
-    #[inline(always)]
-    fn into_component_prop(self) -> Callback<T> {
-        Callback::new(self)
-    }
-}
-
-impl<F: Fn() + 'static> IntoComponentProp<Callback<()>, PropCbFn0> for F {
-    #[inline(always)]
-    fn into_component_prop(self) -> Callback<()> {
-        Callback::new(move |()| self())
-    }
-}
-
-impl<T: 'static> IntoComponentProp<Callback<T>, PropCbJsCb> for mires::JsCallback<(T,), ()> {
-    #[inline(always)]
-    fn into_component_prop(self) -> Callback<T> {
-        Callback::from_js_callback(self)
-    }
-}
-
-impl IntoComponentProp<Callback<()>, PropCbJsCb0> for mires::JsCallback<(), ()> {
-    #[inline(always)]
-    fn into_component_prop(self) -> Callback<()> {
-        Callback::from_js_callback0(self)
-    }
-}
-
-impl<T: mires::HostValue + Copy + 'static, Ret> IntoComponentProp<Callback<T>, PropCbJsFn>
-    for mires::JsFn<(T,), Ret>
-{
-    #[inline(always)]
-    fn into_component_prop(self) -> Callback<T> {
-        Callback::from_raw_js_fn_1(self.as_value())
-    }
-}
-
-impl<E: crate::events::ReactEvent, Ret> IntoComponentProp<Callback<E>, PropCbJsFnAny>
-    for mires::JsFn<(mires::JsValue,), Ret>
-{
-    #[inline(always)]
-    fn into_component_prop(self) -> Callback<E> {
-        Callback::from_raw_js_fn_1(self.as_value())
-    }
-}
-
-impl<T: 'static, Ret> IntoComponentProp<Callback<T>, PropCbJsFn0> for mires::JsFn<(), Ret> {
-    #[inline(always)]
-    fn into_component_prop(self) -> Callback<T> {
-        Callback::from_raw_js_fn_0(self.as_value())
-    }
-}
-
-/// Type-based conversion for `#[prop(into)]` required and defaulted `#[component]` props:
-/// accepts `Into<Target>` for every type plus 0-arg closures and `JsFn` when `Target` resolves to
-/// `mires_react::Callback<T>`.
-#[doc(hidden)]
-#[diagnostic::on_unimplemented(
-    message = "`{Self}` cannot be passed for a `#[prop(into)]` `{Target}` component prop",
-    label = "expected a value convertible into `{Target}`"
-)]
-pub trait IntoComponentPropInto<Target, M> {
-    fn into_component_prop_into(self) -> Target;
-}
-
-impl<T, V: Into<T>> IntoComponentPropInto<T, PropInto> for V {
-    #[inline(always)]
-    fn into_component_prop_into(self) -> T {
-        self.into()
-    }
-}
-
-impl<F: Fn() + 'static> IntoComponentPropInto<Callback<()>, PropCbFn0> for F {
-    #[inline(always)]
-    fn into_component_prop_into(self) -> Callback<()> {
-        Callback::new(move |()| self())
-    }
-}
-
-impl<T: mires::HostValue + Copy + 'static, Ret> IntoComponentPropInto<Callback<T>, PropCbJsFn>
-    for mires::JsFn<(T,), Ret>
-{
-    #[inline(always)]
-    fn into_component_prop_into(self) -> Callback<T> {
-        Callback::from_raw_js_fn_1(self.as_value())
-    }
-}
-
-impl<E: crate::events::ReactEvent, Ret> IntoComponentPropInto<Callback<E>, PropCbJsFnAny>
-    for mires::JsFn<(mires::JsValue,), Ret>
-{
-    #[inline(always)]
-    fn into_component_prop_into(self) -> Callback<E> {
-        Callback::from_raw_js_fn_1(self.as_value())
-    }
-}
-
-impl<T: 'static, Ret> IntoComponentPropInto<Callback<T>, PropCbJsFn0> for mires::JsFn<(), Ret> {
-    #[inline(always)]
-    fn into_component_prop_into(self) -> Callback<T> {
-        Callback::from_raw_js_fn_0(self.as_value())
-    }
-}
-
-/// Type-based conversion for `Option<Inner>` `#[component]` props: accepts `Option<Inner>`, `None`,
-/// `Inner`, and callback conversions when `Inner` resolves to `mires_react::Callback<T>`.
-#[doc(hidden)]
-#[diagnostic::on_unimplemented(
-    message = "`{Self}` cannot be passed for an optional `{Inner}` component prop",
-    label = "expected `{Inner}`, `Option<{Inner}>`, or `None`"
-)]
-pub trait IntoOptionalComponentProp<Inner, M> {
-    fn into_optional_component_prop(self) -> Option<Inner>;
-}
-
-impl<Inner, M, V: IntoComponentProp<Inner, M>> IntoOptionalComponentProp<Inner, OptCompPropSome<M>>
-    for V
-{
-    #[inline(always)]
-    fn into_optional_component_prop(self) -> Option<Inner> {
-        Some(self.into_component_prop())
-    }
-}
-
-impl<Inner> IntoOptionalComponentProp<Inner, OptCompPropOption> for Option<Inner> {
-    #[inline(always)]
-    fn into_optional_component_prop(self) -> Option<Inner> {
-        self
-    }
-}
-
-/// Type-based conversion for `#[prop(into)] Option<Inner>` `#[component]` props.
-#[doc(hidden)]
-#[diagnostic::on_unimplemented(
-    message = "`{Self}` cannot be passed for an optional `#[prop(into)]` `{Inner}` component prop",
-    label = "expected a value convertible into `{Inner}`, `Option<{Inner}>`, or `None`"
-)]
-pub trait IntoOptionalComponentPropInto<Inner, M> {
-    fn into_optional_component_prop_into(self) -> Option<Inner>;
-}
-
-impl<Inner, M, V: IntoComponentPropInto<Inner, M>>
-    IntoOptionalComponentPropInto<Inner, OptCompPropIntoSome<M>> for V
-{
-    #[inline(always)]
-    fn into_optional_component_prop_into(self) -> Option<Inner> {
-        Some(self.into_component_prop_into())
-    }
-}
-
-impl<Inner> IntoOptionalComponentPropInto<Inner, OptCompPropIntoOption> for Option<Inner> {
-    #[inline(always)]
-    fn into_optional_component_prop_into(self) -> Option<Inner> {
-        self
-    }
-}
-
 /// Type-based 1-argument closure target for `__MiresClosureBuilder_*` setters.
 ///
 /// Parameterized by the caller's closure type `F` (with no bound on `F` on the impl header) so
@@ -1677,6 +1461,76 @@ impl<A: mires::HostValue + Copy + 'static, R: mires::HostValue + 'static, F>
     fn from_component_closure(f: F) -> Self
     where
         F: Fn(A) -> R + 'static,
+    {
+        mires::JsFn::new(f)
+    }
+}
+
+/// Type-based 0-argument closure target for `__MiresClosure0Builder_*` setters (`prop={move || ...}`).
+///
+/// Parameterized by the caller's closure type `F` so `FieldTy: ComponentClosure0Target<F>` stays
+/// non-trivial at `#[component]` definition sites while rejecting 0-argument closures on
+/// non-callback props (including user-defined `struct Callback<T>`):
+///
+/// ```compile_fail
+/// use mires_react::prelude::{component, rsx, Element};
+///
+/// #[derive(Clone)]
+/// struct Callback<T>(T);
+///
+/// #[component]
+/// fn UserGenericComp(cb: Callback<i32>) -> Element {
+///     let _ = cb;
+///     rsx! { <div /> }
+/// }
+///
+/// fn bad() -> Element {
+///     rsx! { <UserGenericComp cb={move || {}} /> }
+/// }
+/// ```
+#[doc(hidden)]
+#[diagnostic::on_unimplemented(
+    message = "a zero-argument closure cannot be passed for a `{Self}` component prop",
+    label = "`{Self}` does not accept a zero-argument closure"
+)]
+pub trait ComponentClosure0Target<F>: Sized {
+    type Ret;
+    fn from_component_closure0(f: F) -> Self
+    where
+        F: Fn() -> Self::Ret + 'static;
+}
+
+impl<F> ComponentClosure0Target<F> for Callback<()> {
+    type Ret = ();
+
+    #[inline(always)]
+    fn from_component_closure0(f: F) -> Self
+    where
+        F: Fn() + 'static,
+    {
+        Callback::new(move |()| f())
+    }
+}
+
+impl<R: 'static, F> ComponentClosure0Target<F> for mires::JsCallback<(), R> {
+    type Ret = R;
+
+    #[inline(always)]
+    fn from_component_closure0(f: F) -> Self
+    where
+        F: Fn() -> R + 'static,
+    {
+        mires::JsCallback::new(f)
+    }
+}
+
+impl<R: mires::HostValue + 'static, F> ComponentClosure0Target<F> for mires::JsFn<(), R> {
+    type Ret = R;
+
+    #[inline(always)]
+    fn from_component_closure0(f: F) -> Self
+    where
+        F: Fn() -> R + 'static,
     {
         mires::JsFn::new(f)
     }
@@ -2239,6 +2093,24 @@ pub trait IntoClosureBuilder: Sized {
 #[must_use]
 pub fn into_closure_builder<B: IntoClosureBuilder>(builder: B) -> B::ClosureBuilder {
     builder.into_closure_builder()
+}
+
+/// Companion builder conversion used by `rsx!` for 0-argument closure component attributes
+/// (`prop={move || ...}`) so main component prop setters remain concretely typed for expected-type
+/// inference while `Callback` / `Callback<()>` / `JsCallback<(), R>` / `JsFn<(), R>` props still
+/// accept zero-argument closures directly.
+#[doc(hidden)]
+pub trait IntoClosure0Builder: Sized {
+    type Closure0Builder;
+    fn into_closure0_builder(self) -> Self::Closure0Builder;
+}
+
+/// Wraps a component props builder in its 0-argument closure setter view.
+#[doc(hidden)]
+#[inline(always)]
+#[must_use]
+pub fn into_closure0_builder<B: IntoClosure0Builder>(builder: B) -> B::Closure0Builder {
+    builder.into_closure0_builder()
 }
 
 /// Fallback tier (Tier 2) for static string-literal `children` conversion: converts `&'static str`

@@ -113,11 +113,13 @@ fn sha256_file_bytes(path: &Path) -> Option<[u8; 32]> {
 /// Content-hash & self-trigger guard that suppresses infinite watch rebuild loops caused by
 /// `build.rs` scripts writing into watched source directories (whether rewriting identical bytes
 /// with a newer mtime or writing changing content such as timestamps on every build), while
-/// preserving genuine mid-build user edits.
+/// preserving genuine mid-build user edits (including repeated edits to the triggering file).
 #[derive(Clone, Debug, Default)]
 struct WatchContentGuard {
     hashes: BTreeMap<PathBuf, (FileStamp, [u8; 32])>,
-    build_written_files: BTreeSet<PathBuf>,
+    consecutive_build_mutations: BTreeMap<PathBuf, u32>,
+    cold_build_mutated: BTreeSet<PathBuf>,
+    warned_build_outputs: BTreeSet<PathBuf>,
 }
 
 impl WatchContentGuard {
@@ -184,11 +186,13 @@ impl WatchContentGuard {
 
     /// Reconciles `last_snapshot` right after a build finishes:
     /// - Same-content mtime touches made during the build are baselined immediately.
-    /// - Files that changed during a build that was itself triggered by those same files (or that
-    ///   were already identified as build-script outputs) are baselined to `post_build` so
-    ///   non-idempotent `build.rs` writes into `src/` cannot loop forever.
-    /// - Genuine first-time mid-build user edits remain unbaselined in `last_snapshot` so the next
-    ///   poll tick picks them up and rebuilds once.
+    /// - Genuine content mutations during a build increment a per-path consecutive-build streak
+    ///   (reset to `0` as soon as a build completes without mutating that path, so mid-build user
+    ///   edits — even to the same file that triggered the build — are never dropped or permanently
+    ///   suppressed).
+    /// - Only paths mutating with new content across back-to-back builds (`streak >= 3`, or
+    ///   `streak >= 2` when the streak began during an unprompted cold build with zero user edits)
+    ///   are baselined to `post_build` so non-idempotent `build.rs` writes cannot loop forever.
     ///
     /// Returns any newly detected self-modifying build-output paths (for one-time diagnostics).
     fn reconcile_after_build(
@@ -199,6 +203,7 @@ impl WatchContentGuard {
         last_snapshot: &mut Snapshot,
     ) -> Vec<PathBuf> {
         let mut newly_detected = Vec::new();
+        let mut mutated_with_new_content: BTreeSet<PathBuf> = BTreeSet::new();
         let mutated_during_build = diff_snapshots(pre_build, post_build);
         for path in mutated_during_build {
             let prev_stamp = pre_build.get(&path).copied();
@@ -218,10 +223,22 @@ impl WatchContentGuard {
                         last_snapshot.insert(path, curr_s);
                         continue;
                     }
-                    let self_triggered = self.build_written_files.contains(&path)
-                        || triggered_by.is_some_and(|tb| tb.iter().any(|p| p == &path));
-                    if self_triggered {
-                        if self.build_written_files.insert(path.clone()) {
+                    mutated_with_new_content.insert(path.clone());
+                    let streak = self
+                        .consecutive_build_mutations
+                        .entry(path.clone())
+                        .or_insert(0);
+                    if *streak == 0 && triggered_by.is_none() {
+                        self.cold_build_mutated.insert(path.clone());
+                    }
+                    *streak = streak.saturating_add(1);
+                    let threshold = if self.cold_build_mutated.contains(&path) {
+                        2
+                    } else {
+                        3
+                    };
+                    if *streak >= threshold {
+                        if self.warned_build_outputs.insert(path.clone()) {
                             newly_detected.push(path.clone());
                         }
                         if let Some(h) = curr_hash {
@@ -231,10 +248,22 @@ impl WatchContentGuard {
                     }
                 }
                 (None, Some(curr_s)) => {
-                    let self_triggered = self.build_written_files.contains(&path)
-                        || triggered_by.is_some_and(|tb| tb.iter().any(|p| p == &path));
-                    if self_triggered {
-                        if self.build_written_files.insert(path.clone()) {
+                    mutated_with_new_content.insert(path.clone());
+                    let streak = self
+                        .consecutive_build_mutations
+                        .entry(path.clone())
+                        .or_insert(0);
+                    if *streak == 0 && triggered_by.is_none() {
+                        self.cold_build_mutated.insert(path.clone());
+                    }
+                    *streak = streak.saturating_add(1);
+                    let threshold = if self.cold_build_mutated.contains(&path) {
+                        2
+                    } else {
+                        3
+                    };
+                    if *streak >= threshold {
+                        if self.warned_build_outputs.insert(path.clone()) {
                             newly_detected.push(path.clone());
                         }
                         if let Some(h) = sha256_file_bytes(&path) {
@@ -246,6 +275,10 @@ impl WatchContentGuard {
                 (Some(_), None) | (None, None) => {}
             }
         }
+        self.consecutive_build_mutations
+            .retain(|path, _| mutated_with_new_content.contains(path));
+        self.cold_build_mutated
+            .retain(|path| mutated_with_new_content.contains(path));
         newly_detected
     }
 }
@@ -348,16 +381,23 @@ impl WatchState {
         tsconfig_files: BTreeSet<PathBuf>,
         ignore_base_dir: Option<&Path>,
     ) -> Self {
-        let canonical_roots = roots
+        let canonical_roots: Vec<(PathBuf, PathBuf)> = roots
             .iter()
             .map(|r| {
                 let canon = canonicalize_existing_prefix(r, ignore_base_dir);
                 (r.clone(), canon)
             })
             .collect();
+        let canonical_manifest = canonicalize_existing_prefix(&manifest_path, ignore_base_dir);
         let canonical_ignores = ignore_dirs
             .iter()
             .map(|p| canonicalize_existing_prefix(p, ignore_base_dir))
+            .filter(|canon_ignore| {
+                !canonical_roots
+                    .iter()
+                    .any(|(_, canon_root)| canon_root.starts_with(canon_ignore))
+                    && !canonical_manifest.starts_with(canon_ignore)
+            })
             .collect();
         let canonical_bindgen_inputs = bindgen_inputs
             .iter()
@@ -1611,6 +1651,212 @@ package = "dep-lib"
             changed_after_b2,
             vec![lib_rs],
             "user mid-build edit must still trigger rebuild while build.rs output stays baselined"
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn watch_rebuilds_repeated_mid_build_edits_to_same_triggering_file_without_false_warning() {
+        let root = unique_temp_dir("same-file-mid-build");
+        let src_dir = root.join("src");
+        fs::create_dir_all(&src_dir).expect("mkdir src");
+        let lib_rs = src_dir.join("lib.rs");
+        fs::write(&lib_rs, "pub fn answer() -> i32 { 41 }\n").unwrap();
+
+        let state = WatchState::new(
+            root.clone(),
+            root.join("Cargo.toml"),
+            std::slice::from_ref(&root),
+            &[],
+            BTreeSet::new(),
+        );
+        let mut guard = WatchContentGuard::default();
+        let mut last = state.snapshot();
+        guard.seed(&last);
+
+        // Save 1: user changes `src/lib.rs` to 42 -> triggers Build 1.
+        fs::write(&lib_rs, "pub fn answer() -> i32 { 42 }\n").unwrap();
+        let snap_42 = state.snapshot();
+        let changed_1 = guard.filter_real_changes(&mut last, &snap_42);
+        assert_eq!(changed_1, vec![lib_rs.clone()]);
+        last = snap_42;
+        let pre_b1 = last.clone();
+
+        // While Build 1 is running, user saves `src/lib.rs` AGAIN (43).
+        fs::write(&lib_rs, "pub fn answer() -> i32 { 43 }\n").unwrap();
+        let post_b1 = state.snapshot();
+        let warned_1 = guard.reconcile_after_build(Some(&changed_1), &pre_b1, &post_b1, &mut last);
+        assert!(
+            warned_1.is_empty(),
+            "single mid-build edit to triggering file must not warn: {warned_1:?}"
+        );
+
+        // Next poll tick MUST pick up edit 43 and trigger Build 2.
+        let changed_2 = guard.filter_real_changes(&mut last, &post_b1);
+        assert_eq!(
+            changed_2,
+            vec![lib_rs.clone()],
+            "mid-build edit 43 must trigger Build 2"
+        );
+        last = post_b1;
+        let pre_b2 = last.clone();
+        // Build 2 finishes with no further edits -> streak resets to 0!
+        let post_b2 = state.snapshot();
+        let warned_2 = guard.reconcile_after_build(Some(&changed_2), &pre_b2, &post_b2, &mut last);
+        assert!(warned_2.is_empty());
+        assert!(guard.filter_real_changes(&mut last, &post_b2).is_empty());
+
+        // Later, user saves 43 -> 430 (starts Build 3), then saves 44 WHILE Build 3 runs.
+        fs::write(&lib_rs, "pub fn answer() -> i32 { 430 }\n").unwrap();
+        let snap_430 = state.snapshot();
+        let changed_3 = guard.filter_real_changes(&mut last, &snap_430);
+        assert_eq!(changed_3, vec![lib_rs.clone()]);
+        last = snap_430;
+        let pre_b3 = last.clone();
+
+        fs::write(&lib_rs, "pub fn answer() -> i32 { 44 }\n").unwrap();
+        let post_b3 = state.snapshot();
+        let warned_3 = guard.reconcile_after_build(Some(&changed_3), &pre_b3, &post_b3, &mut last);
+        assert!(
+            warned_3.is_empty(),
+            "subsequent mid-build edit to same file must not warn: {warned_3:?}"
+        );
+        let changed_4 = guard.filter_real_changes(&mut last, &post_b3);
+        assert_eq!(
+            changed_4,
+            vec![lib_rs],
+            "subsequent mid-build edit 44 must still trigger rebuild"
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn watch_breaks_non_idempotent_build_rs_loop_introduced_after_initial_build() {
+        let root = unique_temp_dir("late-build-rs-loop");
+        let src_dir = root.join("src");
+        fs::create_dir_all(&src_dir).expect("mkdir src");
+        let gen_rs = src_dir.join("gen.rs");
+        let build_rs = root.join("build.rs");
+        fs::write(&gen_rs, "pub const TS: u64 = 0;\n").unwrap();
+        fs::write(&build_rs, "fn main() {}\n").unwrap();
+
+        let state = WatchState::new(
+            root.clone(),
+            root.join("Cargo.toml"),
+            std::slice::from_ref(&root),
+            &[],
+            BTreeSet::new(),
+        );
+        let mut guard = WatchContentGuard::default();
+        let mut last = state.snapshot();
+        guard.seed(&last);
+
+        // User edits `build.rs` to write a new timestamp into `src/gen.rs` on every build.
+        fs::write(&build_rs, "fn main() { /* write gen.rs */ }\n").unwrap();
+        let snap_edit = state.snapshot();
+        let mut triggered = guard.filter_real_changes(&mut last, &snap_edit);
+        assert_eq!(triggered, vec![build_rs]);
+        last = snap_edit;
+
+        // Builds 1 and 2 see `gen.rs` mutate (streak 1 and 2 < 3); Build 3 hits streak 3,
+        // baselines `gen.rs`, warns once, and breaks the infinite watch loop.
+        for step in 1u64..=3 {
+            let pre = last.clone();
+            fs::write(&gen_rs, format!("pub const TS: u64 = {};\n", 1000 + step)).unwrap();
+            let post = state.snapshot();
+            let warned = guard.reconcile_after_build(Some(&triggered), &pre, &post, &mut last);
+            if step < 3 {
+                assert!(warned.is_empty(), "step {step} must not warn prematurely");
+                triggered = guard.filter_real_changes(&mut last, &post);
+                assert_eq!(triggered, vec![gen_rs.clone()]);
+                last = post;
+            } else {
+                assert_eq!(warned, vec![gen_rs.clone()], "step 3 must warn once");
+                assert!(
+                    guard.filter_real_changes(&mut last, &post).is_empty(),
+                    "step 3 must baseline gen.rs to stop looping"
+                );
+            }
+        }
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn watch_out_dir_parent_or_self_still_tracks_crate_rust_edits() {
+        let root = unique_temp_dir("out-dir-parent");
+        let crate_dir = root.join("my_crate");
+        let src_dir = crate_dir.join("src");
+        fs::create_dir_all(&src_dir).expect("mkdir src");
+        let cargo_toml = crate_dir.join("Cargo.toml");
+        let lib_rs = src_dir.join("lib.rs");
+        fs::write(&cargo_toml, "[package]\nname = \"my_crate\"\n").unwrap();
+        fs::write(&lib_rs, "pub fn val() -> i32 { 1 }\n").unwrap();
+
+        // `--out-dir ..` resolves to the parent directory of `crate_dir`.
+        let state_parent = WatchState::new_with_extras_and_base(
+            crate_dir.clone(),
+            cargo_toml.clone(),
+            std::slice::from_ref(&crate_dir),
+            &[PathBuf::from("..")],
+            BTreeSet::new(),
+            BTreeSet::new(),
+            Some(&crate_dir),
+        );
+        let snap1 = state_parent.snapshot();
+        assert!(
+            snap1.contains_key(&lib_rs),
+            "watch --out-dir .. must still track src/lib.rs: {snap1:?}"
+        );
+
+        // `--out-dir .` resolves to `crate_dir` itself.
+        let state_self = WatchState::new_with_extras_and_base(
+            crate_dir.clone(),
+            cargo_toml,
+            std::slice::from_ref(&crate_dir),
+            &[PathBuf::from(".")],
+            BTreeSet::new(),
+            BTreeSet::new(),
+            Some(&crate_dir),
+        );
+        let snap_self = state_self.snapshot();
+        assert!(
+            snap_self.contains_key(&lib_rs),
+            "watch --out-dir . must still track src/lib.rs: {snap_self:?}"
+        );
+
+        // Editing `src/lib.rs` is detected under `--out-dir ..`.
+        fs::write(&lib_rs, "pub fn val() -> i32 { 42 }\n").unwrap();
+        let snap2 = state_parent.snapshot();
+        assert!(
+            diff_snapshots(&snap1, &snap2).contains(&lib_rs),
+            "Rust edit must be detected with --out-dir .."
+        );
+
+        // Workspace member `ws/crates/app` with `--out-dir ..` (`ws/crates`) still watches `app/src/lib.rs`.
+        let ws = root.join("ws");
+        let member = ws.join("crates").join("app");
+        let member_src = member.join("src");
+        fs::create_dir_all(&member_src).expect("mkdir member src");
+        let member_manifest = member.join("Cargo.toml");
+        let member_lib = member_src.join("lib.rs");
+        fs::write(&member_manifest, "[package]\nname = \"app\"\n").unwrap();
+        fs::write(&member_lib, "pub fn m() -> i32 { 1 }\n").unwrap();
+
+        let state_ws = WatchState::new_with_extras_and_base(
+            ws.clone(),
+            member_manifest,
+            std::slice::from_ref(&ws),
+            &[PathBuf::from("..")],
+            BTreeSet::new(),
+            BTreeSet::new(),
+            Some(&member),
+        );
+        assert!(
+            state_ws.snapshot().contains_key(&member_lib),
+            "workspace member with --out-dir .. must still track src/lib.rs"
         );
 
         let _ = fs::remove_dir_all(&root);

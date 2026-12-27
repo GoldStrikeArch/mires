@@ -27,7 +27,7 @@ use super::repr_probe::{is_panic_has_custom_hook, specialize_enum_subset_once};
 use super::slices::is_offered_item;
 use super::summary::{valid_thin, SummaryScan};
 use super::{
-    thin_lto_opts_hash, Stage1PrebuiltState, Stage1ProgramView, ThinLtoLowerer,
+    thin_lto_opts_hash_for_policy, Stage1PrebuiltState, Stage1ProgramView, ThinLtoLowerer,
     MAX_WITNESS_PARTITIONS,
 };
 
@@ -74,11 +74,12 @@ pub(super) fn compute_program_b1_key(
     part_ids: &[PartitionId],
     part_keys: &[ContentKey],
     opts: &Opts,
+    devirt_policy: crate::link::DevirtWorldPolicy,
 ) -> Hash128 {
     let mut hasher = Hasher128::new();
     hasher.write(b"mires.thin_lto.b1_prog.v1\0");
     hasher.write(&exe_fingerprint().to_bytes());
-    hasher.write(&thin_lto_opts_hash(opts).to_bytes());
+    hasher.write(&thin_lto_opts_hash_for_policy(opts, devirt_policy).to_bytes());
     hasher.write(&(part_ids.len() as u64).to_le_bytes());
     for (pid, key) in part_ids.iter().zip(part_keys) {
         hash_str(&mut hasher, &pid.crate_name);

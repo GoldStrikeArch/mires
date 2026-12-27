@@ -1951,7 +1951,7 @@ fn classify_variadic_slice(cx: &JsCx<'_>, last_val: ValueId) -> Res<Option<TypeI
 }
 
 fn variadic_slice_array(cx: &JsCx<'_>, slice: Expr, elem_ty: TypeId) -> Res<Expr> {
-    let arr = jsast::method_call(
+    let mut non_empty = jsast::method_call(
         ptr::slot_buf(slice.clone()),
         "slice",
         vec![
@@ -1959,7 +1959,7 @@ fn variadic_slice_array(cx: &JsCx<'_>, slice: Expr, elem_ty: TypeId) -> Res<Expr
             jsast::binary(
                 BinOp::Add,
                 ptr::slot_off(slice.clone()),
-                ptr::slot_len(slice),
+                ptr::slot_len(slice.clone()),
             ),
         ],
     );
@@ -1977,14 +1977,21 @@ fn variadic_slice_array(cx: &JsCx<'_>, slice: Expr, elem_ty: TypeId) -> Res<Expr
             0,
         )?;
         if converted != elem_id {
-            return Ok(jsast::method_call(
-                arr,
+            non_empty = jsast::method_call(
+                non_empty,
                 "map",
                 vec![jsast::arrow(vec![elem_param.to_owned()], converted)],
-            ));
+            );
         }
     }
-    Ok(arr)
+    // Empty dev-mode slices (`&[]`) can carry a non-Array `$b` (e.g. `null`, `undefined`,
+    // a dangling address number, or a plain `{}` object) while `$l === 0`; short-circuit to
+    // `[]` before touching `$b.slice`.
+    Ok(jsast::cond(
+        jsast::binary(BinOp::StrictEq, ptr::slot_len(slice), jsast::num(0)),
+        jsast::array(Vec::new()),
+        non_empty,
+    ))
 }
 
 /// `js_bindings!` calls receive host values directly without running export marshaling
@@ -4194,7 +4201,7 @@ mod tests {
         let (mut interns, ids) = variadic_interns();
         let opts = Opts::default();
         let react_create_element = format!(
-            "$t0 = __rt.bstr_out(tag), {}($t0, props, ...children.$b.slice(children.$o, children.$o + children.$l))",
+            "$t0 = __rt.bstr_out(tag), {}($t0, props, ...children.$l === 0 ? [] : children.$b.slice(children.$o, children.$o + children.$l))",
             mires_jsast::host::extern_import_name("react", "createElement")
         );
 
@@ -4208,7 +4215,7 @@ mod tests {
                     ("children", ids.ref_slice_js_val),
                 ],
                 ExternCaseOpts::plain(&opts),
-                "$t0 = __rt.bstr_out(tag), createElement($t0, props, ...children.$b.slice(children.$o, children.$o + children.$l))".to_owned(),
+                "$t0 = __rt.bstr_out(tag), createElement($t0, props, ...children.$l === 0 ? [] : children.$b.slice(children.$o, children.$o + children.$l))".to_owned(),
             ),
             (
                 "3.cv.-.5,13.reactcreateElement",
@@ -4256,13 +4263,13 @@ mod tests {
                     ("items", ids.ref_slice_js_val),
                 ],
                 ExternCaseOpts::plain(&opts),
-                "arr.splice(start, ...items.$b.slice(items.$o, items.$o + items.$l))".to_owned(),
+                "arr.splice(start, ...items.$l === 0 ? [] : items.$b.slice(items.$o, items.$o + items.$l))".to_owned(),
             ),
             (
                 "3.nv.-.0,3.Foo",
                 vec![("a", ids.js_val), ("rest", ids.ref_slice_js_val)],
                 ExternCaseOpts::plain(&opts),
-                "new Foo(a, ...rest.$b.slice(rest.$o, rest.$o + rest.$l))".to_owned(),
+                "new Foo(a, ...rest.$l === 0 ? [] : rest.$b.slice(rest.$o, rest.$o + rest.$l))".to_owned(),
             ),
             (
                 "3.nv.-.0,3.Foo",
@@ -4279,7 +4286,7 @@ mod tests {
                     ("rest", ids.ref_slice_js_val),
                 ],
                 ExternCaseOpts::plain(&opts),
-                "$t0 = __rt.bstr_out(k), obj[$t0](a, ...rest.$b.slice(rest.$o, rest.$o + rest.$l))".to_owned(),
+                "$t0 = __rt.bstr_out(k), obj[$t0](a, ...rest.$l === 0 ? [] : rest.$b.slice(rest.$o, rest.$o + rest.$l))".to_owned(),
             ),
             (
                 "3.mv.-.0,0.",
@@ -4299,7 +4306,7 @@ mod tests {
                     ("children", ids.ref_slice_str),
                 ],
                 ExternCaseOpts::plain(&opts),
-                "$t0 = __rt.bstr_out(tag), createElement($t0, props, ...children.$b.slice(children.$o, children.$o + children.$l).map(($s) => __rt.bstr_out($s)))".to_owned(),
+                "$t0 = __rt.bstr_out(tag), createElement($t0, props, ...children.$l === 0 ? [] : children.$b.slice(children.$o, children.$o + children.$l).map(($s) => __rt.bstr_out($s)))".to_owned(),
             ),
             (
                 "3.cv.-.0,6.concat",
@@ -4309,7 +4316,7 @@ mod tests {
                     fat_str: true,
                     last_carrier: None,
                 },
-                "concat(...parts.$b.slice(parts.$o, parts.$o + parts.$l).map(($s) => __rt.fstr_out($s)))".to_owned(),
+                "concat(...parts.$l === 0 ? [] : parts.$b.slice(parts.$o, parts.$o + parts.$l).map(($s) => __rt.fstr_out($s)))".to_owned(),
             ),
         ];
 
@@ -4468,7 +4475,7 @@ mod tests {
         let js_once = lower_variadic_side_effect_slice(&mut interns, &ids, &opts);
         assert_eq!(
             js_once,
-            "$t0 = getSlice(), collectArgs(...$t0.$b.slice($t0.$o, $t0.$o + $t0.$l))"
+            "$t0 = getSlice(), collectArgs(...$t0.$l === 0 ? [] : $t0.$b.slice($t0.$o, $t0.$o + $t0.$l))"
         );
 
         let script = format!(
@@ -4489,14 +4496,16 @@ class Foo {{
   }}
 }}
 
-// 1. Shape::Call with &[JsValue] (non-zero $o and empty slice) + JsArray
+// 1. Shape::Call with &[JsValue] (non-zero $o and empty dev-mode slices) + JsArray
 {{
   const tag = "div";
   const props = {{ id: "root" }};
   let children = {{ $b: ["skip", "c1", "c2", "tail"], $o: 1, $l: 2 }};
   assert.deepEqual(({js_call_slice}), {{ tag: "div", props, children: ["c1", "c2"] }});
-  children = {{ $b: ["ignored"], $o: 0, $l: 0 }};
-  assert.deepEqual(({js_call_slice}), {{ tag: "div", props, children: [] }});
+  for (const emptyBuf of [["ignored"], null, undefined, {{}}, 8]) {{
+    children = {{ $b: emptyBuf, $o: 0, $l: 0 }};
+    assert.deepEqual(({js_call_slice}), {{ tag: "div", props, children: [] }});
+  }}
 }}
 {{
   const tag = "span";
@@ -4505,12 +4514,17 @@ class Foo {{
   assert.deepEqual(({js_call_array}), {{ tag: "span", props: null, children: ["a", 2, true] }});
 }}
 
-// 2. Shape::Method with &[JsValue]
+// 2. Shape::Method with &[JsValue] (including empty dev-mode `&[]` with non-Array `$b`)
 {{
   const arr = [1];
-  const items = {{ $b: [0, 2, 3, 4, 99], $o: 1, $l: 3 }};
+  let items = {{ $b: [0, 2, 3, 4, 99], $o: 1, $l: 3 }};
   const len = {js_method};
   assert.equal(len, 4);
+  assert.deepEqual(arr, [1, 2, 3, 4]);
+  for (const emptyBuf of [null, undefined, {{}}, 8]) {{
+    items = {{ $b: emptyBuf, $o: 0, $l: 0 }};
+    assert.equal(({js_method}), 4);
+  }}
   assert.deepEqual(arr, [1, 2, 3, 4]);
 }}
 
@@ -4538,21 +4552,25 @@ class Foo {{
   assert.deepEqual(({js_computed}), ["receiver", 1, 2, 3]);
 }}
 
-// 5. &[&str] with non-ASCII UTF-8 byte strings
+// 5. &[&str] with non-ASCII UTF-8 byte strings and empty dev-mode `&[]` slices
 {{
   let $t0;
   const tag = "d\xc3\xa9v";
   const props = {{}};
-  const children = {{ $b: ["pad", "caf\xc3\xa9", "\xf0\x9f\xa6\x80", "pad"], $o: 1, $l: 2 }};
+  let children = {{ $b: ["pad", "caf\xc3\xa9", "\xf0\x9f\xa6\x80", "pad"], $o: 1, $l: 2 }};
   assert.deepEqual(({js_bstr}), {{ tag: "dév", props, children: ["café", "🦀"] }});
+  for (const emptyBuf of [null, undefined, {{}}, 8]) {{
+    children = {{ $b: emptyBuf, $o: 0, $l: 0 }};
+    assert.deepEqual(({js_bstr}), {{ tag: "dév", props, children: [] }});
+  }}
 }}
 
-// 6. &[&str] under selective fat_str (decoded via __rt.fstr_out)
+// 6. &[&str] under selective fat_str (decoded via __rt.fstr_out) + empty dev-mode `&[]`
 {{
   const enc = new TextEncoder();
   const s1 = enc.encode("xxcaféyy");
   const s2 = enc.encode("🦀");
-  const parts = {{
+  let parts = {{
     $b: [
       {{ $b: new Uint8Array(0), $o: 0, $l: 0 }},
       {{ $b: s1, $o: 2, $l: 5 }},
@@ -4562,6 +4580,10 @@ class Foo {{
     $l: 2,
   }};
   assert.deepEqual(({js_fstr}), ["café", "🦀"]);
+  for (const emptyBuf of [null, undefined, {{}}, 8]) {{
+    parts = {{ $b: emptyBuf, $o: 0, $l: 0 }};
+    assert.deepEqual(({js_fstr}), []);
+  }}
 }}
 
 // 7. Side-effecting slice expression runs exactly once

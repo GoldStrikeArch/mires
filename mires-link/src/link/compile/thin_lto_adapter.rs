@@ -50,11 +50,16 @@ use super::stage6_synth::{
     install_enum_clone_helpers, install_hoisted_const_refs, EnumClonePlans, SynthWorldMut,
 };
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "ThinLTO adapter forwards link world, devirt policy, disk cache dir, CGU map, and daemon caches"
+)]
 pub(super) fn run_thin_lto_lane_with_cgu(
     dcx: &Sink,
     table: &mut BTreeMap<JsName, LinkItem>,
     reachable: &[JsName],
     opts: &Opts,
+    devirt_policy: crate::link::DevirtWorldPolicy,
     cache_dir: Option<&std::path::Path>,
     cgu_map: &crate::link::partition::CguPartitionMap,
     caches: Option<&crate::daemon::LinkCaches>,
@@ -71,6 +76,7 @@ pub(super) fn run_thin_lto_lane_with_cgu(
             dcx,
             reachable,
             opts,
+            devirt_policy,
             cache_dir,
             cgu_map,
             caches,
@@ -185,6 +191,7 @@ impl crate::link::thin_lto::stage2::ThinLtoLowerer for DriverThinLtoRunner {
         let default_heap = HeapPlan::default();
         let phase_a_ctx = Ctx {
             opts: input.opts,
+            devirt_policy: crate::link::DevirtWorldPolicy::WholeProgram,
             items: &items,
             drop_glue: &drop_glue,
             vec_oob_asserts: crate::lower::js::host::EMPTY_VEC_OOB_ASSERTS,
@@ -247,6 +254,7 @@ impl crate::link::thin_lto::stage2::ThinLtoLowerer for DriverThinLtoRunner {
             let default_heap = HeapPlan::default();
             let phase_a_ctx = Ctx {
                 opts,
+                devirt_policy: crate::link::DevirtWorldPolicy::WholeProgram,
                 items: &items,
                 drop_glue: &drop_glue,
                 vec_oob_asserts: crate::lower::js::host::EMPTY_VEC_OOB_ASSERTS,
@@ -313,6 +321,7 @@ impl crate::link::thin_lto::stage2::ThinLtoLowerer for DriverThinLtoRunner {
     ) -> BTreeMap<JsName, Result<VerifiedFunc<PreAbi>, Decline>> {
         let ctx = Ctx {
             opts: env.opts,
+            devirt_policy: env.devirt_policy,
             items: env.items,
             drop_glue: env.drop_glue,
             vec_oob_asserts: env.vec_oob_asserts,
@@ -1279,6 +1288,7 @@ impl<'a> ThinLtoBatchCx<'a> {
     fn base_ctx(&self) -> Ctx<'a> {
         Ctx {
             opts: self.env.opts,
+            devirt_policy: self.env.devirt_policy,
             items: self.env.items,
             drop_glue: self.env.drop_glue,
             vec_oob_asserts: self.env.vec_oob_asserts,
@@ -1358,7 +1368,7 @@ impl<'a> ThinLtoBatchCx<'a> {
             let readonly_callees =
                 build_thin_lto_readonly_callees(effects.as_ref(), self.repr, &self.miss_groups);
             let vtable_pics = (whole_program_b1
-                && opts.chunks().is_empty()
+                && self.env.devirt_policy.allows_whole_program()
                 && matches!(
                     opts.profile(),
                     Some(mires_object::opts::Profile::ReleaseSpeed)

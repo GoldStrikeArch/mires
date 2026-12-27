@@ -139,6 +139,33 @@ impl SuspensePropsClosureBuilder {
     }
 }
 
+#[doc(hidden)]
+#[repr(transparent)]
+pub struct SuspensePropsClosure0Builder(SuspensePropsBuilder);
+
+impl crate::__private::IntoClosure0Builder for SuspensePropsBuilder {
+    type Closure0Builder = SuspensePropsClosure0Builder;
+
+    #[inline(always)]
+    fn into_closure0_builder(self) -> Self::Closure0Builder {
+        SuspensePropsClosure0Builder(self)
+    }
+}
+
+impl SuspensePropsClosure0Builder {
+    #[inline(always)]
+    #[must_use]
+    pub fn fallback(self, value: impl IntoReactNode) -> SuspensePropsBuilder {
+        self.0.fallback(value)
+    }
+
+    #[inline(always)]
+    #[must_use]
+    pub fn children(self, value: impl IntoReactNode) -> SuspensePropsBuilder {
+        self.0.children(value)
+    }
+}
+
 impl Suspense {
     #[doc(hidden)]
     #[must_use]
@@ -464,6 +491,48 @@ impl ErrorBoundaryPropsClosureBuilder {
     #[must_use]
     pub fn on_error<F: Fn(JsValue) + 'static>(self, value: F) -> ErrorBoundaryPropsBuilder {
         self.0.on_error(Callback::new(value))
+    }
+
+    #[inline(always)]
+    #[must_use]
+    pub fn reset_key(self, value: impl crate::element::IntoPropValue) -> ErrorBoundaryPropsBuilder {
+        self.0.reset_key(value)
+    }
+
+    #[inline(always)]
+    #[must_use]
+    pub fn children(self, value: impl IntoReactNode) -> ErrorBoundaryPropsBuilder {
+        self.0.children(value)
+    }
+}
+
+#[doc(hidden)]
+#[repr(transparent)]
+pub struct ErrorBoundaryPropsClosure0Builder(ErrorBoundaryPropsBuilder);
+
+impl crate::__private::IntoClosure0Builder for ErrorBoundaryPropsBuilder {
+    type Closure0Builder = ErrorBoundaryPropsClosure0Builder;
+
+    #[inline(always)]
+    fn into_closure0_builder(self) -> Self::Closure0Builder {
+        ErrorBoundaryPropsClosure0Builder(self)
+    }
+}
+
+impl ErrorBoundaryPropsClosure0Builder {
+    #[inline(always)]
+    #[must_use]
+    pub fn fallback(self, value: impl IntoErrorFallback) -> ErrorBoundaryPropsBuilder {
+        self.0.fallback(value)
+    }
+
+    #[inline(always)]
+    #[must_use]
+    pub fn on_error<M>(
+        self,
+        value: impl crate::events::IntoOptionalCallback<Callback<JsValue>, M>,
+    ) -> ErrorBoundaryPropsBuilder {
+        self.0.on_error(value)
     }
 
     #[inline(always)]

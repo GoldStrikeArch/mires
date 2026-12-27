@@ -82,11 +82,13 @@ pub(crate) fn is_react_node_type(ty: &Type) -> bool {
 /// Returns `true` when `ty` is a non-primitive path type that is not a bare generic type
 /// parameter of `generics`.
 ///
-/// Only such types can resolve to `mires_react::Callback<T>` (including bare `Callback`,
-/// `Callback<T>`, qualified paths, and type aliases). Non-path types (`fn(...)`, `&T`, tuples,
-/// arrays, slices), built-in scalar primitives (`bool`, `i32`, ...), and bare generic parameters
-/// `T` keep direct parameter types so Rust coercions (fn-item/closure -> `fn(...)`, `&[T; N]` ->
-/// `&[T]`) and unconstrained generic inference (`<Boxed value={42} />`) are preserved.
+/// Used ONLY by `__MiresClosureBuilder_*` and `__MiresClosure0Builder_*` (never on main prop
+/// setters, which stay concretely typed to preserve Rust expected-type inference and coercions).
+/// Only such path types can resolve to `mires_react::Callback<T>` (including bare `Callback`,
+/// `Callback<T>`, qualified paths, and type aliases), `JsCallback`, or `JsFn`. Non-path types
+/// (`fn(...)`, `&T`, tuples, arrays, slices), built-in scalar primitives (`bool`, `i32`, ...), and
+/// bare generic parameters `T` forward directly so fn-pointer closure coercions (`|x| x + 1` ->
+/// `fn(i32) -> i32`) keep working.
 pub(crate) fn supports_component_callback_trait(ty: &Type, generics: &ParsedGenerics) -> bool {
     let unwrapped = unwrap_type_group(ty);
     let Type::Path(tp) = unwrapped else {
@@ -138,6 +140,21 @@ pub(crate) fn is_single_arg_closure_expr(mut expr: &syn::Expr) -> bool {
         match expr {
             syn::Expr::Closure(closure) => {
                 return closure.inputs.len() == 1 && closure.asyncness.is_none();
+            }
+            syn::Expr::Group(group) => expr = &group.expr,
+            syn::Expr::Paren(paren) => expr = &paren.expr,
+            _ => return false,
+        }
+    }
+}
+
+/// Returns `true` when `expr` (unwrapping parentheses and invisible groups) is a synchronous
+/// 0-argument closure (`|| ...` or `move || ...`).
+pub(crate) fn is_zero_arg_closure_expr(mut expr: &syn::Expr) -> bool {
+    loop {
+        match expr {
+            syn::Expr::Closure(closure) => {
+                return closure.inputs.is_empty() && closure.asyncness.is_none();
             }
             syn::Expr::Group(group) => expr = &group.expr,
             syn::Expr::Paren(paren) => expr = &paren.expr,

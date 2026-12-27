@@ -435,20 +435,24 @@ fn custom_components_support_paths_props_keys_and_children() {
         assert!(!out.contains("__mires_lit_type"), "{out}");
     }
 
-    // Single-arg closures use `into_closure_builder` for direct parameter inference;
-    // 0-arg closures and non-closure values call the main builder directly.
+    // Single-arg closures use `into_closure_builder`, 0-arg closures use `into_closure0_builder`,
+    // and non-closure expressions/identifiers call the concrete main builder directly.
     let cb_out = expand_ok(
-        r#"<Controls on_change={move |n| set_val.set(n + 1)} on_click={move || set_val.set(0)} on_reset={cb} />"#,
+        r#"<Controls on_change={move |n| set_val.set(n + 1)} on_click={move || set_val.set(0)} on_reset={cb} title={"x".into()} />"#,
     );
     assert!(
         cb_out.contains("into_closure_builder (Controls :: __mires_props_builder ()) . on_change (move | n | set_val . set (n + 1))"),
         "{cb_out}"
     );
     assert!(
-        cb_out.contains(". on_click (move | | set_val . set (0))"),
+        cb_out.contains("into_closure0_builder (")
+            && cb_out.contains(". on_click (move | | set_val . set (0))"),
         "{cb_out}"
     );
-    assert!(cb_out.contains(". on_reset (cb)"), "{cb_out}");
+    assert!(
+        cb_out.contains(". on_reset (cb) . title (\"x\" . into ())"),
+        "{cb_out}"
+    );
 }
 
 #[test]

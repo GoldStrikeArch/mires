@@ -968,9 +968,9 @@ fn run_post_inline_passes(
     }
     let mut round_devirt_applied = 0u32;
     if ocx.passes.devirt() {
-        let single_unit = ocx.ctx.opts.chunks().is_empty();
+        let whole_program_devirt = ocx.ctx.devirt_policy.allows_whole_program();
         let devirt_config = crate::opt::devirtualize::DevirtConfig {
-            ssa_pic: single_unit
+            ssa_pic: whole_program_devirt
                 && matches!(
                     ocx.ctx.opts.profile(),
                     Some(crate::opts::Profile::ReleaseSpeed)
@@ -979,7 +979,7 @@ fn run_post_inline_passes(
         let mut devirt_out = None;
         funcs.mutate_batch(|func_map, touched| {
             let post_devirt = crate::profile::time("o.post_devirt", || {
-                if single_unit {
+                if whole_program_devirt {
                     crate::opt::devirtualize::run_with_config(
                         func_map,
                         table,
@@ -1355,15 +1355,15 @@ pub(super) fn o_group_with_cache(
         }
     }
     if allow_std_post_repr && ocx.passes.devirt() && ctx.opts.is_optimized() {
-        let single_unit = ctx.opts.chunks().is_empty();
+        let whole_program_devirt = ctx.devirt_policy.allows_whole_program();
         let devirt_config = crate::opt::devirtualize::DevirtConfig {
-            ssa_pic: single_unit
+            ssa_pic: whole_program_devirt
                 && matches!(ctx.opts.profile(), Some(crate::opts::Profile::ReleaseSpeed)),
         };
         let mut devirt_out = None;
         funcs.mutate_batch(|func_map, touched| {
             let pre_devirt = crate::profile::time("o.pre_devirt", || {
-                if single_unit {
+                if whole_program_devirt {
                     crate::opt::devirtualize::run_with_config(
                         func_map,
                         txn.table_mut(),

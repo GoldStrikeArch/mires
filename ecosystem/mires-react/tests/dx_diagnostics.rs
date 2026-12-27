@@ -456,3 +456,143 @@ pub fn BadExport(#[prop(arg = "x")] cb: Callback<i32>) -> Element {
         "expected clear compile-time arity/callback error:\n{stderr}"
     );
 }
+
+#[test]
+fn expected_type_inference_compiles_for_component_default_option_and_extern_props() {
+    let (ok, stderr) = run_cargo_check(
+        "blocker1-expected-type-inference",
+        r#"
+use std::rc::Rc;
+use mires_react::prelude::*;
+
+#[derive(Clone, Default)]
+pub struct Cfg {
+    pub retries: u32,
+}
+
+#[derive(Clone)]
+pub struct Item {
+    pub id: u32,
+}
+
+#[derive(Clone)]
+pub struct Target {
+    pub id: u32,
+}
+
+impl From<Item> for Target {
+    fn from(item: Item) -> Self {
+        Self { id: item.id }
+    }
+}
+
+type OnUser = Callback<i32>;
+
+#[component]
+pub fn RequiredAll(
+    title: String,
+    s: i32,
+    v: Vec<i32>,
+    c: Cfg,
+    r: Rc<dyn Fn(i32) -> i32>,
+    item: Target,
+) -> Element {
+    let _ = (title, s, v, c.retries, r(1), item.id);
+    rsx! { <div /> }
+}
+
+#[component]
+pub fn DefaultedAll(
+    #[prop(default)] title: String,
+    #[prop(default)] s: i32,
+    #[prop(default)] v: Vec<i32>,
+    #[prop(default)] c: Cfg,
+    #[prop(default = Rc::new(|n| n))] r: Rc<dyn Fn(i32) -> i32>,
+    #[prop(default = Target { id: 0 })] item: Target,
+) -> Element {
+    let _ = (title, s, v, c.retries, r(1), item.id);
+    rsx! { <div /> }
+}
+
+#[component]
+pub fn OptionalAll(
+    title: Option<String>,
+    s: Option<i32>,
+    v: Option<Vec<i32>>,
+    c: Option<Cfg>,
+    item: Option<Target>,
+) -> Element {
+    let _ = (title, s, v, c, item);
+    rsx! { <div /> }
+}
+
+#[component]
+pub fn List(v: Vec<i32>) -> Element {
+    let _ = v;
+    rsx! { <ul /> }
+}
+
+mires_react::extern_components! {
+    module = "ext-infer";
+
+    pub fn ExtList(
+        title: String,
+        items: Vec<i32>,
+        cfg: Cfg,
+        render: Rc<dyn Fn(i32) -> i32>,
+        item: Target,
+        on_close: Callback,
+        on_user: OnUser,
+    );
+}
+
+pub fn ok(x: &str) -> Element {
+    let v1 = [1_i32, 2].into_iter().collect();
+    let v2 = [3_i32, 4].into_iter().collect();
+    let v3 = [5_i32, 6].into_iter().collect();
+    rsx! {
+        <div>
+            <RequiredAll
+                title={"x".into()}
+                s={x.parse().unwrap()}
+                v={[1_i32, 2].into_iter().collect()}
+                c={Default::default()}
+                r={Rc::new(|n| n + 1)}
+                item={Item { id: 1 }.into()}
+            />
+            <List v={v1} />
+            <DefaultedAll
+                title={"x".into()}
+                s={x.parse().unwrap()}
+                v={[1_i32, 2].into_iter().collect()}
+                c={Default::default()}
+                r={Rc::new(|n| n + 1)}
+                item={Item { id: 2 }.into()}
+            />
+            <OptionalAll
+                title={Some("x".into())}
+                s={Some(x.parse().unwrap())}
+                v={Some([1_i32, 2].into_iter().collect())}
+                c={Some(Default::default())}
+                item={Some(Item { id: 3 }.into())}
+            />
+            <OptionalAll v={Some(v2)} />
+            <ExtList
+                title={"x".into()}
+                items={v3}
+                cfg={Default::default()}
+                render={Rc::new(|n| n + 1)}
+                item={Item { id: 4 }.into()}
+                on_close={move || {}}
+                on_user={move |n| { let _ = n.abs(); }}
+            />
+        </div>
+    }
+}
+"#,
+    );
+    assert!(
+        ok,
+        "Blocker #1 expected-type inference crate must compile:\n{stderr}"
+    );
+}

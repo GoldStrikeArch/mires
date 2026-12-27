@@ -9,13 +9,14 @@ use syn::Ident;
 use crate::props_common::PropsMixin;
 
 use super::setters::{
-    emit_optional_setter, OptionalSetterKind, OptionalSetterTriplet, OptionalStoreTarget,
+    emit_optional_setter, OptionalSetterKind, OptionalSetterQuad, OptionalStoreTarget,
 };
 
 pub(crate) struct MixinPropMethods {
     pub(crate) main: Vec<TokenStream>,
     pub(crate) lit: Vec<TokenStream>,
     pub(crate) closure: Vec<TokenStream>,
+    pub(crate) closure0: Vec<TokenStream>,
 }
 
 #[derive(Clone, Copy)]
@@ -607,6 +608,7 @@ pub(crate) fn emit_mixin_prop_methods(
             main: Vec::new(),
             lit: Vec::new(),
             closure: Vec::new(),
+            closure0: Vec::new(),
         };
     }
     let mut specs: Vec<&MixinPropSpec> = Vec::new();
@@ -665,6 +667,7 @@ pub(crate) fn emit_mixin_prop_methods(
     let mut main = Vec::new();
     let mut lit = Vec::new();
     let mut closure = Vec::new();
+    let mut closure0 = Vec::new();
     for spec in specs {
         let is_alias = matches!(spec.rust_name, "class" | "node_ref");
         if seen_rust_names.contains(spec.rust_name) {
@@ -677,12 +680,18 @@ pub(crate) fn emit_mixin_prop_methods(
         if !is_alias {
             seen_js_keys.insert(spec.js_key.to_owned());
         }
-        let triplet = emit_single_mixin_setter(spec, builder_ty);
-        main.push(triplet.main);
-        lit.push(triplet.lit);
-        closure.push(triplet.closure);
+        let quad = emit_single_mixin_setter(spec, builder_ty);
+        main.push(quad.main);
+        lit.push(quad.lit);
+        closure.push(quad.closure);
+        closure0.push(quad.closure0);
     }
-    MixinPropMethods { main, lit, closure }
+    MixinPropMethods {
+        main,
+        lit,
+        closure,
+        closure0,
+    }
 }
 
 fn mixin_rust_ident(name: &str) -> Ident {
@@ -692,10 +701,7 @@ fn mixin_rust_ident(name: &str) -> Ident {
     }
 }
 
-fn emit_single_mixin_setter(
-    spec: &MixinPropSpec,
-    builder_ty: &TokenStream,
-) -> OptionalSetterTriplet {
+fn emit_single_mixin_setter(spec: &MixinPropSpec, builder_ty: &TokenStream) -> OptionalSetterQuad {
     let field_ident = mixin_rust_ident(spec.rust_name);
     let target = OptionalStoreTarget::MixinAttr {
         js_key: spec.js_key,

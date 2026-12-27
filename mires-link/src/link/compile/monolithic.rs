@@ -53,6 +53,7 @@ use super::stage6_synth::{
     make_generated_link_item, str_range_from, wrap_es2018_bigint_const, SyntheticNames,
 };
 
+#[cfg(test)]
 pub(super) fn run_with_opts(
     dcx: &Sink,
     table: &mut BTreeMap<JsName, LinkItem>,
@@ -60,8 +61,26 @@ pub(super) fn run_with_opts(
     opts: &Opts,
     fault: Option<&str>,
 ) -> LaneRun {
+    run_with_opts_and_policy(
+        dcx,
+        table,
+        reachable,
+        opts,
+        crate::link::DevirtWorldPolicy::WholeProgram,
+        fault,
+    )
+}
+
+pub(super) fn run_with_opts_and_policy(
+    dcx: &Sink,
+    table: &mut BTreeMap<JsName, LinkItem>,
+    reachable: &[JsName],
+    opts: &Opts,
+    devirt_policy: crate::link::DevirtWorldPolicy,
+    fault: Option<&str>,
+) -> LaneRun {
     let _lane_scope = crate::profile::scope("lane.total");
-    LaneSession::new(dcx, table, reachable, opts, fault)
+    LaneSession::new(dcx, table, reachable, opts, devirt_policy, fault)
         .build_phase_a()
         .run_phase_o_and_b1()
         .plan_abi_phase_b2()
@@ -133,6 +152,7 @@ impl PruneDropsAssumptions {
 /// independently of [`LinkWorld`] / [`WorldTxn`].
 pub(super) struct LaneIndexes<'a> {
     pub(super) opts: &'a Opts,
+    pub(super) devirt_policy: crate::link::DevirtWorldPolicy,
     pub(super) items: ItemIndex,
     pub(super) drop_glue: DropGlueIndex,
     pub(super) vec_oob_asserts: crate::lower::js::host::VecOobAssertIndex,
@@ -195,6 +215,7 @@ impl LaneIndexes<'_> {
     fn ctx(&self) -> Ctx<'_> {
         Ctx {
             opts: self.opts,
+            devirt_policy: self.devirt_policy,
             items: &self.items,
             drop_glue: &self.drop_glue,
             vec_oob_asserts: &self.vec_oob_asserts,
@@ -692,6 +713,7 @@ struct LaneSession<'a> {
     table: &'a mut BTreeMap<JsName, LinkItem>,
     reachable: &'a [JsName],
     opts: &'a Opts,
+    devirt_policy: crate::link::DevirtWorldPolicy,
     fault: Option<&'a str>,
 }
 
@@ -735,6 +757,7 @@ impl<'a> LaneCoreCommitted<'a> {
         } = core;
         let LaneIndexes {
             opts: _,
+            devirt_policy: _,
             items: _,
             drop_glue: _,
             vec_oob_asserts: _,
@@ -891,6 +914,7 @@ impl<'a> LaneSession<'a> {
         table: &'a mut BTreeMap<JsName, LinkItem>,
         reachable: &'a [JsName],
         opts: &'a Opts,
+        devirt_policy: crate::link::DevirtWorldPolicy,
         fault: Option<&'a str>,
     ) -> Self {
         Self {
@@ -898,6 +922,7 @@ impl<'a> LaneSession<'a> {
             table,
             reachable,
             opts,
+            devirt_policy,
             fault,
         }
     }
@@ -908,6 +933,7 @@ impl<'a> LaneSession<'a> {
             table,
             reachable,
             opts,
+            devirt_policy,
             fault,
         } = self;
         let mut world = LinkWorld::from_reachable(table, reachable);
@@ -940,6 +966,7 @@ impl<'a> LaneSession<'a> {
         let default_heap = HeapPlan::default();
         let phase_a_ctx = Ctx {
             opts,
+            devirt_policy,
             items: &items,
             drop_glue: &drop_glue,
             vec_oob_asserts: &vec_oob_asserts,
@@ -1011,6 +1038,7 @@ impl<'a> LaneSession<'a> {
             fault,
             indexes: LaneIndexes {
                 opts,
+                devirt_policy,
                 items,
                 drop_glue,
                 vec_oob_asserts,
@@ -2393,7 +2421,7 @@ fn run_speculative_attempt<'a>(
         let windowed = post_abi_windowed
             .as_ref()
             .unwrap_or_else(|| core.indexes.windowed_chunk_slice_params());
-        let vtable_pics = (core.opts.chunks().is_empty()
+        let vtable_pics = (ctx.devirt_policy.allows_whole_program()
             && matches!(
                 core.opts.profile(),
                 Some(mires_object::opts::Profile::ReleaseSpeed)
@@ -2512,7 +2540,7 @@ fn run_baseline_attempt<'a>(
     let soa_plan = Arc::new(SoaPlan::default());
     let (rows, recursive_fns, _retry) = crate::profile::time("lane.C.lower_all", || {
         let ctx = core.indexes.ctx();
-        let vtable_pics = (core.opts.chunks().is_empty()
+        let vtable_pics = (ctx.devirt_policy.allows_whole_program()
             && matches!(
                 core.opts.profile(),
                 Some(mires_object::opts::Profile::ReleaseSpeed)

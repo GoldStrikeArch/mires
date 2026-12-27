@@ -505,8 +505,7 @@ const EVENT_ESSENTIAL_MEMBERS = new Set([
   "elapsedTime",
 ]);
 
-const GIANT_STDLIB_PROTOTYPES = new Set([
-  // Core JS meta-prototypes & iterator protocols (never copy onto user objects/callables).
+const CORE_JS_META_PROTOTYPES = new Set([
   "Promise",
   "PromiseLike",
   "String",
@@ -523,6 +522,11 @@ const GIANT_STDLIB_PROTOTYPES = new Set([
   "AsyncIterator",
   "Generator",
   "AsyncGenerator",
+]);
+
+const GIANT_STDLIB_PROTOTYPES = new Set([
+  // Core JS meta-prototypes & iterator protocols (never copy onto user objects/callables).
+  ...CORE_JS_META_PROTOTYPES,
   // Massive DOM host/rendering prototypes and DOM mixins (hundreds of members; never copy
   // into user bindings when `--use-mires-web` is off or across union/intersection aliases).
   "Window",
@@ -1708,6 +1712,18 @@ const queuedSymbols = new Set();
 const MAX_SUPPORT_TYPES = 4000;
 let supportCount = 0;
 let sawReactImport = false;
+const tscWarnings = [];
+const seenTscWarnings = new Set();
+
+function addTscWarning(owner, message) {
+  const cleanOwner = typeof owner === "string" ? owner.replace(/[\r\n\t]+/g, " ").trim() : "";
+  const cleanMsg = String(message).replace(/[\r\n\t]+/g, " ").trim();
+  if (!cleanMsg) return;
+  const key = `${cleanOwner}\t${cleanMsg}`;
+  if (seenTscWarnings.has(key)) return;
+  seenTscWarnings.add(key);
+  tscWarnings.push({ owner: cleanOwner, message: cleanMsg });
+}
 let sawCustomEventRef = false;
 let sawBrokenExport = false;
 
@@ -2295,6 +2311,29 @@ function typeToCleanString(t, enclosingNode, opts = {}) {
     }
   }
 
+  // Expand anonymous single-call-signature function types whose trailing rest parameter is a
+  // fixed tuple (e.g. `(...args: [value: string, opts?: Opts]) => void`).
+  if (!opts.inTypeAlias && depth < 8 && !t.aliasSymbol && t.getCallSignatures) {
+    const fnSigs = t.getCallSignatures();
+    const fnProps = t.getProperties ? t.getProperties() : [];
+    const fnCtors = t.getConstructSignatures ? t.getConstructSignatures() : [];
+    if (
+      fnSigs.length === 1 &&
+      fnProps.length === 0 &&
+      fnCtors.length === 0 &&
+      signatureHasExpandableTupleRest(fnSigs[0], enclosingNode || sourceFile)
+    ) {
+      const sig = fnSigs[0];
+      const sDecl = sig.getDeclaration && sig.getDeclaration();
+      const mTps = formatCallSigTypeParams(sig);
+      const paramsStr = formatSignatureParams(sig, sDecl || enclosingNode || sourceFile);
+      const retStr = typeToCleanString(sig.getReturnType(), sDecl || enclosingNode || sourceFile, {
+        _depth: depth + 1,
+      });
+      return `${mTps}(${paramsStr}) => ${retStr}`;
+    }
+  }
+
   const flags = opts.inTypeAlias ? ALIAS_RHS_FORMAT_FLAGS : REF_FORMAT_FLAGS;
   const raw = checker.typeToString(t, enclosingNode || sourceFile, flags);
   return cleanTypeText(raw, t);
@@ -2321,23 +2360,170 @@ function formatTypeParams(typeParamDecls) {
   return `<${parts.join(", ")}>`;
 }
 
+function stripUndefinedFromTsType(ty) {
+  if (!ty || !ty.isUnion || !ty.isUnion()) return ty;
+  const nonUndef = ty.types.filter((a) => !(a.flags & ts.TypeFlags.Undefined));
+  if (nonUndef.length === 1) return nonUndef[0];
+  return ty;
+}
+
+function inspectFixedTupleType(t) {
+  if (!t || !checker.isTupleType(t)) return null;
+  const target = t.target;
+  if (!target) return null;
+  const elementFlags = target.elementFlags || [];
+  if (elementFlags.length > 4) return null;
+  const restOrVariadic = ts.ElementFlags
+    ? ts.ElementFlags.Rest | ts.ElementFlags.Variadic
+    : 12;
+  const optFlag = ts.ElementFlags ? ts.ElementFlags.Optional : 2;
+  let seenOpt = false;
+  for (const f of elementFlags) {
+    if (f & restOrVariadic) return null;
+    const isOpt = Boolean(f & optFlag);
+    if (isOpt) {
+      seenOpt = true;
+    } else if (seenOpt) {
+      return null;
+    }
+  }
+  const typeArgs = checker.getTypeArguments(t) || [];
+  if (typeArgs.length !== elementFlags.length) return null;
+  const labels = target.labeledElementDeclarations || [];
+  const elems = [];
+  for (let idx = 0; idx < elementFlags.length; idx++) {
+    const lbl = labels[idx];
+    const rawName = lbl && lbl.name && ts.isIdentifier(lbl.name) ? lbl.name.text : null;
+    elems.push({
+      name: rawName,
+      optional: Boolean(elementFlags[idx] & optFlag),
+      type: typeArgs[idx],
+    });
+  }
+  return elems;
+}
+
+function resolveFixedTupleRestElements(pType, enclosingNode) {
+  if (!pType || isErrorType(pType)) return null;
+  let resolved = pType;
+  for (let d = 0; d < 3 && resolved && (resolved.flags & ts.TypeFlags.Conditional); d++) {
+    const next = checker.getBaseConstraintOfType(resolved);
+    if (!next || next === resolved || isErrorType(next)) break;
+    resolved = next;
+  }
+  const direct = inspectFixedTupleType(resolved);
+  if (direct !== null) {
+    return direct;
+  }
+  if (!resolved || !resolved.isUnion || !resolved.isUnion()) {
+    return null;
+  }
+  const nonNeverArms = resolved.types.filter((a) => !(a.flags & ts.TypeFlags.Never));
+  if (nonNeverArms.length < 2) return null;
+  const armTuples = [];
+  for (const arm of nonNeverArms) {
+    const parsed = inspectFixedTupleType(arm);
+    if (parsed === null) return null;
+    armTuples.push(parsed);
+  }
+  const arity = armTuples[0].length;
+  if (!armTuples.every((t) => t.length === arity)) return null;
+  const merged = [];
+  let seenOpt = false;
+  for (let k = 0; k < arity; k++) {
+    let baseRendered = null;
+    let chosenLabel = null;
+    let requiredArmType = null;
+    let allOptional = true;
+    for (const arm of armTuples) {
+      const elem = arm[k];
+      if (!chosenLabel && elem.name) {
+        chosenLabel = elem.name;
+      }
+      if (!elem.optional) {
+        allOptional = false;
+        if (!requiredArmType) requiredArmType = elem.type;
+      }
+      const coreType = stripUndefinedFromTsType(elem.type);
+      const rendered = typeToCleanString(coreType, enclosingNode, { isOptionalProp: true });
+      if (baseRendered === null) {
+        baseRendered = rendered;
+      } else if (baseRendered !== rendered) {
+        return null;
+      }
+    }
+    const isOpt = seenOpt || allOptional;
+    if (isOpt) seenOpt = true;
+    merged.push({
+      name: chosenLabel,
+      optional: isOpt,
+      type: !isOpt && requiredArmType ? requiredArmType : stripUndefinedFromTsType(armTuples[0][k].type),
+    });
+  }
+  return merged;
+}
+
+function signatureHasExpandableTupleRest(sig, enclosingNode) {
+  const params = sig && sig.getParameters ? sig.getParameters() : [];
+  if (params.length === 0) return false;
+  const decl = sig.getDeclaration && sig.getDeclaration();
+  const declParams = decl && decl.parameters ? decl.parameters : [];
+  const lastIdx = params.length - 1;
+  const lastDecl = declParams[lastIdx];
+  if (!lastDecl || !lastDecl.dotDotDotToken) return false;
+  const pType = checker.getTypeOfSymbolAtLocation(
+    params[lastIdx],
+    lastDecl || enclosingNode || sourceFile
+  );
+  return resolveFixedTupleRestElements(pType, lastDecl || enclosingNode || sourceFile) !== null;
+}
+
 function formatSignatureParams(sig, enclosingNode) {
   const params = sig.getParameters();
   const decl = sig.getDeclaration();
   const declParams = decl && decl.parameters ? decl.parameters : [];
   const out = [];
+  const usedNames = new Set();
+  const allocateParamName = (candidate, fallbackIdx) => {
+    const base = candidate && isValidIdent(candidate) ? candidate : `arg${fallbackIdx}`;
+    if (!usedNames.has(base)) {
+      usedNames.add(base);
+      return base;
+    }
+    let n = 2;
+    while (usedNames.has(`${base}${n}`)) {
+      n++;
+    }
+    const unique = `${base}${n}`;
+    usedNames.add(unique);
+    return unique;
+  };
   for (let i = 0; i < params.length; i++) {
     const p = params[i];
     const pDecl = declParams[i];
     const isRest = Boolean(pDecl && pDecl.dotDotDotToken);
     const isOpt = Boolean((p.flags & ts.SymbolFlags.Optional) || (pDecl && pDecl.questionToken));
     const pType = checker.getTypeOfSymbolAtLocation(p, pDecl || enclosingNode || sourceFile);
+    if (isRest && i === params.length - 1) {
+      const tupleElems = resolveFixedTupleRestElements(pType, pDecl || enclosingNode || sourceFile);
+      if (tupleElems !== null) {
+        for (let j = 0; j < tupleElems.length; j++) {
+          const elem = tupleElems[j];
+          const elemType = elem.optional ? stripUndefinedFromTsType(elem.type) : elem.type;
+          const elemTyStr = typeToCleanString(elemType, pDecl || enclosingNode || sourceFile, {
+            isOptionalProp: elem.optional,
+          });
+          const safeName = allocateParamName(elem.name, i + j);
+          out.push(`${safeName}${elem.optional ? "?" : ""}: ${elemTyStr}`);
+        }
+        continue;
+      }
+    }
     let tyStr = typeToCleanString(pType, pDecl || enclosingNode, {
       typeNode: pDecl && pDecl.type ? pDecl.type : undefined,
       isOptionalProp: isOpt,
     });
-    const pName = p.getName();
-    const safeName = isValidIdent(pName) ? pName : `arg${i}`;
+    const safeName = allocateParamName(p.getName(), i);
     out.push(`${isRest ? "..." : ""}${safeName}${!isRest && isOpt ? "?" : ""}: ${tyStr}`);
   }
   return out.join(", ");
@@ -2884,10 +3070,16 @@ function isWindowGlobalIntersection(t) {
   return sawWindow && sawGlobal;
 }
 
-function isStdLibElidableProperty(propSym, propName, preservedBasePropNames, extendsEventLike) {
+function isStdLibElidableProperty(
+  propSym,
+  propName,
+  preservedBasePropNames,
+  extendsEventLike,
+  preserveAllEventMembers = false
+) {
   if (!isStdLibProperty(propSym)) return false;
   if (preservedBasePropNames.has(propName)) return true;
-  if (extendsEventLike) {
+  if (extendsEventLike && !preserveAllEventMembers) {
     return !EVENT_ESSENTIAL_MEMBERS.has(propName);
   }
   const stdDecls = (propSym.getDeclarations() || []).filter((d) => {
@@ -2907,6 +3099,7 @@ function isStdLibElidableProperty(propSym, propName, preservedBasePropNames, ext
         const ownerName = cur.name.text;
         if (GIANT_STDLIB_PROTOTYPES.has(ownerName)) return true;
         if (EVENT_STDLIB_BASES.has(ownerName)) {
+          if (preserveAllEventMembers) return false;
           return !EVENT_ESSENTIAL_MEMBERS.has(propName);
         }
         if (!useMiresWeb && PRESERVED_STDLIB_HERITAGE_BASES.has(ownerName)) {
@@ -2985,8 +3178,10 @@ function emitInterfaceFromType(
   const tps = formatTypeParams(typeParamDecls);
   const preservedBases = [];
   const preservedBasePropNames = new Set();
+  const elidableStdLibBases = [];
   let extendsCustomEvent = false;
   let extendsUnpreservedEvent = false;
+  let preserveAllEventMembers = false;
   if (ifaceDecl && ifaceDecl.heritageClauses) {
     for (const hc of ifaceDecl.heritageClauses) {
       if (hc.token !== ts.SyntaxKind.ExtendsKeyword) continue;
@@ -3005,6 +3200,7 @@ function emitInterfaceFromType(
             }
           } else {
             extendsUnpreservedEvent = true;
+            preserveAllEventMembers = true;
           }
           continue;
         }
@@ -3027,6 +3223,13 @@ function emitInterfaceFromType(
             }
           } else if (EVENT_STDLIB_BASES.has(stdName)) {
             extendsUnpreservedEvent = true;
+            preserveAllEventMembers = true;
+          } else if (
+            !useMiresWeb &&
+            !CORE_JS_META_PROTOTYPES.has(stdName) &&
+            !elidableStdLibBases.includes(stdName)
+          ) {
+            elidableStdLibBases.push(stdName);
           }
           continue;
         }
@@ -3085,6 +3288,7 @@ function emitInterfaceFromType(
     memberLines.push(`${indent}    ${mTps}(${paramsStr}): ${retStr};\n`);
   }
   const hasGlobalThis = typeContainsGlobalThis(typeObj);
+  let elidedStdLibCount = 0;
   for (const prop of props) {
     const propName = prop.getName();
     if (propName.startsWith("__@")) continue;
@@ -3101,10 +3305,14 @@ function emitInterfaceFromType(
         prop,
         propName,
         preservedBasePropNames,
-        extendsUnpreservedEvent
+        extendsUnpreservedEvent,
+        preserveAllEventMembers
       ) &&
       !(extendsCustomEvent && propName === "detail")
     ) {
+      if (!preservedBasePropNames.has(propName)) {
+        elidedStdLibCount++;
+      }
       continue;
     }
     if (
@@ -3185,6 +3393,14 @@ function emitInterfaceFromType(
       out.push(`${doc}${indent}${exportKw}type ${name}${tps} = Record<string, unknown>;\n\n`);
     }
     return;
+  }
+
+  if (elidedStdLibCount > 0 && elidableStdLibBases.length > 0) {
+    const baseList = elidableStdLibBases.map((b) => `\`${b}\``).join(", ");
+    addTscWarning(
+      name,
+      `interface \`${name}\`: elided ${elidedStdLibCount} inherited DOM members from ${baseList}; pass \`--use-mires-web\` for typed Web DOM heritage`
+    );
   }
 
   const extClause = allBases.length > 0 ? ` extends ${allBases.join(", ")}` : "";
@@ -3838,6 +4054,20 @@ function emitSymbol(
           undefined,
           aliasDecl
         );
+      } else if (
+        !isPrimOrTupleOrArray &&
+        props.length === 0 &&
+        callSigs.length === 1 &&
+        signatureHasExpandableTupleRest(callSigs[0], aliasDecl || sourceFile)
+      ) {
+        const sig = callSigs[0];
+        const sDecl = sig.getDeclaration && sig.getDeclaration();
+        const mTps = formatCallSigTypeParams(sig);
+        const paramsStr = formatSignatureParams(sig, sDecl || aliasDecl || sourceFile);
+        const retStr = typeToCleanString(sig.getReturnType(), aliasDecl || sourceFile);
+        out.push(
+          `${doc}${indent}${exportKw}type ${declName}${tps} = ${mTps}(${paramsStr}) => ${retStr};\n\n`
+        );
       } else {
         const tyStr = typeToCleanString(aliasType, aliasDecl || sourceFile, { inTypeAlias: true });
         out.push(`${doc}${indent}${exportKw}type ${declName}${tps} = ${tyStr};\n\n`);
@@ -4153,4 +4383,7 @@ if (sawReactImport) {
   output += 'import * as React from "react";\n\n';
 }
 output += supportChunks.join("") + bodyChunks.join("");
+for (const w of tscWarnings) {
+  process.stderr.write(`MIRES_TSC_WARN:${w.owner}\t${w.message}\n`);
+}
 process.stdout.write(output);

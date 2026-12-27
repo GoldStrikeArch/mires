@@ -274,8 +274,10 @@ async function verifySiblingVitePnpm(distDir) {
     assert.equal(await slotBtn.getAttribute("data-state"), "open");
     assert.equal(await page.getByTestId("slot-click-count").textContent(), "1");
 
-    // 5. Bare `Callback` + `Option<Callback>` exported component compiles in TS and runs cleanly
+    // 5. Bare `Callback` + `Option<Callback>` exported component compiles in TS and runs cleanly,
+    //    and `.into()` / `.collect()` / `Default::default()` / `Rc::new(|n| ...)` props infer cleanly
     assert.equal(await page.getByTestId("shadow-cb").textContent(), "shadow-7");
+    assert.equal(await page.getByTestId("inferred-props").textContent(), "ok:5");
     assert.equal(await page.getByTestId("bare-callback-count").textContent(), "0");
     await page.getByTestId("bare-callback-btn").click();
     await page.getByTestId("bare-callback-btn").click();

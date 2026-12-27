@@ -59,15 +59,18 @@ pub(super) struct ExternBuilderSetterBlocks {
     pub(super) required_main_impls: Vec<TokenStream>,
     pub(super) required_lit_impls: Vec<TokenStream>,
     pub(super) required_closure_impls: Vec<TokenStream>,
+    pub(super) required_closure0_impls: Vec<TokenStream>,
     pub(super) optional_main_methods: Vec<TokenStream>,
     pub(super) optional_lit_methods: Vec<TokenStream>,
     pub(super) optional_closure_methods: Vec<TokenStream>,
+    pub(super) optional_closure0_methods: Vec<TokenStream>,
 }
 
-pub(super) struct OptionalSetterTriplet {
+pub(super) struct OptionalSetterQuad {
     pub(super) main: TokenStream,
     pub(super) lit: TokenStream,
     pub(super) closure: TokenStream,
+    pub(super) closure0: TokenStream,
 }
 
 pub(super) fn emit_extern_builder_setters(
@@ -77,6 +80,7 @@ pub(super) fn emit_extern_builder_setters(
     let builder_ident = layout.builder;
     let lit_builder_ident = layout.lit_builder;
     let closure_builder_ident = layout.closure_builder;
+    let closure0_builder_ident = layout.closure0_builder;
     let missing_ident = layout.missing;
     let set_ident = layout.set;
     let cfg_attrs = &item.cfg_attrs;
@@ -90,9 +94,11 @@ pub(super) fn emit_extern_builder_setters(
     let mut required_main_impls = Vec::new();
     let mut required_lit_impls = Vec::new();
     let mut required_closure_impls = Vec::new();
+    let mut required_closure0_impls = Vec::new();
     let mut optional_main_methods = Vec::new();
     let mut optional_lit_methods = Vec::new();
     let mut optional_closure_methods = Vec::new();
+    let mut optional_closure0_methods = Vec::new();
 
     for (param, slot) in item.params.iter().zip(layout.slots) {
         let field_ident = &param.ident;
@@ -159,9 +165,11 @@ pub(super) fn emit_extern_builder_setters(
                 let main_setter = &setter.main;
                 let lit_setter = &setter.lit;
                 let closure_setter = &setter.closure;
+                let closure0_setter = &setter.closure0;
                 let class_main = class_alias.as_ref().map(|c| &c.main);
                 let class_lit = class_alias.as_ref().map(|c| &c.lit);
                 let class_closure = class_alias.as_ref().map(|c| &c.closure);
+                let class_closure0 = class_alias.as_ref().map(|c| &c.closure0);
 
                 required_main_impls.push(quote! {
                     #(#cfg_attrs)*
@@ -184,6 +192,13 @@ pub(super) fn emit_extern_builder_setters(
                         #class_closure
                     }
                 });
+                required_closure0_impls.push(quote! {
+                    #(#cfg_attrs)*
+                    impl #impl_generics #closure0_builder_ident<#builder_ident #self_ty_args> #where_clause {
+                        #closure0_setter
+                        #class_closure0
+                    }
+                });
             }
             (ParamSlot::Optional { .. }, PropShape::Optional { inner, .. }) => {
                 let opt_field = slot.extern_storage_field();
@@ -192,16 +207,18 @@ pub(super) fn emit_extern_builder_setters(
                     js_key: &js_key,
                 };
                 let kind = classify_optional_prop(inner, layout.generics());
-                let triplet = emit_optional_setter(field_ident, &target, &kind, &builder_ty);
-                optional_main_methods.push(triplet.main);
-                optional_lit_methods.push(triplet.lit);
-                optional_closure_methods.push(triplet.closure);
+                let quad = emit_optional_setter(field_ident, &target, &kind, &builder_ty);
+                optional_main_methods.push(quad.main);
+                optional_lit_methods.push(quad.lit);
+                optional_closure_methods.push(quad.closure);
+                optional_closure0_methods.push(quad.closure0);
                 if emit_class_alias {
                     let class_ident = Ident::new("class", field_ident.span());
                     let alias = emit_optional_setter(&class_ident, &target, &kind, &builder_ty);
                     optional_main_methods.push(alias.main);
                     optional_lit_methods.push(alias.lit);
                     optional_closure_methods.push(alias.closure);
+                    optional_closure0_methods.push(alias.closure0);
                 }
             }
             _ => unreachable!("extern_components! params only use Required or Optional shapes"),
@@ -212,9 +229,11 @@ pub(super) fn emit_extern_builder_setters(
         required_main_impls,
         required_lit_impls,
         required_closure_impls,
+        required_closure0_impls,
         optional_main_methods,
         optional_lit_methods,
         optional_closure_methods,
+        optional_closure0_methods,
     }
 }
 
@@ -264,6 +283,7 @@ struct RequiredPropParts {
     lit_reason: &'static str,
     children_lit_override: Option<ChildrenLitOverride>,
     closure_override: Option<ClosureOverride>,
+    closure0_override: Option<ClosureOverride>,
 }
 
 fn build_required_prop_parts(
@@ -288,6 +308,7 @@ fn build_required_prop_parts(
                 quote! { self.#field_ident(__mires_value) },
             )),
             closure_override: None,
+            closure0_override: None,
         }
     } else if is_style_type(ty) {
         RequiredPropParts {
@@ -302,6 +323,7 @@ fn build_required_prop_parts(
             lit_reason: "generated external component required Style literal prop setter",
             children_lit_override: None,
             closure_override: None,
+            closure0_override: None,
         }
     } else if let Some(payload_ty) = extern_callback_payload_type(ty) {
         let cb_where = generics.callback_static_where_clause(&payload_ty);
@@ -332,6 +354,7 @@ fn build_required_prop_parts(
                     self.0.#field_ident(::mires_react::__private::Callback::new(__mires_value))
                 },
             )),
+            closure0_override: None,
         }
     } else if is_f64_type(ty) {
         RequiredPropParts {
@@ -349,6 +372,7 @@ fn build_required_prop_parts(
             lit_reason: "generated external component required numeric literal prop setter",
             children_lit_override: None,
             closure_override: None,
+            closure0_override: None,
         }
     } else if is_num_or_str_type(ty) {
         RequiredPropParts {
@@ -367,6 +391,7 @@ fn build_required_prop_parts(
             lit_reason: "generated external component required NumOrStr literal prop setter",
             children_lit_override: None,
             closure_override: None,
+            closure0_override: None,
         }
     } else if is_js_value_type(ty) {
         RequiredPropParts {
@@ -388,6 +413,7 @@ fn build_required_prop_parts(
             lit_reason: "generated external component required JsValue string-literal prop setter",
             children_lit_override: None,
             closure_override: None,
+            closure0_override: None,
         }
     } else {
         let (lts, named_ty) = inject_elided_lifetimes(ty);
@@ -415,59 +441,57 @@ fn build_required_prop_parts(
             )
         };
         let use_cb_trait = lts.is_empty() && supports_component_callback_trait(ty, generics);
-        let (fn_generics, param_ty, convert_val, closure_override) = if use_cb_trait {
+        let closure_override = use_cb_trait.then(|| {
             (
-                quote! { <__MiresM, __MiresV: ::mires_react::__private::IntoComponentProp<#named_ty, __MiresM>> },
-                quote! { __MiresV },
+                quote! { <__MiresF> },
+                quote! { __MiresF },
                 quote! {
-                    let __mires_val = {
-                        let __mires_ep: #named_ty =
-                            ::mires_react::__private::IntoComponentProp::into_component_prop(
-                                __mires_value,
-                            );
-                        ::mires_react::__private::extern_prop_probe(&__mires_ep)
-                            .into_extern_prop(__mires_ep)
-                    };
+                    where
+                        #named_ty: ::mires_react::__private::ComponentClosureTarget<__MiresF>,
+                        __MiresF: ::core::ops::Fn(
+                            <#named_ty as ::mires_react::__private::ComponentClosureTarget<__MiresF>>::Arg,
+                        ) -> <#named_ty as ::mires_react::__private::ComponentClosureTarget<__MiresF>>::Ret
+                            + 'static,
                 },
-                Some((
-                    quote! { <__MiresF> },
-                    quote! { __MiresF },
-                    quote! {
-                        where
-                            #named_ty: ::mires_react::__private::ComponentClosureTarget<__MiresF>,
-                            __MiresF: ::core::ops::Fn(
-                                <#named_ty as ::mires_react::__private::ComponentClosureTarget<__MiresF>>::Arg,
-                            ) -> <#named_ty as ::mires_react::__private::ComponentClosureTarget<__MiresF>>::Ret
-                                + 'static,
-                    },
-                    quote! {
-                        self.0.#field_ident(
-                            <#named_ty as ::mires_react::__private::ComponentClosureTarget<__MiresF>>::from_component_closure(
-                                __mires_value,
-                            ),
-                        )
-                    },
-                )),
+                quote! {
+                    self.0.#field_ident(
+                        <#named_ty as ::mires_react::__private::ComponentClosureTarget<__MiresF>>::from_component_closure(
+                            __mires_value,
+                        ),
+                    )
+                },
             )
-        } else {
+        });
+        let closure0_override = use_cb_trait.then(|| {
             (
-                lt_params,
-                quote! { #named_ty },
+                quote! { <__MiresF> },
+                quote! { __MiresF },
                 quote! {
-                    let __mires_val = {
-                        let __mires_ep = __mires_value;
-                        ::mires_react::__private::extern_prop_probe(&__mires_ep)
-                            .into_extern_prop(__mires_ep)
-                    };
+                    where
+                        #named_ty: ::mires_react::__private::ComponentClosure0Target<__MiresF>,
+                        __MiresF: ::core::ops::Fn() -> <#named_ty as ::mires_react::__private::ComponentClosure0Target<__MiresF>>::Ret
+                            + 'static,
                 },
-                None,
+                quote! {
+                    self.0.#field_ident(
+                        <#named_ty as ::mires_react::__private::ComponentClosure0Target<__MiresF>>::from_component_closure0(
+                            __mires_value,
+                        ),
+                    )
+                },
             )
-        };
+        });
         RequiredPropParts {
-            fn_generics,
-            param_ty,
+            fn_generics: lt_params,
+            param_ty: quote! { #named_ty },
             where_clause: quote! {},
-            convert_val,
+            convert_val: quote! {
+                let __mires_val = {
+                    let __mires_ep = __mires_value;
+                    ::mires_react::__private::extern_prop_probe(&__mires_ep)
+                        .into_extern_prop(__mires_ep)
+                };
+            },
             reason: "generated external component required prop setter",
             lit_generics,
             lit_param_ty,
@@ -479,6 +503,7 @@ fn build_required_prop_parts(
                 quote! { self.#field_ident(::core::convert::Into::into(__mires_value)) },
             )),
             closure_override,
+            closure0_override,
         }
     }
 }
@@ -490,7 +515,7 @@ fn emit_required_prop_methods(
     target_slot: usize,
     layout: &ExternBuilderLayout<'_>,
     next_ty_args: &TokenStream,
-) -> OptionalSetterTriplet {
+) -> OptionalSetterQuad {
     let builder_ident = layout.builder;
     let phantom_inits = layout.phantom_inits;
     let ret_ty = quote! { #builder_ident #next_ty_args };
@@ -530,6 +555,7 @@ fn emit_required_prop_methods(
         lit_reason,
         children_lit_override,
         closure_override,
+        closure0_override,
     } = build_required_prop_parts(field_ident, ty, layout.generics());
 
     let main_method = emit_setter_method(SetterMethodSpec {
@@ -594,9 +620,32 @@ fn emit_required_prop_methods(
             fn_generics: cl_gen,
             receiver: quote! { self },
             param_ty: cl_param,
-            ret_ty,
+            ret_ty: ret_ty.clone(),
             where_clause: cl_where,
             reason: "generated external component required closure prop setter",
+            body: cl_body,
+        }),
+        None => emit_setter_method(SetterMethodSpec {
+            method_ident: field_ident,
+            fn_generics: fn_generics.clone(),
+            receiver: quote! { self },
+            param_ty: param_ty.clone(),
+            ret_ty: ret_ty.clone(),
+            where_clause: where_clause.clone(),
+            reason: "generated external component required closure-builder forwarding setter",
+            body: quote! { self.0.#field_ident(__mires_value) },
+        }),
+    };
+
+    let closure0_method = match closure0_override {
+        Some((cl_gen, cl_param, cl_where, cl_body)) => emit_setter_method(SetterMethodSpec {
+            method_ident: field_ident,
+            fn_generics: cl_gen,
+            receiver: quote! { self },
+            param_ty: cl_param,
+            ret_ty,
+            where_clause: cl_where,
+            reason: "generated external component required zero-arg closure prop setter",
             body: cl_body,
         }),
         None => emit_setter_method(SetterMethodSpec {
@@ -606,18 +655,20 @@ fn emit_required_prop_methods(
             param_ty,
             ret_ty,
             where_clause,
-            reason: "generated external component required closure-builder forwarding setter",
+            reason:
+                "generated external component required zero-arg closure-builder forwarding setter",
             body: quote! { self.0.#field_ident(__mires_value) },
         }),
     };
 
-    OptionalSetterTriplet {
+    OptionalSetterQuad {
         main: quote! {
             #main_method
             #children_lit_helpers
         },
         lit: lit_method,
         closure: closure_method,
+        closure0: closure0_method,
     }
 }
 
@@ -779,6 +830,7 @@ fn build_optional_setter_parts(
                 quote! { self.#field_ident(__mires_value) },
             )),
             None,
+            None,
         ),
         OptionalSetterKind::Style => (
             quote! {},
@@ -792,6 +844,7 @@ fn build_optional_setter_parts(
                 quote! { self.0.#field_ident(__mires_value) },
                 "generated external component optional Style literal prop setter",
             ),
+            None,
             None,
             None,
         ),
@@ -834,6 +887,7 @@ fn build_optional_setter_parts(
                     ))
                 },
             )),
+            None,
         ),
         OptionalSetterKind::OwnedString => (
             quote! { <__MiresM, __MiresV: ::mires_react::__private::IntoOptionalString<__MiresM>> },
@@ -859,6 +913,7 @@ fn build_optional_setter_parts(
                 quote! { self.#field_ident(__mires_value) },
             )),
             None,
+            None,
         ),
         OptionalSetterKind::JsNum => (
             quote! { <__MiresM, __MiresV: ::mires_react::__private::IntoOptionalJsNum<__MiresM>> },
@@ -878,6 +933,7 @@ fn build_optional_setter_parts(
                 quote! { self.0.#field_ident(__mires_value) },
                 "generated external component optional numeric literal prop setter",
             ),
+            None,
             None,
             None,
         ),
@@ -901,6 +957,7 @@ fn build_optional_setter_parts(
                 quote! { self.0.#field_ident(__mires_value) },
                 "generated external component optional NumOrStr literal prop setter",
             ),
+            None,
             None,
             None,
         ),
@@ -928,6 +985,7 @@ fn build_optional_setter_parts(
             ),
             None,
             None,
+            None,
         ),
         OptionalSetterKind::Bool => (
             quote! { <__MiresV: ::mires_react::__private::IntoExternOptionalProp<bool>> },
@@ -951,6 +1009,7 @@ fn build_optional_setter_parts(
             ),
             None,
             None,
+            None,
         ),
         OptionalSetterKind::Ref => (
             quote! {},
@@ -966,6 +1025,7 @@ fn build_optional_setter_parts(
             ),
             None,
             None,
+            None,
         ),
         OptionalSetterKind::Generic(inner_ty, use_cb_trait) => {
             optional_generic_setter_spec(field_ident, target, inner_ty, *use_cb_trait)
@@ -978,7 +1038,7 @@ pub(super) fn emit_optional_setter(
     target: &OptionalStoreTarget<'_>,
     kind: &OptionalSetterKind<'_>,
     builder_ty: &TokenStream,
-) -> OptionalSetterTriplet {
+) -> OptionalSetterQuad {
     let receiver = target.receiver();
     let is_children = strip_raw_ident(field_ident) == "children";
     let (
@@ -990,6 +1050,7 @@ pub(super) fn emit_optional_setter(
         lit_spec,
         children_lit_override,
         closure_override,
+        closure0_override,
     ) = build_optional_setter_parts(field_ident, target, kind);
 
     let main_method = emit_setter_method(SetterMethodSpec {
@@ -1059,23 +1120,48 @@ pub(super) fn emit_optional_setter(
         }),
         None => emit_setter_method(SetterMethodSpec {
             method_ident: field_ident,
-            fn_generics,
+            fn_generics: fn_generics.clone(),
             receiver: quote! { self },
-            param_ty,
+            param_ty: param_ty.clone(),
             ret_ty: builder_ty.clone(),
-            where_clause,
+            where_clause: where_clause.clone(),
             reason: "generated external component optional closure-builder forwarding setter",
             body: quote! { self.0.#field_ident(__mires_value) },
         }),
     };
 
-    OptionalSetterTriplet {
+    let closure0_method = match closure0_override {
+        Some((cl_gen, cl_param, cl_where, cl_body)) => emit_setter_method(SetterMethodSpec {
+            method_ident: field_ident,
+            fn_generics: cl_gen,
+            receiver: quote! { self },
+            param_ty: cl_param,
+            ret_ty: builder_ty.clone(),
+            where_clause: cl_where,
+            reason: "generated external component optional zero-arg closure prop setter",
+            body: cl_body,
+        }),
+        None => emit_setter_method(SetterMethodSpec {
+            method_ident: field_ident,
+            fn_generics,
+            receiver: quote! { self },
+            param_ty,
+            ret_ty: builder_ty.clone(),
+            where_clause,
+            reason:
+                "generated external component optional zero-arg closure-builder forwarding setter",
+            body: quote! { self.0.#field_ident(__mires_value) },
+        }),
+    };
+
+    OptionalSetterQuad {
         main: quote! {
             #main_method
             #children_lit_helpers
         },
         lit: lit_method,
         closure: closure_method,
+        closure0: closure0_method,
     }
 }
 
@@ -1091,6 +1177,7 @@ type OptionalSetterParts = (
     OptionalLitSpec,
     Option<ChildrenLitOverride>,
     Option<ClosureOverride>,
+    Option<ClosureOverride>,
 );
 
 fn optional_generic_setter_spec(
@@ -1101,9 +1188,7 @@ fn optional_generic_setter_spec(
 ) -> OptionalSetterParts {
     let (lts, named_inner) = inject_elided_lifetimes(inner_ty);
     let use_cb_trait = use_cb_trait && lts.is_empty();
-    let val_generics = if use_cb_trait {
-        quote! { <__MiresM, __MiresV: ::mires_react::__private::IntoOptionalComponentProp<#named_inner, __MiresM>> }
-    } else if lts.is_empty() {
+    let val_generics = if lts.is_empty() {
         quote! { <__MiresV: ::mires_react::__private::IntoExternOptionalProp<#named_inner>> }
     } else {
         quote! { <#(#lts,)* __MiresV: ::mires_react::__private::IntoExternOptionalProp<#named_inner>> }
@@ -1131,18 +1216,10 @@ fn optional_generic_setter_spec(
             "generated external component optional string-literal prop setter",
         )
     };
-    let opt_expr = if use_cb_trait {
-        quote! {
-            ::mires_react::__private::IntoOptionalComponentProp::into_optional_component_prop(
-                __mires_value,
-            )
-        }
-    } else {
-        quote! {
-            ::mires_react::__private::IntoExternOptionalProp::into_extern_optional_prop(
-                __mires_value,
-            )
-        }
+    let opt_expr = quote! {
+        ::mires_react::__private::IntoExternOptionalProp::into_extern_optional_prop(
+            __mires_value,
+        )
     };
     let closure_override = use_cb_trait.then(|| {
         (
@@ -1159,6 +1236,25 @@ fn optional_generic_setter_spec(
             quote! {
                 self.0.#field_ident(::core::option::Option::Some(
                     <#named_inner as ::mires_react::__private::ComponentClosureTarget<__MiresF>>::from_component_closure(
+                        __mires_value,
+                    ),
+                ))
+            },
+        )
+    });
+    let closure0_override = use_cb_trait.then(|| {
+        (
+            quote! { <__MiresF> },
+            quote! { __MiresF },
+            quote! {
+                where
+                    #named_inner: ::mires_react::__private::ComponentClosure0Target<__MiresF>,
+                    __MiresF: ::core::ops::Fn() -> <#named_inner as ::mires_react::__private::ComponentClosure0Target<__MiresF>>::Ret
+                        + 'static,
+            },
+            quote! {
+                self.0.#field_ident(::core::option::Option::Some(
+                    <#named_inner as ::mires_react::__private::ComponentClosure0Target<__MiresF>>::from_component_closure0(
                         __mires_value,
                     ),
                 ))
@@ -1189,6 +1285,7 @@ fn optional_generic_setter_spec(
             },
         )),
         closure_override,
+        closure0_override,
     )
 }
 

@@ -8977,10 +8977,12 @@ fn round3b_live_oracle_query_and_framer_motion_verification() {
             r#"
             use mires::prelude::*;
             #[allow(dead_code)]
-            fn smoke(opts: generated::UseMutationOptions) {
+            fn smoke(opts: generated::UseMutationOptions, call_opts: generated::MutateOptions) {
                 let m = generated::use_mutation(opts);
-                m.mutate(&[JsValue::from("payload")]);
-                let _p = m.mutate_async(&[JsValue::from("payload")]);
+                m.mutate("payload".into());
+                m.mutate_with("payload".into(), call_opts);
+                let _p = m.mutate_async("payload".into());
+                let _p2 = m.mutate_async_with("payload".into(), call_opts);
             }
             "#,
             CargoCheckDeps {
@@ -10208,7 +10210,9 @@ fn round4_dx_generic_fn_types_navigate_function_and_live_mutation_query_ergonomi
                     }))
                     .build();
                 let m = generated::use_mutation(m_opts);
-                m.mutate(&[JsValue::from("payload")]);
+                let call_opts = generated::MutateOptions::builder().build();
+                m.mutate("payload".into());
+                m.mutate_with("payload".into(), call_opts);
             }
             "#,
             CargoCheckDeps {
@@ -10217,4 +10221,273 @@ fn round4_dx_generic_fn_types_navigate_function_and_live_mutation_query_ergonomi
             },
         );
     }
+}
+
+#[test]
+fn round5_mouse_event_full_members_htmlelement_warning_promise_like_and_tuple_rest() {
+    let root = make_temp_test_dir("round5_web_promise_tuple");
+
+    // 1. `interface X extends MouseEvent` preserves ALL standard Event/UIEvent/MouseEvent members
+    //    without `--use-mires-web` (zero silent stripping of bubbles/composedPath/stopImmediatePropagation/getModifierState).
+    let mouse_entry = root.join("mouse.d.ts");
+    std::fs::write(
+        &mouse_entry,
+        r#"
+            export interface X extends MouseEvent {
+                customTag: string;
+            }
+        "#,
+    )
+    .expect("write mouse fixture");
+    let mouse_out = generate_from_file(
+        &mouse_entry,
+        &BindgenOptions {
+            module: Some("mouse-kit".to_owned()),
+            use_mires_web: false,
+            emit_header: true,
+            ts_resolve: true,
+            ..BindgenOptions::default()
+        },
+    )
+    .expect("MouseEvent bindgen succeeds");
+    assert_valid_generated_rust(&mouse_out.code);
+    for expected in [
+        "pub custom_tag: JsString,",
+        "pub bubbles: bool,",
+        r#"#[js(method = "composedPath")]"#,
+        r#"#[js(method = "stopImmediatePropagation")]"#,
+        r#"#[js(method = "getModifierState")]"#,
+    ] {
+        assert!(
+            mouse_out.code.contains(expected),
+            "interface X extends MouseEvent missing `{expected}`:\n{}",
+            mouse_out.code
+        );
+    }
+    // Without `--use-mires-web`, `UIEvent.view: Window | null` / `initMouseEvent(..., view)`
+    // truthfully warns that `Window` degraded to `JsValue` (matching 0.2.2 `--strict` behavior),
+    // while `--use-mires-web` emits typed `mires_web::MouseEvent` heritage with zero warnings.
+    assert!(
+        mouse_out.warnings.iter().any(|w| w.contains("Window")),
+        "expected Window degradation warning on MouseEvent without --use-mires-web, got: {:?}",
+        mouse_out.warnings
+    );
+    let mouse_web = generate_from_file(
+        &mouse_entry,
+        &BindgenOptions {
+            module: Some("mouse-kit".to_owned()),
+            use_mires_web: true,
+            emit_header: true,
+            ts_resolve: true,
+            ..BindgenOptions::default()
+        },
+    )
+    .expect("MouseEvent --use-mires-web bindgen succeeds");
+    assert_valid_generated_rust(&mouse_web.code);
+    assert!(
+        mouse_web.warnings.is_empty() && mouse_web.code.contains("extends = mires_web::MouseEvent"),
+        "MouseEvent with --use-mires-web should emit zero warnings and mires_web::MouseEvent heritage: warnings={:?}\n{}",
+        mouse_web.warnings,
+        mouse_web.code
+    );
+    assert_cargo_check_passes(
+        "round5_mouse_event_full_members",
+        &mouse_out.code,
+        r#"
+        use mires::prelude::*;
+        #[allow(dead_code)]
+        fn smoke(ev: generated::X) {
+            let _: JsString = ev.custom_tag();
+            let _: bool = ev.bubbles();
+            let _path = ev.composed_path();
+            ev.stop_immediate_propagation();
+            let _: bool = ev.get_modifier_state("Shift");
+        }
+        "#,
+        CargoCheckDeps::default(),
+    );
+
+    // 2. `interface Y extends HTMLElement` without `--use-mires-web` emits a clear warning naming
+    //    `HTMLElement` and `--use-mires-web` (so `--strict` fails loudly), while `--use-mires-web`
+    //    succeeds with zero warnings and typed `mires_web::HtmlElement` heritage.
+    let el_entry = root.join("el.d.ts");
+    std::fs::write(
+        &el_entry,
+        r#"
+            export interface Y extends HTMLElement {
+                widgetId: string;
+            }
+        "#,
+    )
+    .expect("write HTMLElement fixture");
+    let el_plain = generate_from_file(
+        &el_entry,
+        &BindgenOptions {
+            module: Some("el-kit".to_owned()),
+            use_mires_web: false,
+            emit_header: true,
+            ts_resolve: true,
+            ..BindgenOptions::default()
+        },
+    )
+    .expect("HTMLElement plain bindgen succeeds");
+    assert_valid_generated_rust(&el_plain.code);
+    assert!(
+        el_plain
+            .warnings
+            .iter()
+            .any(|w| w.contains("HTMLElement") && w.contains("--use-mires-web")),
+        "expected warning naming HTMLElement and --use-mires-web, got: {:?}",
+        el_plain.warnings
+    );
+    let el_web = generate_from_file(
+        &el_entry,
+        &BindgenOptions {
+            module: Some("el-kit".to_owned()),
+            use_mires_web: true,
+            emit_header: true,
+            ts_resolve: true,
+            ..BindgenOptions::default()
+        },
+    )
+    .expect("HTMLElement mires-web bindgen succeeds");
+    assert_valid_generated_rust(&el_web.code);
+    assert!(
+        el_web.warnings.is_empty(),
+        "HTMLElement with --use-mires-web must not emit warnings: {:?}",
+        el_web.warnings
+    );
+    assert!(
+        el_web.code.contains("extends = mires_web::Element"),
+        "expected mires_web::Element heritage:\n{}",
+        el_web.code
+    );
+
+    // 3. `interface Thenable extends PromiseLike<string>` assimilates safely via `Promise::resolve`
+    //    (never panics via `.read::<::mires::Promise>()` on non-Promise thenables).
+    let thenable_entry = root.join("thenable.d.ts");
+    std::fs::write(
+        &thenable_entry,
+        r#"
+            export interface Thenable extends PromiseLike<string> {
+                label: string;
+            }
+            export declare function makeThenable(): Thenable;
+        "#,
+    )
+    .expect("write PromiseLike fixture");
+    let thenable_out = generate_from_file(
+        &thenable_entry,
+        &BindgenOptions {
+            module: Some("thenable-kit".to_owned()),
+            emit_header: true,
+            ts_resolve: true,
+            ..BindgenOptions::default()
+        },
+    )
+    .expect("PromiseLike bindgen succeeds");
+    assert_valid_generated_rust(&thenable_out.code);
+    assert!(
+        thenable_out.code.contains("::mires::Promise::resolve(")
+            && !thenable_out.code.contains(".read::<::mires::Promise>()"),
+        "PromiseLike heritage must assimilate via Promise::resolve, not read::<Promise>():\n{}",
+        thenable_out.code
+    );
+    assert_cargo_check_passes(
+        "round5_promise_like_assimilate",
+        &thenable_out.code,
+        r#"
+        use mires::prelude::*;
+        #[allow(dead_code)]
+        async fn smoke() {
+            let t = generated::make_thenable();
+            let _: JsString = t.label();
+            let _tp: TypedPromise<JsString> = t.as_promise();
+            let _p: Promise = t.into();
+            let _res: Result<JsString, JsValue> = t.await;
+        }
+        "#,
+        CargoCheckDeps::default(),
+    );
+
+    // 4. Tuple-typed rest parameters expand into positional parameters (`mutate(value)` +
+    //    `mutate_with(value, opts)`), AND required `JsArray<JsValue>` builder fields preserve
+    //    `.read()` and `Default::default()` inference.
+    let tuple_entry = root.join("tuple_rest.d.ts");
+    std::fs::write(
+        &tuple_entry,
+        r#"
+            export interface MutateOpts {
+                retry?: boolean;
+            }
+            export type MutateFn = (...args: [value: string, opts?: MutateOpts]) => void;
+            export type ConditionalMutate<T> = (
+                ...args: undefined extends T
+                    ? [variables?: T, opts?: MutateOpts]
+                    : [variables: T, opts?: MutateOpts]
+            ) => void;
+            export interface Mutator {
+                mutate: MutateFn;
+                inlineMutate: (...args: [value: string, opts?: MutateOpts]) => void;
+                genericMutate: ConditionalMutate<string>;
+                items: unknown[];
+            }
+            export declare function createMutator(): Mutator;
+        "#,
+    )
+    .expect("write tuple rest fixture");
+    let tuple_out = generate_from_file(
+        &tuple_entry,
+        &BindgenOptions {
+            module: Some("tuple-kit".to_owned()),
+            emit_header: true,
+            ts_resolve: true,
+            ..BindgenOptions::default()
+        },
+    )
+    .expect("tuple rest bindgen succeeds");
+    let _ = std::fs::remove_dir_all(&root);
+    assert_valid_generated_rust(&tuple_out.code);
+    assert!(
+        tuple_out
+            .code
+            .contains("pub fn mutate(&self, value: &str);")
+            && tuple_out
+                .code
+                .contains("pub fn mutate_with(&self, value: &str, opts: MutateOpts);")
+            && tuple_out
+                .code
+                .contains("pub fn inline_mutate(&self, value: &str);")
+            && tuple_out
+                .code
+                .contains("pub fn generic_mutate(&self, variables: &str);"),
+        "tuple-rest callables must emit positional methods:\n{}",
+        tuple_out.code
+    );
+    assert_cargo_check_passes(
+        "round5_tuple_rest_and_js_array_builder",
+        &tuple_out.code,
+        r#"
+        use mires::prelude::*;
+        #[allow(dead_code)]
+        fn smoke(raw: JsValue) {
+            let m = generated::create_mutator();
+            let opts = generated::MutateOpts::builder().retry(Some(true)).build();
+            m.mutate("x");
+            m.mutate_with("x", opts);
+            m.inline_mutate("y");
+            m.inline_mutate_with("y", opts);
+            m.generic_mutate("z");
+            m.generic_mutate_with("z", opts);
+
+            // Required `JsArray<JsValue>` builder field infers `.read()`, `Default::default()`,
+            // `JsArray::from_iter(...)`, and `["users"].into()` cleanly.
+            let _b1 = generated::Mutator::builder().items(raw.read()).build();
+            let _b2 = generated::Mutator::builder().items(Default::default()).build();
+            let _b3 = generated::Mutator::builder().items(JsArray::from_iter(["users"])).build();
+            let _b4 = generated::Mutator::builder().items(["users"].into()).build();
+        }
+        "#,
+        CargoCheckDeps::default(),
+    );
 }

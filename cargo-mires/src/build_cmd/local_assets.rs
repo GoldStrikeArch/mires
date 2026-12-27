@@ -16,7 +16,7 @@ use serde::{Deserialize, Serialize};
 use crate::error::{command_failed, io_err, MiresError, Result};
 use crate::metadata::{normalize_lexical_path, ResolvedNpmConfig};
 use crate::npm;
-use crate::util::{canonicalize_clean, fingerprint, TempDirGuard, TempFileGuard};
+use crate::util::{canonicalize_clean, fingerprint, TempFileGuard};
 
 use super::manifest::{
     classify_non_portable_npm_import, extract_local_asset_candidates, has_leading_directive,
@@ -1401,12 +1401,18 @@ fn strip_jsonc(raw: &str) -> String {
 }
 
 #[derive(Clone, Debug)]
+struct TsPathEntry {
+    base_dir: PathBuf,
+    targets: Vec<String>,
+}
+
+#[derive(Clone, Debug)]
 struct TsConfigData {
     config_path: PathBuf,
     dir: PathBuf,
     base_url: Option<PathBuf>,
     paths_base: PathBuf,
-    paths: BTreeMap<String, Vec<String>>,
+    paths: BTreeMap<String, TsPathEntry>,
     files_empty: bool,
     references: Vec<String>,
 }
@@ -1470,23 +1476,127 @@ fn is_resolvable_npm_package_in_roots(
     false
 }
 
+fn find_nearest_package_json_name(file_canon: &Path) -> Option<(PathBuf, String)> {
+    let mut cur = file_canon.parent();
+    while let Some(dir) = cur {
+        let pkg_path = dir.join("package.json");
+        if pkg_path.is_file() {
+            if let Ok(raw) = fs::read_to_string(&pkg_path) {
+                if let Ok(doc) = serde_json::from_str::<serde_json::Value>(&raw) {
+                    if let Some(name) = doc
+                        .get("name")
+                        .and_then(serde_json::Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        return Some((canonicalize_clean(dir), name.to_owned()));
+                    }
+                }
+            }
+            return None;
+        }
+        cur = dir.parent();
+    }
+    None
+}
+
+fn is_external_sibling_package_target(
+    found_canon: &Path,
+    spec: &str,
+    ts_dir: &Path,
+    allowed_roots: &[PathBuf],
+    own_pkg_dirs: &[PathBuf],
+    declared_packages: &BTreeSet<String>,
+) -> bool {
+    let Some(pkg_name) = crate::npm::npm_package_from_specifier(spec) else {
+        return false;
+    };
+    let is_declared_or_installed = declared_packages.contains(&pkg_name)
+        || is_resolvable_npm_package_in_roots(spec, ts_dir, allowed_roots);
+    if !is_declared_or_installed {
+        return false;
+    }
+    if !allowed_roots
+        .iter()
+        .any(|root| found_canon.starts_with(root))
+    {
+        return true;
+    }
+    if !own_pkg_dirs.is_empty() && !own_pkg_dirs.iter().any(|dir| found_canon.starts_with(dir)) {
+        return true;
+    }
+    if let Some((pkg_dir, nearest_name)) = find_nearest_package_json_name(found_canon) {
+        if nearest_name == pkg_name && !own_pkg_dirs.iter().any(|dir| dir == &pkg_dir) {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_exact_node_builtin_specifier(spec: &str) -> bool {
+    if spec.starts_with("node:") {
+        return true;
+    }
+    if !spec.contains('/') {
+        return crate::npm::npm_package_from_specifier(spec).is_none();
+    }
+    matches!(
+        spec,
+        "assert/strict"
+            | "dns/promises"
+            | "fs/promises"
+            | "path/posix"
+            | "path/win32"
+            | "readline/promises"
+            | "stream/consumers"
+            | "stream/promises"
+            | "stream/web"
+            | "test/reporters"
+            | "timers/promises"
+            | "util/types"
+    )
+}
+
+fn is_base_url_candidate_specifier(spec: &str) -> bool {
+    let trimmed = spec.trim();
+    !(trimmed.is_empty()
+        || trimmed != spec
+        || trimmed.starts_with('.')
+        || trimmed.starts_with('/')
+        || trimmed.starts_with('\\')
+        || trimmed.starts_with('#')
+        || trimmed.starts_with('~')
+        || trimmed.contains(':')
+        || trimmed.contains('\\')
+        || trimmed.contains('\0')
+        || is_exact_node_builtin_specifier(trimmed))
+}
+
 impl TsConfigData {
     fn has_path_options(&self) -> bool {
         !self.paths.is_empty() || self.base_url.is_some()
     }
 
-    fn resolve_alias(&self, spec: &str, allowed_roots: &[PathBuf]) -> Option<Result<PathBuf>> {
+    fn resolve_alias(
+        &self,
+        spec: &str,
+        allowed_roots: &[PathBuf],
+        own_pkg_dirs: &[PathBuf],
+        declared_packages: &BTreeSet<String>,
+    ) -> Option<Result<PathBuf>> {
         struct TsPathMatch<'a> {
             tier: u8,
             static_len: usize,
             pattern: &'a str,
             wildcard: Option<&'a str>,
+            base_dir: &'a Path,
             targets: &'a [String],
         }
         // Order matching patterns by TypeScript specificity: exact matches first, then
         // non-catch-all wildcards (longest static prefix+suffix first), then catch-all `*` last.
         let mut matches: Vec<TsPathMatch<'_>> = Vec::new();
-        for (pattern, targets) in &self.paths {
+        for (pattern, entry) in &self.paths {
+            let effective_base = self.base_url.as_deref().unwrap_or(entry.base_dir.as_path());
             if let Some((prefix, suffix)) = pattern.split_once('*') {
                 if spec.len() < prefix.len() + suffix.len()
                     || !spec.starts_with(prefix)
@@ -1502,7 +1612,8 @@ impl TsConfigData {
                     static_len,
                     pattern: pattern.as_str(),
                     wildcard: Some(wild),
-                    targets: targets.as_slice(),
+                    base_dir: effective_base,
+                    targets: entry.targets.as_slice(),
                 });
             } else if spec == pattern {
                 matches.push(TsPathMatch {
@@ -1510,7 +1621,8 @@ impl TsConfigData {
                     static_len: pattern.len(),
                     pattern: pattern.as_str(),
                     wildcard: None,
-                    targets: targets.as_slice(),
+                    base_dir: effective_base,
+                    targets: entry.targets.as_slice(),
                 });
             }
         }
@@ -1532,34 +1644,41 @@ impl TsConfigData {
                     Some(wild) => target.replace('*', wild),
                     None => target.clone(),
                 };
-                let candidate = join_posix_relative(&self.paths_base, &replaced);
+                let candidate = join_posix_relative(m.base_dir, &replaced);
                 if let Some(found) = resolve_file_with_extensions(&candidate) {
                     if is_path_in_node_modules_or_dts(&found) {
                         continue;
                     }
-                    match validate_within_roots(
-                        &found,
+                    let found_canon = canonicalize_clean(&found);
+                    if is_external_sibling_package_target(
+                        &found_canon,
+                        spec,
+                        &self.dir,
+                        allowed_roots,
+                        own_pkg_dirs,
+                        declared_packages,
+                    ) {
+                        return None;
+                    }
+                    return Some(validate_within_roots(
+                        &found_canon,
                         allowed_roots,
                         &format!("tsconfig alias `{spec}`"),
-                    ) {
-                        Ok(valid) => return Some(Ok(valid)),
-                        Err(err) => {
-                            if is_resolvable_npm_package_in_roots(spec, &self.dir, allowed_roots) {
-                                return None;
-                            }
-                            return Some(Err(err));
-                        }
-                    }
+                    ));
                 }
             }
             // Catch-all `"*"` and type-only / `node_modules` path mappings (e.g.
             // `"react": ["./node_modules/@types/react"]`) are fallback/type overrides, not
-            // exclusive local bundle aliases; likewise, if `spec` resolves to a real npm package
-            // in `node_modules`, keep it as a bare external package rather than rejecting it.
+            // exclusive local bundle aliases; likewise, if `spec` is an explicitly declared npm
+            // dependency/peer or resolves to a real npm package in `node_modules`, keep it as a
+            // bare external package rather than rejecting it.
             if m.pattern == "*" || !saw_local_target {
                 continue;
             }
-            if is_resolvable_npm_package_in_roots(spec, &self.dir, allowed_roots) {
+            if is_resolvable_npm_package_in_roots(spec, &self.dir, allowed_roots)
+                || crate::npm::npm_package_from_specifier(spec)
+                    .is_some_and(|pkg| declared_packages.contains(&pkg))
+            {
                 return None;
             }
             return Some(Err(MiresError::Build(format!(
@@ -1568,16 +1687,49 @@ impl TsConfigData {
                 self.config_path.display()
             ))));
         }
+
+        // `baseUrl`-only resolution (without matching `paths` entries): resolve non-relative
+        // modules that exist on disk under `baseUrl` inside `allowed_roots`.
+        if let Some(base_url) = self.base_url.as_deref() {
+            if is_base_url_candidate_specifier(spec) {
+                let canon_base = canonicalize_clean(base_url);
+                let candidate = join_posix_relative(&canon_base, spec);
+                if candidate.starts_with(&canon_base) {
+                    if let Some(found) = resolve_file_with_extensions(&candidate) {
+                        if !is_path_in_node_modules_or_dts(&found) {
+                            let found_canon = canonicalize_clean(&found);
+                            if is_external_sibling_package_target(
+                                &found_canon,
+                                spec,
+                                &self.dir,
+                                allowed_roots,
+                                own_pkg_dirs,
+                                declared_packages,
+                            ) {
+                                return None;
+                            }
+                            if allowed_roots
+                                .iter()
+                                .any(|root| found_canon.starts_with(root))
+                            {
+                                return Some(Ok(found_canon));
+                            }
+                        }
+                    }
+                }
+            }
+        }
         None
     }
 
     fn reverse_aliases_for_file(&self, canon_file: &Path) -> BTreeSet<String> {
         let mut out = BTreeSet::new();
-        for (pattern, targets) in &self.paths {
+        for (pattern, entry) in &self.paths {
             if pattern == "*" {
                 continue;
             }
-            for target in targets {
+            let effective_base = self.base_url.as_deref().unwrap_or(entry.base_dir.as_path());
+            for target in &entry.targets {
                 if is_node_modules_or_dts_target(target) {
                     continue;
                 }
@@ -1586,7 +1738,7 @@ impl TsConfigData {
                         continue;
                     };
                     let base_dir = canonicalize_clean(&join_posix_relative(
-                        &self.paths_base,
+                        effective_base,
                         if tgt_prefix.is_empty() {
                             "."
                         } else {
@@ -1612,11 +1764,23 @@ impl TsConfigData {
                     }
                 } else {
                     let target_path =
-                        canonicalize_clean(&join_posix_relative(&self.paths_base, target));
+                        canonicalize_clean(&join_posix_relative(effective_base, target));
                     if resolve_file_with_extensions(&target_path)
                         .is_some_and(|p| canonicalize_clean(&p) == canon_file)
                     {
                         out.insert(pattern.clone());
+                    }
+                }
+            }
+        }
+        if let Some(base_url) = self.base_url.as_deref() {
+            let canon_base = canonicalize_clean(base_url);
+            if let Some(rel) = relative_posix_between(&canon_base, canon_file) {
+                if !rel.starts_with("../") && !rel.split('/').any(|seg| seg == "node_modules") {
+                    for variant in module_specifier_variants(&rel) {
+                        if !is_exact_node_builtin_specifier(&variant) {
+                            out.insert(variant);
+                        }
                     }
                 }
             }
@@ -1665,11 +1829,13 @@ const USE_CLIENT_SCAN_SKIP_DIRS: &[&str] = &[
     ".next",
     ".nuxt",
     ".svelte-kit",
+    ".turbo",
+    ".cache",
     "dist",
     "build",
+    "coverage",
 ];
 
-const MAX_USE_CLIENT_SCAN_FILES: usize = 4096;
 const MAX_USE_CLIENT_SCAN_DEPTH: usize = 64;
 
 /// Scan crate-local (and optional `js_dir`) JS/TS/TSX/JSX modules for a leading `"use client"`
@@ -1722,7 +1888,6 @@ pub(super) fn discover_local_use_client_specifiers(
     }
 
     let mut client_files: BTreeSet<PathBuf> = BTreeSet::new();
-    let mut visited_files = 0usize;
     let mut visited_dirs: BTreeSet<PathBuf> = BTreeSet::new();
     let mut stack: Vec<(PathBuf, usize)> = Vec::new();
     for root in scan_roots {
@@ -1733,7 +1898,7 @@ pub(super) fn discover_local_use_client_specifiers(
     }
 
     while let Some((dir, depth)) = stack.pop() {
-        if visited_files >= MAX_USE_CLIENT_SCAN_FILES || depth > MAX_USE_CLIENT_SCAN_DEPTH {
+        if depth > MAX_USE_CLIENT_SCAN_DEPTH {
             continue;
         }
         let Ok(entries) = fs::read_dir(&dir) else {
@@ -1742,9 +1907,6 @@ pub(super) fn discover_local_use_client_specifiers(
         let mut children: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
         children.sort();
         for path in children {
-            if visited_files >= MAX_USE_CLIENT_SCAN_FILES {
-                break;
-            }
             let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
                 continue;
             };
@@ -1780,7 +1942,6 @@ pub(super) fn discover_local_use_client_specifiers(
             if !is_js_ts {
                 continue;
             }
-            visited_files += 1;
             let Ok(file) = fs::File::open(&path) else {
                 continue;
             };
@@ -1915,7 +2076,7 @@ fn resolve_non_npm_local_specifier(
         return None;
     }
     if let Some(ts) = tsconfig {
-        if let Some(Ok(found)) = ts.resolve_alias(spec, allowed_roots) {
+        if let Some(Ok(found)) = ts.resolve_alias(spec, allowed_roots, &[], &BTreeSet::new()) {
             return Some(found);
         }
     }
@@ -1939,26 +2100,52 @@ fn resolve_tsconfig_ref(base_dir: &Path, raw_ref: &str) -> Option<PathBuf> {
     nested.is_file().then_some(nested)
 }
 
-fn load_tsconfig_data(path: &Path, visited: &mut BTreeSet<PathBuf>) -> Option<TsConfigData> {
+fn extract_tsconfig_extends(doc: &serde_json::Value) -> Vec<&str> {
+    match doc.get("extends") {
+        Some(serde_json::Value::String(s)) => vec![s.as_str()],
+        Some(serde_json::Value::Array(arr)) => {
+            arr.iter().filter_map(serde_json::Value::as_str).collect()
+        }
+        _ => Vec::new(),
+    }
+}
+
+fn load_tsconfig_data(path: &Path, active_stack: &mut BTreeSet<PathBuf>) -> Option<TsConfigData> {
     let canon = canonicalize_clean(path);
-    if !visited.insert(canon.clone()) {
+    if !active_stack.insert(canon.clone()) {
         return None;
     }
-    let raw = fs::read_to_string(&canon).ok()?;
+    let result = load_tsconfig_data_inner(&canon, active_stack);
+    active_stack.remove(&canon);
+    result
+}
+
+fn load_tsconfig_data_inner(
+    canon: &Path,
+    active_stack: &mut BTreeSet<PathBuf>,
+) -> Option<TsConfigData> {
+    let raw = fs::read_to_string(canon).ok()?;
     let doc: serde_json::Value = serde_json::from_str(&strip_jsonc(&raw)).ok()?;
     let dir = canon.parent()?.to_path_buf();
 
     let mut base_url: Option<PathBuf> = None;
     let mut paths_base = dir.clone();
-    let mut paths: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut paths: BTreeMap<String, TsPathEntry> = BTreeMap::new();
 
-    if let Some(ext_raw) = doc.get("extends").and_then(serde_json::Value::as_str) {
+    for ext_raw in extract_tsconfig_extends(&doc) {
         if ext_raw.starts_with('.') {
             if let Some(parent_path) = resolve_tsconfig_ref(&dir, ext_raw) {
-                if let Some(parent) = load_tsconfig_data(&parent_path, visited) {
-                    base_url = parent.base_url;
-                    paths_base = parent.paths_base;
-                    paths = parent.paths;
+                if let Some(parent) = load_tsconfig_data(&parent_path, active_stack) {
+                    if let Some(parent_bu) = parent.base_url {
+                        paths_base = parent_bu.clone();
+                        base_url = Some(parent_bu);
+                    }
+                    if !parent.paths.is_empty() {
+                        if base_url.is_none() {
+                            paths_base = parent.paths_base;
+                        }
+                        paths.extend(parent.paths);
+                    }
                 }
             }
         }
@@ -1987,7 +2174,13 @@ fn load_tsconfig_data(path: &Path, visited: &mut BTreeSet<PathBuf>) -> Option<Ts
                         .map(str::to_owned)
                         .collect();
                     if !targets.is_empty() {
-                        paths.insert(k.clone(), targets);
+                        paths.insert(
+                            k.clone(),
+                            TsPathEntry {
+                                base_dir: dir.clone(),
+                                targets,
+                            },
+                        );
                     }
                 }
             }
@@ -2014,7 +2207,7 @@ fn load_tsconfig_data(path: &Path, visited: &mut BTreeSet<PathBuf>) -> Option<Ts
         .unwrap_or_default();
 
     Some(TsConfigData {
-        config_path: canon,
+        config_path: canon.to_path_buf(),
         dir,
         base_url,
         paths_base,
@@ -2030,19 +2223,24 @@ fn discover_tsconfig(dirs: &[PathBuf]) -> Option<TsConfigData> {
         .map(|d| d.join("tsconfig.json"))
         .find(|p| p.is_file())?;
 
-    let mut visited = BTreeSet::new();
-    let root = load_tsconfig_data(&root_path, &mut visited)?;
+    let mut active_stack = BTreeSet::new();
+    let root = load_tsconfig_data(&root_path, &mut active_stack)?;
     if root.has_path_options() && !root.files_empty {
         return Some(root);
     }
 
     let mut refs = Vec::new();
+    let mut seen_refs = BTreeSet::from([root.config_path.clone()]);
     let mut queue = VecDeque::new();
     queue.push_back(root.clone());
     while let Some(cur) = queue.pop_front() {
         for raw_ref in &cur.references {
             if let Some(ref_path) = resolve_tsconfig_ref(&cur.dir, raw_ref) {
-                if let Some(ref_data) = load_tsconfig_data(&ref_path, &mut visited) {
+                let canon_ref = canonicalize_clean(&ref_path);
+                if !seen_refs.insert(canon_ref) {
+                    continue;
+                }
+                if let Some(ref_data) = load_tsconfig_data(&ref_path, &mut active_stack) {
                     refs.push(ref_data.clone());
                     queue.push_back(ref_data);
                 }
@@ -2275,11 +2473,17 @@ pub(crate) enum PlainGraphWalk {
 
 /// Walk a plain `.js`/`.mjs` entrypoint using an iterative worklist, validating every transitive
 /// relative edge stays within `allowed_roots` and exists on disk.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "plain ESM walker needs entry coordinates, boundary roots, own package dirs, declared packages, tsconfig, and emitted file set"
+)]
 fn walk_plain_esm_graph(
     entry_src: &Path,
     entry_base_dir: &Path,
     entry_label: &str,
     allowed_roots: &[PathBuf],
+    own_pkg_dirs: &[PathBuf],
+    declared_packages: &BTreeSet<String>,
     tsconfig: Option<&TsConfigData>,
     known_emitted: &BTreeSet<String>,
 ) -> Result<PlainGraphWalk> {
@@ -2382,7 +2586,9 @@ fn walk_plain_esm_graph(
             }
 
             if tsconfig
-                .and_then(|ts| ts.resolve_alias(spec, allowed_roots))
+                .and_then(|ts| {
+                    ts.resolve_alias(spec, allowed_roots, own_pkg_dirs, declared_packages)
+                })
                 .is_some()
             {
                 return Ok(PlainGraphWalk::NeedsBundler);
@@ -2474,10 +2680,10 @@ struct BundleRequestEntry {
 struct BundleRequest {
     entries: Vec<BundleRequestEntry>,
     out_dir: String,
-    facade_dir: String,
     search_dirs: Vec<String>,
     tsconfig_dirs: Vec<String>,
     allowed_roots: Vec<String>,
+    own_package_dirs: Vec<String>,
     declared_packages: Vec<String>,
     tsconfig_path: Option<String>,
 }
@@ -2582,6 +2788,7 @@ fn publish_local_assets_non_npm(plan: &LocalAssetsPlan<'_>) -> Result<LocalAsset
 
 struct NpmProjectEnv {
     allowed_roots: Vec<PathBuf>,
+    own_pkg_dirs: Vec<PathBuf>,
     search_bases: Vec<PathBuf>,
     tsconfig_dirs: Vec<PathBuf>,
     tsconfig: Option<TsConfigData>,
@@ -2595,6 +2802,13 @@ fn prepare_npm_project_env(
 ) -> NpmProjectEnv {
     let (allowed_roots, search_bases, tsconfig_dirs) =
         compute_allowed_roots_and_bases(plan.manifest_dir, plan.js_dir, plan.workspace_root);
+    let mut own_pkg_dirs = vec![canonicalize_clean(plan.manifest_dir)];
+    if let Some(js) = plan.js_dir.filter(|d| d.is_dir()) {
+        let canon_js = canonicalize_clean(js);
+        if !own_pkg_dirs.contains(&canon_js) {
+            own_pkg_dirs.push(canon_js);
+        }
+    }
     let tsconfig = discover_tsconfig(&tsconfig_dirs);
 
     let mut project_pkg_dirs: Vec<&Path> = Vec::with_capacity(3);
@@ -2623,6 +2837,7 @@ fn prepare_npm_project_env(
 
     NpmProjectEnv {
         allowed_roots,
+        own_pkg_dirs,
         search_bases,
         tsconfig_dirs,
         tsconfig,
@@ -2696,6 +2911,8 @@ fn discover_npm_local_entries(
                     display_name,
                     spec: &effective_spec,
                     allowed_roots: &env.allowed_roots,
+                    own_pkg_dirs: &env.own_pkg_dirs,
+                    declared_packages: &env.declared_packages,
                     search_bases: &env.search_bases,
                     tsconfig: env.tsconfig.as_ref(),
                     known_emitted: plan.known_emitted,
@@ -2826,6 +3043,8 @@ fn publish_local_assets_npm(plan: &LocalAssetsPlan<'_>) -> Result<LocalAssetsOut
             &walk_base,
             &label,
             &env.allowed_roots,
+            &env.own_pkg_dirs,
+            &env.declared_packages,
             env.tsconfig.as_ref(),
             plan.known_emitted,
         )? {
@@ -2898,6 +3117,8 @@ fn publish_local_assets_npm(plan: &LocalAssetsPlan<'_>) -> Result<LocalAssetsOut
                 &ext_spec,
                 &candidate.label,
                 &env.allowed_roots,
+                &env.own_pkg_dirs,
+                &env.declared_packages,
                 plan.known_emitted,
                 plan.out_dir,
                 env.tsconfig.as_ref(),
@@ -2938,6 +3159,7 @@ fn publish_local_assets_npm(plan: &LocalAssetsPlan<'_>) -> Result<LocalAssetsOut
             &env.search_node_dirs,
             &env.tsconfig_dirs,
             &env.allowed_roots,
+            &env.own_pkg_dirs,
             &env.declared_packages,
             env.tsconfig.as_ref().map(|t| t.config_path.as_path()),
             &requested_bindings,
@@ -3065,6 +3287,8 @@ struct EntryDiscoveryCtx<'a> {
     display_name: &'a str,
     spec: &'a str,
     allowed_roots: &'a [PathBuf],
+    own_pkg_dirs: &'a [PathBuf],
+    declared_packages: &'a BTreeSet<String>,
     search_bases: &'a [PathBuf],
     tsconfig: Option<&'a TsConfigData>,
     known_emitted: &'a BTreeSet<String>,
@@ -3133,9 +3357,14 @@ fn classify_and_discover_entry(
         return;
     }
 
-    // Check tsconfig `paths` aliases (e.g. `@/...`, `~/...`, `@ui/...`) before rejecting.
+    // Check tsconfig `paths` aliases and `baseUrl` (e.g. `@/...`, `~/...`, `@ui/...`) before rejecting.
     if let Some(ts) = ctx.tsconfig {
-        if let Some(res) = ts.resolve_alias(spec, ctx.allowed_roots) {
+        if let Some(res) = ts.resolve_alias(
+            spec,
+            ctx.allowed_roots,
+            ctx.own_pkg_dirs,
+            ctx.declared_packages,
+        ) {
             match res {
                 Ok(source_path) => {
                     entries_by_spec.insert(
@@ -3172,6 +3401,8 @@ fn classify_and_discover_entry(
         spec,
         ctx.display_name,
         ctx.allowed_roots,
+        ctx.own_pkg_dirs,
+        ctx.declared_packages,
         ctx.known_emitted,
         ctx.out_dir,
         ctx.tsconfig,
@@ -3187,16 +3418,24 @@ fn classify_and_discover_entry(
 /// happens to list unrelated packages (such as `prettier` or `eslint`). Only genuinely
 /// non-portable specifiers (`@/...`, `~/...`, `#...`, `virtual:...`, absolute paths, malformed
 /// scoped/bare names) and unresolved `tsconfig` `paths` aliases are rejected.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "portability validator checks specifier against boundary roots, own package dirs, declared deps, tsconfig, and emitted files"
+)]
 fn validate_bare_external_spec(
     spec: &str,
     importer_label: &str,
     allowed_roots: &[PathBuf],
+    own_pkg_dirs: &[PathBuf],
+    declared_packages: &BTreeSet<String>,
     known_emitted: &BTreeSet<String>,
     out_dir: &Path,
     tsconfig: Option<&TsConfigData>,
 ) -> Result<()> {
     if let Some(ts) = tsconfig {
-        if let Some(Err(err)) = ts.resolve_alias(spec, allowed_roots) {
+        if let Some(Err(err)) =
+            ts.resolve_alias(spec, allowed_roots, own_pkg_dirs, declared_packages)
+        {
             return Err(MiresError::Build(format!(
                 "`{importer_label}` imports `{spec}` ({err})"
             )));
@@ -3406,7 +3645,7 @@ fn sanitize_entry_stem(path: &Path) -> String {
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "local bundler invocation passes entries, assigned names, resolved dirs, tsconfig, and per-specifier CJS named imports"
+    reason = "local bundler invocation passes entries, assigned names, resolved dirs, own package dirs, tsconfig, and per-specifier CJS named imports"
 )]
 fn run_local_bundler(
     entries: &[DiscoveredLocalEntry],
@@ -3415,15 +3654,13 @@ fn run_local_bundler(
     search_dirs: &[PathBuf],
     tsconfig_dirs: &[PathBuf],
     allowed_roots: &[PathBuf],
+    own_pkg_dirs: &[PathBuf],
     declared_packages: &BTreeSet<String>,
     tsconfig_path: Option<&Path>,
     requested_bindings: &BTreeMap<String, (BTreeSet<String>, bool)>,
 ) -> Result<BundleResponse> {
     static LOCAL_BUNDLE_SEQ: AtomicU64 = AtomicU64::new(0);
     let seq = LOCAL_BUNDLE_SEQ.fetch_add(1, Ordering::Relaxed);
-    let facade_dir =
-        local_bundle_dir.join(format!(".mires-cjs-facades-{}-{seq}", std::process::id()));
-    let _facade_guard = TempDirGuard::new(facade_dir.clone());
 
     let mut grouped: BTreeMap<String, (PathBuf, Vec<String>, BTreeSet<String>, bool)> =
         BTreeMap::new();
@@ -3464,7 +3701,6 @@ fn run_local_bundler(
     let request = BundleRequest {
         entries: req_entries,
         out_dir: local_bundle_dir.to_string_lossy().into_owned(),
-        facade_dir: facade_dir.to_string_lossy().into_owned(),
         search_dirs: search_dirs
             .iter()
             .map(|p| p.to_string_lossy().into_owned())
@@ -3474,6 +3710,10 @@ fn run_local_bundler(
             .map(|p| p.to_string_lossy().into_owned())
             .collect(),
         allowed_roots: allowed_roots
+            .iter()
+            .map(|p| p.to_string_lossy().into_owned())
+            .collect(),
+        own_package_dirs: own_pkg_dirs
             .iter()
             .map(|p| p.to_string_lossy().into_owned())
             .collect(),
@@ -3742,6 +3982,8 @@ export async function lazy() { return import(\"./src/button.tsx\"); }
             &proj,
             "demo.mjs -> ./a.mjs",
             &allowed,
+            &allowed,
+            &BTreeSet::new(),
             None,
             &BTreeSet::new(),
         )
@@ -3774,6 +4016,8 @@ export async function lazy() { return import(\"./src/button.tsx\"); }
             &proj,
             "demo.mjs -> ./broken.mjs",
             &allowed,
+            &allowed,
+            &BTreeSet::new(),
             None,
             &BTreeSet::new(),
         )
@@ -3794,6 +4038,8 @@ export async function lazy() { return import(\"./src/button.tsx\"); }
             &proj,
             "demo.mjs -> ./escape.mjs",
             &allowed,
+            &allowed,
+            &BTreeSet::new(),
             None,
             &BTreeSet::new(),
         )
@@ -3813,6 +4059,8 @@ export async function lazy() { return import(\"./src/button.tsx\"); }
             &proj,
             "demo.mjs -> ./mixed.mjs",
             &allowed,
+            &allowed,
+            &BTreeSet::new(),
             None,
             &BTreeSet::new(),
         )
@@ -3862,7 +4110,7 @@ export async function lazy() { return import(\"./src/button.tsx\"); }
         assert!(ts.config_path.ends_with("tsconfig.app.json"));
         let allowed = vec![canonicalize_clean(dir.path())];
         let resolved = ts
-            .resolve_alias("@/components/button", &allowed)
+            .resolve_alias("@/components/button", &allowed, &allowed, &BTreeSet::new())
             .expect("alias should match")
             .expect("target should resolve");
         assert_eq!(resolved, canonicalize_clean(&src.join("button.tsx")));
@@ -4029,22 +4277,29 @@ export function fnAfterDefault() {}
 
         let ts = discover_tsconfig(&[dir.path().to_path_buf()]).expect("load tsconfig");
         let allowed = vec![canonicalize_clean(dir.path())];
+        let empty = BTreeSet::new();
 
         // Catch-all `*` must not reject bare npm imports like `clsx`.
-        assert!(ts.resolve_alias("clsx", &allowed).is_none());
+        assert!(ts
+            .resolve_alias("clsx", &allowed, &allowed, &empty)
+            .is_none());
         // `"react": ["./node_modules/@types/react"]` must not reject or bundle `react`.
-        assert!(ts.resolve_alias("react", &allowed).is_none());
+        assert!(ts
+            .resolve_alias("react", &allowed, &allowed, &empty)
+            .is_none());
         // Installed npm package in `node_modules` must not be rejected as a missing path alias.
-        assert!(ts.resolve_alias("my-real-pkg", &allowed).is_none());
+        assert!(ts
+            .resolve_alias("my-real-pkg", &allowed, &allowed, &empty)
+            .is_none());
         // Genuine local alias `@/local` still resolves.
         let resolved = ts
-            .resolve_alias("@/local", &allowed)
+            .resolve_alias("@/local", &allowed, &allowed, &empty)
             .expect("alias matches")
             .expect("target exists");
         assert_eq!(resolved, canonicalize_clean(&src.join("local.ts")));
         // Missing explicit alias `@/missing` still fails closed.
         assert!(ts
-            .resolve_alias("@/missing", &allowed)
+            .resolve_alias("@/missing", &allowed, &allowed, &empty)
             .expect("alias matches")
             .is_err());
     }
@@ -4217,19 +4472,37 @@ export function fnAfterDefault() {}
 
         let ts = discover_tsconfig(std::slice::from_ref(&pkg_app)).expect("load tsconfig");
         let allowed = vec![canonicalize_clean(&pkg_app)];
+        let empty = BTreeSet::new();
 
         // Installed `@acme/ui` falls back to bare external npm package instead of failing boundary check.
         assert!(
-            ts.resolve_alias("@acme/ui", &allowed).is_none(),
+            ts.resolve_alias("@acme/ui", &allowed, &allowed, &empty)
+                .is_none(),
             "installed sibling workspace package must remain bare external import"
         );
-        // Uninstalled `@acme/uninstalled` still fails closed with boundary error.
+        // Uninstalled & undeclared `@acme/uninstalled` still fails closed with boundary error.
         let err = ts
-            .resolve_alias("@acme/uninstalled", &allowed)
+            .resolve_alias("@acme/uninstalled", &allowed, &allowed, &empty)
             .expect("alias matches")
             .expect_err("uninstalled escaping alias must fail closed")
             .to_string();
         assert!(err.contains("escapes"), "{err}");
+
+        // Declared (even when NOT installed in `node_modules`) sibling alias stays external,
+        // both when outside `allowed_roots` AND when sharing one Cargo workspace root!
+        let declared = BTreeSet::from(["@acme/uninstalled".to_owned()]);
+        assert!(
+            ts.resolve_alias("@acme/uninstalled", &allowed, &allowed, &declared)
+                .is_none(),
+            "declared sibling package outside allowed_roots must stay bare external"
+        );
+        let shared_ws_allowed = vec![canonicalize_clean(&pkg_app), canonicalize_clean(dir.path())];
+        let own_pkg_dirs = vec![canonicalize_clean(&pkg_app)];
+        assert!(
+            ts.resolve_alias("@acme/uninstalled", &shared_ws_allowed, &own_pkg_dirs, &declared)
+                .is_none(),
+            "declared sibling package inside shared Cargo workspace must stay bare external (not inlined)"
+        );
     }
 
     #[test]
@@ -4342,5 +4615,110 @@ export function fnAfterDefault() {}
             discover_local_use_client_specifiers(&crate_dir, None, &crate_dir, &out_dir);
         assert!(specs_after.contains("@/helper"), "{specs_after:?}");
         assert!(specs_after.contains("../src/helper.ts"), "{specs_after:?}");
+    }
+
+    #[test]
+    fn tsconfig_supports_extends_array_and_baseurl_only_resolution() {
+        let dir = TempDirGuard::create_unique(&std::env::temp_dir(), "cargo-mires-tsconfig-ext-bu")
+            .unwrap();
+        let root = dir.path();
+        let src = root.join("src");
+        let util_dir = src.join("util");
+        let shared_dir = src.join("shared");
+        let cfg_dir = root.join("configs");
+        fs::create_dir_all(&util_dir).unwrap();
+        fs::create_dir_all(&shared_dir).unwrap();
+        fs::create_dir_all(&cfg_dir).unwrap();
+
+        let format_ts = util_dir.join("format.ts");
+        let math_ts = shared_dir.join("math.ts");
+        fs::write(&format_ts, "export const fmt = (s: string) => s;\n").unwrap();
+        fs::write(
+            &math_ts,
+            "export const add = (a: number, b: number) => a + b;\n",
+        )
+        .unwrap();
+
+        fs::write(
+            cfg_dir.join("base1.json"),
+            r#"{"compilerOptions":{"baseUrl":"../src","paths":{"@shared/*":["./shared/*"]}}}"#,
+        )
+        .unwrap();
+        fs::write(
+            cfg_dir.join("base2.json"),
+            r#"{"compilerOptions":{"strict":true}}"#,
+        )
+        .unwrap();
+        fs::write(
+            root.join("tsconfig.json"),
+            r#"{"extends":["./configs/base1.json","./configs/base2.json"]}"#,
+        )
+        .unwrap();
+
+        let ts = discover_tsconfig(&[root.to_path_buf()]).expect("load array-extends tsconfig");
+        let allowed = vec![canonicalize_clean(root)];
+        let empty = BTreeSet::new();
+
+        // `paths` from `base1.json` survives even when `base2.json` has no `paths`/`baseUrl`.
+        let shared_resolved = ts
+            .resolve_alias("@shared/math", &allowed, &allowed, &empty)
+            .expect("alias matches")
+            .expect("target exists");
+        assert_eq!(shared_resolved, canonicalize_clean(&math_ts));
+
+        // `baseUrl`-only import (`util/format`, even though `util` is a Node builtin module name)
+        // resolves cleanly to `src/util/format.ts`, while bare `util` / `clsx` stay external.
+        let base_url_resolved = ts
+            .resolve_alias("util/format", &allowed, &allowed, &empty)
+            .expect("baseUrl target exists")
+            .expect("within roots");
+        assert_eq!(base_url_resolved, canonicalize_clean(&format_ts));
+        assert!(ts
+            .resolve_alias("util", &allowed, &allowed, &empty)
+            .is_none());
+        assert!(ts
+            .resolve_alias("clsx", &allowed, &allowed, &empty)
+            .is_none());
+    }
+
+    #[test]
+    fn discover_local_use_client_specifiers_scans_past_4096_js_files() {
+        let dir = TempDirGuard::create_unique(&std::env::temp_dir(), "cargo-mires-large-repo-uc")
+            .unwrap();
+        let root = dir.path();
+        let src = root.join("src");
+        let out_dir = root.join("dist");
+        fs::create_dir_all(&src).unwrap();
+        fs::create_dir_all(&out_dir).unwrap();
+        fs::write(
+            root.join("tsconfig.json"),
+            r#"{"compilerOptions":{"paths":{"@/*":["./src/*"]}}}"#,
+        )
+        .unwrap();
+
+        // Create 4,200 plain `.js` files lexicographically before `zzz_client.tsx` to prove
+        // large repos are never silently truncated at 4,096 files.
+        for batch in 0..42 {
+            let batch_dir = src.join(format!("b_{batch:02}"));
+            fs::create_dir_all(&batch_dir).unwrap();
+            for idx in 0..100 {
+                fs::write(
+                    batch_dir.join(format!("f_{idx:03}.js")),
+                    "export const x = 1;\n",
+                )
+                .unwrap();
+            }
+        }
+        fs::write(
+            src.join("zzz_client.tsx"),
+            "\"use client\";\nexport const Panel = () => null;\n",
+        )
+        .unwrap();
+
+        let (specs, _) = discover_local_use_client_specifiers(root, None, root, &out_dir);
+        assert!(
+            specs.contains("./zzz_client.tsx") && specs.contains("@/zzz_client"),
+            "must discover zzz_client.tsx past 4,096 files: {specs:?}"
+        );
     }
 }

@@ -375,6 +375,7 @@ pub(crate) struct Stage1RunInput<'a> {
     pub(crate) dcx: &'a Sink,
     pub(crate) reachable: &'a [JsName],
     pub(crate) opts: &'a Opts,
+    pub(crate) devirt_policy: crate::link::DevirtWorldPolicy,
     pub(crate) bigint_prefix: Option<&'a str>,
     pub(crate) cgu_map: &'a CguPartitionMap,
     pub(crate) cache: Option<&'a PartitionCache>,
@@ -518,6 +519,7 @@ pub(super) fn solve_stage1_summary_only_with_str_prov_mode_and_cgu(
         b1_plan: ThinLtoB1Plan::PartitionOnly,
         has_missing_table_item,
         opts,
+        devirt_policy: crate::link::DevirtWorldPolicy::WholeProgram,
         bigint_prefix,
     })
 }
@@ -856,9 +858,10 @@ fn select_stage1_b1_plan(
     globals: &GlobalDecisions,
     part_heap_facts: Option<&[PartitionHeapFacts]>,
     cached_part_strprov_keys: Option<Vec<ContentKey>>,
-    opts: &Opts,
+    input: &Stage1RunInput<'_>,
     b1_eligible: bool,
 ) -> ThinLtoB1Plan {
+    let opts = input.opts;
     let passes = PassConfig::from_opts(opts);
     let may_run_native_types = passes.native_representations()
         && part_heap_facts.is_some_and(|facts| facts.iter().any(|f| f.has_native_type_candidate));
@@ -895,7 +898,7 @@ fn select_stage1_b1_plan(
             compute_all_part_strprov_keys(entries, &layout.part_ids, &layout.part_items, opts)
         });
         ThinLtoB1Plan::WholeProgram {
-            key: compute_program_b1_key(&layout.part_ids, &part_keys, opts),
+            key: compute_program_b1_key(&layout.part_ids, &part_keys, opts, input.devirt_policy),
             passes: b1_passes,
         }
     } else {
@@ -1042,7 +1045,7 @@ pub(super) fn solve_stage1_full_with_mode(
         &globals,
         heap_out.part_heap_facts.as_deref(),
         cached_part_strprov_keys,
-        input.opts,
+        &input,
         b1_eligible,
     );
 
@@ -1070,6 +1073,7 @@ pub(super) fn solve_stage1_full_with_mode(
         b1_plan,
         has_missing_table_item: layout.has_missing_table_item,
         opts: input.opts,
+        devirt_policy: input.devirt_policy,
         bigint_prefix: input.bigint_prefix,
     })
 }
@@ -1098,6 +1102,7 @@ struct Stage1FinalizeInput<'a> {
     b1_plan: ThinLtoB1Plan,
     has_missing_table_item: bool,
     opts: &'a Opts,
+    devirt_policy: crate::link::DevirtWorldPolicy,
     bigint_prefix: Option<&'a str>,
 }
 
@@ -1126,6 +1131,7 @@ fn finalize_stage1_plan(input: Stage1FinalizeInput<'_>) -> ThinLtoPlan {
         b1_plan,
         has_missing_table_item,
         opts,
+        devirt_policy,
         bigint_prefix,
     } = input;
 
@@ -1137,7 +1143,7 @@ fn finalize_stage1_plan(input: Stage1FinalizeInput<'_>) -> ThinLtoPlan {
     };
 
     let (spill_prefix, sentinel_err) = AbiPlan::allocate_global_spill_and_sentinel(table);
-    let opts_digest = thin_lto_opts_hash(opts);
+    let opts_digest = thin_lto_opts_hash_for_policy(opts, devirt_policy);
     let (cha_digest, cha_repr_digest, cha_heap_digest, cha_erased_cast_digest) =
         compute_all_cha_digests(ChaDigestInput {
             table,
@@ -1346,22 +1352,46 @@ fn finalize_stage1_plan(input: Stage1FinalizeInput<'_>) -> ThinLtoPlan {
 
 /// Deterministic digest of all link/optimizer options and codegen env knobs that affect Stage 2
 /// ThinLTO lowering.
+#[cfg(test)]
 pub(crate) fn thin_lto_opts_hash(opts: &Opts) -> Hash128 {
-    thin_lto_opts_hash_with_env(opts, &crate::env::LinkEnv::capture())
+    thin_lto_opts_hash_for_policy(opts, crate::link::DevirtWorldPolicy::WholeProgram)
+}
+
+/// Deterministic digest parameterized by [`crate::link::DevirtWorldPolicy`].
+pub(crate) fn thin_lto_opts_hash_for_policy(
+    opts: &Opts,
+    devirt_policy: crate::link::DevirtWorldPolicy,
+) -> Hash128 {
+    thin_lto_opts_hash_with_env_and_policy(opts, &crate::env::LinkEnv::capture(), devirt_policy)
 }
 
 /// Deterministic [`thin_lto_opts_hash`] parameterized by an explicit [`crate::env::LinkEnv`]
 /// snapshot.
+#[cfg(test)]
 pub(crate) fn thin_lto_opts_hash_with_env(opts: &Opts, env: &crate::env::LinkEnv) -> Hash128 {
+    thin_lto_opts_hash_with_env_and_policy(opts, env, crate::link::DevirtWorldPolicy::WholeProgram)
+}
+
+/// Deterministic [`thin_lto_opts_hash`] parameterized by explicit [`crate::env::LinkEnv`] and
+/// [`crate::link::DevirtWorldPolicy`].
+pub(crate) fn thin_lto_opts_hash_with_env_and_policy(
+    opts: &Opts,
+    env: &crate::env::LinkEnv,
+    devirt_policy: crate::link::DevirtWorldPolicy,
+) -> Hash128 {
     let mut hasher = Hasher128::new();
-    hasher.write(b"mires.thin_lto.opts.v6\0");
+    hasher.write(b"mires.thin_lto.opts.v7\0");
     hasher.write(&partition::opts_hash_with_env(opts, env).to_bytes());
     let ecma_tag = match opts.ecma_target() {
         EcmaTarget::Es2018 => 0u8,
         EcmaTarget::Es2020 => 1u8,
         EcmaTarget::Latest => 2u8,
     };
-    hasher.write(&[ecma_tag, u8::from(opts.chunks().is_empty())]);
+    hasher.write(&[
+        ecma_tag,
+        u8::from(opts.chunks().is_empty()),
+        devirt_policy.cache_tag(),
+    ]);
     let opt_tuple = (opts.flat_abi(), opts.thin_lto());
     let opt_bytes = postcard::to_allocvec(&opt_tuple)
         .expect("postcard serialization of ThinLTO opts is infallible");

@@ -203,7 +203,7 @@ fn into_js_fn_and_builder_setters_accept_closures_and_handles() {
 
 #[test]
 fn js_array_construction_mutation_fn_typed_promise_and_no_getter_compile() {
-    fn check(existing: JsArray<JsValue>, nums_slice: &[f64]) {
+    fn check(existing: JsArray<JsValue>, raw_val: JsValue, nums_slice: &[f64]) {
         // JsArray iterator / From construction ergonomics (including default `JsArray` = `JsArray<JsValue>`).
         let _collected: JsArray = ["users"].into_iter().collect();
         let _from_iter: JsArray<JsValue> = JsArray::from_iter(["users", "42"]);
@@ -214,11 +214,11 @@ fn js_array_construction_mutation_fn_typed_promise_and_no_getter_compile() {
             [String::from("a"), String::from("b")].into_iter().collect();
         let _from_args: JsArray<JsValue> = JsArray::from_args([String::from("users")]);
 
-        // Builder accepts arrays, vecs, iterators, and existing JsArray directly for `query_key`;
-        // `mutation_fn` accepts closures returning `TypedPromise<T>` (including `from_rust_future`);
-        // `#[js(no_getter)]` field exposes BOTH builder setter AND `this`-preserving method!
+        // Builder keeps concrete `JsArray<T>` expected-type inference (`.into()`, `.read()`,
+        // `Default::default()`), `mutation_fn` accepts closures returning `TypedPromise<T>`,
+        // and `#[js(no_getter)]` exposes BOTH builder setter AND `this`-preserving method!
         let opts = QueryAndMutationOpts::builder()
-            .query_key(["users"])
+            .query_key(["users"].into())
             .mutation_fn(|_vars: JsObject| {
                 TypedPromise::<String>::from_rust_future(async move { Ok(String::from("saved")) })
             })
@@ -232,6 +232,12 @@ fn js_array_construction_mutation_fn_typed_promise_and_no_getter_compile() {
             .build();
 
         let _opts3 = QueryAndMutationOpts::builder().query_key(existing).build();
+        let _opts4 = QueryAndMutationOpts::builder()
+            .query_key(raw_val.read())
+            .build();
+        let _opts5 = QueryAndMutationOpts::builder()
+            .query_key(Default::default())
+            .build();
     }
 
     let _keep = check;

@@ -1459,19 +1459,6 @@ fn emit_builder_field_methods(field: &InterfaceField, rt: &TokenStream) -> Token
                 self
             }
         }
-    } else if matches!(field.lowering, FieldValueLowering::JsArray) {
-        quote! {
-            #(#field_cfgs)*
-            #[must_use]
-            #field_vis fn #field_ident(
-                self,
-                value: impl ::core::convert::Into<#field_ty>,
-            ) -> Self {
-                let value: #field_ty = ::core::convert::Into::into(value);
-                let _ = self.obj.set(#js_key, #rt::JsObject::__erase_array(value));
-                self
-            }
-        }
     } else {
         let value_expr = field.erase_expr(quote! { value }, rt);
         quote! {
@@ -3411,5 +3398,33 @@ mod tests {
         )
         .unwrap_err();
         assert!(dup_err.contains("duplicate `no_getter`"), "{dup_err}");
+    }
+
+    #[test]
+    fn js_array_required_builder_setter_takes_concrete_js_array_for_inference() {
+        let expanded = expand_str(
+            r#"rename_all = "camelCase""#,
+            r#"
+                pub struct QueryOpts {
+                    pub items: JsArray<JsValue>,
+                    pub opt_items: Option<JsArray<JsString>>,
+                }
+            "#,
+        )
+        .unwrap();
+
+        syn::parse_file(&expanded).expect("JsArray interface parses as valid Rust");
+        assert!(
+            expanded.contains("pub fn items (self , value : JsArray < JsValue >) -> Self"),
+            "required JsArray builder setter must take concrete JsArray<T> for `.read()` / `Default::default()` inference:\n{expanded}"
+        );
+        assert!(
+            !expanded.contains("impl :: core :: convert :: Into < JsArray"),
+            "required JsArray builder setter must not be generic over Into:\n{expanded}"
+        );
+        assert!(
+            expanded.contains(":: mires :: __export :: JsObject :: __erase_array (value)"),
+            "{expanded}"
+        );
     }
 }

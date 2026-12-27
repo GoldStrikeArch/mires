@@ -67,6 +67,7 @@ pub(super) struct LoweringResult {
 /// What every lowering of one lane pass shares: the options and the program-wide indexes/analyses.
 pub(super) struct Ctx<'a> {
     pub(super) opts: &'a Opts,
+    pub(super) devirt_policy: crate::link::DevirtWorldPolicy,
     pub(super) items: &'a ItemIndex,
     pub(super) drop_glue: &'a DropGlueIndex,
     pub(super) vec_oob_asserts: &'a VecOobAssertIndex,

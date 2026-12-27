@@ -17,8 +17,7 @@ use crate::opts::Opts;
 use super::baseline_adapter::run_partitioned_baseline_with_cgu;
 #[cfg(test)]
 pub(super) use super::monolithic::run_with_opts;
-#[cfg(not(test))]
-use super::monolithic::run_with_opts;
+use super::monolithic::run_with_opts_and_policy;
 use super::report::LaneOutput;
 #[cfg(test)]
 use super::report::LaneRun;
@@ -78,6 +77,7 @@ pub(crate) fn run(
             table,
             reachable,
             opts,
+            crate::link::DevirtWorldPolicy::WholeProgram,
             cache_dir.as_deref(),
             &default_cgu,
             None,
@@ -97,9 +97,23 @@ pub(crate) fn run(
         .lane_run;
     }
     if opts.is_optimized() {
-        run_monolithic_opt(dcx, table, reachable, opts).lane_run
+        run_monolithic_opt(
+            dcx,
+            table,
+            reachable,
+            opts,
+            crate::link::DevirtWorldPolicy::WholeProgram,
+        )
+        .lane_run
     } else {
-        run_monolithic_dev(dcx, table, reachable, opts).lane_run
+        run_monolithic_dev(
+            dcx,
+            table,
+            reachable,
+            opts,
+            crate::link::DevirtWorldPolicy::WholeProgram,
+        )
+        .lane_run
     }
 }
 
@@ -108,10 +122,18 @@ pub(crate) fn run_monolithic_dev(
     table: &mut BTreeMap<JsName, LinkItem>,
     reachable: &[JsName],
     opts: &Opts,
+    devirt_policy: crate::link::DevirtWorldPolicy,
 ) -> LaneOutput {
     let fault = abi_fault();
     LaneOutput {
-        lane_run: run_with_opts(dcx, table, reachable, opts, fault.as_deref()),
+        lane_run: run_with_opts_and_policy(
+            dcx,
+            table,
+            reachable,
+            opts,
+            devirt_policy,
+            fault.as_deref(),
+        ),
         box_sym_prescan: crate::link::BoxSymPrescan::NotScanned,
     }
 }
@@ -121,10 +143,18 @@ pub(crate) fn run_monolithic_opt(
     table: &mut BTreeMap<JsName, LinkItem>,
     reachable: &[JsName],
     opts: &Opts,
+    devirt_policy: crate::link::DevirtWorldPolicy,
 ) -> LaneOutput {
     let fault = abi_fault();
     LaneOutput {
-        lane_run: run_with_opts(dcx, table, reachable, opts, fault.as_deref()),
+        lane_run: run_with_opts_and_policy(
+            dcx,
+            table,
+            reachable,
+            opts,
+            devirt_policy,
+            fault.as_deref(),
+        ),
         box_sym_prescan: crate::link::BoxSymPrescan::NotScanned,
     }
 }
@@ -146,17 +176,30 @@ pub(crate) fn run_partitioned_baseline_lane(
     }
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "ThinLTO lane entry carries link world, devirt policy, disk cache dir, CGU map, and daemon caches"
+)]
 pub(crate) fn run_thin_lto_lane(
     dcx: &Sink,
     table: &mut BTreeMap<JsName, LinkItem>,
     reachable: &[JsName],
     opts: &Opts,
+    devirt_policy: crate::link::DevirtWorldPolicy,
     cache_dir: Option<&std::path::Path>,
     cgu_map: &crate::link::partition::CguPartitionMap,
     caches: Option<&crate::daemon::LinkCaches>,
 ) -> LaneOutput {
-    let (lane_run, needs_box_sym_non_enum) =
-        run_thin_lto_lane_with_cgu(dcx, table, reachable, opts, cache_dir, cgu_map, caches);
+    let (lane_run, needs_box_sym_non_enum) = run_thin_lto_lane_with_cgu(
+        dcx,
+        table,
+        reachable,
+        opts,
+        devirt_policy,
+        cache_dir,
+        cgu_map,
+        caches,
+    );
     let box_sym_prescan = if needs_box_sym_non_enum {
         crate::link::BoxSymPrescan::NeedsNonEnumerable
     } else {

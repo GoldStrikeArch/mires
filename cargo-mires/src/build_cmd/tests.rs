@@ -3584,12 +3584,40 @@ fn npm_build_wraps_cjs_named_exports_and_promotes_colliding_plain_helpers() {
 const fs = require("fs");
 const path = require("path");
 exports.build = async function build(opts) {
+  const resolvers = [];
+  const loaders = [];
+  for (const plugin of opts.plugins || []) {
+    plugin.setup({
+      onResolve(filterOpts, cb) { resolvers.push({ filterOpts, cb }); },
+      onLoad(filterOpts, cb) { loaders.push({ filterOpts, cb }); },
+    });
+  }
   fs.mkdirSync(opts.outdir, { recursive: true });
   const inputs = {};
   const outputs = {};
   for (const [name, entryPath] of Object.entries(opts.entryPoints)) {
-    const raw = fs.readFileSync(entryPath, "utf8");
-    const relIn = path.relative(opts.absWorkingDir, entryPath).replace(/\\/g, "/");
+    let resolved = { path: entryPath, namespace: "file" };
+    for (const r of resolvers) {
+      if (r.filterOpts.filter.test(entryPath)) {
+        const res = r.cb({ path: entryPath, kind: "entry-point" });
+        if (res) { resolved = res; break; }
+      }
+    }
+    let raw = null;
+    if (resolved.namespace && resolved.namespace !== "file") {
+      for (const l of loaders) {
+        if (l.filterOpts.namespace === resolved.namespace && l.filterOpts.filter.test(resolved.path)) {
+          const res = l.cb({ path: resolved.path, namespace: resolved.namespace });
+          if (res) { raw = res.contents; break; }
+        }
+      }
+    } else {
+      raw = fs.readFileSync(resolved.path, "utf8");
+    }
+    const relIn =
+      resolved.namespace && resolved.namespace !== "file"
+        ? `${resolved.namespace}:${resolved.path}`
+        : path.relative(opts.absWorkingDir, resolved.path).replace(/\\/g, "/");
     inputs[relIn] = { imports: [] };
     const outFile = path.join(opts.outdir, name + ".mjs");
     const relOut = path.relative(opts.absWorkingDir, outFile).replace(/\\/g, "/");
@@ -4122,8 +4150,9 @@ fn local_bundle_cjs_deterministic_facade_esm_cts_and_tsconfig_real_packages() {
     )
     .unwrap();
 
-    // Mock rolldown captures exact effective input paths and validates:
-    // 1. `.cjs` facade lives deterministically inside `outDir/.mires-cjs-facades/` (NOT os.tmpdir())
+    // Mock rolldown invokes the in-memory plugin (`resolveId` + `load`) just like real Rolldown
+    // and validates:
+    // 1. `.cjs` facade is purely in-memory (`mires-cjs-facade:...`, ZERO on-disk temp dir, ZERO PID)
     // 2. ESM-authored `.cts` is NOT wrapped in a CJS facade (passed directly as inputPath!)
     // 3. `react` external import passes despite `tsconfig` `paths` containing `*` and `react -> @types/react`!
     fs::write(
@@ -4137,27 +4166,35 @@ fn local_bundle_cjs_deterministic_facade_esm_cts_and_tsconfig_real_packages() {
 const fs = require("fs");
 const path = require("path");
 exports.rolldown = async function rolldown(opts) {
+  const plugin = (opts.plugins || [])[0];
   return {
     async write(outOpts) {
       fs.mkdirSync(outOpts.dir, { recursive: true });
       const captured = {};
       const output = [];
       for (const [name, inputPath] of Object.entries(opts.input)) {
+        const resolvedId = (plugin && plugin.resolveId && plugin.resolveId(inputPath, undefined)) || inputPath;
+        const loaded = (plugin && plugin.load && plugin.load(resolvedId)) || fs.readFileSync(resolvedId, "utf8");
         captured[name] = {
           inputPath,
-          source: fs.readFileSync(inputPath, "utf8"),
+          resolvedId,
+          source: loaded,
         };
         const fileName = `${name}.mjs`;
-        fs.writeFileSync(path.join(outOpts.dir, fileName), "export const ok = 1;\n", "utf8");
+        fs.writeFileSync(
+          path.join(outOpts.dir, fileName),
+          `// ${inputPath}\nexport const ok = 1;\n`,
+          "utf8"
+        );
         output.push({
           type: "chunk",
           isEntry: true,
           name,
-          facadeModuleId: inputPath,
+          facadeModuleId: resolvedId,
           fileName,
           imports: name === "esm_helper" ? ["react"] : [],
           dynamicImports: [],
-          modules: { [inputPath]: {} },
+          modules: { [resolvedId]: {} },
         });
       }
       fs.writeFileSync(
@@ -4179,85 +4216,99 @@ exports.rolldown = async function rolldown(opts) {
         .join("build_cmd")
         .join("local_bundle.cjs");
 
-    let run_once_bundle = |run_dir: &std::path::Path| -> (serde_json::Value, serde_json::Value) {
-        let out_dir = run_dir.join("_mires_local");
-        fs::create_dir_all(run_dir).unwrap();
-        let cfg_path = run_dir.join("cfg.json");
-        fs::write(
-            &cfg_path,
-            serde_json::to_string_pretty(&serde_json::json!({
-                "outDir": out_dir,
-                "searchDirs": [root],
-                "allowedRoots": [root],
-                "tsconfigDirs": [root],
-                "entries": [
-                    {
-                        "name": "legacy",
-                        "inputPath": src_dir.join("legacy.cjs"),
-                        "specifiers": ["./legacy.cjs"],
-                        "namedExports": ["greet"],
-                        "namespaceImport": false
-                    },
-                    {
-                        "name": "esm_helper",
-                        "inputPath": src_dir.join("esm_helper.cts"),
-                        "specifiers": ["./esm_helper.cts"],
-                        "namedExports": ["makeHook"],
-                        "namespaceImport": false
-                    }
-                ]
-            }))
-            .unwrap(),
-        )
-        .unwrap();
-        let out = std::process::Command::new("node")
-            .arg(&bundle_script)
-            .arg(&cfg_path)
-            .output()
-            .expect("run local_bundle.cjs");
-        assert!(
-            out.status.success(),
-            "local_bundle.cjs failed: {}",
-            String::from_utf8_lossy(&out.stderr)
+    let run_once_bundle =
+        |run_dir: &std::path::Path| -> (serde_json::Value, serde_json::Value, Vec<u8>) {
+            let out_dir = run_dir.join("_mires_local");
+            fs::create_dir_all(run_dir).unwrap();
+            let cfg_path = run_dir.join("cfg.json");
+            fs::write(
+                &cfg_path,
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "outDir": out_dir,
+                    "searchDirs": [root],
+                    "allowedRoots": [root],
+                    "ownPackageDirs": [root],
+                    "tsconfigDirs": [root],
+                    "entries": [
+                        {
+                            "name": "legacy",
+                            "inputPath": src_dir.join("legacy.cjs"),
+                            "specifiers": ["./legacy.cjs"],
+                            "namedExports": ["greet"],
+                            "namespaceImport": false
+                        },
+                        {
+                            "name": "esm_helper",
+                            "inputPath": src_dir.join("esm_helper.cts"),
+                            "specifiers": ["./esm_helper.cts"],
+                            "namedExports": ["makeHook"],
+                            "namespaceImport": false
+                        }
+                    ]
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+            let out = std::process::Command::new("node")
+                .arg(&bundle_script)
+                .arg(&cfg_path)
+                .output()
+                .expect("run local_bundle.cjs");
+            assert!(
+                out.status.success(),
+                "local_bundle.cjs failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            let facade_dirs: Vec<_> = fs::read_dir(&out_dir)
+                .unwrap()
+                .flatten()
+                .filter(|e| {
+                    e.file_name()
+                        .to_str()
+                        .is_some_and(|n| n.starts_with(".mires-cjs-facades"))
+                })
+                .collect();
+            assert!(
+            facade_dirs.is_empty(),
+            "in-memory virtual facade must never create on-disk .mires-cjs-facades dir: {facade_dirs:?}"
         );
-        assert!(
-            !out_dir.join(".mires-cjs-facades").exists(),
-            "facade staging dir must be cleaned up after bundling"
-        );
-        let stdout_json: serde_json::Value =
-            serde_json::from_slice(&out.stdout).expect("parse bundle stdout JSON");
-        let captured: serde_json::Value =
-            serde_json::from_str(&fs::read_to_string(run_dir.join("captured.json")).unwrap())
-                .expect("parse captured JSON");
-        (stdout_json, captured)
-    };
+            let stdout_json: serde_json::Value =
+                serde_json::from_slice(&out.stdout).expect("parse bundle stdout JSON");
+            let captured: serde_json::Value =
+                serde_json::from_str(&fs::read_to_string(run_dir.join("captured.json")).unwrap())
+                    .expect("parse captured JSON");
+            let legacy_bytes = fs::read(out_dir.join("legacy.mjs")).unwrap();
+            (stdout_json, captured, legacy_bytes)
+        };
 
-    let (out_a, cap_a) = run_once_bundle(&root.join("run_a"));
-    let (out_b, cap_b) = run_once_bundle(&root.join("run_b"));
+    let (out_a, cap_a, bytes_a) = run_once_bundle(&root.join("run_a"));
+    let (out_b, cap_b, bytes_b) = run_once_bundle(&root.join("run_b"));
 
-    // 1. `.cjs` facade filename + source are deterministic (no random mkdtemp, no tmpdir leak).
+    // 1. `.cjs` virtual facade ID, source, and emitted bytes are 100% deterministic with zero PIDs.
     let facade_a = cap_a["legacy"]["inputPath"].as_str().unwrap();
     let facade_b = cap_b["legacy"]["inputPath"].as_str().unwrap();
     assert!(
-        facade_a.contains(".mires-cjs-facades") && facade_a.ends_with(".facade.mjs"),
-        "expected deterministic facade in .mires-cjs-facades: {facade_a}"
+        facade_a.starts_with("mires-cjs-facade:") && facade_a.ends_with(".facade.mjs"),
+        "expected virtual in-memory facade ID: {facade_a}"
     );
     assert_eq!(
-        std::path::Path::new(facade_a).file_name(),
-        std::path::Path::new(facade_b).file_name(),
-        "facade filenames must be deterministic across repeated runs: {facade_a} vs {facade_b}"
+        facade_a, facade_b,
+        "virtual facade ID must be deterministic across repeated runs: {facade_a} vs {facade_b}"
     );
     assert_eq!(
         cap_a["legacy"]["source"].as_str(),
         cap_b["legacy"]["source"].as_str(),
         "facade source must be byte-for-byte deterministic"
     );
+    assert_eq!(
+        bytes_a, bytes_b,
+        "two separate CJS builds must produce byte-for-byte identical output"
+    );
+    let bytes_a_str = String::from_utf8_lossy(&bytes_a);
     assert!(
-        !cap_a["legacy"]["source"]
-            .as_str()
-            .unwrap()
-            .contains("mires-cjs-facade-"),
-        "facade must not reference random mkdtemp path"
+        !bytes_a_str.contains(".mires-cjs-facades")
+            && !bytes_a_str.contains(&std::process::id().to_string()),
+        "emitted CJS output must never contain temp dir or process ID:\n{bytes_a_str}"
     );
 
     // 2. ESM-authored `.cts` is NOT wrapped in a CJS facade.
@@ -4426,12 +4477,14 @@ const fs = require("fs");
 const path = require("path");
 exports.rolldown = async function rolldown(opts) {
   await new Promise((r) => setTimeout(r, 35));
+  const plugin = (opts.plugins || [])[0];
   return {
     async write(outOpts) {
       fs.mkdirSync(outOpts.dir, { recursive: true });
       const output = [];
       for (const [name, inputPath] of Object.entries(opts.input)) {
-        const src = fs.readFileSync(inputPath, "utf8");
+        const resolvedId = (plugin && plugin.resolveId && plugin.resolveId(inputPath, undefined)) || inputPath;
+        const src = (plugin && plugin.load && plugin.load(resolvedId)) || fs.readFileSync(resolvedId, "utf8");
         if (!src.includes("export const { greet }")) {
           throw new Error("missing facade export in " + inputPath);
         }
@@ -4441,11 +4494,11 @@ exports.rolldown = async function rolldown(opts) {
           type: "chunk",
           isEntry: true,
           name,
-          facadeModuleId: inputPath,
+          facadeModuleId: resolvedId,
           fileName,
           imports: [],
           dynamicImports: [],
-          modules: { [inputPath]: {} },
+          modules: { [resolvedId]: {} },
         });
       }
       return { output };
@@ -4519,5 +4572,488 @@ exports.rolldown = async function rolldown(opts) {
     assert!(
         leftover_facades.is_empty(),
         "all per-build facade staging dirs must be cleaned up: {leftover_facades:?}"
+    );
+}
+
+#[test]
+fn npm_build_allows_user_declared_dep_sharing_local_alias_name_and_keeps_declared_sibling_external()
+{
+    let dir = crate::util::TempDirGuard::create_unique(
+        &env::temp_dir(),
+        "cargo-mires-user-declared-alias-and-sibling",
+    )
+    .expect("temp dir");
+    let root = dir.path();
+    let app_dir = root.join("app");
+    let acme_src = app_dir.join("src").join("acme");
+    let sibling_ui_src = root.join("ui").join("src");
+    let deps = root.join("deps");
+    let mock_rolldown = app_dir.join("node_modules").join("rolldown");
+    fs::create_dir_all(&acme_src).unwrap();
+    fs::create_dir_all(&sibling_ui_src).unwrap();
+    fs::create_dir_all(&deps).unwrap();
+    fs::create_dir_all(&mock_rolldown).unwrap();
+
+    fs::write(
+        acme_src.join("button.tsx"),
+        "export function LocalBtn() { return 'ok'; }\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("ui").join("package.json"),
+        r#"{"name":"@acme/ui","version":"1.0.0"}"#,
+    )
+    .unwrap();
+    fs::write(
+        sibling_ui_src.join("index.ts"),
+        "export function SiblingBtn() { return 'sibling'; }\n",
+    )
+    .unwrap();
+    fs::write(
+        mock_rolldown.join("package.json"),
+        r#"{"name":"rolldown","main":"index.js"}"#,
+    )
+    .unwrap();
+    fs::write(
+        mock_rolldown.join("index.js"),
+        r#"
+const fs = require("fs");
+const path = require("path");
+exports.rolldown = async function rolldown(opts) {
+  return {
+    async write(outOpts) {
+      fs.mkdirSync(outOpts.dir, { recursive: true });
+      const output = [];
+      for (const [name, inputPath] of Object.entries(opts.input)) {
+        const fileName = `${name}.mjs`;
+        fs.writeFileSync(
+          path.join(outOpts.dir, fileName),
+          "export function LocalBtn() { return 'ok'; }\n",
+          "utf8"
+        );
+        output.push({
+          type: "chunk",
+          isEntry: true,
+          name,
+          facadeModuleId: inputPath,
+          fileName,
+          imports: [],
+          dynamicImports: [],
+          modules: { [inputPath]: {} },
+        });
+      }
+      return { output };
+    },
+    async close() {},
+  };
+};
+"#,
+    )
+    .unwrap();
+
+    let toolchain = sample_toolchain("dylib-hash", "mires-link-hash");
+
+    // Case 1: `paths: { "@acme/ui/*": ["./src/acme/*"] }` + user-declared `@acme/ui` in
+    // `[package.metadata.mires.npm.dependencies]` MUST pass `--npm` verification!
+    fs::write(
+        app_dir.join("tsconfig.json"),
+        r#"{"compilerOptions":{"paths":{"@acme/ui/*":["./src/acme/*"]}}}"#,
+    )
+    .unwrap();
+    let local_alias_js =
+        "import { LocalBtn } from \"@acme/ui/button\";\nexport function run() { return LocalBtn(); }\n";
+    let raw_local = deps.join("local_alias.mjs");
+    fs::write(&raw_local, local_alias_js).unwrap();
+    let mut local_art = test_artifact(
+        ArtifactKind::Program,
+        local_alias_js.len() as u64,
+        mires_config::sha256_bytes(local_alias_js.as_bytes()),
+    );
+    local_art.imports.insert("@acme/ui/button".to_owned(), None);
+    let local_manifest = test_manifest(
+        BTreeMap::from([(
+            "local_alias".to_owned(),
+            test_entry(EntryKind::Entry, "local_alias.mjs"),
+        )]),
+        BTreeMap::from([("local_alias.mjs".to_owned(), local_art)]),
+    );
+    fs::write(
+        deps.join("local_alias.mjs.artifacts.json"),
+        serde_json::to_vec(&local_manifest).unwrap(),
+    )
+    .unwrap();
+
+    let out_local = root.join("dist-local-alias");
+    let mut ctx_local = sample_context(out_local.clone());
+    ctx_local.workspace_root = app_dir.clone();
+    ctx_local.package.name = "app".to_owned();
+    ctx_local.package.manifest_dir = app_dir.clone();
+    ctx_local.package.manifest_path = app_dir.join("Cargo.toml");
+    ctx_local.config.npm = Some(crate::metadata::ResolvedNpmConfig {
+        dependencies: BTreeMap::from([("@acme/ui".to_owned(), "^1.0.0".to_owned())]),
+        infer_peer_dependencies: true,
+        ..Default::default()
+    });
+    let pub_local = publish_artifacts(&ctx_local, &toolchain, &raw_local, Some(&raw_local))
+        .expect("user-declared @acme/ui dependency sharing a local alias name must pass --npm");
+    let local_pkg: serde_json::Value = serde_json::from_str(
+        &fs::read_to_string(pub_local.package_json.expect("package.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(local_pkg["dependencies"]["@acme/ui"], "^1.0.0");
+    assert!(
+        fs::read_to_string(out_local.join("local_alias.mjs"))
+            .unwrap()
+            .contains("./_mires_local/button.mjs"),
+        "local alias ./src/acme/button.tsx must be bundled"
+    );
+
+    // Case 2: Sibling workspace alias `"@acme/ui": ["../ui/src/index.ts"]` when `@acme/ui` is
+    // declared in `Cargo.toml` (NOT installed in `node_modules`) stays external and PASSES
+    // both when `app` is its own workspace AND when one Cargo workspace covers `app` + `ui`!
+    fs::write(
+        app_dir.join("tsconfig.json"),
+        r#"{"compilerOptions":{"paths":{"@acme/ui":["../ui/src/index.ts"]}}}"#,
+    )
+    .unwrap();
+    let sibling_js =
+        "import { SiblingBtn } from \"@acme/ui\";\nexport function run() { return SiblingBtn(); }\n";
+    let raw_sibling = deps.join("sibling_alias.mjs");
+    fs::write(&raw_sibling, sibling_js).unwrap();
+    let mut sibling_art = test_artifact(
+        ArtifactKind::Program,
+        sibling_js.len() as u64,
+        mires_config::sha256_bytes(sibling_js.as_bytes()),
+    );
+    sibling_art.imports.insert("@acme/ui".to_owned(), None);
+    let sibling_manifest = test_manifest(
+        BTreeMap::from([(
+            "sibling_alias".to_owned(),
+            test_entry(EntryKind::Entry, "sibling_alias.mjs"),
+        )]),
+        BTreeMap::from([("sibling_alias.mjs".to_owned(), sibling_art)]),
+    );
+    fs::write(
+        deps.join("sibling_alias.mjs.artifacts.json"),
+        serde_json::to_vec(&sibling_manifest).unwrap(),
+    )
+    .unwrap();
+
+    for (label, ws_root) in [
+        ("separate-ws", app_dir.clone()),
+        ("shared-ws", root.to_path_buf()),
+    ] {
+        let out_sib = root.join(format!("dist-sibling-{label}"));
+        let mut ctx_sib = sample_context(out_sib.clone());
+        ctx_sib.workspace_root = ws_root;
+        ctx_sib.package.name = "app".to_owned();
+        ctx_sib.package.manifest_dir = app_dir.clone();
+        ctx_sib.package.manifest_path = app_dir.join("Cargo.toml");
+        ctx_sib.config.npm = Some(crate::metadata::ResolvedNpmConfig {
+            peer_dependencies: BTreeMap::from([("@acme/ui".to_owned(), "^1.0.0".to_owned())]),
+            infer_peer_dependencies: true,
+            ..Default::default()
+        });
+        let pub_sib = publish_artifacts(&ctx_sib, &toolchain, &raw_sibling, Some(&raw_sibling))
+            .unwrap_or_else(|e| panic!("sibling alias ({label}) must pass --npm: {e}"));
+        let sib_pkg: serde_json::Value = serde_json::from_str(
+            &fs::read_to_string(pub_sib.package_json.expect("package.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(sib_pkg["peerDependencies"]["@acme/ui"], "^1.0.0");
+        let emitted_sib = fs::read_to_string(out_sib.join("sibling_alias.mjs")).unwrap();
+        assert!(
+            emitted_sib.contains("from \"@acme/ui\""),
+            "sibling alias ({label}) must stay a bare external import:\n{emitted_sib}"
+        );
+        assert!(
+            !out_sib.join("_mires_local").exists(),
+            "sibling package source ({label}) must NOT be inlined into _mires_local"
+        );
+    }
+}
+
+#[test]
+fn local_bundle_cjs_deterministic_esbuild_virtual_facade_contains_no_pid() {
+    let dir = crate::util::TempDirGuard::create_unique(
+        &env::temp_dir(),
+        "cargo-mires-esbuild-virtual-facade",
+    )
+    .expect("temp dir");
+    let root = dir.path();
+    let src_dir = root.join("src");
+    let esbuild_root = root.join("esbuild_env");
+    let mock_esbuild = esbuild_root.join("node_modules").join("esbuild");
+    fs::create_dir_all(&src_dir).unwrap();
+    fs::create_dir_all(&mock_esbuild).unwrap();
+
+    fs::write(
+        src_dir.join("legacy.cjs"),
+        "const RE = /\"/g;\nexports.clean = function(s) { return s.replace(RE, ''); };\n",
+    )
+    .unwrap();
+    fs::write(
+        mock_esbuild.join("package.json"),
+        r#"{"name":"esbuild","main":"index.js"}"#,
+    )
+    .unwrap();
+    fs::write(
+        mock_esbuild.join("index.js"),
+        r#"
+const fs = require("fs");
+const path = require("path");
+exports.build = async function build(opts) {
+  const resolvers = [];
+  const loaders = [];
+  for (const plugin of opts.plugins || []) {
+    plugin.setup({
+      onResolve(filterOpts, cb) { resolvers.push({ filterOpts, cb }); },
+      onLoad(filterOpts, cb) { loaders.push({ filterOpts, cb }); },
+    });
+  }
+  fs.mkdirSync(opts.outdir, { recursive: true });
+  const inputs = {};
+  const outputs = {};
+  for (const [name, entryPath] of Object.entries(opts.entryPoints)) {
+    let resolved = { path: entryPath, namespace: "file" };
+    for (const r of resolvers) {
+      if (r.filterOpts.filter.test(entryPath)) {
+        const res = r.cb({ path: entryPath, kind: "entry-point" });
+        if (res) { resolved = res; break; }
+      }
+    }
+    let contents = null;
+    if (resolved.namespace && resolved.namespace !== "file") {
+      for (const l of loaders) {
+        if (l.filterOpts.namespace === resolved.namespace && l.filterOpts.filter.test(resolved.path)) {
+          const res = l.cb({ path: resolved.path, namespace: resolved.namespace });
+          if (res) { contents = res.contents; break; }
+        }
+      }
+    } else {
+      contents = fs.readFileSync(resolved.path, "utf8");
+    }
+    const metaKey =
+      resolved.namespace && resolved.namespace !== "file"
+        ? `${resolved.namespace}:${resolved.path}`
+        : path.relative(opts.absWorkingDir, resolved.path).replace(/\\/g, "/");
+    const outFile = `${name}.mjs`;
+    const emitted = `// ${metaKey}\n${contents}`;
+    fs.writeFileSync(path.join(opts.outdir, outFile), emitted, "utf8");
+    const relOut = path.relative(opts.absWorkingDir, path.join(opts.outdir, outFile)).replace(/\\/g, "/");
+    inputs[metaKey] = { imports: [] };
+    outputs[relOut] = { entryPoint: metaKey, imports: [] };
+  }
+  return { metafile: { inputs, outputs } };
+};
+"#,
+    )
+    .unwrap();
+
+    let bundle_script = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("src")
+        .join("build_cmd")
+        .join("local_bundle.cjs");
+
+    let run_esbuild = |label: &str| -> Vec<u8> {
+        let out_dir = root
+            .join(format!("esbuild_out_{label}"))
+            .join("_mires_local");
+        let cfg = root.join(format!("esbuild_cfg_{label}.json"));
+        fs::write(
+            &cfg,
+            serde_json::to_string_pretty(&serde_json::json!({
+                "outDir": out_dir,
+                "searchDirs": [esbuild_root],
+                "allowedRoots": [root],
+                "ownPackageDirs": [root],
+                "tsconfigDirs": [root],
+                "entries": [{
+                    "name": "legacy",
+                    "inputPath": src_dir.join("legacy.cjs"),
+                    "specifiers": ["./legacy.cjs"],
+                    "namedExports": ["clean"],
+                    "namespaceImport": true
+                }]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let out = std::process::Command::new("node")
+            .arg(&bundle_script)
+            .arg(&cfg)
+            .output()
+            .expect("run local_bundle.cjs with mock esbuild");
+        assert!(
+            out.status.success(),
+            "mock esbuild run failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        fs::read(out_dir.join("legacy.mjs")).unwrap()
+    };
+
+    let esb_a = run_esbuild("a");
+    let esb_b = run_esbuild("b");
+    assert_eq!(
+        esb_a, esb_b,
+        "esbuild CJS builds must be byte-for-byte identical"
+    );
+    let esb_text = String::from_utf8_lossy(&esb_a);
+    assert!(
+        esb_text.contains("// mires-cjs-facade:legacy-")
+            && esb_text.contains("export const { clean } = __mires_cjs;")
+            && !esb_text.contains(".mires-cjs-facades")
+            && !esb_text.contains(&std::process::id().to_string()),
+        "expected clean deterministic virtual facade output:\n{esb_text}"
+    );
+}
+
+#[test]
+fn local_bundle_rolldown_resolves_baseurl_via_extends_array_and_handles_cts_regex_quote() {
+    let dir = crate::util::TempDirGuard::create_unique(
+        &env::temp_dir(),
+        "cargo-mires-rolldown-baseurl-extends-cts",
+    )
+    .expect("temp dir");
+    let root = dir.path();
+    let src_dir = root.join("src");
+    let util_dir = src_dir.join("util");
+    let cfg_dir = root.join("configs");
+    let rolldown_root = root.join("rolldown_env");
+    let mock_rolldown = rolldown_root.join("node_modules").join("rolldown");
+    fs::create_dir_all(&util_dir).unwrap();
+    fs::create_dir_all(&cfg_dir).unwrap();
+    fs::create_dir_all(&mock_rolldown).unwrap();
+
+    fs::write(
+        util_dir.join("helper.ts"),
+        "export const help = () => 'ok';\n",
+    )
+    .unwrap();
+    // `.cts` file with a quote inside a regex literal (`/"/g`) BEFORE `export function`:
+    // must be recognized as ESM-authored (NOT wrapped in a CJS facade!).
+    fs::write(
+        src_dir.join("regex_quote.cts"),
+        "const QUOTE_RE = /\"/g;\nexport function stripQuotes(s: string): string { return s.replace(QUOTE_RE, ''); }\n",
+    )
+    .unwrap();
+    fs::write(
+        cfg_dir.join("base1.json"),
+        r#"{"compilerOptions":{"baseUrl":"../src"}}"#,
+    )
+    .unwrap();
+    fs::write(
+        cfg_dir.join("base2.json"),
+        r#"{"compilerOptions":{"strict":true}}"#,
+    )
+    .unwrap();
+    fs::write(
+        root.join("tsconfig.json"),
+        r#"{"extends":["./configs/base1.json","./configs/base2.json"]}"#,
+    )
+    .unwrap();
+    fs::write(
+        mock_rolldown.join("package.json"),
+        r#"{"name":"rolldown","main":"index.js"}"#,
+    )
+    .unwrap();
+    fs::write(
+        mock_rolldown.join("index.js"),
+        r#"
+const fs = require("fs");
+const path = require("path");
+exports.rolldown = async function rolldown(opts) {
+  const plugin = (opts.plugins || [])[0];
+  return {
+    async write(outOpts) {
+      fs.mkdirSync(outOpts.dir, { recursive: true });
+      const entryInput = opts.input.regex_quote;
+      // Verify `util/helper` resolves via `baseUrl` inherited through `extends: [...]`.
+      const resolvedHelper = plugin.resolveId("util/helper", entryInput);
+      const output = [];
+      const fileName = "regex_quote.mjs";
+      fs.writeFileSync(
+        path.join(outOpts.dir, fileName),
+        "export function stripQuotes(s) { return s; }\n",
+        "utf8"
+      );
+      fs.writeFileSync(
+        path.join(outOpts.dir, "..", "rolldown_check.json"),
+        JSON.stringify({ entryInput, resolvedHelper }, null, 2),
+        "utf8"
+      );
+      output.push({
+        type: "chunk",
+        isEntry: true,
+        name: "regex_quote",
+        facadeModuleId: entryInput,
+        fileName,
+        imports: [],
+        dynamicImports: [],
+        modules: { [entryInput]: {} },
+      });
+      return { output };
+    },
+    async close() {},
+  };
+};
+"#,
+    )
+    .unwrap();
+
+    let bundle_script = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("src")
+        .join("build_cmd")
+        .join("local_bundle.cjs");
+    let rd_out = root.join("rolldown_out").join("_mires_local");
+    let rd_cfg = root.join("rolldown_cfg.json");
+    fs::write(
+        &rd_cfg,
+        serde_json::to_string_pretty(&serde_json::json!({
+            "outDir": rd_out,
+            "searchDirs": [rolldown_root],
+            "allowedRoots": [root],
+            "ownPackageDirs": [root],
+            "tsconfigDirs": [root],
+            "entries": [{
+                "name": "regex_quote",
+                "inputPath": src_dir.join("regex_quote.cts"),
+                "specifiers": ["./regex_quote.cts"],
+                "namedExports": ["stripQuotes"],
+                "namespaceImport": false
+            }]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let rd_res = std::process::Command::new("node")
+        .arg(&bundle_script)
+        .arg(&rd_cfg)
+        .output()
+        .expect("run local_bundle.cjs with mock rolldown");
+    assert!(
+        rd_res.status.success(),
+        "rolldown baseUrl/extends/.cts regex test failed: {}",
+        String::from_utf8_lossy(&rd_res.stderr)
+    );
+    let check: serde_json::Value = serde_json::from_str(
+        &fs::read_to_string(root.join("rolldown_out").join("rolldown_check.json")).unwrap(),
+    )
+    .unwrap();
+    assert!(
+        check["entryInput"]
+            .as_str()
+            .unwrap()
+            .ends_with("regex_quote.cts"),
+        "ESM .cts with /\"/ regex quote must NOT be wrapped in a CJS facade: {check}"
+    );
+    assert_eq!(
+        crate::util::canonicalize_clean(std::path::Path::new(
+            check["resolvedHelper"]
+                .as_str()
+                .expect("resolved local helper path")
+        )),
+        crate::util::canonicalize_clean(&util_dir.join("helper.ts")),
+        "rolldown must resolve baseUrl-only `util/helper` via array `extends`: {check}"
     );
 }
