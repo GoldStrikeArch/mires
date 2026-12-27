@@ -242,7 +242,7 @@ pub fn link_plan(plan: &LinkPlan) -> LinkResult {
         crate::link::LinkRunOptions {
             test_main: test_main_symbol.as_deref(),
             caches: None,
-            rsc_split: plan.rsc_split,
+            rsc_split: crate::env::RscSplitMode::from_bool(plan.rsc_split),
             rsc_client_specifiers: &rsc_client_specifiers,
             rsc_local_dirs: &rsc_local_dirs,
         },

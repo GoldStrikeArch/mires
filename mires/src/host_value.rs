@@ -277,7 +277,7 @@ impl TryFrom<JsValue> for JsString {
 /// remain restricted to `JsArray<JsValue>` because `Array.isArray` checks the outer array without
 /// scanning every element.
 #[repr(transparent)]
-pub struct JsArray<T> {
+pub struct JsArray<T = JsValue> {
     handle: HostHandle,
     marker: PhantomData<fn(T) -> T>,
 }
@@ -291,7 +291,7 @@ impl<T> Clone for JsArray<T> {
 
 impl<T> Copy for JsArray<T> {}
 
-impl crate::host::sealed::Sealed for JsArray<JsValue> {}
+impl<T> crate::host::sealed::Sealed for JsArray<T> {}
 impl HostValue for JsArray<JsValue> {
     #[inline(always)]
     fn accepts(value: JsValue) -> bool {
@@ -445,6 +445,62 @@ impl JsArray<JsValue> {
     #[inline(always)]
     pub fn pop(&mut self) -> JsValue {
         array_pop(*self)
+    }
+
+    /// Collects any iterator of [`IntoJsArg`](crate::IntoJsArg) values (including `&str`,
+    /// `String`, `&String`, numbers, booleans, and host handles) into a native `JsArray<JsValue>`.
+    #[inline]
+    #[must_use]
+    pub fn from_args<M, A>(iter: impl IntoIterator<Item = A>) -> Self
+    where
+        A: crate::IntoJsArg<M>,
+    {
+        let mut arr = Self::new();
+        for item in iter {
+            arr.push(item.into_js_arg());
+        }
+        arr
+    }
+}
+
+impl<T: HostValue, U: Into<T>> core::iter::FromIterator<U> for JsArray<T> {
+    #[inline]
+    fn from_iter<I: IntoIterator<Item = U>>(iter: I) -> Self {
+        let mut arr = Self::new();
+        for item in iter {
+            arr.push(item.into());
+        }
+        arr
+    }
+}
+
+impl<T: HostValue, U: Into<T>> core::iter::Extend<U> for JsArray<T> {
+    #[inline]
+    fn extend<I: IntoIterator<Item = U>>(&mut self, iter: I) {
+        for item in iter {
+            self.push(item.into());
+        }
+    }
+}
+
+impl<T: HostValue, U: Into<T>, const N: usize> From<[U; N]> for JsArray<T> {
+    #[inline]
+    fn from(items: [U; N]) -> Self {
+        items.into_iter().collect()
+    }
+}
+
+impl<T: HostValue, U: Into<T>> From<alloc::vec::Vec<U>> for JsArray<T> {
+    #[inline]
+    fn from(items: alloc::vec::Vec<U>) -> Self {
+        items.into_iter().collect()
+    }
+}
+
+impl<T: HostValue, U: Clone + Into<T>> From<&[U]> for JsArray<T> {
+    #[inline]
+    fn from(items: &[U]) -> Self {
+        items.iter().cloned().collect()
     }
 }
 

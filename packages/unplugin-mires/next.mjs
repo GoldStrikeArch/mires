@@ -765,7 +765,9 @@ function buildMiresTurbopackConfig(miresOptions = {}, rootContext = {}) {
 
   const sessionOptions = {
     ...normalized,
-    useClient: normalized.useClient ?? "auto",
+    ...(normalized.useClient === undefined
+      ? { useClientDefault: normalized.useClientDefault ?? "auto" }
+      : {}),
     crateDir: resolvedCrateDir,
     projectRoot,
     profile: resolvedProfile,
@@ -1007,7 +1009,9 @@ function buildMiresTurbopackConfig(miresOptions = {}, rootContext = {}) {
     cargoMiresBin: effectiveCargoMiresBin,
     emitDts: normalized.emitDts,
     sourceMap: normalized.sourceMap,
-    useClient: normalized.useClient ?? "auto",
+    useClient: normalized.useClient,
+    useClientDefault:
+      normalized.useClient === undefined ? (normalized.useClientDefault ?? "auto") : undefined,
     cfgs: normalized.cfgs,
     runtime: normalized.runtime,
     shimModule: normalized.shimModule,
@@ -1075,9 +1079,12 @@ export function getMiresTurbopackConfig(miresOptions = {}) {
 export function withMires(nextConfig = {}, miresOptions = {}) {
   const userWebpack = typeof nextConfig.webpack === "function" ? nextConfig.webpack : null;
   const sessionsByKey = new Map();
+  const normalized = normalizeNextMiresOptions(miresOptions);
   const effectiveOptions = {
-    useClient: "auto",
-    ...normalizeNextMiresOptions(miresOptions),
+    ...normalized,
+    ...(normalized.useClient === undefined
+      ? { useClientDefault: normalized.useClientDefault ?? "auto" }
+      : {}),
   };
 
   if (process.env.TURBOPACK) {
@@ -1199,7 +1206,9 @@ export function getMiresTurbopackAliases(miresOptions = {}) {
   const session = createMiresBuildSession(
     {
       ...normalized,
-      useClient: normalized.useClient ?? "auto",
+      ...(normalized.useClient === undefined
+        ? { useClientDefault: normalized.useClientDefault ?? "auto" }
+        : {}),
       crateDir: resolvedCrateDir,
       projectRoot,
       ...(effectiveOutDir !== undefined ? { outDir: effectiveOutDir } : {}),

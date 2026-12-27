@@ -112,16 +112,65 @@ pub(crate) fn oneshot_exit_enabled() -> bool {
     read_raw(ENV_LINK_ONESHOT_EXIT).is_some_and(|raw| parse_env_bool(&raw) == Some(true))
 }
 
+/// Parsed `MIRES_RSC_SPLIT` mode controlling automatic React Server/Client boundary placement.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) enum RscSplitMode {
+    /// Disabled (`MIRES_RSC_SPLIT` unset or falsy).
+    #[default]
+    Off,
+    /// Automatic per-export splitting (`MIRES_RSC_SPLIT=1|true|on|yes|auto`):
+    /// splits mixed primary exports into server barrel + `<crate>.client.<ext>` while keeping
+    /// pure-Rust crates as Server Components.
+    Auto,
+    /// Explicit primary `"use client";` (`MIRES_RSC_SPLIT=always`):
+    /// keeps the primary module tagged `"use client";` (preserving third-party hook wrappers like
+    /// `zustand`/`swr` alongside React components) unless a primary export reaches
+    /// `react-dom/server` or all client exports are isolated into manual chunks.
+    AlwaysPrimary,
+}
+
+impl RscSplitMode {
+    #[must_use]
+    pub(crate) const fn is_enabled(self) -> bool {
+        !matches!(self, Self::Off)
+    }
+
+    #[must_use]
+    pub(crate) const fn from_bool(enabled: bool) -> Self {
+        if enabled {
+            Self::Auto
+        } else {
+            Self::Off
+        }
+    }
+}
+
+/// Parses a raw `MIRES_RSC_SPLIT` environment value into [`RscSplitMode`].
+#[must_use]
+pub(crate) fn parse_rsc_split_mode(raw: &str) -> RscSplitMode {
+    let trimmed = raw.trim();
+    if trimmed.eq_ignore_ascii_case("always") {
+        return RscSplitMode::AlwaysPrimary;
+    }
+    if trimmed.eq_ignore_ascii_case("auto") || parse_env_bool(trimmed) == Some(true) {
+        return RscSplitMode::Auto;
+    }
+    RscSplitMode::Off
+}
+
 /// Reads the raw `MIRES_RSC_SPLIT` environment variable, if set.
 #[must_use]
 pub(crate) fn read_rsc_split_raw() -> Option<String> {
     read_raw(ENV_RSC_SPLIT)
 }
 
-/// Returns `true` when `MIRES_RSC_SPLIT` is set to a truthy value (`"1"`, `"true"`, `"on"`, `"yes"`).
+/// Reads the parsed [`RscSplitMode`] from `MIRES_RSC_SPLIT`.
 #[must_use]
-pub(crate) fn rsc_split_enabled() -> bool {
-    read_raw(ENV_RSC_SPLIT).is_some_and(|raw| parse_env_bool(&raw) == Some(true))
+pub(crate) fn rsc_split_mode() -> RscSplitMode {
+    read_raw(ENV_RSC_SPLIT)
+        .as_deref()
+        .map(parse_rsc_split_mode)
+        .unwrap_or(RscSplitMode::Off)
 }
 
 /// Reads the raw `MIRES_RSC_CLIENT_SPECIFIERS` environment variable, if set.
@@ -456,5 +505,19 @@ mod tests {
         if std::fs::remove_dir_all(&dir).is_err() {
             // Best-effort temp cleanup.
         }
+    }
+
+    #[test]
+    fn parse_rsc_split_mode_distinguishes_off_auto_and_always() {
+        assert_eq!(parse_rsc_split_mode("0"), RscSplitMode::Off);
+        assert_eq!(parse_rsc_split_mode("false"), RscSplitMode::Off);
+        assert_eq!(parse_rsc_split_mode("off"), RscSplitMode::Off);
+        assert_eq!(parse_rsc_split_mode(""), RscSplitMode::Off);
+        assert_eq!(parse_rsc_split_mode("1"), RscSplitMode::Auto);
+        assert_eq!(parse_rsc_split_mode("true"), RscSplitMode::Auto);
+        assert_eq!(parse_rsc_split_mode("auto"), RscSplitMode::Auto);
+        assert_eq!(parse_rsc_split_mode("AUTO"), RscSplitMode::Auto);
+        assert_eq!(parse_rsc_split_mode("always"), RscSplitMode::AlwaysPrimary);
+        assert_eq!(parse_rsc_split_mode("ALWAYS"), RscSplitMode::AlwaysPrimary);
     }
 }

@@ -6,9 +6,52 @@ use syn::spanned::Spanned;
 use syn::{GenericArgument, Ident, Lifetime, PathArguments, Type};
 
 use crate::props_common::{
-    callback_payload_type, is_non_string_primitive, is_owned_string_type, is_react_node_type,
-    strip_raw_ident, unwrap_type_group, ParamSlot, ParsedGenerics, PropShape,
+    is_non_string_primitive, is_owned_string_type, is_react_node_type, strip_raw_ident,
+    supports_component_callback_trait, unwrap_type_group, ParamSlot, ParsedGenerics, PropShape,
 };
+
+fn extern_callback_payload_type(ty: &Type) -> Option<Type> {
+    let Type::Path(type_path) = unwrap_type_group(ty) else {
+        return None;
+    };
+    if type_path.qself.is_some() {
+        return None;
+    }
+    let segments: Vec<&syn::PathSegment> = type_path.path.segments.iter().collect();
+    let is_qualified_mires_react = match segments.as_slice() {
+        [a, b] => {
+            matches!(a.ident.to_string().as_str(), "mires_react" | "crate") && b.ident == "Callback"
+        }
+        [a, b, c] => {
+            matches!(a.ident.to_string().as_str(), "mires_react" | "crate")
+                && matches!(
+                    b.ident.to_string().as_str(),
+                    "events" | "prelude" | "__private"
+                )
+                && c.ident == "Callback"
+        }
+        _ => false,
+    };
+    let is_unqualified_or_short = match segments.as_slice() {
+        [seg] => seg.ident == "Callback",
+        [a, b] => {
+            matches!(a.ident.to_string().as_str(), "events" | "prelude") && b.ident == "Callback"
+        }
+        _ => false,
+    };
+    if !is_qualified_mires_react && !is_unqualified_or_short {
+        return None;
+    }
+    let last = segments.last()?;
+    match &last.arguments {
+        PathArguments::None if is_qualified_mires_react => Some(syn::parse_quote!(())),
+        PathArguments::AngleBracketed(args) if args.args.len() == 1 => match args.args.first() {
+            Some(GenericArgument::Type(inner)) => Some(inner.clone()),
+            _ => None,
+        },
+        _ => None,
+    }
+}
 
 use super::emit::ExternBuilderLayout;
 
@@ -260,7 +303,7 @@ fn build_required_prop_parts(
             children_lit_override: None,
             closure_override: None,
         }
-    } else if let Some(payload_ty) = callback_payload_type(ty) {
+    } else if let Some(payload_ty) = extern_callback_payload_type(ty) {
         let cb_where = generics.callback_static_where_clause(&payload_ty);
         RequiredPropParts {
             fn_generics: quote! {
@@ -371,16 +414,60 @@ fn build_required_prop_parts(
                 quote! { self.0.#field_ident(::core::convert::Into::into(__mires_value)) },
             )
         };
+        let use_cb_trait = lts.is_empty() && supports_component_callback_trait(ty, generics);
+        let (fn_generics, param_ty, convert_val, closure_override) = if use_cb_trait {
+            (
+                quote! { <__MiresM, __MiresV: ::mires_react::__private::IntoComponentProp<#named_ty, __MiresM>> },
+                quote! { __MiresV },
+                quote! {
+                    let __mires_val = {
+                        let __mires_ep: #named_ty =
+                            ::mires_react::__private::IntoComponentProp::into_component_prop(
+                                __mires_value,
+                            );
+                        ::mires_react::__private::extern_prop_probe(&__mires_ep)
+                            .into_extern_prop(__mires_ep)
+                    };
+                },
+                Some((
+                    quote! { <__MiresF> },
+                    quote! { __MiresF },
+                    quote! {
+                        where
+                            #named_ty: ::mires_react::__private::ComponentClosureTarget<__MiresF>,
+                            __MiresF: ::core::ops::Fn(
+                                <#named_ty as ::mires_react::__private::ComponentClosureTarget<__MiresF>>::Arg,
+                            ) -> <#named_ty as ::mires_react::__private::ComponentClosureTarget<__MiresF>>::Ret
+                                + 'static,
+                    },
+                    quote! {
+                        self.0.#field_ident(
+                            <#named_ty as ::mires_react::__private::ComponentClosureTarget<__MiresF>>::from_component_closure(
+                                __mires_value,
+                            ),
+                        )
+                    },
+                )),
+            )
+        } else {
+            (
+                lt_params,
+                quote! { #named_ty },
+                quote! {
+                    let __mires_val = {
+                        let __mires_ep = __mires_value;
+                        ::mires_react::__private::extern_prop_probe(&__mires_ep)
+                            .into_extern_prop(__mires_ep)
+                    };
+                },
+                None,
+            )
+        };
         RequiredPropParts {
-            fn_generics: lt_params,
-            param_ty: quote! { #named_ty },
+            fn_generics,
+            param_ty,
             where_clause: quote! {},
-            convert_val: quote! {
-                let __mires_val = {
-                    let __mires_ep = __mires_value;
-                    ::mires_react::__private::extern_prop_probe(&__mires_ep).into_extern_prop(__mires_ep)
-                };
-            },
+            convert_val,
             reason: "generated external component required prop setter",
             lit_generics,
             lit_param_ty,
@@ -391,7 +478,7 @@ fn build_required_prop_parts(
                 quote! { __MiresS },
                 quote! { self.#field_ident(::core::convert::Into::into(__mires_value)) },
             )),
-            closure_override: None,
+            closure_override,
         }
     }
 }
@@ -634,7 +721,7 @@ pub(super) enum OptionalSetterKind<'a> {
     JsValue,
     Bool,
     Ref,
-    Generic(&'a Type),
+    Generic(&'a Type, bool),
 }
 
 fn classify_optional_prop<'a>(
@@ -645,7 +732,7 @@ fn classify_optional_prop<'a>(
         OptionalSetterKind::ReactNode
     } else if is_style_type(inner_ty) {
         OptionalSetterKind::Style
-    } else if let Some(payload_ty) = callback_payload_type(inner_ty) {
+    } else if let Some(payload_ty) = extern_callback_payload_type(inner_ty) {
         let where_clause = generics.callback_static_where_clause(&payload_ty);
         OptionalSetterKind::Callback {
             cb_ty: quote! { #inner_ty },
@@ -661,7 +748,10 @@ fn classify_optional_prop<'a>(
     } else if is_js_value_type(inner_ty) {
         OptionalSetterKind::JsValue
     } else {
-        OptionalSetterKind::Generic(inner_ty)
+        OptionalSetterKind::Generic(
+            inner_ty,
+            supports_component_callback_trait(inner_ty, generics),
+        )
     }
 }
 
@@ -877,8 +967,8 @@ fn build_optional_setter_parts(
             None,
             None,
         ),
-        OptionalSetterKind::Generic(inner_ty) => {
-            optional_generic_setter_spec(field_ident, target, inner_ty)
+        OptionalSetterKind::Generic(inner_ty, use_cb_trait) => {
+            optional_generic_setter_spec(field_ident, target, inner_ty, *use_cb_trait)
         }
     }
 }
@@ -1007,9 +1097,13 @@ fn optional_generic_setter_spec(
     field_ident: &Ident,
     target: &OptionalStoreTarget<'_>,
     inner_ty: &Type,
+    use_cb_trait: bool,
 ) -> OptionalSetterParts {
     let (lts, named_inner) = inject_elided_lifetimes(inner_ty);
-    let val_generics = if lts.is_empty() {
+    let use_cb_trait = use_cb_trait && lts.is_empty();
+    let val_generics = if use_cb_trait {
+        quote! { <__MiresM, __MiresV: ::mires_react::__private::IntoOptionalComponentProp<#named_inner, __MiresM>> }
+    } else if lts.is_empty() {
         quote! { <__MiresV: ::mires_react::__private::IntoExternOptionalProp<#named_inner>> }
     } else {
         quote! { <#(#lts,)* __MiresV: ::mires_react::__private::IntoExternOptionalProp<#named_inner>> }
@@ -1037,17 +1131,47 @@ fn optional_generic_setter_spec(
             "generated external component optional string-literal prop setter",
         )
     };
+    let opt_expr = if use_cb_trait {
+        quote! {
+            ::mires_react::__private::IntoOptionalComponentProp::into_optional_component_prop(
+                __mires_value,
+            )
+        }
+    } else {
+        quote! {
+            ::mires_react::__private::IntoExternOptionalProp::into_extern_optional_prop(
+                __mires_value,
+            )
+        }
+    };
+    let closure_override = use_cb_trait.then(|| {
+        (
+            quote! { <__MiresF> },
+            quote! { __MiresF },
+            quote! {
+                where
+                    #named_inner: ::mires_react::__private::ComponentClosureTarget<__MiresF>,
+                    __MiresF: ::core::ops::Fn(
+                        <#named_inner as ::mires_react::__private::ComponentClosureTarget<__MiresF>>::Arg,
+                    ) -> <#named_inner as ::mires_react::__private::ComponentClosureTarget<__MiresF>>::Ret
+                        + 'static,
+            },
+            quote! {
+                self.0.#field_ident(::core::option::Option::Some(
+                    <#named_inner as ::mires_react::__private::ComponentClosureTarget<__MiresF>>::from_component_closure(
+                        __mires_value,
+                    ),
+                ))
+            },
+        )
+    });
     (
         val_generics,
         quote! { __MiresV },
         quote! {},
         target.emit_if_some(
             quote! { __mires_v },
-            quote! {
-                ::mires_react::__private::IntoExternOptionalProp::into_extern_optional_prop(
-                    __mires_value,
-                )
-            },
+            opt_expr,
             quote! {{
                 let __mires_ep = __mires_v;
                 ::mires_react::__private::extern_prop_probe(&__mires_ep)
@@ -1064,7 +1188,7 @@ fn optional_generic_setter_spec(
                 self.#field_ident(::core::option::Option::Some(__mires_v))
             },
         )),
-        None,
+        closure_override,
     )
 }
 

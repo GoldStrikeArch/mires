@@ -8,6 +8,7 @@ use std::io::{Read as _, Write as _};
 use std::ops::ControlFlow;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use mires_config::{ArtifactManifest, SafeRelPath, Sha256Hex};
 use serde::{Deserialize, Serialize};
@@ -15,7 +16,7 @@ use serde::{Deserialize, Serialize};
 use crate::error::{command_failed, io_err, MiresError, Result};
 use crate::metadata::{normalize_lexical_path, ResolvedNpmConfig};
 use crate::npm;
-use crate::util::{canonicalize_clean, fingerprint, TempFileGuard};
+use crate::util::{canonicalize_clean, fingerprint, TempDirGuard, TempFileGuard};
 
 use super::manifest::{
     classify_non_portable_npm_import, extract_local_asset_candidates, has_leading_directive,
@@ -1536,11 +1537,19 @@ impl TsConfigData {
                     if is_path_in_node_modules_or_dts(&found) {
                         continue;
                     }
-                    return Some(validate_within_roots(
+                    match validate_within_roots(
                         &found,
                         allowed_roots,
                         &format!("tsconfig alias `{spec}`"),
-                    ));
+                    ) {
+                        Ok(valid) => return Some(Ok(valid)),
+                        Err(err) => {
+                            if is_resolvable_npm_package_in_roots(spec, &self.dir, allowed_roots) {
+                                return None;
+                            }
+                            return Some(Err(err));
+                        }
+                    }
                 }
             }
             // Catch-all `"*"` and type-only / `node_modules` path mappings (e.g.
@@ -1674,17 +1683,41 @@ pub(super) fn discover_local_use_client_specifiers(
     workspace_root: &Path,
     out_dir: &Path,
 ) -> (BTreeSet<String>, Vec<PathBuf>) {
+    let discovered_js = js_dir
+        .is_none()
+        .then(|| crate::metadata::discover_js_project_root(manifest_dir))
+        .flatten();
+    let effective_js = js_dir.or(discovered_js.as_deref());
     let (allowed_roots, search_bases, tsconfig_dirs) =
-        compute_allowed_roots_and_bases(manifest_dir, js_dir, workspace_root);
+        compute_allowed_roots_and_bases(manifest_dir, effective_js, workspace_root);
     let tsconfig = discover_tsconfig(&tsconfig_dirs);
     let canon_out = canonicalize_clean(out_dir);
     let canon_manifest = canonicalize_clean(manifest_dir);
 
-    let mut scan_roots: Vec<PathBuf> = vec![canon_manifest];
-    if let Some(js) = js_dir.filter(|d| d.is_dir()) {
+    let mut scan_roots: Vec<PathBuf> = vec![canon_manifest.clone()];
+    if let Some(js) = effective_js.filter(|d| d.is_dir()) {
         let canon_js = canonicalize_clean(js);
         if !scan_roots.iter().any(|r| canon_js.starts_with(r)) {
             scan_roots.push(canon_js);
+        }
+    }
+    if workspace_root.is_dir() {
+        let canon_ws = canonicalize_clean(workspace_root);
+        if canon_manifest.starts_with(&canon_ws)
+            && !scan_roots.iter().any(|r| canon_ws.starts_with(r))
+        {
+            scan_roots.push(canon_ws);
+        }
+    }
+    if let Some(ts) = tsconfig.as_ref() {
+        let canon_paths_base = canonicalize_clean(&ts.paths_base);
+        if canon_paths_base.is_dir()
+            && allowed_roots
+                .iter()
+                .any(|r| canon_paths_base.starts_with(r))
+            && !scan_roots.iter().any(|r| canon_paths_base.starts_with(r))
+        {
+            scan_roots.push(canon_paths_base);
         }
     }
 
@@ -1791,7 +1824,102 @@ pub(super) fn discover_local_use_client_specifiers(
         }
     }
 
+    // Inspect previously emitted `*.artifacts.json` manifests in `out_dir` so relative imports
+    // pointing to sibling JS/TS helpers outside `manifest_dir` (e.g. `../shared/helper.mjs`)
+    // also invalidate `mires_link_fp` when `"use client";` is added or removed.
+    for spec in collect_prior_manifest_import_specifiers(out_dir) {
+        if specifiers.contains(&spec) {
+            continue;
+        }
+        if let Some(resolved) =
+            resolve_non_npm_local_specifier(&spec, &search_bases, &allowed_roots, tsconfig.as_ref())
+        {
+            if file_has_leading_use_client_directive(&resolved) {
+                specifiers.insert(spec);
+            }
+        }
+    }
+
     (specifiers, search_bases)
+}
+
+fn file_has_leading_use_client_directive(path: &Path) -> bool {
+    let Ok(file) = fs::File::open(path) else {
+        return false;
+    };
+    let mut buf = Vec::new();
+    if file.take(8192).read_to_end(&mut buf).is_err() {
+        return false;
+    }
+    let head = String::from_utf8_lossy(&buf);
+    has_leading_directive(&head, "use client")
+}
+
+fn collect_prior_manifest_import_specifiers(out_dir: &Path) -> BTreeSet<String> {
+    let mut specs = BTreeSet::new();
+    let Ok(entries) = fs::read_dir(out_dir) else {
+        return specs;
+    };
+    let mut paths: Vec<PathBuf> = entries
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| {
+            p.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|name| name.ends_with(".artifacts.json"))
+        })
+        .collect();
+    paths.sort();
+    for manifest_path in paths {
+        let Ok(bytes) = fs::read(&manifest_path) else {
+            continue;
+        };
+        let Ok(doc) = serde_json::from_slice::<ArtifactManifest>(&bytes) else {
+            continue;
+        };
+        for artifact in doc.artifacts.values() {
+            for (spec, target) in &artifact.imports {
+                if target.is_none() {
+                    specs.insert(spec.clone());
+                }
+            }
+        }
+    }
+    specs
+}
+
+fn resolve_non_npm_local_specifier(
+    spec: &str,
+    search_bases: &[PathBuf],
+    allowed_roots: &[PathBuf],
+    tsconfig: Option<&TsConfigData>,
+) -> Option<PathBuf> {
+    if spec.starts_with("./") || spec.starts_with("../") {
+        if spec.contains('\\') || spec.contains('\0') {
+            return None;
+        }
+        for base in search_bases {
+            let candidate = join_posix_relative(base, spec);
+            let found = if candidate.is_file() {
+                Some(candidate)
+            } else {
+                resolve_file_with_extensions(&candidate)
+            };
+            if let Some(path) = found {
+                let canon = canonicalize_clean(&path);
+                if allowed_roots.iter().any(|root| canon.starts_with(root)) {
+                    return Some(canon);
+                }
+            }
+        }
+        return None;
+    }
+    if let Some(ts) = tsconfig {
+        if let Some(Ok(found)) = ts.resolve_alias(spec, allowed_roots) {
+            return Some(found);
+        }
+    }
+    None
 }
 
 fn resolve_tsconfig_ref(base_dir: &Path, raw_ref: &str) -> Option<PathBuf> {
@@ -2317,6 +2445,7 @@ pub(super) struct LocalAssetsOutcome {
     pub(super) css_files: Vec<String>,
     pub(super) source_dep_files: Vec<PathBuf>,
     pub(super) extra_external_imports: Vec<String>,
+    pub(super) rewritten_specifiers: BTreeSet<String>,
     pub(super) rewritten_artifacts: BTreeMap<String, (u64, Sha256Hex)>,
 }
 
@@ -2345,6 +2474,7 @@ struct BundleRequestEntry {
 struct BundleRequest {
     entries: Vec<BundleRequestEntry>,
     out_dir: String,
+    facade_dir: String,
     search_dirs: Vec<String>,
     tsconfig_dirs: Vec<String>,
     allowed_roots: Vec<String>,
@@ -2412,6 +2542,38 @@ fn publish_local_assets_non_npm(plan: &LocalAssetsPlan<'_>) -> Result<LocalAsset
             outcome.copied_outputs.push((dst, rel, bytes));
         }
         dep_set.insert(src);
+    }
+
+    // Also record resolved external relative (`../...`, extensionless `./...`) and tsconfig-alias
+    // JS/TS helpers in `source_dep_files` (without copying them into `out_dir`) so watchers and
+    // bundler plugins rebuild & relink when `"use client";` or helper contents change outside the
+    // crate directory.
+    let discovered_js = plan
+        .js_dir
+        .is_none()
+        .then(|| crate::metadata::discover_js_project_root(plan.manifest_dir))
+        .flatten();
+    let effective_js = plan.js_dir.or(discovered_js.as_deref());
+    let (allowed_roots, search_bases, tsconfig_dirs) =
+        compute_allowed_roots_and_bases(plan.manifest_dir, effective_js, plan.workspace_root);
+    let tsconfig = discover_tsconfig(&tsconfig_dirs);
+    let mut seen_canon: BTreeSet<PathBuf> = dep_set.iter().map(|p| canonicalize_clean(p)).collect();
+    for artifact in plan.doc.artifacts.values() {
+        for (spec, target) in &artifact.imports {
+            if target.is_some() {
+                continue;
+            }
+            if let Some(resolved) = resolve_non_npm_local_specifier(
+                spec,
+                &search_bases,
+                &allowed_roots,
+                tsconfig.as_ref(),
+            ) {
+                if seen_canon.insert(resolved.clone()) {
+                    dep_set.insert(resolved);
+                }
+            }
+        }
     }
 
     outcome.source_dep_files = dep_set.into_iter().collect();
@@ -2747,19 +2909,10 @@ fn publish_local_assets_npm(plan: &LocalAssetsPlan<'_>) -> Result<LocalAssetsOut
     let mut outcome = LocalAssetsOutcome::default();
     let mut dep_files: BTreeSet<PathBuf> = BTreeSet::new();
 
-    // Remove stale `_mires_local` outputs from any prior build before staging new files.
+    // Remove stale `_mires_local` outputs from any prior build before staging new files,
+    // preserving active `.mires-cjs-facades-*` staging directories belonging to concurrent builds.
     let local_bundle_dir = plan.out_dir.join(LOCAL_BUNDLE_SUBDIR);
-    if local_bundle_dir.exists() {
-        fs::remove_dir_all(&local_bundle_dir).map_err(|err| {
-            io_err(
-                format!(
-                    "failed to clean stale local bundle directory `{}`",
-                    local_bundle_dir.display()
-                ),
-                err,
-            )
-        })?;
-    }
+    clean_stale_local_bundle_dir(&local_bundle_dir)?;
 
     copy_plain_esm_files(plan.out_dir, &plain_files, &mut outcome, &mut dep_files)?;
 
@@ -2777,8 +2930,10 @@ fn publish_local_assets_npm(plan: &LocalAssetsPlan<'_>) -> Result<LocalAssetsOut
         };
         let requested_bindings =
             collect_requested_bindings_by_spec(plan.out_dir, &published_js_artifacts);
+        let assigned_names = assign_entry_names(&transpilable, &env.allowed_roots);
         let bundle_res = run_local_bundler(
             &transpilable,
+            &assigned_names,
             &abs_local_bundle_dir,
             &env.search_node_dirs,
             &env.tsconfig_dirs,
@@ -2789,6 +2944,7 @@ fn publish_local_assets_npm(plan: &LocalAssetsPlan<'_>) -> Result<LocalAssetsOut
         )?;
 
         let mut emitted_seen = BTreeSet::new();
+        let mut emitted_local_chunks: BTreeSet<String> = BTreeSet::new();
         for rel in &bundle_res.emitted_files {
             let safe_rel = SafeRelPath::parse(rel).map_err(|err| {
                 MiresError::Build(format!(
@@ -2802,6 +2958,12 @@ fn publish_local_assets_npm(plan: &LocalAssetsPlan<'_>) -> Result<LocalAssetsOut
                     full.display()
                 )));
             }
+            if let Some(base_name) = safe_rel.as_str().rsplit('/').next() {
+                let lower = base_name.to_ascii_lowercase();
+                if lower.ends_with(".mjs") || lower.ends_with(".cjs") {
+                    emitted_local_chunks.insert(base_name.to_owned());
+                }
+            }
             let bytes = fs::metadata(&full).map(|m| m.len()).unwrap_or(0);
             if emitted_seen.insert(rel.clone()) {
                 outcome.copied_outputs.push((full, rel.clone(), bytes));
@@ -2809,13 +2971,17 @@ fn publish_local_assets_npm(plan: &LocalAssetsPlan<'_>) -> Result<LocalAssetsOut
         }
         outcome.css_files = bundle_res.css_files;
         for ext in bundle_res.external_imports {
-            extra_externals.insert(ext);
+            if !emitted_seen.contains(&ext)
+                && !emitted_local_chunks.contains(&ext)
+                && !plan.known_emitted.contains(&ext)
+            {
+                extra_externals.insert(ext);
+            }
         }
         for input_str in bundle_res.input_files {
             dep_files.insert(PathBuf::from(input_str));
         }
 
-        let assigned_names = assign_entry_names(&transpilable);
         for entry in &transpilable {
             let name = &assigned_names[&entry.source_path];
             let Some(out_rel) = bundle_res.entry_outputs.get(name) else {
@@ -2835,11 +3001,64 @@ fn publish_local_assets_npm(plan: &LocalAssetsPlan<'_>) -> Result<LocalAssetsOut
             &spec_to_out_rel,
             &mut outcome.rewritten_artifacts,
         )?;
+        outcome.rewritten_specifiers = spec_to_out_rel.keys().cloned().collect();
     }
 
     outcome.source_dep_files = dep_files.into_iter().collect();
-    outcome.extra_external_imports = extra_externals.into_iter().collect();
+    outcome.extra_external_imports = extra_externals
+        .into_iter()
+        .filter(|spec| !outcome.rewritten_specifiers.contains(spec))
+        .collect();
     Ok(outcome)
+}
+
+fn clean_stale_local_bundle_dir(local_bundle_dir: &Path) -> Result<()> {
+    let entries = match fs::read_dir(local_bundle_dir) {
+        Ok(entries) => entries,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => {
+            return Err(io_err(
+                format!(
+                    "failed to inspect stale local bundle directory `{}`",
+                    local_bundle_dir.display()
+                ),
+                err,
+            ));
+        }
+    };
+    for entry in entries {
+        let Ok(entry) = entry else {
+            continue;
+        };
+        let path = entry.path();
+        if path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|name| name.starts_with(".mires-cjs-facades"))
+        {
+            continue;
+        }
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
+        let res = if file_type.is_dir() {
+            fs::remove_dir_all(&path)
+        } else {
+            fs::remove_file(&path)
+        };
+        if let Err(err) = res {
+            if err.kind() != std::io::ErrorKind::NotFound {
+                return Err(io_err(
+                    format!(
+                        "failed to clean stale local bundle output `{}`",
+                        path.display()
+                    ),
+                    err,
+                ));
+            }
+        }
+    }
+    Ok(())
 }
 
 struct EntryDiscoveryCtx<'a> {
@@ -3079,8 +3298,39 @@ fn is_already_emitted_relative(
             && join_posix_relative(out_dir, &resolved).is_file())
 }
 
-fn assign_entry_names(entries: &[DiscoveredLocalEntry]) -> BTreeMap<PathBuf, String> {
-    let mut by_source: BTreeMap<PathBuf, String> = BTreeMap::new();
+fn portable_entry_hash_key(source_path: &Path, allowed_roots: &[PathBuf]) -> String {
+    let best_root = allowed_roots
+        .iter()
+        .enumerate()
+        .filter(|(_, root)| source_path.starts_with(root))
+        .min_by_key(|(_, root)| root.components().count());
+    if let Some((root_idx, root)) = best_root {
+        if let Ok(rel) = source_path.strip_prefix(root) {
+            let rel_posix = rel
+                .components()
+                .filter_map(|c| match c {
+                    Component::Normal(seg) => Some(seg.to_string_lossy().into_owned()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+                .join("/");
+            let has_disjoint_root = allowed_roots
+                .iter()
+                .any(|other| !other.starts_with(root) && !root.starts_with(other));
+            if has_disjoint_root {
+                return format!("r{root_idx}:{rel_posix}");
+            }
+            return rel_posix;
+        }
+    }
+    source_path.to_string_lossy().replace('\\', "/")
+}
+
+fn assign_entry_names(
+    entries: &[DiscoveredLocalEntry],
+    allowed_roots: &[PathBuf],
+) -> BTreeMap<PathBuf, String> {
+    let mut by_source: BTreeMap<PathBuf, (String, String)> = BTreeMap::new();
     let mut stem_counts: BTreeMap<String, usize> = BTreeMap::new();
 
     for entry in entries {
@@ -3088,18 +3338,25 @@ fn assign_entry_names(entries: &[DiscoveredLocalEntry]) -> BTreeMap<PathBuf, Str
             continue;
         }
         let stem = sanitize_entry_stem(&entry.source_path);
+        let portable_key = portable_entry_hash_key(&entry.source_path, allowed_roots);
         *stem_counts.entry(stem.clone()).or_insert(0) += 1;
-        by_source.insert(entry.source_path.clone(), stem);
+        by_source.insert(entry.source_path.clone(), (stem, portable_key));
     }
+
+    let mut ordered: Vec<(String, String, PathBuf)> = by_source
+        .into_iter()
+        .map(|(source_path, (stem, portable_key))| (portable_key, stem, source_path))
+        .collect();
+    ordered.sort();
 
     let mut used = BTreeSet::new();
     let mut assigned = BTreeMap::new();
-    for (source_path, stem) in by_source {
+    for (portable_key, stem, source_path) in ordered {
         let candidate =
             if stem_counts.get(&stem).copied().unwrap_or(0) == 1 && !used.contains(&stem) {
                 stem
             } else {
-                alloc_unique_hashed_entry_name(&stem, &source_path, &used)
+                alloc_unique_hashed_entry_name(&stem, &portable_key, &used)
             };
         used.insert(candidate.clone());
         assigned.insert(source_path, candidate);
@@ -3109,17 +3366,16 @@ fn assign_entry_names(entries: &[DiscoveredLocalEntry]) -> BTreeMap<PathBuf, Str
 
 fn alloc_unique_hashed_entry_name(
     stem: &str,
-    source_path: &Path,
+    portable_key: &str,
     used: &BTreeSet<String>,
 ) -> String {
-    let source_str = source_path.to_string_lossy();
     let mut salt = 0u64;
     loop {
         let hash = if salt == 0 {
-            fingerprint(&[source_str.as_ref()])
+            fingerprint(&[portable_key])
         } else {
             let salt_str = salt.to_string();
-            fingerprint(&[source_str.as_ref(), &salt_str])
+            fingerprint(&[portable_key, &salt_str])
         };
         let candidate = format!("{stem}-{}", &hash[..8]);
         if !used.contains(&candidate) {
@@ -3150,10 +3406,11 @@ fn sanitize_entry_stem(path: &Path) -> String {
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "local bundler invocation passes entries, resolved dirs, tsconfig, and per-specifier CJS named imports"
+    reason = "local bundler invocation passes entries, assigned names, resolved dirs, tsconfig, and per-specifier CJS named imports"
 )]
 fn run_local_bundler(
     entries: &[DiscoveredLocalEntry],
+    assigned_names: &BTreeMap<PathBuf, String>,
     local_bundle_dir: &Path,
     search_dirs: &[PathBuf],
     tsconfig_dirs: &[PathBuf],
@@ -3162,7 +3419,12 @@ fn run_local_bundler(
     tsconfig_path: Option<&Path>,
     requested_bindings: &BTreeMap<String, (BTreeSet<String>, bool)>,
 ) -> Result<BundleResponse> {
-    let assigned_names = assign_entry_names(entries);
+    static LOCAL_BUNDLE_SEQ: AtomicU64 = AtomicU64::new(0);
+    let seq = LOCAL_BUNDLE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let facade_dir =
+        local_bundle_dir.join(format!(".mires-cjs-facades-{}-{seq}", std::process::id()));
+    let _facade_guard = TempDirGuard::new(facade_dir.clone());
+
     let mut grouped: BTreeMap<String, (PathBuf, Vec<String>, BTreeSet<String>, bool)> =
         BTreeMap::new();
     for entry in entries {
@@ -3202,6 +3464,7 @@ fn run_local_bundler(
     let request = BundleRequest {
         entries: req_entries,
         out_dir: local_bundle_dir.to_string_lossy().into_owned(),
+        facade_dir: facade_dir.to_string_lossy().into_owned(),
         search_dirs: search_dirs
             .iter()
             .map(|p| p.to_string_lossy().into_owned())
@@ -3223,7 +3486,7 @@ fn run_local_bundler(
     })?;
     let cfg_dir = std::env::temp_dir();
     let cfg_path = cfg_dir.join(format!(
-        "cargo-mires-local-bundle-{}-{}.json",
+        "cargo-mires-local-bundle-{}-{seq}-{}.json",
         std::process::id(),
         fingerprint(&[&local_bundle_dir.to_string_lossy()])
     ));
@@ -3864,17 +4127,109 @@ export function fnAfterDefault() {}
 
     #[test]
     fn alloc_unique_hashed_entry_name_loops_past_collisions() {
-        let path = Path::new("a").join("util.mjs");
-        let first = alloc_unique_hashed_entry_name("util", &path, &BTreeSet::new());
+        let first = alloc_unique_hashed_entry_name("util", "a/util.mjs", &BTreeSet::new());
         let used = BTreeSet::from([first.clone()]);
-        let second = alloc_unique_hashed_entry_name("util", &path, &used);
+        let second = alloc_unique_hashed_entry_name("util", "a/util.mjs", &used);
         assert_ne!(first, second);
         assert!(second.starts_with("util-"));
 
         let used2 = BTreeSet::from([first, second.clone()]);
-        let third = alloc_unique_hashed_entry_name("util", &path, &used2);
+        let third = alloc_unique_hashed_entry_name("util", "a/util.mjs", &used2);
         assert_ne!(third, second);
         assert!(!used2.contains(&third));
+    }
+
+    #[test]
+    fn assign_entry_names_uses_machine_independent_root_relative_hashes() {
+        let root_a = PathBuf::from("/machine-alpha/work/repo");
+        let root_b = PathBuf::from("/home/ci-runner/checkout/repo");
+
+        let make_entries = |root: &Path| {
+            vec![
+                DiscoveredLocalEntry {
+                    raw_specifier: "./a/util.ts".to_owned(),
+                    source_path: root.join("src").join("a").join("util.ts"),
+                    base_dir: root.to_path_buf(),
+                    force_bundle: true,
+                    importers: vec!["demo.mjs".to_owned()],
+                },
+                DiscoveredLocalEntry {
+                    raw_specifier: "./b/util.ts".to_owned(),
+                    source_path: root.join("src").join("b").join("util.ts"),
+                    base_dir: root.to_path_buf(),
+                    force_bundle: true,
+                    importers: vec!["demo.mjs".to_owned()],
+                },
+            ]
+        };
+
+        let entries_a = make_entries(&root_a);
+        let entries_b = make_entries(&root_b);
+        let names_a = assign_entry_names(&entries_a, std::slice::from_ref(&root_a));
+        let names_b = assign_entry_names(&entries_b, std::slice::from_ref(&root_b));
+
+        assert_eq!(
+            names_a[&root_a.join("src").join("a").join("util.ts")],
+            names_b[&root_b.join("src").join("a").join("util.ts")],
+            "colliding helper hashes must be identical across checkout directories"
+        );
+        assert_eq!(
+            names_a[&root_a.join("src").join("b").join("util.ts")],
+            names_b[&root_b.join("src").join("b").join("util.ts")],
+            "colliding helper hashes must be identical across checkout directories"
+        );
+        assert_ne!(
+            names_a[&root_a.join("src").join("a").join("util.ts")],
+            names_a[&root_a.join("src").join("b").join("util.ts")],
+        );
+    }
+
+    #[test]
+    fn tsconfig_sibling_workspace_alias_falls_back_to_installed_npm_package() {
+        let dir = TempDirGuard::create_unique(&std::env::temp_dir(), "cargo-mires-sibling-alias")
+            .unwrap();
+        let pkg_app = dir.path().join("app");
+        let sibling_ui = dir.path().join("ui").join("src");
+        let installed_ui = pkg_app.join("node_modules").join("@acme").join("ui");
+        fs::create_dir_all(&pkg_app).unwrap();
+        fs::create_dir_all(&sibling_ui).unwrap();
+        fs::create_dir_all(&installed_ui).unwrap();
+
+        fs::write(sibling_ui.join("index.ts"), "export const Btn = 1;\n").unwrap();
+        fs::write(
+            installed_ui.join("package.json"),
+            r#"{"name":"@acme/ui","main":"index.js"}"#,
+        )
+        .unwrap();
+        fs::write(installed_ui.join("index.js"), "export const Btn = 1;\n").unwrap();
+        fs::write(
+            pkg_app.join("tsconfig.json"),
+            r#"{
+              "compilerOptions": {
+                "paths": {
+                  "@acme/ui": ["../ui/src/index.ts"],
+                  "@acme/uninstalled": ["../ui/src/index.ts"]
+                }
+              }
+            }"#,
+        )
+        .unwrap();
+
+        let ts = discover_tsconfig(std::slice::from_ref(&pkg_app)).expect("load tsconfig");
+        let allowed = vec![canonicalize_clean(&pkg_app)];
+
+        // Installed `@acme/ui` falls back to bare external npm package instead of failing boundary check.
+        assert!(
+            ts.resolve_alias("@acme/ui", &allowed).is_none(),
+            "installed sibling workspace package must remain bare external import"
+        );
+        // Uninstalled `@acme/uninstalled` still fails closed with boundary error.
+        let err = ts
+            .resolve_alias("@acme/uninstalled", &allowed)
+            .expect("alias matches")
+            .expect_err("uninstalled escaping alias must fail closed")
+            .to_string();
+        assert!(err.contains("escapes"), "{err}");
     }
 
     #[test]
@@ -3915,5 +4270,77 @@ export function fnAfterDefault() {}
             !specs.iter().any(|s| s.contains("server_util")),
             "non-client module must not be tainted: {specs:?}"
         );
+    }
+
+    #[test]
+    fn outside_crate_use_client_toggle_is_discovered_and_tracked_in_non_npm_deps() {
+        let dir =
+            TempDirGuard::create_unique(&std::env::temp_dir(), "cargo-mires-outside-uc").unwrap();
+        let app_root = dir.path().join("app");
+        let crate_dir = app_root.join("rust");
+        let app_src = app_root.join("src");
+        let out_dir = crate_dir.join("dist");
+        fs::create_dir_all(crate_dir.join("src")).unwrap();
+        fs::create_dir_all(&app_src).unwrap();
+        fs::create_dir_all(&out_dir).unwrap();
+        fs::write(
+            app_root.join("package.json"),
+            r#"{"name":"web-app","private":true}"#,
+        )
+        .unwrap();
+        fs::write(
+            app_root.join("tsconfig.json"),
+            r#"{"compilerOptions":{"paths":{"@/*":["./src/*"]}}}"#,
+        )
+        .unwrap();
+        let helper_path = app_src.join("helper.ts");
+        fs::write(&helper_path, "export const val = 1;\n").unwrap();
+
+        // Initially no `"use client"` -> empty specifiers.
+        let (specs_before, _) =
+            discover_local_use_client_specifiers(&crate_dir, None, &crate_dir, &out_dir);
+        assert!(!specs_before.contains("@/helper"), "{specs_before:?}");
+
+        // Non-npm local asset publish records `app/src/helper.ts` in `source_dep_files`.
+        let mut primary_art = mires_config::Artifact::new(mires_config::ArtifactKind::Program, b"");
+        primary_art.imports.insert("@/helper".to_owned(), None);
+        let doc = ArtifactManifest {
+            schema: mires_config::ARTIFACT_SCHEMA,
+            object_format: 1,
+            jir_schema: 1,
+            semantic_policy: "default".to_owned(),
+            syntax_ceiling: "latest".to_owned(),
+            entries: BTreeMap::new(),
+            artifacts: BTreeMap::from([("demo.mjs".to_owned(), primary_art)]),
+            react: None,
+        };
+        let outcome = publish_local_assets(&LocalAssetsPlan {
+            out_dir: &out_dir,
+            manifest_dir: &crate_dir,
+            js_dir: None,
+            workspace_root: &crate_dir,
+            npm_config: None,
+            doc: &doc,
+            primary_raw_name: Some("demo.mjs"),
+            primary_out_name: "demo.mjs",
+            rewrite_parts_from: None,
+            out_parts_name: "demo.parts",
+            known_emitted: &BTreeSet::from(["demo.mjs".to_owned()]),
+        })
+        .expect("non-npm local assets publish");
+        assert!(
+            outcome
+                .source_dep_files
+                .contains(&canonicalize_clean(&helper_path)),
+            "outside-crate helper must be tracked in dep_files: {:?}",
+            outcome.source_dep_files
+        );
+
+        // User edits `app/src/helper.ts` outside the crate to add `"use client";`.
+        fs::write(&helper_path, "\"use client\";\nexport const val = 1;\n").unwrap();
+        let (specs_after, _) =
+            discover_local_use_client_specifiers(&crate_dir, None, &crate_dir, &out_dir);
+        assert!(specs_after.contains("@/helper"), "{specs_after:?}");
+        assert!(specs_after.contains("../src/helper.ts"), "{specs_after:?}");
     }
 }

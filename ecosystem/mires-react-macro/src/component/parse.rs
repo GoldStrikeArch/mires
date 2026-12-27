@@ -134,11 +134,14 @@ fn callback_param_arity(ty: &Type) -> Option<usize> {
                 [_] => true,
                 [a, _] => matches!(
                     a.ident.to_string().as_str(),
-                    "mires_react" | "events" | "prelude"
+                    "mires_react" | "events" | "prelude" | "crate"
                 ),
                 [a, b, _] => {
-                    a.ident == "mires_react"
-                        && matches!(b.ident.to_string().as_str(), "events" | "prelude")
+                    matches!(a.ident.to_string().as_str(), "mires_react" | "crate")
+                        && matches!(
+                            b.ident.to_string().as_str(),
+                            "events" | "prelude" | "__private"
+                        )
                 }
                 _ => false,
             };
@@ -563,7 +566,7 @@ pub(super) enum ComponentParamKind {
     Declared {
         shape: Box<PropShape>,
         into: bool,
-        arg_names: Vec<String>,
+        arg_names: Option<Vec<String>>,
     },
     Rest {
         kind: RestPropsKind,
@@ -1034,9 +1037,9 @@ pub(super) fn extract_params(item_fn: &mut ItemFn) -> syn::Result<Vec<ComponentP
                 } else {
                     let arg_names = if let Some((arg_span, names)) = parsed.arg_names {
                         validate_callback_param_arity(&ty, &names, arg_span)?;
-                        names
+                        Some(names)
                     } else {
-                        Vec::new()
+                        None
                     };
                     let shape = PropShape::from_type(ty.clone(), parsed.default.map(|(_, d)| d));
                     ComponentParamKind::Declared {

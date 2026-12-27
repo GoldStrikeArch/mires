@@ -558,12 +558,6 @@ mires::js_bindings! {
     #[js(method = "isPrototypeOf")]
     fn js_is_prototype_of(proto: mires::JsValue, value: mires::JsValue) -> bool;
 
-    #[js(call = "Reflect.get", global)]
-    fn js_reflect_get_val(target: mires::JsValue, key: mires::JsValue) -> mires::JsValue;
-
-    #[js(call = "Reflect.set", global)]
-    fn js_reflect_set_val(target: mires::JsValue, key: mires::JsValue, value: mires::JsValue);
-
     #[js(call = "Object.prototype.hasOwnProperty.call", global)]
     fn js_has_own_prop(target: mires::JsValue, key: &str) -> bool;
 
@@ -597,15 +591,6 @@ mires::js_bindings! {
         a0: mires::JsValue,
         a1: &str,
     ) -> mires::JsValue;
-
-    #[js(method = "call")]
-    fn js_call3_val(
-        func: mires::JsValue,
-        this_arg: mires::JsValue,
-        a0: mires::JsValue,
-        a1: mires::JsValue,
-        a2: mires::JsValue,
-    );
 }
 
 /// Returns whether `key` is an own property on `obj` (`Object.prototype.hasOwnProperty.call`,
@@ -676,10 +661,27 @@ fn extract_rest_skip_p_fn() -> mires::JsValue {
         mires::js!(
             r#"(() => {
   const hasOwn = Object.prototype.hasOwnProperty;
+  const objProto = Object.prototype;
+  const is = Object.is;
   const cache = new WeakMap();
+  const matches = (raw, cached) => {
+    if (Object.getPrototypeOf(cached) !== objProto) return false;
+    let expected = 0;
+    for (const k in raw) {
+      if (hasOwn.call(raw, k) && k !== "__proto__" && k !== "__p") {
+        expected++;
+        if (!hasOwn.call(cached, k) || !is(cached[k], raw[k])) return false;
+      }
+    }
+    let actual = 0;
+    for (const k in cached) {
+      if (hasOwn.call(cached, k)) actual++;
+    }
+    return actual === expected;
+  };
   return (raw) => {
     const cached = cache.get(raw);
-    if (cached !== undefined) return cached;
+    if (cached !== undefined && matches(raw, cached)) return cached;
     const out = {};
     for (const k in raw) {
       if (hasOwn.call(raw, k) && k !== "__proto__" && k !== "__p") {
@@ -701,10 +703,27 @@ fn extract_rest_skip0_fn() -> mires::JsValue {
         mires::js!(
             r#"(() => {
   const hasOwn = Object.prototype.hasOwnProperty;
+  const objProto = Object.prototype;
+  const is = Object.is;
   const cache = new WeakMap();
+  const matches = (raw, cached) => {
+    if (Object.getPrototypeOf(cached) !== objProto) return false;
+    let expected = 0;
+    for (const k in raw) {
+      if (hasOwn.call(raw, k) && k !== "__proto__") {
+        expected++;
+        if (!hasOwn.call(cached, k) || !is(cached[k], raw[k])) return false;
+      }
+    }
+    let actual = 0;
+    for (const k in cached) {
+      if (hasOwn.call(cached, k)) actual++;
+    }
+    return actual === expected;
+  };
   return (raw) => {
     const cached = cache.get(raw);
-    if (cached !== undefined) return cached;
+    if (cached !== undefined && matches(raw, cached)) return cached;
     const out = {};
     for (const k in raw) {
       if (hasOwn.call(raw, k) && k !== "__proto__") {
@@ -726,16 +745,29 @@ fn extract_rest_skip1_fn() -> mires::JsValue {
         mires::js!(
             r#"(() => {
   const hasOwn = Object.prototype.hasOwnProperty;
+  const objProto = Object.prototype;
+  const is = Object.is;
   const cache = new WeakMap();
+  const matches = (raw, cached, ex) => {
+    if (Object.getPrototypeOf(cached) !== objProto) return false;
+    let expected = 0;
+    for (const k in raw) {
+      if (hasOwn.call(raw, k) && k !== "__proto__" && k !== ex) {
+        expected++;
+        if (!hasOwn.call(cached, k) || !is(cached[k], raw[k])) return false;
+      }
+    }
+    let actual = 0;
+    for (const k in cached) {
+      if (hasOwn.call(cached, k)) actual++;
+    }
+    return actual === expected;
+  };
   return (raw, ex) => {
     let entry = cache.get(raw);
     if (entry !== undefined) {
-      if (entry instanceof Map) {
-        const hit = entry.get(ex);
-        if (hit !== undefined) return hit;
-      } else if (entry.k === ex) {
-        return entry.v;
-      }
+      const hit = entry instanceof Map ? entry.get(ex) : (entry.k === ex ? entry.v : undefined);
+      if (hit !== undefined && matches(raw, hit, ex)) return hit;
     }
     const out = {};
     for (const k in raw) {
@@ -747,6 +779,8 @@ fn extract_rest_skip1_fn() -> mires::JsValue {
       cache.set(raw, { k: ex, v: out });
     } else if (entry instanceof Map) {
       entry.set(ex, out);
+    } else if (entry.k === ex) {
+      entry.v = out;
     } else {
       const m = new Map();
       m.set(entry.k, entry.v);
@@ -762,33 +796,56 @@ fn extract_rest_skip1_fn() -> mires::JsValue {
 
 #[cfg(mires)]
 #[inline(always)]
-fn rest_custom_cache_ops() -> mires::JsValue {
+fn extract_rest_skip_many_fn() -> mires::JsValue {
     mires::js_once(|| {
         mires::js!(
             r#"(() => {
+  const hasOwn = Object.prototype.hasOwnProperty;
+  const objProto = Object.prototype;
+  const is = Object.is;
   const cache = new WeakMap();
-  return {
-    get(raw, key) {
-      const entry = cache.get(raw);
-      if (entry === undefined) return undefined;
-      if (entry instanceof Map) return entry.get(key);
-      return entry.k === key ? entry.v : undefined;
-    },
-    set(raw, key, val) {
-      const entry = cache.get(raw);
-      if (entry === undefined) {
-        cache.set(raw, { k: key, v: val });
-      } else if (entry instanceof Map) {
-        entry.set(key, val);
-      } else if (entry.k === key) {
-        entry.v = val;
-      } else {
-        const m = new Map();
-        m.set(entry.k, entry.v);
-        m.set(key, val);
-        cache.set(raw, m);
+  const matches = (raw, cached, exSet) => {
+    if (Object.getPrototypeOf(cached) !== objProto) return false;
+    let expected = 0;
+    for (const k in raw) {
+      if (hasOwn.call(raw, k) && k !== "__proto__" && !exSet.has(k)) {
+        expected++;
+        if (!hasOwn.call(cached, k) || !is(cached[k], raw[k])) return false;
       }
-    },
+    }
+    let actual = 0;
+    for (const k in cached) {
+      if (hasOwn.call(cached, k)) actual++;
+    }
+    return actual === expected;
+  };
+  return (raw, exArr) => {
+    const cacheKey = JSON.stringify(exArr);
+    const exSet = new Set(exArr);
+    let entry = cache.get(raw);
+    if (entry !== undefined) {
+      const hit = entry instanceof Map ? entry.get(cacheKey) : (entry.k === cacheKey ? entry.v : undefined);
+      if (hit !== undefined && matches(raw, hit, exSet)) return hit;
+    }
+    const out = {};
+    for (const k in raw) {
+      if (hasOwn.call(raw, k) && k !== "__proto__" && !exSet.has(k)) {
+        out[k] = raw[k];
+      }
+    }
+    if (entry === undefined) {
+      cache.set(raw, { k: cacheKey, v: out });
+    } else if (entry instanceof Map) {
+      entry.set(cacheKey, out);
+    } else if (entry.k === cacheKey) {
+      entry.v = out;
+    } else {
+      const m = new Map();
+      m.set(entry.k, entry.v);
+      m.set(cacheKey, out);
+      cache.set(raw, m);
+    }
+    return out;
   };
 })()"#
         )
@@ -807,13 +864,14 @@ pub fn empty_rest_props() -> RestProps {
 /// a JS `WeakMap`.
 ///
 /// Repeated calls with the same `raw` JS object reference (such as self-re-renders in React)
-/// return the exact same JS reference (`Object.is`-equal), preventing infinite `use_effect` loops
-/// and preserving downstream memoization. When `raw` has zero remaining keys, a fresh per-`raw`
-/// unfrozen `{}` is cached so in-place mutations (`set`/`delete`/`assign`, `render_with_children`,
-/// and React dev keyed creators) succeed without `TypeError` or cross-instance leakage. Returns a
-/// fresh empty unfrozen `{}` when `raw` is `null`, `undefined`, or not an object. Kept
-/// `#[inline(never)]` so the enclosing React component body stays straight-line for SSA
-/// memoization.
+/// return the exact same JS reference (`Object.is`-equal) whenever the cached bag still
+/// shallow-matches `raw`, preventing infinite `use_effect` loops and preserving downstream
+/// memoization. If a component mutates the returned bag in place (`set`/`delete`/`assign`,
+/// `render_with_children`, etc.), the next render (including StrictMode double-invocations)
+/// detects the divergence on cache lookup, rebuilds a fresh bag from `raw`, and replaces the cache
+/// entry so mutations never leak across renders. Returns a fresh empty unfrozen `{}` when `raw` is
+/// `null`, `undefined`, or not an object. Kept `#[inline(never)]` so the enclosing React component
+/// body stays straight-line for SSA memoization.
 #[inline(never)]
 #[must_use]
 pub fn extract_rest_props(raw: mires::JsValue, excluded: &[&str]) -> RestProps {
@@ -845,44 +903,16 @@ pub fn extract_rest_props(raw: mires::JsValue, excluded: &[&str]) -> RestProps {
             ));
         }
 
-        let mut cache_key = mires::JsValue::erase(excluded[0]);
-        let sep = mires::JsValue::erase("\0");
-        for &ex in &excluded[1..] {
-            cache_key = cache_key + sep + mires::JsValue::erase(ex);
+        let mut excluded_arr = mires::JsArray::<mires::JsValue>::new();
+        for &ex in excluded {
+            excluded_arr.push(mires::JsValue::erase(ex));
         }
-        let ops = rest_custom_cache_ops();
-        let get_fn = mires::js_prop_get(ops, "get");
-        let cached = js_call2_val_ret(get_fn, ops, raw, cache_key);
-        if !cached.is_undefined() {
-            return RestProps::from_value_unchecked(cached);
-        }
-
-        let keys = mires::JsObject::from_value_unchecked(raw).keys();
-        let len = keys.len();
-        let out = mires::js_obj0();
-        let out_val = out.as_value();
-        let proto_key = mires::JsValue::erase("__proto__");
-        let mut i = 0;
-        while i < len {
-            let key = keys.get(i);
-            if !key.strictly_equals(proto_key) {
-                let mut skip = false;
-                for &ex in excluded {
-                    if key.strictly_equals(mires::JsValue::erase(ex)) {
-                        skip = true;
-                        break;
-                    }
-                }
-                if !skip {
-                    let val = js_reflect_get_val(raw, key);
-                    js_reflect_set_val(out_val, key, val);
-                }
-            }
-            i += 1;
-        }
-        let set_fn = mires::js_prop_get(ops, "set");
-        js_call3_val(set_fn, ops, raw, cache_key, out_val);
-        RestProps::from_value_unchecked(out_val)
+        RestProps::from_value_unchecked(js_call2_val_ret(
+            extract_rest_skip_many_fn(),
+            mires::JsValue::undefined(),
+            raw,
+            excluded_arr.as_value(),
+        ))
     }
     #[cfg(not(mires))]
     {
@@ -976,6 +1006,679 @@ pub fn export_decode_prop_named<T>(raw: mires::JsValue, component: &str, prop: &
     {
         let _ = (component, prop);
         mires::marshal_from_js_unchecked(raw)
+    }
+}
+
+/// Fallback tier (Tier 3) of [`ExportDecodeProbe`]: delegates arbitrary non-[`Callback`] prop
+/// types (including `HashMap`/`BTreeMap`/`HashSet`/`BTreeSet` and user-defined structs named
+/// `Callback`) to the caller's `__decode_export_input!` closure.
+#[doc(hidden)]
+#[repr(transparent)]
+pub struct ExportDecodeFallback<T>(core::marker::PhantomData<fn() -> T>);
+
+/// Middle tier (Tier 2) of [`ExportDecodeProbe`]: decodes `Callback<T>` (for `T != ()`) from a
+/// 1-argument `JsCallback<(T,), ()>` boundary function.
+#[doc(hidden)]
+#[repr(transparent)]
+pub struct ExportDecodeCb1<T>(ExportDecodeFallback<T>);
+
+/// 3-tier Deref-chain probe for type-based `#[component(export)]` prop decoding (zero syntactic
+/// `Callback` name matching):
+///
+/// - **Tier 1** (`ExportDecodeProbe<Callback<()>>`): decodes 0-arg `JsCallback<(), ()>` (including
+///   bare `Callback`, `Callback<()>`, and type aliases) via [`js_callback0_to_callback`].
+/// - **Tier 2** (`ExportDecodeCb1<Callback<T>>`): decodes 1-arg `JsCallback<(T,), ()>` via
+///   [`js_callback_to_callback`].
+/// - **Tier 3** (`ExportDecodeFallback<T>`): invokes the `__decode_export_input!` fallback closure
+///   for all other types (including user-defined `struct Callback` / `struct Callback<T>`).
+#[doc(hidden)]
+#[repr(transparent)]
+pub struct ExportDecodeProbe<T>(ExportDecodeCb1<T>);
+
+impl<T> ExportDecodeProbe<T> {
+    /// Zero-sized probe value.
+    pub const NEW: Self = Self(ExportDecodeCb1(ExportDecodeFallback(
+        core::marker::PhantomData,
+    )));
+}
+
+impl<T> core::ops::Deref for ExportDecodeProbe<T> {
+    type Target = ExportDecodeCb1<T>;
+
+    #[inline(always)]
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl<T> core::ops::Deref for ExportDecodeCb1<T> {
+    type Target = ExportDecodeFallback<T>;
+
+    #[inline(always)]
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl ExportDecodeProbe<Callback<()>> {
+    #[inline(always)]
+    #[must_use]
+    pub fn decode_req(
+        &self,
+        raw: mires::JsValue,
+        component: &str,
+        prop: &str,
+        _fallback: impl FnOnce() -> Callback<()>,
+    ) -> Callback<()> {
+        js_callback0_to_callback(export_decode_prop_named::<mires::JsCallback<(), ()>>(
+            raw, component, prop,
+        ))
+    }
+
+    #[inline(always)]
+    #[must_use]
+    pub fn decode_opt(
+        &self,
+        raw: mires::JsValue,
+        component: &str,
+        prop: &str,
+        _fallback: impl FnOnce() -> Option<Callback<()>>,
+    ) -> Option<Callback<()>> {
+        export_decode_prop_named::<Option<mires::JsCallback<(), ()>>>(raw, component, prop)
+            .map(js_callback0_to_callback)
+    }
+
+    #[cfg(test)]
+    #[must_use]
+    pub const fn probe_tier(&self) -> u8 {
+        1
+    }
+}
+
+impl<T: 'static> ExportDecodeCb1<Callback<T>> {
+    #[inline(always)]
+    #[must_use]
+    pub fn decode_req(
+        &self,
+        raw: mires::JsValue,
+        component: &str,
+        prop: &str,
+        _fallback: impl FnOnce() -> Callback<T>,
+    ) -> Callback<T> {
+        js_callback_to_callback(export_decode_prop_named::<mires::JsCallback<(T,), ()>>(
+            raw, component, prop,
+        ))
+    }
+
+    #[inline(always)]
+    #[must_use]
+    pub fn decode_opt(
+        &self,
+        raw: mires::JsValue,
+        component: &str,
+        prop: &str,
+        _fallback: impl FnOnce() -> Option<Callback<T>>,
+    ) -> Option<Callback<T>> {
+        export_decode_prop_named::<Option<mires::JsCallback<(T,), ()>>>(raw, component, prop)
+            .map(js_callback_to_callback)
+    }
+
+    #[cfg(test)]
+    #[must_use]
+    pub const fn probe_tier(&self) -> u8 {
+        2
+    }
+}
+
+impl<T> ExportDecodeFallback<T> {
+    #[inline(always)]
+    #[must_use]
+    pub fn decode_req(
+        &self,
+        _raw: mires::JsValue,
+        _component: &str,
+        _prop: &str,
+        fallback: impl FnOnce() -> T,
+    ) -> T {
+        fallback()
+    }
+
+    #[inline(always)]
+    #[must_use]
+    pub fn decode_opt(
+        &self,
+        _raw: mires::JsValue,
+        _component: &str,
+        _prop: &str,
+        fallback: impl FnOnce() -> Option<T>,
+    ) -> Option<T> {
+        fallback()
+    }
+
+    #[cfg(test)]
+    #[must_use]
+    pub const fn probe_tier(&self) -> u8 {
+        3
+    }
+}
+
+/// Marker trait uniquely satisfied for every `T != ()` and intentionally ambiguous for `T = ()`
+/// so `#[prop(arg = "..")]` fails closed at compile time on `Callback<()>` (including bare
+/// `Callback` and type aliases).
+#[doc(hidden)]
+pub trait NonUnitCallbackPayload<M> {}
+
+impl<T> NonUnitCallbackPayload<()> for T {}
+impl NonUnitCallbackPayload<u8> for () {}
+
+/// Type-level validation and runtime decoding for exported callback props carrying explicit
+/// `#[prop(arg = "..")]` or `#[prop(args(..))]` parameter names.
+///
+/// Implemented solely for genuine `mires_react::Callback`, `mires::JsCallback`, `mires::JsFn`, and
+/// `mires::DisposableCallback` types at matching arity `N`, failing closed at compile time on
+/// user-defined types named `Callback` or arity mismatches:
+///
+/// ```compile_fail
+/// use mires_react::prelude::{component, rsx, Element};
+///
+/// #[derive(Clone)]
+/// pub struct Callback<T>(pub T);
+///
+/// #[component(export)]
+/// pub fn BadUserArg(#[prop(arg = "x")] cb: Callback<i32>) -> Element {
+///     let _ = cb;
+///     rsx! { <div /> }
+/// }
+/// ```
+///
+/// ```compile_fail
+/// use mires_react::prelude::{component, rsx, Element};
+///
+/// #[derive(Clone)]
+/// pub struct Callback(pub i32);
+///
+/// #[component(export)]
+/// pub fn BadUserArgsEmpty(#[prop(args())] cb: Callback) -> Element {
+///     let _ = cb;
+///     rsx! { <div /> }
+/// }
+/// ```
+///
+/// ```compile_fail
+/// use mires_react::Callback;
+///
+/// type OnClose = Callback;
+///
+/// fn rejects_unit_callback_with_arg_1() {
+///     mires_react::__private::assert_export_callback_arity::<OnClose, 1, _>();
+/// }
+/// ```
+#[doc(hidden)]
+#[diagnostic::on_unimplemented(
+    message = "`#[prop(arg = \"..\")]` / `#[prop(args(..))]` with {N} parameter(s) is not valid for `{Self}`",
+    label = "expected a {N}-argument `mires_react::Callback`, `JsCallback`, `JsFn`, or `DisposableCallback`",
+    note = "user-defined types named `Callback` are not `mires_react::Callback`; for `Callback<()>`, omit `arg`/`args` or use `#[prop(args())]`"
+)]
+pub trait DecodeSpreadCallbackProp<const N: usize, M>: Sized {
+    fn decode_spread_req(raw: mires::JsValue, component: &str, prop: &str) -> Self;
+    fn decode_spread_opt(raw: mires::JsValue, component: &str, prop: &str) -> Option<Self>;
+}
+
+impl DecodeSpreadCallbackProp<0, ()> for Callback<()> {
+    #[inline(always)]
+    fn decode_spread_req(raw: mires::JsValue, component: &str, prop: &str) -> Self {
+        js_callback0_to_callback(export_decode_prop_named::<mires::JsCallback<(), ()>>(
+            raw, component, prop,
+        ))
+    }
+
+    #[inline(always)]
+    fn decode_spread_opt(raw: mires::JsValue, component: &str, prop: &str) -> Option<Self> {
+        export_decode_prop_named::<Option<mires::JsCallback<(), ()>>>(raw, component, prop)
+            .map(js_callback0_to_callback)
+    }
+}
+
+impl<T: 'static, M> DecodeSpreadCallbackProp<1, M> for Callback<T>
+where
+    T: NonUnitCallbackPayload<M>,
+{
+    #[inline(always)]
+    fn decode_spread_req(raw: mires::JsValue, component: &str, prop: &str) -> Self {
+        js_callback_to_callback(export_decode_prop_named::<mires::JsCallback<(T,), ()>>(
+            raw, component, prop,
+        ))
+    }
+
+    #[inline(always)]
+    fn decode_spread_opt(raw: mires::JsValue, component: &str, prop: &str) -> Option<Self> {
+        export_decode_prop_named::<Option<mires::JsCallback<(T,), ()>>>(raw, component, prop)
+            .map(js_callback_to_callback)
+    }
+}
+
+macro_rules! impl_decode_spread_callback_tuple {
+    ($n:literal: $($ty:ident),+) => {
+        impl<$($ty: 'static),+> DecodeSpreadCallbackProp<$n, ()> for Callback<($($ty,)+)> {
+            #[inline(always)]
+            fn decode_spread_req(raw: mires::JsValue, component: &str, prop: &str) -> Self {
+                let cb = export_decode_prop_named::<mires::JsCallback<($($ty,)+), ()>>(
+                    raw, component, prop,
+                );
+                Callback::new(move |args: ($($ty,)+)| cb.call(args))
+            }
+
+            #[inline(always)]
+            fn decode_spread_opt(
+                raw: mires::JsValue,
+                component: &str,
+                prop: &str,
+            ) -> Option<Self> {
+                export_decode_prop_named::<Option<mires::JsCallback<($($ty,)+), ()>>>(
+                    raw, component, prop,
+                )
+                .map(|cb| Callback::new(move |args: ($($ty,)+)| cb.call(args)))
+            }
+        }
+    };
+}
+
+impl_decode_spread_callback_tuple!(2: A0, A1);
+impl_decode_spread_callback_tuple!(3: A0, A1, A2);
+impl_decode_spread_callback_tuple!(4: A0, A1, A2, A3);
+
+macro_rules! impl_decode_spread_direct_callbacks {
+    ($n:literal: ($($ty:ident),*)) => {
+        impl<$($ty,)* Ret> DecodeSpreadCallbackProp<$n, ()>
+            for mires::JsCallback<($($ty,)*), Ret>
+        {
+            #[inline(always)]
+            fn decode_spread_req(raw: mires::JsValue, component: &str, prop: &str) -> Self {
+                export_decode_prop_named::<Self>(raw, component, prop)
+            }
+
+            #[inline(always)]
+            fn decode_spread_opt(
+                raw: mires::JsValue,
+                component: &str,
+                prop: &str,
+            ) -> Option<Self> {
+                export_decode_prop_named::<Option<Self>>(raw, component, prop)
+            }
+        }
+
+        impl<$($ty,)* Ret> DecodeSpreadCallbackProp<$n, ()>
+            for mires::JsFn<($($ty,)*), Ret>
+        {
+            #[inline(always)]
+            fn decode_spread_req(raw: mires::JsValue, component: &str, prop: &str) -> Self {
+                export_decode_prop_named::<Self>(raw, component, prop)
+            }
+
+            #[inline(always)]
+            fn decode_spread_opt(
+                raw: mires::JsValue,
+                component: &str,
+                prop: &str,
+            ) -> Option<Self> {
+                export_decode_prop_named::<Option<Self>>(raw, component, prop)
+            }
+        }
+
+        impl<$($ty,)* Ret> DecodeSpreadCallbackProp<$n, ()>
+            for mires::DisposableCallback<($($ty,)*), Ret>
+        {
+            #[inline(always)]
+            fn decode_spread_req(raw: mires::JsValue, component: &str, prop: &str) -> Self {
+                export_decode_prop_named::<Self>(raw, component, prop)
+            }
+
+            #[inline(always)]
+            fn decode_spread_opt(
+                raw: mires::JsValue,
+                component: &str,
+                prop: &str,
+            ) -> Option<Self> {
+                export_decode_prop_named::<Option<Self>>(raw, component, prop)
+            }
+        }
+    };
+}
+
+impl_decode_spread_direct_callbacks!(0: ());
+impl_decode_spread_direct_callbacks!(1: (A0));
+impl_decode_spread_direct_callbacks!(2: (A0, A1));
+impl_decode_spread_direct_callbacks!(3: (A0, A1, A2));
+impl_decode_spread_direct_callbacks!(4: (A0, A1, A2, A3));
+impl_decode_spread_direct_callbacks!(5: (A0, A1, A2, A3, A4));
+impl_decode_spread_direct_callbacks!(6: (A0, A1, A2, A3, A4, A5));
+impl_decode_spread_direct_callbacks!(7: (A0, A1, A2, A3, A4, A5, A6));
+impl_decode_spread_direct_callbacks!(8: (A0, A1, A2, A3, A4, A5, A6, A7));
+
+/// Compile-time assertion ensuring `T` is a genuine `N`-argument exported callback type on both
+/// host (`cfg(not(mires))`) and `cfg(mires)` targets.
+#[doc(hidden)]
+#[inline(always)]
+pub fn assert_export_callback_arity<T: DecodeSpreadCallbackProp<N, M>, const N: usize, M>() {}
+
+/// Decodes a required `N`-argument exported callback prop with explicit `arg`/`args` names.
+#[doc(hidden)]
+#[inline(always)]
+#[must_use]
+pub fn decode_spread_callback_req<T: DecodeSpreadCallbackProp<N, M>, const N: usize, M>(
+    raw: mires::JsValue,
+    component: &str,
+    prop: &str,
+) -> T {
+    T::decode_spread_req(raw, component, prop)
+}
+
+/// Decodes an optional `N`-argument exported callback prop with explicit `arg`/`args` names.
+#[doc(hidden)]
+#[inline(always)]
+#[must_use]
+pub fn decode_spread_callback_opt<T: DecodeSpreadCallbackProp<N, M>, const N: usize, M>(
+    raw: mires::JsValue,
+    component: &str,
+    prop: &str,
+) -> Option<T> {
+    T::decode_spread_opt(raw, component, prop)
+}
+
+#[doc(hidden)]
+pub struct PropDirect;
+
+#[doc(hidden)]
+pub struct PropInto;
+
+#[doc(hidden)]
+pub struct PropCbFn;
+
+#[doc(hidden)]
+pub struct PropCbFn0;
+
+#[doc(hidden)]
+pub struct PropCbJsCb;
+
+#[doc(hidden)]
+pub struct PropCbJsCb0;
+
+#[doc(hidden)]
+pub struct PropCbJsFn;
+
+#[doc(hidden)]
+pub struct PropCbJsFnAny;
+
+#[doc(hidden)]
+pub struct PropCbJsFn0;
+
+#[doc(hidden)]
+pub struct OptCompPropSome<M>(core::marker::PhantomData<M>);
+
+#[doc(hidden)]
+pub struct OptCompPropOption;
+
+#[doc(hidden)]
+pub struct OptCompPropIntoSome<M>(core::marker::PhantomData<M>);
+
+#[doc(hidden)]
+pub struct OptCompPropIntoOption;
+
+/// Type-based conversion for required and defaulted `#[component]` props: accepts `Target`
+/// directly for every type (including user-defined `struct Callback` / `struct Callback<T>`),
+/// and additionally accepts closures, `JsCallback`, and `JsFn` when `Target` resolves to
+/// `mires_react::Callback<T>` (including bare `Callback` and type aliases).
+#[doc(hidden)]
+#[diagnostic::on_unimplemented(
+    message = "`{Self}` cannot be passed for a `{Target}` component prop",
+    label = "expected `{Target}`"
+)]
+pub trait IntoComponentProp<Target, M> {
+    fn into_component_prop(self) -> Target;
+}
+
+impl<T> IntoComponentProp<T, PropDirect> for T {
+    #[inline(always)]
+    fn into_component_prop(self) -> T {
+        self
+    }
+}
+
+impl<T: 'static, F: Fn(T) + 'static> IntoComponentProp<Callback<T>, PropCbFn> for F {
+    #[inline(always)]
+    fn into_component_prop(self) -> Callback<T> {
+        Callback::new(self)
+    }
+}
+
+impl<F: Fn() + 'static> IntoComponentProp<Callback<()>, PropCbFn0> for F {
+    #[inline(always)]
+    fn into_component_prop(self) -> Callback<()> {
+        Callback::new(move |()| self())
+    }
+}
+
+impl<T: 'static> IntoComponentProp<Callback<T>, PropCbJsCb> for mires::JsCallback<(T,), ()> {
+    #[inline(always)]
+    fn into_component_prop(self) -> Callback<T> {
+        Callback::from_js_callback(self)
+    }
+}
+
+impl IntoComponentProp<Callback<()>, PropCbJsCb0> for mires::JsCallback<(), ()> {
+    #[inline(always)]
+    fn into_component_prop(self) -> Callback<()> {
+        Callback::from_js_callback0(self)
+    }
+}
+
+impl<T: mires::HostValue + Copy + 'static, Ret> IntoComponentProp<Callback<T>, PropCbJsFn>
+    for mires::JsFn<(T,), Ret>
+{
+    #[inline(always)]
+    fn into_component_prop(self) -> Callback<T> {
+        Callback::from_raw_js_fn_1(self.as_value())
+    }
+}
+
+impl<E: crate::events::ReactEvent, Ret> IntoComponentProp<Callback<E>, PropCbJsFnAny>
+    for mires::JsFn<(mires::JsValue,), Ret>
+{
+    #[inline(always)]
+    fn into_component_prop(self) -> Callback<E> {
+        Callback::from_raw_js_fn_1(self.as_value())
+    }
+}
+
+impl<T: 'static, Ret> IntoComponentProp<Callback<T>, PropCbJsFn0> for mires::JsFn<(), Ret> {
+    #[inline(always)]
+    fn into_component_prop(self) -> Callback<T> {
+        Callback::from_raw_js_fn_0(self.as_value())
+    }
+}
+
+/// Type-based conversion for `#[prop(into)]` required and defaulted `#[component]` props:
+/// accepts `Into<Target>` for every type plus 0-arg closures and `JsFn` when `Target` resolves to
+/// `mires_react::Callback<T>`.
+#[doc(hidden)]
+#[diagnostic::on_unimplemented(
+    message = "`{Self}` cannot be passed for a `#[prop(into)]` `{Target}` component prop",
+    label = "expected a value convertible into `{Target}`"
+)]
+pub trait IntoComponentPropInto<Target, M> {
+    fn into_component_prop_into(self) -> Target;
+}
+
+impl<T, V: Into<T>> IntoComponentPropInto<T, PropInto> for V {
+    #[inline(always)]
+    fn into_component_prop_into(self) -> T {
+        self.into()
+    }
+}
+
+impl<F: Fn() + 'static> IntoComponentPropInto<Callback<()>, PropCbFn0> for F {
+    #[inline(always)]
+    fn into_component_prop_into(self) -> Callback<()> {
+        Callback::new(move |()| self())
+    }
+}
+
+impl<T: mires::HostValue + Copy + 'static, Ret> IntoComponentPropInto<Callback<T>, PropCbJsFn>
+    for mires::JsFn<(T,), Ret>
+{
+    #[inline(always)]
+    fn into_component_prop_into(self) -> Callback<T> {
+        Callback::from_raw_js_fn_1(self.as_value())
+    }
+}
+
+impl<E: crate::events::ReactEvent, Ret> IntoComponentPropInto<Callback<E>, PropCbJsFnAny>
+    for mires::JsFn<(mires::JsValue,), Ret>
+{
+    #[inline(always)]
+    fn into_component_prop_into(self) -> Callback<E> {
+        Callback::from_raw_js_fn_1(self.as_value())
+    }
+}
+
+impl<T: 'static, Ret> IntoComponentPropInto<Callback<T>, PropCbJsFn0> for mires::JsFn<(), Ret> {
+    #[inline(always)]
+    fn into_component_prop_into(self) -> Callback<T> {
+        Callback::from_raw_js_fn_0(self.as_value())
+    }
+}
+
+/// Type-based conversion for `Option<Inner>` `#[component]` props: accepts `Option<Inner>`, `None`,
+/// `Inner`, and callback conversions when `Inner` resolves to `mires_react::Callback<T>`.
+#[doc(hidden)]
+#[diagnostic::on_unimplemented(
+    message = "`{Self}` cannot be passed for an optional `{Inner}` component prop",
+    label = "expected `{Inner}`, `Option<{Inner}>`, or `None`"
+)]
+pub trait IntoOptionalComponentProp<Inner, M> {
+    fn into_optional_component_prop(self) -> Option<Inner>;
+}
+
+impl<Inner, M, V: IntoComponentProp<Inner, M>> IntoOptionalComponentProp<Inner, OptCompPropSome<M>>
+    for V
+{
+    #[inline(always)]
+    fn into_optional_component_prop(self) -> Option<Inner> {
+        Some(self.into_component_prop())
+    }
+}
+
+impl<Inner> IntoOptionalComponentProp<Inner, OptCompPropOption> for Option<Inner> {
+    #[inline(always)]
+    fn into_optional_component_prop(self) -> Option<Inner> {
+        self
+    }
+}
+
+/// Type-based conversion for `#[prop(into)] Option<Inner>` `#[component]` props.
+#[doc(hidden)]
+#[diagnostic::on_unimplemented(
+    message = "`{Self}` cannot be passed for an optional `#[prop(into)]` `{Inner}` component prop",
+    label = "expected a value convertible into `{Inner}`, `Option<{Inner}>`, or `None`"
+)]
+pub trait IntoOptionalComponentPropInto<Inner, M> {
+    fn into_optional_component_prop_into(self) -> Option<Inner>;
+}
+
+impl<Inner, M, V: IntoComponentPropInto<Inner, M>>
+    IntoOptionalComponentPropInto<Inner, OptCompPropIntoSome<M>> for V
+{
+    #[inline(always)]
+    fn into_optional_component_prop_into(self) -> Option<Inner> {
+        Some(self.into_component_prop_into())
+    }
+}
+
+impl<Inner> IntoOptionalComponentPropInto<Inner, OptCompPropIntoOption> for Option<Inner> {
+    #[inline(always)]
+    fn into_optional_component_prop_into(self) -> Option<Inner> {
+        self
+    }
+}
+
+/// Type-based 1-argument closure target for `__MiresClosureBuilder_*` setters.
+///
+/// Parameterized by the caller's closure type `F` (with no bound on `F` on the impl header) so
+/// `FieldTy: ComponentClosureTarget<F>` is a non-trivial bound (never rejected at `#[component]`
+/// definition sites for non-callback props such as `String` or a user's own `struct Callback<T>`),
+/// while `<Callback<T> as ComponentClosureTarget<F>>::Arg` still normalizes immediately to `T`
+/// before `F` is inferred, letting rustc infer unannotated closure parameters (`move |n| n.abs()`).
+///
+/// Passing a closure literal to a user-defined `struct Callback<T>` prop still fails closed at
+/// compile time:
+///
+/// ```compile_fail
+/// use mires_react::prelude::{component, rsx, Element};
+///
+/// #[derive(Clone)]
+/// struct Callback<T>(T);
+///
+/// #[component]
+/// fn UserGenericComp(cb: Callback<i32>) -> Element {
+///     let _ = cb;
+///     rsx! { <div /> }
+/// }
+///
+/// fn bad() -> Element {
+///     rsx! { <UserGenericComp cb={move |n: i32| { let _ = n; }} /> }
+/// }
+/// ```
+#[doc(hidden)]
+#[diagnostic::on_unimplemented(
+    message = "a closure cannot be passed for a `{Self}` component prop",
+    label = "`{Self}` is not a callback prop type"
+)]
+pub trait ComponentClosureTarget<F>: Sized {
+    type Arg;
+    type Ret;
+    fn from_component_closure(f: F) -> Self
+    where
+        F: Fn(Self::Arg) -> Self::Ret + 'static;
+}
+
+impl<T: 'static, F> ComponentClosureTarget<F> for Callback<T> {
+    type Arg = T;
+    type Ret = ();
+
+    #[inline(always)]
+    fn from_component_closure(f: F) -> Self
+    where
+        F: Fn(T) + 'static,
+    {
+        Callback::new(f)
+    }
+}
+
+impl<A: 'static, R: 'static, F> ComponentClosureTarget<F> for mires::JsCallback<(A,), R> {
+    type Arg = A;
+    type Ret = R;
+
+    #[inline(always)]
+    fn from_component_closure(f: F) -> Self
+    where
+        F: Fn(A) -> R + 'static,
+    {
+        mires::JsCallback::new(f)
+    }
+}
+
+impl<A: mires::HostValue + Copy + 'static, R: mires::HostValue + 'static, F>
+    ComponentClosureTarget<F> for mires::JsFn<(A,), R>
+{
+    type Arg = A;
+    type Ret = R;
+
+    #[inline(always)]
+    fn from_component_closure(f: F) -> Self
+    where
+        F: Fn(A) -> R + 'static,
+    {
+        mires::JsFn::new(f)
     }
 }
 
@@ -1911,5 +2614,175 @@ mod tests {
         }
         let _keep: fn(mires::JsValue, Component<i32>) = check_types;
         warn_dropped_props_dev(mires::HostHandle::__host_stub(0).as_value(), "GreetingCard");
+    }
+
+    #[test]
+    fn export_decode_probe_and_arity_traits_resolve_by_type_not_name() {
+        #[derive(Clone)]
+        struct UserUnitCb;
+
+        #[derive(Clone)]
+        struct UserGenericCb<T>(T);
+
+        type BareCbAlias = Callback;
+        type TypedCbAlias = Callback<i32>;
+
+        // Tier 1: genuine Callback<()> (including bare Callback and type aliases).
+        assert_eq!(ExportDecodeProbe::<Callback>::NEW.probe_tier(), 1);
+        assert_eq!(ExportDecodeProbe::<Callback<()>>::NEW.probe_tier(), 1);
+        assert_eq!(ExportDecodeProbe::<BareCbAlias>::NEW.probe_tier(), 1);
+
+        // Tier 2: genuine Callback<T> (T != ()).
+        assert_eq!(ExportDecodeProbe::<Callback<i32>>::NEW.probe_tier(), 2);
+        assert_eq!(
+            ExportDecodeProbe::<Callback<(i32, i32)>>::NEW.probe_tier(),
+            2
+        );
+        assert_eq!(ExportDecodeProbe::<TypedCbAlias>::NEW.probe_tier(), 2);
+
+        // Tier 3: arbitrary Rust types, including user-defined structs named Callback / Callback<T>.
+        assert_eq!(
+            ExportDecodeProbe::<alloc::string::String>::NEW.probe_tier(),
+            3
+        );
+        assert_eq!(ExportDecodeProbe::<i32>::NEW.probe_tier(), 3);
+        assert_eq!(ExportDecodeProbe::<UserUnitCb>::NEW.probe_tier(), 3);
+        assert_eq!(ExportDecodeProbe::<UserGenericCb<i32>>::NEW.probe_tier(), 3);
+
+        // Marker const for backend/src/dts.rs generic callback formatting.
+        assert_eq!(Callback::<()>::__MIRES_EXPORT_AS_CALLBACK, "1");
+        assert_eq!(Callback::<i32>::__MIRES_EXPORT_AS_CALLBACK, "1");
+
+        // Compile-time arity checks for genuine callbacks.
+        assert_export_callback_arity::<Callback, 0, _>();
+        assert_export_callback_arity::<BareCbAlias, 0, _>();
+        assert_export_callback_arity::<Callback<i32>, 1, _>();
+        assert_export_callback_arity::<TypedCbAlias, 1, _>();
+        assert_export_callback_arity::<Callback<(i32, i32)>, 2, _>();
+        assert_export_callback_arity::<Callback<(i32, i32, i32)>, 3, _>();
+        assert_export_callback_arity::<Callback<(i32, i32, i32, i32)>, 4, _>();
+        assert_export_callback_arity::<mires::JsCallback<(), ()>, 0, _>();
+        assert_export_callback_arity::<mires::JsCallback<(alloc::string::String, i32), ()>, 2, _>();
+        assert_export_callback_arity::<mires::JsFn<(i32,), ()>, 1, _>();
+        assert_export_callback_arity::<mires::DisposableCallback<(i32,), ()>, 1, _>();
+    }
+
+    #[test]
+    fn rest_props_weakmap_cache_preserves_identity_and_isolates_mutations_in_js() {
+        fn extract_js_literal<'a>(src: &'a str, fn_name: &str) -> &'a str {
+            let needle = alloc::format!("fn {fn_name}()");
+            let fn_start = src
+                .find(&needle)
+                .unwrap_or_else(|| panic!("missing `{needle}` in private.rs"));
+            let after_fn = &src[fn_start..];
+            let open = after_fn
+                .find("r#\"")
+                .unwrap_or_else(|| panic!("missing raw JS literal in `{fn_name}`"));
+            let body_start = open + 3;
+            let close = after_fn[body_start..]
+                .find("\"#")
+                .unwrap_or_else(|| panic!("unterminated raw JS literal in `{fn_name}`"));
+            &after_fn[body_start..body_start + close]
+        }
+
+        let src = include_str!("private.rs");
+        let skip_p_js = extract_js_literal(src, "extract_rest_skip_p_fn");
+        let skip0_js = extract_js_literal(src, "extract_rest_skip0_fn");
+        let skip1_js = extract_js_literal(src, "extract_rest_skip1_fn");
+        let skip_many_js = extract_js_literal(src, "extract_rest_skip_many_fn");
+
+        let script = alloc::format!(
+            r#"
+const assert = require("node:assert/strict");
+const skipP = {skip_p_js};
+const skip0 = {skip0_js};
+const skip1 = {skip1_js};
+const skipMany = {skip_many_js};
+
+const onClick = () => "clicked";
+for (const [name, fn] of [
+  ["skipP", (r) => skipP(r)],
+  ["skip0", (r) => skip0(r)],
+  ["skip1", (r) => skip1(r, "title")],
+  ["skipMany", (r) => skipMany(r, ["title", "variant"])],
+]) {{
+  const raw = {{ __p: 1, title: "t", variant: "v", className: "x", onClick, score: NaN, undef: undefined, negZero: -0 }};
+  Object.defineProperty(raw, "__proto__", {{ value: {{ evil: 1 }}, enumerable: true }});
+
+  // Read-only renders return the exact same Object.is reference (no use_effect loops).
+  const r1 = fn(raw);
+  const r2 = fn(raw);
+  assert.ok(Object.is(r1, r2), name + ": read-only hit must preserve Object.is identity");
+
+  // Mutating className in place does not survive into render 2 or StrictMode re-invocation.
+  r1.className = r1.className + " btn";
+  assert.equal(r1.className, "x btn");
+  const r3 = fn(raw);
+  assert.ok(!Object.is(r1, r3), name + ": mutated cached bag must rebuild");
+  assert.equal(r3.className, "x");
+  assert.equal(r1.className, "x btn");
+  assert.ok(Object.is(r3, fn(raw)), name + ": fresh unmutated bag is cached again");
+
+  // Deleting an existing handler or undefined-valued own key does not leak across renders.
+  delete r3.onClick;
+  const r4 = fn(raw);
+  assert.equal(r4.onClick, onClick);
+  delete r4.undef;
+  const r5 = fn(raw);
+  assert.ok(Object.prototype.hasOwnProperty.call(r5, "undef"));
+
+  // Adding a new key or performing a same-key-count delete+add swap is caught.
+  r5["data-extra"] = "1";
+  const r6 = fn(raw);
+  assert.ok(!("data-extra" in r6));
+  delete r6.className;
+  r6.swapped = "y";
+  const r7 = fn(raw);
+  assert.equal(r7.className, "x");
+  assert.ok(!("swapped" in r7));
+
+  // -0 -> +0, prototype change, and non-enumerable mutation are caught.
+  r7.negZero = +0;
+  const r8 = fn(raw);
+  assert.ok(Object.is(r8.negZero, -0));
+  Object.setPrototypeOf(r8, null);
+  const r9 = fn(raw);
+  assert.equal(Object.getPrototypeOf(r9), Object.prototype);
+  Object.defineProperty(r9, "className", {{ enumerable: false }});
+  const r10 = fn(raw);
+  assert.ok(Object.prototype.propertyIsEnumerable.call(r10, "className"));
+}}
+
+// Multi-exclusion isolation on the same raw object.
+const shared = {{ a: 1, b: 2, c: 3 }};
+const s1a = skip1(shared, "a");
+const s1b = skip1(shared, "b");
+assert.deepEqual(s1a, {{ b: 2, c: 3 }});
+assert.deepEqual(s1b, {{ a: 1, c: 3 }});
+s1a.b = 999;
+assert.ok(Object.is(skip1(shared, "b"), s1b));
+assert.deepEqual(skip1(shared, "a"), {{ b: 2, c: 3 }});
+
+const sm1 = skipMany(shared, ["a", "b"]);
+const sm2 = skipMany(shared, ["b", "c"]);
+assert.deepEqual(sm1, {{ c: 3 }});
+assert.deepEqual(sm2, {{ a: 1 }});
+sm1.c = 42;
+assert.ok(Object.is(skipMany(shared, ["b", "c"]), sm2));
+assert.deepEqual(skipMany(shared, ["a", "b"]), {{ c: 3 }});
+"#
+        );
+
+        let output = std::process::Command::new("node")
+            .arg("-e")
+            .arg(&script)
+            .output()
+            .expect("invoke node to verify RestProps WeakMap cache JS");
+        assert!(
+            output.status.success(),
+            "RestProps WeakMap JS test failed:\nstdout: {}\nstderr: {}",
+            alloc::string::String::from_utf8_lossy(&output.stdout),
+            alloc::string::String::from_utf8_lossy(&output.stderr),
+        );
     }
 }

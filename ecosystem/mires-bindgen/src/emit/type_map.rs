@@ -19,8 +19,8 @@ use super::ts_ops::{
     build_type_param_subst, build_type_param_subst_lenient, extract_object_interface_parts,
     extract_string_literal_union, flatten_union, insert_or_override_member, instantiate_type_alias,
     is_string_branded_intersection, is_utility_name, merge_union_object_members, strip_nullish,
-    strip_undefined, substitute_iface_member, substitute_type, substitute_type_ref, unwrap_parens,
-    StringLiteralUnion,
+    strip_undefined, substitute_iface_member, substitute_param, substitute_type,
+    substitute_type_ref, unwrap_parens, StringLiteralUnion,
 };
 
 pub(super) struct PromiseExtendsInfo {
@@ -482,15 +482,6 @@ impl IndexedProgram {
         ctx: TypeMapCtx<'_>,
         mut sink: Option<&mut EmitSink>,
     ) -> RustType {
-        if !type_params.is_empty() {
-            if let Some(sink) = sink {
-                sink.degraded_types += 1;
-                sink.warnings.push(
-                    "generic function type degraded to `JsValue` (`JsFn` cannot carry higher-rank type parameters)".to_owned(),
-                );
-            }
-            return RustType::js_value();
-        }
         if params.len() > 4 || params.iter().any(|p| p.kind.is_rest()) {
             if let Some(sink) = sink {
                 sink.degraded_types += 1;
@@ -501,15 +492,36 @@ impl IndexedProgram {
             }
             return RustType::js_value();
         }
+        // Erase higher-rank function-level type parameters to `unknown` (`JsValue`) so generic
+        // function types (e.g. `UseFormRegister`, `sortBy`, `<T>(x: T) => T`) stay typed `JsFn`
+        // handles without emitting spurious unresolved-type warnings or leaking shadowed outer
+        // type parameters.
+        let subst: BTreeMap<String, TsType> = type_params
+            .iter()
+            .map(|tp| (tp.name.clone(), TsType::Primitive(TsPrimitive::Unknown)))
+            .collect();
         let mut arg_tys = Vec::with_capacity(params.len());
         for p in params {
             if p.kind.is_optional() {
                 arg_tys.push(RustType::js_value());
-            } else {
+            } else if subst.is_empty() {
                 arg_tys.push(self.map_type_ctx(&p.ty, TypePos::FnArg, ctx, sink.as_deref_mut()));
+            } else {
+                let erased_p = substitute_param(p, &subst);
+                arg_tys.push(self.map_type_ctx(
+                    &erased_p.ty,
+                    TypePos::FnArg,
+                    ctx,
+                    sink.as_deref_mut(),
+                ));
             }
         }
-        let ret = self.map_type_ctx(return_type, TypePos::FnReturn, ctx, sink);
+        let ret = if subst.is_empty() {
+            self.map_type_ctx(return_type, TypePos::FnReturn, ctx, sink)
+        } else {
+            let erased_ret = substitute_type(return_type, &subst);
+            self.map_type_ctx(&erased_ret, TypePos::FnReturn, ctx, sink)
+        };
         RustType::JsFn {
             args: arg_tys,
             ret: Box::new(ret),
@@ -741,6 +753,13 @@ impl IndexedProgram {
 
             if self.options.use_mires_web {
                 if let Some(web_ty) = map_mires_web_type(name) {
+                    // `mires_web::Response` is affine (not `Copy` / `HostValue`), so it cannot
+                    // appear in `#[js_interface]` builder fields or `JsFn` signatures.
+                    if web_ty == "mires_web::Response"
+                        && matches!(pos, TypePos::Field | TypePos::FnArg | TypePos::FnReturn)
+                    {
+                        return RustType::js_value();
+                    }
                     return RustType::Named {
                         path: web_ty.to_owned(),
                         args: Vec::new(),
@@ -1691,10 +1710,14 @@ impl IndexedProgram {
                 });
             }
             if self.options.use_mires_web {
-                return map_mires_web_type(name).map(|p| RustType::Named {
-                    path: p.to_owned(),
-                    args: Vec::new(),
-                });
+                // `mires_web::Response` is affine and has no `from_value_unchecked`, so it
+                // cannot appear in `#[js_interface(extends = ...)]` or `#[js(extends = ...)]`.
+                return map_mires_web_type(name)
+                    .filter(|p| *p != "mires_web::Response")
+                    .map(|p| RustType::Named {
+                        path: p.to_owned(),
+                        args: Vec::new(),
+                    });
             }
             return None;
         }
@@ -1817,6 +1840,43 @@ impl IndexedProgram {
     ) -> Option<TsInterface> {
         let mut visited = BTreeSet::new();
         visited.insert(alias.name.clone());
+        if let TsType::Intersection(parts) = unwrap_parens(&alias.ty) {
+            let mut promise_refs: Vec<TsTypeRef> = Vec::new();
+            let mut other_parts: Vec<TsType> = Vec::new();
+            for part in parts {
+                if let TsType::Reference(r) = unwrap_parens(part) {
+                    if let [name] = r.path.as_slice() {
+                        if (name == "Promise" || name == "PromiseLike")
+                            && self.lookup_visible_symbol(scope_id, name).is_none()
+                        {
+                            promise_refs.push(r.clone());
+                            continue;
+                        }
+                    }
+                }
+                other_parts.push(part.clone());
+            }
+            if !promise_refs.is_empty() && !other_parts.is_empty() {
+                let members = if other_parts.len() == 1 {
+                    let single = &other_parts[0];
+                    if !self.is_plain_extendable_part(single, scope_id) {
+                        self.expand_utility_type_members(single, scope_id, &mut visited)?
+                    } else {
+                        return None;
+                    }
+                } else {
+                    self.expand_intersection_members(&other_parts, scope_id, &mut visited)?
+                };
+                return Some(TsInterface {
+                    doc: alias.doc.clone(),
+                    name: alias.name.clone(),
+                    export: alias.export.clone(),
+                    type_params: alias.type_params.clone(),
+                    extends: promise_refs,
+                    members,
+                });
+            }
+        }
         let members = self.expand_utility_type_members(&alias.ty, scope_id, &mut visited)?;
         Some(TsInterface {
             doc: alias.doc.clone(),

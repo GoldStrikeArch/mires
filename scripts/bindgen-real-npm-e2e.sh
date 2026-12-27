@@ -160,6 +160,10 @@ generate_binding framer_motion framer-motion --react \
 generate_binding fixture_button fixtures/button.tsx --react --strict
 generate_binding fixture_web_events fixtures/web-events.d.ts \
 	--module "./fixtures/web-events.js" --use-mires-web --strict
+# Plain (no --use-mires-web) retains compact Request/Response members while degrading
+# Headers/Response to JsValue instead of silently stripping inherited Web APIs.
+generate_binding fixture_web_events_plain fixtures/web-events.d.ts \
+	--module "./fixtures/web-events.js"
 
 echo "==> [bindgen-real-npm] Verifying strict fixture and targeted --include shape assertions"
 rhf_use_form_rs="$crate_dir/src/react_hook_form_use_form.rs"
@@ -302,13 +306,49 @@ pub fn verify_web_events_api() {
         .on_done(|| {})
         .build();
     create_dismissable_layer(layer_props);
+
+    // Blocker #5: BOTH builder setters AND `this`-preserving callable methods on `CallbackDualOpts`
+    let dual = crate::fixture_web_events::CallbackDualOpts::builder()
+        .label(JsString::new("alpha"))
+        .on_change(|_v: JsString, _ev: JsValue| {})
+        .refetch(|| TypedPromise::<f64>::resolve(42.0))
+        .build();
+    dual.on_change("hello");
+    dual.on_change_with("hello", 7.0);
+    let _refetch_p: TypedPromise<f64> = dual.refetch();
+
+    // Blocker #6: `interface Query extends Promise<Row[]>` compiles and implements IntoFuture
+    let q = crate::fixture_web_events::fetch_query();
+    let _tag: JsString = q.tag();
+    let _fut = core::future::IntoFuture::into_future(q);
+
+    // Blocker #7: `extends Request` and `extends Response` retain compact Web API members both
+    // with and without `--use-mires-web`.
+    fn _check_web_inherited(
+        req_web: crate::fixture_web_events::MyReq,
+        res_web: crate::fixture_web_events::MyRes,
+        req_plain: crate::fixture_web_events_plain::MyReq,
+        res_plain: crate::fixture_web_events_plain::MyRes,
+    ) {
+        let _: JsString = req_web.user_id();
+        let _: JsString = req_web.url();
+        let _: JsString = req_web.method();
+        let _: JsString = res_web.trace_id();
+        let _: f64 = res_web.status();
+        let _: bool = res_web.ok();
+        let _: JsString = req_plain.user_id();
+        let _: JsString = req_plain.url();
+        let _: JsString = req_plain.method();
+        let _: JsString = res_plain.trace_id();
+        let _: f64 = res_plain.status();
+        let _: bool = res_plain.ok();
+    }
 }
 
 /// Compile-time check for real-package ergonomics: plain values and closures in generated
 /// functions/methods (`sonner`, `react-hook-form`), common `use_query` overload
 /// (`@tanstack/react-query`), `export =` (`dayjs`), and re-exported CJS methods (`lodash-es`).
 pub fn verify_real_npm_dx_ergonomics(
-    query_opts: crate::tanstack_react_query::UseQueryOptions<mires::JsValue>,
     nums: mires::JsArray<f64>,
 ) {
     use mires::prelude::*;
@@ -330,8 +370,19 @@ pub fn verify_real_npm_dx_ergonomics(
         </form>
     };
 
-    // @tanstack/react-query: bare use_query selects general UseQueryOptions overload
-    let _res = crate::tanstack_react_query::use_query(query_opts);
+    // @tanstack/react-query: JsArray::from_iter query_key, bare use_query, refetch(), and
+    // mutation_fn returning TypedPromise<JsValue>
+    let query_opts = crate::tanstack_react_query::UseQueryOptions::<JsValue>::builder()
+        .query_key(JsArray::from_iter(["users"]))
+        .query_fn(|_ctx| TypedPromise::<JsValue>::resolve(JsValue::from(1.0)))
+        .build();
+    let res = crate::tanstack_react_query::use_query(query_opts);
+    let _refetched = res.refetch();
+
+    let mut_opts = crate::tanstack_react_query::UseMutationOptions::<JsValue>::builder()
+        .mutation_fn(|_vars: JsValue| TypedPromise::<JsValue>::resolve(JsValue::from(true)))
+        .build();
+    let _mut_res = crate::tanstack_react_query::use_mutation(mut_opts);
 
     // dayjs: default call, plain-string arg, and default namespace member
     let _now = crate::dayjs::dayjs();
@@ -356,7 +407,31 @@ mkdir -p "$smoke_crate/src" "$smoke_out" "$smoke_target_dir"
 
 cp "$crate_dir/src/dayjs.rs" "$smoke_crate/src/dayjs.rs"
 cp "$crate_dir/src/lodash_es.rs" "$smoke_crate/src/lodash_es.rs"
+cp "$crate_dir/src/fixture_web_events_plain.rs" "$smoke_crate/src/fixture_web_events_plain.rs"
 cp "$root/Cargo.lock" "$smoke_crate/Cargo.lock"
+
+mkdir -p "$smoke_out/fixtures"
+cat >"$smoke_out/fixtures/web-events.js" <<'EOF'
+export function makeDualOpts(label) {
+  return {
+    label,
+    calls: [],
+    refetchCount: 0,
+    onChange(value, event) {
+      this.calls.push(`${this.label}:${value}:${event ?? "none"}`);
+    },
+    async refetch() {
+      this.refetchCount += 1;
+      return this.refetchCount * 10 + this.label.length;
+    },
+  };
+}
+export function performRequest() { return Promise.resolve(new Response("ok")); }
+export function createDismissableLayer() {}
+export function fetchQuery() { return Object.assign(Promise.resolve([{ id: 1 }]), { tag: "q" }); }
+export function inspectReq(req) { return req.userId; }
+export function inspectRes(res) { return res.status; }
+EOF
 
 cat >"$smoke_crate/Cargo.toml" <<EOF
 [workspace]
@@ -378,6 +453,7 @@ cat >"$smoke_crate/src/lib.rs" <<'EOF'
 #![forbid(unsafe_code)]
 
 pub mod dayjs;
+pub mod fixture_web_events_plain;
 pub mod lodash_es;
 
 use mires::prelude::*;
@@ -396,6 +472,17 @@ pub fn smoke_lodash_chunk(nums: JsArray<f64>) -> JsArray<JsArray<f64>> {
 pub fn smoke_lodash_uniq(nums: JsArray<f64>) -> JsArray<f64> {
     crate::lodash_es::uniq(Some(nums.as_value()))
 }
+
+#[mires::js_export]
+pub fn smoke_dual_method_this_binding() -> TypedPromise<JsObject> {
+    let obj = crate::fixture_web_events_plain::make_dual_opts("ok");
+    obj.on_change("a");
+    obj.on_change_with("b", 5.0);
+    let p = obj.refetch();
+    let raw = obj.as_object();
+    raw.set("refetchPromise", p.as_value());
+    TypedPromise::resolve(raw)
+}
 EOF
 
 (
@@ -413,12 +500,21 @@ ln -s "$oracle_dir/node_modules" "$smoke_out/node_modules"
 	cd -- "$smoke_out"
 	node --input-type=module -e '
 import assert from "node:assert/strict";
-import { smokeDayjsYear, smokeLodashChunk, smokeLodashUniq } from "./bindgen_runtime_smoke.mjs";
+import {
+  smokeDayjsYear,
+  smokeDualMethodThisBinding,
+  smokeLodashChunk,
+  smokeLodashUniq,
+} from "./bindgen_runtime_smoke.mjs";
 
 assert.equal(smokeDayjsYear(), 2026);
 assert.deepEqual(smokeLodashChunk([1, 2, 3, 4, 5]), [[1, 2], [3, 4], [5]]);
 assert.deepEqual(smokeLodashUniq([3, 1, 2, 1, 3]), [3, 1, 2]);
-console.log("  live Node runtime smoke OK: dayjs_with(...).year() === 2026, lodash-es chunk & uniq verified");
+const dual = await smokeDualMethodThisBinding();
+assert.deepEqual(dual.calls, ["ok:a:none", "ok:b:5"]);
+assert.equal(await dual.refetchPromise, 12);
+assert.equal(dual.refetchCount, 1);
+console.log("  live Node runtime smoke OK: dayjs, lodash-es, and this-preserving generated methods verified");
 '
 )
 

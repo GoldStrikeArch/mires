@@ -3099,6 +3099,12 @@ mod tests {
             rsx! { <span>{total}</span> }
         }
 
+        #[component(export)]
+        fn UserExportBareCallbackComp(cb: Callback, opt: Option<Callback>) -> Element {
+            let total = cb.0 + opt.map_or(0, |c| c.0);
+            rsx! { <span>{total}</span> }
+        }
+
         let props = UserCallbackComp::__mires_props_builder()
             .cb(Callback(40))
             .opt(Callback(2))
@@ -3106,10 +3112,250 @@ mod tests {
         assert_eq!(props.cb, Callback(40));
         assert_eq!(props.opt, Some(Callback(2)));
 
+        let export_props = UserExportBareCallbackCompProps {
+            cb: Callback(10),
+            opt: Some(Callback(5)),
+        };
+        let converted: __MiresProps_UserExportBareCallbackComp = export_props.into();
+        assert_eq!(converted.cb, Callback(10));
+        assert_eq!(converted.opt, Some(Callback(5)));
+
         fn render_user_cb() -> Element {
             rsx! { <UserCallbackComp cb={Callback(7)} opt={Callback(3)} /> }
         }
         let _keep: fn() -> Element = render_user_cb;
+        let _keep_export: fn(UserExportBareCallbackCompProps) -> Element =
+            __mires_export_UserExportBareCallbackComp;
+    }
+
+    #[test]
+    fn type_based_callback_resolution_supports_bare_aliases_fn_ptrs_and_user_generic_callbacks() {
+        use core::cell::RefCell;
+
+        // 1. User-defined generic `struct Callback<T>` and `enum Callback` work in both
+        //    `#[component]` and `#[component(export)]` without E0277 or Callback hijacking.
+        mod user_generic {
+            use crate::prelude::{component, rsx, Element};
+
+            #[derive(Clone, Debug, PartialEq, Eq)]
+            pub struct Callback<T>(pub T);
+
+            #[component]
+            pub fn UserGenericComp(
+                cb: Callback<i32>,
+                opt: Option<Callback<alloc::string::String>>,
+                #[prop(default = Callback(9))] def: Callback<i32>,
+            ) -> Element {
+                let _ = (cb, opt, def);
+                rsx! { <div /> }
+            }
+
+            #[component(export)]
+            pub fn ExportUserGenericComp(
+                cb: Callback<i32>,
+                opt: Option<Callback<alloc::string::String>>,
+            ) -> Element {
+                let _ = (cb, opt);
+                rsx! { <div /> }
+            }
+
+            pub fn render_user_generic() -> Element {
+                rsx! {
+                    <>
+                        <UserGenericComp
+                            cb={Callback(42)}
+                            opt={Callback(alloc::string::String::from("ok"))}
+                        />
+                        <UserGenericComp cb={Callback(1)} opt={None} def={Callback(2)} />
+                    </>
+                }
+            }
+        }
+
+        mod user_enum {
+            use crate::prelude::{component, rsx, Element};
+
+            #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+            pub enum Callback {
+                Alpha,
+                Beta,
+            }
+
+            #[component]
+            pub fn UserEnumComp(cb: Callback, opt: Option<Callback>) -> Element {
+                let _ = (cb, opt);
+                rsx! { <div /> }
+            }
+
+            #[component(export)]
+            pub fn ExportUserEnumComp(cb: Callback, opt: Option<Callback>) -> Element {
+                let _ = (cb, opt);
+                rsx! { <div /> }
+            }
+
+            pub fn render_user_enum() -> Element {
+                rsx! { <UserEnumComp cb={Callback::Alpha} opt={Some(Callback::Beta)} /> }
+            }
+        }
+
+        let user_gen_props = user_generic::UserGenericComp::__mires_props_builder()
+            .cb(user_generic::Callback(11))
+            .opt(user_generic::Callback(String::from("hi")))
+            .build();
+        assert_eq!(user_gen_props.cb, user_generic::Callback(11));
+        assert_eq!(
+            user_gen_props.opt,
+            Some(user_generic::Callback(String::from("hi")))
+        );
+        assert_eq!(user_gen_props.def, user_generic::Callback(9));
+        let _keep_ug: fn() -> Element = user_generic::render_user_generic;
+        let _keep_ug_exp: fn(user_generic::ExportUserGenericCompProps) -> Element =
+            user_generic::__mires_export_ExportUserGenericComp;
+        let _keep_ue: fn() -> Element = user_enum::render_user_enum;
+        let _keep_ue_exp: fn(user_enum::ExportUserEnumCompProps) -> Element =
+            user_enum::__mires_export_ExportUserEnumComp;
+
+        // 2. Bare `Callback`, `Option<Callback>`, type aliases, and `fn(i32) -> i32` in
+        //    `#[component]`, `#[component(export)]`, and `extern_components!`.
+        type OnClose = Callback;
+        type OnChange = Callback<i32>;
+
+        #[component]
+        fn BareDialog(on_close: Callback, opt_close: Option<Callback>) -> Element {
+            let _ = (on_close, opt_close);
+            rsx! { <div /> }
+        }
+
+        #[component]
+        fn AliasComp(
+            cb: OnChange,
+            on_close: OnClose,
+            opt_cb: Option<OnChange>,
+            opt_close: Option<OnClose>,
+        ) -> Element {
+            let _ = (cb, on_close, opt_cb, opt_close);
+            rsx! { <div /> }
+        }
+
+        #[component]
+        fn FnPropComp(f: fn(i32) -> i32, opt_f: Option<fn(i32) -> i32>) -> Element {
+            let _ = (f, opt_f);
+            rsx! { <div /> }
+        }
+
+        #[component(export)]
+        pub fn ExportDialog(
+            on_close: Callback,
+            opt_close: Option<Callback>,
+            on_alias_close: OnClose,
+            on_alias_change: OnChange,
+        ) -> Element {
+            let _ = (on_close, opt_close, on_alias_close, on_alias_change);
+            rsx! { <div /> }
+        }
+
+        #[component(export)]
+        pub fn ExportRangeDialog(
+            #[prop(arg = "next")] on_named: Callback<i32>,
+            #[prop(args("min", "max"))] on_range: Option<Callback<(i32, i32)>>,
+            on_tuple: Callback<(i32, i32)>,
+            #[prop(args())] on_reset: Callback<()>,
+        ) -> Element {
+            let _ = (on_named, on_range, on_tuple, on_reset);
+            rsx! { <div /> }
+        }
+
+        crate::extern_components! {
+            module = "ui";
+            pub fn ExtBareDialog(on_close: Callback, opt_close: Option<Callback>, on_alias: OnClose);
+        }
+
+        fn add_one(x: i32) -> i32 {
+            x + 1
+        }
+
+        fn check_all_call_sites(set_count: StateSetter<i32>) -> Element {
+            let close = Callback::noop();
+            rsx! {
+                <div>
+                    <BareDialog on_close={move || close.emit(())} opt_close={move || close.emit(())} />
+                    <BareDialog on_close={move |_| close.emit(())} opt_close={move |_| close.emit(())} />
+                    <BareDialog on_close={close} opt_close={None} />
+                    <AliasComp
+                        cb={move |n| { let _ = n.abs(); set_count.set(n); }}
+                        on_close={move || close.emit(())}
+                        opt_cb={move |n| { let _ = n.abs(); set_count.set(n); }}
+                        opt_close={move || close.emit(())}
+                    />
+                    <AliasComp
+                        cb={move |n| set_count.set(n + 1)}
+                        on_close={move |_| close.emit(())}
+                        opt_cb={None}
+                        opt_close={move |_| close.emit(())}
+                    />
+                    <FnPropComp f={|x| x + 1} opt_f={|x| x * 2} />
+                    <FnPropComp f={add_one} opt_f={None} />
+                    <ExtBareDialog
+                        on_close={move || close.emit(())}
+                        opt_close={move || close.emit(())}
+                        on_alias={move || close.emit(())}
+                    />
+                    <ExtBareDialog
+                        on_close={move |_| close.emit(())}
+                        opt_close={None}
+                        on_alias={move |_| close.emit(())}
+                    />
+                </div>
+            }
+        }
+
+        // Runtime execution check for bare Callback, type alias, and fn-pointer builders.
+        let log = Rc::new(RefCell::new(Vec::<i32>::new()));
+        let l1 = Rc::clone(&log);
+        let l2 = Rc::clone(&log);
+        let dlg_props = BareDialog::__mires_props_builder()
+            .on_close(move || l1.borrow_mut().push(1))
+            .opt_close(move || l2.borrow_mut().push(2))
+            .build();
+        dlg_props.on_close.emit(());
+        dlg_props.opt_close.expect("some opt_close").emit(());
+
+        let l3 = Rc::clone(&log);
+        let l4 = Rc::clone(&log);
+        let alias_props =
+            crate::__private::into_closure_builder(AliasComp::__mires_props_builder())
+                .cb(move |n| l3.borrow_mut().push(n))
+                .on_close(move || l4.borrow_mut().push(4))
+                .build();
+        alias_props.cb.emit(3);
+        alias_props.on_close.emit(());
+
+        let fn_props = crate::__private::into_closure_builder(FnPropComp::__mires_props_builder())
+            .f(|x| x + 10)
+            .build();
+        log.borrow_mut().push((fn_props.f)(5));
+
+        assert_eq!(&*log.borrow(), &[1, 2, 3, 4, 15]);
+
+        // Host ExportDialogProps / ExportRangeDialogProps forward Callback directly without JsCallback rewriting.
+        let export_props = ExportDialogProps {
+            on_close: Callback::noop(),
+            opt_close: Some(Callback::noop()),
+            on_alias_close: Callback::noop(),
+            on_alias_change: Callback::noop(),
+        };
+        let _: __MiresProps_ExportDialog = export_props.into();
+        let range_props = ExportRangeDialogProps {
+            on_named: Callback::noop(),
+            on_range: Some(Callback::noop()),
+            on_tuple: Callback::noop(),
+            on_reset: Callback::noop(),
+        };
+        let _: __MiresProps_ExportRangeDialog = range_props.into();
+        let _keep_callers: fn(StateSetter<i32>) -> Element = check_all_call_sites;
+        let _keep_export_dlg: fn(ExportDialogProps) -> Element = __mires_export_ExportDialog;
+        let _keep_export_rng: fn(ExportRangeDialogProps) -> Element =
+            __mires_export_ExportRangeDialog;
     }
 
     #[test]

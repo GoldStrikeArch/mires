@@ -18,6 +18,7 @@ use mires_object::jir::semantic::{
 };
 
 use crate::diag::Sink;
+use crate::env::RscSplitMode;
 use crate::item::{ItemKind, ItemMap, JsName, LinkItem, Linkage};
 use crate::jsast;
 use crate::jslex::{self, Token, TokenKind};
@@ -251,7 +252,7 @@ impl<'a> LinkTarget<'a> {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct RscReconcileConfig {
     pub(crate) crate_name: String,
-    pub(crate) has_user_chunks: bool,
+    pub(crate) rsc_split: RscSplitMode,
     pub(crate) ctx: RscSplitContext,
     /// Primary client item names detected pre-opt (retained monotonically across post-opt
     /// reconciliation so newly devirtualized/inlined hook calls are added without dropping
@@ -293,14 +294,14 @@ impl<'a> ResolvedLinkConfig<'a> {
             table,
             output,
             test_main,
-            false,
+            RscSplitMode::Off,
             "",
             &empty_specs,
             &[],
         )
     }
 
-    /// Resolves explicit, attribute-discovered, and (when `rsc_split` is `true` and an output path
+    /// Resolves explicit, attribute-discovered, and (when `rsc_split` is enabled and an output path
     /// is available) automatic per-export RSC client/server boundary chunks.
     #[expect(
         clippy::too_many_arguments,
@@ -312,7 +313,7 @@ impl<'a> ResolvedLinkConfig<'a> {
         table: &BTreeMap<JsName, LinkItem>,
         output: Option<&'a Path>,
         test_main: Option<&str>,
-        rsc_split: bool,
+        rsc_split: RscSplitMode,
         crate_name: &str,
         rsc_client_specifiers: &BTreeSet<String>,
         rsc_local_dirs: &[PathBuf],
@@ -427,10 +428,9 @@ impl<'a> ResolvedLinkConfig<'a> {
             }
         }
 
-        let has_user_chunks = !chunks.is_empty();
         let mut split_rsc_mode = SplitRscMode::Off;
         let mut rsc_reconcile: Option<RscReconcileConfig> = None;
-        if rsc_split {
+        if rsc_split.is_enabled() {
             let resolved_client_specs = resolve_local_client_specifiers(
                 table,
                 output,
@@ -449,8 +449,10 @@ impl<'a> ResolvedLinkConfig<'a> {
                     &chunks,
                     crate_name,
                     out_path,
+                    rsc_split,
                     &ctx.client_specifiers,
                     &BTreeSet::new(),
+                    false,
                     false,
                 );
                 pre_opt_client_items = analysis.client_items;
@@ -499,7 +501,7 @@ impl<'a> ResolvedLinkConfig<'a> {
             }
             rsc_reconcile = Some(RscReconcileConfig {
                 crate_name: crate_name.to_owned(),
-                has_user_chunks,
+                rsc_split,
                 ctx,
                 pre_opt_client_items,
             });
@@ -531,9 +533,7 @@ impl<'a> ResolvedLinkConfig<'a> {
 
         let file_name = output.file_name().and_then(|name| name.to_str());
         let chunk_ext = effective.chunk_ext().js_ext();
-        let is_auto_rsc_split_only =
-            !has_user_chunks && matches!(split_rsc_mode, SplitRscMode::ActiveMixedBarrel { .. });
-        let shared_name = if is_auto_rsc_split_only && effective.shared_chunk() == "shared" {
+        let shared_name = if split_rsc_mode.is_active() && effective.shared_chunk() == "shared" {
             rsc_shared_chunk_label(crate_name, output)
         } else {
             effective.shared_chunk().as_str().to_owned()
@@ -606,9 +606,11 @@ impl<'a> ResolvedLinkConfig<'a> {
             &base_chunks,
             &reconcile.crate_name,
             out_path,
+            reconcile.rsc_split,
             &reconcile.ctx.client_specifiers,
             &reconcile.pre_opt_client_items,
             emit_warnings,
+            true,
         );
         reconcile.pre_opt_client_items.extend(analysis.client_items);
 
@@ -646,12 +648,11 @@ impl<'a> ResolvedLinkConfig<'a> {
                         entries: client_entries,
                     },
                 );
-                let shared_name =
-                    if !reconcile.has_user_chunks && self.opts.shared_chunk() == "shared" {
-                        rsc_shared_chunk_label(&reconcile.crate_name, out_path)
-                    } else {
-                        self.opts.shared_chunk().as_str().to_owned()
-                    };
+                let shared_name = if self.opts.shared_chunk() == "shared" {
+                    rsc_shared_chunk_label(&reconcile.crate_name, out_path)
+                } else {
+                    self.opts.shared_chunk().as_str().to_owned()
+                };
                 let file_name = out_path.file_name().and_then(|name| name.to_str());
                 let chunk_ext = self.opts.chunk_ext().js_ext();
                 let collides = base_chunks.keys().any(|chunk| {
@@ -2331,9 +2332,11 @@ fn plan_rsc_client_split(
         existing_chunks,
         crate_name,
         output,
+        RscSplitMode::Auto,
         client_specifiers,
         &BTreeSet::new(),
         true,
+        false,
     )
     .plan
 }
@@ -2342,6 +2345,7 @@ fn plan_rsc_client_split(
 /// external JS imports, direct React element/fragment symbol usage, explicit `#[js_export(client)]`
 /// pins, and local `"use client"` modules.
 ///
+/// Under [`RscSplitMode::Auto`]:
 /// - Mixed primary exports (at least one `Client` and at least one `Server`/`Universal`) return
 ///   [`PrimaryRscPlan::MixedSplit`], synthesizing `<crate>.client.<ext>`.
 /// - All-Client primary exports (at least one `Client`, zero `Server`/`Universal`) return
@@ -2349,9 +2353,17 @@ fn plan_rsc_client_split(
 ///   emits `"use client";\n`.
 /// - Zero primary exports, all Server/Universal, or conflicting default exports return
 ///   [`PrimaryRscPlan::NoClientDirective`].
+///
+/// Under [`RscSplitMode::AlwaysPrimary`] (`use-client = true` / `useClient: true`):
+/// - Keeps the primary module `"use client";\n` ([`PrimaryRscPlan::AllClient`]) whenever no
+///   primary export reaches `react-dom/server`, avoiding splitting third-party hook wrappers
+///   (`zustand`, `swr`, `@tanstack/react-query`) out into a server-only barrel alongside a
+///   React component. Only splits when a `Server` (`react-dom/server`) export shares the primary
+///   module with a `Client` export, or leaves a pure-Universal primary untagged when client
+///   exports are explicitly isolated into manual chunks.
 #[expect(
     clippy::too_many_arguments,
-    reason = "RSC export classifier takes table, user chunks, output metadata, specifier set, pre-opt client hints, and warning toggle"
+    reason = "RSC export classifier takes table, user chunks, output metadata, split mode, specifier set, pre-opt client hints, and warning toggles"
 )]
 fn plan_rsc_client_split_with_hints(
     dcx: &Sink,
@@ -2359,9 +2371,11 @@ fn plan_rsc_client_split_with_hints(
     existing_chunks: &BTreeMap<String, ChunkSpec>,
     crate_name: &str,
     output: &Path,
+    rsc_split: RscSplitMode,
     client_specifiers: &BTreeSet<String>,
     pre_opt_client_items: &BTreeSet<JsName>,
     emit_warnings: bool,
+    is_post_opt: bool,
 ) -> PrimaryRscAnalysis {
     let claimed: BTreeSet<&JsName> = existing_chunks
         .values()
@@ -2436,25 +2450,33 @@ fn plan_rsc_client_split_with_hints(
         };
     }
 
-    let mut has_non_client = false;
+    let mut has_server = false;
+    let mut has_universal = false;
     let mut reexported_names = BTreeSet::new();
     let mut reexports_default = false;
     let mut client_entries: BTreeSet<String> = BTreeSet::new();
     let mut client_items: BTreeSet<JsName> = BTreeSet::new();
     let mut flagged_universal_exports: BTreeSet<String> = BTreeSet::new();
     let mut flagged_universal_roots: Vec<JsName> = Vec::new();
+    let mut newly_promoted_exports: BTreeSet<String> = BTreeSet::new();
 
     for (logical, items) in grouped {
         let raw_kind = taint.classify_names(&items);
-        let kind = if raw_kind == RscExportKind::Universal
-            && items.iter().any(|name| pre_opt_client_items.contains(name))
-        {
+        let was_pre_opt_client = items.iter().any(|name| pre_opt_client_items.contains(name));
+        let kind = if raw_kind == RscExportKind::Universal && was_pre_opt_client {
             RscExportKind::Client
         } else {
             raw_kind
         };
         match kind {
             RscExportKind::Client => {
+                if is_post_opt && !was_pre_opt_client {
+                    let display_name = match &logical {
+                        LogicalPrimaryExport::Named(name) => name.clone(),
+                        LogicalPrimaryExport::Default => "default".to_owned(),
+                    };
+                    newly_promoted_exports.insert(display_name);
+                }
                 match logical {
                     LogicalPrimaryExport::Named(name) => {
                         reexported_names.insert(name);
@@ -2469,10 +2491,10 @@ fn plan_rsc_client_split_with_hints(
                 }
             }
             RscExportKind::Server => {
-                has_non_client = true;
+                has_server = true;
             }
             RscExportKind::Universal => {
-                has_non_client = true;
+                has_universal = true;
                 if items
                     .iter()
                     .any(|item_name| taint.non_react_ext_tainted.contains(item_name.as_str()))
@@ -2488,21 +2510,74 @@ fn plan_rsc_client_split_with_hints(
         }
     }
 
-    if client_entries.is_empty() {
-        return PrimaryRscAnalysis {
-            plan: PrimaryRscPlan::NoClientDirective,
-            client_items,
-            primary_export_count,
-            has_any_client_taint,
-        };
+    if rsc_split == RscSplitMode::AlwaysPrimary {
+        if !has_server {
+            if !client_entries.is_empty() {
+                return PrimaryRscAnalysis {
+                    plan: PrimaryRscPlan::AllClient,
+                    client_items,
+                    primary_export_count,
+                    has_any_client_taint,
+                };
+            }
+            let has_separate_client_chunk = existing_chunks.values().any(|spec| {
+                let chunk_items: Vec<&JsName> = spec
+                    .entries
+                    .iter()
+                    .filter_map(|e| entry_item(table, e))
+                    .collect();
+                !chunk_items.is_empty()
+                    && taint.classify_refs(&chunk_items) == RscExportKind::Client
+            });
+            return PrimaryRscAnalysis {
+                plan: if primary_export_count > 0 && !has_separate_client_chunk {
+                    PrimaryRscPlan::AllClient
+                } else {
+                    PrimaryRscPlan::NoClientDirective
+                },
+                client_items,
+                primary_export_count,
+                has_any_client_taint,
+            };
+        }
+        if client_entries.is_empty() {
+            return PrimaryRscAnalysis {
+                plan: PrimaryRscPlan::NoClientDirective,
+                client_items,
+                primary_export_count,
+                has_any_client_taint,
+            };
+        }
+    } else {
+        if client_entries.is_empty() {
+            return PrimaryRscAnalysis {
+                plan: PrimaryRscPlan::NoClientDirective,
+                client_items,
+                primary_export_count,
+                has_any_client_taint,
+            };
+        }
+        if !has_server && !has_universal {
+            return PrimaryRscAnalysis {
+                plan: PrimaryRscPlan::AllClient,
+                client_items,
+                primary_export_count,
+                has_any_client_taint,
+            };
+        }
     }
-    if !has_non_client {
-        return PrimaryRscAnalysis {
-            plan: PrimaryRscPlan::AllClient,
-            client_items,
-            primary_export_count,
-            has_any_client_taint,
-        };
+
+    if emit_warnings && is_post_opt && !newly_promoted_exports.is_empty() {
+        let promoted_fmt: Vec<String> = newly_promoted_exports
+            .iter()
+            .map(|e| format!("`{e}`"))
+            .collect();
+        dcx.warn(format!(
+            "mires: post-optimization RSC classification moved export(s) ({}) into the client \
+             boundary (`\"use client\"`); if these exports should remain server-callable across \
+             dev and release builds, avoid sharing client-only dispatch helpers with them",
+            promoted_fmt.join(", "),
+        ));
     }
 
     if emit_warnings && !flagged_universal_exports.is_empty() {

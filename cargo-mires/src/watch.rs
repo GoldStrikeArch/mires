@@ -62,6 +62,194 @@ pub struct FileStamp {
 /// Snapshot of watched `.rs` and `Cargo.toml` files mapped to their metadata stamps.
 pub type Snapshot = BTreeMap<PathBuf, FileStamp>;
 
+/// Canonicalizes `path` even when leaf directories do not exist yet (e.g. a relative
+/// `--out-dir src/generated` before the first build creates it): resolves relative paths
+/// against `base_dir` (or the current working directory), normalizes `.`/`..` segments, walks up
+/// to the deepest existing ancestor, canonicalizes that ancestor, and re-joins the remaining
+/// non-existent tail components.
+fn canonicalize_existing_prefix(path: &Path, base_dir: Option<&Path>) -> PathBuf {
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else if let Some(base) = base_dir {
+        base.join(path)
+    } else if let Ok(cwd) = env::current_dir() {
+        cwd.join(path)
+    } else {
+        path.to_path_buf()
+    };
+    let normalized = metadata::normalize_lexical_path(&abs);
+    if let Ok(canon) = fs::canonicalize(&normalized) {
+        return canon;
+    }
+    let mut tail: Vec<OsString> = Vec::new();
+    let mut cur = normalized.as_path();
+    while let Some(parent) = cur.parent() {
+        if let Some(name) = cur.file_name() {
+            tail.push(name.to_os_string());
+        }
+        if parent.as_os_str().is_empty() || parent == cur {
+            break;
+        }
+        if let Ok(canon_parent) = fs::canonicalize(parent) {
+            let mut result = canon_parent;
+            for seg in tail.into_iter().rev() {
+                result.push(seg);
+            }
+            return result;
+        }
+        cur = parent;
+    }
+    normalized
+}
+
+fn sha256_file_bytes(path: &Path) -> Option<[u8; 32]> {
+    let bytes = fs::read(path).ok()?;
+    let digest = Sha256::digest(&bytes);
+    let mut out = [0u8; 32];
+    out.copy_from_slice(&digest);
+    Some(out)
+}
+
+/// Content-hash & self-trigger guard that suppresses infinite watch rebuild loops caused by
+/// `build.rs` scripts writing into watched source directories (whether rewriting identical bytes
+/// with a newer mtime or writing changing content such as timestamps on every build), while
+/// preserving genuine mid-build user edits.
+#[derive(Clone, Debug, Default)]
+struct WatchContentGuard {
+    hashes: BTreeMap<PathBuf, (FileStamp, [u8; 32])>,
+    build_written_files: BTreeSet<PathBuf>,
+}
+
+impl WatchContentGuard {
+    fn seed(&mut self, snapshot: &Snapshot) {
+        self.hashes.clear();
+        for (path, &stamp) in snapshot {
+            if let Some(hash) = sha256_file_bytes(path) {
+                self.hashes.insert(path.clone(), (stamp, hash));
+            }
+        }
+    }
+
+    fn content_hash(&mut self, path: &Path, stamp: FileStamp) -> Option<[u8; 32]> {
+        if let Some((cached_stamp, cached_hash)) = self.hashes.get(path) {
+            if *cached_stamp == stamp {
+                return Some(*cached_hash);
+            }
+        }
+        let hash = sha256_file_bytes(path)?;
+        self.hashes.insert(path.to_path_buf(), (stamp, hash));
+        Some(hash)
+    }
+
+    /// Computes genuinely changed paths between `last_snapshot` and `current`, filtering out
+    /// mtime-only touches whose file contents are byte-for-byte identical (updating `last_snapshot`
+    /// in place so identical rewrites never re-trigger).
+    fn filter_real_changes(
+        &mut self,
+        last_snapshot: &mut Snapshot,
+        current: &Snapshot,
+    ) -> Vec<PathBuf> {
+        let raw_changed = diff_snapshots(last_snapshot, current);
+        let mut real_changed = Vec::new();
+        for path in raw_changed {
+            match (
+                last_snapshot.get(&path).copied(),
+                current.get(&path).copied(),
+            ) {
+                (Some(prev_stamp), Some(curr_stamp)) => {
+                    let prev_hash = self
+                        .hashes
+                        .get(&path)
+                        .and_then(|(s, h)| (*s == prev_stamp).then_some(*h));
+                    let curr_hash = self.content_hash(&path, curr_stamp);
+                    if prev_hash.is_some() && prev_hash == curr_hash {
+                        last_snapshot.insert(path, curr_stamp);
+                        continue;
+                    }
+                    real_changed.push(path);
+                }
+                (None, Some(curr_stamp)) => {
+                    let _ = self.content_hash(&path, curr_stamp);
+                    real_changed.push(path);
+                }
+                (Some(_), None) => {
+                    self.hashes.remove(&path);
+                    real_changed.push(path);
+                }
+                (None, None) => {}
+            }
+        }
+        real_changed
+    }
+
+    /// Reconciles `last_snapshot` right after a build finishes:
+    /// - Same-content mtime touches made during the build are baselined immediately.
+    /// - Files that changed during a build that was itself triggered by those same files (or that
+    ///   were already identified as build-script outputs) are baselined to `post_build` so
+    ///   non-idempotent `build.rs` writes into `src/` cannot loop forever.
+    /// - Genuine first-time mid-build user edits remain unbaselined in `last_snapshot` so the next
+    ///   poll tick picks them up and rebuilds once.
+    ///
+    /// Returns any newly detected self-modifying build-output paths (for one-time diagnostics).
+    fn reconcile_after_build(
+        &mut self,
+        triggered_by: Option<&[PathBuf]>,
+        pre_build: &Snapshot,
+        post_build: &Snapshot,
+        last_snapshot: &mut Snapshot,
+    ) -> Vec<PathBuf> {
+        let mut newly_detected = Vec::new();
+        let mutated_during_build = diff_snapshots(pre_build, post_build);
+        for path in mutated_during_build {
+            let prev_stamp = pre_build.get(&path).copied();
+            let curr_stamp = post_build.get(&path).copied();
+            match (prev_stamp, curr_stamp) {
+                (Some(prev_s), Some(curr_s)) => {
+                    let prev_hash = self
+                        .hashes
+                        .get(&path)
+                        .and_then(|(s, h)| (*s == prev_s).then_some(*h));
+                    let curr_hash = sha256_file_bytes(&path);
+                    if prev_hash.is_some() && prev_hash == curr_hash {
+                        // Identical content rewrite (e.g. idempotent `build.rs` write): baseline.
+                        if let Some(h) = curr_hash {
+                            self.hashes.insert(path.clone(), (curr_s, h));
+                        }
+                        last_snapshot.insert(path, curr_s);
+                        continue;
+                    }
+                    let self_triggered = self.build_written_files.contains(&path)
+                        || triggered_by.is_some_and(|tb| tb.iter().any(|p| p == &path));
+                    if self_triggered {
+                        if self.build_written_files.insert(path.clone()) {
+                            newly_detected.push(path.clone());
+                        }
+                        if let Some(h) = curr_hash {
+                            self.hashes.insert(path.clone(), (curr_s, h));
+                        }
+                        last_snapshot.insert(path, curr_s);
+                    }
+                }
+                (None, Some(curr_s)) => {
+                    let self_triggered = self.build_written_files.contains(&path)
+                        || triggered_by.is_some_and(|tb| tb.iter().any(|p| p == &path));
+                    if self_triggered {
+                        if self.build_written_files.insert(path.clone()) {
+                            newly_detected.push(path.clone());
+                        }
+                        if let Some(h) = sha256_file_bytes(&path) {
+                            self.hashes.insert(path.clone(), (curr_s, h));
+                        }
+                        last_snapshot.insert(path, curr_s);
+                    }
+                }
+                (Some(_), None) | (None, None) => {}
+            }
+        }
+        newly_detected
+    }
+}
+
 /// Pre-canonicalized watch configuration reused across polling ticks so `fs::canonicalize`
 /// is only called when loading or reloading `Cargo.toml` metadata, never per directory on every tick.
 #[derive(Clone, Debug)]
@@ -101,13 +289,14 @@ impl WatchState {
             tsconfig_files.insert(dir.join("tsconfig.json"));
             tsconfig_files.insert(dir.join("tsconfig.app.json"));
         }
-        Self::new_with_extras(
+        Self::new_with_extras_and_base(
             ctx.workspace_root.clone(),
             ctx.package.manifest_path.clone(),
             &roots,
             &ignore_dirs,
             bindgen_inputs,
             tsconfig_files,
+            cwd.as_deref(),
         )
     }
 
@@ -119,16 +308,18 @@ impl WatchState {
         ignore_dirs: &[PathBuf],
         bindgen_inputs: BTreeSet<PathBuf>,
     ) -> Self {
-        Self::new_with_extras(
+        Self::new_with_extras_and_base(
             workspace_root,
             manifest_path,
             roots,
             ignore_dirs,
             bindgen_inputs,
             BTreeSet::new(),
+            None,
         )
     }
 
+    #[cfg(test)]
     fn new_with_extras(
         workspace_root: PathBuf,
         manifest_path: PathBuf,
@@ -137,20 +328,40 @@ impl WatchState {
         bindgen_inputs: BTreeSet<PathBuf>,
         tsconfig_files: BTreeSet<PathBuf>,
     ) -> Self {
+        Self::new_with_extras_and_base(
+            workspace_root,
+            manifest_path,
+            roots,
+            ignore_dirs,
+            bindgen_inputs,
+            tsconfig_files,
+            None,
+        )
+    }
+
+    fn new_with_extras_and_base(
+        workspace_root: PathBuf,
+        manifest_path: PathBuf,
+        roots: &[PathBuf],
+        ignore_dirs: &[PathBuf],
+        bindgen_inputs: BTreeSet<PathBuf>,
+        tsconfig_files: BTreeSet<PathBuf>,
+        ignore_base_dir: Option<&Path>,
+    ) -> Self {
         let canonical_roots = roots
             .iter()
             .map(|r| {
-                let canon = fs::canonicalize(r).unwrap_or_else(|_| r.clone());
+                let canon = canonicalize_existing_prefix(r, ignore_base_dir);
                 (r.clone(), canon)
             })
             .collect();
         let canonical_ignores = ignore_dirs
             .iter()
-            .map(|p| fs::canonicalize(p).unwrap_or_else(|_| p.clone()))
+            .map(|p| canonicalize_existing_prefix(p, ignore_base_dir))
             .collect();
         let canonical_bindgen_inputs = bindgen_inputs
             .iter()
-            .map(|p| fs::canonicalize(p).unwrap_or_else(|_| p.clone()))
+            .map(|p| canonicalize_existing_prefix(p, ignore_base_dir))
             .collect();
         Self {
             workspace_root,
@@ -260,10 +471,20 @@ pub fn run(opts: &BuildCliOptions) -> Result<()> {
 
     let mut daemon = start_watch_daemon(opts, &ctx.target_directory);
 
+    let mut content_guard = WatchContentGuard::default();
     let mut last_snapshot = watch_state.snapshot();
+    content_guard.seed(&last_snapshot);
+    let initial_pre_build = last_snapshot.clone();
     if let Some(local_assets) = run_once(opts) {
         watch_state.update_local_assets_and_merge_snapshot(local_assets, &mut last_snapshot);
     }
+    let initial_post_build = watch_state.snapshot();
+    content_guard.reconcile_after_build(
+        None,
+        &initial_pre_build,
+        &initial_post_build,
+        &mut last_snapshot,
+    );
     if watch_state.bindgen_inputs.is_empty() {
         eprintln!(
             "watching for changes in Rust sources, crate assets, and Cargo manifests (Ctrl-C to stop)..."
@@ -281,7 +502,10 @@ pub fn run(opts: &BuildCliOptions) -> Result<()> {
         if current == last_snapshot {
             continue;
         }
-        let changed = diff_snapshots(&last_snapshot, &current);
+        let changed = content_guard.filter_real_changes(&mut last_snapshot, &current);
+        if changed.is_empty() {
+            continue;
+        }
         let manifest_changed = changed
             .iter()
             .any(|path| path.file_name().and_then(|n| n.to_str()) == Some("Cargo.toml"));
@@ -294,6 +518,7 @@ pub fn run(opts: &BuildCliOptions) -> Result<()> {
                     watch_state = WatchState::from_context(&reloaded, opts);
                     watch_state.local_assets = prev_local_assets;
                     last_snapshot = watch_state.snapshot();
+                    content_guard.seed(&last_snapshot);
                 }
                 Err(err) => {
                     if opts.compile.verbose {
@@ -344,13 +569,31 @@ pub fn run(opts: &BuildCliOptions) -> Result<()> {
             // Refresh snapshot after `--sync` rewrites generated `.rs` bindings so we don't
             // trigger a redundant second rebuild on the next poll tick.
             last_snapshot = watch_state.snapshot();
+            content_guard.seed(&last_snapshot);
         }
 
         if let Some(guard) = daemon.as_mut() {
             guard.restart_if_exited(opts.compile.verbose);
         }
+        let pre_build = last_snapshot.clone();
         if let Some(local_assets) = run_once(opts) {
             watch_state.update_local_assets_and_merge_snapshot(local_assets, &mut last_snapshot);
+        }
+        let post_build = watch_state.snapshot();
+        let loop_files = content_guard.reconcile_after_build(
+            Some(&changed),
+            &pre_build,
+            &post_build,
+            &mut last_snapshot,
+        );
+        for path in loop_files {
+            let display = path
+                .strip_prefix(&watch_state.workspace_root)
+                .unwrap_or(&path)
+                .display();
+            eprintln!(
+                "warning: `{display}` is modified during builds (e.g. by `build.rs`); baselining post-build snapshot to avoid an infinite watch loop"
+            );
         }
     }
 }
@@ -764,7 +1007,9 @@ fn is_ignored_dir(dir: &Path, canon_dir: &Path, canon_ignores: &[PathBuf]) -> bo
             return true;
         }
     }
-    canon_ignores.iter().any(|ignored| ignored == canon_dir)
+    canon_ignores
+        .iter()
+        .any(|ignored| canon_dir == ignored || canon_dir.starts_with(ignored))
 }
 
 const WATCHED_ASSET_EXTS: &[&str] = &[
@@ -1270,6 +1515,102 @@ package = "dep-lib"
         assert!(
             changed_ext.contains(&external_tsx),
             "edit to external local asset must trigger rebuild: {changed_ext:?}"
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn watch_ignores_nonexistent_relative_out_dir_and_breaks_build_rs_write_loops() {
+        let root = unique_temp_dir("rel-out-and-build-rs");
+        let src_dir = root.join("src");
+        fs::create_dir_all(&src_dir).expect("mkdir src");
+        let lib_rs = src_dir.join("lib.rs");
+        let gen_rs = src_dir.join("generated_by_build_rs.rs");
+        fs::write(&lib_rs, "pub fn hi() -> i32 { 1 }\n").unwrap();
+
+        // 1. Non-existent relative `--out-dir src/generated` resolved against `root` MUST be
+        //    ignored once the build creates `src/generated/demo.mjs`.
+        let state = WatchState::new_with_extras_and_base(
+            root.clone(),
+            root.join("Cargo.toml"),
+            std::slice::from_ref(&root),
+            &[PathBuf::from("src").join("generated")],
+            BTreeSet::new(),
+            BTreeSet::new(),
+            Some(&root),
+        );
+        let snap_before_out = state.snapshot();
+        assert!(snap_before_out.contains_key(&lib_rs));
+
+        let out_dir = src_dir.join("generated");
+        fs::create_dir_all(&out_dir).unwrap();
+        fs::write(
+            out_dir.join("demo.mjs"),
+            "export function hi() { return 1; }\n",
+        )
+        .unwrap();
+        let snap_after_out = state.snapshot();
+        assert_eq!(
+            snap_before_out, snap_after_out,
+            "files created inside non-existent relative --out-dir src/generated must be ignored"
+        );
+
+        // 2. Idempotent `build.rs` rewrite (same content, newer mtime) produces zero rebuild diff.
+        fs::write(&gen_rs, "pub const REV: u32 = 1;\n").unwrap();
+        let mut guard = WatchContentGuard::default();
+        let mut last = state.snapshot();
+        guard.seed(&last);
+        let pre = last.clone();
+        // Rewrite identical bytes with a distinct synthetic stamp via `reconcile_after_build`.
+        fs::write(&gen_rs, "pub const REV: u32 = 1;\n").unwrap();
+        let mut post = state.snapshot();
+        if let Some(stamp) = post.get_mut(&gen_rs) {
+            stamp.modified = Some(
+                stamp
+                    .modified
+                    .unwrap_or(UNIX_EPOCH)
+                    .checked_add(Duration::from_secs(5))
+                    .unwrap(),
+            );
+        }
+        guard.reconcile_after_build(None, &pre, &post, &mut last);
+        assert!(
+            guard.filter_real_changes(&mut last, &post).is_empty(),
+            "idempotent same-content build.rs rewrite must not trigger rebuild"
+        );
+
+        // 3. Non-idempotent `build.rs` writing changing content (e.g. timestamp) into `src/`
+        //    breaks the loop after detecting self-triggered writes while still honoring genuine
+        //    mid-build user edits to `src/lib.rs`!
+        let pre_b1 = last.clone();
+        fs::write(&gen_rs, "pub const BUILD_TS: u64 = 1001;\n").unwrap();
+        let post_b1 = state.snapshot();
+        guard.reconcile_after_build(None, &pre_b1, &post_b1, &mut last);
+        // After build #1, `gen_rs` differs once (could have been a user edit during initial build).
+        let changed_after_b1 = guard.filter_real_changes(&mut last, &post_b1);
+        assert_eq!(changed_after_b1, vec![gen_rs.clone()]);
+
+        // Build #2 is triggered by `gen_rs`; during build #2, `build.rs` writes `gen_rs` AGAIN
+        // AND the user saves a genuine mid-build edit to `lib.rs`!
+        last = post_b1;
+        let pre_b2 = last.clone();
+        fs::write(&gen_rs, "pub const BUILD_TS: u64 = 1002;\n").unwrap();
+        fs::write(&lib_rs, "pub fn hi() -> i32 { 99 }\n").unwrap();
+        let post_b2 = state.snapshot();
+        let detected =
+            guard.reconcile_after_build(Some(&changed_after_b1), &pre_b2, &post_b2, &mut last);
+        assert_eq!(
+            detected,
+            vec![gen_rs.clone()],
+            "self-triggered build.rs file must be detected"
+        );
+        // Next poll tick MUST pick up `lib.rs` (user mid-build edit) and MUST NOT re-trigger on `gen_rs`!
+        let changed_after_b2 = guard.filter_real_changes(&mut last, &post_b2);
+        assert_eq!(
+            changed_after_b2,
+            vec![lib_rs],
+            "user mid-build edit must still trigger rebuild while build.rs output stays baselined"
         );
 
         let _ = fs::remove_dir_all(&root);

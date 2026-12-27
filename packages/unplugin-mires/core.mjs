@@ -757,6 +757,50 @@ function extractBarePackageName(specifier) {
 }
 
 /**
+ * Returns `true` when bare specifier `source` can be resolved from `fromDir` (walking ancestor
+ * `node_modules` directories from `fromDir` up to the filesystem root, or via Node CJS
+ * `createRequire` anchored at `fromDir`).
+ */
+export function canResolveBareFromDir(source, fromDir) {
+  if (
+    typeof fromDir !== "string" ||
+    fromDir.trim().length === 0 ||
+    !isReanchorableBareSpecifier(source)
+  ) {
+    return false;
+  }
+  const absFromDir = path.resolve(fromDir);
+  const pkgName = extractBarePackageName(source);
+  if (pkgName) {
+    let cur = absFromDir;
+    while (true) {
+      const nmPkg = path.join(cur, "node_modules", ...pkgName.split("/"));
+      if (
+        isExistingDirectory(nmPkg) ||
+        isExistingFile(nmPkg) ||
+        isExistingFile(`${nmPkg}.js`) ||
+        isExistingFile(`${nmPkg}.mjs`) ||
+        isExistingFile(`${nmPkg}.cjs`)
+      ) {
+        return true;
+      }
+      const parent = path.dirname(cur);
+      if (parent === cur) {
+        break;
+      }
+      cur = parent;
+    }
+  }
+  try {
+    const req = createRequire(path.join(absFromDir, MIRES_RESOLVE_ANCHOR_FILENAME));
+    req.resolve(source);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
  * Returns `true` when bare specifier `source` can be resolved from `importer` within `crateDir`
  * (walking `node_modules` ancestors from `path.dirname(importer)` up through `crateDir`, or via
  * `createRequire(importer).resolve(source)` targeting a file inside `crateDir`). Used so bundler
@@ -1156,6 +1200,12 @@ export function buildCargoMiresArgs(options, profile) {
     args.push("--use-client");
   } else if (options.useClient === false) {
     args.push("--no-use-client");
+  } else if (options.useClientDefault === "auto") {
+    args.push("--use-client-default=auto");
+  } else if (options.useClientDefault === true) {
+    args.push("--use-client-default=always");
+  } else if (options.useClientDefault === false) {
+    args.push("--use-client-default=off");
   }
   if (Array.isArray(options.cfgs)) {
     for (const cfg of options.cfgs) {
@@ -1745,6 +1795,52 @@ function assertExistingCrateDir(cwd, options) {
   }
 }
 
+const BUILD_WARNING_ANSI_RE = /\x1b\[[0-9;]*[A-Za-z]/g;
+
+/**
+ * Extracts compiler/linker warning blocks (e.g. `warning: mires: ...` and attached indented
+ * note/span lines) from `cargo-mires` stderr while skipping normal Cargo `Compiling`/`Finished`
+ * progress output.
+ */
+export function extractBuildWarnings(stderr) {
+  if (typeof stderr !== "string" || stderr.trim().length === 0) {
+    return [];
+  }
+  const lines = stderr.split(/\r?\n/);
+  const blocks = [];
+  let current = null;
+  for (const rawLine of lines) {
+    const clean = rawLine.replace(BUILD_WARNING_ANSI_RE, "");
+    const trimmed = clean.trimStart();
+    if (/^warning(?:\[[^\]]+\])?:/i.test(trimmed)) {
+      if (current) {
+        blocks.push(current.join("\n"));
+      }
+      current = [clean.trimEnd()];
+    } else if (current) {
+      if (
+        trimmed.length > 0 &&
+        /^\s+(?:-->|=\s*(?:note|help):|\d*\s*\|)/.test(clean)
+      ) {
+        current.push(clean.trimEnd());
+      } else {
+        blocks.push(current.join("\n"));
+        current = null;
+      }
+    }
+  }
+  if (current) {
+    blocks.push(current.join("\n"));
+  }
+  return blocks;
+}
+
+function forwardBuildWarnings(stderr) {
+  for (const warning of extractBuildWarnings(stderr)) {
+    console.warn(warning);
+  }
+}
+
 export async function runCargoMiresBuild(options = {}) {
   const cwd = resolveCrateDir(options);
   const profile = options.profile ?? "dev";
@@ -1792,6 +1888,7 @@ export async function runCargoMiresBuild(options = {}) {
     );
   }
 
+  forwardBuildWarnings(result.stderr);
   return validateBuildReport(result.stdout);
 }
 
@@ -1858,6 +1955,7 @@ export function runCargoMiresBuildSync(options = {}) {
     );
   }
 
+  forwardBuildWarnings(res.stderr ?? "");
   return validateBuildReport(res.stdout ?? "");
 }
 
@@ -2527,7 +2625,7 @@ export function createMiresBuildSession(options = {}, meta = {}) {
     if (outDirPath && isPathInsideDir(resolved, outDirPath)) {
       return false;
     }
-    if (watchedExactPaths.has(resolved)) {
+    if (watchedExactPaths.has(resolved) || watchedExactPaths.has(canonicalizePathPrefix(resolved))) {
       return true;
     }
     const base = path.basename(resolved);
@@ -2720,7 +2818,7 @@ export function createMiresBuildSession(options = {}, meta = {}) {
       }
     }
 
-    const rawUseClientMode = options.useClient ?? false;
+    const rawUseClientMode = options.useClient ?? options.useClientDefault ?? false;
     // When `useClient: true` is paired with separate client chunks (either a synthesized
     // `<crate>.client` boundary or manual `chunk = "..."` client entries), avoid forcing
     // `"use client";` onto a pure-server primary module; fall back to `"auto"` inspection for
@@ -2820,6 +2918,9 @@ export function createMiresBuildSession(options = {}, meta = {}) {
     },
     canResolveBareInCrate(source, importer) {
       return canResolveBareInCrate(source, importer, getCrateDir());
+    },
+    canResolveBareFromDir(source, fromDir) {
+      return canResolveBareFromDir(source, fromDir);
     },
     setProfile(profile) {
       if (!pinnedProfile && typeof profile === "string" && profile.length > 0) {

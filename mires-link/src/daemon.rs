@@ -1466,7 +1466,8 @@ impl DaemonProcessor {
 
         let rsc_split = env
             .get(crate::env::ENV_RSC_SPLIT)
-            .is_some_and(|raw| crate::env::parse_env_bool(raw) == Some(true));
+            .map(|raw| crate::env::parse_rsc_split_mode(raw))
+            .unwrap_or(crate::env::RscSplitMode::Off);
         let rsc_client_specifiers = match crate::env::resolve_rsc_client_specifiers(
             env.get(crate::env::ENV_RSC_CLIENT_SPECIFIERS)
                 .map(String::as_str),

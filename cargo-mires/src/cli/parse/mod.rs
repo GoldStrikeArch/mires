@@ -463,6 +463,7 @@ pub(super) enum EmitFlag {
     SourceMap(bool),
     BoundaryChecks(bool),
     UseClient,
+    UseClientDefault,
     NoUseClient,
     Npm(bool),
     Reexport,
@@ -492,6 +493,7 @@ impl EmitFlag {
             "--boundary-checks" => Some(Self::BoundaryChecks(true)),
             "--no-boundary-checks" => Some(Self::BoundaryChecks(false)),
             "--use-client" => Some(Self::UseClient),
+            "--use-client-default" => Some(Self::UseClientDefault),
             "--no-use-client" => Some(Self::NoUseClient),
             "--npm" => Some(Self::Npm(true)),
             "--no-npm" => Some(Self::Npm(false)),
@@ -575,6 +577,14 @@ impl EmitFlag {
                     })?,
                 };
                 emit.use_client = Some(mode);
+            }
+            Self::UseClientDefault => {
+                emit.use_client_default = Some(parser.take_enum(
+                    flag,
+                    inline_value,
+                    UseClientMode::parse,
+                    "`auto`, `always`, `true`, `false`, or `off`",
+                )?);
             }
             Self::NoUseClient => {
                 reject_value(flag, inline_value)?;

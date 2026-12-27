@@ -344,3 +344,115 @@ pub fn bad() -> Element {
         "stderr must never leak `__mires_lit_`:\n{stderr}"
     );
 }
+
+#[test]
+fn type_based_callback_resolution_handles_bare_aliases_fn_ptrs_and_user_callbacks() {
+    // 1. Positive: bare Callback, Option<Callback>, Callback<i32>, Callback<(i32, i32)>,
+    //    #[prop(args(...))], type aliases, fn(i32) -> i32, AND user-defined struct Callback /
+    //    struct Callback<T> all compile cleanly in both #[component] and #[component(export)].
+    let (ok, stderr) = run_cargo_check(
+        "type-based-callbacks-positive",
+        r#"
+use mires_react::prelude::*;
+
+type OnClose = Callback;
+type OnChange = Callback<i32>;
+
+#[component(export)]
+pub fn ExportDialog(
+    on_close: Callback,
+    opt_close: Option<Callback>,
+    on_alias_close: OnClose,
+    on_alias_change: OnChange,
+    #[prop(arg = "next")] on_change: Callback<i32>,
+    #[prop(args("min", "max"))] on_range: Option<Callback<(i32, i32)>>,
+) -> Element {
+    let _ = (on_close, opt_close, on_alias_close, on_alias_change, on_change, on_range);
+    rsx! { <div /> }
+}
+
+#[component]
+pub fn FnPropComp(f: fn(i32) -> i32, opt_f: Option<fn(i32) -> i32>) -> Element {
+    let _ = (f, opt_f);
+    rsx! { <div /> }
+}
+
+#[component]
+pub fn AliasComp(cb: OnChange, on_close: OnClose) -> Element {
+    let _ = (cb, on_close);
+    rsx! { <div /> }
+}
+
+mod user_generic {
+    use mires_react::prelude::{component, rsx, Element};
+
+    #[derive(Clone)]
+    pub struct Callback<T>(pub T);
+
+    #[component]
+    pub fn UserGeneric(cb: Callback<i32>, opt: Option<Callback<String>>) -> Element {
+        let _ = (cb, opt);
+        rsx! { <div /> }
+    }
+
+    #[component(export)]
+    pub fn ExportUserGeneric(cb: Callback<i32>, opt: Option<Callback<String>>) -> Element {
+        let _ = (cb, opt);
+        rsx! { <div /> }
+    }
+
+    pub fn ok() -> Element {
+        rsx! { <UserGeneric cb={Callback(1)} opt={Callback(String::from("a"))} /> }
+    }
+}
+
+pub fn ok(set_count: StateSetter<i32>) -> Element {
+    rsx! {
+        <div>
+            <ExportDialog
+                on_close={move || set_count.set(0)}
+                opt_close={move || set_count.set(1)}
+                on_alias_close={move |_| set_count.set(2)}
+                on_alias_change={move |n| set_count.set(n.abs())}
+                on_change={move |n| set_count.set(n + 1)}
+                on_range={move |(a, b)| set_count.set(a + b)}
+            />
+            <AliasComp cb={move |n| set_count.set(n.abs())} on_close={move || {}} />
+            <FnPropComp f={|x| x + 1} opt_f={|x| x * 2} />
+            {user_generic::ok()}
+        </div>
+    }
+}
+"#,
+    );
+    assert!(
+        ok,
+        "type-based callback positive crate must compile:\n{stderr}"
+    );
+
+    // 2. Negative: #[prop(arg = "x")] on a user-defined generic `struct Callback<T>` in
+    //    #[component(export)] must fail loudly at compile time via DecodeSpreadCallbackProp.
+    let (ok, stderr) = run_cargo_check(
+        "user-callback-prop-arg-rejected",
+        r#"
+use mires_react::prelude::{component, rsx, Element};
+
+#[derive(Clone)]
+pub struct Callback<T>(pub T);
+
+#[component(export)]
+pub fn BadExport(#[prop(arg = "x")] cb: Callback<i32>) -> Element {
+    let _ = cb;
+    rsx! { <div /> }
+}
+"#,
+    );
+    assert!(
+        !ok,
+        "#[prop(arg = \"x\")] on user-defined struct Callback<T> must fail to compile"
+    );
+    assert!(
+        stderr.contains("not valid for") || stderr.contains("DecodeSpreadCallbackProp"),
+        "expected clear compile-time arity/callback error:\n{stderr}"
+    );
+}

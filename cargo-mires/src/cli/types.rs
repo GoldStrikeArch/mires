@@ -373,6 +373,7 @@ pub struct BuildOverrides {
     pub source_map: Option<bool>,
     pub boundary_checks: Option<bool>,
     pub use_client: Option<UseClientMode>,
+    pub use_client_default: Option<UseClientMode>,
     pub npm: Option<bool>,
     pub reexport: Vec<String>,
     pub chunks: Vec<ChunkSpec>,

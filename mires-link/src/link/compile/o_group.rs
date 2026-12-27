@@ -968,22 +968,35 @@ fn run_post_inline_passes(
     }
     let mut round_devirt_applied = 0u32;
     if ocx.passes.devirt() {
+        let single_unit = ocx.ctx.opts.chunks().is_empty();
         let devirt_config = crate::opt::devirtualize::DevirtConfig {
-            ssa_pic: matches!(
-                ocx.ctx.opts.profile(),
-                Some(crate::opts::Profile::ReleaseSpeed)
-            ),
+            ssa_pic: single_unit
+                && matches!(
+                    ocx.ctx.opts.profile(),
+                    Some(crate::opts::Profile::ReleaseSpeed)
+                ),
         };
         let mut devirt_out = None;
         funcs.mutate_batch(|func_map, touched| {
             let post_devirt = crate::profile::time("o.post_devirt", || {
-                crate::opt::devirtualize::run_with_config(
-                    func_map,
-                    table,
-                    ocx.ctx.vtables,
-                    ocx.live,
-                    devirt_config,
-                )
+                if single_unit {
+                    crate::opt::devirtualize::run_with_config(
+                        func_map,
+                        table,
+                        ocx.ctx.vtables,
+                        ocx.live,
+                        devirt_config,
+                    )
+                } else {
+                    crate::opt::devirtualize::run_with_world_and_config(
+                        func_map,
+                        table,
+                        ocx.ctx.vtables,
+                        &crate::opt::devirtualize::WorldClosure::Open,
+                        None,
+                        devirt_config,
+                    )
+                }
             });
             let changed = post_devirt.applied > 0 || !post_devirt.items.is_empty();
             touched.extend(post_devirt.items.iter().cloned());
@@ -1342,19 +1355,32 @@ pub(super) fn o_group_with_cache(
         }
     }
     if allow_std_post_repr && ocx.passes.devirt() && ctx.opts.is_optimized() {
+        let single_unit = ctx.opts.chunks().is_empty();
         let devirt_config = crate::opt::devirtualize::DevirtConfig {
-            ssa_pic: matches!(ctx.opts.profile(), Some(crate::opts::Profile::ReleaseSpeed)),
+            ssa_pic: single_unit
+                && matches!(ctx.opts.profile(), Some(crate::opts::Profile::ReleaseSpeed)),
         };
         let mut devirt_out = None;
         funcs.mutate_batch(|func_map, touched| {
             let pre_devirt = crate::profile::time("o.pre_devirt", || {
-                crate::opt::devirtualize::run_with_config(
-                    func_map,
-                    txn.table_mut(),
-                    ctx.vtables,
-                    live,
-                    devirt_config,
-                )
+                if single_unit {
+                    crate::opt::devirtualize::run_with_config(
+                        func_map,
+                        txn.table_mut(),
+                        ctx.vtables,
+                        live,
+                        devirt_config,
+                    )
+                } else {
+                    crate::opt::devirtualize::run_with_world_and_config(
+                        func_map,
+                        txn.table_mut(),
+                        ctx.vtables,
+                        &crate::opt::devirtualize::WorldClosure::Open,
+                        None,
+                        devirt_config,
+                    )
+                }
             });
             let changed = pre_devirt.applied > 0 || !pre_devirt.items.is_empty();
             touched.extend(pre_devirt.items.iter().cloned());

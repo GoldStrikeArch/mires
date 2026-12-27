@@ -362,10 +362,13 @@ fn prop_doc_comments_into_default_spread_ssr_and_hook_sig_expand_cleanly() {
     );
     // #[prop(into)] on required & optional props, plus __mires_spread and From<ProfileCardProps>.
     assert!(
-        out.contains("impl :: core :: convert :: Into < String >"),
+        out.contains("IntoComponentPropInto < String , __MiresM >"),
         "{out}"
     );
-    assert!(out.contains("IntoOptionalPropInto < String"), "{out}");
+    assert!(
+        out.contains("IntoOptionalComponentPropInto < String , __MiresM >"),
+        "{out}"
+    );
     assert!(out.contains("pub fn __mires_spread"), "{out}");
     assert!(
         out.contains(
@@ -425,7 +428,11 @@ fn export_variants_emit_js_export_with_name_default_chunk_and_role() {
     assert!(renamed.contains("pub struct CustomAppProps"), "{renamed}");
     assert!(renamed.contains(r#"rename_all = "camelCase""#), "{renamed}");
     assert!(
-        renamed.contains("JsCallback < (String ,) , () >"),
+        renamed.contains("pub on_click : :: core :: option :: Option < Callback < String > >"),
+        "{renamed}"
+    );
+    assert!(
+        renamed.contains("ExportDecodeProbe :: < Callback < String > > :: NEW . decode_opt"),
         "{renamed}"
     );
     assert!(renamed.contains("pub fn __mires_export_App"), "{renamed}");
@@ -454,11 +461,11 @@ fn export_variants_emit_js_export_with_name_default_chunk_and_role() {
         "{flat_default}"
     );
     assert!(
-        flat_default.contains("JsCallback < () , () >"),
+        flat_default.contains("pub on_close : Callback < () >"),
         "{flat_default}"
     );
     assert!(
-        flat_default.contains("js_callback0_to_callback"),
+        flat_default.contains("ExportDecodeProbe :: < Callback < () > > :: NEW . decode_req"),
         "{flat_default}"
     );
 
@@ -1862,20 +1869,48 @@ fn prop_callback_arg_names_plumb_into_export_props_and_validate_arity_and_idents
         "tuple Callback<(i32, i32)> arg names must be emitted on RangeSliderProps:\n{expanded}"
     );
     assert!(
-        expanded.contains("pub on_range : :: core :: option :: Option < :: mires_react :: __private :: mires :: JsCallback < (i32 , i32 ,) , () > >"),
-        "Callback<(i32, i32)> WITH #[prop(args(...))] must spread to 2-arg JsCallback<(i32, i32,), ()>:\n{expanded}"
+        expanded.contains("pub on_range : :: core :: option :: Option < Callback < (i32 , i32) > >"),
+        "RangeSliderProps must keep actual Callback<(i32, i32)> field type for MIR DTS synthesis:\n{expanded}"
     );
     assert!(
-        expanded.contains("pub on_tuple_default : :: mires_react :: __private :: mires :: JsCallback < ((i32 , i32) ,) , () >"),
-        "plain Callback<(i32, i32)> WITHOUT #[prop(args(...))] must lower to single-arg tuple JsCallback<((i32, i32),), ()>:\n{expanded}"
+        expanded.contains(
+            "decode_spread_callback_opt :: < Callback < (i32 , i32) > , 2usize , _ > (__mires_raw_on_range , \"RangeSlider\" , \"onRange\" ,)"
+        ),
+        "Callback<(i32, i32)> WITH #[prop(args(...))] must decode via 2-arg DecodeSpreadCallbackProp:\n{expanded}"
     );
     assert!(
-        expanded.contains("pub on_opt_tuple_default : :: core :: option :: Option < :: mires_react :: __private :: mires :: JsCallback < ((String , bool) ,) , () > >"),
-        "plain Option<Callback<(String, bool)>> WITHOUT #[prop(args(...))] must lower to single-arg tuple JsCallback<((String, bool),), ()>:\n{expanded}"
+        expanded.contains("assert_export_callback_arity :: < Callback < (i32 , i32) > , 2usize , _ > ()"),
+        "Callback<(i32, i32)> WITH #[prop(args(...))] must validate type/arity at compile time:\n{expanded}"
+    );
+    assert!(
+        expanded.contains("pub on_tuple_default : Callback < (i32 , i32) >"),
+        "plain Callback<(i32, i32)> must preserve its type on RangeSliderProps:\n{expanded}"
+    );
+    assert!(
+        expanded.contains("ExportDecodeProbe :: < Callback < (i32 , i32) > > :: NEW . decode_req"),
+        "plain Callback<(i32, i32)> WITHOUT #[prop(args(...))] must decode via ExportDecodeProbe:\n{expanded}"
+    );
+    assert!(
+        expanded.contains("pub on_opt_tuple_default : :: core :: option :: Option < Callback < (String , bool) > >"),
+        "plain Option<Callback<(String, bool)>> must preserve its type on RangeSliderProps:\n{expanded}"
+    );
+    assert!(
+        expanded.contains("ExportDecodeProbe :: < Callback < (String , bool) > > :: NEW . decode_opt"),
+        "plain Option<Callback<(String, bool)>> WITHOUT #[prop(args(...))] must decode via ExportDecodeProbe:\n{expanded}"
     );
     assert!(
         expanded.contains(r#"# [js_export (args ("key" , "val"))]"#),
         "JsCallback arg names must be emitted on RangeSliderProps:\n{expanded}"
+    );
+    assert!(
+        expanded.contains(
+            "decode_spread_callback_req :: < JsCallback < (String , i32) , () > , 2usize , _ > (__mires_raw_on_pair , \"RangeSlider\" , \"onPair\" ,)"
+        ),
+        "JsCallback with #[prop(args(...))] must decode via DecodeSpreadCallbackProp:\n{expanded}"
+    );
+    assert!(
+        expanded.contains("assert_export_callback_arity :: < Callback < () > , 0usize , _ > ()"),
+        "0-arg #[prop(args())] must still assert arity 0 at compile time:\n{expanded}"
     );
     // 0-arg `args()` validates without emitting an empty `#[js_export(args())]`.
     assert!(
@@ -2041,23 +2076,29 @@ fn component_callbacks_and_lit_builder_emit_clean_setters_without_lit_prefix() {
     assert!(out.contains("IntoLitBuilder"), "{out}");
     assert!(out.contains("IntoClosureBuilder"), "{out}");
     assert!(
-        out.contains("IntoCallback < Callback < i32 > , __MiresM >"),
+        out.contains("IntoComponentProp < Callback < i32 > , __MiresM >"),
         "{out}"
     );
     assert!(
-        out.contains("IntoCallback < Callback < () > , __MiresM >"),
+        out.contains("IntoComponentProp < Callback < () > , __MiresM >"),
         "{out}"
     );
     assert!(
-        out.contains("IntoOptionalCallback < Callback < String > , __MiresM >"),
+        out.contains("IntoOptionalComponentProp < Callback < String > , __MiresM >"),
         "{out}"
     );
     assert!(
-        out.contains("pub fn on_change < __MiresF : :: core :: ops :: Fn (i32) + 'static >"),
+        out.contains("IntoComponentPropInto < Callback < String > , __MiresM >"),
         "{out}"
     );
     assert!(
-        out.contains("pub fn on_hover < __MiresF : :: core :: ops :: Fn (String) + 'static >"),
+        out.contains(
+            "Callback < i32 > : :: mires_react :: __private :: ComponentClosureTarget < __MiresF >"
+        ),
+        "{out}"
+    );
+    assert!(
+        out.contains("Callback < String > : :: mires_react :: __private :: ComponentClosureTarget < __MiresF >"),
         "{out}"
     );
     assert!(
@@ -2069,8 +2110,8 @@ fn component_callbacks_and_lit_builder_emit_clean_setters_without_lit_prefix() {
         "non-children component must emit zero __mires_lit_* methods:\n{out}"
     );
 
-    // Generic Callback<T> emits `where T: 'static` on closure setter without emitting trivial
-    // `where (): 'static` on non-generic Callback<()>.
+    // Generic Callback<T> resolves closure bounds via ComponentClosureTarget<__MiresF> without
+    // syntactic `Callback` name matching or eager `where T: 'static` on the builder impl.
     let generic = expand_ok(
         "",
         r#"pub fn Picker<T: Clone>(
@@ -2081,43 +2122,57 @@ fn component_callbacks_and_lit_builder_emit_clean_setters_without_lit_prefix() {
             rsx! { <div /> }
         }"#,
     );
-    assert!(generic.contains("where T : 'static"), "{generic}");
+    assert!(
+        generic.contains(
+            "Callback < T > : :: mires_react :: __private :: ComponentClosureTarget < __MiresF >"
+        ),
+        "{generic}"
+    );
     assert!(!generic.contains("where () : 'static"), "{generic}");
     assert!(!generic.contains("__mires_lit_"), "{generic}");
 
-    // Bare non-generic `Callback` must not be hijacked as `mires_react::Callback<()>` in either
-    // regular or exported components so user-defined `struct Callback` works as an ordinary prop.
+    // Component macro emits identical type-based dispatch for bare `Callback`, generic
+    // `Callback<T>`, qualified `mires_react::Callback`, and type aliases — zero syntactic
+    // `Callback` name matching or `JsCallback` rewrites.
     let user_cb = expand_ok(
         "",
-        r#"pub fn UserComp(cb: Callback, opt: Option<Callback>) -> Element {
+        r#"pub fn UserComp(cb: Callback, gen_cb: Callback<i32>, opt: Option<Callback>) -> Element {
+            let _ = (cb, gen_cb, opt);
+            rsx! { <div /> }
+        }"#,
+    );
+    assert!(
+        user_cb.contains("IntoComponentProp < Callback , __MiresM >")
+            && user_cb.contains("IntoComponentProp < Callback < i32 > , __MiresM >")
+            && user_cb.contains("IntoOptionalComponentProp < Callback , __MiresM >")
+            && !user_cb.contains("IntoCallback")
+            && !user_cb.contains("IntoOptionalCallback"),
+        "component props must use type-based traits, never syntactic IntoCallback:\n{user_cb}"
+    );
+    let user_cb_export = expand_ok(
+        "export",
+        r#"pub fn UserExportComp(cb: Callback, opt: Option<Callback>) -> Element {
             let _ = (cb, opt);
             rsx! { <div /> }
         }"#,
     );
     assert!(
-        !user_cb.contains("IntoCallback") && !user_cb.contains("IntoOptionalCallback"),
-        "bare Callback must not be treated as mires_react::Callback:\n{user_cb}"
+        !user_cb_export.contains("JsCallback")
+            && user_cb_export.contains("pub cb : Callback")
+            && user_cb_export.contains("ExportDecodeProbe :: < Callback > :: NEW . decode_req")
+            && user_cb_export.contains("ExportDecodeProbe :: < Callback > :: NEW . decode_opt"),
+        "exported props must preserve declared field types and decode via ExportDecodeProbe:\n{user_cb_export}"
     );
-    let user_cb_export = expand_ok(
-        "export",
-        r#"pub fn UserExportComp(cb: Callback) -> Element {
-            let _ = cb;
-            rsx! { <div /> }
-        }"#,
-    );
-    assert!(
-        !user_cb_export.contains("JsCallback"),
-        "bare Callback in #[component(export)] must not lower to JsCallback:\n{user_cb_export}"
-    );
-    let qualified_cb = expand_ok(
+    let fn_prop = expand_ok(
         "",
-        r#"pub fn QualifiedComp(cb: mires_react::Callback) -> Element {
-            let _ = cb;
+        r#"pub fn FnPropComp(f: fn(i32) -> i32, opt_f: Option<fn(i32) -> i32>) -> Element {
+            let _ = (f, opt_f);
             rsx! { <div /> }
         }"#,
     );
     assert!(
-        qualified_cb.contains("IntoCallback < mires_react :: Callback , __MiresM >"),
-        "qualified mires_react::Callback must remain supported:\n{qualified_cb}"
+        fn_prop.contains("pub fn f (self , __mires_value : fn (i32) -> i32 ,)")
+            && !fn_prop.contains("IntoComponentProp < fn"),
+        "bare fn pointer props must keep direct coercion parameter types:\n{fn_prop}"
     );
 }

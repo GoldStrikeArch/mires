@@ -18,6 +18,21 @@ pub struct FormData {
     pub email: JsString,
 }
 
+#[js_interface(rename_all = "camelCase")]
+pub struct QueryAndMutationOpts {
+    pub query_key: JsArray<JsValue>,
+    pub mutation_fn: Option<JsFn<(JsObject, JsValue), Promise>>,
+    #[js(no_getter)]
+    pub refetch: JsFn<(), Promise>,
+}
+
+mires::js_bindings! {
+    impl QueryAndMutationOpts {
+        #[js(method = "refetch")]
+        pub fn refetch(&self) -> Promise;
+    }
+}
+
 #[inline]
 fn toast_success<M>(msg: impl IntoJsArg<M>) -> JsValue {
     msg.into_js_arg()
@@ -184,4 +199,40 @@ fn into_js_fn_and_builder_setters_accept_closures_and_handles() {
     let _keep = check;
 
     assert!(handle_submit_opt(None).is_none());
+}
+
+#[test]
+fn js_array_construction_mutation_fn_typed_promise_and_no_getter_compile() {
+    fn check(existing: JsArray<JsValue>, nums_slice: &[f64]) {
+        // JsArray iterator / From construction ergonomics (including default `JsArray` = `JsArray<JsValue>`).
+        let _collected: JsArray = ["users"].into_iter().collect();
+        let _from_iter: JsArray<JsValue> = JsArray::from_iter(["users", "42"]);
+        let _from_arr: JsArray<JsValue> = JsArray::from(["users"]);
+        let _from_vec: JsArray<JsValue> = JsArray::from(vec!["users", "posts"]);
+        let _from_nums: JsArray<f64> = JsArray::from(nums_slice);
+        let _from_strings: JsArray<JsString> =
+            [String::from("a"), String::from("b")].into_iter().collect();
+        let _from_args: JsArray<JsValue> = JsArray::from_args([String::from("users")]);
+
+        // Builder accepts arrays, vecs, iterators, and existing JsArray directly for `query_key`;
+        // `mutation_fn` accepts closures returning `TypedPromise<T>` (including `from_rust_future`);
+        // `#[js(no_getter)]` field exposes BOTH builder setter AND `this`-preserving method!
+        let opts = QueryAndMutationOpts::builder()
+            .query_key(["users"])
+            .mutation_fn(|_vars: JsObject| {
+                TypedPromise::<String>::from_rust_future(async move { Ok(String::from("saved")) })
+            })
+            .refetch(|| TypedPromise::<()>::resolve(()))
+            .build();
+        let _promise: Promise = opts.refetch();
+
+        let _opts2 = QueryAndMutationOpts::builder()
+            .query_key(JsArray::from_iter(["users"]))
+            .mutation_fn(|_vars: JsObject, _ctx: JsValue| TypedPromise::<f64>::resolve(1.0))
+            .build();
+
+        let _opts3 = QueryAndMutationOpts::builder().query_key(existing).build();
+    }
+
+    let _keep = check;
 }

@@ -4,7 +4,7 @@ use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 
-use crate::ast::{ParamKind, TsClass, TsClassMember, TsParam, TsPrimitive, TsType};
+use crate::ast::{ParamKind, TsClass, TsClassMember, TsParam, TsPrimitive, TsType, TsTypeRef};
 
 use super::ident::{
     allocate_unique_fn_ident, class_rust_ident, emit_doc_comment, escape_rust_str,
@@ -141,6 +141,12 @@ impl<'a> EmitContext<'a> {
             &type_param_set,
             Some(&mut self.sink),
         );
+        let promise_extends = self.program.extract_promise_extends(
+            &extends_refs,
+            scope_id,
+            &type_param_set,
+            Some(&mut self.sink),
+        );
         if let Some(ext_attr) = format_extends_attr(&extends_paths) {
             type_attrs.push(ext_attr);
         }
@@ -151,7 +157,7 @@ impl<'a> EmitContext<'a> {
         }
         let _ = writeln!(out.bindings, "{pad}pub type {rust_name}{decl_generics};\n");
 
-        let renamed_members: Vec<TsClassMember> = if param_renames.is_empty() {
+        let mut renamed_members: Vec<TsClassMember> = if param_renames.is_empty() {
             cls.members.clone()
         } else {
             cls.members
@@ -159,6 +165,115 @@ impl<'a> EmitContext<'a> {
                 .map(|m| substitute_class_member(m, &param_renames))
                 .collect()
         };
+
+        if let Some(promise_ext) = &promise_extends {
+            let existing_instance: BTreeSet<String> = renamed_members
+                .iter()
+                .filter_map(|m| match m {
+                    TsClassMember::Method {
+                        name,
+                        is_static: false,
+                        ..
+                    }
+                    | TsClassMember::Property {
+                        name,
+                        is_static: false,
+                        ..
+                    }
+                    | TsClassMember::Getter {
+                        name,
+                        is_static: false,
+                        ..
+                    } => Some(name.clone()),
+                    _ => None,
+                })
+                .collect();
+            let promise_any_ret = TsType::Reference(TsTypeRef {
+                path: vec!["Promise".to_owned()],
+                type_args: vec![TsType::Primitive(TsPrimitive::Any)],
+            });
+            let reject_cb = TsType::Function {
+                type_params: Vec::new(),
+                params: vec![TsParam {
+                    name: "reason".to_owned(),
+                    ty: TsType::Primitive(TsPrimitive::Any),
+                    kind: ParamKind::Required,
+                }],
+                return_type: Box::new(TsType::Primitive(TsPrimitive::Any)),
+            };
+            if !existing_instance.contains("then") {
+                let fulfilled_params = if promise_ext.rust_inner.is_unit() {
+                    Vec::new()
+                } else {
+                    vec![TsParam {
+                        name: "value".to_owned(),
+                        ty: promise_ext.raw_inner.clone(),
+                        kind: ParamKind::Required,
+                    }]
+                };
+                renamed_members.push(TsClassMember::Method {
+                    doc: None,
+                    name: "then".to_owned(),
+                    type_params: Vec::new(),
+                    params: vec![
+                        TsParam {
+                            name: "onfulfilled".to_owned(),
+                            ty: TsType::Function {
+                                type_params: Vec::new(),
+                                params: fulfilled_params,
+                                return_type: Box::new(TsType::Primitive(TsPrimitive::Any)),
+                            },
+                            kind: ParamKind::Required,
+                        },
+                        TsParam {
+                            name: "onrejected".to_owned(),
+                            ty: reject_cb.clone(),
+                            kind: ParamKind::Optional,
+                        },
+                    ],
+                    return_type: Some(promise_any_ret.clone()),
+                    is_static: false,
+                });
+            }
+            if promise_ext.is_full_promise {
+                if !existing_instance.contains("catch") {
+                    renamed_members.push(TsClassMember::Method {
+                        doc: None,
+                        name: "catch".to_owned(),
+                        type_params: Vec::new(),
+                        params: vec![TsParam {
+                            name: "onrejected".to_owned(),
+                            ty: reject_cb,
+                            kind: ParamKind::Required,
+                        }],
+                        return_type: Some(promise_any_ret),
+                        is_static: false,
+                    });
+                }
+                if !existing_instance.contains("finally") {
+                    let finally_ret = TsType::Reference(TsTypeRef {
+                        path: vec!["Promise".to_owned()],
+                        type_args: vec![promise_ext.raw_inner.clone()],
+                    });
+                    renamed_members.push(TsClassMember::Method {
+                        doc: None,
+                        name: "finally".to_owned(),
+                        type_params: Vec::new(),
+                        params: vec![TsParam {
+                            name: "onfinally".to_owned(),
+                            ty: TsType::Function {
+                                type_params: Vec::new(),
+                                params: Vec::new(),
+                                return_type: Box::new(TsType::Primitive(TsPrimitive::Void)),
+                            },
+                            kind: ParamKind::Required,
+                        }],
+                        return_type: Some(finally_ret),
+                        is_static: false,
+                    });
+                }
+            }
+        }
 
         let mut used_methods: BTreeSet<String> = ["as_value", "from_value_unchecked"]
             .into_iter()
@@ -204,6 +319,24 @@ impl<'a> EmitContext<'a> {
             );
             out.wrappers.push_str(&wrapper_body);
             let _ = writeln!(out.wrappers, "{outer_pad}}}\n");
+        }
+        if let Some(promise_ext) = &promise_extends {
+            let has_as_promise = used_methods.contains("as_promise");
+            let mut promise_inherent = String::new();
+            let mut promise_traits = String::new();
+            self.emit_promise_extends_impls(
+                &mut promise_inherent,
+                &mut promise_traits,
+                &rust_name,
+                &generics_decl,
+                &type_param_list,
+                promise_ext,
+                has_as_promise,
+                scope_id,
+                out.wrapper_indent,
+            );
+            out.wrappers.push_str(&promise_inherent);
+            out.wrappers.push_str(&promise_traits);
         }
     }
 

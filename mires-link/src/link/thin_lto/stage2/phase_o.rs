@@ -488,7 +488,7 @@ fn run_one_partition_phase_o(
         Some(crate::opts::Profile::ReleaseSpeed)
     );
     let devirt_config = DevirtConfig {
-        ssa_pic: speed_profile,
+        ssa_pic: speed_profile && cfg.env.opts.chunks().is_empty(),
     };
     state.run_pre_inline_passes(slice, cfg, &passes, devirt_config, speed_profile);
     state.run_inline_devirt_rounds(slice, cfg, &passes, devirt_config, speed_profile);
@@ -938,7 +938,11 @@ fn run_partition_devirt(
         }
     }
 
-    let world = WorldClosure::from_cha_targets(slice.relevant_cha.clone());
+    let world = if cfg.env.opts.chunks().is_empty() {
+        WorldClosure::from_cha_targets(slice.relevant_cha.clone())
+    } else {
+        WorldClosure::Open
+    };
     let stats = crate::opt::devirtualize::run_with_world_and_config(
         part_funcs,
         &mut devirt_items,

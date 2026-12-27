@@ -1325,10 +1325,25 @@ function isCompilerLocationFileExpr(tokens, fromIdx, toIdx) {
   }
   const first = tokens[fromIdx];
   if (fromIdx === toIdx) {
-    if (first.type === "literal" && first.value === "string") {
-      return true;
-    }
+    // Reject bare string literals (`{ filename: "foo.rs", line: 10, col: 4 }`) because real
+    // Rust `core::panic::Location` objects lower `filename` through hoisted `$fn_`/`$fs_`/`$hc_`
+    // bindings, `__rt.bstr_bytes(...)`, fat-slice `{ $b, $o, $l }`, or `new Uint8Array(...)`.
     return first.type === "ident" && HOISTED_FILENAME_IDENT_RE.test(first.value);
+  }
+  // `new Uint8Array(...)`
+  if (
+    fromIdx + 3 <= toIdx &&
+    first.type === "ident" &&
+    first.value === "new" &&
+    tokens[fromIdx + 1]?.type === "ident" &&
+    tokens[fromIdx + 1].value === "Uint8Array" &&
+    tokens[fromIdx + 2]?.type === "punct" &&
+    tokens[fromIdx + 2].value === "(" &&
+    tokens[toIdx].type === "punct" &&
+    tokens[toIdx].value === ")" &&
+    skipBalancedBlock(tokens, fromIdx + 2, "(", ")") === toIdx
+  ) {
+    return true;
   }
   // `__rt.bstr_bytes(...)`, `__rt.bstr_bytes_const(...)`, `__rt.bstr_of(...)`, or `bstr_*(...)`
   if (tokens[toIdx].type === "punct" && tokens[toIdx].value === ")") {
@@ -1385,11 +1400,12 @@ function isCompilerLocationFileExpr(tokens, fromIdx, toIdx) {
 
 /**
  * Matches a compiler-emitted Rust `core::panic::Location` object literal at `openBraceIdx`,
- * e.g. `{ filename: "src/lib.rs", line: 12, col: 5 }` or
- * `{ filename: __rt.bstr_bytes("src/lib.rs"), line: 12, col: 5 }`.
+ * e.g. `{ filename: __rt.bstr_bytes("src/lib.rs"), line: 12, col: 5 }` or
+ * `{ filename: $fn_h01, line: 12, col: 5 }`.
  *
- * Strictly requires `filename` (never `file`) so user objects like `{ file, line, col }` are
- * never falsely normalized.
+ * Strictly requires `filename` with a compiler byte-string/fat-slice/hoisted expression (never
+ * `file` or bare string literals) so user objects like `{ filename: "foo.rs", line: 10, col: 4 }`
+ * or `{ file, line, col }` are never falsely normalized.
  */
 function matchCallerLocationObject(tokens, openBraceIdx, code) {
   const openTok = tokens[openBraceIdx];

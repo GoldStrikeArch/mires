@@ -1046,7 +1046,7 @@ fn classify_callback_param_adt_name<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> Op
     let boundary_kind = classify_boundary(tcx, def.did());
     match boundary_kind {
         BoundaryKind::None => {
-            if def.repr().transparent() {
+            if def.repr().transparent() || is_export_as_callback(tcx, def.did()) {
                 return None;
             }
             if crate::jir::classify::unsupported_export_boundary_reason(tcx, ty).is_some() {
@@ -1063,30 +1063,34 @@ fn classify_callback_param_adt_name<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> Op
     }
 }
 
-/// Formats a callable `(Args, Ret)` generic type (`JsFn` / `JsCallback` / `DisposableCallback`)
-/// as `(...) => Ret`, flipping [`DtsDirection`] for contravariant parameter positions.
-fn ts_fn_type<'tcx>(
+/// Whether `def_id` defines the generic callback-wrapper marker associated constant
+/// [`mires_marker_abi::export::EXPORT_AS_CALLBACK_CONST_NAME`] (`__MIRES_EXPORT_AS_CALLBACK`).
+fn is_export_as_callback(tcx: TyCtxt<'_>, def_id: DefId) -> bool {
+    crate::naming::eval_str_const(
+        tcx,
+        def_id,
+        mires_marker_abi::export::EXPORT_AS_CALLBACK_CONST_NAME,
+    )
+    .is_some_and(|val| !val.is_empty())
+}
+
+/// Renders a callback parameter list with contravariant [`DtsDirection`] flipping and smart
+/// parameter naming (explicit `explicit_arg_names`, lowerCamelCase ADT name, `"value"`, or
+/// `arg0, arg1, ...`).
+fn render_ts_fn_params<'tcx>(
     state: &mut DtsState<'tcx>,
-    args: ty::GenericArgs<'tcx>,
+    param_tys: &[Ty<'tcx>],
     depth: u32,
     explicit_arg_names: Option<&[String]>,
 ) -> String {
-    let mut type_args = args.types();
     let saved_dir = state.direction;
     state.direction = saved_dir.flip();
-    let param_tys: Vec<Ty<'tcx>> = match type_args.next() {
-        Some(args_ty) => match args_ty.kind() {
-            ty::Tuple(elems) => elems.iter().collect(),
-            _ => vec![args_ty],
-        },
-        None => Vec::new(),
-    };
     let total = param_tys.len();
     let has_matching_explicit = explicit_arg_names.is_some_and(|names| names.len() == total);
     let params_ts = param_tys
-        .into_iter()
+        .iter()
         .enumerate()
-        .map(|(idx, elem)| {
+        .map(|(idx, &elem)| {
             let adt_name = (total == 1 && !has_matching_explicit)
                 .then(|| classify_callback_param_adt_name(state.tcx, elem))
                 .flatten();
@@ -1101,6 +1105,64 @@ fn ts_fn_type<'tcx>(
         .collect::<Vec<_>>()
         .join(", ");
     state.direction = saved_dir;
+    params_ts
+}
+
+/// Whether an `__MIRES_EXPORT_AS_CALLBACK` wrapper's tuple payload of length `tuple_len` should
+/// spread into multiple TypeScript callback parameters for `explicit_arg_names`.
+fn should_spread_export_callback_tuple(
+    tuple_len: usize,
+    explicit_arg_names: Option<&[String]>,
+) -> bool {
+    (2..=4).contains(&tuple_len) && explicit_arg_names.is_some_and(|names| names.len() == tuple_len)
+}
+
+/// Formats a 1-parameter generic callback wrapper ADT marked with `__MIRES_EXPORT_AS_CALLBACK`
+/// (such as `mires_react::Callback<T>` or any type alias resolving to it) as a TypeScript function
+/// type `() => void`, `(name0: T0, name1: T1, ...) => void`, or `(paramName: T) => void`.
+fn ts_export_callback_wrapper<'tcx>(
+    state: &mut DtsState<'tcx>,
+    args: ty::GenericArgs<'tcx>,
+    depth: u32,
+    explicit_arg_names: Option<&[String]>,
+) -> Option<String> {
+    let mut type_args = args.types();
+    let payload_ty = type_args.next()?;
+    if type_args.next().is_some() {
+        return None;
+    }
+    if payload_ty.is_unit() {
+        return Some("() => void".to_owned());
+    }
+    let param_tys: Vec<Ty<'tcx>> = match payload_ty.kind() {
+        ty::Tuple(elems)
+            if should_spread_export_callback_tuple(elems.len(), explicit_arg_names) =>
+        {
+            elems.iter().collect()
+        }
+        _ => vec![payload_ty],
+    };
+    let params_ts = render_ts_fn_params(state, &param_tys, depth, explicit_arg_names);
+    Some(format!("({params_ts}) => void"))
+}
+
+/// Formats a callable `(Args, Ret)` generic type (`JsFn` / `JsCallback` / `DisposableCallback`)
+/// as `(...) => Ret`, flipping [`DtsDirection`] for contravariant parameter positions.
+fn ts_fn_type<'tcx>(
+    state: &mut DtsState<'tcx>,
+    args: ty::GenericArgs<'tcx>,
+    depth: u32,
+    explicit_arg_names: Option<&[String]>,
+) -> String {
+    let mut type_args = args.types();
+    let param_tys: Vec<Ty<'tcx>> = match type_args.next() {
+        Some(args_ty) => match args_ty.kind() {
+            ty::Tuple(elems) => elems.iter().collect(),
+            _ => vec![args_ty],
+        },
+        None => Vec::new(),
+    };
+    let params_ts = render_ts_fn_params(state, &param_tys, depth, explicit_arg_names);
     let ret_ts = match type_args.next() {
         Some(ret_ty) => ts_return_or_void(state, ret_ty, depth + 1),
         None => "void".to_owned(),
@@ -1109,7 +1171,8 @@ fn ts_fn_type<'tcx>(
 }
 
 /// Like [`ts_type`], applying explicit field-level callback parameter names (`#[js(arg = "..")]`
-/// / `#[js(args(..))]`) when `ty` (or the inner type of `Option<T>`) is a boundary callback type.
+/// / `#[js(args(..))]`) when `ty` (or the inner type of `Option<T>`) is a boundary callback type
+/// or an `__MIRES_EXPORT_AS_CALLBACK` wrapper.
 fn ts_type_with_callback_args<'tcx>(
     state: &mut DtsState<'tcx>,
     ty: Ty<'tcx>,
@@ -1142,7 +1205,15 @@ fn ts_type_with_callback_args<'tcx>(
                     return ts_type_with_undefined(&inner_ts);
                 }
             }
-            _ => {}
+            _ => {
+                if is_export_as_callback(state.tcx, def.did()) {
+                    if let Some(ts) =
+                        ts_export_callback_wrapper(state, args, depth, Some(arg_names))
+                    {
+                        return ts;
+                    }
+                }
+            }
         }
     }
     ts_type(state, ty, depth)
@@ -1331,6 +1402,11 @@ fn ts_type<'tcx>(state: &mut DtsState<'tcx>, ty: Ty<'tcx>, depth: u32) -> String
             }
             if boundary_kind == BoundaryKind::Opaque {
                 if let Some(ts) = render_opaque_ts(state, ty, def.did(), args, depth) {
+                    return ts;
+                }
+            }
+            if is_js_export && is_export_as_callback(tcx, def.did()) {
+                if let Some(ts) = ts_export_callback_wrapper(state, args, depth, None) {
                     return ts;
                 }
             }
@@ -3582,5 +3658,32 @@ mod tests {
             )),
             "((reason: string) => void) & { dispose(): void }"
         );
+    }
+
+    #[test]
+    fn export_callback_wrapper_tuple_spread_rules_match_runtime_decoding() {
+        let one = vec!["x".to_owned()];
+        let two = vec!["min".to_owned(), "max".to_owned()];
+        let four = vec![
+            "a".to_owned(),
+            "b".to_owned(),
+            "c".to_owned(),
+            "d".to_owned(),
+        ];
+        let five = vec![
+            "a".to_owned(),
+            "b".to_owned(),
+            "c".to_owned(),
+            "d".to_owned(),
+            "e".to_owned(),
+        ];
+
+        assert!(!should_spread_export_callback_tuple(0, None));
+        assert!(!should_spread_export_callback_tuple(1, Some(&one)));
+        assert!(!should_spread_export_callback_tuple(2, None));
+        assert!(!should_spread_export_callback_tuple(2, Some(&one)));
+        assert!(should_spread_export_callback_tuple(2, Some(&two)));
+        assert!(should_spread_export_callback_tuple(4, Some(&four)));
+        assert!(!should_spread_export_callback_tuple(5, Some(&five)));
     }
 }

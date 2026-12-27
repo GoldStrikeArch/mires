@@ -181,6 +181,11 @@ export interface MiresBundlerOptions {
    */
   useClient?: MiresUseClientMode;
   /**
+   * Lower-priority fallback `"use client";` mode (`--use-client-default=<mode>`) used when
+   * neither `useClient` nor `Cargo.toml` `[package.metadata.mires].use-client` is set.
+   */
+  useClientDefault?: MiresUseClientMode;
+  /**
    * Enable or disable the persistent `mires-link --daemon` process during dev/watch sessions
    * (defaults to enabled in watch/dev sessions when `mires-link` is available; pass `false` to disable).
    */
@@ -272,6 +277,7 @@ export interface MiresBuildSession {
     options?: { readonly onlyOutOfRoot?: boolean }
   ): boolean;
   canResolveBareInCrate(source: string, importer?: string): boolean;
+  canResolveBareFromDir(source: string, fromDir: string): boolean;
   setProfile(profile: MiresBuildProfile): void;
   getProfile(): MiresBuildProfile;
   build(): Promise<{ report: MiresBuildReport; prevEmitted: Set<string> }>;
@@ -316,6 +322,8 @@ export function canResolveBareInCrate(
   importer?: string,
   crateDir?: string | null
 ): boolean;
+export function canResolveBareFromDir(source: string, fromDir: string): boolean;
+export function extractBuildWarnings(stderr: string): string[];
 export function isReanchorableBareSpecifier(source: string): boolean;
 export function shouldReanchorBareImport(
   source: string,

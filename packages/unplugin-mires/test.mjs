@@ -12,9 +12,11 @@ import * as unpluginIndex from "./index.mjs";
 import { miresBunPlugin } from "./bun.mjs";
 import {
   buildCargoMiresArgs,
+  canResolveBareFromDir,
   canResolveBareInCrate,
   createMiresBuildSession,
   defaultDtsShimFilename,
+  extractBuildWarnings,
   extractRustErrorHeadline,
   formatCargoBuildError,
   indexEmittedFiles,
@@ -4960,8 +4962,12 @@ test("mixed RSC barrel keeps use client off barrel, preserves client chunk bound
     });
     const startupArgs = JSON.parse(fs.readFileSync(argsLogFile, "utf8"));
     assert.ok(
-      startupArgs.includes("--use-client=auto"),
-      `expected --use-client=auto in ${JSON.stringify(startupArgs)}`
+      startupArgs.includes("--use-client-default=auto"),
+      `expected --use-client-default=auto in ${JSON.stringify(startupArgs)}`
+    );
+    assert.ok(
+      !startupArgs.includes("--use-client=auto"),
+      `default getMiresTurbopackConfig must not override Cargo.toml with --use-client=auto: ${JSON.stringify(startupArgs)}`
     );
     assert.equal(turboCfg.resolveAlias["virtual:mires/demo.client"], undefined);
 
@@ -5740,13 +5746,15 @@ test("resolveCrateDir preserves cwd fallback when Vite root differs and build re
   }
 });
 
-test("computeNonComponentExportFingerprints normalizes Rust Location filename/line/col literals while preserving user { file, line, col } objects", () => {
-  // 1. Inline `{ filename: "...", line: N, col: M }` and `{ filename: __rt.bstr_bytes("..."), line: N, col: M }`.
+test("computeNonComponentExportFingerprints normalizes compiler Rust Location literals while preserving user { filename, line, col } and { file, line, col } objects", () => {
+  // 1. Inline compiler Location forms: `{ filename: __rt.bstr_bytes("..."), line: N, col: M }`,
+  //    fat-slice `{ filename: { $b: ..., $o: 0, $l: 10 }, line: N, col: M }`, and `new Uint8Array(...)`.
   const inlineA = [
     'import { jsx } from "react/jsx-runtime";',
     'function check(x) {',
-    '  if (x < 0) __rt.panic({ filename: "src/app.rs", line: 12, col: 5 });',
+    '  if (x < 0) __rt.panic({ filename: { $b: __rt.bstr_bytes("src/app.rs"), $o: 0, $l: 10 }, line: 12, col: 5 });',
     '  if (x > 99) __rt.panic({ filename: __rt.bstr_bytes("src/lib.rs"), line: 1, col: 2 });',
+    '  if (x === 50) __rt.panic({ filename: new Uint8Array([115, 114, 99]), line: 3, col: 4 });',
     '  return x + 1;',
     '}',
     'export function loader() { return check(10); }',
@@ -5756,8 +5764,9 @@ test("computeNonComponentExportFingerprints normalizes Rust Location filename/li
   const inlineShifted = [
     'import { jsx } from "react/jsx-runtime";',
     'function check(x) {',
-    '  if (x < 0) __rt.panic({ filename: "src/app.rs", line: 42, col: 9 });',
+    '  if (x < 0) __rt.panic({ filename: { $b: __rt.bstr_bytes("src/app.rs"), $o: 0, $l: 10 }, line: 42, col: 9 });',
     '  if (x > 99) __rt.panic({ filename: __rt.bstr_bytes("src/lib.rs"), line: 44, col: 15 });',
+    '  if (x === 50) __rt.panic({ filename: new Uint8Array([115, 114, 99]), line: 88, col: 12 });',
     '  return x + 1;',
     '}',
     'export function loader() { return check(10); }',
@@ -5817,7 +5826,25 @@ test("computeNonComponentExportFingerprints normalizes Rust Location filename/li
     "shifting line/col in hoisted $hc_h* Location consts must keep fingerprint identical"
   );
 
-  // 3. Non-Location user objects (including `{ file, line, col }`, missing filename, or extra keys) must NOT be normalized.
+  // 3. Non-Location user objects (including plain string `{ filename: "foo.rs", line, col }`,
+  //    `{ file, line, col }`, missing filename, or extra keys) must NOT be normalized.
+  const userFilenameStrA = [
+    'export const loc = { filename: "foo.rs", line: 10, col: 4 };',
+    'export function Page() { return null; }',
+  ].join("\n");
+  const userFilenameStrB = [
+    'export const loc = { filename: "foo.rs", line: 42, col: 9 };',
+    'export function Page() { return null; }',
+  ].join("\n");
+  assert.equal(
+    nonComponentFingerprintsEqual(
+      computeNonComponentExportFingerprints(userFilenameStrA),
+      computeNonComponentExportFingerprints(userFilenameStrB)
+    ),
+    false,
+    'user `{ filename: "foo.rs", line, col }` object with bare string literal must NOT be normalized'
+  );
+
   const userFileObjA = [
     'export const loc = { file: "a.txt", line: 1, col: 2 };',
     'export function Page() { return null; }',
@@ -6164,8 +6191,8 @@ test("withMires default (useClient: auto) leaves plain Rust word_count() without
       `default withMires() must leave word_count() as Server Component:\n${loadedPure.code}`
     );
 
-    // 2. Turbopack loader with default `useClient: "auto"` passes `--use-client=auto` and leaves
-    //    `word_count()` WITHOUT `"use client";`.
+    // 2. Turbopack loader with default `withMires()` passes `--use-client-default=auto` (yielding
+    //    to Cargo.toml `use-client = true`) and leaves `word_count()` WITHOUT `"use client";`.
     const autoArgsLog = path.join(tmp.dir, "auto-args.json");
     const mockAutoBin = path.join(tmp.dir, "mock-auto.cjs");
     fs.writeFileSync(
@@ -6183,8 +6210,11 @@ test("withMires default (useClient: auto) leaves plain Rust word_count() without
       cargoMiresBin: [process.execPath, mockAutoBin],
     });
     const autoArgs = JSON.parse(fs.readFileSync(autoArgsLog, "utf8"));
-    assert.ok(autoArgs.includes("--use-client=auto"), JSON.stringify(autoArgs));
+    assert.ok(autoArgs.includes("--use-client-default=auto"), JSON.stringify(autoArgs));
+    assert.ok(!autoArgs.includes("--use-client=auto"), JSON.stringify(autoArgs));
     const autoRule = turboAuto.rules["*.mires-entry.mjs"].loaders[0];
+    assert.equal(autoRule.options.useClient, undefined);
+    assert.equal(autoRule.options.useClientDefault, "auto");
     const autoLoader = require(
       path.isAbsolute(autoRule.loader) ? autoRule.loader : path.resolve(tmp.dir, autoRule.loader)
     );
@@ -6205,6 +6235,36 @@ test("withMires default (useClient: auto) leaves plain Rust word_count() without
     assert.ok(
       !turboPureCode.includes('"use client"'),
       `default Turbopack loader must leave word_count() without use client:\n${turboPureCode}`
+    );
+
+    // 2b. Explicit `useClient: false` overrides Cargo.toml via `--no-use-client` (no `--use-client-default`).
+    const offArgs = buildCargoMiresArgs({ crateDir: tmp.dir, useClient: false }, "dev");
+    assert.ok(offArgs.includes("--no-use-client"), JSON.stringify(offArgs));
+    assert.ok(!offArgs.some((a) => a.startsWith("--use-client-default")), JSON.stringify(offArgs));
+
+    // 2c. Default `withMires({}, { crateDir })` webpack session passes `--use-client-default=auto`
+    //     (never overriding Cargo.toml `use-client = true`).
+    let capturedDefaultWpArgs = null;
+    const defaultWpNextCfg = withMires(
+      {},
+      {
+        crateDir: tmp.dir,
+        projectRoot: tmp.dir,
+        execBuild: async ({ args }) => {
+          capturedDefaultWpArgs = args;
+          return pureReport;
+        },
+      }
+    );
+    const defaultWpCfg = defaultWpNextCfg.webpack({ plugins: [] }, { dev: true, isServer: true, dir: tmp.dir });
+    await defaultWpCfg.plugins[0].session.ensureBuilt();
+    assert.ok(
+      capturedDefaultWpArgs.includes("--use-client-default=auto"),
+      JSON.stringify(capturedDefaultWpArgs)
+    );
+    assert.ok(
+      !capturedDefaultWpArgs.includes("--use-client=auto"),
+      JSON.stringify(capturedDefaultWpArgs)
     );
 
     // 3. Explicit `useClient: true` passes bare `--use-client` and tags a single-entry
@@ -6435,6 +6495,183 @@ test("monorepo root react@18 never shadows app react@19 across Vite, Rollup, Web
       expectedCrateLocal,
       "Bun must preserve crate-local pkg"
     );
+  } finally {
+    tmp.cleanup();
+  }
+});
+
+test("webpack plugin resolves dependency hoisted beside an out-of-app crate without clobbering context", async () => {
+  const tmp = makeTempWorkspace("unplugin-webpack-hoisted-beside-");
+  try {
+    const appDir = path.join(tmp.dir, "apps", "web");
+    const externalZone = path.join(tmp.dir, "external-zone");
+    const crateDir = path.join(externalZone, "crates", "widget");
+    const hoistedPkgDir = path.join(externalZone, "node_modules", "hoisted-beside");
+    const appReactDir = path.join(appDir, "node_modules", "react");
+    for (const d of [appDir, crateDir, hoistedPkgDir, appReactDir]) {
+      fs.mkdirSync(d, { recursive: true });
+    }
+    const hoistedEntry = path.join(hoistedPkgDir, "index.js");
+    const appReactEntry = path.join(appReactDir, "index.js");
+    fs.writeFileSync(
+      path.join(hoistedPkgDir, "package.json"),
+      JSON.stringify({ name: "hoisted-beside", main: "index.js" }),
+      "utf8"
+    );
+    fs.writeFileSync(hoistedEntry, "module.exports = { hoisted: true };\n", "utf8");
+    fs.writeFileSync(
+      path.join(appReactDir, "package.json"),
+      JSON.stringify({ name: "react", version: "19.1.0", main: "index.js" }),
+      "utf8"
+    );
+    fs.writeFileSync(appReactEntry, 'module.exports = { version: "19.1.0" };\n', "utf8");
+
+    const fx = writeFixtureArtifacts(crateDir, { withReactImport: true });
+    const emittedImporter = fx.programPath;
+
+    assert.equal(canResolveBareFromDir("hoisted-beside", path.dirname(emittedImporter)), true);
+    assert.equal(canResolveBareFromDir("hoisted-beside", appDir), false);
+    assert.equal(canResolveBareFromDir("react", appDir), true);
+
+    const wp = new MiresWebpackPlugin({
+      crateDir,
+      projectRoot: appDir,
+      daemon: false,
+      execBuild: async () => fx.report,
+      execBuildSync: () => fx.report,
+    });
+    let beforeResolveTap = null;
+    const nmf = {
+      hooks: {
+        beforeResolve: { tapPromise: (_n, fn) => { beforeResolveTap = fn; } },
+        afterResolve: { tap: () => {} },
+      },
+    };
+    wp.apply({
+      context: appDir,
+      options: { mode: "production" },
+      hooks: {
+        beforeCompile: { tapPromise: async (_n, fn) => { await fn(); } },
+        normalModuleFactory: { tap: (_n, fn) => fn(nmf) },
+      },
+    });
+    await wp.session.ensureBuilt();
+
+    const issuerDir = path.dirname(emittedImporter);
+    const hoistedData = {
+      request: "hoisted-beside",
+      context: issuerDir,
+      contextInfo: { issuer: emittedImporter },
+    };
+    await beforeResolveTap(hoistedData);
+    assert.equal(
+      hoistedData.context,
+      issuerDir,
+      "Webpack must preserve issuer context for dependency hoisted beside out-of-app crate"
+    );
+
+    const appReactData = {
+      request: "react",
+      context: issuerDir,
+      contextInfo: { issuer: emittedImporter },
+    };
+    await beforeResolveTap(appReactData);
+    assert.equal(
+      appReactData.context,
+      appDir,
+      "Webpack must still re-anchor app-installed react to projectRoot"
+    );
+
+    const aliasData = {
+      request: "@/components/Card",
+      context: issuerDir,
+      contextInfo: { issuer: emittedImporter },
+    };
+    await beforeResolveTap(aliasData);
+    assert.equal(
+      aliasData.context,
+      appDir,
+      "Webpack must still re-anchor non-node_modules app path aliases to projectRoot"
+    );
+  } finally {
+    tmp.cleanup();
+  }
+});
+
+test("runCargoMiresBuild, runCargoMiresBuildSync, and turbopack-loader forward linker stderr warnings on success without cargo progress spam", async () => {
+  const tmp = makeTempWorkspace("unplugin-forward-warnings-");
+  try {
+    const fx = writeFixtureArtifacts(tmp.dir);
+    const stderrSample = [
+      "   Compiling demo v0.1.0 (/tmp/demo)",
+      "warning: mires: RSC auto-split left export(s) (`useStore`) with non-React external import(s) (`zustand`) in the server barrel",
+      "  = note: annotate with `#[js_export(client)]` if needed",
+      "    Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.42s",
+      "",
+    ].join("\n");
+
+    const extracted = extractBuildWarnings(stderrSample);
+    assert.equal(extracted.length, 1);
+    assert.ok(extracted[0].includes("RSC auto-split left export(s)"));
+    assert.ok(extracted[0].includes("= note: annotate with"));
+    assert.ok(!extracted[0].includes("Compiling"));
+    assert.ok(!extracted[0].includes("Finished"));
+
+    const mockBin = path.join(tmp.dir, "mock-warn-cli.cjs");
+    fs.writeFileSync(
+      mockBin,
+      [
+        `process.stderr.write(${JSON.stringify(stderrSample)});`,
+        `process.stdout.write(${JSON.stringify(JSON.stringify(fx.report))});`,
+      ].join("\n"),
+      "utf8"
+    );
+
+    const captured = [];
+    const origWarn = console.warn;
+    console.warn = (...args) => {
+      captured.push(args.join(" "));
+    };
+    try {
+      await runCargoMiresBuild({
+        crateDir: tmp.dir,
+        cargoMiresBin: [process.execPath, mockBin],
+      });
+      assert.equal(captured.length, 1, `expected 1 async warning, got ${JSON.stringify(captured)}`);
+      assert.ok(captured[0].includes("RSC auto-split left export(s)"));
+
+      captured.length = 0;
+      runCargoMiresBuildSync({
+        crateDir: tmp.dir,
+        cargoMiresBin: [process.execPath, mockBin],
+      });
+      assert.equal(captured.length, 1, `expected 1 sync warning, got ${JSON.stringify(captured)}`);
+      assert.ok(captured[0].includes("RSC auto-split left export(s)"));
+
+      captured.length = 0;
+      const turboLoader = require(path.join(__dirname, "turbopack-loader.cjs"));
+      turboLoader.call(
+        {
+          resourcePath: fx.programPath,
+          getOptions: () => ({
+            crateDir: tmp.dir,
+            projectRoot: tmp.dir,
+            cargoMiresBin: [process.execPath, mockBin],
+            cacheFile: path.join(tmp.dir, "warn-cache.json"),
+          }),
+          addDependency: () => {},
+          addContextDependency: () => {},
+          callback: (err) => {
+            if (err) throw err;
+          },
+        },
+        '// mires-turbopack-sentinel:{"chunk":null}\n'
+      );
+      assert.equal(captured.length, 1, `expected 1 turbopack warning, got ${JSON.stringify(captured)}`);
+      assert.ok(captured[0].includes("RSC auto-split left export(s)"));
+    } finally {
+      console.warn = origWarn;
+    }
   } finally {
     tmp.cleanup();
   }

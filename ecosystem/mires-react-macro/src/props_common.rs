@@ -79,54 +79,23 @@ pub(crate) fn is_react_node_type(ty: &Type) -> bool {
     }
 }
 
-/// If `ty` names `Callback<T>` (bare or qualified via `mires_react`/`crate`/`events`/`prelude`/
-/// `__private`) or qualified `mires_react::Callback` / `mires_react::events::Callback` /
-/// `mires_react::prelude::Callback` / `mires_react::__private::Callback` (including `crate::...`),
-/// returns the callback payload type (`T`, or `()` for qualified bare `mires_react::Callback`).
+/// Returns `true` when `ty` is a non-primitive path type that is not a bare generic type
+/// parameter of `generics`.
 ///
-/// Bare unqualified `Callback` without type arguments is intentionally NOT matched so a user's
-/// own non-generic `struct Callback` is never hijacked as `mires_react::Callback<()>`.
-pub(crate) fn callback_payload_type(ty: &Type) -> Option<Type> {
-    let Type::Path(type_path) = unwrap_type_group(ty) else {
-        return None;
+/// Only such types can resolve to `mires_react::Callback<T>` (including bare `Callback`,
+/// `Callback<T>`, qualified paths, and type aliases). Non-path types (`fn(...)`, `&T`, tuples,
+/// arrays, slices), built-in scalar primitives (`bool`, `i32`, ...), and bare generic parameters
+/// `T` keep direct parameter types so Rust coercions (fn-item/closure -> `fn(...)`, `&[T; N]` ->
+/// `&[T]`) and unconstrained generic inference (`<Boxed value={42} />`) are preserved.
+pub(crate) fn supports_component_callback_trait(ty: &Type, generics: &ParsedGenerics) -> bool {
+    let unwrapped = unwrap_type_group(ty);
+    let Type::Path(tp) = unwrapped else {
+        return false;
     };
-    if type_path.qself.is_some() {
-        return None;
+    if tp.qself.is_some() {
+        return false;
     }
-    let segments: Vec<&syn::PathSegment> = type_path.path.segments.iter().collect();
-    let is_qualified_mires_react = match segments.as_slice() {
-        [a, b] => {
-            matches!(a.ident.to_string().as_str(), "mires_react" | "crate") && b.ident == "Callback"
-        }
-        [a, b, c] => {
-            matches!(a.ident.to_string().as_str(), "mires_react" | "crate")
-                && matches!(
-                    b.ident.to_string().as_str(),
-                    "events" | "prelude" | "__private"
-                )
-                && c.ident == "Callback"
-        }
-        _ => false,
-    };
-    let is_unqualified_or_short = match segments.as_slice() {
-        [seg] => seg.ident == "Callback",
-        [a, b] => {
-            matches!(a.ident.to_string().as_str(), "events" | "prelude") && b.ident == "Callback"
-        }
-        _ => false,
-    };
-    if !is_qualified_mires_react && !is_unqualified_or_short {
-        return None;
-    }
-    let last = segments.last()?;
-    match &last.arguments {
-        PathArguments::None if is_qualified_mires_react => Some(syn::parse_quote!(())),
-        PathArguments::AngleBracketed(args) if args.args.len() == 1 => match args.args.first() {
-            Some(GenericArgument::Type(inner)) => Some(inner.clone()),
-            _ => None,
-        },
-        _ => None,
-    }
+    !is_non_string_primitive(unwrapped) && !generics.is_bare_type_param(unwrapped)
 }
 
 /// Returns `true` for scalar Rust primitives (`bool`, `char`, integers, floats) that never
@@ -385,6 +354,23 @@ impl ParsedGenerics {
                 quote! { #id: 'static }
             })
             .collect()
+    }
+
+    pub(crate) fn is_bare_type_param(&self, ty: &Type) -> bool {
+        if self.type_params.is_empty() {
+            return false;
+        }
+        let Type::Path(tp) = unwrap_type_group(ty) else {
+            return false;
+        };
+        tp.qself.is_none()
+            && tp.path.leading_colon.is_none()
+            && tp.path.segments.len() == 1
+            && tp.path.segments[0].arguments.is_empty()
+            && self
+                .type_params
+                .iter()
+                .any(|param| param.ident == tp.path.segments[0].ident)
     }
 
     pub(crate) fn mentions_type_param(&self, ty: &Type) -> bool {
@@ -755,36 +741,47 @@ mod tests {
     }
 
     #[test]
-    fn callback_payload_type_ignores_bare_unqualified_callback() {
-        let bare: Type = syn::parse_quote!(Callback);
-        assert!(callback_payload_type(&bare).is_none());
+    fn supports_component_callback_trait_classifies_by_type_category_not_name() {
+        let generics = ParsedGenerics::from_syn(&syn::parse_quote!(<T, U>), "no lifetimes")
+            .expect("parse generics");
 
-        let short_events: Type = syn::parse_quote!(events::Callback);
-        assert!(callback_payload_type(&short_events).is_none());
-
-        let short_prelude: Type = syn::parse_quote!(prelude::Callback);
-        assert!(callback_payload_type(&short_prelude).is_none());
-
-        let unit_generic: Type = syn::parse_quote!(Callback<()>);
-        let payload = callback_payload_type(&unit_generic).expect("Callback<()>");
-        assert_eq!(quote!(#payload).to_string(), "()");
-
-        let typed_generic: Type = syn::parse_quote!(Callback<i32>);
-        let payload = callback_payload_type(&typed_generic).expect("Callback<i32>");
-        assert_eq!(quote!(#payload).to_string(), "i32");
-
-        for qualified in [
+        // Any non-primitive path type (including bare `Callback`, qualified `Callback`, type
+        // aliases, `String`, user structs, and `Callback<T>`) uses type-based trait dispatch.
+        for ty in [
+            syn::parse_quote!(Callback),
+            syn::parse_quote!(Callback<()>),
+            syn::parse_quote!(Callback<i32>),
+            syn::parse_quote!(Callback<T>),
             syn::parse_quote!(mires_react::Callback),
-            syn::parse_quote!(mires_react::events::Callback),
-            syn::parse_quote!(mires_react::prelude::Callback),
-            syn::parse_quote!(crate::Callback),
+            syn::parse_quote!(MyCallbackAlias),
+            syn::parse_quote!(user::Callback<i32>),
+            syn::parse_quote!(String),
         ] {
-            let payload = callback_payload_type(&qualified).expect("qualified Callback");
-            assert_eq!(quote!(#payload).to_string(), "()");
+            assert!(
+                supports_component_callback_trait(&ty, &generics),
+                "expected trait dispatch for {}",
+                quote!(#ty)
+            );
         }
 
-        let qualified_generic: Type = syn::parse_quote!(mires_react::Callback<String>);
-        let payload = callback_payload_type(&qualified_generic).expect("qualified Callback<T>");
-        assert_eq!(quote!(#payload).to_string(), "String");
+        // Built-in primitives, non-path types (fn pointers, refs, tuples, arrays), and bare
+        // generic type parameters keep direct parameter types for coercion and inference.
+        for ty in [
+            syn::parse_quote!(i32),
+            syn::parse_quote!(bool),
+            syn::parse_quote!(f64),
+            syn::parse_quote!(fn(i32) -> i32),
+            syn::parse_quote!(&'static str),
+            syn::parse_quote!((i32, i32)),
+            syn::parse_quote!([u8; 4]),
+            syn::parse_quote!(T),
+            syn::parse_quote!(U),
+        ] {
+            assert!(
+                !supports_component_callback_trait(&ty, &generics),
+                "expected direct parameter for {}",
+                quote!(#ty)
+            );
+        }
     }
 }

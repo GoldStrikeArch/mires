@@ -138,13 +138,21 @@ pub(super) fn effective_link_env_overrides(use_client: UseClientMode) -> Vec<(St
     effective_link_env_overrides_with_specs(use_client, &BTreeSet::new())
 }
 
+fn rsc_split_env_value(use_client: UseClientMode) -> Option<&'static str> {
+    match use_client {
+        UseClientMode::Off => None,
+        UseClientMode::Auto => Some("1"),
+        UseClientMode::Always => Some("always"),
+    }
+}
+
 pub(super) fn effective_link_env_overrides_with_specs(
     use_client: UseClientMode,
     client_specifiers: &BTreeSet<String>,
 ) -> Vec<(String, String)> {
     let mut overrides = collect_link_env_overrides();
-    if use_client.is_enabled() {
-        overrides.push((ENV_RSC_SPLIT.to_owned(), "1".to_owned()));
+    if let Some(mode_val) = rsc_split_env_value(use_client) {
+        overrides.push((ENV_RSC_SPLIT.to_owned(), mode_val.to_owned()));
         if !client_specifiers.is_empty() {
             let joined = client_specifiers
                 .iter()
@@ -268,8 +276,8 @@ pub(super) fn run_cargo_rustc(
         .target_dir
         .as_deref()
         .unwrap_or(&ctx.target_directory);
-    if ctx.config.use_client.is_enabled() {
-        cmd.env(ENV_RSC_SPLIT, "1");
+    if let Some(mode_val) = rsc_split_env_value(ctx.config.use_client) {
+        cmd.env(ENV_RSC_SPLIT, mode_val);
         match prepare_rsc_client_specifiers_delivery(&rsc_client_specifiers, target_dir)? {
             RscClientSpecifiersDelivery::Empty => {
                 cmd.env_remove(ENV_RSC_CLIENT_SPECIFIERS);

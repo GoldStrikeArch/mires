@@ -2874,9 +2874,19 @@ fn react_aliases_callable_interfaces_ref_num_or_str_include_pruning_and_sibling_
         "{}",
         out.code
     );
-    // Callable interface lowers to `pub type NavigateFunction = JsFn<...>;` instead of empty struct.
+    // Multi-overload callable interface lowers to an opaque callable handle (`pub type NavigateFunction;`)
+    // with ergonomic `.call("/home")`, `.call_with("/home", opts)`, and `.call_delta(-1.0)`.
     assert!(
-        out.code.contains("pub type NavigateFunction = JsFn<"),
+        out.code.contains("pub type NavigateFunction;"),
+        "{}",
+        out.code
+    );
+    assert!(
+        out.code.contains("pub fn call(&self, to: &str)")
+            && out
+                .code
+                .contains("pub fn call_with(&self, to: &str, options: NavigateOptions)")
+            && out.code.contains("pub fn call_delta(&self, delta: f64)"),
         "{}",
         out.code
     );
@@ -7579,12 +7589,12 @@ fn blocker_06_recursive_callable_interfaces_avoid_e0391_and_e0091() {
 
     for expected in [
         "pub type SingleChain = JsValue;",
-        "pub type MultiChain = JsValue;",
+        "pub type MultiChain;",
         "pub type GenericChain = JsValue;",
     ] {
         assert!(
             out.code.contains(expected),
-            "expected cycle-breaking alias `{expected}` in:\n{}",
+            "expected recursive callable declaration `{expected}` in:\n{}",
             out.code
         );
     }
@@ -9085,7 +9095,7 @@ fn round3b_live_oracle_query_and_framer_motion_verification() {
             "framer-motion leaked giant DOM prototype properties"
         );
         assert!(
-            fm_out.code.len() < 150_000,
+            fm_out.code.len() < 165_000,
             "framer-motion selected output unexpectedly bloated: {} bytes",
             fm_out.code.len()
         );
@@ -9242,7 +9252,7 @@ fn round3b_item3_required_inline_callback_fields_keep_builder_setters() {
     for expected in [
         "pub on_change: JsFn<(JsString, JsValue), ()>,",
         "pub on_rest: JsValue,",
-        "pub on_gen: JsValue,",
+        "pub on_gen: JsFn<(JsValue,), JsValue>,",
     ] {
         assert!(
             opts_block.contains(expected),
@@ -9264,9 +9274,12 @@ fn round3b_item3_required_inline_callback_fields_keep_builder_setters() {
             let opts = generated::Opts::builder()
                 .on_change(|_value: JsString, _ev: JsValue| {})
                 .on_rest(raw_cb)
-                .on_gen(raw_cb)
+                .on_gen(|x: JsValue| x)
                 .build();
             generated::configure(opts);
+            opts.on_change("hello");
+            opts.on_change_with("hello", 1.0);
+            let _ = opts.on_gen("x");
         }
         "#,
         CargoCheckDeps::default(),
@@ -9709,4 +9722,499 @@ fn round3b_item7_cwd_independent_mires_web_partial_generic_cb_and_iface_namespac
         "#,
         CargoCheckDeps::default(),
     );
+}
+
+#[test]
+fn round4_blocker5_callable_properties_and_methods_emit_both_builder_and_this_method() {
+    let dts = r#"
+        export type OnChange = (v: string, ev?: number) => void;
+        export interface FormatFn {
+            (v: string, fmt?: string): string;
+        }
+        export interface Opts {
+            onChange: OnChange;
+            format: FormatFn;
+            render(label: string, bold?: boolean): string;
+            onOptional?: OnChange;
+        }
+        export interface QueryResult {
+            data: unknown;
+            refetch: () => Promise<QueryResult>;
+            toggleSorting: (desc?: boolean, isMulti?: boolean) => void;
+        }
+        export declare function initOpts(opts: Opts): void;
+        export declare function useQueryMock(): QueryResult;
+    "#;
+    let out = generate_from_dts(
+        dts,
+        &BindgenOptions {
+            module: Some("dual-callables".to_owned()),
+            emit_header: true,
+            ..BindgenOptions::default()
+        },
+    )
+    .expect("dual-callables bindgen succeeds");
+    assert_valid_generated_rust(&out.code);
+    assert!(
+        out.warnings.is_empty(),
+        "expected --strict zero warnings, got {:?}",
+        out.warnings
+    );
+    assert_eq!(
+        out.stats.degraded_types, 0,
+        "expected --strict zero degraded types:\n{}",
+        out.code
+    );
+    for expected in [
+        "#[js(no_getter, mutable)]",
+        "pub on_change: JsFn<(JsString, JsValue), ()>,",
+        "pub format: JsFn<(JsString, JsValue), JsString>,",
+        "#[js(no_getter)]",
+        "pub render: JsFn<(JsString, JsValue), JsString>,",
+        "pub on_optional: Option<JsFn<(JsString, JsValue), ()>>,",
+        r#"#[js(method = "onChange")]"#,
+        r#"#[js(method = "format")]"#,
+        r#"#[js(method = "render")]"#,
+        r#"#[js(method = "refetch")]"#,
+        r#"#[js(method = "toggleSorting")]"#,
+    ] {
+        assert!(
+            out.code.contains(expected),
+            "missing `{expected}` in:\n{}",
+            out.code
+        );
+    }
+
+    assert_cargo_check_passes(
+        "round4_blocker5_dual_callables",
+        &out.code,
+        r#"
+        use mires::prelude::*;
+        #[allow(dead_code)]
+        fn smoke() {
+            // Builder setters accept closures directly for named, callable-iface, method-syntax,
+            // and optional callbacks.
+            let opts = generated::Opts::builder()
+                .on_change(|_v: JsString, _ev: JsValue| {})
+                .format(|v: JsString| v)
+                .render(|label: JsString| label)
+                .on_optional(|_v: JsString| {})
+                .build();
+            generated::init_opts(opts);
+            // Methods also work with preserved `this` and optional trailing param splitting.
+            opts.on_change("a");
+            opts.on_change_with("a", 2.0);
+            let _: JsString = opts.format("hi");
+            let _: JsString = opts.format_with("hi", "upper");
+            let _: JsString = opts.render("ok");
+            let _: JsString = opts.render_with("ok", true);
+
+            // Inline properties on returned handles (`refetch`, `toggleSorting`) invoke as
+            // `this`-preserving methods AND still expose builder setters!
+            let q = generated::use_query_mock();
+            let _: TypedPromise<generated::QueryResult> = q.refetch();
+            q.toggle_sorting();
+            q.toggle_sorting_with(Some(true), Some(false));
+
+            let mock_q = generated::QueryResult::builder()
+                .refetch(move || TypedPromise::<generated::QueryResult>::resolve(q))
+                .toggle_sorting(|| {})
+                .build();
+            let _: TypedPromise<generated::QueryResult> = mock_q.refetch();
+        }
+        "#,
+        CargoCheckDeps::default(),
+    );
+}
+
+#[test]
+fn round4_blocker6_promise_array_intersection_and_class_extends_promise() {
+    let root = make_temp_test_dir("round4_blocker6_promises");
+    let entry = root.join("index.d.ts");
+    std::fs::write(
+        &entry,
+        r#"
+            export interface Row {
+                id: number;
+                name: string;
+            }
+            export interface RowQuery extends Promise<Row[]> {
+                limit(n: number): RowQuery;
+            }
+            export type ResponseHandle = { ok: boolean; status: number } & Promise<string>;
+            export type RowIntersection = { total: number } & Promise<Row[]>;
+            export declare class Job extends Promise<string> {
+                cancel(): void;
+            }
+            export declare class RowJob extends Promise<Row[]> {
+                cancel(): void;
+            }
+            export declare function queryRows(): RowQuery;
+            export declare function fetchHandle(): ResponseHandle;
+            export declare function fetchRowsIntersection(): RowIntersection;
+            export declare function startJob(): Job;
+            export declare function startRowJob(): RowJob;
+        "#,
+    )
+    .expect("write promise fixture");
+
+    let out = generate_from_file(
+        &entry,
+        &BindgenOptions {
+            module: Some("promise-kit".to_owned()),
+            emit_header: true,
+            ts_resolve: true,
+            ..BindgenOptions::default()
+        },
+    )
+    .expect("promise-kit bindgen succeeds");
+    let _ = std::fs::remove_dir_all(&root);
+    assert_valid_generated_rust(&out.code);
+
+    for expected in [
+        "impl ::core::future::IntoFuture for RowQuery {",
+        "impl ::core::future::IntoFuture for ResponseHandle {",
+        "impl ::core::future::IntoFuture for RowIntersection {",
+        "impl ::core::future::IntoFuture for Job {",
+        "impl ::core::future::IntoFuture for RowJob {",
+        "impl ::core::convert::From<ResponseHandle> for ::mires::Promise {",
+        "impl ::core::convert::From<Job> for ::mires::Promise {",
+    ] {
+        assert!(
+            out.code.contains(expected),
+            "missing `{expected}` in:\n{}",
+            out.code
+        );
+    }
+
+    assert_cargo_check_passes(
+        "round4_blocker6_promises",
+        &out.code,
+        r#"
+        use mires::prelude::*;
+        #[allow(dead_code)]
+        async fn smoke() {
+            let q = generated::query_rows();
+            let _tp: TypedPromise<JsArray<generated::Row>> = q.as_promise();
+            let _p: Promise = q.into();
+            let _rows: Result<JsValue, JsValue> = q.await;
+
+            let h = generated::fetch_handle();
+            let _ok: bool = h.ok();
+            let _p2: Promise = h.into();
+            let _text: Result<JsString, JsValue> = h.await;
+
+            let ri = generated::fetch_rows_intersection();
+            let _total: f64 = ri.total();
+            let _ri_res: Result<JsValue, JsValue> = ri.await;
+
+            let job = generated::start_job();
+            job.cancel();
+            let _p3: Promise = job.into();
+            let _job_res: Result<JsString, JsValue> = job.await;
+
+            let rjob = generated::start_row_job();
+            rjob.cancel();
+            let _rjob_res: Result<JsValue, JsValue> = rjob.await;
+        }
+        "#,
+        CargoCheckDeps::default(),
+    );
+}
+
+#[test]
+fn round4_blocker7_web_types_keep_members_response_mires_web_and_global_this_compact() {
+    let root = make_temp_test_dir("round4_blocker7_web_types");
+    let entry = root.join("index.d.ts");
+    std::fs::write(
+        &entry,
+        r#"
+            export interface MyReq extends Request {
+                userId: string;
+            }
+            export interface KyResponse extends Response {
+                json<T = unknown>(): Promise<T>;
+            }
+            export type EmblaWindow = Window & typeof globalThis;
+            export type CustomGlobal = typeof globalThis & {
+                appVersion: string;
+            };
+            export interface NamedMap extends Map<string, number> {
+                label: string;
+            }
+            export interface ZonedDate extends Date {
+                tz: string;
+            }
+            export declare function inspectReq(req: MyReq): void;
+            export declare function sendRequest(): Promise<KyResponse>;
+            export declare function getWin(): EmblaWindow;
+            export declare function getCustomGlobal(): CustomGlobal;
+            export declare function getMap(): NamedMap;
+            export declare function getDate(): ZonedDate;
+        "#,
+    )
+    .expect("write web-types fixture");
+
+    // 1. Without `--use-mires-web`: Request, Response, Map, Date keep inherited members;
+    //    `Window & typeof globalThis` stays compact (does NOT copy globalThis DOM globals!).
+    let out_plain = generate_from_file(
+        &entry,
+        &BindgenOptions {
+            module: Some("web-kit".to_owned()),
+            use_mires_web: false,
+            emit_header: true,
+            ts_resolve: true,
+            ..BindgenOptions::default()
+        },
+    )
+    .expect("plain web-kit bindgen succeeds");
+    assert_valid_generated_rust(&out_plain.code);
+    assert!(
+        out_plain.code.len() < 30_000,
+        "Window & typeof globalThis bloated output ({} bytes)!",
+        out_plain.code.len()
+    );
+    assert!(
+        !out_plain.code.contains("pub html_div_element"),
+        "typeof globalThis leaked DOM constructors into output!"
+    );
+    let my_req_block = out_plain
+        .code
+        .split("pub struct MyReq {")
+        .nth(1)
+        .expect("MyReq struct")
+        .split("\n}\n")
+        .next()
+        .expect("MyReq body");
+    for expected in [
+        "pub user_id: JsString,",
+        "pub url: JsString,",
+        "pub method: JsString,",
+        "pub headers:",
+    ] {
+        assert!(
+            my_req_block.contains(expected),
+            "MyReq missing inherited Request member `{expected}`:\n{my_req_block}"
+        );
+    }
+    let ky_resp_block = out_plain
+        .code
+        .split("pub struct KyResponse {")
+        .nth(1)
+        .expect("KyResponse struct")
+        .split("\n}\n")
+        .next()
+        .expect("KyResponse body");
+    for expected in [
+        "pub status: f64,",
+        "pub ok: bool,",
+        "pub headers:",
+        "pub text:",
+    ] {
+        assert!(
+            ky_resp_block.contains(expected),
+            "KyResponse missing inherited Response member `{expected}`:\n{ky_resp_block}"
+        );
+    }
+    assert!(
+        out_plain.code.contains("pub app_version: JsString,"),
+        "CustomGlobal missing own property:\n{}",
+        out_plain.code
+    );
+    assert!(
+        out_plain.code.contains("pub label: JsString,")
+            && out_plain.code.contains("pub fn get(&self,")
+            && out_plain.code.contains("pub tz: JsString,")
+            && out_plain.code.contains(r#"#[js(method = "getTime")]"#),
+        "NamedMap / ZonedDate missing inherited Map/Date members:\n{}",
+        out_plain.code
+    );
+
+    // 2. With `--use-mires-web`: `extends Response` MUST compile cleanly (no broken
+    //    `#[js_interface(extends = mires_web::Response)]` on affine `Response`!) and keep
+    //    `status`, `ok`, `headers: mires_web::Headers`, `text()`, `json()`.
+    let out_web = generate_from_file(
+        &entry,
+        &BindgenOptions {
+            module: Some("web-kit".to_owned()),
+            use_mires_web: true,
+            emit_header: true,
+            ts_resolve: true,
+            ..BindgenOptions::default()
+        },
+    )
+    .expect("mires-web web-kit bindgen succeeds");
+    let _ = std::fs::remove_dir_all(&root);
+    assert_valid_generated_rust(&out_web.code);
+    assert!(
+        !out_web.code.contains("extends = mires_web::Response"),
+        "affine mires_web::Response must not appear in extends:\n{}",
+        out_web.code
+    );
+    assert!(
+        out_web
+            .code
+            .contains("pub type EmblaWindow = mires_web::Window;"),
+        "Window & typeof globalThis should collapse to mires_web::Window:\n{}",
+        out_web.code
+    );
+
+    assert_cargo_check_passes(
+        "round4_blocker7_web_types_mires_web",
+        &out_web.code,
+        r#"
+        use mires::prelude::*;
+        #[allow(dead_code)]
+        async fn smoke(req: generated::MyReq, resp: generated::KyResponse) {
+            let _: JsString = req.user_id();
+            let _: JsString = req.url();
+            let _: JsString = req.method();
+            let _: mires_web::Headers = req.headers();
+
+            let _: f64 = resp.status();
+            let _: bool = resp.ok();
+            let _: mires_web::Headers = resp.headers();
+            let _: TypedPromise<JsString> = resp.text();
+            let _: Promise = resp.json();
+
+            let _w: mires_web::Window = generated::get_win();
+            let _g = generated::get_custom_global();
+            let _: JsString = _g.app_version();
+        }
+        "#,
+        CargoCheckDeps {
+            mires_react: false,
+            mires_web: true,
+        },
+    );
+}
+
+#[test]
+fn round4_dx_generic_fn_types_navigate_function_and_live_mutation_query_ergonomics() {
+    // 1. Generic function types stay typed `JsFn<...>` instead of degrading to `JsValue`.
+    let dts = r#"
+        export interface RegisterOptions { required?: boolean; }
+        export interface RegisterReturn { name: string; }
+        export type UseFormRegister<T> = <K extends string>(
+            name: K,
+            options?: RegisterOptions,
+        ) => RegisterReturn;
+        export type SortBy = <T>(items: T[], key?: (x: T) => unknown) => T[];
+        export interface NavigateOptions { replace?: boolean; }
+        export interface Path { pathname?: string; }
+        export type To = string | Path;
+        export interface NavigateFunction {
+            (to: To, options?: NavigateOptions): void | Promise<void>;
+            (delta: number): void | Promise<void>;
+        }
+        export declare function useNavigate(): NavigateFunction;
+        export declare const sortBy: SortBy;
+    "#;
+    let out = generate_from_dts(
+        dts,
+        &BindgenOptions {
+            module: Some("dx-kit".to_owned()),
+            emit_header: true,
+            ..BindgenOptions::default()
+        },
+    )
+    .expect("dx-kit bindgen succeeds");
+    assert_valid_generated_rust(&out.code);
+    assert!(
+        out.warnings.is_empty(),
+        "generic function types must not emit degradation warnings under --strict: {:?}",
+        out.warnings
+    );
+    assert!(
+        out.code
+            .contains("pub type UseFormRegister = JsFn<(JsValue, JsValue), RegisterReturn>;"),
+        "UseFormRegister degraded to JsValue:\n{}",
+        out.code
+    );
+    assert!(
+        out.code
+            .contains("pub type SortBy = JsFn<(JsArray<JsValue>, JsValue), JsArray<JsValue>>;"),
+        "SortBy degraded to JsValue:\n{}",
+        out.code
+    );
+    assert_cargo_check_passes(
+        "round4_dx_generic_fn_and_navigate",
+        &out.code,
+        r#"
+        use mires::prelude::*;
+        #[allow(dead_code)]
+        fn smoke() {
+            let nav = generated::use_navigate();
+            let _ = nav.call("/home");
+            let opts = generated::NavigateOptions::builder().replace(Some(true)).build();
+            let _ = nav.call_with("/home", opts);
+            let _ = nav.call_delta(-1.0);
+        }
+        "#,
+        CargoCheckDeps::default(),
+    );
+
+    // 2. Live `@tanstack/react-query`: `query_key(["users"])`, `q.refetch()`, and
+    //    `mutation_fn(|_| TypedPromise::from_rust_future(...))` all compile cleanly!
+    let workspace_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .and_then(Path::parent)
+        .expect("repository root");
+    let oracle_root = workspace_root.join("oracle").join("bindgen-real-npm");
+    let rq_entry = oracle_root
+        .join("node_modules")
+        .join("@tanstack")
+        .join("react-query")
+        .join("build")
+        .join("modern")
+        .join("index.d.ts");
+    if rq_entry.is_file() {
+        let rq_out = generate_from_file(
+            &rq_entry,
+            &BindgenOptions {
+                module: Some("@tanstack/react-query".to_owned()),
+                use_mires_react: true,
+                include: vec!["useQuery".to_owned(), "useMutation".to_owned()],
+                emit_header: true,
+                ts_resolve: true,
+                js_root: Some(oracle_root),
+                ..BindgenOptions::default()
+            },
+        )
+        .expect("live react-query useQuery+useMutation succeeds");
+        assert_valid_generated_rust(&rq_out.code);
+        assert_cargo_check_passes(
+            "round4_live_tanstack_query_and_mutation_dx",
+            &rq_out.code,
+            r#"
+            use mires::prelude::*;
+            #[allow(dead_code)]
+            fn smoke() {
+                let q_opts = generated::UseQueryOptions::default_builder()
+                    .query_key(JsArray::from_iter(["users"]))
+                    .query_fn(|| TypedPromise::<String>::from_rust_future(async move {
+                        Ok(String::from("ok"))
+                    }))
+                    .build();
+                let _q_opts2 = generated::UseQueryOptions::default_builder()
+                    .query_key(["users"].into())
+                    .build();
+                let q = generated::use_query(q_opts);
+                let _refetched = q.refetch();
+
+                let m_opts = generated::UseMutationOptions::default_builder()
+                    .mutation_fn(|_vars: JsValue| TypedPromise::<String>::from_rust_future(async move {
+                        Ok(String::from("saved"))
+                    }))
+                    .build();
+                let m = generated::use_mutation(m_opts);
+                m.mutate(&[JsValue::from("payload")]);
+            }
+            "#,
+            CargoCheckDeps {
+                mires_react: true,
+                ..CargoCheckDeps::default()
+            },
+        );
+    }
 }

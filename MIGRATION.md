@@ -11,7 +11,9 @@ Existing checked-in bindings continue compiling unchanged until you regenerate t
 - **Optional trailing parameters** split into concise defaults and explicit companions: `foo()` alongside `foo_with(opt)` instead of requiring trailing `None` arguments.
 - **Default type parameters** collapse on the primary binding, with full generic control preserved on `foo_typed::<...>()`.
 - **Overload deduplication** is return-type-aware; hooks like TanStack Query's `use_query` select the general non-`initialData` overload by default, while `use_query_typed::<...>()` preserves full generic control when you need explicit data/error type parameters.
-- **Plain values and closures** are accepted directly via `IntoJsArg` / `IntoJsFn` (for example `toast::success("Saved!")` and `<form on_submit={form.handle_submit(|data: JsObject| ...)}>` — annotate the closure parameter when calling inherent methods on it; closures returning `()`, primitives, `String`/`&str`, `JsString`, `JsObject`, `Promise`, or `TypedPromise<T>` all convert into `JsValue` callback returns automatically, and `JsFn<(JsValue,), Promise>` handlers returned by `form.handle_submit(...)` plug directly into `rsx!` `<form on_submit={...}>`).
+- **Plain values and closures** are accepted directly via `IntoJsArg` / `IntoJsFn` (for example `toast::success("Saved!")` and `<form on_submit={form.handle_submit(|data: form::FieldValues| ...)}>` — annotate the closure parameter with the generated binding type when calling inherent methods on it; closures returning `()`, primitives, `String`/`&str`, `JsString`, `JsObject`, `Promise`, or `TypedPromise<T>` all convert into `JsValue` callback returns automatically, and `JsFn<(JsValue,), Promise>` handlers returned by `form.handle_submit(...)` plug directly into `rsx!` `<form on_submit={...}>`).
+- **Typed `query_key` arrays**: TanStack Query's `query_key` option is now typed as `JsArray<JsValue>`, which can be constructed from iterators/slices (e.g. `JsArray::from_iter(...)` / `["items"].into()`) instead of `JsValue::encode(...)`.
+- **Function properties (inline & named callback types)**: interfaces with function-typed properties (both inline signatures and named aliases such as `type OnChange = (v: string) => void`) generate both a builder setter field (`on_change(...)`) and a `this`-preserving callable method when invoked on returned objects (e.g. `q.refetch()`, `column.toggle_sorting()`).
 
 After regenerating, remove redundant trailing `None` arguments at call sites or switch to `*_with(...)` / `*_typed::<...>()` where you pass optional arguments or explicit type parameters.
 
@@ -46,7 +48,7 @@ rsx! {
 }
 ```
 
-Custom elements (tags containing `-`, such as `<my-widget>`) preserve raw attribute names as written.
+Custom elements (tags containing `-`, such as `<my-widget>`) map standard React/HTML global attributes (for example `tab_index` -> `tabIndex`, `read_only` -> `readOnly`, `class_name` -> `className`) while keeping custom element attributes as written.
 
 ### 5. RSX `{...rest}` spread override semantics
 
@@ -59,9 +61,11 @@ rsx! { <button {...rest} /> }
 
 ### 6. Next.js / RSC `use-client` (`"auto"` vs `true`)
 
-- **`withMires()` default (`useClient: "auto"` / `--use-client=auto` / `use-client = "auto"`)**: runs automatic RSC splitting (`MIRES_RSC_SPLIT=1`) without forcing `"use client";` onto plain Rust Server Component crates (e.g. `word_count()`). Client components and mixed crates are still tagged/split automatically.
-- **Explicit `use-client = true` / `--use-client` / `useClient: true`**: runs RSC splitting for mixed crates and continues emitting `"use client";` unconditionally on single-entry crates (such as third-party hook wrappers) unless they import `react-dom/server`.
-- Use `#[js_export(client)]` on third-party hook or store exports in mixed crates so they remain in the client bundle.
+Precedence is strictly: explicit CLI / `withMires({ useClient })` > `Cargo.toml` `[package.metadata.mires].use-client` > Next.js plugin default (`"auto"`) > `"off"`.
+
+- **Next.js plugin default (`withMires()` without `useClient` -> `--use-client-default=auto`, or explicit `use-client = "auto"`)**: honors any `use-client` setting in `Cargo.toml` first; when unset, runs automatic RSC splitting (`MIRES_RSC_SPLIT=1`) without forcing `"use client";` onto plain Rust Server Component crates (e.g. `word_count()`). Client components and mixed crates are tagged/split automatically.
+- **Explicit `use-client = true` / `--use-client` / `useClient: true`**: keeps the primary module tagged `"use client";` (preserving third-party hook or store wrappers such as `zustand`, `swr`, and `@tanstack/react-query` alongside React components without splitting them into a server barrel), unless a primary export imports `react-dom/server` or all client exports are explicitly isolated into manual `chunk = "..."` modules.
+- In `"auto"` mode, use `#[js_export(client)]` on third-party hook or store exports in mixed crates so they remain in the client bundle.
 
 ### 7. Exported `Callback<(A, B)>`
 
@@ -89,4 +93,4 @@ rsx! { <Counter on_change={move |n| set_count.set(n)} /> }
 ### 9. Monorepos, sibling directories, and `@mires/cli`
 
 - **Monorepo / pnpm layouts**: Mires now falls back to bare-import resolution across sibling directories and strict pnpm workspaces with zero extra config (you can still set `[package.metadata.mires].js-dir` or `--js-dir` to pin a specific JS app directory).
-- **npm CLI distribution**: JS/TS projects can install the prebuilt CLI via `npm i -D @mires/cli` followed by `npx cargo-mires setup`.
+- **npm CLI distribution**: `@mires/cli` publishes alongside `0.3.0`; once published, JS/TS projects can install the prebuilt CLI via `npm i -D @mires/cli` followed by `npx cargo-mires setup`.

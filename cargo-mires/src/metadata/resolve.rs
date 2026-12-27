@@ -637,6 +637,7 @@ pub fn merge_build_config(
     let use_client = emit
         .use_client
         .or(meta.use_client)
+        .or(emit.use_client_default)
         .unwrap_or(crate::cli::UseClientMode::Off);
     let discover_chunks = emit
         .discover_chunks

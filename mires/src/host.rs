@@ -1419,7 +1419,14 @@ impl<T> IntoJsFnReturn<JsValue> for crate::TypedPromise<T> {
     }
 }
 
-impl IntoJsFnReturn<JsValue> for crate::JsArray<JsValue> {
+impl<T> IntoJsFnReturn<crate::Promise> for crate::TypedPromise<T> {
+    #[inline(always)]
+    fn into_js_fn_return(self) -> JsValue {
+        self.as_value()
+    }
+}
+
+impl<T> IntoJsFnReturn<JsValue> for crate::JsArray<T> {
     #[inline(always)]
     fn into_js_fn_return(self) -> JsValue {
         self.as_value()

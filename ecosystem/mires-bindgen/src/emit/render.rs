@@ -21,8 +21,7 @@ use super::ident::{
     sanitize_type_params_with_renames, snake_to_camel, strip_keyword_escape, strip_raw_prefix,
 };
 use super::index::{
-    callable_interface_fn_type, is_hybrid_callable_interface,
-    should_promote_interface_callable_property, IndexedProgram, TsCallSig,
+    callable_interface_fn_type, is_hybrid_callable_interface, IndexedProgram, TsCallSig,
 };
 use super::react::{
     default_type_param_subst, is_react_class_component, DetectedReactComponent, PropsSpec,
@@ -40,6 +39,7 @@ use super::ts_ops::{
     strip_undefined, substitute_iface_member, substitute_param, substitute_type,
     substitute_type_ref, type_param_ref, unwrap_parens,
 };
+use super::type_map::PromiseExtendsInfo;
 
 /// Scope, target import mode, JS prefix, and indentation context shared by declaration emitters.
 #[derive(Clone, Copy)]
@@ -456,13 +456,13 @@ pub(super) fn choose_primary_overload_index(
     {
         return idx;
     }
-    let Some(min_arity) = candidates.iter().map(|c| (c.req_count, c.opt_count)).min() else {
+    let Some(min_req) = candidates.iter().map(|c| c.req_count).min() else {
         return 0;
     };
     let tied: Vec<usize> = candidates
         .iter()
         .enumerate()
-        .filter_map(|(idx, c)| ((c.req_count, c.opt_count) == min_arity).then_some(idx))
+        .filter_map(|(idx, c)| (c.req_count == min_req).then_some(idx))
         .collect();
     if tied.len() <= 1 {
         return tied.first().copied().unwrap_or(0);
@@ -581,6 +581,7 @@ struct FunctionEmitOut<'a> {
 }
 
 /// Emission-only mutable accumulator (warnings, `mires::Js*` imports, tuples, referenced types, degradations).
+#[derive(Default)]
 pub(super) struct EmitSink {
     pub(super) warnings: Vec<String>,
     pub(super) used_mires_imports: BTreeSet<MiresBuiltin>,
@@ -1694,6 +1695,29 @@ impl<'a> EmitContext<'a> {
         .map(str::to_owned)
         .collect();
 
+        // Pre-index non-optional method overloads by JS name so each method name gets ONE
+        // `#[js(no_getter)]` builder field using its best `JsFn`-compatible overload while ALL
+        // overloads stay in `methods` for `#[js(method = "...")]`.
+        type MethodOverloadSig<'b> = (&'b [TsTypeParam], &'b [TsParam], Option<&'b TsType>);
+        let mut method_overloads: BTreeMap<&str, Vec<MethodOverloadSig<'_>>> = BTreeMap::new();
+        for member in &renamed_members {
+            if let TsInterfaceMember::Method {
+                name,
+                type_params,
+                params,
+                return_type,
+                optional: false,
+                ..
+            } = member
+            {
+                method_overloads.entry(name.as_str()).or_default().push((
+                    type_params.as_slice(),
+                    params.as_slice(),
+                    return_type.as_ref(),
+                ));
+            }
+        }
+
         for member in &renamed_members {
             match member {
                 TsInterfaceMember::Property {
@@ -1714,21 +1738,38 @@ impl<'a> EmitContext<'a> {
                             .program
                             .extract_callable_property_signatures(ty, scope_id)
                         {
-                            if should_promote_interface_callable_property(ty, &sigs) {
-                                if seen_js_keys.insert(name.clone()) {
-                                    for (sig_idx, sig) in sigs.into_iter().enumerate() {
-                                        methods.push(TsInterfaceMember::Method {
-                                            doc: if sig_idx == 0 { doc.clone() } else { None },
-                                            name: name.clone(),
-                                            type_params: sig.type_params,
-                                            params: sig.params,
-                                            return_type: sig.return_type,
-                                            optional: false,
-                                        });
-                                    }
-                                }
+                            if !seen_js_keys.insert(name.clone()) {
                                 continue;
                             }
+                            for (sig_idx, sig) in sigs.into_iter().enumerate() {
+                                methods.push(TsInterfaceMember::Method {
+                                    doc: if sig_idx == 0 { doc.clone() } else { None },
+                                    name: name.clone(),
+                                    type_params: sig.type_params,
+                                    params: sig.params,
+                                    return_type: sig.return_type,
+                                    optional: false,
+                                });
+                            }
+                            // Emit a `#[js(no_getter)]` field alongside the attached `#[js(method)]`
+                            // so BOTH `Opts::builder().foo(...)` AND `this`-preserving `obj.foo(...)`
+                            // work without method name collisions. Record imports/references without
+                            // duplicating degradation warnings already checked by method emission.
+                            let rust_ident =
+                                allocate_unique_field_ident(name, &mut used_field_idents);
+                            let mapped_ty = self
+                                .map_no_getter_callable_field_type(ty, scope_id, &type_param_set)
+                                .non_unit_or_js_value();
+                            fields.push(PreparedField {
+                                doc: None,
+                                js_key: name.clone(),
+                                rust_ident,
+                                rust_ty: mapped_ty,
+                                readonly: *readonly,
+                                no_getter: true,
+                                emit_mutable: false,
+                            });
+                            continue;
                         }
                     }
                     if !seen_js_keys.insert(name.clone()) {
@@ -1755,6 +1796,8 @@ impl<'a> EmitContext<'a> {
                         rust_ident,
                         rust_ty: mapped_ty,
                         readonly: *readonly,
+                        no_getter: false,
+                        emit_mutable: false,
                     });
                 }
                 TsInterfaceMember::Method {
@@ -1801,12 +1844,59 @@ impl<'a> EmitContext<'a> {
                         rust_ident,
                         rust_ty: mapped_ty,
                         readonly: false,
+                        no_getter: false,
+                        emit_mutable: false,
                     });
                 }
                 TsInterfaceMember::Method {
-                    optional: false, ..
+                    doc: _,
+                    name,
+                    type_params,
+                    params,
+                    return_type,
+                    optional: false,
                 } => {
                     methods.push(member.clone());
+                    if !name.is_empty() && is_js_ident(name) && seen_js_keys.insert(name.clone()) {
+                        let chosen = method_overloads
+                            .get(name.as_str())
+                            .and_then(|ov| {
+                                ov.iter()
+                                    .find(|(_, p, _)| {
+                                        p.len() <= 4 && !p.iter().any(|a| a.kind.is_rest())
+                                    })
+                                    .or_else(|| ov.first())
+                                    .copied()
+                            })
+                            .unwrap_or((
+                                type_params.as_slice(),
+                                params.as_slice(),
+                                return_type.as_ref(),
+                            ));
+                        let fn_ty = TsType::Function {
+                            type_params: chosen.0.to_vec(),
+                            params: chosen.1.to_vec(),
+                            return_type: Box::new(
+                                chosen
+                                    .2
+                                    .cloned()
+                                    .unwrap_or(TsType::Primitive(TsPrimitive::Void)),
+                            ),
+                        };
+                        let rust_ident = allocate_unique_field_ident(name, &mut used_field_idents);
+                        let mapped_ty = self
+                            .map_no_getter_callable_field_type(&fn_ty, scope_id, &type_param_set)
+                            .non_unit_or_js_value();
+                        fields.push(PreparedField {
+                            doc: None,
+                            js_key: name.clone(),
+                            rust_ident,
+                            rust_ty: mapped_ty,
+                            readonly: true,
+                            no_getter: true,
+                            emit_mutable: false,
+                        });
+                    }
                 }
                 TsInterfaceMember::IndexSignature { .. } => {
                     indexers.push(member);
@@ -1937,9 +2027,10 @@ impl<'a> EmitContext<'a> {
             let _ = writeln!(out, "{pad}pub struct {struct_name}{decl_generics} {{}}\n");
         } else {
             let _ = writeln!(out, "{pad}pub struct {struct_name}{decl_generics} {{");
-            // Track names taken by fields and required methods to avoid `set_<field>` collisions.
+            // Track names taken by getters and required methods to avoid `set_<field>` collisions.
             let mut method_names: BTreeSet<String> = fields
                 .iter()
+                .filter(|f| !f.no_getter)
                 .map(|f| strip_raw_prefix(&f.rust_ident).to_owned())
                 .collect();
             for m in &methods {
@@ -1948,7 +2039,7 @@ impl<'a> EmitContext<'a> {
                 }
             }
 
-            for field in &fields {
+            for field in &mut fields {
                 emit_doc_comment(&mut out, field.doc.as_deref(), indent + 4);
                 let raw = strip_raw_prefix(&field.rust_ident);
                 let default_key = if use_camel_case {
@@ -1960,9 +2051,13 @@ impl<'a> EmitContext<'a> {
                 if default_key != field.js_key {
                     field_attrs.push(format!("rename = \"{}\"", escape_rust_str(&field.js_key)));
                 }
+                if field.no_getter {
+                    field_attrs.push("no_getter".to_owned());
+                }
                 let setter_name = format!("set_{raw}");
                 if !field.readonly && !method_names.contains(&setter_name) {
                     field_attrs.push("mutable".to_owned());
+                    field.emit_mutable = true;
                     method_names.insert(setter_name);
                 }
                 if !field_attrs.is_empty() {
@@ -1988,94 +2083,24 @@ impl<'a> EmitContext<'a> {
             });
 
         if let Some(promise_ext) = &promise_extends {
-            let inner_rendered = self.program.render_type(scope_id, &promise_ext.rust_inner);
-            let typed_promise = format!("::mires::TypedPromise<{inner_rendered}>");
             let has_as_promise = fields
                 .iter()
-                .any(|f| strip_raw_prefix(&f.rust_ident) == "as_promise")
+                .any(|f| !f.no_getter && strip_raw_prefix(&f.rust_ident) == "as_promise")
                 || methods.iter().any(|m| {
                     matches!(m, TsInterfaceMember::Method { name, .. } if strip_raw_prefix(&sanitize_snake_ident(name)) == "as_promise")
                 });
-            let promise_from_val =
-                "::mires::TypedPromise::from_promise(self.as_value().read::<::mires::Promise>())";
-            if !has_as_promise {
-                let _ = writeln!(
-                    out,
-                    "{pad}impl{generics_decl} {struct_name}{generics_decl} {{"
-                );
-                let _ = writeln!(out, "{pad}    #[inline]");
-                let _ = writeln!(out, "{pad}    #[must_use]");
-                let _ = writeln!(
-                    out,
-                    "{pad}    pub fn as_promise(self) -> {typed_promise} {{"
-                );
-                let _ = writeln!(out, "{pad}        {promise_from_val}");
-                let _ = writeln!(out, "{pad}    }}");
-                let _ = writeln!(out, "{pad}}}\n");
-            }
             let after_buf = after_bindings.get_or_insert_with(String::new);
-            let _ = writeln!(
+            self.emit_promise_extends_impls(
+                &mut out,
                 after_buf,
-                "{pad}impl{generics_decl} ::core::convert::From<{struct_name}{generics_decl}> for {typed_promise} {{"
+                &struct_name,
+                &generics_decl,
+                &type_param_list,
+                promise_ext,
+                has_as_promise,
+                scope_id,
+                indent,
             );
-            let _ = writeln!(after_buf, "{pad}    #[inline]");
-            let _ = writeln!(
-                after_buf,
-                "{pad}    fn from(value: {struct_name}{generics_decl}) -> Self {{"
-            );
-            let _ = writeln!(
-                after_buf,
-                "{pad}        ::mires::TypedPromise::from_promise(value.as_value().read::<::mires::Promise>())"
-            );
-            let _ = writeln!(after_buf, "{pad}    }}");
-            let _ = writeln!(after_buf, "{pad}}}\n");
-            let _ = writeln!(
-                after_buf,
-                "{pad}impl{generics_decl} ::core::convert::From<{struct_name}{generics_decl}> for ::mires::Promise {{"
-            );
-            let _ = writeln!(after_buf, "{pad}    #[inline]");
-            let _ = writeln!(
-                after_buf,
-                "{pad}    fn from(value: {struct_name}{generics_decl}) -> Self {{"
-            );
-            let _ = writeln!(
-                after_buf,
-                "{pad}        value.as_value().read::<::mires::Promise>()"
-            );
-            let _ = writeln!(after_buf, "{pad}    }}");
-            let _ = writeln!(after_buf, "{pad}}}\n");
-
-            let inner_mentions_tp = type_param_list
-                .iter()
-                .any(|tp| promise_ext.rust_inner.mentions_param(tp));
-            let where_clause = if inner_mentions_tp {
-                format!("\n{pad}where\n{pad}    {inner_rendered}: ::mires::HostCallReturn,")
-            } else {
-                String::new()
-            };
-            let _ = writeln!(
-                after_buf,
-                "{pad}impl{generics_decl} ::core::future::IntoFuture for {struct_name}{generics_decl}{where_clause} {{"
-            );
-            let _ = writeln!(
-                after_buf,
-                "{pad}    type Output = ::core::result::Result<{inner_rendered}, ::mires::JsValue>;"
-            );
-            let _ = writeln!(
-                after_buf,
-                "{pad}    type IntoFuture = ::mires::TypedPromiseFuture<{inner_rendered}>;"
-            );
-            let _ = writeln!(after_buf, "{pad}    #[inline]");
-            let _ = writeln!(
-                after_buf,
-                "{pad}    fn into_future(self) -> Self::IntoFuture {{"
-            );
-            let _ = writeln!(
-                after_buf,
-                "{pad}        ::core::future::IntoFuture::into_future(::mires::TypedPromise::<{inner_rendered}>::from_promise(self.as_value().read::<::mires::Promise>()))"
-            );
-            let _ = writeln!(after_buf, "{pad}    }}");
-            let _ = writeln!(after_buf, "{pad}}}\n");
         }
 
         TypeEmitPieces {
@@ -3174,16 +3199,212 @@ impl<'a> EmitContext<'a> {
         tpl.rhs.substitute_params(&subst)
     }
 
+    fn map_no_getter_callable_field_type(
+        &mut self,
+        ty: &TsType,
+        scope_id: ScopeId<'_>,
+        type_param_set: &BTreeSet<String>,
+    ) -> RustType {
+        let mut scratch = EmitSink::default();
+        let mapped = self.program.map_type(
+            ty,
+            TypePos::Field,
+            scope_id,
+            type_param_set,
+            None,
+            Some(&mut scratch),
+        );
+        self.sink
+            .used_mires_imports
+            .extend(scratch.used_mires_imports);
+        self.sink
+            .used_tuple_arities
+            .extend(scratch.used_tuple_arities);
+        self.sink.referenced_types.extend(scratch.referenced_types);
+        // When a named callable type alias (e.g. variadic `UseMutateFunction<...>`) cannot be
+        // represented as `JsFn` and degrades to `JsValue`, preserve the semantic alias name on
+        // the `#[js(no_getter)]` field instead of flattening it to bare `JsValue`.
+        if matches!(mapped, RustType::Mires(MiresBuiltin::JsValue)) {
+            if let TsType::Reference(type_ref) = unwrap_parens(ty) {
+                if let [name] = type_ref.path.as_slice() {
+                    if let Some((owner_scope, sym)) = self
+                        .program
+                        .lookup_visible_symbol_with_scope(scope_id, name)
+                    {
+                        if matches!(
+                            sym.shape,
+                            SymbolShape::TypeAlias {
+                                target: TypeAliasTarget::JsValue,
+                                ..
+                            }
+                        ) && sym.shape.has_no_kept_params()
+                        {
+                            self.sink
+                                .referenced_types
+                                .insert((owner_scope, name.clone()));
+                            return RustType::Named {
+                                path: sym.rust_name.clone(),
+                                args: Vec::new(),
+                            };
+                        }
+                    }
+                } else if let Some((ns_key, item_key, sym)) = self
+                    .program
+                    .resolve_qualified_symbol(scope_id, &type_ref.path)
+                {
+                    if matches!(
+                        sym.shape,
+                        SymbolShape::TypeAlias {
+                            target: TypeAliasTarget::JsValue,
+                            ..
+                        }
+                    ) && sym.shape.has_no_kept_params()
+                    {
+                        let qualified =
+                            self.program
+                                .qualify_ns_item(scope_id, &ns_key, &sym.rust_name);
+                        self.sink.referenced_types.insert((Some(ns_key), item_key));
+                        return RustType::Named {
+                            path: qualified,
+                            args: Vec::new(),
+                        };
+                    }
+                }
+            }
+        }
+        mapped
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "emits inherent as_promise, From<Self> for Promise/TypedPromise, and sound IntoFuture impls"
+    )]
+    pub(super) fn emit_promise_extends_impls(
+        &self,
+        inherent_out: &mut String,
+        trait_out: &mut String,
+        type_name: &str,
+        generics_decl: &str,
+        type_param_list: &[String],
+        promise_ext: &PromiseExtendsInfo,
+        has_as_promise: bool,
+        scope_id: ScopeId<'_>,
+        indent: usize,
+    ) {
+        let pad = " ".repeat(indent);
+        let inner_rendered = self.program.render_type(scope_id, &promise_ext.rust_inner);
+        let typed_promise = format!("::mires::TypedPromise<{inner_rendered}>");
+        if !has_as_promise {
+            let _ = writeln!(
+                inherent_out,
+                "{pad}impl{generics_decl} {type_name}{generics_decl} {{"
+            );
+            let _ = writeln!(inherent_out, "{pad}    #[inline]");
+            let _ = writeln!(inherent_out, "{pad}    #[must_use]");
+            let _ = writeln!(
+                inherent_out,
+                "{pad}    pub fn as_promise(self) -> {typed_promise} {{"
+            );
+            let _ = writeln!(
+                inherent_out,
+                "{pad}        ::mires::TypedPromise::from_promise(self.as_value().read::<::mires::Promise>())"
+            );
+            let _ = writeln!(inherent_out, "{pad}    }}");
+            let _ = writeln!(inherent_out, "{pad}}}\n");
+        }
+        let _ = writeln!(
+            trait_out,
+            "{pad}impl{generics_decl} ::core::convert::From<{type_name}{generics_decl}> for {typed_promise} {{"
+        );
+        let _ = writeln!(trait_out, "{pad}    #[inline]");
+        let _ = writeln!(
+            trait_out,
+            "{pad}    fn from(value: {type_name}{generics_decl}) -> Self {{"
+        );
+        let _ = writeln!(
+            trait_out,
+            "{pad}        ::mires::TypedPromise::from_promise(value.as_value().read::<::mires::Promise>())"
+        );
+        let _ = writeln!(trait_out, "{pad}    }}");
+        let _ = writeln!(trait_out, "{pad}}}\n");
+        let _ = writeln!(
+            trait_out,
+            "{pad}impl{generics_decl} ::core::convert::From<{type_name}{generics_decl}> for ::mires::Promise {{"
+        );
+        let _ = writeln!(trait_out, "{pad}    #[inline]");
+        let _ = writeln!(
+            trait_out,
+            "{pad}    fn from(value: {type_name}{generics_decl}) -> Self {{"
+        );
+        let _ = writeln!(
+            trait_out,
+            "{pad}        value.as_value().read::<::mires::Promise>()"
+        );
+        let _ = writeln!(trait_out, "{pad}    }}");
+        let _ = writeln!(trait_out, "{pad}}}\n");
+
+        let can_await_typed = self.is_host_call_return_type(scope_id, &promise_ext.rust_inner);
+        let (await_inner, where_clause) = if can_await_typed {
+            let inner_mentions_tp = type_param_list
+                .iter()
+                .any(|tp| promise_ext.rust_inner.mentions_param(tp));
+            let clause = if inner_mentions_tp {
+                format!("\n{pad}where\n{pad}    {inner_rendered}: ::mires::HostCallReturn,")
+            } else {
+                String::new()
+            };
+            (inner_rendered, clause)
+        } else {
+            ("::mires::JsValue".to_owned(), String::new())
+        };
+        let _ = writeln!(
+            trait_out,
+            "{pad}impl{generics_decl} ::core::future::IntoFuture for {type_name}{generics_decl}{where_clause} {{"
+        );
+        let _ = writeln!(
+            trait_out,
+            "{pad}    type Output = ::core::result::Result<{await_inner}, ::mires::JsValue>;"
+        );
+        let _ = writeln!(
+            trait_out,
+            "{pad}    type IntoFuture = ::mires::TypedPromiseFuture<{await_inner}>;"
+        );
+        let _ = writeln!(trait_out, "{pad}    #[inline]");
+        let _ = writeln!(
+            trait_out,
+            "{pad}    fn into_future(self) -> Self::IntoFuture {{"
+        );
+        let _ = writeln!(
+            trait_out,
+            "{pad}        ::core::future::IntoFuture::into_future(::mires::TypedPromise::<{await_inner}>::from_promise(self.as_value().read::<::mires::Promise>()))"
+        );
+        let _ = writeln!(trait_out, "{pad}    }}");
+        let _ = writeln!(trait_out, "{pad}}}\n");
+    }
+
     fn is_host_value_type(&self, scope_id: ScopeId<'_>, ty: &RustType) -> bool {
-        match self.resolve_inline_alias_ty(scope_id, ty) {
+        match self.resolve_ergonomic_param_ty(scope_id, ty) {
             RustType::Primitive(_)
             | RustType::StrRef
             | RustType::Mires(_)
             | RustType::SelfTy
             | RustType::TypedPromise(_)
             | RustType::JsFn { .. }
-            | RustType::GenericParam(_)
-            | RustType::Named { .. } => true,
+            | RustType::GenericParam(_) => true,
+            RustType::Named { path, .. } => {
+                if matches!(
+                    path.as_str(),
+                    "mires_web::Response" | "mires_react::Callback" | "mires_react::NumOrStr"
+                ) {
+                    return false;
+                }
+                !self
+                    .program
+                    .lookup_symbol_by_rust_path_with_meta(scope_id, &path)
+                    .is_some_and(|(_, _, sym)| {
+                        matches!(sym.shape, SymbolShape::StringUnionEnum { .. })
+                    })
+            }
             RustType::JsArray(inner) => {
                 matches!(inner.as_ref(), RustType::Mires(MiresBuiltin::JsValue))
             }
@@ -3191,6 +3412,14 @@ impl<'a> EmitContext<'a> {
             | RustType::OwnedString
             | RustType::Option(_)
             | RustType::SliceRef(_) => false,
+        }
+    }
+
+    pub(super) fn is_host_call_return_type(&self, scope_id: ScopeId<'_>, ty: &RustType) -> bool {
+        match self.resolve_ergonomic_param_ty(scope_id, ty) {
+            RustType::Unit => true,
+            RustType::StrRef => false,
+            other => self.is_host_value_type(scope_id, &other),
         }
     }
 
@@ -3255,10 +3484,14 @@ impl<'a> EmitContext<'a> {
         let mut reserved_method_names = used_impl_methods.clone();
         for f in spec.fields {
             let raw = strip_raw_prefix(&f.rust_ident);
-            used_impl_methods.insert(f.rust_ident.clone());
-            used_impl_methods.insert(format!("set_{raw}"));
-            reserved_method_names.insert(f.rust_ident.clone());
-            reserved_method_names.insert(format!("set_{raw}"));
+            if !f.no_getter {
+                used_impl_methods.insert(f.rust_ident.clone());
+                reserved_method_names.insert(f.rust_ident.clone());
+            }
+            if f.emit_mutable {
+                used_impl_methods.insert(format!("set_{raw}"));
+                reserved_method_names.insert(format!("set_{raw}"));
+            }
         }
         for m in spec.methods {
             if let TsInterfaceMember::Method { name, .. } = m {
@@ -5136,6 +5369,8 @@ pub(super) struct PreparedField {
     pub(super) rust_ident: String,
     pub(super) rust_ty: RustType,
     pub(super) readonly: bool,
+    pub(super) no_getter: bool,
+    pub(super) emit_mutable: bool,
 }
 
 pub(super) enum EnumConstVal {

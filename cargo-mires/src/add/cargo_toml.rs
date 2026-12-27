@@ -151,8 +151,8 @@ fn patch_mires_metadata(
                 vec![("format", "\"esm\"".to_owned()), ("dts", "true".to_owned())];
             let mut extras = Vec::new();
             if opts.use_client {
-                entries.push(("use-client", "true".to_owned()));
-                extras.push("`use-client = true`".to_owned());
+                entries.push(("use-client", "\"auto\"".to_owned()));
+                extras.push("`use-client = \"auto\"`".to_owned());
             }
             if let CargoJsDirPatch::Set(js_dir) = opts.js_dir {
                 let quoted = format_toml_string_literal(js_dir);
@@ -177,9 +177,9 @@ fn patch_mires_metadata(
                     content,
                     MIRES_TABLE,
                     MIRES_HEADER,
-                    &[("use-client", "true".to_owned())],
+                    &[("use-client", "\"auto\"".to_owned())],
                 )?;
-                notes.push(format!("added `use-client = true` to `{MIRES_HEADER}`"));
+                notes.push(format!("added `use-client = \"auto\"` to `{MIRES_HEADER}`"));
             }
 
             let js_dir_upsert = match opts.js_dir {

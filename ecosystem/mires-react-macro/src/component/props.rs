@@ -7,8 +7,8 @@ use quote::{format_ident, quote};
 use syn::{Ident, Lifetime};
 
 use crate::props_common::{
-    callback_payload_type, is_non_string_primitive, is_react_node_type, strip_raw_ident, ParamSlot,
-    ParsedGenerics, PropShape, RenameProps,
+    is_non_string_primitive, is_react_node_type, strip_raw_ident,
+    supports_component_callback_trait, ParamSlot, ParsedGenerics, PropShape, RenameProps,
 };
 
 use super::emit::ComponentEmitCtx;
@@ -523,31 +523,11 @@ pub(super) fn emit_props_builder_struct(bctx: &PropsBuilderCtx<'_>) -> TokenStre
 fn emit_required_companion_methods(
     field_ident: &Ident,
     field_ty: &syn::Type,
-    cb_payload: Option<&syn::Type>,
+    use_trait: bool,
     into: bool,
     next_ty: &TokenStream,
-    generics: &ParsedGenerics,
 ) -> (TokenStream, TokenStream) {
-    let lit_method = if cb_payload.is_some() {
-        quote! {
-            #[doc(hidden)]
-            #[inline(always)]
-            #[allow(
-                dead_code,
-                non_snake_case,
-                reason = "generated React component required Callback literal prop setter"
-            )]
-            pub fn #field_ident<
-                __MiresM,
-                __MiresV: ::mires_react::__private::IntoCallback<#field_ty, __MiresM>,
-            >(
-                self,
-                __mires_value: __MiresV,
-            ) -> #next_ty {
-                self.0.#field_ident(__mires_value)
-            }
-        }
-    } else if !into && is_non_string_primitive(field_ty) {
+    let lit_method = if !into && is_non_string_primitive(field_ty) {
         quote! {
             #[doc(hidden)]
             #[inline(always)]
@@ -582,23 +562,31 @@ fn emit_required_companion_methods(
         }
     };
 
-    let closure_method = if let Some(payload_ty) = cb_payload {
-        let cb_where = generics.callback_static_where_clause(payload_ty);
+    let closure_method = if use_trait {
         quote! {
             #[doc(hidden)]
             #[inline(always)]
             #[allow(
                 dead_code,
                 non_snake_case,
-                reason = "generated React component required closure prop setter"
+                reason = "generated React component required type-based closure prop setter"
             )]
-            pub fn #field_ident<__MiresF: ::core::ops::Fn(#payload_ty) + 'static>(
+            pub fn #field_ident<__MiresF>(
                 self,
                 __mires_value: __MiresF,
             ) -> #next_ty
-            #cb_where
+            where
+                #field_ty: ::mires_react::__private::ComponentClosureTarget<__MiresF>,
+                __MiresF: ::core::ops::Fn(
+                    <#field_ty as ::mires_react::__private::ComponentClosureTarget<__MiresF>>::Arg,
+                ) -> <#field_ty as ::mires_react::__private::ComponentClosureTarget<__MiresF>>::Ret
+                    + 'static,
             {
-                self.0.#field_ident(::mires_react::__private::Callback::new(__mires_value))
+                self.0.#field_ident(
+                    <#field_ty as ::mires_react::__private::ComponentClosureTarget<__MiresF>>::from_component_closure(
+                        __mires_value,
+                    ),
+                )
             }
         }
     } else {
@@ -673,14 +661,24 @@ pub(super) fn emit_required_setters(bctx: &PropsBuilderCtx<'_>) -> TokenStream {
         }));
         let next_ty = quote! { #builder_ident #next_args };
 
-        let cb_payload = callback_payload_type(field_ty);
+        let use_trait = supports_component_callback_trait(field_ty, generics);
         let assign_fields = bctx.params.iter().enumerate().map(|(p_idx, p)| {
             let pid = &p.ident;
             if p_idx == idx {
-                if cb_payload.is_some() {
+                if use_trait && into {
                     quote! {
                         #pid: #set_ident(
-                            ::mires_react::__private::IntoCallback::into_callback(__mires_value)
+                            ::mires_react::__private::IntoComponentPropInto::into_component_prop_into(
+                                __mires_value,
+                            )
+                        )
+                    }
+                } else if use_trait {
+                    quote! {
+                        #pid: #set_ident(
+                            ::mires_react::__private::IntoComponentProp::into_component_prop(
+                                __mires_value,
+                            )
                         )
                     }
                 } else if into {
@@ -693,19 +691,21 @@ pub(super) fn emit_required_setters(bctx: &PropsBuilderCtx<'_>) -> TokenStream {
             }
         });
 
-        let main_method = if cb_payload.is_some() {
+        let main_method = if use_trait {
+            let bound = if into {
+                quote! { ::mires_react::__private::IntoComponentPropInto<#field_ty, __MiresM> }
+            } else {
+                quote! { ::mires_react::__private::IntoComponentProp<#field_ty, __MiresM> }
+            };
             quote! {
                 #[doc(hidden)]
                 #[inline]
                 #[allow(
                     dead_code,
                     non_snake_case,
-                    reason = "generated React component required Callback prop setter"
+                    reason = "generated React component required type-based prop setter"
                 )]
-                pub fn #field_ident<
-                    __MiresM,
-                    __MiresV: ::mires_react::__private::IntoCallback<#field_ty, __MiresM>,
-                >(
+                pub fn #field_ident<__MiresM, __MiresV: #bound>(
                     self,
                     __mires_value: __MiresV,
                 ) -> #next_ty {
@@ -776,14 +776,8 @@ pub(super) fn emit_required_setters(bctx: &PropsBuilderCtx<'_>) -> TokenStream {
             #children_lit_helpers
         });
 
-        let (lit_method, closure_method) = emit_required_companion_methods(
-            field_ident,
-            field_ty,
-            cb_payload.as_ref(),
-            into,
-            &next_ty,
-            generics,
-        );
+        let (lit_method, closure_method) =
+            emit_required_companion_methods(field_ident, field_ty, use_trait, into, &next_ty);
         lit_methods.push(lit_method);
         closure_methods.push(closure_method);
     }
@@ -1049,7 +1043,7 @@ fn emit_optional_value_lit_method(
     }
 }
 
-enum OptionalCallbackMode {
+enum OptionalTraitMode {
     Defaulted,
     OptionalWithDefault,
     Optional,
@@ -1109,53 +1103,112 @@ fn emit_rest_prop_triplet(field_ident: &Ident, builder_ty: &TokenStream) -> Opti
     }
 }
 
-fn emit_callback_optional_triplet(
+fn emit_trait_optional_triplet(
     field_ident: &Ident,
     inner_ty: &syn::Type,
-    payload_ty: &syn::Type,
-    mode: OptionalCallbackMode,
+    mode: OptionalTraitMode,
+    into: bool,
     children_helpers: Option<TokenStream>,
     builder_ty: &TokenStream,
-    generics: &ParsedGenerics,
 ) -> OptionalSetterTriplet {
-    let cb_where = generics.callback_static_where_clause(payload_ty);
-    let (trait_bound, assign_expr, closure_arg) = match mode {
-        OptionalCallbackMode::Defaulted => (
-            quote! { ::mires_react::__private::IntoCallback<#inner_ty, __MiresM> },
+    let (trait_bound, assign_expr, closure_arg, wrap_lit_some) = match (mode, into) {
+        (OptionalTraitMode::Defaulted, false) => (
+            quote! { ::mires_react::__private::IntoComponentProp<#inner_ty, __MiresM> },
             quote! {
                 ::core::option::Option::Some(
-                    ::mires_react::__private::IntoCallback::into_callback(__mires_value),
+                    ::mires_react::__private::IntoComponentProp::into_component_prop(__mires_value),
                 )
             },
-            quote! { ::mires_react::__private::Callback::new(__mires_value) },
+            quote! {
+                <#inner_ty as ::mires_react::__private::ComponentClosureTarget<__MiresF>>::from_component_closure(
+                    __mires_value,
+                )
+            },
+            false,
         ),
-        OptionalCallbackMode::OptionalWithDefault => (
-            quote! { ::mires_react::__private::IntoOptionalCallback<#inner_ty, __MiresM> },
+        (OptionalTraitMode::Defaulted, true) => (
+            quote! { ::mires_react::__private::IntoComponentPropInto<#inner_ty, __MiresM> },
             quote! {
                 ::core::option::Option::Some(
-                    ::mires_react::__private::IntoOptionalCallback::into_optional_callback(
+                    ::mires_react::__private::IntoComponentPropInto::into_component_prop_into(
+                        __mires_value,
+                    ),
+                )
+            },
+            quote! {
+                <#inner_ty as ::mires_react::__private::ComponentClosureTarget<__MiresF>>::from_component_closure(
+                    __mires_value,
+                )
+            },
+            false,
+        ),
+        (OptionalTraitMode::OptionalWithDefault, false) => (
+            quote! { ::mires_react::__private::IntoOptionalComponentProp<#inner_ty, __MiresM> },
+            quote! {
+                ::core::option::Option::Some(
+                    ::mires_react::__private::IntoOptionalComponentProp::into_optional_component_prop(
                         __mires_value,
                     ),
                 )
             },
             quote! {
                 ::core::option::Option::Some(
-                    ::mires_react::__private::Callback::new(__mires_value),
+                    <#inner_ty as ::mires_react::__private::ComponentClosureTarget<__MiresF>>::from_component_closure(
+                        __mires_value,
+                    ),
                 )
             },
+            true,
         ),
-        OptionalCallbackMode::Optional => (
-            quote! { ::mires_react::__private::IntoOptionalCallback<#inner_ty, __MiresM> },
+        (OptionalTraitMode::OptionalWithDefault, true) => (
+            quote! { ::mires_react::__private::IntoOptionalComponentPropInto<#inner_ty, __MiresM> },
             quote! {
-                ::mires_react::__private::IntoOptionalCallback::into_optional_callback(
+                ::core::option::Option::Some(
+                    ::mires_react::__private::IntoOptionalComponentPropInto::into_optional_component_prop_into(
+                        __mires_value,
+                    ),
+                )
+            },
+            quote! {
+                ::core::option::Option::Some(
+                    <#inner_ty as ::mires_react::__private::ComponentClosureTarget<__MiresF>>::from_component_closure(
+                        __mires_value,
+                    ),
+                )
+            },
+            true,
+        ),
+        (OptionalTraitMode::Optional, false) => (
+            quote! { ::mires_react::__private::IntoOptionalComponentProp<#inner_ty, __MiresM> },
+            quote! {
+                ::mires_react::__private::IntoOptionalComponentProp::into_optional_component_prop(
                     __mires_value,
                 )
             },
             quote! {
                 ::core::option::Option::Some(
-                    ::mires_react::__private::Callback::new(__mires_value),
+                    <#inner_ty as ::mires_react::__private::ComponentClosureTarget<__MiresF>>::from_component_closure(
+                        __mires_value,
+                    ),
                 )
             },
+            true,
+        ),
+        (OptionalTraitMode::Optional, true) => (
+            quote! { ::mires_react::__private::IntoOptionalComponentPropInto<#inner_ty, __MiresM> },
+            quote! {
+                ::mires_react::__private::IntoOptionalComponentPropInto::into_optional_component_prop_into(
+                    __mires_value,
+                )
+            },
+            quote! {
+                ::core::option::Option::Some(
+                    <#inner_ty as ::mires_react::__private::ComponentClosureTarget<__MiresF>>::from_component_closure(
+                        __mires_value,
+                    ),
+                )
+            },
+            true,
         ),
     };
     let main = quote! {
@@ -1164,7 +1217,7 @@ fn emit_callback_optional_triplet(
         #[allow(
             dead_code,
             non_snake_case,
-            reason = "generated React component optional/defaulted Callback prop setter"
+            reason = "generated React component optional/defaulted type-based prop setter"
         )]
         pub fn #field_ident<__MiresM, __MiresV: #trait_bound>(
             mut self,
@@ -1175,34 +1228,26 @@ fn emit_callback_optional_triplet(
         }
         #children_helpers
     };
-    let lit = quote! {
-        #[doc(hidden)]
-        #[inline(always)]
-        #[allow(
-            dead_code,
-            non_snake_case,
-            reason = "generated React component optional/defaulted Callback literal prop setter"
-        )]
-        pub fn #field_ident<__MiresM, __MiresV: #trait_bound>(
-            self,
-            __mires_value: __MiresV,
-        ) -> #builder_ty {
-            self.0.#field_ident(__mires_value)
-        }
-    };
+    let lit =
+        emit_optional_value_lit_method(field_ident, inner_ty, wrap_lit_some, into, builder_ty);
     let closure = quote! {
         #[doc(hidden)]
         #[inline(always)]
         #[allow(
             dead_code,
             non_snake_case,
-            reason = "generated React component optional/defaulted closure prop setter"
+            reason = "generated React component optional/defaulted type-based closure prop setter"
         )]
-        pub fn #field_ident<__MiresF: ::core::ops::Fn(#payload_ty) + 'static>(
+        pub fn #field_ident<__MiresF>(
             self,
             __mires_value: __MiresF,
         ) -> #builder_ty
-        #cb_where
+        where
+            #inner_ty: ::mires_react::__private::ComponentClosureTarget<__MiresF>,
+            __MiresF: ::core::ops::Fn(
+                <#inner_ty as ::mires_react::__private::ComponentClosureTarget<__MiresF>>::Arg,
+            ) -> <#inner_ty as ::mires_react::__private::ComponentClosureTarget<__MiresF>>::Ret
+                + 'static,
         {
             self.0.#field_ident(#closure_arg)
         }
@@ -1219,7 +1264,87 @@ fn emit_defaulted_value_triplet(
     children_helpers: Option<TokenStream>,
     builder_ty: &TokenStream,
 ) -> OptionalSetterTriplet {
-    let (main_setter, closure_setter) = if into {
+    let (main_setter, closure_setter) = if is_opt_with_default {
+        if into {
+            (
+                quote! {
+                    #[doc(hidden)]
+                    #[inline]
+                    #[allow(
+                        dead_code,
+                        non_snake_case,
+                        reason = "generated React component optional defaulted `into` prop setter"
+                    )]
+                    pub fn #field_ident<
+                        __MiresM,
+                        __MiresV: ::mires_react::__private::IntoOptionalPropInto<#inner_ty, __MiresM>,
+                    >(
+                        mut self,
+                        __mires_value: __MiresV,
+                    ) -> Self {
+                        self.#field_ident = ::core::option::Option::Some(
+                            ::mires_react::__private::IntoOptionalPropInto::into_optional_prop_into(
+                                __mires_value,
+                            ),
+                        );
+                        self
+                    }
+                },
+                quote! {
+                    #[doc(hidden)]
+                    #[inline(always)]
+                    #[allow(
+                        dead_code,
+                        non_snake_case,
+                        reason = "generated React component optional defaulted `into` closure-builder forwarding setter"
+                    )]
+                    pub fn #field_ident<
+                        __MiresM,
+                        __MiresV: ::mires_react::__private::IntoOptionalPropInto<#inner_ty, __MiresM>,
+                    >(
+                        self,
+                        __mires_value: __MiresV,
+                    ) -> #builder_ty {
+                        self.0.#field_ident(__mires_value)
+                    }
+                },
+            )
+        } else {
+            (
+                quote! {
+                    #[doc(hidden)]
+                    #[inline]
+                    #[allow(
+                        dead_code,
+                        non_snake_case,
+                        reason = "generated React component optional defaulted prop setter"
+                    )]
+                    pub fn #field_ident<
+                        __MiresV: ::core::convert::Into<::core::option::Option<#inner_ty>>,
+                    >(
+                        mut self,
+                        __mires_value: __MiresV,
+                    ) -> Self {
+                        self.#field_ident =
+                            ::core::option::Option::Some(::core::convert::Into::into(__mires_value));
+                        self
+                    }
+                },
+                quote! {
+                    #[doc(hidden)]
+                    #[inline(always)]
+                    #[allow(
+                        dead_code,
+                        non_snake_case,
+                        reason = "generated React component optional defaulted closure-builder forwarding setter"
+                    )]
+                    pub fn #field_ident(self, __mires_value: #inner_ty) -> #builder_ty {
+                        self.0.#field_ident(::core::option::Option::Some(__mires_value))
+                    }
+                },
+            )
+        }
+    } else if into {
         (
             quote! {
                 #[doc(hidden)]
@@ -1379,13 +1504,8 @@ fn emit_plain_optional_value_triplet(
                     non_snake_case,
                     reason = "generated React component optional closure-builder forwarding setter"
                 )]
-                pub fn #field_ident<
-                    __MiresV: ::core::convert::Into<::core::option::Option<#inner>>,
-                >(
-                    self,
-                    __mires_value: __MiresV,
-                ) -> #builder_ty {
-                    self.0.#field_ident(__mires_value)
+                pub fn #field_ident(self, __mires_value: #inner) -> #builder_ty {
+                    self.0.#field_ident(::core::option::Option::Some(__mires_value))
                 }
             },
         )
@@ -1428,20 +1548,19 @@ fn emit_single_optional_setter(
             let children_helpers = is_children.then(|| {
                 emit_optional_children_lit_helpers(field_ident, inner_ty, is_opt_with_default, into)
             });
-            if let Some(payload_ty) = callback_payload_type(inner_ty) {
+            if supports_component_callback_trait(inner_ty, generics) {
                 let mode = if is_opt_with_default {
-                    OptionalCallbackMode::OptionalWithDefault
+                    OptionalTraitMode::OptionalWithDefault
                 } else {
-                    OptionalCallbackMode::Defaulted
+                    OptionalTraitMode::Defaulted
                 };
-                return Some(emit_callback_optional_triplet(
+                return Some(emit_trait_optional_triplet(
                     field_ident,
                     inner_ty,
-                    &payload_ty,
                     mode,
+                    into,
                     children_helpers,
                     builder_ty,
-                    generics,
                 ));
             }
             Some(emit_defaulted_value_triplet(
@@ -1463,15 +1582,14 @@ fn emit_single_optional_setter(
         )) => {
             let children_helpers = is_children
                 .then(|| emit_optional_children_lit_helpers(field_ident, inner, false, into));
-            if let Some(payload_ty) = callback_payload_type(inner) {
-                return Some(emit_callback_optional_triplet(
+            if supports_component_callback_trait(inner, generics) {
+                return Some(emit_trait_optional_triplet(
                     field_ident,
                     inner,
-                    &payload_ty,
-                    OptionalCallbackMode::Optional,
+                    OptionalTraitMode::Optional,
+                    into,
                     children_helpers,
                     builder_ty,
-                    generics,
                 ));
             }
             Some(emit_plain_optional_value_triplet(

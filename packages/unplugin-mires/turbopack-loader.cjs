@@ -1165,6 +1165,12 @@ function buildLoaderCargoArgs(opts, crateDir, profile) {
     args.push("--use-client");
   } else if (opts.useClient === false) {
     args.push("--no-use-client");
+  } else if (opts.useClientDefault === "auto") {
+    args.push("--use-client-default=auto");
+  } else if (opts.useClientDefault === true) {
+    args.push("--use-client-default=always");
+  } else if (opts.useClientDefault === false) {
+    args.push("--use-client-default=off");
   }
   if (Array.isArray(opts.cfgs)) {
     for (const cfg of opts.cfgs) {
@@ -1684,6 +1690,47 @@ function resolveLoaderCargoMiresCommand(
  * manifest dependency via `this.addDependency(...)` / `this.addContextDependency(...)`, applies
  * per-chunk `"use client"` tagging, and preserves Rust source maps via `this.callback(...)`.
  */
+const BUILD_WARNING_ANSI_RE = /\x1b\[[0-9;]*[A-Za-z]/g;
+
+function extractBuildWarnings(stderr) {
+  if (typeof stderr !== "string" || stderr.trim().length === 0) {
+    return [];
+  }
+  const lines = stderr.split(/\r?\n/);
+  const blocks = [];
+  let current = null;
+  for (const rawLine of lines) {
+    const clean = rawLine.replace(BUILD_WARNING_ANSI_RE, "");
+    const trimmed = clean.trimStart();
+    if (/^warning(?:\[[^\]]+\])?:/i.test(trimmed)) {
+      if (current) {
+        blocks.push(current.join("\n"));
+      }
+      current = [clean.trimEnd()];
+    } else if (current) {
+      if (
+        trimmed.length > 0 &&
+        /^\s+(?:-->|=\s*(?:note|help):|\d*\s*\|)/.test(clean)
+      ) {
+        current.push(clean.trimEnd());
+      } else {
+        blocks.push(current.join("\n"));
+        current = null;
+      }
+    }
+  }
+  if (current) {
+    blocks.push(current.join("\n"));
+  }
+  return blocks;
+}
+
+function forwardBuildWarnings(stderr) {
+  for (const warning of extractBuildWarnings(stderr)) {
+    console.warn(warning);
+  }
+}
+
 module.exports = function miresTurbopackLoader(source) {
   const opts = typeof this.getOptions === "function" ? this.getOptions() : {};
   const crateDir = opts.crateDir ? path.resolve(opts.crateDir) : process.cwd();
@@ -1692,7 +1739,7 @@ module.exports = function miresTurbopackLoader(source) {
   const chunkName =
     (typeof opts.chunk === "string" && opts.chunk.length > 0 ? opts.chunk : null) ??
     parseSentinelChunk(source);
-  const useClient = opts.useClient ?? "auto";
+  const useClient = opts.useClient ?? opts.useClientDefault ?? "auto";
   const args = buildLoaderCargoArgs(opts, crateDir, profile);
   const configKey =
     typeof opts.configKey === "string" && opts.configKey.length > 0
@@ -1788,6 +1835,8 @@ module.exports = function miresTurbopackLoader(source) {
         const exitDesc = res.signal ? `signal ${res.signal}` : `exit ${res.status}`;
         return recordFailure(formatTurbopackBuildError(exitDesc, detail));
       }
+
+      forwardBuildWarnings(res.stderr ?? "");
 
       const trimmed = (res.stdout || "").trim();
       try {

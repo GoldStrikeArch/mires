@@ -456,7 +456,7 @@ mires-web = {mires_web}
 [package.metadata.mires]
 format = "esm"
 dts = true
-use-client = true
+use-client = "auto"
 
 [lints.rust]
 unexpected_cfgs = {{ level = "warn", check-cfg = ['cfg(mires)'] }}
@@ -670,7 +670,7 @@ Next.js App Router + React 19 application powered by Rust components compiled to
 
 - Mires automatically splits React client components (`CounterPanel`) into a `"use client"` boundary while keeping plain Rust exports (`formatStatus`) callable from both Server Components (`app/layout.tsx`) and Client Components (`app/page.tsx`) via `"virtual:mires"`.
 - Pass `chunk = "..."` on `#[js_export]` whenever you want explicit bundle splitting (`"virtual:mires/<chunk>"`).
-- When packing for npm (`cargo mires build --release --npm --use-client`, or via `use-client = true` in `Cargo.toml`), Mires keeps `"use client";` on React client boundaries while leaving pure Rust exports server-safe.
+- When packing for npm (`cargo mires build --release --npm --use-client=auto`, or via `use-client = "auto"` in `Cargo.toml`), Mires keeps `"use client";` on React client boundaries while leaving pure Rust exports server-safe. Set `use-client = true` if you want the entire primary module marked `"use client";` (for example, when exporting third-party hook wrappers or client-only event handlers).
 
 ## Commands
 

@@ -424,7 +424,6 @@ const PRESERVED_STDLIB_HERITAGE_BASES = new Set([
   "PointerEvent",
   "KeyboardEvent",
   "InputEvent",
-  "Response",
   "Headers",
   "Storage",
   "History",
@@ -507,18 +506,9 @@ const EVENT_ESSENTIAL_MEMBERS = new Set([
 ]);
 
 const GIANT_STDLIB_PROTOTYPES = new Set([
-  "Array",
-  "ReadonlyArray",
-  "Map",
-  "ReadonlyMap",
-  "Set",
-  "ReadonlySet",
-  "WeakMap",
-  "WeakSet",
+  // Core JS meta-prototypes & iterator protocols (never copy onto user objects/callables).
   "Promise",
   "PromiseLike",
-  "Date",
-  "RegExp",
   "String",
   "Number",
   "Boolean",
@@ -533,7 +523,7 @@ const GIANT_STDLIB_PROTOTYPES = new Set([
   "AsyncIterator",
   "Generator",
   "AsyncGenerator",
-  // Massive DOM/Web global prototypes and mixins (never copy hundreds of DOM members
+  // Massive DOM host/rendering prototypes and DOM mixins (hundreds of members; never copy
   // into user bindings when `--use-mires-web` is off or across union/intersection aliases).
   "Window",
   "Document",
@@ -541,42 +531,8 @@ const GIANT_STDLIB_PROTOTYPES = new Set([
   "SVGElement",
   "Element",
   "Node",
-  "EventTarget",
   "CSSStyleDeclaration",
   "Navigator",
-  "Location",
-  "History",
-  "Screen",
-  "Storage",
-  "MediaQueryList",
-  "ShadowRoot",
-  "DocumentFragment",
-  "VisualViewport",
-  "Performance",
-  "AbortSignal",
-  "AbortController",
-  "ReadableStream",
-  "WritableStream",
-  "TransformStream",
-  "Body",
-  "Headers",
-  "Request",
-  "Response",
-  "URL",
-  "URLSearchParams",
-  "FormData",
-  "Blob",
-  "File",
-  "FileList",
-  "Selection",
-  "Range",
-  "MutationObserver",
-  "ResizeObserver",
-  "IntersectionObserver",
-  "WebSocket",
-  "Worker",
-  "MessagePort",
-  "XMLHttpRequest",
   "CanvasRenderingContext2D",
   "WebGLRenderingContext",
   "WebGL2RenderingContext",
@@ -2889,6 +2845,45 @@ function emitReactComponentTypeExpr(t, enclosingNode, depth = 0, memberFilter = 
   return inspected ? inspected.expr : null;
 }
 
+function isGlobalThisType(t) {
+  if (!t) return false;
+  const sym = t.getSymbol && t.getSymbol();
+  if (!sym) return false;
+  if (sym.getName() === "globalThis") return true;
+  const decls = sym.getDeclarations() || [];
+  return decls.length > 0 && decls.every((d) => ts.isSourceFile(d) && isStdLibFile(d.fileName));
+}
+
+function typeContainsGlobalThis(t) {
+  if (!t) return false;
+  if (isGlobalThisType(t)) return true;
+  if (t.isIntersection && t.isIntersection()) {
+    return (t.types || []).some((arm) => isGlobalThisType(arm));
+  }
+  return false;
+}
+
+function isWindowGlobalIntersection(t) {
+  if (!t || !t.isIntersection || !t.isIntersection()) return false;
+  let sawWindow = false;
+  let sawGlobal = false;
+  for (const arm of t.types || []) {
+    if (isGlobalThisType(arm)) {
+      sawGlobal = true;
+    } else if (isStdLibDeclaredType(arm)) {
+      const armSym = arm.getSymbol && derefAlias(arm.getSymbol());
+      if (armSym && armSym.getName() === "Window") {
+        sawWindow = true;
+      } else {
+        return false;
+      }
+    } else {
+      return false;
+    }
+  }
+  return sawWindow && sawGlobal;
+}
+
 function isStdLibElidableProperty(propSym, propName, preservedBasePropNames, extendsEventLike) {
   if (!isStdLibProperty(propSym)) return false;
   if (preservedBasePropNames.has(propName)) return true;
@@ -2902,8 +2897,13 @@ function isStdLibElidableProperty(propSym, propName, preservedBasePropNames, ext
   if (stdDecls.length === 0) return false;
   return stdDecls.every((d) => {
     let cur = d.parent;
+    let insideTypeContainer = false;
     while (cur) {
+      if (ts.isTypeLiteralNode(cur)) {
+        insideTypeContainer = true;
+      }
       if ((ts.isInterfaceDeclaration(cur) || ts.isClassDeclaration(cur)) && cur.name) {
+        insideTypeContainer = true;
         const ownerName = cur.name.text;
         if (GIANT_STDLIB_PROTOTYPES.has(ownerName)) return true;
         if (EVENT_STDLIB_BASES.has(ownerName)) {
@@ -2919,18 +2919,29 @@ function isStdLibElidableProperty(propSym, propName, preservedBasePropNames, ext
       }
       cur = cur.parent;
     }
-    return false;
+    // Top-level declarations directly in `lib.*.d.ts` (e.g. `declare var HTMLDivElement`,
+    // `declare function setTimeout`, `declare namespace Intl`) only appear as object properties
+    // on `typeof globalThis`; elide them so `Window & typeof globalThis` never copies the DOM.
+    return !insideTypeContainer;
   });
+}
+
+function isSyntheticGlobalThisProp(propSym, propName) {
+  if (propName !== "globalThis" && propName !== "undefined") return false;
+  const decls = propSym.getDeclarations() || [];
+  return decls.length === 0;
 }
 
 function getEmittableAliasProperties(typeObj) {
   if (!typeObj || isErrorType(typeObj)) return [];
   const emptyPreserved = new Set();
+  const hasGlobalThis = typeContainsGlobalThis(typeObj);
   return checker
     .getPropertiesOfType(typeObj)
     .filter(
       (p) =>
         !p.getName().startsWith("__@") &&
+        !(hasGlobalThis && isSyntheticGlobalThisProp(p, p.getName())) &&
         !isStdLibElidableProperty(p, p.getName(), emptyPreserved, false)
     );
 }
@@ -2956,7 +2967,18 @@ function emitCustomEventInterface(out, doc, indent, exportKw, name, tps, detailT
   }
 }
 
-function emitInterfaceFromType(out, exportKw, name, typeParamDecls, typeObj, doc, indent, ifaceDecl) {
+function emitInterfaceFromType(
+  out,
+  exportKw,
+  name,
+  typeParamDecls,
+  typeObj,
+  doc,
+  indent,
+  ifaceDecl,
+  enclosingDecl
+) {
+  const ctxNode = ifaceDecl || enclosingDecl || sourceFile;
   const props = checker.getPropertiesOfType(typeObj);
   const domBase = reactFlag ? detectReactDomBaseFromProps(props) : null;
   const hasCssBase = !domBase && detectCssPropertiesBase(props);
@@ -3017,6 +3039,32 @@ function emitInterfaceFromType(out, exportKw, name, typeParamDecls, typeObj, doc
       }
     }
   }
+  // Preserve `Promise<T>` / `PromiseLike<T>` (and `--use-mires-web` heritage bases) from
+  // intersection type aliases like `type ResponsePromise = Promise<Response> & { json(): ... }`.
+  if (!ifaceDecl && typeObj && typeObj.isIntersection && typeObj.isIntersection()) {
+    for (const arm of typeObj.types || []) {
+      if (!isStdLibDeclaredType(arm)) continue;
+      const armSym = arm.getSymbol ? derefAlias(arm.getSymbol()) : null;
+      if (!armSym) continue;
+      const stdName = armSym.getName();
+      if (stdName === "Promise" || stdName === "PromiseLike") {
+        const renderedPromise = typeToCleanString(arm, ctxNode);
+        if (!preservedBases.includes(renderedPromise)) {
+          preservedBases.push(renderedPromise);
+        }
+        for (const bp of checker.getPropertiesOfType(arm)) {
+          preservedBasePropNames.add(bp.getName());
+        }
+      } else if (useMiresWeb && PRESERVED_STDLIB_HERITAGE_BASES.has(stdName)) {
+        if (!preservedBases.includes(stdName)) {
+          preservedBases.push(stdName);
+        }
+        for (const bp of checker.getPropertiesOfType(arm)) {
+          preservedBasePropNames.add(bp.getName());
+        }
+      }
+    }
+  }
   const allBases = [...preservedBases];
   if (domBase) {
     allBases.push(domBase);
@@ -3036,9 +3084,11 @@ function emitInterfaceFromType(out, exportKw, name, typeParamDecls, typeObj, doc
     const retStr = formatCallSigReturn(sig, ifaceDecl);
     memberLines.push(`${indent}    ${mTps}(${paramsStr}): ${retStr};\n`);
   }
+  const hasGlobalThis = typeContainsGlobalThis(typeObj);
   for (const prop of props) {
     const propName = prop.getName();
     if (propName.startsWith("__@")) continue;
+    if (hasGlobalThis && isSyntheticGlobalThisProp(prop, propName)) continue;
     const propDecls = prop.getDeclarations() || [];
     const decl = propDecls[0];
     const propType = checker.getTypeOfSymbolAtLocation(prop, decl || sourceFile);
@@ -3684,6 +3734,10 @@ function emitSymbol(
       emitCustomEventInterface(out, doc, indent, exportKw, declName, tps, detailTy);
       emittedAlias = true;
     }
+    if (!emittedAlias && isWindowGlobalIntersection(aliasType)) {
+      out.push(`${doc}${indent}${exportKw}type ${declName}${tps} = Window;\n\n`);
+      emittedAlias = true;
+    }
     if (!emittedAlias && isStdLibDeclaredType(aliasType)) {
       const tyStr = typeToCleanString(aliasType, aliasDecl || sourceFile, { inTypeAlias: true });
       out.push(`${doc}${indent}${exportKw}type ${declName}${tps} = ${tyStr};\n\n`);
@@ -3780,7 +3834,9 @@ function emitSymbol(
           aliasDecl ? aliasDecl.typeParameters : undefined,
           aliasType,
           doc,
-          indent
+          indent,
+          undefined,
+          aliasDecl
         );
       } else {
         const tyStr = typeToCleanString(aliasType, aliasDecl || sourceFile, { inTypeAlias: true });

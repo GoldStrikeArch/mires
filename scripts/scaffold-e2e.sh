@@ -327,6 +327,33 @@ assert.ok(
 const shimPath = path.join(process.env.NEXT_DIR, "src", "mires-env.d.ts");
 const altShimPath = path.join(process.env.NEXT_DIR, "mires-env.d.ts");
 assert.ok(fs.existsSync(shimPath) || fs.existsSync(altShimPath), "expected mires-env.d.ts");
+
+// Verify explicit `use-client = true` in Cargo.toml ranks above default `withMires()` ("auto")
+// and emits `"use client";` on the primary module (fixing mixed UI+hook and client-callback crates).
+const cargoTomlPath = path.join(process.env.NEXT_DIR, "Cargo.toml");
+const origCargoToml = fs.readFileSync(cargoTomlPath, "utf8");
+try {
+  fs.writeFileSync(
+    cargoTomlPath,
+    origCargoToml.replace('use-client = "auto"', "use-client = true")
+  );
+  const alwaysAliases = getMiresTurbopackAliases({
+    crateDir: process.env.NEXT_DIR,
+    projectRoot: process.env.NEXT_DIR,
+    targetDir: process.env.TARGET_DIR,
+    cargoMiresBin: process.env.CARGO_MIRES,
+    miresRoot: process.env.MIRES_ROOT,
+    profile: "release-speed",
+  });
+  const alwaysEntryPath = path.resolve(process.env.NEXT_DIR, alwaysAliases["virtual:mires"]);
+  const alwaysEntryCode = fs.readFileSync(alwaysEntryPath, "utf8");
+  assert.ok(
+    alwaysEntryCode.startsWith('"use client";\n'),
+    `expected Cargo.toml use-client = true to survive default withMires() and emit "use client";\n${alwaysEntryCode.slice(0, 200)}`
+  );
+} finally {
+  fs.writeFileSync(cargoTomlPath, origCargoToml);
+}
 EOF
 
 install_offline_react_types "$next_dir"

@@ -147,6 +147,7 @@ enum FieldJsEntry {
     Rename(Span, String),
     Mutable(Span),
     Readonly(Span),
+    NoGetter(Span),
     Arg(Span, String),
     Args(Span, Vec<(Span, String)>),
 }
@@ -171,6 +172,10 @@ impl Parse for FieldJsEntry {
             "readonly" => {
                 reject_flag_value(key.span(), input, "readonly", Some("js"))?;
                 Ok(Self::Readonly(key.span()))
+            }
+            "no_getter" => {
+                reject_flag_value(key.span(), input, "no_getter", Some("js"))?;
+                Ok(Self::NoGetter(key.span()))
             }
             "arg" => {
                 let lit = parse_required_str(
@@ -202,7 +207,7 @@ impl Parse for FieldJsEntry {
                 key.span(),
                 format!(
                     "unknown `#[js_interface]` field attribute `{other}`; expected \
-                     `rename = \"..\"`, `mutable`, `readonly`, `arg = \"..\"`, or \
+                     `rename = \"..\"`, `mutable`, `readonly`, `no_getter`, `arg = \"..\"`, or \
                      `args(\"..\", ..)`"
                 ),
             )),
@@ -243,6 +248,7 @@ impl CallbackArgNamesAttr {
 struct FieldJsOpts {
     rename: Option<(Span, String)>,
     mutability: Option<FieldMutability>,
+    no_getter: Option<Span>,
     callback_args: Option<CallbackArgNamesAttr>,
 }
 
@@ -310,6 +316,15 @@ fn parse_field_js_opts(attrs: &[Attribute]) -> syn::Result<FieldJsOpts> {
                         ));
                     }
                 },
+                FieldJsEntry::NoGetter(span) => {
+                    if opts.no_getter.is_some() {
+                        return Err(syn::Error::new(
+                            span,
+                            "duplicate `no_getter` in `#[js(..)]`",
+                        ));
+                    }
+                    opts.no_getter = Some(span);
+                }
                 FieldJsEntry::Arg(span, value) => {
                     if opts.callback_args.is_some() {
                         return Err(syn::Error::new(
@@ -464,6 +479,7 @@ struct InterfaceField {
     lowering: FieldValueLowering,
     js_key: String,
     mutability: FieldMutability,
+    no_getter: bool,
     callback_arg_names: Option<Vec<String>>,
     docs: Vec<Attribute>,
     cfg_attrs: Vec<TokenStream>,
@@ -793,6 +809,7 @@ fn parse_one_field(
         lowering,
         js_key,
         mutability,
+        no_getter: opts.no_getter.is_some(),
         callback_arg_names,
         docs,
         cfg_attrs,
@@ -1442,6 +1459,19 @@ fn emit_builder_field_methods(field: &InterfaceField, rt: &TokenStream) -> Token
                 self
             }
         }
+    } else if matches!(field.lowering, FieldValueLowering::JsArray) {
+        quote! {
+            #(#field_cfgs)*
+            #[must_use]
+            #field_vis fn #field_ident(
+                self,
+                value: impl ::core::convert::Into<#field_ty>,
+            ) -> Self {
+                let value: #field_ty = ::core::convert::Into::into(value);
+                let _ = self.obj.set(#js_key, #rt::JsObject::__erase_array(value));
+                self
+            }
+        }
     } else {
         let value_expr = field.erase_expr(quote! { value }, rt);
         quote! {
@@ -1882,7 +1912,11 @@ fn emit_defaulted_builder_impl(
     fields: &[InterfaceField],
     cfg_attrs: &[TokenStream],
 ) -> TokenStream {
-    if !parsed_generics.is_generic() || fields.iter().any(|f| f.raw_name == "default_builder") {
+    if !parsed_generics.is_generic()
+        || fields
+            .iter()
+            .any(|f| !f.no_getter && f.raw_name == "default_builder")
+    {
         return quote! {};
     }
     let type_params: Vec<&syn::TypeParam> = parsed_generics
@@ -2108,7 +2142,9 @@ pub(crate) fn expand_interface(attr: TokenStream, item: TokenStream) -> syn::Res
 
     let mut accessors = Vec::with_capacity(fields.len() * 2);
     for field in &fields {
-        accessors.push(emit_field_getter(ident, generics, field));
+        if !field.no_getter {
+            accessors.push(emit_field_getter(ident, generics, field));
+        }
         if field.is_mutable() {
             accessors.push(emit_field_setter(ident, generics, field, &rt));
         }
@@ -3319,5 +3355,61 @@ mod tests {
                 " }"
             )
         );
+    }
+
+    #[test]
+    fn field_no_getter_omits_getter_while_keeping_builder_setter_and_ts() {
+        let expanded = expand_str(
+            r#"rename_all = "camelCase""#,
+            r#"
+                pub struct QueryHandle {
+                    pub data: JsValue,
+                    #[js(no_getter)]
+                    pub refetch: JsFn<(), Promise>,
+                    #[js(no_getter, mutable)]
+                    pub on_change: JsFn<(JsString, JsValue), ()>,
+                }
+            "#,
+        )
+        .unwrap();
+        syn::parse_file(&expanded).expect("no_getter interface parses");
+
+        assert!(expanded.contains("pub fn data (& self)"), "{expanded}");
+        assert!(!expanded.contains("pub fn refetch (& self)"), "{expanded}");
+        assert!(
+            !expanded.contains("pub fn on_change (& self)"),
+            "{expanded}"
+        );
+        // Mutable no_getter field still emits `set_on_change`.
+        assert!(expanded.contains("pub fn set_on_change"), "{expanded}");
+        // Builder still exposes typed `IntoJsFn` setters for both no_getter fields.
+        assert!(
+            expanded.contains("pub fn refetch < __MiresM > (self , value : impl :: mires :: __export :: IntoJsFn < () , Promise , __MiresM > ,)"),
+            "{expanded}"
+        );
+        assert!(
+            expanded.contains("pub fn on_change < __MiresM > (self , value : impl :: mires :: __export :: IntoJsFn < (JsString , JsValue) , () , __MiresM > ,)"),
+            "{expanded}"
+        );
+        // Synthesized TypeScript still includes the fields.
+        assert_eq!(
+            extract_ts_const(&expanded),
+            "{ readonly data: unknown; readonly refetch: () => Promise<unknown>; onChange: (arg0: string, arg1: unknown) => void }"
+        );
+
+        // Reject invalid `no_getter` usages.
+        let val_err = expand_str(
+            "",
+            "pub struct Bad { #[js(no_getter = true)] pub f: JsFn<(), ()> }",
+        )
+        .unwrap_err();
+        assert!(val_err.contains("takes no value"), "{val_err}");
+
+        let dup_err = expand_str(
+            "",
+            "pub struct Bad { #[js(no_getter, no_getter)] pub f: JsFn<(), ()> }",
+        )
+        .unwrap_err();
+        assert!(dup_err.contains("duplicate `no_getter`"), "{dup_err}");
     }
 }

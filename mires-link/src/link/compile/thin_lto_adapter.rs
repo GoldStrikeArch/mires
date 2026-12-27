@@ -1358,6 +1358,7 @@ impl<'a> ThinLtoBatchCx<'a> {
             let readonly_callees =
                 build_thin_lto_readonly_callees(effects.as_ref(), self.repr, &self.miss_groups);
             let vtable_pics = (whole_program_b1
+                && opts.chunks().is_empty()
                 && matches!(
                     opts.profile(),
                     Some(mires_object::opts::Profile::ReleaseSpeed)

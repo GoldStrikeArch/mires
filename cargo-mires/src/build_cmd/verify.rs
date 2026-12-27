@@ -270,6 +270,11 @@ fn is_valid_npm_package_segment(seg: &str) -> bool {
         .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
 }
 
+fn is_emitted_chunk_filename(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower.ends_with(".mjs") || lower.ends_with(".cjs")
+}
+
 fn validate_declared_npm_dep_name(
     section: &str,
     dep: &str,
@@ -278,25 +283,6 @@ fn validate_declared_npm_dep_name(
     if dep.is_empty() || dep.len() > 214 || dep.trim() != dep {
         return Some(format!(
             "`package.json` `{section}` contains invalid npm package name `{dep}`"
-        ));
-    }
-    let lower = dep.to_ascii_lowercase();
-    if [
-        ".mjs", ".cjs", ".mts", ".cts", ".ts", ".tsx", ".jsx", ".css", ".map", ".wasm",
-    ]
-    .iter()
-    .any(|ext| lower.ends_with(ext))
-    {
-        return Some(format!(
-            "`package.json` `{section}` contains bogus chunk/file entry `{dep}` (not a valid npm package name)"
-        ));
-    }
-    let matches_emitted_file = covered_files
-        .iter()
-        .any(|f| f == dep || f.rsplit('/').next() == Some(dep));
-    if matches_emitted_file {
-        return Some(format!(
-            "`package.json` `{section}` contains emitted local file `{dep}` instead of an external npm package"
         ));
     }
     let valid_name = if let Some(rest) = dep.strip_prefix('@') {
@@ -314,6 +300,19 @@ fn validate_declared_npm_dep_name(
         return Some(format!(
             "`package.json` `{section}` contains invalid npm package name `{dep}`"
         ));
+    }
+    // Reject leaked top-level Mires/bundler `.mjs`/`.cjs` chunks and Rolldown/esbuild chunks
+    // emitted under `_mires_local/`, while permitting legitimate dotted npm package names such as
+    // `lodash.map`, `animate.css`, `normalize.css`, `highlight.js`, and `big.js` (even when a
+    // local helper file happens to share a basename like `_mires_local/big.js`).
+    if !dep.contains('/') && is_emitted_chunk_filename(dep) {
+        let matches_top_level_chunk = covered_files.contains(dep);
+        let matches_local_bundler_chunk = covered_files.contains(&format!("_mires_local/{dep}"));
+        if matches_top_level_chunk || matches_local_bundler_chunk {
+            return Some(format!(
+                "`package.json` `{section}` contains emitted local chunk `{dep}` instead of an external npm package"
+            ));
+        }
     }
     None
 }
@@ -333,6 +332,14 @@ fn validate_declared_npm_dep_name(
 pub(crate) fn verify_npm_package_static(
     pkg_dir: &Path,
     require_declared_deps: bool,
+) -> Result<NpmVerifyReport> {
+    verify_npm_package_static_with_bundled(pkg_dir, require_declared_deps, &BTreeSet::new())
+}
+
+pub(crate) fn verify_npm_package_static_with_bundled(
+    pkg_dir: &Path,
+    require_declared_deps: bool,
+    bundled_alias_pkgs: &BTreeSet<String>,
 ) -> Result<NpmVerifyReport> {
     let manifest = parse_package_manifest(pkg_dir)?;
     let mut violations: Vec<String> = Vec::new();
@@ -437,6 +444,7 @@ pub(crate) fn verify_npm_package_static(
         js_contents.insert(rel_js.clone(), content);
     }
 
+    let mut actual_imported_pkgs: BTreeSet<String> = BTreeSet::new();
     for rel_js in &js_files {
         let content = &js_contents[rel_js];
         for_each_esm_specifier(content, |span| {
@@ -483,13 +491,15 @@ pub(crate) fn verify_npm_package_static(
                 return;
             }
 
-            if require_declared_deps {
-                if let Some(pkg_name) = npm::npm_package_from_specifier(spec) {
-                    if pkg_name != manifest.name && !manifest.declared_deps.contains(&pkg_name) {
-                        violations.push(format!(
-                            "`{rel_js}` imports `{spec}` (package `{pkg_name}`), which is not declared in `package.json` `dependencies`, `peerDependencies`, or `optionalDependencies`"
-                        ));
-                    }
+            if let Some(pkg_name) = npm::npm_package_from_specifier(spec) {
+                actual_imported_pkgs.insert(pkg_name.clone());
+                if require_declared_deps
+                    && pkg_name != manifest.name
+                    && !manifest.declared_deps.contains(&pkg_name)
+                {
+                    violations.push(format!(
+                        "`{rel_js}` imports `{spec}` (package `{pkg_name}`), which is not declared in `package.json` `dependencies`, `peerDependencies`, or `optionalDependencies`"
+                    ));
                 }
             }
         });
@@ -514,6 +524,16 @@ pub(crate) fn verify_npm_package_static(
                         "`{rel_js}` imports named export `{named}` from `{spec}` -> `{resolved}`, which does not export `{named}`"
                     ));
                 }
+            }
+        }
+    }
+
+    if !bundled_alias_pkgs.is_empty() {
+        for (section, dep) in &manifest.declared_dep_entries {
+            if bundled_alias_pkgs.contains(dep) && !actual_imported_pkgs.contains(dep) {
+                violations.push(format!(
+                    "`package.json` `{section}` declares bundled local alias `{dep}`, which was already rewritten to `./_mires_local/...` and is no longer imported externally"
+                ));
             }
         }
     }
@@ -1154,5 +1174,124 @@ mod tests {
         assert_eq!(report.package_name, "demo");
         assert_eq!(report.js_files_checked, 2);
         assert_eq!(report.node_syntax_checked, 2);
+    }
+
+    #[test]
+    fn verifier_allows_dotted_npm_packages_and_rejects_emitted_local_chunks_and_bundled_aliases() {
+        let dir =
+            TempDirGuard::create_unique(&std::env::temp_dir(), "cargo-mires-verify-dotted-pkgs")
+                .unwrap();
+        fs::create_dir_all(dir.path().join("_mires_local")).unwrap();
+        fs::write(
+            dir.path().join("entry.mjs"),
+            concat!(
+                "import map from \"lodash.map\";\n",
+                "import \"animate.css\";\n",
+                "import \"normalize.css\";\n",
+                "import Big from \"big.js\";\n",
+                "import { helper } from \"./_mires_local/big.js\";\n",
+                "export { map, Big, helper };\n",
+            ),
+        )
+        .unwrap();
+        fs::write(
+            dir.path().join("_mires_local").join("big.js"),
+            "export const helper = 42;\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.path().join("package.json"),
+            serde_json::to_string_pretty(&serde_json::json!({
+                "name": "demo",
+                "version": "0.1.0",
+                "type": "module",
+                "main": "./entry.mjs",
+                "files": ["entry.mjs", "_mires_local/big.js"],
+                "peerDependencies": {
+                    "lodash.map": "^4.6.0",
+                    "animate.css": "^4.1.1",
+                    "normalize.css": "^8.0.1",
+                    "big.js": "^6.2.1"
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        verify_npm_package_static(dir.path(), true)
+            .expect("lodash.map, animate.css, normalize.css, and big.js (with _mires_local/big.js) must pass");
+
+        // Leaked `_mires_local/chunk-shared-abc123.mjs` and top-level `my_crate.client.mjs` MUST fail.
+        fs::write(
+            dir.path()
+                .join("_mires_local")
+                .join("chunk-shared-abc123.mjs"),
+            "export const shared = 1;\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.path().join("my_crate.client.mjs"),
+            "\"use client\";\nexport const Btn = () => null;\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.path().join("package.json"),
+            serde_json::to_string_pretty(&serde_json::json!({
+                "name": "demo",
+                "version": "0.1.0",
+                "type": "module",
+                "main": "./entry.mjs",
+                "files": [
+                    "entry.mjs",
+                    "_mires_local/big.js",
+                    "_mires_local/chunk-shared-abc123.mjs",
+                    "my_crate.client.mjs"
+                ],
+                "peerDependencies": {
+                    "lodash.map": "^4.6.0",
+                    "animate.css": "^4.1.1",
+                    "normalize.css": "^8.0.1",
+                    "big.js": "^6.2.1",
+                    "chunk-shared-abc123.mjs": "*",
+                    "my_crate.client.mjs": "*"
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let err = verify_npm_package_static(dir.path(), true)
+            .expect_err("leaked bundler and client chunk names must fail verification")
+            .to_string();
+        assert!(err.contains("chunk-shared-abc123.mjs"), "{err}");
+        assert!(err.contains("my_crate.client.mjs"), "{err}");
+        assert!(!err.contains("lodash.map"), "{err}");
+        assert!(!err.contains("animate.css"), "{err}");
+        assert!(!err.contains("normalize.css"), "{err}");
+        assert!(!err.contains("big.js"), "{err}");
+
+        // Bundled tsconfig alias left behind in `peerDependencies` must fail `verify_npm_package_static_with_bundled`.
+        fs::write(
+            dir.path().join("package.json"),
+            serde_json::to_string_pretty(&serde_json::json!({
+                "name": "demo",
+                "version": "0.1.0",
+                "type": "module",
+                "main": "./entry.mjs",
+                "files": ["entry.mjs", "_mires_local/big.js"],
+                "peerDependencies": {
+                    "lodash.map": "^4.6.0",
+                    "animate.css": "^4.1.1",
+                    "normalize.css": "^8.0.1",
+                    "big.js": "^6.2.1",
+                    "@app/fmt": "*"
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let bundled_aliases = BTreeSet::from(["@app/fmt".to_owned()]);
+        let alias_err = verify_npm_package_static_with_bundled(dir.path(), true, &bundled_aliases)
+            .expect_err("bundled alias in peerDependencies must fail verification")
+            .to_string();
+        assert!(alias_err.contains("@app/fmt"), "{alias_err}");
     }
 }

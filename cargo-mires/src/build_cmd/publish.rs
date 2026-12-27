@@ -30,7 +30,7 @@ use super::source_map::{
     rewrite_dev_parts_dir_imports, rewrite_source_map_for_publish, rewrite_source_mapping_url,
     shift_source_map_lines,
 };
-use super::verify::verify_npm_package_static;
+use super::verify::verify_npm_package_static_with_bundled;
 
 #[derive(Clone, Debug)]
 pub(super) struct EmittedFile {
@@ -175,6 +175,7 @@ impl<'a> ArtifactPublisher<'a> {
 
         let mut local_assets = Vec::new();
         let mut css_files = Vec::new();
+        let mut bundled_alias_pkgs: BTreeSet<String> = BTreeSet::new();
         if let Some(ref mut published) = published_manifest {
             let known_emitted: BTreeSet<String> = self
                 .emitted
@@ -220,10 +221,26 @@ impl<'a> ArtifactPublisher<'a> {
                     }
                 }
             }
-            if !outcome.extra_external_imports.is_empty() {
-                let mut merged: BTreeSet<String> =
-                    published.external_imports.iter().cloned().collect();
-                merged.extend(outcome.extra_external_imports);
+            for spec in &outcome.rewritten_specifiers {
+                if let Some(pkg) = npm::npm_package_from_specifier(spec) {
+                    bundled_alias_pkgs.insert(pkg);
+                }
+            }
+            if !outcome.rewritten_specifiers.is_empty()
+                || !outcome.extra_external_imports.is_empty()
+            {
+                let mut merged: BTreeSet<String> = published
+                    .external_imports
+                    .iter()
+                    .filter(|spec| !outcome.rewritten_specifiers.contains(*spec))
+                    .cloned()
+                    .collect();
+                merged.extend(
+                    outcome
+                        .extra_external_imports
+                        .into_iter()
+                        .filter(|spec| !outcome.rewritten_specifiers.contains(spec)),
+                );
                 published.external_imports = merged.into_iter().collect();
             }
             local_assets = outcome.source_dep_files;
@@ -251,9 +268,11 @@ impl<'a> ArtifactPublisher<'a> {
                 published_manifest.as_ref(),
                 &css_files,
             )?;
-            if let Err(err) =
-                verify_npm_package_static(self.out_dir(), npm_config.infer_peer_dependencies)
-            {
+            if let Err(err) = verify_npm_package_static_with_bundled(
+                self.out_dir(),
+                npm_config.infer_peer_dependencies,
+                &bundled_alias_pkgs,
+            ) {
                 if pkg_path.is_file() {
                     if let Err(rm_err) = fs::remove_file(&pkg_path) {
                         eprintln!(

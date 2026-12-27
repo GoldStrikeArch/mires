@@ -274,6 +274,23 @@ async function verifySiblingVitePnpm(distDir) {
     assert.equal(await slotBtn.getAttribute("data-state"), "open");
     assert.equal(await page.getByTestId("slot-click-count").textContent(), "1");
 
+    // 5. Bare `Callback` + `Option<Callback>` exported component compiles in TS and runs cleanly
+    assert.equal(await page.getByTestId("shadow-cb").textContent(), "shadow-7");
+    assert.equal(await page.getByTestId("bare-callback-count").textContent(), "0");
+    await page.getByTestId("bare-callback-btn").click();
+    await page.getByTestId("bare-callback-btn").click();
+    assert.equal(await page.getByTestId("bare-callback-count").textContent(), "2");
+
+    // 6. `RestProps` mutations in render must NOT leak across re-renders (class stays "base appended"
+    //    and deleted `data-once` is still seen as "preserved" after multiple clicks)
+    const restBadge = page.getByTestId("rest-mut-badge");
+    assert.equal(await restBadge.textContent(), "tick=2;once=preserved");
+    assert.equal(await restBadge.getAttribute("class"), "base appended");
+    assert.equal(await restBadge.getAttribute("data-once"), null);
+    await counterBtn.click();
+    assert.equal(await restBadge.textContent(), "tick=3;once=preserved");
+    assert.equal(await restBadge.getAttribute("class"), "base appended");
+
     errors.assertClean("sibling-vite-pnpm");
     console.log("BROWSER_E2E_SIBLING_VITE_PNPM_OK");
   } finally {

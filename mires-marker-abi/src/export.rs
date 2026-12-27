@@ -56,6 +56,12 @@ pub const OPAQUE_TS_CONST_NAME: &str = "__MIRES_TS_TYPE";
 /// crate boundaries to `backend/src/dts.rs`.
 pub const OPAQUE_TS_IMPORT_CONST_NAME: &str = "__MIRES_TS_IMPORT";
 
+/// Hidden associated constant name marking a 1-parameter generic callback wrapper struct (e.g.
+/// `mires_react::Callback<T>`) so `backend/src/dts.rs` emits a TypeScript function signature
+/// `(arg: T) => void` (or `() => void` when `T = ()`, or spread tuple parameters when paired
+/// with explicit `args(...)` names) without matching crate or type names syntactically.
+pub const EXPORT_AS_CALLBACK_CONST_NAME: &str = "__MIRES_EXPORT_AS_CALLBACK";
+
 /// Hidden associated constant name emitted by `#[js_export]` on structs and enums carrying the
 /// unified JS marshaling schema (tag key, variant renames, field renames, and field flags).
 pub const EXPORT_SCHEMA_CONST_NAME: &str = "__MIRES_EXPORT_SCHEMA";

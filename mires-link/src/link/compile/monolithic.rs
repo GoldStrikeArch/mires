@@ -2393,10 +2393,11 @@ fn run_speculative_attempt<'a>(
         let windowed = post_abi_windowed
             .as_ref()
             .unwrap_or_else(|| core.indexes.windowed_chunk_slice_params());
-        let vtable_pics = matches!(
-            core.opts.profile(),
-            Some(mires_object::opts::Profile::ReleaseSpeed)
-        )
+        let vtable_pics = (core.opts.chunks().is_empty()
+            && matches!(
+                core.opts.profile(),
+                Some(mires_object::opts::Profile::ReleaseSpeed)
+            ))
         .then(|| build_vtable_pic_index(spec.world.table(), spec.world.live()));
         let lcx = LowerAllCx {
             table: spec.world.table(),
@@ -2511,10 +2512,11 @@ fn run_baseline_attempt<'a>(
     let soa_plan = Arc::new(SoaPlan::default());
     let (rows, recursive_fns, _retry) = crate::profile::time("lane.C.lower_all", || {
         let ctx = core.indexes.ctx();
-        let vtable_pics = matches!(
-            core.opts.profile(),
-            Some(mires_object::opts::Profile::ReleaseSpeed)
-        )
+        let vtable_pics = (core.opts.chunks().is_empty()
+            && matches!(
+                core.opts.profile(),
+                Some(mires_object::opts::Profile::ReleaseSpeed)
+            ))
         .then(|| build_vtable_pic_index(baseline.world.table(), baseline.world.live()));
         let lcx = LowerAllCx {
             table: baseline.world.table(),

@@ -195,7 +195,7 @@ function extractStaticCjsExportNames(filePath) {
   return Array.from(names).sort();
 }
 
-function prepareCjsFacades(entries, absOutDir) {
+function prepareCjsFacades(entries, absOutDir, configuredFacadeDir) {
   let facadeDir = null;
   const facadeRealPaths = new Set();
   const facadeToOrigReal = new Map();
@@ -240,8 +240,12 @@ function prepareCjsFacades(entries, absOutDir) {
     }
 
     if (!facadeDir) {
-      facadeDir = path.join(absOutDir, ".mires-cjs-facades");
-      fs.mkdirSync(facadeDir, { recursive: true });
+      if (typeof configuredFacadeDir === "string" && configuredFacadeDir.trim().length > 0) {
+        facadeDir = path.resolve(configuredFacadeDir);
+        fs.mkdirSync(facadeDir, { recursive: true });
+      } else {
+        facadeDir = fs.mkdtempSync(path.join(absOutDir, ".mires-cjs-facades-"));
+      }
     }
     const sortedNames = Array.from(exportNames).sort();
     const safeName = String(entry.name || "entry").replace(/[^A-Za-z0-9_-]/g, "_");
@@ -1014,6 +1018,36 @@ async function bundleWithEsbuild(esbuild, config, tsConfig, facadeState) {
 
   let result;
   try {
+    const nodeModulesSearchDirs = [
+      ...(Array.isArray(config.searchDirs) ? config.searchDirs : []),
+      ...(tsConfig && tsConfig.dir ? [tsConfig.dir] : []),
+    ];
+    const esbuildPlugins = [];
+    if (tsConfig && tsConfig.paths) {
+      esbuildPlugins.push({
+        name: "mires-sibling-pkg-fallback",
+        setup(build) {
+          build.onResolve({ filter: /^[^./\\]/ }, (args) => {
+            const mapped = matchTsConfigPath(args.path, tsConfig);
+            if (
+              mapped &&
+              Array.isArray(config.allowedRoots) &&
+              config.allowedRoots.length > 0 &&
+              !isWithinAllowedRoots(mapped, config.allowedRoots)
+            ) {
+              const pkgName = extractNpmPackageName(args.path);
+              if (
+                pkgName &&
+                isResolvableInNodeModules(args.path, pkgName, nodeModulesSearchDirs)
+              ) {
+                return { path: args.path, external: true };
+              }
+            }
+            return null;
+          });
+        },
+      });
+    }
     const buildOptions = {
       entryPoints,
       bundle: true,
@@ -1029,6 +1063,7 @@ async function bundleWithEsbuild(esbuild, config, tsConfig, facadeState) {
       metafile: true,
       write: true,
       logLevel: "silent",
+      ...(esbuildPlugins.length > 0 ? { plugins: esbuildPlugins } : {}),
     };
     if (tsConfig && tsConfig.path) {
       buildOptions.tsconfig = tsConfig.path;
@@ -1205,6 +1240,24 @@ async function bundleWithRolldown(rolldownApi, config, tsConfig, facadeState) {
       }
       const mapped = matchTsConfigPath(source, tsConfig);
       if (mapped) {
+        const escapesRoots =
+          Array.isArray(config.allowedRoots) &&
+          config.allowedRoots.length > 0 &&
+          !isWithinAllowedRoots(mapped, config.allowedRoots);
+        if (escapesRoots) {
+          const pkgName = extractNpmPackageName(source);
+          const nodeModulesSearchDirs = [
+            ...(Array.isArray(config.searchDirs) ? config.searchDirs : []),
+            ...(tsConfig && tsConfig.dir ? [tsConfig.dir] : []),
+          ];
+          if (
+            pkgName &&
+            isResolvableInNodeModules(source, pkgName, nodeModulesSearchDirs)
+          ) {
+            recordEdge(importer, { target: source, specifier: source, label: source });
+            return { id: source, external: true };
+          }
+        }
         recordEdge(importer, {
           target: realpathOrResolve(mapped),
           specifier: source,
@@ -1371,7 +1424,7 @@ async function main() {
     config.tsconfigPath || null
   );
 
-  const facadeState = prepareCjsFacades(config.entries, config.outDir);
+  const facadeState = prepareCjsFacades(config.entries, config.outDir, config.facadeDir);
   try {
     const esbuild = await resolvePackageApi(
       "esbuild",

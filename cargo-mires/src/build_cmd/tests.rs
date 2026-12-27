@@ -4271,3 +4271,253 @@ exports.rolldown = async function rolldown(opts) {
     assert_eq!(out_a["externalImports"], serde_json::json!(["react"]));
     assert_eq!(out_b["externalImports"], serde_json::json!(["react"]));
 }
+
+#[test]
+fn bundled_tsconfig_alias_is_omitted_from_npm_peer_dependencies() {
+    let dir = crate::util::TempDirGuard::create_unique(
+        &env::temp_dir(),
+        "cargo-mires-bundled-alias-peer",
+    )
+    .expect("temp dir");
+    let root = dir.path();
+    let src_dir = root.join("src");
+    let deps = root.join("deps");
+    let out_dir = root.join("dist");
+    let mock_rolldown = root.join("node_modules").join("rolldown");
+    fs::create_dir_all(&src_dir).unwrap();
+    fs::create_dir_all(&deps).unwrap();
+    fs::create_dir_all(&out_dir).unwrap();
+    fs::create_dir_all(&mock_rolldown).unwrap();
+
+    fs::write(
+        root.join("tsconfig.json"),
+        r#"{"compilerOptions":{"paths":{"@app/fmt":["./src/fmt.ts"]}}}"#,
+    )
+    .unwrap();
+    fs::write(
+        src_dir.join("fmt.ts"),
+        "import clsx from \"clsx\";\nexport function formatVal(v: string) { return clsx(v); }\n",
+    )
+    .unwrap();
+    fs::write(
+        mock_rolldown.join("package.json"),
+        r#"{"name":"rolldown","main":"index.js"}"#,
+    )
+    .unwrap();
+    fs::write(
+        mock_rolldown.join("index.js"),
+        r#"
+const fs = require("fs");
+const path = require("path");
+exports.rolldown = async function rolldown(opts) {
+  return {
+    async write(outOpts) {
+      fs.mkdirSync(outOpts.dir, { recursive: true });
+      const output = [];
+      for (const [name, inputPath] of Object.entries(opts.input)) {
+        const fileName = `${name}.mjs`;
+        fs.writeFileSync(
+          path.join(outOpts.dir, fileName),
+          'import clsx from "clsx";\nexport function formatVal(v) { return clsx(v); }\n',
+          "utf8"
+        );
+        output.push({
+          type: "chunk",
+          isEntry: true,
+          name,
+          facadeModuleId: inputPath,
+          fileName,
+          imports: ["clsx"],
+          dynamicImports: [],
+          modules: { [inputPath]: {} },
+        });
+      }
+      return { output };
+    },
+    async close() {},
+  };
+};
+"#,
+    )
+    .unwrap();
+
+    let raw_js = "import { formatVal } from \"@app/fmt\";\nexport function greet() { return formatVal(\"hi\"); }\n";
+    let raw_artifact = deps.join("alias_demo.mjs");
+    fs::write(&raw_artifact, raw_js).unwrap();
+    let mut primary_art = test_artifact(
+        ArtifactKind::Program,
+        raw_js.len() as u64,
+        mires_config::sha256_bytes(raw_js.as_bytes()),
+    );
+    primary_art.imports.insert("@app/fmt".to_owned(), None);
+    let manifest = test_manifest(
+        BTreeMap::from([(
+            "alias_demo".to_owned(),
+            test_entry(EntryKind::Entry, "alias_demo.mjs"),
+        )]),
+        BTreeMap::from([("alias_demo.mjs".to_owned(), primary_art)]),
+    );
+    fs::write(
+        deps.join("alias_demo.mjs.artifacts.json"),
+        serde_json::to_vec(&manifest).unwrap(),
+    )
+    .unwrap();
+
+    let mut ctx = sample_context(out_dir);
+    ctx.workspace_root = root.to_path_buf();
+    ctx.package.name = "alias-demo".to_owned();
+    ctx.package.manifest_dir = root.to_path_buf();
+    ctx.package.manifest_path = root.join("Cargo.toml");
+    ctx.config.npm = Some(crate::metadata::ResolvedNpmConfig {
+        infer_peer_dependencies: true,
+        ..Default::default()
+    });
+    let toolchain = sample_toolchain("dylib-hash", "mires-link-hash");
+    let published = publish_artifacts(&ctx, &toolchain, &raw_artifact, Some(&raw_artifact))
+        .expect("npm publish with bundled @app/fmt alias must succeed");
+    let pkg_json: serde_json::Value = serde_json::from_str(
+        &fs::read_to_string(published.package_json.expect("package.json")).unwrap(),
+    )
+    .unwrap();
+    let peers = pkg_json["peerDependencies"]
+        .as_object()
+        .expect("peerDependencies object");
+    assert!(
+        peers.contains_key("clsx"),
+        "transitive external dep clsx must be in peers: {peers:?}"
+    );
+    assert!(
+        !peers.contains_key("@app/fmt"),
+        "bundled tsconfig alias @app/fmt must NOT be emitted as fake peerDependency: {peers:?}"
+    );
+}
+
+#[test]
+fn concurrent_local_bundle_cjs_facades_in_same_out_dir_do_not_race() {
+    let dir = crate::util::TempDirGuard::create_unique(
+        &env::temp_dir(),
+        "cargo-mires-parallel-cjs-facades",
+    )
+    .expect("temp dir");
+    let root = dir.path();
+    let src_dir = root.join("src");
+    let shared_out = root.join("dist").join("_mires_local");
+    let mock_rolldown = root.join("node_modules").join("rolldown");
+    fs::create_dir_all(&src_dir).unwrap();
+    fs::create_dir_all(&shared_out).unwrap();
+    fs::create_dir_all(&mock_rolldown).unwrap();
+
+    fs::write(
+        src_dir.join("legacy.cjs"),
+        "exports.greet = function(n) { return 'hi ' + n; };\n",
+    )
+    .unwrap();
+    fs::write(
+        mock_rolldown.join("package.json"),
+        r#"{"name":"rolldown","main":"index.js"}"#,
+    )
+    .unwrap();
+    // Deliberately add a small async delay before reading the facade file to expose concurrent
+    // `.mires-cjs-facades` cleanup races if processes share the same staging directory.
+    fs::write(
+        mock_rolldown.join("index.js"),
+        r#"
+const fs = require("fs");
+const path = require("path");
+exports.rolldown = async function rolldown(opts) {
+  await new Promise((r) => setTimeout(r, 35));
+  return {
+    async write(outOpts) {
+      fs.mkdirSync(outOpts.dir, { recursive: true });
+      const output = [];
+      for (const [name, inputPath] of Object.entries(opts.input)) {
+        const src = fs.readFileSync(inputPath, "utf8");
+        if (!src.includes("export const { greet }")) {
+          throw new Error("missing facade export in " + inputPath);
+        }
+        const fileName = `${name}.mjs`;
+        fs.writeFileSync(path.join(outOpts.dir, fileName), "export const greet = () => 'hi';\n", "utf8");
+        output.push({
+          type: "chunk",
+          isEntry: true,
+          name,
+          facadeModuleId: inputPath,
+          fileName,
+          imports: [],
+          dynamicImports: [],
+          modules: { [inputPath]: {} },
+        });
+      }
+      return { output };
+    },
+    async close() {},
+  };
+};
+"#,
+    )
+    .unwrap();
+
+    let bundle_script = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("src")
+        .join("build_cmd")
+        .join("local_bundle.cjs");
+
+    let handles: Vec<_> = (0..6)
+        .map(|idx| {
+            let bundle_script = bundle_script.clone();
+            let cfg_path = root.join(format!("cfg-{idx}.json"));
+            let shared_out = shared_out.clone();
+            let root = root.to_path_buf();
+            let legacy_cjs = src_dir.join("legacy.cjs");
+            std::thread::spawn(move || {
+                fs::write(
+                    &cfg_path,
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "outDir": shared_out,
+                        "searchDirs": [root],
+                        "allowedRoots": [root],
+                        "tsconfigDirs": [root],
+                        "entries": [
+                            {
+                                "name": format!("legacy_{idx}"),
+                                "inputPath": legacy_cjs,
+                                "specifiers": ["./legacy.cjs"],
+                                "namedExports": ["greet"],
+                                "namespaceImport": false
+                            }
+                        ]
+                    }))
+                    .unwrap(),
+                )
+                .unwrap();
+                let out = std::process::Command::new("node")
+                    .arg(&bundle_script)
+                    .arg(&cfg_path)
+                    .output()
+                    .expect("spawn local_bundle.cjs");
+                assert!(
+                    out.status.success(),
+                    "parallel worker {idx} failed: {}",
+                    String::from_utf8_lossy(&out.stderr)
+                );
+            })
+        })
+        .collect();
+
+    for handle in handles {
+        handle.join().expect("parallel worker thread panicked");
+    }
+    let leftover_facades: Vec<_> = fs::read_dir(&shared_out)
+        .unwrap()
+        .flatten()
+        .filter(|e| {
+            e.file_name()
+                .to_str()
+                .is_some_and(|n| n.starts_with(".mires-cjs-facades"))
+        })
+        .collect();
+    assert!(
+        leftover_facades.is_empty(),
+        "all per-build facade staging dirs must be cleaned up: {leftover_facades:?}"
+    );
+}

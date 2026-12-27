@@ -1090,7 +1090,7 @@ fn next_steps_use_package_flag_in_workspace_and_manifest_path_for_standalone_sub
 
 #[test]
 fn add_nextjs_persists_use_client_in_cargo_metadata() {
-    // 1. Fresh Cargo.toml gets `[package.metadata.mires]` with `use-client = true`.
+    // 1. Fresh Cargo.toml gets `[package.metadata.mires]` with `use-client = "auto"`.
     let root = temp_dir("nextjs-use-client");
     fs::write(
         root.join("Cargo.toml"),
@@ -1109,9 +1109,9 @@ fn add_nextjs_persists_use_client_in_cargo_metadata() {
     let cargo = fs::read_to_string(root.join("Cargo.toml")).unwrap();
     assert!(
         cargo.contains(
-            "[package.metadata.mires]\nformat = \"esm\"\ndts = true\nuse-client = true\n"
+            "[package.metadata.mires]\nformat = \"esm\"\ndts = true\nuse-client = \"auto\"\n"
         ),
-        "expected use-client = true in [package.metadata.mires]:\n{cargo}"
+        "expected use-client = \"auto\" in [package.metadata.mires]:\n{cargo}"
     );
     // Idempotent on second run.
     let second = add_to_project(&opts).unwrap();
@@ -1120,7 +1120,7 @@ fn add_nextjs_persists_use_client_in_cargo_metadata() {
         .iter()
         .all(|a| a.status == ActionStatus::Unchanged));
 
-    // 2. Existing `[package.metadata.mires]` without `use-client` gets `use-client = true` inserted.
+    // 2. Existing `[package.metadata.mires]` without `use-client` gets `use-client = "auto"` inserted.
     let deps = DependencySpecs::resolve(None).unwrap();
     let existing_meta = "[package]\nname = \"next-app\"\nversion = \"0.1.0\"\n\n[package.metadata.mires]\nformat = \"esm\"\ndts = true\n";
     let (patched, notes) = patch_cargo_toml(
@@ -1134,9 +1134,9 @@ fn add_nextjs_persists_use_client_in_cargo_metadata() {
         },
     )
     .unwrap();
-    assert!(patched.contains("use-client = true"), "{patched}");
+    assert!(patched.contains("use-client = \"auto\""), "{patched}");
     assert!(
-        notes.iter().any(|n| n.contains("use-client = true")),
+        notes.iter().any(|n| n.contains("use-client = \"auto\"")),
         "{notes:?}"
     );
 
@@ -1154,7 +1154,7 @@ fn add_nextjs_persists_use_client_in_cargo_metadata() {
     )
     .unwrap();
     assert!(kept.contains("use-client = false"), "{kept}");
-    assert!(!kept.contains("use-client = true"), "{kept}");
+    assert!(!kept.contains("use-client = \"auto\""), "{kept}");
 
     let _ = fs::remove_dir_all(&root);
 }
@@ -2258,7 +2258,7 @@ fn cargo_toml_editing_handles_nested_inline_tables_dotted_inserts_and_multiline_
     )
     .unwrap();
     assert!(
-        patched.contains("mires = { 'js-dir' = \"../web\", use-client = true } # inline note"),
+        patched.contains("mires = { 'js-dir' = \"../web\", use-client = \"auto\" } # inline note"),
         "{patched}"
     );
     assert!(!patched.contains("[package.metadata.mires]"), "{patched}");
@@ -2280,7 +2280,7 @@ fn cargo_toml_editing_handles_nested_inline_tables_dotted_inserts_and_multiline_
     )
     .unwrap();
     assert!(
-        patched_empty.contains("mires = { use-client = true, js-dir = \"web\" }"),
+        patched_empty.contains("mires = { use-client = \"auto\", js-dir = \"web\" }"),
         "{patched_empty}"
     );
     assert!(TomlDoc::parse(&patched_empty).is_ok(), "{patched_empty}");
@@ -2363,7 +2363,7 @@ fn cargo_toml_editing_handles_nested_inline_tables_dotted_inserts_and_multiline_
     )
     .unwrap();
     assert!(
-        patched_dotted.contains("mires.use-client = true\n"),
+        patched_dotted.contains("mires.use-client = \"auto\"\n"),
         "{patched_dotted}"
     );
     assert!(

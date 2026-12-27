@@ -88,48 +88,44 @@ pub struct IndexedProgram {
     pub(super) unmatched_includes: Vec<String>,
 }
 
-/// Returns `true` when `iface` is a value-level hybrid callable object: it declares at least one
-/// call signature AND also carries properties, methods, indexers, or `extends` bases.
+/// Returns `true` when `iface` should lower as an opaque callable handle (`js_bindings! { pub type ... }`
+/// plus inherent `.call(...)` overloads): either a value-level hybrid callable object (call
+/// signature(s) alongside properties, methods, indexers, or `extends` bases) OR a multi-overload
+/// pure callable interface (`call_sigs.len() > 1`, such as `NavigateFunction` or `UseFormWatch`)
+/// that cannot be represented faithfully by a single `JsFn<...>` alias without losing overloads.
 pub(super) fn is_hybrid_callable_interface(iface: &TsInterface) -> bool {
-    let has_call = iface
+    let call_count = iface
         .members
         .iter()
-        .any(|m| matches!(m, TsInterfaceMember::CallSignature { .. }));
-    if !has_call {
+        .filter(|m| matches!(m, TsInterfaceMember::CallSignature { .. }))
+        .count();
+    if call_count == 0 {
         return false;
     }
-    !iface.extends.is_empty()
+    call_count > 1
+        || !iface.extends.is_empty()
         || iface
             .members
             .iter()
             .any(|m| !matches!(m, TsInterfaceMember::CallSignature { .. }))
 }
 
-/// If `iface` is a pure callable interface (no `extends`, no fields/methods/indexers/constructors,
-/// at least one call signature), returns a synthetic `TsType::Function` for its primary signature
-/// so it lowers to a callable `JsFn<...>` type alias instead of an empty `#[js_interface]`.
+/// If `iface` is a single-signature pure callable interface (no `extends`, no
+/// fields/methods/indexers/constructors, exactly one call signature), returns a synthetic
+/// `TsType::Function` so it lowers to a callable `JsFn<...>` type alias instead of an empty
+/// `#[js_interface]`.
 pub(super) fn callable_interface_fn_type(iface: &TsInterface) -> Option<TsType> {
-    if !iface.extends.is_empty() || iface.members.is_empty() {
+    if !iface.extends.is_empty() || iface.members.len() != 1 {
         return None;
     }
-    let mut call_sigs = Vec::new();
-    for m in &iface.members {
-        match m {
-            TsInterfaceMember::CallSignature {
-                type_params,
-                params,
-                return_type,
-            } => call_sigs.push((type_params, params, return_type)),
-            _ => return None,
-        }
-    }
-    if call_sigs.is_empty() {
+    let TsInterfaceMember::CallSignature {
+        type_params,
+        params,
+        return_type,
+    } = &iface.members[0]
+    else {
         return None;
-    }
-    let &(type_params, params, return_type) = call_sigs
-        .iter()
-        .find(|(_, p, _)| p.len() <= 4 && !p.iter().any(|arg| arg.kind.is_rest()))
-        .unwrap_or(&call_sigs[0]);
+    };
     Some(TsType::Function {
         type_params: type_params.clone(),
         params: params.clone(),
@@ -139,34 +135,6 @@ pub(super) fn callable_interface_fn_type(iface: &TsInterface) -> Option<TsType> 
                 .unwrap_or(TsType::Primitive(TsPrimitive::Void)),
         ),
     })
-}
-
-/// Returns `true` when a non-optional callable property on a `#[js_interface]` should be
-/// promoted to an attached `#[js(method = "...")]` instead of a struct field.
-///
-/// Direct inline `TsType::Function` properties (e.g. `onChange: (v: string, ev?: number) => void`,
-/// `onRest: (...args: string[]) => void`, `onGen: <T>(x: T) => T`) NEVER promote so options
-/// interfaces always preserve builder fields. Only named callable type references (e.g.
-/// `UseFormRegister<T>`, `UseFormWatch<T>`, `UseFormHandleSubmit<T>`, `UseMutateFunction<...>`)
-/// and multi-overload callable object literals (`{ (...): ...; (...): ... }`) promote when they
-/// carry overloads, method-level generics, optional/rest params, or arity > 4.
-pub(super) fn should_promote_interface_callable_property(ty: &TsType, sigs: &[TsCallSig]) -> bool {
-    if matches!(unwrap_parens(ty), TsType::Function { .. }) {
-        return false;
-    }
-    if sigs.is_empty() {
-        return false;
-    }
-    if sigs.len() > 1 {
-        return true;
-    }
-    let sig = &sigs[0];
-    !sig.type_params.is_empty()
-        || sig.params.len() > 4
-        || sig
-            .params
-            .iter()
-            .any(|p| p.kind.is_optional() || p.kind.is_rest())
 }
 
 fn collect_react_namespaces(file: &DtsFile) -> BTreeSet<String> {
@@ -1553,20 +1521,17 @@ impl IndexedProgram {
                     if !*optional && is_js_ident(name) {
                         if let Some(sigs) = self.extract_callable_property_signatures(ty, scope_id)
                         {
-                            if should_promote_interface_callable_property(ty, &sigs) {
-                                for sig in &sigs {
-                                    self.mark_live_params_in_callable(
-                                        &sig.type_params,
-                                        &sig.params,
-                                        sig.return_type.as_ref(),
-                                        &type_param_list,
-                                        &type_param_set,
-                                        Some(&rust_name),
-                                        scope_id,
-                                        &mut live,
-                                    );
-                                }
-                                continue;
+                            for sig in &sigs {
+                                self.mark_live_params_in_callable(
+                                    &sig.type_params,
+                                    &sig.params,
+                                    sig.return_type.as_ref(),
+                                    &type_param_list,
+                                    &type_param_set,
+                                    Some(&rust_name),
+                                    scope_id,
+                                    &mut live,
+                                );
                             }
                         }
                     }
@@ -1601,13 +1566,45 @@ impl IndexedProgram {
                     Self::mark_live_params_in_rust_ty(&mapped, &type_param_list, &mut live);
                 }
                 TsInterfaceMember::Method {
+                    name,
                     type_params,
                     params,
                     return_type,
                     optional: false,
                     ..
+                } => {
+                    self.mark_live_params_in_callable(
+                        type_params,
+                        params,
+                        return_type.as_ref(),
+                        &type_param_list,
+                        &type_param_set,
+                        Some(&rust_name),
+                        scope_id,
+                        &mut live,
+                    );
+                    if !name.is_empty() && is_js_ident(name) {
+                        let fn_ty = TsType::Function {
+                            type_params: type_params.clone(),
+                            params: params.clone(),
+                            return_type: Box::new(
+                                return_type
+                                    .clone()
+                                    .unwrap_or(TsType::Primitive(TsPrimitive::Void)),
+                            ),
+                        };
+                        let mapped = self.map_type(
+                            &fn_ty,
+                            TypePos::Field,
+                            scope_id,
+                            &type_param_set,
+                            None,
+                            None,
+                        );
+                        Self::mark_live_params_in_rust_ty(&mapped, &type_param_list, &mut live);
+                    }
                 }
-                | TsInterfaceMember::CallSignature {
+                TsInterfaceMember::CallSignature {
                     type_params,
                     params,
                     return_type,
@@ -1690,14 +1687,24 @@ impl IndexedProgram {
             } else {
                 substitute_type_ref(ext, &param_renames)
             };
+            let ext_slice = [ext_renamed];
             for ext_ty in self.resolve_extends_rust_types(
-                &[ext_renamed],
+                &ext_slice,
                 scope_id,
                 &rust_name,
                 &type_param_set,
                 None,
             ) {
                 Self::mark_live_params_in_rust_ty(&ext_ty, &type_param_list, &mut live);
+            }
+            if let Some(promise_ext) =
+                self.extract_promise_extends(&ext_slice, scope_id, &type_param_set, None)
+            {
+                Self::mark_live_params_in_rust_ty(
+                    &promise_ext.rust_inner,
+                    &type_param_list,
+                    &mut live,
+                );
             }
         }
 

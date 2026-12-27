@@ -2,72 +2,13 @@
 
 use proc_macro2::{Span, TokenStream};
 use quote::{format_ident, quote};
-use syn::{Attribute, GenericArgument, Ident, ItemFn, PathArguments, Type};
+use syn::{Attribute, Ident, ItemFn};
 
-use crate::props_common::{
-    strip_raw_ident, unwrap_type_group, PropDefault, PropShape, RenameProps,
-};
+use crate::props_common::{strip_raw_ident, PropDefault, PropShape, RenameProps};
 
 use super::parse::{
     ComponentAttr, ComponentParam, ComponentParamKind, ExportSpec, RenderMode, RestPropsKind,
 };
-
-/// Recognizes `Callback` / `Callback<()>` / `Callback<(A, B)>` / `Callback<T>` (bare or qualified
-/// with `mires_react`).
-enum CallbackArg<'a> {
-    Unit,
-    Single(&'a Type),
-    Tuple(&'a Type, Vec<&'a Type>),
-}
-
-fn callback_arg_type(ty: &Type) -> Option<CallbackArg<'_>> {
-    let Type::Path(type_path) = unwrap_type_group(ty) else {
-        return None;
-    };
-    if type_path.qself.is_some() {
-        return None;
-    }
-    let segments: Vec<&syn::PathSegment> = type_path.path.segments.iter().collect();
-    let is_qualified_mires_react = match segments.as_slice() {
-        [a, b] => {
-            matches!(a.ident.to_string().as_str(), "mires_react" | "crate") && b.ident == "Callback"
-        }
-        [a, b, c] => {
-            matches!(a.ident.to_string().as_str(), "mires_react" | "crate")
-                && matches!(
-                    b.ident.to_string().as_str(),
-                    "events" | "prelude" | "__private"
-                )
-                && c.ident == "Callback"
-        }
-        _ => false,
-    };
-    let is_unqualified_or_short = match segments.as_slice() {
-        [seg] => seg.ident == "Callback",
-        [a, b] => {
-            matches!(a.ident.to_string().as_str(), "events" | "prelude") && b.ident == "Callback"
-        }
-        _ => false,
-    };
-    if !is_qualified_mires_react && !is_unqualified_or_short {
-        return None;
-    }
-    let last = segments.last()?;
-    match &last.arguments {
-        PathArguments::None if is_qualified_mires_react => Some(CallbackArg::Unit),
-        PathArguments::AngleBracketed(args) if args.args.len() == 1 => match args.args.first() {
-            Some(GenericArgument::Type(inner)) => match unwrap_type_group(inner) {
-                Type::Tuple(t) if t.elems.is_empty() => Some(CallbackArg::Unit),
-                Type::Tuple(t) if t.elems.len() <= 4 => {
-                    Some(CallbackArg::Tuple(inner, t.elems.iter().collect()))
-                }
-                _ => Some(CallbackArg::Single(inner)),
-            },
-            _ => None,
-        },
-        _ => None,
-    }
-}
 
 pub(super) fn build_js_export_attr(
     attr: &ComponentAttr,
@@ -123,6 +64,7 @@ struct ExportPropPlan<'a> {
     fwd_expr: TokenStream,
     none_expr: Option<TokenStream>,
     decode_expr: TokenStream,
+    arity_check: Option<TokenStream>,
 }
 
 enum ExportParamPlan<'a> {
@@ -134,47 +76,63 @@ enum ExportParamPlan<'a> {
     },
 }
 
-fn export_callback_field(
-    ty: &Type,
-    wrap_option: bool,
-    arg_names: &[String],
-) -> (TokenStream, Option<TokenStream>) {
-    let (inner_ty, map_fn) = match callback_arg_type(ty) {
-        Some(CallbackArg::Unit) => (
-            quote! { ::mires_react::__private::mires::JsCallback<(), ()> },
-            Some(quote! { ::mires_react::__private::js_callback0_to_callback }),
-        ),
-        Some(CallbackArg::Single(arg_ty)) => (
-            quote! { ::mires_react::__private::mires::JsCallback<(#arg_ty,), ()> },
-            Some(quote! { ::mires_react::__private::js_callback_to_callback }),
-        ),
-        Some(CallbackArg::Tuple(tuple_ty, elems)) => {
-            // Preserve the default single-arg tuple ABI (`onRange([1, 2])`) unless the caller
-            // explicitly opts into multi-arg spreading via `#[prop(args("a", "b"))]`.
-            if !arg_names.is_empty() && arg_names.len() == elems.len() {
-                (
-                    quote! { ::mires_react::__private::mires::JsCallback<(#(#elems,)*), ()> },
-                    Some(quote! {
-                        (|__mires_cb: ::mires_react::__private::mires::JsCallback<(#(#elems,)*), ()>| {
-                            ::mires_react::__private::Callback::new(move |__mires_args: (#(#elems,)*)| {
-                                __mires_cb.call(__mires_args)
-                            })
-                        })
-                    }),
-                )
-            } else {
-                (
-                    quote! { ::mires_react::__private::mires::JsCallback<(#tuple_ty,), ()> },
-                    Some(quote! { ::mires_react::__private::js_callback_to_callback }),
+fn emit_probe_or_spread_decode(
+    inner_ty: &syn::Type,
+    optional: bool,
+    arg_names: Option<&[String]>,
+    raw_ident: &Ident,
+    display_name: &str,
+    js_key: &str,
+) -> TokenStream {
+    if let Some(names) = arg_names.filter(|n| !n.is_empty()) {
+        let arity = names.len();
+        return if optional {
+            quote! {
+                ::mires_react::__private::decode_spread_callback_opt::<#inner_ty, #arity, _>(
+                    #raw_ident,
+                    #display_name,
+                    #js_key,
                 )
             }
+        } else {
+            quote! {
+                ::mires_react::__private::decode_spread_callback_req::<#inner_ty, #arity, _>(
+                    #raw_ident,
+                    #display_name,
+                    #js_key,
+                )
+            }
+        };
+    }
+
+    if optional {
+        quote! {
+            ::mires_react::__private::ExportDecodeProbe::<#inner_ty>::NEW.decode_opt(
+                #raw_ident,
+                #display_name,
+                #js_key,
+                || ::mires_react::__private::mires::__export::__decode_export_input!(
+                    ::mires_react::__private::mires::__export;
+                    ::core::option::Option<#inner_ty>;
+                    ::mires_react::__private::export_decode_prop_named;
+                    #raw_ident, #display_name, #js_key,
+                ),
+            )
         }
-        None => (quote! { #ty }, None),
-    };
-    if wrap_option {
-        (quote! { ::core::option::Option<#inner_ty> }, map_fn)
     } else {
-        (inner_ty, map_fn)
+        quote! {
+            ::mires_react::__private::ExportDecodeProbe::<#inner_ty>::NEW.decode_req(
+                #raw_ident,
+                #display_name,
+                #js_key,
+                || ::mires_react::__private::mires::__export::__decode_export_input!(
+                    ::mires_react::__private::mires::__export;
+                    #inner_ty;
+                    ::mires_react::__private::export_decode_prop_named;
+                    #raw_ident, #display_name, #js_key,
+                ),
+            )
+        }
     }
 }
 
@@ -197,39 +155,27 @@ fn build_export_param_plan<'a>(
         }
         ComponentParamKind::Declared {
             shape, arg_names, ..
-        } => (shape.as_ref(), arg_names.as_slice()),
+        } => (shape.as_ref(), arg_names.as_deref()),
     };
 
     let js_key = rename_export_prop_key(id, rename_props);
     let p_docs = &p.doc_attrs;
-    let arg_attr = if arg_names.is_empty() {
-        quote! {}
-    } else {
-        quote! { #[js_export(args(#(#arg_names),*))] }
+    let arg_attr = match arg_names {
+        Some(names) if !names.is_empty() => quote! { #[js_export(args(#(#names),*))] },
+        _ => quote! {},
     };
 
-    let decode = |field_ty: &TokenStream| {
-        quote! {
-            ::mires_react::__private::mires::__export::__decode_export_input!(
-                ::mires_react::__private::mires::__export;
-                #field_ty;
-                ::mires_react::__private::export_decode_prop_named;
-                #raw_ident, #display_name, #js_key,
-            )
-        }
-    };
-
-    let (field_ty, fwd_expr, none_expr, decode_expr) = match shape {
+    let (inner_ty, field_ty, fwd_expr, none_expr, decode_expr) = match shape {
         PropShape::Optional { inner, default } => {
-            let (field_ty, map_fn) = export_callback_field(inner, true, arg_names);
-            let raw_decode = decode(&field_ty);
-            let (base_fwd, base_decode) = match map_fn {
-                Some(cb) => (
-                    quote! { __mires_props.#id.map(#cb) },
-                    quote! { (#raw_decode).map(#cb) },
-                ),
-                None => (quote! { __mires_props.#id }, raw_decode),
-            };
+            let field_ty = quote! { ::core::option::Option<#inner> };
+            let raw_decode = emit_probe_or_spread_decode(
+                inner,
+                true,
+                arg_names,
+                &raw_ident,
+                display_name,
+                &js_key,
+            );
             let default_tokens = default.as_ref().map(PropDefault::value_tokens);
             let wrap_opt = |base: TokenStream| match &default_tokens {
                 Some(def) => quote! {
@@ -240,43 +186,45 @@ fn build_export_param_plan<'a>(
                 },
                 None => base,
             };
-            let fwd_expr = wrap_opt(base_fwd);
-            let decode_expr = wrap_opt(base_decode);
+            let fwd_expr = wrap_opt(quote! { __mires_props.#id });
+            let decode_expr = wrap_opt(raw_decode);
             let none_val =
                 default_tokens.unwrap_or_else(|| quote! { ::core::option::Option::None });
-            (field_ty, fwd_expr, Some(none_val), decode_expr)
+            (inner, field_ty, fwd_expr, Some(none_val), decode_expr)
         }
         PropShape::Defaulted { ty, default } => {
-            let (field_ty, map_fn) = export_callback_field(ty, true, arg_names);
-            let raw_decode = decode(&field_ty);
-            let (base_fwd, base_decode) = match map_fn {
-                Some(cb) => (
-                    quote! { __mires_props.#id.map(#cb) },
-                    quote! { (#raw_decode).map(#cb) },
-                ),
-                None => (quote! { __mires_props.#id }, quote! { (#raw_decode) }),
-            };
+            let field_ty = quote! { ::core::option::Option<#ty> };
+            let raw_decode =
+                emit_probe_or_spread_decode(ty, true, arg_names, &raw_ident, display_name, &js_key);
             let def = default.value_tokens();
             (
+                ty,
                 field_ty,
-                quote! { #base_fwd.unwrap_or_else(|| #def) },
+                quote! { __mires_props.#id.unwrap_or_else(|| #def) },
                 Some(def.clone()),
-                quote! { #base_decode.unwrap_or_else(|| #def) },
+                quote! { (#raw_decode).unwrap_or_else(|| #def) },
             )
         }
         PropShape::Required(ty) => {
-            let (field_ty, wrap_fn) = export_callback_field(ty, false, arg_names);
-            let raw_decode = decode(&field_ty);
-            let (fwd_expr, decode_expr) = match wrap_fn {
-                Some(cb) => (
-                    quote! { #cb(__mires_props.#id) },
-                    quote! { #cb(#raw_decode) },
-                ),
-                None => (quote! { __mires_props.#id }, raw_decode),
-            };
-            (field_ty, fwd_expr, None, decode_expr)
+            let field_ty = quote! { #ty };
+            let raw_decode = emit_probe_or_spread_decode(
+                ty,
+                false,
+                arg_names,
+                &raw_ident,
+                display_name,
+                &js_key,
+            );
+            (ty, field_ty, quote! { __mires_props.#id }, None, raw_decode)
         }
     };
+
+    let arity_check = arg_names.map(|names| {
+        let arity = names.len();
+        quote! {
+            ::mires_react::__private::assert_export_callback_arity::<#inner_ty, #arity, _>();
+        }
+    });
 
     ExportParamPlan::Declared(ExportPropPlan {
         param: p,
@@ -290,6 +238,7 @@ fn build_export_param_plan<'a>(
         fwd_expr,
         none_expr,
         decode_expr,
+        arity_check,
     })
 }
 
@@ -338,6 +287,7 @@ pub(super) fn emit_export_props_wrapper(ctx: &ExportWrapperCtx<'_>) -> TokenStre
     let mut forwarded_args = Vec::with_capacity(plans.len());
     let mut from_fields = Vec::with_capacity(plans.len());
     let mut none_args = Vec::with_capacity(plans.len());
+    let mut arity_checks = Vec::new();
 
     for plan in &plans {
         match plan {
@@ -349,6 +299,9 @@ pub(super) fn emit_export_props_wrapper(ctx: &ExportWrapperCtx<'_>) -> TokenStre
                 forwarded_args.push(fwd_expr.clone());
                 if let Some(n) = &prop.none_expr {
                     none_args.push(n.clone());
+                }
+                if let Some(check) = &prop.arity_check {
+                    arity_checks.push(check.clone());
                 }
             }
             ExportParamPlan::Rest { .. } => {
@@ -397,6 +350,7 @@ pub(super) fn emit_export_props_wrapper(ctx: &ExportWrapperCtx<'_>) -> TokenStre
                 props: ::core::option::Option<#props_struct_ident>,
             ) -> ::mires_react::__private::Element {
                 #sig_stmt
+                #(#arity_checks)*
                 match props {
                     ::core::option::Option::Some(__mires_props) => #fn_ident(#(#forwarded_args),*),
                     ::core::option::Option::None => #fn_ident(#(#none_args),*),
@@ -417,6 +371,7 @@ pub(super) fn emit_export_props_wrapper(ctx: &ExportWrapperCtx<'_>) -> TokenStre
                 props: #props_struct_ident,
             ) -> ::mires_react::__private::Element {
                 #sig_stmt
+                #(#arity_checks)*
                 let __mires_props = props;
                 #fn_ident(#(#forwarded_args),*)
             }

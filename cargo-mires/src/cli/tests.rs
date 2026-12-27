@@ -1557,3 +1557,34 @@ fn parses_boundary_checks_types_target_test_extras_bindgen_sync_and_add_bundlers
     let types_help = help_text(Some("types"));
     assert!(types_help.contains("--js-dir <DIR>"), "{types_help}");
 }
+
+#[test]
+fn parses_hidden_use_client_default_flag() {
+    let Command::Build(b_auto) =
+        parse_args(["cargo-mires", "build", "--use-client-default=auto"]).unwrap()
+    else {
+        panic!("expected Build");
+    };
+    assert_eq!(b_auto.emit.use_client, None);
+    assert_eq!(b_auto.emit.use_client_default, Some(UseClientMode::Auto));
+
+    let Command::Build(b_always) =
+        parse_args(["cargo-mires", "build", "--use-client-default", "always"]).unwrap()
+    else {
+        panic!("expected Build");
+    };
+    assert_eq!(
+        b_always.emit.use_client_default,
+        Some(UseClientMode::Always)
+    );
+
+    let Command::Build(b_off) =
+        parse_args(["cargo-mires", "build", "--use-client-default=off"]).unwrap()
+    else {
+        panic!("expected Build");
+    };
+    assert_eq!(b_off.emit.use_client_default, Some(UseClientMode::Off));
+
+    assert!(parse_args(["cargo-mires", "build", "--use-client-default=bogus"]).is_err());
+    assert!(parse_args(["cargo-mires", "build", "--use-client-default"]).is_err());
+}

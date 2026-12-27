@@ -227,7 +227,7 @@ fn scaffolds_all_templates_with_new_and_mires_path() {
             let next_layout = fs::read_to_string(dest.join("app").join("layout.tsx")).unwrap();
             assert!(next_layout.contains(r#"import { formatStatus } from "virtual:mires";"#));
             let next_cargo = fs::read_to_string(dest.join("Cargo.toml")).unwrap();
-            assert!(next_cargo.contains("use-client = true"));
+            assert!(next_cargo.contains(r#"use-client = "auto""#));
         }
 
         if matches!(

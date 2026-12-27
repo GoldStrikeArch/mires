@@ -445,7 +445,7 @@ impl<T: 'static> Callback<T> {
         Self(HostHandle::from_value(raw), PhantomData)
     }
 
-    fn from_raw_js_fn_1(raw_fn: JsValue) -> Self
+    pub(crate) fn from_raw_js_fn_1(raw_fn: JsValue) -> Self
     where
         T: HostValue + Copy + 'static,
     {
@@ -461,7 +461,7 @@ impl<T: 'static> Callback<T> {
         cb
     }
 
-    fn from_raw_js_fn_0(raw_fn: JsValue) -> Self {
+    pub(crate) fn from_raw_js_fn_0(raw_fn: JsValue) -> Self {
         let cb = Self::new(move |_: T| {
             let _ = mires::invoke(raw_fn, JsValue::undefined(), &[]);
         });
@@ -490,6 +490,12 @@ impl Callback<()> {
 }
 
 impl<T> Callback<T> {
+    /// Hidden marker read by `backend/src/dts.rs` (`EXPORT_AS_CALLBACK_CONST_NAME`) so exported
+    /// props typed as `Callback`, `Callback<T>`, `Option<Callback<T>>`, or type aliases thereof
+    /// synthesize TypeScript function signatures without syntactic name matching.
+    #[doc(hidden)]
+    pub const __MIRES_EXPORT_AS_CALLBACK: &'static str = "1";
+
     /// Returns the underlying JS handle identity for O(1) memoization dependency comparison.
     #[inline(always)]
     pub(crate) fn dep_value(&self) -> JsValue {
