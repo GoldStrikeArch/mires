@@ -345,6 +345,86 @@ pub fn props_assign_obj(target: &mires::JsObject, source: mires::JsObject) {
     let _ = js_object_assign(target.as_value(), source.as_value());
 }
 
+/// Autoref probe for single-spread elements (`<div {...rest} />`), passing known non-null
+/// object bags (`RestProps`, `&RestProps`, `JsObject`, `&JsObject`) directly to `react/jsx-runtime`
+/// (`jsx` copies own properties into the element's fresh `props` object) without allocating an
+/// intermediate `{}` + `Object.assign`. Arbitrary `Into<JsValue>` spreads fail closed on
+/// `null`/`undefined`/non-object values.
+#[doc(hidden)]
+pub struct SingleSpreadProbe<T>(SingleSpreadFallback<T>);
+
+/// Fallback receiver for [`SingleSpreadProbe`].
+#[doc(hidden)]
+pub struct SingleSpreadFallback<T>(core::marker::PhantomData<fn(T)>);
+
+impl<T> core::ops::Deref for SingleSpreadProbe<T> {
+    type Target = SingleSpreadFallback<T>;
+
+    #[inline(always)]
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+/// Creates a [`SingleSpreadProbe`] for `<tag {...spread} />` expansion.
+#[inline(always)]
+#[must_use]
+pub fn single_spread_probe<T>(_: &T) -> SingleSpreadProbe<T> {
+    SingleSpreadProbe(SingleSpreadFallback(core::marker::PhantomData))
+}
+
+impl SingleSpreadProbe<RestProps> {
+    /// Extracts the underlying [`mires::JsObject`] without cloning.
+    #[inline(always)]
+    #[must_use]
+    pub fn into_single_spread(&self, val: RestProps) -> mires::JsObject {
+        val.into_object()
+    }
+}
+
+impl SingleSpreadProbe<&RestProps> {
+    /// Extracts the underlying [`mires::JsObject`] without cloning.
+    #[inline(always)]
+    #[must_use]
+    pub fn into_single_spread(&self, val: &RestProps) -> mires::JsObject {
+        (*val).as_object()
+    }
+}
+
+impl SingleSpreadProbe<mires::JsObject> {
+    /// Returns the [`mires::JsObject`] directly without cloning.
+    #[inline(always)]
+    #[must_use]
+    pub fn into_single_spread(&self, val: mires::JsObject) -> mires::JsObject {
+        val
+    }
+}
+
+impl SingleSpreadProbe<&mires::JsObject> {
+    /// Returns the [`mires::JsObject`] directly without cloning.
+    #[inline(always)]
+    #[must_use]
+    pub fn into_single_spread(&self, val: &mires::JsObject) -> mires::JsObject {
+        *val
+    }
+}
+
+impl<T: Into<mires::JsValue>> SingleSpreadFallback<T> {
+    /// Passes non-null JS objects straight through and falls back to cloning into `{}` otherwise.
+    #[inline(always)]
+    #[must_use]
+    pub fn into_single_spread(&self, val: T) -> mires::JsObject {
+        let raw = val.into();
+        if !raw.is_null() && !raw.is_undefined() && raw.is_object() {
+            mires::JsObject::from_value_unchecked(raw)
+        } else {
+            let props = props_new();
+            props_assign(&props, raw);
+            props
+        }
+    }
+}
+
 /// Converts a [`Callback<T>`] into a JavaScript function value for `extern_components!` props.
 #[inline(always)]
 #[must_use]

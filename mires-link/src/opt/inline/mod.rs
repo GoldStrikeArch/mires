@@ -108,6 +108,31 @@ pub(super) const SPEED_SINGLE_LOOP_CLOSURE_HELPER_FOOTPRINT: u64 = 1_536;
 /// Maximum caller JS byte size for non-loop inlining of a compact single-loop `#[inline]`
 /// closure-taking helper under `ReleaseSpeed`.
 pub(super) const SPEED_SINGLE_LOOP_CLOSURE_CALLER_CAP: u64 = 2_048;
+/// Maximum JS byte footprint for a sole-caller or tiny-fanout (`<= 2` callers) non-recursive
+/// multi-loop iterator-style callee (`<= 3` loops, taking `&mut Struct` state) allowed to inline
+/// under `ReleaseSpeed` so PEA can scalarize the mutable iterator state.
+pub(super) const SPEED_SOLE_ITER_MULTI_LOOP_MAX_BYTES: u64 = 2_048;
+/// Maximum JIR op count for a sole-caller/tiny-fanout multi-loop iterator-style callee.
+pub(super) const SPEED_SOLE_ITER_MULTI_LOOP_MAX_OPS: usize = 320;
+/// Maximum natural loop count and nesting depth for a sole-caller/tiny-fanout multi-loop
+/// iterator-style callee.
+pub(super) const SPEED_SOLE_ITER_MULTI_LOOP_MAX_LOOPS: usize = 3;
+/// Strict caller + callee post-inline size budget for sole-caller/tiny-fanout multi-loop
+/// iterator-style inlining under `ReleaseSpeed`.
+pub(super) const SPEED_SOLE_ITER_CALLER_CAP: u64 = 8_192;
+/// Maximum JS byte footprint for a small non-recursive 2-loop callee with a loop-free, call-free
+/// entry early-exit path allowed at conditional loop sites under `ReleaseSpeed`.
+pub(super) const SPEED_EARLY_EXIT_MULTI_LOOP_MAX_BYTES: u64 = 512;
+/// Maximum JS byte footprint for a shared acyclic closure-taking helper with a fast-exit branch
+/// allowed to inline under `ReleaseSpeed` to eliminate per-call closure-capture allocation.
+pub(super) const SPEED_FAST_EXIT_CLOSURE_HELPER_FOOTPRINT: u64 = 1_280;
+/// Maximum JS byte footprint for a sole-caller acyclic closure-taking helper with a fast-exit
+/// branch allowed to inline under `ReleaseSpeed` (including into recursive callers up to
+/// `SPEED_RECURSIVE_LOOP_CALLER_CAP`) with ~zero net program growth.
+pub(super) const SPEED_SOLE_CLOSURE_HELPER_FOOTPRINT: u64 = 2_048;
+/// Maximum JIR op count for an intra-SCC acyclic fast-exit closure-taking helper unfolded along
+/// strict DAG rank order.
+pub(super) const SPEED_FAST_EXIT_CLOSURE_INTRA_SCC_MAX_OPS: usize = 160;
 /// Maximum JS byte footprint for an imported (non-eligible) callee pre-inlined bottom-up inside
 /// a filtered partition DAG (`SpeedFirst`) so tiny leaf/closure calls fold before callers size it.
 pub(super) const IMPORTED_PREINLINE_MAX_BYTES_SPEED: u64 = 1_536;

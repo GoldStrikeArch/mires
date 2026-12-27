@@ -7,7 +7,7 @@ use mires_object::jir::interns::{Interns, StrId};
 use mires_object::jir::semantic::{
     BinaryOp, CallSemantic, CastKind, ConstTree, GlobalReference, StandardOperation,
 };
-use mires_object::jir::types::{TypeId, TypeKind, TypeTable};
+use mires_object::jir::types::{BoundaryKind, TypeId, TypeKind, TypeTable};
 
 use crate::analysis::intrinsic::IntrinsicId;
 use crate::lower::js::value;
@@ -27,8 +27,21 @@ use super::field_refs::{
     record_field_slot_containers, ref_val_may_be_field_slot, zst_field_boxed_container,
     FieldRefUse, FnRefUses, PendingFieldSlotBorrow, RawFieldPtrUseKind, SafeFieldRefParams,
 };
-use super::{peel_unsize_pointee, target_is_dynamic, zst_key_of, BoxScanAcc, BoxedSet};
+use super::{
+    dyn_principal_of_pointee, dyn_principal_of_target, peel_unsize_pointee, target_is_dynamic,
+    zst_key_of, BoxScanAcc, BoxedSet,
+};
 use crate::analysis::heap::ZstKey;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum IdentityFromRefKind {
+    /// Escapes, dereferences/mutates, offsets, or casts across types: must be boxed.
+    None,
+    /// Strictly compared via `BinaryOp::Eq`/`Ne` on identical `*const T` (never `addr()`/escape).
+    StrictEqOnly,
+    /// Strictly passed as `*const T` / `&*const T` key to `HashMap`/`HashSet` (and/or `Eq`/`Ne`).
+    MapKeyOnly,
+}
 
 /// Per-function immutable inputs for scanning `_boxes`, WeakMap, ZST, and field-slot tracking.
 #[derive(Clone, Copy)]
@@ -255,16 +268,509 @@ impl<'a> BoxFuncScanner<'a> {
             CastKind::PtrToPtr | CastKind::PointerExposeProvenance | CastKind::Transmute => {
                 self.scan_ptr_or_transmute_cast(op, kind, v, from, to);
             }
-            // Numeric, fn-ptr, lifetime-subtype, exposed-provenance-to-ptr, and trait
-            // supertrait upcasts never emit `__rt.box(...)` or `__rt.unref(...)`.
+            CastKind::DynUpcast { .. } => {
+                let table = self.env.table;
+                match (
+                    dyn_principal_of_target(table, from),
+                    dyn_principal_of_target(table, to),
+                ) {
+                    (Some(Some(from_p)), Some(Some(to_p))) => {
+                        if from_p != to_p {
+                            self.acc.dyn_upcast_edges.insert((from_p, to_p));
+                        }
+                    }
+                    _ => {
+                        self.acc.any_opaque_dyn_unref = true;
+                    }
+                }
+            }
+            // Numeric, fn-ptr, lifetime-subtype, and exposed-provenance-to-ptr casts never emit
+            // `__rt.box(...)` or `__rt.unref(...)`.
             CastKind::PointerWithExposedProvenance
             | CastKind::IntToInt
             | CastKind::FloatToInt
             | CastKind::FloatToFloat
             | CastKind::IntToFloat
             | CastKind::FnPtrToPtr
-            | CastKind::Subtype
-            | CastKind::DynUpcast { .. } => {}
+            | CastKind::Subtype => {}
+        }
+    }
+
+    fn record_dyn_unref(&mut self, dyn_ty: TypeId) {
+        match dyn_principal_of_pointee(self.env.table, dyn_ty) {
+            Some(Some(principal)) => {
+                self.acc.dyn_unref_principals.insert(principal);
+            }
+            Some(None) | None => {
+                self.acc.any_opaque_dyn_unref = true;
+            }
+        }
+    }
+
+    /// Returns `true` iff `start` (an immutable `*const T` produced by casting `*const dyn Trait`
+    /// -> `*const T` for concrete sized indirect non-ZST `T`) is used exclusively for immutable
+    /// reborrows (`BorrowView([Proj::Deref], mutable: false)`) or `Deref` reads (matching
+    /// `dyn Any::downcast_ref::<T>`), never mutating, offsetting, comparing, or escaping.
+    fn raw_ptr_only_immut_downcast_deref(&mut self, start: ValueId, target_ty: TypeId) -> bool {
+        let table = self.env.table;
+        let func = self.env.func;
+        if self.is_dyn_ty(target_ty)
+            || table.is_zst(target_ty)
+            || !table.is_indirect(target_ty)
+            || !value::is_slot_pointee(table, target_ty)
+            || table.unsized_tail(target_ty).is_some()
+            || table.crosses_transparent_union(target_ty)
+            || !table.get(target_ty).is_some_and(|d| d.layout.is_sized())
+        {
+            return false;
+        }
+        let uses = self.ref_uses.get_or_insert_with(|| FnRefUses::build(func));
+        let mut stack = vec![start];
+        let mut seen = BTreeSet::new();
+        let mut saw_deref = false;
+        while let Some(cur) = stack.pop() {
+            if !seen.insert(cur) {
+                continue;
+            }
+            let Some(cur_uses) = uses.val_uses.get(cur.0 as usize) else {
+                return false;
+            };
+            for &site in cur_uses {
+                match site {
+                    FieldRefUse::EdgeArg(_) | FieldRefUse::Return | FieldRefUse::Escape => {
+                        return false;
+                    }
+                    FieldRefUse::Op(uop) => match &uop.kind {
+                        OpKind::Copy(u) | OpKind::Move(u) if *u == cur => {
+                            let Some(r) = uop.result else { return false };
+                            stack.push(r);
+                        }
+                        OpKind::Cast {
+                            kind: CastKind::Subtype,
+                            v: u,
+                            ..
+                        } if *u == cur => {
+                            let Some(r) = uop.result else { return false };
+                            stack.push(r);
+                        }
+                        OpKind::Drop {
+                            glue: mires_object::jir::semantic::DropGlue::None,
+                            ..
+                        } => {}
+                        OpKind::BorrowView {
+                            root: Root::Value(r),
+                            path,
+                            mutable: false,
+                        } if *r == cur && matches!(path.as_slice(), [Proj::Deref]) => {
+                            saw_deref = true;
+                        }
+                        OpKind::Deref(p) if *p == cur => {
+                            saw_deref = true;
+                        }
+                        OpKind::Const(_)
+                        | OpKind::Copy(_)
+                        | OpKind::Move(_)
+                        | OpKind::Aggregate { .. }
+                        | OpKind::Repeat { .. }
+                        | OpKind::Field { .. }
+                        | OpKind::SetField { .. }
+                        | OpKind::Discriminant(_)
+                        | OpKind::SetDiscriminant { .. }
+                        | OpKind::CellAlloc(_)
+                        | OpKind::CellLoad(_)
+                        | OpKind::CellStore { .. }
+                        | OpKind::BorrowView { .. }
+                        | OpKind::RawView { .. }
+                        | OpKind::SliceView { .. }
+                        | OpKind::Deref(_)
+                        | OpKind::StoreThrough { .. }
+                        | OpKind::Binary { .. }
+                        | OpKind::Unary { .. }
+                        | OpKind::Cast { .. }
+                        | OpKind::Call { .. }
+                        | OpKind::Intrinsic { .. }
+                        | OpKind::Host { .. }
+                        | OpKind::Drop { .. }
+                        | OpKind::Assert { .. }
+                        | OpKind::SpillRead(_)
+                        | OpKind::SpillWrite { .. }
+                        | OpKind::NativeMap(_)
+                        | OpKind::VtableEq { .. } => return false,
+                    },
+                }
+            }
+        }
+        saw_deref
+    }
+
+    /// Recognizes `dyn Any::downcast_ref::<T>` step 1 (`&dyn Trait -> *const dyn Trait`): returns
+    /// `Some(targets)` iff every transitive use of `op.result` is an immutable `PtrToPtr` cast to
+    /// a concrete sized indirect `*const T` passing [`Self::raw_ptr_only_immut_downcast_deref`].
+    fn safe_immut_dyn_downcast_targets(
+        &mut self,
+        op: &Op,
+        from: TypeId,
+        to: TypeId,
+    ) -> Option<Vec<TypeId>> {
+        let table = self.env.table;
+        let func = self.env.func;
+        let start = op.result?;
+        let from_immut_ref = matches!(
+            value::kind(table, table.peeled(from)),
+            Some(TypeKind::Reference { mutable: false, .. })
+        );
+        let to_immut_raw = matches!(
+            value::kind(table, table.peeled(to)),
+            Some(TypeKind::RawPointer { mutable: false, .. })
+        );
+        if !from_immut_ref || !to_immut_raw {
+            return None;
+        }
+        let mut stack = vec![start];
+        let mut seen = BTreeSet::new();
+        let mut candidates: Vec<(ValueId, TypeId)> = Vec::new();
+        {
+            let uses = self.ref_uses.get_or_insert_with(|| FnRefUses::build(func));
+            while let Some(cur) = stack.pop() {
+                if !seen.insert(cur) {
+                    continue;
+                }
+                let cur_uses = uses.val_uses.get(cur.0 as usize)?;
+                for &site in cur_uses {
+                    match site {
+                        FieldRefUse::EdgeArg(_) | FieldRefUse::Return | FieldRefUse::Escape => {
+                            return None;
+                        }
+                        FieldRefUse::Op(uop) => match &uop.kind {
+                            OpKind::Copy(u) | OpKind::Move(u) if *u == cur => {
+                                stack.push(uop.result?);
+                            }
+                            OpKind::Cast {
+                                kind: CastKind::Subtype,
+                                v: u,
+                                ..
+                            } if *u == cur => {
+                                stack.push(uop.result?);
+                            }
+                            OpKind::Drop {
+                                glue: mires_object::jir::semantic::DropGlue::None,
+                                ..
+                            } => {}
+                            OpKind::Cast {
+                                kind: CastKind::PtrToPtr,
+                                v: u,
+                                to: cast_to,
+                                ..
+                            } if *u == cur => {
+                                let Some(TypeKind::RawPointer {
+                                    pointee,
+                                    mutable: false,
+                                }) = value::kind(table, table.peeled(*cast_to))
+                                else {
+                                    return None;
+                                };
+                                candidates.push((uop.result?, *pointee));
+                            }
+                            OpKind::Const(_)
+                            | OpKind::Copy(_)
+                            | OpKind::Move(_)
+                            | OpKind::Aggregate { .. }
+                            | OpKind::Repeat { .. }
+                            | OpKind::Field { .. }
+                            | OpKind::SetField { .. }
+                            | OpKind::Discriminant(_)
+                            | OpKind::SetDiscriminant { .. }
+                            | OpKind::CellAlloc(_)
+                            | OpKind::CellLoad(_)
+                            | OpKind::CellStore { .. }
+                            | OpKind::BorrowView { .. }
+                            | OpKind::RawView { .. }
+                            | OpKind::SliceView { .. }
+                            | OpKind::Deref(_)
+                            | OpKind::StoreThrough { .. }
+                            | OpKind::Binary { .. }
+                            | OpKind::Unary { .. }
+                            | OpKind::Cast { .. }
+                            | OpKind::Call { .. }
+                            | OpKind::Intrinsic { .. }
+                            | OpKind::Host { .. }
+                            | OpKind::Drop { .. }
+                            | OpKind::Assert { .. }
+                            | OpKind::SpillRead(_)
+                            | OpKind::SpillWrite { .. }
+                            | OpKind::NativeMap(_)
+                            | OpKind::VtableEq { .. } => return None,
+                        },
+                    }
+                }
+            }
+        }
+        if candidates.is_empty() {
+            return None;
+        }
+        let mut targets = Vec::with_capacity(candidates.len());
+        for (cast_res, pt) in candidates {
+            if !self.raw_ptr_only_immut_downcast_deref(cast_res, pt) {
+                return None;
+            }
+            targets.push(pt);
+        }
+        Some(targets)
+    }
+
+    /// Classifies an immutable `&T -> *const T` (`RawView` or `PointerCoercion`) whose transitive
+    /// uses stay strictly within pointer-identity equality (`BinaryOp::Eq`/`Ne` on `*const T`) or
+    /// `HashMap<*const T, _>` / `HashSet<*const T>` key arguments (including `&*const T` via a
+    /// non-escaping local cell for `HashSet::remove(&ptr)` / `HashMap::get(&ptr)`).
+    fn classify_identity_only_from_ref(
+        &mut self,
+        start: ValueId,
+        pt: TypeId,
+    ) -> IdentityFromRefKind {
+        let table = self.env.table;
+        let func = self.env.func;
+        if self.is_dyn_ty(pt)
+            || table.is_zst(pt)
+            || !table.is_indirect(pt)
+            || !value::is_slot_pointee(table, pt)
+            || table.unsized_tail(pt).is_some()
+            || table.crosses_transparent_union(pt)
+            || !table.get(pt).is_some_and(|d| d.layout.is_sized())
+        {
+            return IdentityFromRefKind::None;
+        }
+        let peeled_pt = table.peeled(pt);
+        let is_same_const_ptr = |ty: TypeId| {
+            matches!(
+                value::kind(table, table.peeled(ty)),
+                Some(TypeKind::RawPointer {
+                    pointee,
+                    mutable: false,
+                }) if table.peeled(*pointee) == peeled_pt
+            )
+        };
+        let is_map_or_set_receiver_for_key = |recv_ty: TypeId| {
+            let Some(map_ty) = value::pointee_of(table, table.peeled(recv_ty)) else {
+                return false;
+            };
+            let Some(desc) = table
+                .get(map_ty)
+                .or_else(|| table.get(table.peeled(map_ty)))
+            else {
+                return false;
+            };
+            if !matches!(
+                desc.boundary_kind(),
+                BoundaryKind::StdHashMap
+                    | BoundaryKind::StdHashSet
+                    | BoundaryKind::HostHashMap
+                    | BoundaryKind::HostHashSet
+            ) {
+                return false;
+            }
+            let TypeKind::Adt { args, .. } = &desc.kind else {
+                return false;
+            };
+            args.first().is_some_and(|&k| is_same_const_ptr(k))
+        };
+
+        let uses = self.ref_uses.get_or_insert_with(|| FnRefUses::build(func));
+        let mut stack: Vec<(ValueId, bool)> = vec![(start, false)]; // (val, is_ref_to_ptr)
+        let mut seen: BTreeSet<(ValueId, bool)> = BTreeSet::new();
+        let mut seen_cells = BTreeSet::new();
+        let mut saw_eq = false;
+        let mut saw_map_key = false;
+
+        while let Some((cur, is_ref)) = stack.pop() {
+            if !seen.insert((cur, is_ref)) {
+                continue;
+            }
+            let Some(cur_uses) = uses.val_uses.get(cur.0 as usize) else {
+                return IdentityFromRefKind::None;
+            };
+            for &site in cur_uses {
+                match site {
+                    FieldRefUse::EdgeArg(_) | FieldRefUse::Return | FieldRefUse::Escape => {
+                        return IdentityFromRefKind::None;
+                    }
+                    FieldRefUse::Op(uop) => match &uop.kind {
+                        OpKind::Copy(u) | OpKind::Move(u) if *u == cur => {
+                            let Some(r) = uop.result else {
+                                return IdentityFromRefKind::None;
+                            };
+                            stack.push((r, is_ref));
+                        }
+                        OpKind::Cast {
+                            kind: CastKind::Subtype,
+                            v: u,
+                            ..
+                        } if *u == cur => {
+                            let Some(r) = uop.result else {
+                                return IdentityFromRefKind::None;
+                            };
+                            stack.push((r, is_ref));
+                        }
+                        OpKind::Drop {
+                            glue: mires_object::jir::semantic::DropGlue::None,
+                            ..
+                        } => {}
+                        OpKind::Binary {
+                            op: BinaryOp::Eq | BinaryOp::Ne,
+                            ty,
+                            ..
+                        } if !is_ref && is_same_const_ptr(*ty) => {
+                            saw_eq = true;
+                        }
+                        OpKind::BorrowView {
+                            root: Root::Value(r),
+                            path,
+                            mutable: false,
+                        } if !is_ref && *r == cur && path.is_empty() => {
+                            let Some(res) = uop.result else {
+                                return IdentityFromRefKind::None;
+                            };
+                            stack.push((res, true));
+                        }
+                        OpKind::CellStore { cell, v } if !is_ref && *v == cur => {
+                            if !seen_cells.insert(*cell) {
+                                continue;
+                            }
+                            let mut cell_ok = true;
+                            for blk in &func.blocks {
+                                for cop in blk.all_ops() {
+                                    match &cop.kind {
+                                        OpKind::CellLoad(c) if *c == *cell => {
+                                            if let Some(r) = cop.result {
+                                                stack.push((r, false));
+                                            }
+                                        }
+                                        OpKind::BorrowView {
+                                            root: Root::Cell(c),
+                                            path,
+                                            mutable: false,
+                                        } if *c == *cell && path.is_empty() => {
+                                            if let Some(r) = cop.result {
+                                                stack.push((r, true));
+                                            }
+                                        }
+                                        OpKind::CellStore { cell: c, .. } if *c == *cell => {
+                                            if !std::ptr::eq(cop, uop) {
+                                                cell_ok = false;
+                                                break;
+                                            }
+                                        }
+                                        OpKind::CellAlloc(c) if *c == *cell => {}
+                                        OpKind::Drop {
+                                            root: Root::Cell(c),
+                                            glue: mires_object::jir::semantic::DropGlue::None,
+                                            ..
+                                        } if *c == *cell => {}
+                                        OpKind::BorrowView {
+                                            root: Root::Cell(c),
+                                            ..
+                                        }
+                                        | OpKind::RawView {
+                                            root: Root::Cell(c),
+                                            ..
+                                        }
+                                        | OpKind::Drop {
+                                            root: Root::Cell(c),
+                                            ..
+                                        } if *c == *cell => {
+                                            cell_ok = false;
+                                            break;
+                                        }
+                                        OpKind::Const(_)
+                                        | OpKind::Copy(_)
+                                        | OpKind::Move(_)
+                                        | OpKind::Aggregate { .. }
+                                        | OpKind::Repeat { .. }
+                                        | OpKind::Field { .. }
+                                        | OpKind::SetField { .. }
+                                        | OpKind::Discriminant(_)
+                                        | OpKind::SetDiscriminant { .. }
+                                        | OpKind::CellAlloc(_)
+                                        | OpKind::CellLoad(_)
+                                        | OpKind::CellStore { .. }
+                                        | OpKind::BorrowView { .. }
+                                        | OpKind::RawView { .. }
+                                        | OpKind::SliceView { .. }
+                                        | OpKind::Deref(_)
+                                        | OpKind::StoreThrough { .. }
+                                        | OpKind::Binary { .. }
+                                        | OpKind::Unary { .. }
+                                        | OpKind::Cast { .. }
+                                        | OpKind::Call { .. }
+                                        | OpKind::Intrinsic { .. }
+                                        | OpKind::Host { .. }
+                                        | OpKind::Drop { .. }
+                                        | OpKind::Assert { .. }
+                                        | OpKind::SpillRead(_)
+                                        | OpKind::SpillWrite { .. }
+                                        | OpKind::NativeMap(_)
+                                        | OpKind::VtableEq { .. } => {}
+                                    }
+                                }
+                                if !cell_ok {
+                                    break;
+                                }
+                            }
+                            if !cell_ok {
+                                return IdentityFromRefKind::None;
+                            }
+                        }
+                        OpKind::Call {
+                            callee: RCallee::Direct { .. },
+                            semantic: CallSemantic::Ordinary | CallSemantic::Standard(_),
+                            args,
+                            ..
+                        } if args.len() >= 2
+                            && args[0] != cur
+                            && args[1] == cur
+                            && !args[2..].contains(&cur)
+                            && func.ty(args[0]).is_some_and(is_map_or_set_receiver_for_key) =>
+                        {
+                            saw_map_key = true;
+                        }
+                        OpKind::Const(_)
+                        | OpKind::Copy(_)
+                        | OpKind::Move(_)
+                        | OpKind::Aggregate { .. }
+                        | OpKind::Repeat { .. }
+                        | OpKind::Field { .. }
+                        | OpKind::SetField { .. }
+                        | OpKind::Discriminant(_)
+                        | OpKind::SetDiscriminant { .. }
+                        | OpKind::CellAlloc(_)
+                        | OpKind::CellLoad(_)
+                        | OpKind::CellStore { .. }
+                        | OpKind::BorrowView { .. }
+                        | OpKind::RawView { .. }
+                        | OpKind::SliceView { .. }
+                        | OpKind::Deref(_)
+                        | OpKind::StoreThrough { .. }
+                        | OpKind::Binary { .. }
+                        | OpKind::Unary { .. }
+                        | OpKind::Cast { .. }
+                        | OpKind::Call { .. }
+                        | OpKind::Intrinsic { .. }
+                        | OpKind::Host { .. }
+                        | OpKind::Drop { .. }
+                        | OpKind::Assert { .. }
+                        | OpKind::SpillRead(_)
+                        | OpKind::SpillWrite { .. }
+                        | OpKind::NativeMap(_)
+                        | OpKind::VtableEq { .. } => return IdentityFromRefKind::None,
+                    },
+                }
+            }
+        }
+        if saw_map_key {
+            IdentityFromRefKind::MapKeyOnly
+        } else if saw_eq {
+            IdentityFromRefKind::StrictEqOnly
+        } else {
+            IdentityFromRefKind::None
         }
     }
 
@@ -630,14 +1136,31 @@ impl<'a> BoxFuncScanner<'a> {
                     && to_immut_same_raw
                     && !self.is_dyn_ty(from_pt)
                     && table.unsized_tail(from_pt).is_none()
-                    && op
-                        .result
-                        .is_some_and(|r| self.raw_ptr_only_immut_same_elem_slice_view(r, from_pt))
                 {
-                    self.acc.boxed.record(table, self.env.pod_flat, from_pt);
-                } else {
-                    self.mark(from_pt);
+                    if let Some(r) = op.result {
+                        match self.classify_identity_only_from_ref(r, from_pt) {
+                            IdentityFromRefKind::StrictEqOnly => {
+                                self.acc.has_identity_only_raw_ptrs = true;
+                                return;
+                            }
+                            IdentityFromRefKind::MapKeyOnly => {
+                                self.acc.has_identity_only_raw_ptrs = true;
+                                self.acc.identity_map_key_ptrs.record(
+                                    table,
+                                    self.env.pod_flat,
+                                    from_pt,
+                                );
+                                return;
+                            }
+                            IdentityFromRefKind::None => {}
+                        }
+                        if self.raw_ptr_only_immut_same_elem_slice_view(r, from_pt) {
+                            self.acc.boxed.record(table, self.env.pod_flat, from_pt);
+                            return;
+                        }
+                    }
                 }
+                self.mark(from_pt);
             }
         }
     }
@@ -680,30 +1203,68 @@ impl<'a> BoxFuncScanner<'a> {
 
     fn scan_pointer_coercion_cast(&mut self, op: &Op, v: ValueId, from: TypeId, to: TypeId) {
         let table = self.env.table;
-        let to_is_dyn = target_is_dynamic(table, to);
-        if to_is_dyn {
+        let to_dyn_principal = dyn_principal_of_target(table, to);
+        let to_is_dyn = to_dyn_principal.is_some();
+        if let Some(principal_opt) = to_dyn_principal {
             // Unsizing `&T -> &dyn Trait` does not call `__rt.box` unless some reachable site
-            // invokes `__rt.unref` on a `dyn` fat pointer. Raw-pointer unsizes (`Box<T> -> Box<dyn
-            // Trait>`) also record into `copy_one_boxed` so `BlkRegistered`/`Off` modes retain
-            // `_boxes` tracking for `_blk` recovery during `Box<dyn Trait>::drop`.
+            // invokes `__rt.unref` on a `dyn` fat pointer of the same (or supertrait) principal.
+            // Raw-pointer unsizes (`Box<T> -> Box<dyn Trait>`) also record into `copy_one_boxed`
+            // so `BlkRegistered`/`Off` modes retain `_boxes` tracking for `_blk` recovery during
+            // `Box<dyn Trait>::drop`.
             if let Some((src_pt, from_is_raw)) = peel_unsize_pointee(table, from) {
-                self.acc
-                    .dyn_unsized
-                    .record(table, self.env.pod_flat, src_pt);
+                match principal_opt {
+                    Some(principal) => {
+                        self.acc
+                            .dyn_unsized_by_principal
+                            .entry(principal)
+                            .or_default()
+                            .record(table, self.env.pod_flat, src_pt);
+                        if table.is_zst(src_pt) {
+                            self.acc
+                                .dyn_unsized_zsts_by_principal
+                                .entry(principal)
+                                .or_default()
+                                .insert(zst_key_of(table, src_pt));
+                        }
+                    }
+                    None => {
+                        self.acc
+                            .dyn_unsized
+                            .record(table, self.env.pod_flat, src_pt);
+                        if table.is_zst(src_pt) {
+                            self.acc.dyn_unsized_zsts.insert(zst_key_of(table, src_pt));
+                        }
+                    }
+                }
                 if from_is_raw {
                     self.acc
                         .copy_one_boxed
                         .record(table, self.env.pod_flat, src_pt);
                 }
-                if table.is_zst(src_pt) {
-                    self.acc.dyn_unsized_zsts.insert(zst_key_of(table, src_pt));
-                }
             } else {
-                self.acc.dyn_unsized.all_adts_boxed = true;
-                self.acc.dyn_unsized.all_non_adt_boxed = true;
+                match principal_opt {
+                    Some(principal) => {
+                        let set = self
+                            .acc
+                            .dyn_unsized_by_principal
+                            .entry(principal)
+                            .or_default();
+                        set.all_adts_boxed = true;
+                        set.all_non_adt_boxed = true;
+                        self.acc
+                            .dyn_unsized_zsts_by_principal
+                            .entry(principal)
+                            .or_default()
+                            .mark_all();
+                    }
+                    None => {
+                        self.acc.dyn_unsized.all_adts_boxed = true;
+                        self.acc.dyn_unsized.all_non_adt_boxed = true;
+                        self.acc.dyn_unsized_zsts.mark_all();
+                    }
+                }
                 self.acc.copy_one_boxed.all_adts_boxed = true;
                 self.acc.copy_one_boxed.all_non_adt_boxed = true;
-                self.acc.dyn_unsized_zsts.mark_all();
             }
         }
         let Some(from_pt) = value::pointee_of(table, from) else {
@@ -716,7 +1277,10 @@ impl<'a> BoxFuncScanner<'a> {
             && (!to_pt.is_some_and(|tp| self.is_dyn_ty(tp)) || (from_is_ref && !to_is_ref))
             && !self.is_dealloc_only_raw_dyn_cast(op, from_is_ref, to_pt, to_is_ref)
         {
-            self.acc.any_dyn_unref = true;
+            if self.safe_immut_dyn_downcast_targets(op, from, to).is_some() {
+                return;
+            }
+            self.record_dyn_unref(from_pt);
         }
         let cast = CastPtrOperands {
             v,
@@ -819,7 +1383,22 @@ impl<'a> BoxFuncScanner<'a> {
             && (*kind == CastKind::PointerExposeProvenance
                 || !self.is_dealloc_only_raw_dyn_cast(op, from_is_ref, to_pt, to_is_ref))
         {
-            self.acc.any_dyn_unref = true;
+            let safe_immut_downcast = *kind == CastKind::PtrToPtr
+                && matches!(
+                    value::kind(table, table.peeled(from)),
+                    Some(TypeKind::RawPointer { mutable: false, .. })
+                )
+                && matches!(
+                    value::kind(table, table.peeled(to)),
+                    Some(TypeKind::RawPointer { mutable: false, .. })
+                )
+                && to_pt
+                    .zip(op.result)
+                    .is_some_and(|(tp, res)| self.raw_ptr_only_immut_downcast_deref(res, tp));
+            if safe_immut_downcast {
+                return;
+            }
+            self.record_dyn_unref(from_pt);
         }
         let cast = CastPtrOperands {
             v,
@@ -966,7 +1545,7 @@ impl<'a> BoxFuncScanner<'a> {
                 if !value::is_raw(table, field.ty) {
                     if let Some(pt) = value::pointee_of(table, field.ty) {
                         if self.is_dyn_ty(pt) {
-                            self.acc.any_dyn_unref = true;
+                            self.record_dyn_unref(pt);
                         }
                         self.mark(pt);
                     }
@@ -1168,10 +1747,12 @@ impl<'a> BoxFuncScanner<'a> {
             Root::Cell(c) => func.cells.get(*c).map(|cell| cell.ty),
             Root::Value(v) => func.ty(*v),
         };
-        if root_ty.is_some_and(|rt| {
-            self.is_dyn_ty(rt) || value::pointee_of(table, rt).is_some_and(|pt| self.is_dyn_ty(pt))
-        }) {
-            self.acc.any_dyn_unref = true;
+        if let Some(rt) = root_ty {
+            if self.is_dyn_ty(rt) {
+                self.record_dyn_unref(rt);
+            } else if let Some(pt) = value::pointee_of(table, rt).filter(|&pt| self.is_dyn_ty(pt)) {
+                self.record_dyn_unref(pt);
+            }
         }
         if !self.env.is_drop_glue {
             if !matches!(
@@ -1275,7 +1856,7 @@ impl<'a> BoxFuncScanner<'a> {
             if raw_view_may_box(func, table, root, path) {
                 if let Some(pt) = func.ty(res).and_then(|t| value::pointee_of(table, t)) {
                     if self.is_dyn_ty(pt) {
-                        self.acc.any_dyn_unref = true;
+                        self.record_dyn_unref(pt);
                     }
                     if let Some(&zkey) = self.zst_erasure.ref_casts.get(&res) {
                         if table.unsized_tail(pt).is_some()
@@ -1292,9 +1873,23 @@ impl<'a> BoxFuncScanner<'a> {
                     } else if matches!(op.kind, OpKind::RawView { mutable: false, .. })
                         && !self.is_dyn_ty(pt)
                         && table.unsized_tail(pt).is_none()
-                        && self.raw_ptr_only_immut_same_elem_slice_view(res, pt)
                     {
-                        self.acc.boxed.record(table, pod_flat, pt);
+                        match self.classify_identity_only_from_ref(res, pt) {
+                            IdentityFromRefKind::StrictEqOnly => {
+                                self.acc.has_identity_only_raw_ptrs = true;
+                            }
+                            IdentityFromRefKind::MapKeyOnly => {
+                                self.acc.has_identity_only_raw_ptrs = true;
+                                self.acc.identity_map_key_ptrs.record(table, pod_flat, pt);
+                            }
+                            IdentityFromRefKind::None => {
+                                if self.raw_ptr_only_immut_same_elem_slice_view(res, pt) {
+                                    self.acc.boxed.record(table, pod_flat, pt);
+                                } else {
+                                    self.mark(pt);
+                                }
+                            }
+                        }
                     } else {
                         self.mark(pt);
                     }
@@ -1414,7 +2009,7 @@ impl<'a> BoxFuncScanner<'a> {
                 Some(TypeKind::Reference { .. })
             ) {
                 if self.is_dyn_ty(pt) {
-                    self.acc.any_dyn_unref = true;
+                    self.record_dyn_unref(pt);
                 }
                 self.mark(pt);
             }
@@ -1430,7 +2025,7 @@ impl<'a> BoxFuncScanner<'a> {
                 if let Some(dt) = func.ty(arg) {
                     if let Some(pt) = value::pointee_of(table, dt) {
                         if self.is_dyn_ty(pt) {
-                            self.acc.any_dyn_unref = true;
+                            self.record_dyn_unref(pt);
                         }
                         if !value::is_raw(table, dt) {
                             self.mark(pt);
@@ -1539,12 +2134,12 @@ impl<'a> BoxFuncScanner<'a> {
         match callee {
             RCallee::Virtual { .. } => {
                 // `call/mod.rs` emits `__rt.unref` only for owned by-value `dyn` receivers.
-                if args
+                if let Some(ty) = args
                     .first()
                     .and_then(|a| func.ty(*a))
-                    .is_some_and(|ty| self.is_dyn_ty(ty))
+                    .filter(|&ty| self.is_dyn_ty(ty))
                 {
-                    self.acc.any_dyn_unref = true;
+                    self.record_dyn_unref(ty);
                 }
             }
             RCallee::Runtime { member, .. } => {

@@ -2384,6 +2384,43 @@ impl LocalAddrFreeOracle for JsCx<'_> {
     fn is_committed_fmt_kernel_arg_call(&self, op: &Op, cur: ValueId) -> bool {
         JsCx::is_committed_fmt_kernel_arg_call(self, op, cur)
     }
+
+    fn lookup_box_borrow_closure(&self, closure_ty: TypeId) -> StdOpArgAddrMode {
+        let peeled = self.table.peeled(closure_ty);
+        let Some(desc) = self.table.get(peeled) else {
+            return StdOpArgAddrMode::MayObserveOrEscape;
+        };
+        if desc.layout.needs_drop() {
+            return StdOpArgAddrMode::MayObserveOrEscape;
+        }
+        let TypeKind::Closure { def, .. } = &desc.kind else {
+            return StdOpArgAddrMode::MayObserveOrEscape;
+        };
+        let item = ItemId {
+            definition: *def,
+            instantiation: peeled.0,
+        };
+        let Some(entry) = self.plans.items.get(&item) else {
+            return StdOpArgAddrMode::MayObserveOrEscape;
+        };
+        let (Some(_params), Some(&env_arg_ty)) = (entry.params, entry.arguments.first()) else {
+            return StdOpArgAddrMode::MayObserveOrEscape;
+        };
+        let Some(pre_idx) = self.pre_abi_arg_index(item, 0) else {
+            return StdOpArgAddrMode::MayObserveOrEscape;
+        };
+        let slot_idx = if is_ref_or_raw_ptr(self.table, env_arg_ty) {
+            if pre_idx != 0 {
+                return StdOpArgAddrMode::MayObserveOrEscape;
+            }
+            DEEP_PARAM0_SLOT
+        } else if pre_idx < DEEP_PARAM0_SLOT {
+            pre_idx
+        } else {
+            return StdOpArgAddrMode::MayObserveOrEscape;
+        };
+        self.lookup_addr_free_name(&entry.name, slot_idx)
+    }
 }
 
 fn ty_is_provably_freeze(table: &TypeTable, ty: TypeId) -> bool {

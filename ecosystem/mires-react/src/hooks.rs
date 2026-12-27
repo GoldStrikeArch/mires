@@ -7,7 +7,6 @@ use alloc::boxed::Box;
 #[cfg(not(mires))]
 use alloc::rc::Rc;
 use alloc::string::String;
-use core::cell::RefCell;
 use core::marker::PhantomData;
 
 use mires::{
@@ -429,8 +428,8 @@ pub fn use_state<T: 'static>(init: impl Fn() -> T + 'static) -> (State<T>, State
             StateSetter::from_raw_fn(crate::ssr::noop_setter_fn()),
         );
     }
-    let lazy_init = JsFn::new(move || HostBox::new(init()).as_value());
-    let pair = react_use_state(lazy_init);
+    let pair =
+        JsFn::<(), JsValue>::with_scoped(|| HostBox::new(init()).as_value(), react_use_state);
     let raw_box = mires::js_slot_get(pair, 0);
     let raw_setter = mires::js_slot_get(pair, 1);
     (
@@ -494,8 +493,10 @@ pub fn use_reducer<S: 'static, A: 'static>(
         });
         HostBox::new(next).as_value()
     });
-    let init_js = JsFn::new(move |_: JsValue| HostBox::new(init()).as_value());
-    let pair = react_use_reducer(reducer_js, JsValue::null(), init_js);
+    let pair = JsFn::<(JsValue,), JsValue>::with_scoped(
+        |_: JsValue| HostBox::new(init()).as_value(),
+        |init_js| react_use_reducer(reducer_js, JsValue::null(), init_js),
+    );
     let raw_state = mires::js_slot_get(pair, 0);
     let raw_dispatch = mires::js_slot_get(pair, 1);
     (
@@ -511,12 +512,7 @@ pub struct TransitionStarter(JsFn<(JsValue,), ()>);
 impl TransitionStarter {
     /// Marks state updates performed inside `f` as a non-urgent React transition.
     pub fn start(&self, f: impl FnOnce() + 'static) {
-        let slot = RefCell::new(Some(f));
-        let cb: JsFn<(), ()> = JsFn::new(move || {
-            if let Some(run) = slot.borrow_mut().take() {
-                run();
-            }
-        });
+        let cb: JsFn<(), ()> = JsFn::new_once(f);
         self.0.call1(cb.into());
     }
 
@@ -682,15 +678,7 @@ pub(crate) const fn subscriber_is_stateless<Sub>() -> bool {
 #[inline(always)]
 fn wrap_subscribe_result(unsub: Option<Box<dyn FnOnce()>>) -> JsValue {
     match unsub {
-        Some(unsub) => {
-            let slot = RefCell::new(Some(unsub));
-            let unsub_fn: JsFn<(), ()> = JsFn::new(move || {
-                if let Some(run) = slot.borrow_mut().take() {
-                    run();
-                }
-            });
-            unsub_fn.as_value()
-        }
+        Some(unsub) => JsFn::<(), ()>::new_once(unsub).as_value(),
         None => JsValue::undefined(),
     }
 }
@@ -1254,6 +1242,7 @@ pub fn use_effect(effect: impl Fn() + 'static, deps: impl IntoDeps) {
 ///
 /// When `effect` returns `Some(cleanup)`, React invokes `cleanup` once before re-running the
 /// effect or when the component unmounts.
+#[inline]
 pub fn use_effect_with_cleanup(
     effect: impl Fn() -> Option<Box<dyn FnOnce()>> + 'static,
     deps: impl IntoDeps,
@@ -1263,15 +1252,7 @@ pub fn use_effect_with_cleanup(
         return;
     }
     let cb = JsFn::new(move || match effect() {
-        Some(cleanup) => {
-            let slot = RefCell::new(Some(cleanup));
-            let cleanup_fn: JsFn<(), ()> = JsFn::new(move || {
-                if let Some(run) = slot.borrow_mut().take() {
-                    run();
-                }
-            });
-            cleanup_fn.as_value()
-        }
+        Some(cleanup) => JsFn::<(), ()>::new_once(cleanup).as_value(),
         None => JsValue::undefined(),
     });
     react_use_effect(cb, deps.into_deps());
@@ -1292,6 +1273,7 @@ pub fn use_layout_effect(effect: impl Fn() + 'static, deps: impl IntoDeps) {
 
 /// Runs a synchronous DOM layout effect that may return an optional cleanup closure
 /// (`React.useLayoutEffect`).
+#[inline]
 pub fn use_layout_effect_with_cleanup(
     effect: impl Fn() -> Option<Box<dyn FnOnce()>> + 'static,
     deps: impl IntoDeps,
@@ -1301,15 +1283,7 @@ pub fn use_layout_effect_with_cleanup(
         return;
     }
     let cb = JsFn::new(move || match effect() {
-        Some(cleanup) => {
-            let slot = RefCell::new(Some(cleanup));
-            let cleanup_fn: JsFn<(), ()> = JsFn::new(move || {
-                if let Some(run) = slot.borrow_mut().take() {
-                    run();
-                }
-            });
-            cleanup_fn.as_value()
-        }
+        Some(cleanup) => JsFn::<(), ()>::new_once(cleanup).as_value(),
         None => JsValue::undefined(),
     });
     react_use_layout_effect(cb, deps.into_deps());
@@ -1322,21 +1296,37 @@ pub fn use_callback<T: 'static>(
     callback: impl Fn(T) + 'static,
     deps: impl IntoDeps,
 ) -> Callback<T> {
-    let cb = Callback::new(callback);
     #[cfg(mires)]
     {
         #[cfg(feature = "ssr")]
         if crate::ssr::is_ssr_active() {
-            return cb;
+            return Callback::new(callback);
         }
-        let val = cb.dep_value();
-        let cached = react_use_memo(JsFn::new(move || val), deps.into_deps());
+        let deps_val = deps.into_deps();
+        let mut callback_slot = Some(callback);
+        let mut created: Option<JsValue> = None;
+        let cached = JsFn::<(), JsValue>::with_scoped_mut(
+            || {
+                if let Some(val) = created {
+                    return val;
+                }
+                let cb = Callback::new(
+                    callback_slot
+                        .take()
+                        .expect("use_callback factory initialized once per render"),
+                );
+                let val = cb.dep_value();
+                created = Some(val);
+                val
+            },
+            |factory| react_use_memo(factory, deps_val),
+        );
         Callback::from_raw_value(cached)
     }
     #[cfg(not(mires))]
     {
         let _ = deps;
-        cb
+        Callback::new(callback)
     }
 }
 
@@ -1437,8 +1427,11 @@ pub fn use_memo<T: 'static>(compute: impl Fn() -> T + 'static, deps: impl IntoDe
     if crate::ssr::is_ssr_active() {
         return Memo::from_box_inner(HostBox::new(compute()));
     }
-    let factory = JsFn::new(move || HostBox::new(compute()).as_value());
-    let raw = react_use_memo(factory, deps.into_deps());
+    let deps_val = deps.into_deps();
+    let raw = JsFn::<(), JsValue>::with_scoped(
+        || HostBox::new(compute()).as_value(),
+        |factory| react_use_memo(factory, deps_val),
+    );
     Memo::from_box_inner(HostBox::<T>::from_value_unchecked(raw))
 }
 

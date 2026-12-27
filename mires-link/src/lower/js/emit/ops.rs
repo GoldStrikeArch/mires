@@ -491,8 +491,32 @@ impl<'a> JsCx<'a> {
                 ))
             }
             OpKind::Cast { kind, v, from, to } => {
-                if let Some(super::super::ptr::PtrToIntRootPlan::AlignMask {
-                    source, mask, ..
+                if self.is_host_utf16()
+                    && self.heap().native_string_enabled()
+                    && !self.is_fat_str()
+                    && matches!(
+                        kind,
+                        mires_object::jir::semantic::CastKind::Transmute
+                            | mires_object::jir::semantic::CastKind::PtrToPtr
+                    )
+                    && value::is_const_str_ptr(table, *from)
+                    && !value::is_const_str_ptr(table, *to)
+                    && crate::analysis::host_str_region::find_fused_str_joins(
+                        self.func,
+                        self.interns,
+                    )
+                    .elided_sep_casts
+                    .get(&result)
+                    .is_some_and(|&join_item| {
+                        self.abi_plan()
+                            .is_none_or(|abi| abi.call_signature(join_item).is_none())
+                    })
+                {
+                    Ok(jsast::undefined())
+                } else if let Some(super::super::ptr::PtrToIntRootPlan::AlignMask {
+                    source,
+                    mask,
+                    ..
                 }) = self.ptr_to_int().roots.get(&result).copied()
                 {
                     self.emit_ptr_align_mask_expr(source, mask)
@@ -1980,6 +2004,49 @@ impl<'a> JsCx<'a> {
         if let Some(&src) = self.plan.reuse_err_sources.get(&result) {
             if self.state.special_value(src).is_none() {
                 return self.expr_of(src);
+            }
+        }
+        if self.utf16_str_enabled() && self.utf16_chains.empty_u16_vec_aggs.contains(&result) {
+            if self.utf16_chains.typed_array_u16_values.contains(&result) {
+                return Ok(jsast::object_of(vec![
+                    (
+                        "buf",
+                        shim_call(
+                            ShimHelper::NvEt,
+                            vec![jsast::num(f64::from(
+                                super::super::ast_util::TypedArrayKind::U16.raw_tag(),
+                            ))],
+                        ),
+                    ),
+                    ("len", jsast::num(0)),
+                ]));
+            }
+            return Ok(jsast::object_of(vec![
+                ("buf", jsast::string("")),
+                ("len", jsast::num(0)),
+            ]));
+        }
+        let encode_utf16_src = if self.utf16_str_enabled() {
+            self.utf16_chains.encode_utf16_aggs.get(&result).copied()
+        } else if crate::analysis::utf16_str::is_encode_utf16_struct_ty(
+            self.table,
+            self.interns,
+            ty,
+        ) && self.can_intercept_encode_utf16(result)
+        {
+            crate::analysis::utf16_str::match_func_str_encode_utf16_aggregate(
+                self.func,
+                self.interns,
+                ty,
+                variant,
+                fields,
+            )
+        } else {
+            None
+        };
+        if let Some(s_v) = encode_utf16_src {
+            if let Some(expr) = self.lower_str_encode_utf16_aggregate_expr(ty, s_v)? {
+                return Ok(expr);
             }
         }
         if self.is_local_i32_u32_array(result) {

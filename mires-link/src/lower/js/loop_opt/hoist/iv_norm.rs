@@ -370,22 +370,58 @@ impl IvCmp {
     }
 }
 
-fn match_iv_cond(cond: &Expr) -> Option<(&str, IvCmp, &Expr, bool)> {
+fn unwrap_u32_ident(expr: &Expr) -> Option<(&str, bool)> {
+    match expr {
+        Expr::Ident(iv) => Some((iv.as_str(), false)),
+        Expr::Binary(BinOp::UShr, l, r) if exact_i32(r) == Some(0) => {
+            if let Expr::Ident(iv) = l.as_ref() {
+                Some((iv.as_str(), true))
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+struct IvCondCandidate<'a> {
+    iv: &'a str,
+    cmp: IvCmp,
+    bound: &'a Expr,
+    iv_on_left: bool,
+    iv_unsigned: bool,
+}
+
+fn match_iv_cond_candidates(cond: &Expr) -> [Option<IvCondCandidate<'_>>; 2] {
     let Expr::Binary(op, l, r) = cond else {
-        return None;
+        return [None, None];
     };
-    let cmp = IvCmp::from_binop(*op)?;
-    if let Expr::Ident(iv) = l.as_ref() {
-        if !expr_reads_ident(r, iv) && !expr_has_side_effect(r) && !expr_has_call(r) {
-            return Some((iv.as_str(), cmp, r.as_ref(), true));
-        }
-    }
-    if let Expr::Ident(iv) = r.as_ref() {
-        if !expr_reads_ident(l, iv) && !expr_has_side_effect(l) && !expr_has_call(l) {
-            return Some((iv.as_str(), cmp.swap(), l.as_ref(), false));
-        }
-    }
-    None
+    let Some(cmp) = IvCmp::from_binop(*op) else {
+        return [None, None];
+    };
+    let left_cand = unwrap_u32_ident(l.as_ref()).and_then(|(iv, iv_unsigned)| {
+        (!expr_reads_ident(r, iv) && !expr_has_side_effect(r) && !expr_has_call(r)).then_some(
+            IvCondCandidate {
+                iv,
+                cmp,
+                bound: r.as_ref(),
+                iv_on_left: true,
+                iv_unsigned,
+            },
+        )
+    });
+    let right_cand = unwrap_u32_ident(r.as_ref()).and_then(|(iv, iv_unsigned)| {
+        (!expr_reads_ident(l, iv) && !expr_has_side_effect(l) && !expr_has_call(l)).then_some(
+            IvCondCandidate {
+                iv,
+                cmp: cmp.swap(),
+                bound: l.as_ref(),
+                iv_on_left: false,
+                iv_unsigned,
+            },
+        )
+    });
+    [left_cand, right_cand]
 }
 
 fn match_iv_add_const(expr: &Expr, iv: &str) -> Option<i32> {
@@ -753,46 +789,68 @@ impl IvReduceCx<'_> {
         if body_ref.is_empty() {
             return 0;
         }
-        let Some((iv_str, cmp, bound_expr, iv_on_left)) = match_iv_cond(cond_ref) else {
-            return 0;
-        };
-        let iv = iv_str.to_owned();
-        if !self.local_names.contains(&iv) || self.closure_or_shadowed.contains(&iv) {
-            return 0;
-        }
-        // Bound must be loop-invariant.
-        let mut bound_written = false;
-        visit_local_writes_stmts(body_ref, |ident, _, _| {
-            if expr_reads_ident(bound_expr, ident) {
-                bound_written = true;
-            }
-        });
-        if bound_written {
-            return 0;
-        }
         if stmts_have_break_or_continue_targeting(body_ref, loop_label, false, true) {
             return 0;
         }
-        let Some(step_form) =
-            detect_iv_step(body_ref, &iv, self.local_names, self.closure_or_shadowed)
+        let body_prefix = &body_ref[..body_ref.len() - 1];
+        let matched = match_iv_cond_candidates(cond_ref)
+            .into_iter()
+            .flatten()
+            .find_map(|cand| {
+                let iv = cand.iv.to_owned();
+                if !self.local_names.contains(&iv) || self.closure_or_shadowed.contains(&iv) {
+                    return None;
+                }
+                let mut bound_written = false;
+                visit_local_writes_stmts(body_ref, |ident, _, _| {
+                    if expr_reads_ident(cand.bound, ident) {
+                        bound_written = true;
+                    }
+                });
+                if bound_written {
+                    return None;
+                }
+                let step_form =
+                    detect_iv_step(body_ref, &iv, self.local_names, self.closure_or_shadowed)?;
+                let (init_idx, init_val) = find_prior_const_init(stmts, idx, &iv)?;
+                let (strides, imul_count) = collect_iv_imul_strides(body_prefix, &iv);
+                if strides.is_empty() {
+                    return None;
+                }
+                Some((
+                    iv,
+                    cand.cmp,
+                    cand.bound.clone(),
+                    cand.iv_on_left,
+                    cand.iv_unsigned,
+                    step_form,
+                    init_idx,
+                    init_val,
+                    strides,
+                    imul_count,
+                ))
+            });
+        let Some((
+            iv,
+            cmp,
+            bound_clone,
+            iv_on_left,
+            iv_unsigned,
+            step_form,
+            init_idx,
+            init_val,
+            strides,
+            imul_count,
+        )) = matched
         else {
             return 0;
         };
-        let Some((init_idx, init_val)) = find_prior_const_init(stmts, idx, &iv) else {
-            return 0;
-        };
-        let body_prefix = &body_ref[..body_ref.len() - 1];
-        let (strides, imul_count) = collect_iv_imul_strides(body_prefix, &iv);
-        if strides.is_empty() {
-            return 0;
-        }
 
         let step = step_form.step();
-        let bound_clone = bound_expr.clone();
 
         // Mode A: Direct in-place IV scaling (zero extra local!) when `iv` has a single
         // wrap-free positive stride `K` and is read strictly by loop control + `Math.imul(iv, K)`.
-        if strides.len() == 1 {
+        if strides.len() == 1 && !iv_unsigned {
             let k = *strides.iter().next().expect("single stride");
             if let Some(const_bound) = is_smi_wrap_free(init_val, cmp, &bound_clone, step, k) {
                 let loop_iv_reads =
@@ -1288,6 +1346,83 @@ for (const n of [0, 1, 5, 100, 60000]) {{
         assert!(
             jsast::stmt_to_string(&post_update).contains("Math.imul"),
             "post-update Math.imul must NOT be strength-reduced"
+        );
+    }
+
+    #[test]
+    fn strength_reduces_imul_with_unsigned_ushr0_loop_condition() {
+        // `while (n > i >>> 0)` with two `Math.imul(i, 3)` uses must strength-reduce to an
+        // additive IV (Mode B, keeping `i` because `i >>> 0` uses unsigned wrap semantics).
+        let mut func = Stmt::FunctionDecl {
+            name: "ushr_imul".to_owned(),
+            params: vec!["n".to_owned(), "buf".to_owned()],
+            body: vec![
+                jsast::lets(vec![("i".to_owned(), None), ("acc".to_owned(), None)]),
+                jsast::assign_stmt(AssignTarget::ident("i"), jsast::num(0.0)),
+                jsast::assign_stmt(AssignTarget::ident("acc"), jsast::num(0.0)),
+                Stmt::While(
+                    jsast::binary(
+                        BinOp::Gt,
+                        jsast::id("n"),
+                        jsast::binary(BinOp::UShr, jsast::id("i"), jsast::num(0.0)),
+                    ),
+                    vec![
+                        jsast::assign_stmt(
+                            AssignTarget::ident("acc"),
+                            jsast::i32_wrap(jsast::binary(
+                                BinOp::Add,
+                                jsast::id("acc"),
+                                jsast::index(
+                                    jsast::id("buf"),
+                                    jsast::method_call(
+                                        jsast::id("Math"),
+                                        "imul",
+                                        vec![jsast::id("i"), jsast::num(3.0)],
+                                    ),
+                                ),
+                            )),
+                        ),
+                        jsast::assign_stmt(
+                            AssignTarget::ident("acc"),
+                            jsast::i32_wrap(jsast::binary(
+                                BinOp::Add,
+                                jsast::id("acc"),
+                                jsast::index(
+                                    jsast::id("buf"),
+                                    jsast::binary(
+                                        BinOp::Add,
+                                        jsast::method_call(
+                                            jsast::id("Math"),
+                                            "imul",
+                                            vec![jsast::id("i"), jsast::num(3.0)],
+                                        ),
+                                        jsast::num(1.0),
+                                    ),
+                                ),
+                            )),
+                        ),
+                        jsast::assign_stmt(
+                            AssignTarget::ident("i"),
+                            jsast::i32_wrap(jsast::binary(
+                                BinOp::Add,
+                                jsast::id("i"),
+                                jsast::num(1.0),
+                            )),
+                        ),
+                    ],
+                ),
+                Stmt::Return(Some(jsast::id("acc"))),
+            ],
+        };
+        run_loop_opt(&mut func);
+        let js = jsast::stmt_to_string(&func);
+        assert!(
+            !js.contains("Math.imul"),
+            "expected `while (n > i >>> 0)` loop to strength-reduce `Math.imul(i, 3)`:\n{js}"
+        );
+        assert!(
+            js.contains("i >>> 0"),
+            "unsigned `i >>> 0` loop guard must remain intact (Mode B, never Mode A):\n{js}"
         );
     }
 }

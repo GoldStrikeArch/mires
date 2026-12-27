@@ -4117,29 +4117,81 @@ impl JsCx<'_> {
         }
     }
 
+    /// Peels transparent single-non-ZST-field wrapper structs (`struct Node(Rc<NodeData>)`) ONLY
+    /// along links proven by `plan::native_types` to have a pure fieldwise `Clone::clone` with
+    /// zero side effects (`MapInlineOp::PureTransparentClone`). Fails closed (stops peeling) for
+    /// any wrapper without a verified proof or crossing a transparent union.
+    fn peel_pure_transparent_clone_ty(&self, mut ty: TypeId) -> TypeId {
+        let Some(inline_ops) = self.plans.repr.map_inline_ops else {
+            return ty;
+        };
+        for _ in 0..8 {
+            let Some(desc) = self.table.get(ty) else {
+                break;
+            };
+            if desc.js.is_indirect || desc.js.crosses_transparent_union {
+                break;
+            }
+            let Some(trans) = desc.js.transparent else {
+                break;
+            };
+            if trans.ty == ty {
+                break;
+            }
+            let proven = inline_ops.values().any(|op| {
+                matches!(
+                    *op,
+                    crate::lower::semantic_ops::map::MapInlineOp::PureTransparentClone {
+                        outer_ty,
+                        inner_ty,
+                    } if outer_ty == ty && inner_ty == trans.ty
+                )
+            });
+            if !proven {
+                break;
+            }
+            ty = trans.ty;
+        }
+        ty
+    }
+
     fn classify_fast_vec_clone_elem(&self, info: &NativeVecInfo) -> Option<FastVecCloneElem> {
+        if let Some(kind) = self.classify_fast_vec_clone_ty(info.storage, info.elem_ty) {
+            return Some(kind);
+        }
+        let peeled = self.peel_pure_transparent_clone_ty(info.elem_ty);
+        if peeled != info.elem_ty {
+            return self.classify_fast_vec_clone_ty(info.storage, peeled);
+        }
+        None
+    }
+
+    fn classify_fast_vec_clone_ty(
+        &self,
+        storage: NativeVecStorage,
+        elem_ty: TypeId,
+    ) -> Option<FastVecCloneElem> {
         if crate::analysis::heap::is_trivial_copy_primitive_vec_elem(
             self.table,
             self.interns,
-            info.elem_ty,
+            elem_ty,
         ) {
             return Some(FastVecCloneElem::SliceOnly);
         }
-        if !matches!(
-            info.storage,
-            NativeVecStorage::JsArray { tracked: false, .. }
-        ) || self.table.is_indirect(info.elem_ty)
+        if !matches!(storage, NativeVecStorage::JsArray { tracked: false, .. })
+            || self.table.is_indirect(elem_ty)
         {
             return None;
         }
-        match self.direct_committed_rc_clone_kind(info.elem_ty) {
+        match self.direct_committed_rc_clone_kind(elem_ty) {
             DirectRcCommitStatus::Committed(kind) => return Some(kind),
             DirectRcCommitStatus::Incompatible => return None,
             DirectRcCommitStatus::Uncommitted => {}
         }
-        // Check `core::option::Option<R>` with `NullNiche` representation without peeling user
-        // transparent newtypes (a user wrapper may carry a custom `impl Clone`).
-        if let Some(payload_ty) = self.null_niche_option_payload_ty(info.elem_ty) {
+        // Check `core::option::Option<R>` with `NullNiche` representation; only peel user
+        // transparent newtypes inside `Option` along verified `PureTransparentClone` proofs.
+        if let Some(raw_payload_ty) = self.null_niche_option_payload_ty(elem_ty) {
+            let payload_ty = self.peel_pure_transparent_clone_ty(raw_payload_ty);
             match self.direct_committed_rc_clone_kind(payload_ty) {
                 DirectRcCommitStatus::Committed(FastVecCloneElem::SliceOnly) => {
                     return Some(FastVecCloneElem::SliceOnly);
@@ -4156,10 +4208,11 @@ impl JsCx<'_> {
         // Direct `NativeRc` / `NativeWeak` (and `NullNiche Option<...>`): increment `$rc` / `$wc`
         // inline without falling into `RcInnerDirect`'s `RcInner` slot increment.
         if self.heap().native_rc_enabled() {
-            if let Some(kind) = self.classify_direct_native_rc_clone(info.elem_ty, false) {
+            if let Some(kind) = self.classify_direct_native_rc_clone(elem_ty, false) {
                 return Some(kind);
             }
-            if let Some(payload_ty) = self.null_niche_option_payload_ty(info.elem_ty) {
+            if let Some(raw_payload_ty) = self.null_niche_option_payload_ty(elem_ty) {
+                let payload_ty = self.peel_pure_transparent_clone_ty(raw_payload_ty);
                 if let Some(kind) = self.classify_direct_native_rc_clone(payload_ty, true) {
                     return Some(kind);
                 }
@@ -4167,7 +4220,7 @@ impl JsCx<'_> {
         }
         // Uncommitted direct `Rc<T, Global>` / `Arc<T, Global>` (or `NullNiche Option<...>`):
         // e.g. `Weak<T>` declined `rc_cell`, `native-repr=off`, or incremental ThinLTO.
-        self.direct_global_rc_elem_meta(info.elem_ty)
+        self.direct_global_rc_elem_meta(elem_ty)
             .map(FastVecCloneElem::RcInnerDirect)
     }
 
@@ -16407,6 +16460,571 @@ assert.strictEqual(v7.buf.length, 1);
         assert_eq!(
             String::from_utf8_lossy(&node.stdout).trim(),
             "[55357,56832,3,55357,56832]"
+        );
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "constructs full JIR + SSA fixtures covering rcfree, counted-Rc, unproven, and indirect transparent newtype slice::to_vec with Node execution"
+    )]
+    fn transparent_newtype_rc_slice_to_vec_uses_slice_only_when_proven_pure() {
+        use crate::lower::js::host::{ItemEntry, ItemIndex};
+        use crate::lower::semantic_ops::map::MapInlineOp;
+        use crate::lower::WholeProgramPlans;
+        use crate::plan::rc_cell::{RcCellInlineOp, RcCountedDetail, RcPayloadKind};
+        use mires_jir_ssa::repr::{FuncBuilder, RTerm};
+        use mires_object::index_vec::IndexVec;
+        use mires_object::jir::origin::{CallerLocation, OriginId};
+        use mires_object::jir::semantic::{
+            AbiSignature, BodySemantic, CallSemantic, DefinitionId, ItemId, Signature,
+            StandardOperation as SO,
+        };
+        use mires_object::jir::types::{
+            AdtKind, DropKind, EnumBoundaryKind, EnumMeta, EnumTagLayout, FieldDescriptor,
+            FieldIdx, FieldKey, HeapAllocator, IntWidth, JsFacts, JsShape, LayoutFacts, NominalAbi,
+            PinnedBoundary, PointerForm, SpecializedEnumRepr, StructCandidate, StructMeta,
+            TransparentField, TypeDescriptor, TypeKind, VariantDescriptor, VariantIdx,
+            WireEnumRepr,
+        };
+        use std::collections::BTreeMap;
+        use std::num::NonZeroU64;
+
+        let mut interns = Interns::default();
+        let nz4 = NonZeroU64::new(4).unwrap();
+        let s_v = interns.intern_str("v");
+        let s_buf = interns.intern_str("buf");
+        let s_len = interns.intern_str("len");
+        let s_none = interns.intern_str("None");
+        let s_some = interns.intern_str("Some");
+        let s_f0 = interns.intern_str("_0");
+        let s_hook = interns.intern_str("fallback_to_vec");
+
+        let usize_ty = TypeId(1);
+        let data_ty = TypeId(2);
+        let rc_free = TypeId(3);
+        let rc_counted = TypeId(4);
+        let proven_wrap = TypeId(5);
+        let unproven_wrap = TypeId(6);
+        let indirect_wrap = TypeId(7);
+        let counted_wrap = TypeId(8);
+        let opt_proven_wrap = TypeId(9);
+
+        let vec_proven = TypeId(10);
+        let vec_unproven = TypeId(11);
+        let vec_indirect = TypeId(12);
+        let vec_counted = TypeId(13);
+        let vec_opt_proven = TypeId(14);
+
+        let slice_proven = TypeId(20);
+        let ref_slice_proven = TypeId(21);
+        let slice_unproven = TypeId(22);
+        let ref_slice_unproven = TypeId(23);
+        let slice_indirect = TypeId(24);
+        let ref_slice_indirect = TypeId(25);
+        let slice_counted = TypeId(26);
+        let ref_slice_counted = TypeId(27);
+        let slice_opt_proven = TypeId(28);
+        let ref_slice_opt_proven = TypeId(29);
+
+        interns.intern_type(TypeDescriptor {
+            id: usize_ty,
+            name: None,
+            kind: TypeKind::Integer {
+                signed: false,
+                width: IntWidth::W32,
+            },
+            layout: LayoutFacts::sized(4, nz4),
+            js: JsFacts::plain(usize_ty),
+        });
+        let mut data_js = JsFacts::plain(data_ty);
+        data_js.is_indirect = true;
+        interns.intern_type(TypeDescriptor {
+            id: data_ty,
+            name: None,
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 10,
+                },
+                args: Vec::new(),
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: s_v,
+                    fields: IndexVec::from(vec![FieldDescriptor {
+                        key: FieldKey::Name(s_v),
+                        ty: usize_ty,
+                        offset: 0,
+                    }]),
+                    meta: StructMeta::default(),
+                },
+            },
+            layout: LayoutFacts::sized(4, nz4),
+            js: data_js,
+        });
+        for (rc_id, hash) in [(rc_free, 11u64), (rc_counted, 12u64)] {
+            interns.intern_type(TypeDescriptor {
+                id: rc_id,
+                name: None,
+                kind: TypeKind::Adt {
+                    def: DefinitionId {
+                        crate_id: 2,
+                        local_hash: hash,
+                    },
+                    args: vec![data_ty],
+                    abi: NominalAbi::Rust,
+                    boundary: PinnedBoundary::None,
+                    kind: AdtKind::Struct {
+                        name: s_v,
+                        fields: IndexVec::new(),
+                        meta: StructMeta {
+                            candidate: StructCandidate::Rc(HeapAllocator::Global),
+                            ..StructMeta::default()
+                        },
+                    },
+                },
+                layout: LayoutFacts::sized(4, nz4).with_drop(DropKind::Own),
+                js: JsFacts::plain(rc_id),
+            });
+        }
+        for (wrap_id, hash, inner_ty, is_indirect) in [
+            (proven_wrap, 13u64, rc_free, false),
+            (unproven_wrap, 14u64, rc_free, false),
+            (indirect_wrap, 15u64, rc_free, true),
+            (counted_wrap, 16u64, rc_counted, false),
+        ] {
+            let mut js = JsFacts::plain(wrap_id);
+            js.is_indirect = is_indirect;
+            js.peeled = inner_ty;
+            js.transparent = Some(TransparentField {
+                field: FieldIdx(0),
+                ty: inner_ty,
+            });
+            interns.intern_type(TypeDescriptor {
+                id: wrap_id,
+                name: None,
+                kind: TypeKind::Adt {
+                    def: DefinitionId {
+                        crate_id: 3,
+                        local_hash: hash,
+                    },
+                    args: Vec::new(),
+                    abi: NominalAbi::Rust,
+                    boundary: PinnedBoundary::None,
+                    kind: AdtKind::Struct {
+                        name: s_v,
+                        fields: IndexVec::from(vec![FieldDescriptor {
+                            key: FieldKey::Transparent,
+                            ty: inner_ty,
+                            offset: 0,
+                        }]),
+                        meta: StructMeta::default(),
+                    },
+                },
+                layout: LayoutFacts::sized(4, nz4).with_drop(DropKind::Structural),
+                js,
+            });
+        }
+        let mut opt_js = JsFacts::plain(opt_proven_wrap);
+        opt_js.shape = JsShape::Enum(WireEnumRepr::Tag { fieldless: false });
+        interns.intern_type(TypeDescriptor {
+            id: opt_proven_wrap,
+            name: None,
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 4,
+                    local_hash: 17,
+                },
+                args: vec![proven_wrap],
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Enum {
+                    variants: IndexVec::from(vec![
+                        VariantDescriptor {
+                            name: s_none,
+                            logical_discr: 0,
+                            fields: IndexVec::new(),
+                        },
+                        VariantDescriptor {
+                            name: s_some,
+                            logical_discr: 1,
+                            fields: IndexVec::from(vec![FieldDescriptor {
+                                key: FieldKey::Name(s_f0),
+                                ty: proven_wrap,
+                                offset: 0,
+                            }]),
+                        },
+                    ]),
+                    tag_layout: EnumTagLayout::None,
+                    result_ok_variant: None,
+                    tag_key: None,
+                    meta: EnumMeta {
+                        boundary_kind: EnumBoundaryKind::Option,
+                        ..EnumMeta::default()
+                    },
+                },
+            },
+            layout: LayoutFacts::sized(4, nz4).with_drop(DropKind::Structural),
+            js: opt_js,
+        });
+        interns.types.set_specialized_enum_repr(
+            opt_proven_wrap,
+            SpecializedEnumRepr::NullNiche {
+                none_variant: VariantIdx(0),
+                some_variant: VariantIdx(1),
+            },
+        );
+        for (vec_id, hash, elem_ty, sl_id, ref_sl_id) in [
+            (
+                vec_proven,
+                30u64,
+                proven_wrap,
+                slice_proven,
+                ref_slice_proven,
+            ),
+            (
+                vec_unproven,
+                31u64,
+                unproven_wrap,
+                slice_unproven,
+                ref_slice_unproven,
+            ),
+            (
+                vec_indirect,
+                32u64,
+                indirect_wrap,
+                slice_indirect,
+                ref_slice_indirect,
+            ),
+            (
+                vec_counted,
+                33u64,
+                counted_wrap,
+                slice_counted,
+                ref_slice_counted,
+            ),
+            (
+                vec_opt_proven,
+                34u64,
+                opt_proven_wrap,
+                slice_opt_proven,
+                ref_slice_opt_proven,
+            ),
+        ] {
+            let mut vjs = JsFacts::plain(vec_id);
+            vjs.is_indirect = true;
+            vjs.needs_clone = true;
+            interns.intern_type(TypeDescriptor {
+                id: vec_id,
+                name: None,
+                kind: TypeKind::Adt {
+                    def: DefinitionId {
+                        crate_id: 2,
+                        local_hash: hash,
+                    },
+                    args: vec![elem_ty],
+                    abi: NominalAbi::Rust,
+                    boundary: PinnedBoundary::None,
+                    kind: AdtKind::Struct {
+                        name: s_buf,
+                        fields: IndexVec::from(vec![
+                            FieldDescriptor {
+                                key: FieldKey::Name(s_buf),
+                                ty: usize_ty,
+                                offset: 0,
+                            },
+                            FieldDescriptor {
+                                key: FieldKey::Name(s_len),
+                                ty: usize_ty,
+                                offset: 4,
+                            },
+                        ]),
+                        meta: StructMeta {
+                            candidate: StructCandidate::Vec(HeapAllocator::Global),
+                            ..StructMeta::default()
+                        },
+                    },
+                },
+                layout: LayoutFacts::sized(12, nz4).with_drop(DropKind::Own),
+                js: vjs,
+            });
+            interns.intern_type(TypeDescriptor {
+                id: sl_id,
+                name: None,
+                kind: TypeKind::Slice(elem_ty),
+                layout: LayoutFacts::unsized_layout(0, nz4),
+                js: JsFacts::plain(sl_id),
+            });
+            let mut rjs = JsFacts::plain(ref_sl_id);
+            rjs.shape = JsShape::Pointer(PointerForm::FatSlice);
+            interns.intern_type(TypeDescriptor {
+                id: ref_sl_id,
+                name: None,
+                kind: TypeKind::Reference {
+                    pointee: sl_id,
+                    mutable: false,
+                },
+                layout: LayoutFacts::sized(8, nz4),
+                js: rjs,
+            });
+        }
+
+        let mut rc_ops = BTreeMap::new();
+        let mut item_index = ItemIndex::new();
+        rc_ops.insert(
+            JsName::from("rc_free_new"),
+            RcCellInlineOp {
+                op: SO::RcNew,
+                payload_indirect: true,
+                payload_zst: false,
+                rc_payload: Some(RcPayloadKind::Sized {
+                    indirect: true,
+                    zst: false,
+                }),
+                rc_direct: true,
+                guard_direct: false,
+                lock_ok_repr: None,
+            },
+        );
+        item_index.insert(
+            ItemId {
+                definition: DefinitionId {
+                    crate_id: 2,
+                    local_hash: 901,
+                },
+                instantiation: 0,
+            },
+            ItemEntry {
+                name: "rc_free_new".to_owned(),
+                params: None,
+                result: Some(rc_free),
+                arguments: vec![data_ty],
+                caller_location: false,
+                caller_location_def: None,
+                is_core: true,
+                is_zst_closure_receiver: false,
+                standard: Some(SO::RcNew),
+            },
+        );
+        rc_ops.insert(
+            JsName::from("rc_counted_new"),
+            RcCellInlineOp {
+                op: SO::RcNew,
+                payload_indirect: true,
+                payload_zst: false,
+                rc_payload: Some(RcPayloadKind::Counted {
+                    indirect: true,
+                    zst: false,
+                    intrusive: false,
+                    detail: RcCountedDetail::Basic,
+                }),
+                rc_direct: true,
+                guard_direct: false,
+                lock_ok_repr: None,
+            },
+        );
+        item_index.insert(
+            ItemId {
+                definition: DefinitionId {
+                    crate_id: 2,
+                    local_hash: 902,
+                },
+                instantiation: 0,
+            },
+            ItemEntry {
+                name: "rc_counted_new".to_owned(),
+                params: None,
+                result: Some(rc_counted),
+                arguments: vec![data_ty],
+                caller_location: false,
+                caller_location_def: None,
+                is_core: true,
+                is_zst_closure_receiver: false,
+                standard: Some(SO::RcNew),
+            },
+        );
+
+        let mut map_inline_ops = BTreeMap::new();
+        map_inline_ops.insert(
+            JsName::from("proven_wrap_clone"),
+            MapInlineOp::PureTransparentClone {
+                outer_ty: proven_wrap,
+                inner_ty: rc_free,
+            },
+        );
+        map_inline_ops.insert(
+            JsName::from("counted_wrap_clone"),
+            MapInlineOp::PureTransparentClone {
+                outer_ty: counted_wrap,
+                inner_ty: rc_counted,
+            },
+        );
+        // Even if someone registered an indirect wrapper, `peel_pure_transparent_clone_ty` must
+        // refuse to peel `is_indirect == true`!
+        map_inline_ops.insert(
+            JsName::from("indirect_wrap_clone"),
+            MapInlineOp::PureTransparentClone {
+                outer_ty: indirect_wrap,
+                inner_ty: rc_free,
+            },
+        );
+
+        let heap = HeapPlan::default().with_native_vec(true);
+        let opts = Opts::default();
+        let whole_plans = WholeProgramPlans {
+            heap: &heap,
+            items: &item_index,
+            repr: crate::lower::CommittedReprBundle {
+                rc_cell_ops: Some(&rc_ops),
+                map_inline_ops: Some(&map_inline_ops),
+                ..crate::lower::CommittedReprBundle::default()
+            },
+            ..WholeProgramPlans::default()
+        };
+
+        let lower_tovec = |fn_name: &str, ref_sl: TypeId, vec_ty: TypeId| -> String {
+            let o = OriginId(0);
+            let mut b = FuncBuilder::new(
+                ItemId {
+                    definition: DefinitionId {
+                        crate_id: 7,
+                        local_hash: 50,
+                    },
+                    instantiation: 0,
+                },
+                Signature {
+                    arguments: vec![ref_sl],
+                    result: vec_ty,
+                    abi: AbiSignature {
+                        parameters: 1,
+                        ..AbiSignature::default()
+                    },
+                },
+            );
+            let s = b.param(ref_sl, o);
+            let r = b.op(
+                FuncBuilder::ENTRY,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: ItemId {
+                            definition: DefinitionId {
+                                crate_id: 7,
+                                local_hash: 51,
+                            },
+                            instantiation: 0,
+                        },
+                        link_name: s_hook,
+                    },
+                    args: vec![s],
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Standard(SO::SliceToVec),
+                },
+                vec_ty,
+                o,
+            );
+            b.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(r)));
+            let verified = b
+                .finish()
+                .into_verified::<mires_jir_ssa::repr::PreAbi>(&interns.types)
+                .expect("verify")
+                .into_abi_rewritten_unchanged();
+            let js_name = JsName::new(fn_name.to_owned());
+            let summary = ItemSummary::synthetic_available(js_name.clone(), None);
+            let dummy =
+                mires_object::jir::semantic::Body::Function(mires_object::jir::semantic::FnBody {
+                    item: verified.item,
+                    signature: verified.sig.clone(),
+                    locals: IndexVec::new(),
+                    blocks: IndexVec::new(),
+                    semantic: BodySemantic::Ordinary,
+                });
+            let input = crate::lower::LowerInput {
+                name: &js_name,
+                body: crate::item::BodyRef::Decoded(&dummy),
+                origins: None,
+                interns: &interns,
+                table: &interns.types,
+                summary: &summary,
+                opts: &opts,
+                str_repr: crate::lower::StrWireRepr::Bytes,
+                call_retargets: crate::lower::EMPTY_CALL_RETARGETS,
+                origin_object: None,
+                plans: &whole_plans,
+                ascii: None,
+            };
+            jsast::stmt_to_string(
+                &crate::lower::lower_func_probe(&input, &verified)
+                    .expect("lower")
+                    .decl,
+            )
+        };
+
+        let js_proven = lower_tovec("tovec_proven", ref_slice_proven, vec_proven);
+        let js_opt_proven = lower_tovec("tovec_opt_proven", ref_slice_opt_proven, vec_opt_proven);
+        let js_counted = lower_tovec("tovec_counted", ref_slice_counted, vec_counted);
+        let js_unproven = lower_tovec("tovec_unproven", ref_slice_unproven, vec_unproven);
+        let js_indirect = lower_tovec("tovec_indirect", ref_slice_indirect, vec_indirect);
+
+        assert!(
+            js_proven.contains(".slice(") && !js_proven.contains("fallback_to_vec"),
+            "proven transparent rcfree newtype SliceToVec must emit .slice():\n{js_proven}"
+        );
+        assert!(
+            js_opt_proven.contains(".slice(") && !js_opt_proven.contains("fallback_to_vec"),
+            "NullNiche Option<proven transparent rcfree newtype> SliceToVec must emit .slice():\n{js_opt_proven}"
+        );
+        assert!(
+            js_counted.contains(".$rc") && !js_counted.contains("fallback_to_vec"),
+            "proven transparent counted Rc newtype SliceToVec must emit fast $rc++ loop:\n{js_counted}"
+        );
+        assert!(
+            js_unproven.contains("fallback_to_vec(") && !js_unproven.contains(".slice("),
+            "unproven transparent newtype MUST fail closed to fallback_to_vec:\n{js_unproven}"
+        );
+        assert!(
+            js_indirect.contains("fallback_to_vec(") && !js_indirect.contains(".slice("),
+            "indirect wrapper MUST fail closed to fallback_to_vec:\n{js_indirect}"
+        );
+
+        let script = format!(
+            "'use strict';\n\
+             const assert = require('node:assert/strict');\n\
+             const emptyAlign4 = Object.freeze([]);\n\
+             const __rt = {{ _nv_ea: () => emptyAlign4 }};\n\
+             {js_proven}\n{js_opt_proven}\n{js_counted}\n\
+             const n1 = {{ v: 1 }}, n2 = {{ v: 2 }}, n3 = {{ v: 3 }};\n\
+             const src = [n1, n2, n3];\n\
+             const out = tovec_proven({{ $b: src, $o: 1, $l: 2 }});\n\
+             assert.strictEqual(out.len, 2);\n\
+             assert.strictEqual(out.buf[0], n2);\n\
+             assert.strictEqual(out.buf[1], n3);\n\
+             out.buf[0] = n1;\n\
+             assert.strictEqual(src[1], n2, 'mutating cloned vec must not alias source slice');\n\
+             const emptyOut = tovec_proven({{ $b: src, $o: 1, $l: 0 }});\n\
+             assert.strictEqual(emptyOut.buf, emptyAlign4);\n\
+             assert.strictEqual(emptyOut.len, 0);\n\
+             const optOut = tovec_opt_proven({{ $b: [null, n1, null], $o: 0, $l: 3 }});\n\
+             assert.strictEqual(optOut.len, 3);\n\
+             assert.strictEqual(optOut.buf[0], null);\n\
+             assert.strictEqual(optOut.buf[1], n1);\n\
+             const c1 = {{ $rc: 1, v: 10 }}, c2 = {{ $rc: 2, v: 20 }};\n\
+             const cOut = tovec_counted({{ $b: [c1, c2], $o: 0, $l: 2 }});\n\
+             assert.strictEqual(cOut.len, 2);\n\
+             assert.strictEqual(c1.$rc, 2);\n\
+             assert.strictEqual(c2.$rc, 3);\n"
+        );
+        let out = std::process::Command::new("node")
+            .arg("-e")
+            .arg(&script)
+            .output()
+            .expect("node must run transparent newtype SliceToVec test");
+        assert!(
+            out.status.success(),
+            "Node execution failed:\nstdout: {}\nstderr: {}\nscript:\n{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr),
+            script
         );
     }
 }

@@ -40,7 +40,7 @@ pub(crate) use classify::{
     deref_collection_kind, drop_glue_collection_kind_of, is_default_random_state,
     is_str_pair_key_map, is_u16_ty, is_u8_ty, key_ty_is_adaptive_str, native_vec_string_field,
     required_value_drop_ty_with_rcfree, ty_is_obj_id_raw_ptr_eligible,
-    value_is_provably_non_undefined, BaselineStringLayout, PackedTupleSpec,
+    value_is_provably_non_undefined_with_indirect, BaselineStringLayout, PackedTupleSpec,
 };
 pub(crate) use collection::{
     emit_adaptive_promote_stmts, emit_pre_dict_stmts, rewrite_collection_with_proofs,
@@ -112,15 +112,33 @@ pub(crate) fn is_adaptive_str_map_meta(
     interns: &crate::jir::interns::Interns,
     meta: mires_jir_ssa::repr::NativeMapMeta,
 ) -> bool {
-    meta.checks_hash_capacity
-        && matches!(
-            meta.storage,
-            mires_jir_ssa::repr::NativeMapStorage::JsMap {
-                is_btree_str: false,
-                ..
-            } | mires_jir_ssa::repr::NativeMapStorage::JsSet
-        )
-        && key_ty_is_adaptive_str(table, interns, meta.key_ty)
+    if !matches!(
+        classify::collection_kind_of(table, meta.map_ty),
+        Some((
+            NativeCollectionKind::StdHashMap | NativeCollectionKind::StdHashSet,
+            _
+        ))
+    ) || !matches!(
+        meta.storage,
+        mires_jir_ssa::repr::NativeMapStorage::JsMap {
+            is_btree_str: false,
+            ..
+        } | mires_jir_ssa::repr::NativeMapStorage::JsSet
+    ) {
+        return false;
+    }
+    if meta.preserve_key()
+        && table.get(table.peeled(meta.key_ty)).is_some_and(|d| {
+            matches!(
+                d.candidate(),
+                crate::jir::types::RepresentationCandidate::Rc
+                    | crate::jir::types::RepresentationCandidate::Arc
+            )
+        })
+    {
+        return false;
+    }
+    key_ty_is_adaptive_str(table, interns, meta.key_ty)
 }
 
 /// Whole-program proofs computed by `plan::native_types::audit` that unlock pure custom
@@ -363,12 +381,27 @@ pub(crate) struct MapEntryMeta {
     pub adaptive_str: bool,
 }
 
+/// Metadata for a committed Tier-1 `HashMap`/`HashSet` iterator `Iterator::next` method eligible
+/// for zero-allocation non-escaping scalarization in Phase C (`lower/js/map_entry.rs`).
+///
+/// Only constructed for direct, non-ZST, non-bool-coerced scalar values (bool keys use
+/// `layout.key_is_bool`, while bool values are stored natively as JS booleans in `Tier1ValKind::JsArray`).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct Tier1IterNextMeta {
+    pub map_ty: TypeId,
+    pub family: HashIterFamily,
+    pub layout: Tier1Layout,
+}
+
 /// Call-site lowering metadata registered in `ReprOutcome::map_inline_ops` for committed
-/// `HashMap::entry` and its `OccupiedEntry` / `VacantEntry` leaf methods.
+/// `HashMap::entry` / `OccupiedEntry` / `VacantEntry` methods, non-escaping Tier-1 iterator
+/// `next()` calls, and verified pure fieldwise transparent-newtype `Clone::clone` wrappers.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum MapInlineOp {
     Entry(MapEntryMeta),
     EntryAux { map_ty: TypeId, op: HashAuxOp },
+    Tier1IterNext(Tier1IterNextMeta),
+    PureTransparentClone { outer_ty: TypeId, inner_ty: TypeId },
 }
 
 /// Value boxing mode for a Tier-2 native JS `Map` (`new Map()`).

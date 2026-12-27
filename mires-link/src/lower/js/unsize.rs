@@ -147,6 +147,58 @@ impl JsCx<'_> {
         )
     }
 
+    /// Whether `ty` is an `Rc<T, Global>` / `Arc<T, Global>` committed strictly to zero-refcount
+    /// `rcfree` (never `rc_counted`) in `plan::rc_cell`.
+    fn is_rcfree_committed_rc(&self, ty: TypeId) -> bool {
+        crate::plan::rc_cell::is_rcfree_committed_ty(
+            self.plans.repr.rc_cell_ops,
+            self.plans.items,
+            self.table,
+            ty,
+        )
+    }
+
+    /// Lowers `CoerceUnsized` between committed zero-refcount `rcfree` handles
+    /// (`Rc<Concrete> -> Rc<dyn Trait>` / `Arc<Concrete> -> Arc<dyn Trait>`).
+    ///
+    /// Because an `rcfree` `Rc<Concrete>` already stores `&Concrete` directly (the bare JS object
+    /// for indirect `Concrete`, or `{ $b: [v], $o: 0 }` for direct/ZST `Concrete`), wrapping it
+    /// with `vtable` produces `{ $p: inner, $m: vtable }` (bit-identical to `&dyn Trait`).
+    pub fn try_coerce_rcfree_unsized(
+        &mut self,
+        value: Expr,
+        from_ty: TypeId,
+        to_ty: TypeId,
+    ) -> Option<Res<Expr>> {
+        if !self.is_rcfree_committed_rc(from_ty) || !self.is_rcfree_committed_rc(to_ty) {
+            return None;
+        }
+        let table = self.table;
+        let from_parts = crate::analysis::heap::native_rc::global_rc_or_arc_parts(table, from_ty)?;
+        let to_parts = crate::analysis::heap::native_rc::global_rc_or_arc_parts(table, to_ty)?;
+        let TypeKind::Dynamic { principal, .. } =
+            value::kind(table, table.peeled(to_parts.pointee_ty))?
+        else {
+            return None;
+        };
+        let vtable = match self.vtable_name(from_parts.pointee_ty, *principal) {
+            Ok(name) => name,
+            Err(e) => return Some(Err(e)),
+        };
+        let inner = if table.is_indirect(from_ty) {
+            jsast::member(value, "ptr")
+        } else {
+            value
+        };
+        let fat = mires_jsast::ptr::fat_dyn(inner, jsast::id(vtable));
+        let out = if table.is_indirect(to_ty) {
+            jsast::object_of(vec![("ptr", fat)])
+        } else {
+            fat
+        };
+        Some(Ok(out))
+    }
+
     /// Whether `from_ty` and `to_ty` form a matching `NativeRc` (`Rc<A> -> Rc<B>` / `Arc<A> ->
     /// Arc<B>`) or `NativeWeak` (`Weak<A> -> Weak<B>`) pair not claimed by `plan::rc_cell`.
     fn is_native_rc_or_weak_coercion_pair(&self, from_ty: TypeId, to_ty: TypeId) -> bool {
@@ -257,7 +309,9 @@ impl JsCx<'_> {
                 "`dyn` upcast wrapper nesting deeper than 16 levels",
             ));
         }
-        if self.is_native_rc_or_weak_coercion_pair(from_ty, to_ty) {
+        if self.is_native_rc_or_weak_coercion_pair(from_ty, to_ty)
+            || (self.is_rcfree_committed_rc(from_ty) && self.is_rcfree_committed_rc(to_ty))
+        {
             let table = self.table;
             let src_fat = if table.is_indirect(from_ty) {
                 jsast::member(value, "ptr")

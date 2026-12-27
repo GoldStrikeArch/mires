@@ -499,17 +499,29 @@ fn direct_sort_cmp_args_addr_free(
         && params.lookup(pre_abi_name, b_slot) == StdOpArgAddrMode::NoAddrNoRet
 }
 
+/// Maximum slice length for inline JS insertion sort on integer TypedArrays before falling back
+/// to `TypedArray.prototype.subarray(...).sort()`.
+///
+/// Avoids allocating a `subarray` view object and crossing into V8's C++/Torque `TypedArray.sort`
+/// for small integer slices (e.g. 2..=32 elements), while staying strictly spec-identical to Rust
+/// `Ord::cmp` for all 8/16/32-bit signed and unsigned integer TypedArrays (no NaN / -0).
+const SMALL_INT_TYPED_ARRAY_INSERTION_SORT_MAX: f64 = 32.0;
+
 fn build_int_typed_array_sort_body(
     ctor: &str,
     cmp_name: String,
     capture_params: &[String],
     elem_arg_mode: SliceSortElemArgMode,
 ) -> Vec<Stmt> {
-    // Unboxed integer TypedArray fast path: `TypedArray.prototype.sort()` uses numerical
-    // ascending order in C++/Torque, which is 100% spec-identical to Rust `Ord::cmp` for all
-    // 8/16/32-bit signed and unsigned integer TypedArrays (no NaN / -0). Plain JS arrays or
-    // mismatched buffer views fall back cleanly to `__rt.slice_sort_val` (canonical ABI) or the
-    // monomorphized direct-value sort (flattened `ScalarRef::Shared` comparator ABI).
+    // Unboxed integer TypedArray fast path:
+    // - For small slices (`len <= 32`), sort in place directly on `_b[_so.._so + _l]` via inline
+    //   insertion sort (zero `.subarray(...)` allocation and zero C++ runtime call overhead).
+    // - For larger slices (`len > 32`), delegate to `TypedArray.prototype.subarray(...).sort()`,
+    //   which uses numerical ascending order in C++/Torque.
+    // Both paths are 100% spec-identical to Rust `Ord::cmp` for all 8/16/32-bit signed and
+    // unsigned integer TypedArrays (all values are finite JS numbers: no NaN / -0). Plain JS
+    // arrays or mismatched buffer views fall back cleanly to `__rt.slice_sort_val` (canonical ABI)
+    // or the monomorphized direct-value sort (flattened `ScalarRef::Shared` comparator ABI).
     let v_off = jsast::member(jsast::id("_v"), OFF);
     let fast_cond = jsast::binary(
         BinOp::And,
@@ -520,6 +532,85 @@ fn build_int_typed_array_sort_body(
             jsast::id(ctor),
         ),
     );
+    let small_sort_stmts = vec![
+        jsast::let_("_so", v_off.clone()),
+        jsast::let_(
+            "_e",
+            jsast::binary(BinOp::Add, jsast::id("_so"), jsast::id("_l")),
+        ),
+        jsast::let_(
+            "_i",
+            jsast::binary(BinOp::Add, jsast::id("_so"), jsast::num(1.0)),
+        ),
+        jsast::while_(
+            jsast::binary(BinOp::Lt, jsast::id("_i"), jsast::id("_e")),
+            vec![
+                jsast::let_("_k", jsast::index(jsast::id("_b"), jsast::id("_i"))),
+                jsast::let_(
+                    "_j",
+                    jsast::binary(BinOp::Sub, jsast::id("_i"), jsast::num(1.0)),
+                ),
+                jsast::if_(
+                    jsast::binary(
+                        BinOp::Lt,
+                        jsast::id("_k"),
+                        jsast::index(jsast::id("_b"), jsast::id("_j")),
+                    ),
+                    vec![
+                        jsast::assign_stmt(
+                            AssignTarget::index(
+                                jsast::id("_b"),
+                                jsast::binary(BinOp::Add, jsast::id("_j"), jsast::num(1.0)),
+                            ),
+                            jsast::index(jsast::id("_b"), jsast::id("_j")),
+                        ),
+                        jsast::expr_stmt(jsast::compound_assign(
+                            CompoundOp::Sub,
+                            AssignTarget::ident("_j"),
+                            jsast::num(1.0),
+                        )),
+                        jsast::while_(
+                            jsast::binary(
+                                BinOp::And,
+                                jsast::binary(BinOp::Ge, jsast::id("_j"), jsast::id("_so")),
+                                jsast::binary(
+                                    BinOp::Lt,
+                                    jsast::id("_k"),
+                                    jsast::index(jsast::id("_b"), jsast::id("_j")),
+                                ),
+                            ),
+                            vec![
+                                jsast::assign_stmt(
+                                    AssignTarget::index(
+                                        jsast::id("_b"),
+                                        jsast::binary(BinOp::Add, jsast::id("_j"), jsast::num(1.0)),
+                                    ),
+                                    jsast::index(jsast::id("_b"), jsast::id("_j")),
+                                ),
+                                jsast::expr_stmt(jsast::compound_assign(
+                                    CompoundOp::Sub,
+                                    AssignTarget::ident("_j"),
+                                    jsast::num(1.0),
+                                )),
+                            ],
+                        ),
+                        jsast::assign_stmt(
+                            AssignTarget::index(
+                                jsast::id("_b"),
+                                jsast::binary(BinOp::Add, jsast::id("_j"), jsast::num(1.0)),
+                            ),
+                            jsast::id("_k"),
+                        ),
+                    ],
+                ),
+                jsast::expr_stmt(jsast::compound_assign(
+                    CompoundOp::Add,
+                    AssignTarget::ident("_i"),
+                    jsast::num(1.0),
+                )),
+            ],
+        ),
+    ];
     let fast_sort = jsast::method_call(
         jsast::method_call(
             jsast::id("_b"),
@@ -532,6 +623,15 @@ fn build_int_typed_array_sort_body(
         "sort",
         Vec::new(),
     );
+    let fast_branch = vec![jsast::if_else(
+        jsast::binary(
+            BinOp::Le,
+            jsast::id("_l"),
+            jsast::num(SMALL_INT_TYPED_ARRAY_INSERTION_SORT_MAX),
+        ),
+        small_sort_stmts,
+        vec![jsast::expr_stmt(fast_sort)],
+    )];
     let fallback_stmts = match elem_arg_mode {
         SliceSortElemArgMode::Canonical => vec![jsast::expr_stmt(jsast::rt_call(
             "slice_sort_val",
@@ -557,7 +657,7 @@ fn build_int_typed_array_sort_body(
             vec![jsast::ret_void()],
         ),
         jsast::let_("_b", jsast::member(jsast::id("_v"), BUF)),
-        jsast::if_else(fast_cond, vec![jsast::expr_stmt(fast_sort)], fallback_stmts),
+        jsast::if_else(fast_cond, fast_branch, fallback_stmts),
     ]
 }
 
@@ -5573,5 +5673,84 @@ mod tests {
             t_opt_host,
             tbl.get(t_opt_host).unwrap()
         ));
+    }
+
+    #[test]
+    fn small_int_typed_array_uses_inline_insertion_sort_and_matches_node_sort() {
+        let emit_sort = |fn_name: &str, ctor: &'static str| -> String {
+            let stmts = build_int_typed_array_sort_body(
+                ctor,
+                "__fallback_cmp".to_owned(),
+                &["_is_less".to_owned()],
+                SliceSortElemArgMode::Canonical,
+            );
+            let decl =
+                jsast::function(fn_name, vec!["_v".to_owned(), "_is_less".to_owned()], stmts);
+            jsast::stmt_to_string(&decl)
+        };
+
+        let js_u32 = emit_sort("sort_u32", "Uint32Array");
+        let js_i32 = emit_sort("sort_i32", "Int32Array");
+        let js_i8 = emit_sort("sort_i8", "Int8Array");
+        for (label, js, ctor) in [
+            ("u32", &js_u32, "Uint32Array"),
+            ("i32", &js_i32, "Int32Array"),
+            ("i8", &js_i8, "Int8Array"),
+        ] {
+            assert!(
+                js.contains(&format!("constructor === {ctor}"))
+                    && js.contains("<= 32")
+                    && js.contains(".subarray(_v.$o, _v.$o + _l).sort()"),
+                "{label} sort must emit <= 32 inline insertion sort + > 32 .subarray().sort():\n{js}"
+            );
+        }
+
+        let script = format!(
+            "'use strict';\n\
+             const assert = require('node:assert/strict');\n\
+             const __rt = {{ slice_sort_val() {{ throw new Error('unexpected fallback'); }} }};\n\
+             let subarrayCalls = 0;\n\
+             const origSubarray = Object.getPrototypeOf(Uint32Array.prototype).subarray;\n\
+             Object.getPrototypeOf(Uint32Array.prototype).subarray = function(s, e) {{\n\
+               subarrayCalls++;\n\
+               return origSubarray.call(this, s, e);\n\
+             }};\n\
+             {js_u32}\n{js_i32}\n{js_i8}\n\
+             function check(fn, Ctor, vals, off, tail) {{\n\
+               const prefix = Array.from({{ length: off }}, (_, i) => (i + 77) & 0x7f);\n\
+               const suffix = Array.from({{ length: tail }}, (_, i) => (i + 55) & 0x7f);\n\
+               const buf = new Ctor([...prefix, ...vals, ...suffix]);\n\
+               const expected = Array.from(new Ctor(vals)).sort((a, b) => a - b);\n\
+               const before = subarrayCalls;\n\
+               fn({{ $b: buf, $o: off, $l: vals.length }}, null);\n\
+               const calls = subarrayCalls - before;\n\
+               if (vals.length <= 32) assert.strictEqual(calls, 0, 'len=' + vals.length + ' must NOT call subarray');\n\
+               else assert.strictEqual(calls, 1, 'len=' + vals.length + ' must call subarray once');\n\
+               assert.deepStrictEqual(Array.from(buf.slice(0, off)), Array.from(new Ctor(prefix)));\n\
+               assert.deepStrictEqual(Array.from(buf.slice(off, off + vals.length)), expected);\n\
+               assert.deepStrictEqual(Array.from(buf.slice(off + vals.length)), Array.from(new Ctor(suffix)));\n\
+             }}\n\
+             for (const len of [0, 1, 2, 3, 7, 16, 31, 32, 33, 64]) {{\n\
+               const rev = Array.from({{ length: len }}, (_, i) => (len - i) * 3);\n\
+               const dup = Array.from({{ length: len }}, (_, i) => (i * 17) % 5);\n\
+               check(sort_u32, Uint32Array, rev, 3, 2);\n\
+               check(sort_u32, Uint32Array, dup, 0, 0);\n\
+             }}\n\
+             check(sort_u32, Uint32Array, [0xffffffff, 0, 0x80000000, 1, 0x7fffffff, 0xffffffff, 0], 2, 2);\n\
+             check(sort_i32, Int32Array, [2147483647, -2147483648, 0, -1, 1, -100, 100, -2147483648], 3, 1);\n\
+             check(sort_i8, Int8Array, [127, -128, 0, -1, 1, -128, 127, 42, -42], 1, 3);\n"
+        );
+        let out = std::process::Command::new("node")
+            .arg("-e")
+            .arg(&script)
+            .output()
+            .expect("node must run small_int_typed_array insertion sort test");
+        assert!(
+            out.status.success(),
+            "Node execution failed:\nstdout: {}\nstderr: {}\nscript:\n{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr),
+            script
+        );
     }
 }

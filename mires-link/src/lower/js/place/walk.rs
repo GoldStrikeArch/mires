@@ -946,9 +946,12 @@ impl<'a> JsCx<'a> {
 
     /// Returns `true` iff the pointer being dereferenced at `step` is an unboxed `Box<T, Global>`
     /// (carrying bare indirect `T` directly) — either via `state.ty` itself or via a transparent
-    /// `Field(0)` raw-pointer extraction from an unboxed `Box<T, Global>` inside
-    /// `DropGlue(Box<T, Global>)` (including `tail_call`-loopified recursive box drop glues).
+    /// `Field(0)` / `ElaborateBoxDerefs` raw-pointer chain (`Field(box, 0) -> Cast(Transmute) ->
+    /// *const/*mut T` or `Deref(BorrowView([..., Field(0)])) -> Cast(Transmute)`) from an unboxed
+    /// `Box<T, Global>`.
     fn is_unboxed_box_deref(&self, root: &Root, step: usize, state_ty: TypeId) -> bool {
+        use mires_object::jir::semantic::CastKind;
+
         let heap = self.heap();
         if heap.unboxed_box_types().is_empty() {
             return false;
@@ -977,10 +980,24 @@ impl<'a> JsCx<'a> {
                 OpKind::Copy(src)
                 | OpKind::Move(src)
                 | OpKind::Cast {
-                    kind: mires_object::jir::semantic::CastKind::Subtype,
+                    kind: CastKind::Subtype,
                     v: src,
                     ..
                 } => cur = *src,
+                OpKind::Cast {
+                    kind: CastKind::Transmute | CastKind::PtrToPtr,
+                    v: src,
+                    from,
+                    to,
+                } if value::is_raw(self.table, *from)
+                    && value::is_raw(self.table, *to)
+                    && value::pointee_of(self.table, *from).map(|p| self.table.peeled(p))
+                        == state_pt
+                    && value::pointee_of(self.table, *to).map(|p| self.table.peeled(p))
+                        == state_pt =>
+                {
+                    cur = *src;
+                }
                 OpKind::Field {
                     base: src,
                     variant: None,
@@ -993,7 +1010,83 @@ impl<'a> JsCx<'a> {
                 {
                     cur = *src;
                 }
+                OpKind::Deref(ref_v) => {
+                    let mut r = *ref_v;
+                    for _ in 0..4 {
+                        let Some(r_def) = self.def_of(r) else {
+                            return false;
+                        };
+                        match &r_def.kind {
+                            OpKind::Copy(s)
+                            | OpKind::Move(s)
+                            | OpKind::Cast {
+                                kind: CastKind::Subtype,
+                                v: s,
+                                ..
+                            } => r = *s,
+                            OpKind::BorrowView {
+                                root: bv_root,
+                                path: bv_path,
+                                ..
+                            } => {
+                                return self.borrow_view_is_unboxed_box_field0(
+                                    *bv_root, bv_path, state_pt,
+                                );
+                            }
+                            _ => return false,
+                        }
+                    }
+                    return false;
+                }
                 _ => return false,
+            }
+        }
+        false
+    }
+
+    fn borrow_view_is_unboxed_box_field0(
+        &self,
+        root: Root,
+        path: &[Proj],
+        expected_pt: Option<TypeId>,
+    ) -> bool {
+        if !matches!(path.last(), Some(Proj::Field { field: 0, .. })) {
+            return false;
+        }
+        let Some(mut cur_ty) = self.func.root_ty(root) else {
+            return false;
+        };
+        for (idx, proj) in path.iter().enumerate() {
+            let is_last = idx + 1 == path.len();
+            match proj {
+                Proj::Deref => {
+                    let Some(pt) = value::pointee_of(self.table, cur_ty) else {
+                        return false;
+                    };
+                    cur_ty = pt;
+                }
+                Proj::Field { field, ty } => {
+                    if is_last {
+                        return *field == 0
+                            && self.heap().is_unboxed_box_ty(self.table, cur_ty)
+                            && value::pointee_of(self.table, cur_ty).map(|p| self.table.peeled(p))
+                                == expected_pt
+                            && self
+                                .table
+                                .field(cur_ty, None, FieldIdx(0))
+                                .is_some_and(|fd| matches!(fd.key, FieldKey::Transparent));
+                    }
+                    cur_ty = *ty;
+                }
+                Proj::Downcast { .. } | Proj::Subslice { .. } => {}
+                Proj::Index(_) | Proj::ConstantIndex { .. } => {
+                    let Some(TypeKind::Array { element, .. } | TypeKind::Slice(element)) =
+                        self.table.get(self.table.peeled(cur_ty)).map(|d| &d.kind)
+                    else {
+                        return false;
+                    };
+                    cur_ty = *element;
+                }
             }
         }
         false

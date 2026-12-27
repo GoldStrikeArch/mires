@@ -1163,7 +1163,15 @@ pub(super) fn emit_tier1_aux_op(
                 let glue = cx
                     .element_glue
                     .ok_or(SemanticDecline::ElementDropRequired)?;
-                Ok(emit_tier1_drop_loop(
+                let mut stmts = vec![jsast::if_(
+                    jsast::binary(
+                        BinOp::StrictEq,
+                        jsast::member(e.clone(), "n"),
+                        jsast::num(0),
+                    ),
+                    vec![jsast::ret_void()],
+                )];
+                stmts.extend(emit_tier1_drop_loop(
                     Tier1DropLoop {
                         recv: jsast::member(e.clone(), "m"),
                         recv_is_ident: false,
@@ -1175,7 +1183,8 @@ pub(super) fn emit_tier1_aux_op(
                     },
                     helpers,
                     refs,
-                ))
+                ));
+                Ok(stmts)
             } else {
                 Ok(vec![jsast::ret_void()])
             }
@@ -1251,6 +1260,14 @@ pub(super) fn emit_tier1_aux_op(
             let m = jsast::id("$nm");
             let i = jsast::id("$ni");
             let mut stmts = vec![
+                jsast::if_(
+                    jsast::binary(
+                        BinOp::StrictEq,
+                        jsast::member(e.clone(), "n"),
+                        jsast::num(0),
+                    ),
+                    vec![jsast::ret(none_expr(cx, none_idx)?)],
+                ),
                 jsast::const_("$nm", jsast::member(e.clone(), "m")),
                 jsast::const_(
                     "$ni",
@@ -2986,7 +3003,15 @@ pub(super) fn emit_tier1_i64_aux_op(
                 let glue = cx
                     .element_glue
                     .ok_or(SemanticDecline::ElementDropRequired)?;
-                Ok(emit_i64_drop_loop(
+                let mut stmts = vec![jsast::if_(
+                    jsast::binary(
+                        BinOp::StrictEq,
+                        jsast::member(e.clone(), "n"),
+                        jsast::num(0),
+                    ),
+                    vec![jsast::ret_void()],
+                )];
+                stmts.extend(emit_i64_drop_loop(
                     jsast::member(e.clone(), "m"),
                     false,
                     jsast::member(e, "i"),
@@ -2996,7 +3021,8 @@ pub(super) fn emit_tier1_i64_aux_op(
                     false,
                     helpers,
                     refs,
-                ))
+                ));
+                Ok(stmts)
             } else {
                 Ok(vec![jsast::ret_void()])
             }
@@ -3073,6 +3099,14 @@ pub(super) fn emit_tier1_i64_aux_op(
             let c = jsast::id("$nc");
             let i = jsast::id("$ni");
             let mut stmts = vec![
+                jsast::if_(
+                    jsast::binary(
+                        BinOp::StrictEq,
+                        jsast::member(e.clone(), "n"),
+                        jsast::num(0),
+                    ),
+                    vec![jsast::ret(none_expr(cx, none_idx)?)],
+                ),
                 jsast::const_("$nm", jsast::member(e.clone(), "m")),
                 jsast::const_("$nc", jsast::member(m.clone(), "c")),
                 jsast::let_("$ni", jsast::member(e.clone(), "i")),

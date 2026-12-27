@@ -25,7 +25,7 @@ use crate::jir::repr::{
 use crate::jir::semantic::{
     BinaryOp, CallSemantic, CastKind, ConstTree, DropGlue, StandardOperation, TypeId, UnaryOp,
 };
-use crate::jir::types::{PointerForm, TypeKind, TypeTable};
+use crate::jir::types::{AdtKind, EnumRepr, PointerForm, SpecializedEnumRepr, TypeKind, TypeTable};
 use crate::lower::semantic_ops;
 use mires_runtime::rt_helper::EffectMask;
 
@@ -1652,6 +1652,40 @@ fn can_hoist_field(
         return false;
     }
     let base_in_loop = def_block[base].is_some_and(|bb| loop_blocks.contains(&bb));
+    let is_safe_niche_typeof_downcast = variant.is_some_and(|var_idx| {
+        !base_in_loop
+            && is_scalar
+            && !table.is_indirect(res_def.ty)
+            && matches!(
+                table.enum_repr(res_def.ty),
+                Some(EnumRepr::Specialized(SpecializedEnumRepr::TypeofUnion(_)))
+            )
+            && matches!(
+                table.enum_repr(base_ty),
+                Some(EnumRepr::Specialized(
+                    SpecializedEnumRepr::NullNiche { some_variant, .. }
+                )) if some_variant.0 == var_idx
+            )
+            || variant.is_some_and(|var_idx| {
+                !base_in_loop
+                    && is_scalar
+                    && !table.is_indirect(res_def.ty)
+                    && matches!(
+                        table.enum_repr(res_def.ty),
+                        Some(EnumRepr::Specialized(SpecializedEnumRepr::TypeofUnion(_)))
+                    )
+                    && matches!(
+                        table.enum_repr(base_ty),
+                        Some(EnumRepr::Specialized(
+                            SpecializedEnumRepr::SentinelNiche {
+                                some_variant,
+                                some_field,
+                                ..
+                            }
+                        )) if some_variant.0 == var_idx && some_field.0 == field
+                    )
+            })
+    });
     match resolve_field_deref_origin(func, table, defs, base) {
         FieldDerefOrigin::Opaque => {
             if base_in_loop
@@ -1691,10 +1725,11 @@ fn can_hoist_field(
                         false,
                         Some(res_def.ty),
                     )
+                    && !mut_param_field_unwritten_in_loop(ctx, rr, &rp, is_indirect_proj)
                 {
                     return false;
                 }
-                if variant.is_some() && !is_guaranteed_exec {
+                if variant.is_some() && !is_guaranteed_exec && !is_safe_niche_typeof_downcast {
                     return false;
                 }
                 if base_in_loop && !is_guaranteed_exec {
@@ -1748,7 +1783,7 @@ fn can_hoist_field(
                 {
                     return false;
                 }
-                return variant.is_none() || is_guaranteed_exec;
+                return variant.is_none() || is_guaranteed_exec || is_safe_niche_typeof_downcast;
             }
         }
         FieldDerefOrigin::ValueRoot(root_v) => {
@@ -1773,7 +1808,7 @@ fn can_hoist_field(
     {
         return false;
     }
-    variant.is_none() || is_guaranteed_exec
+    variant.is_none() || is_guaranteed_exec || is_safe_niche_typeof_downcast
 }
 
 fn can_hoist_discriminant(
@@ -1907,11 +1942,14 @@ fn can_hoist_deref(
     let res_def = func.values[res];
     let place = resolve_safe_deref_place(func, table, defs, ptr);
     if !is_cse_result_ty(table, res_def) {
-        // Projection-only thin indirect `Deref(ptr)` (e.g. `d = Deref(r)` feeding `Freeze`
+        // Projection-only thin or slot indirect `Deref(ptr)` (e.g. `d = Deref(r)` feeding `Freeze`
         // `Field`/`Discriminant` reads or chained indirect `Freeze` projections like
-        // `schema.states.buf` / `schema.states.len` across opaque calls).
+        // `g.$b[g.$o].states` / `schema.states.buf` / `schema.states.len` across opaque calls).
         if !is_proj_only_indirect_val(table, res_def, val_flags[res])
-            || table.pointer_form(func.values[ptr].ty) != Some(PointerForm::Thin)
+            || !matches!(
+                table.pointer_form(func.values[ptr].ty),
+                Some(PointerForm::Thin | PointerForm::Slot)
+            )
         {
             return false;
         }
@@ -2093,7 +2131,7 @@ fn can_hoist_borrow_view(
         })
         .flatten();
     if !is_safe_ref_place(func, table, rr, &rp)
-        || !place_readable_across_loop(
+        || (!place_readable_across_loop(
             func,
             table,
             interns,
@@ -2105,7 +2143,7 @@ fn can_hoist_borrow_view(
             &rp,
             pform == PointerForm::Thin,
             freeze_target_ty,
-        )
+        ) && !mut_param_field_unwritten_in_loop(ctx, rr, &rp, pform == PointerForm::Thin))
     {
         return false;
     }
@@ -2267,6 +2305,7 @@ fn can_hoist_call(ctx: &LoopHoistCtx<'_>, op: &Op, res: ValueId, is_guaranteed_e
                     freeze_recv_ty,
                 ) || (rp == [ProjKey::Deref]
                     && matches!(rr, PlaceRoot::Value(v) if !loop_fx.mutated_values.contains(&v)))
+                    || mut_param_field_unwritten_in_loop(ctx, rr, &rp, true)
             } else {
                 place_readable_across_loop(
                     func,
@@ -2280,7 +2319,8 @@ fn can_hoist_call(ctx: &LoopHoistCtx<'_>, op: &Op, res: ValueId, is_guaranteed_e
                     &rp,
                     false,
                     freeze_recv_ty,
-                )
+                ) || (StdReadOp::from_standard(*std_op).is_some_and(StdReadOp::is_vec_read)
+                    && mut_param_field_unwritten_in_loop(ctx, rr, &rp, true))
             };
             if !readable {
                 return false;
@@ -2546,6 +2586,312 @@ fn place_readable_across_loop(
     true
 }
 
+/// Proves that a `Freeze` field prefix `(PlaceRoot::Value(root_v), [Deref, Field(f), ..])` of an
+/// exclusive `&mut S` entry parameter `root_v` (non-union struct, never raw-addressed anywhere in
+/// `func`) is never overwritten or resized inside `ctx.loop_blocks`, even when the loop mutates
+/// disjoint sibling fields (e.g. `HashMap::insert(&mut a.extended, ...)`) or writes strictly into
+/// the field's `Vec` element buffer (`a.data.buf[i] = ...`).
+///
+/// Fails closed on any raw pointer derived from `root_v`, any `Host`/`GlobalAllocator` call, any
+/// potentially aliasing call argument (or unresolved `BlockParam`/call result), or any non-disjoint
+/// `StoreThrough`.
+fn mut_param_field_unwritten_in_loop(
+    ctx: &LoopHoistCtx<'_>,
+    rr: PlaceRoot,
+    rp: &[ProjKey],
+    allow_vec_elem_writes: bool,
+) -> bool {
+    let LoopHoistCtx {
+        func,
+        table,
+        interns,
+        effects,
+        defs,
+        val_flags,
+        entry_params,
+        loop_blocks,
+        ..
+    } = *ctx;
+    let PlaceRoot::Value(root_v) = rr else {
+        return false;
+    };
+    if !entry_params.contains(&root_v) || (val_flags[root_v] & (FLAG_EXCLUDED | FLAG_MUTATED)) != 0
+    {
+        return false;
+    }
+    let Some(TypeKind::Reference {
+        mutable: true,
+        pointee,
+    }) = peeled_desc(table, func.values[root_v].ty).map(|d| &d.kind)
+    else {
+        return false;
+    };
+    if table.crosses_transparent_union(*pointee)
+        || !matches!(
+            peeled_desc(table, *pointee).map(|d| &d.kind),
+            Some(TypeKind::Adt {
+                kind: AdtKind::Struct { .. },
+                ..
+            })
+        )
+    {
+        return false;
+    }
+    let [ProjKey::Deref, ProjKey::Field { field: _, ty: f_ty }, ..] = rp else {
+        return false;
+    };
+    if !table.is_freeze(*f_ty) {
+        return false;
+    }
+    let target_prefix = &rp[..2];
+
+    // Fail closed if `root_v` is ever raw-addressed anywhere in `func`.
+    for block in &func.blocks {
+        for op in block.all_ops() {
+            if let OpKind::RawView {
+                root: Root::Value(v),
+                ..
+            } = &op.kind
+            {
+                if may_derive_from_val(func, defs, *v, root_v, 0) {
+                    return false;
+                }
+            }
+        }
+    }
+
+    for &bb in loop_blocks {
+        for op in func.blocks[bb].all_ops() {
+            match &op.kind {
+                OpKind::StoreThrough { ptr, .. } => {
+                    match classify_store_through_write(func, table, defs, *ptr) {
+                        StoreWrite::Place((sw_r, sw_p)) => {
+                            if !places_provably_disjoint(
+                                func,
+                                table,
+                                rr,
+                                target_prefix,
+                                sw_r,
+                                &sw_p,
+                            ) {
+                                return false;
+                            }
+                        }
+                        StoreWrite::VecElem {
+                            elem_place: (er, ep),
+                            vec_place,
+                        } if allow_vec_elem_writes => {
+                            let ok =
+                                places_provably_disjoint(func, table, rr, target_prefix, er, &ep)
+                                    || vec_place.as_ref().is_some_and(|(vr, vp)| {
+                                        *vr == rr
+                                            && vp.len() >= target_prefix.len()
+                                            && vp[..target_prefix.len()] == *target_prefix
+                                    });
+                            if !ok {
+                                return false;
+                            }
+                        }
+                        _ => return false,
+                    }
+                }
+                OpKind::SetField { base, .. } | OpKind::SetDiscriminant { base, .. } => {
+                    if !is_loop_local_fresh_agg(func, defs, loop_blocks, *base) {
+                        return false;
+                    }
+                }
+                OpKind::RawView {
+                    root: Root::Value(v),
+                    ..
+                } => {
+                    if may_derive_from_val(func, defs, *v, root_v, 0) {
+                        return false;
+                    }
+                }
+                OpKind::Drop { root, glue, .. } if *glue != DropGlue::None => {
+                    if licm_may_mutate_memory(op, func, table, interns, effects) {
+                        match root {
+                            Root::Value(v) => {
+                                if may_derive_from_val(func, defs, *v, root_v, 0) {
+                                    return false;
+                                }
+                            }
+                            Root::Cell(_) => {}
+                        }
+                    }
+                }
+                OpKind::Call { semantic, args, .. } => {
+                    if !licm_may_mutate_memory(op, func, table, interns, effects) {
+                        continue;
+                    }
+                    if matches!(
+                        semantic,
+                        CallSemantic::Host(_) | CallSemantic::GlobalAllocator
+                    ) {
+                        return false;
+                    }
+                    for &arg in args {
+                        if !may_derive_from_val(func, defs, arg, root_v, 0) {
+                            continue;
+                        }
+                        let resolved = resolve_borrow_place(func, table, defs, arg)
+                            .or_else(|| resolve_safe_deref_place(func, table, defs, arg));
+                        let disjoint = resolved.is_some_and(|(ar, ap)| {
+                            ar == rr
+                                && places_provably_disjoint(func, table, rr, target_prefix, ar, &ap)
+                        });
+                        if !disjoint {
+                            return false;
+                        }
+                    }
+                }
+                _ => {
+                    if licm_may_mutate_memory(op, func, table, interns, effects) {
+                        return false;
+                    }
+                }
+            }
+        }
+    }
+    true
+}
+
+/// Conservative backward check: returns `false` ONLY when `val` is provably independent of
+/// `root_v` (bounded depth <= 8). Fails closed (`true`) on unknown `Call`s, `BlockParam`s, or
+/// unresolved memory loads.
+fn may_derive_from_val(
+    func: &Func,
+    defs: &DefsTable,
+    val: ValueId,
+    root_v: ValueId,
+    depth: u8,
+) -> bool {
+    if val == root_v {
+        return true;
+    }
+    if depth >= 8 {
+        return true;
+    }
+    match def_kind(func, defs, val) {
+        None => {
+            // Entry parameter != `root_v` is independent by Rust `&mut` noalias; any non-entry
+            // block parameter fails closed.
+            !func.blocks[RBlockId(0)].params.contains(&val)
+        }
+        Some(OpKind::Const(_)) => false,
+        Some(
+            OpKind::Copy(src)
+            | OpKind::Move(src)
+            | OpKind::Unary { v: src, .. }
+            | OpKind::Cast { v: src, .. }
+            | OpKind::Field { base: src, .. }
+            | OpKind::Discriminant(src)
+            | OpKind::Deref(src),
+        ) => may_derive_from_val(func, defs, *src, root_v, depth + 1),
+        Some(OpKind::Binary { l, r, .. }) => {
+            may_derive_from_val(func, defs, *l, root_v, depth + 1)
+                || may_derive_from_val(func, defs, *r, root_v, depth + 1)
+        }
+        Some(OpKind::BorrowView {
+            root: Root::Value(r),
+            ..
+        })
+        | Some(OpKind::RawView {
+            root: Root::Value(r),
+            ..
+        }) => may_derive_from_val(func, defs, *r, root_v, depth + 1),
+        Some(OpKind::Aggregate { fields, .. }) => fields
+            .iter()
+            .any(|&f| may_derive_from_val(func, defs, f, root_v, depth + 1)),
+        Some(OpKind::SliceView { ptr, len }) => {
+            may_derive_from_val(func, defs, *ptr, root_v, depth + 1)
+                || may_derive_from_val(func, defs, *len, root_v, depth + 1)
+        }
+        Some(OpKind::Call {
+            semantic: CallSemantic::Standard(std_op),
+            args,
+            ..
+        }) if StdReadOp::from_standard(*std_op).is_some()
+            || is_readonly_native_container_op(*std_op) =>
+        {
+            args.iter()
+                .any(|&a| may_derive_from_val(func, defs, a, root_v, depth + 1))
+        }
+        _ => true,
+    }
+}
+
+/// Checks that a non-entry `BlockParam` of `TypeKind::Reference` never receives an uninitialized
+/// dummy constant (`ConstTree::Unit`, `Address(0)`, etc., such as an inactive `None` payload slot
+/// produced by PEA scalarizing `Option<&T>`) on any incoming CFG edge.
+fn ref_block_param_is_non_null(
+    func: &Func,
+    cfg: &Cfg,
+    defs: &DefsTable,
+    entry_params: &BTreeSet<ValueId>,
+    dom_anchor: RBlockId,
+    param: ValueId,
+    depth: u8,
+) -> bool {
+    if depth >= 4 {
+        return false;
+    }
+    let Some((param_bb, pos)) = func.blocks.iter_enumerated().skip(1).find_map(|(bb, blk)| {
+        blk.params
+            .iter()
+            .position(|&p| p == param)
+            .map(|pos| (bb, pos))
+    }) else {
+        return false;
+    };
+    let mut saw_edge = false;
+    for pred in cfg.reachable_preds(param_bb) {
+        for (target, args) in func.blocks[pred].term.edges() {
+            if target != param_bb {
+                continue;
+            }
+            let Some(&arg) = args.get(pos) else {
+                return false;
+            };
+            saw_edge = true;
+            if arg == param {
+                continue;
+            }
+            let peeled = peel_copy_or_move(func, defs, arg);
+            if entry_params.contains(&peeled) {
+                continue;
+            }
+            let ok = match def_kind(func, defs, peeled) {
+                None => ref_block_param_is_non_null(
+                    func,
+                    cfg,
+                    defs,
+                    entry_params,
+                    dom_anchor,
+                    peeled,
+                    depth + 1,
+                ),
+                Some(OpKind::BorrowView { root, .. }) => match *root {
+                    Root::Cell(c) => cell_initialized_before(func, cfg, c, dom_anchor),
+                    Root::Value(_) => true,
+                },
+                Some(
+                    OpKind::Deref(_)
+                    | OpKind::Field { .. }
+                    | OpKind::CellLoad(_)
+                    | OpKind::Call { .. },
+                ) => true,
+                // Fail closed on `OpKind::Const(_)` (e.g. `ConstTree::Unit` for inactive `Option<&T>`).
+                Some(_) => false,
+            };
+            if !ok {
+                return false;
+            }
+        }
+    }
+    saw_edge
+}
+
 /// Whether dereferencing `(rr, rp)` speculatively before a loop is guaranteed non-null and
 /// initialized (rooted at an entry parameter or a dominating safe Rust reference value not
 /// forged from raw pointers, with only non-union `Deref` and `Field` projections).
@@ -2580,7 +2926,9 @@ fn is_guaranteed_deref_place(
     } else {
         let peeled = peel_copy_or_move(func, defs, root_val);
         match def_kind(func, defs, peeled) {
-            None => true, // Dominating block parameter of safe `TypeKind::Reference`
+            None => {
+                ref_block_param_is_non_null(func, cfg, defs, entry_params, dom_anchor, peeled, 0)
+            }
             Some(OpKind::BorrowView { root, .. }) => match *root {
                 Root::Cell(c) => cell_initialized_before(func, cfg, c, dom_anchor),
                 Root::Value(_) => true,
@@ -7213,6 +7561,610 @@ mod tests {
                     .iter()
                     .any(|op| op.result == Some(len)),
                 "Field(states, len) from &mut Schema must remain inside loop"
+            );
+        }
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "bundled Slot Freeze chain, exclusive &mut param Vec, NullNiche TypeofUnion, and dummy-ref guard tests"
+    )]
+    fn licm_hoists_slot_freeze_chain_exclusive_mut_param_vec_and_niche_typeof_and_fails_closed() {
+        use crate::jir::origin::CallerLocation;
+        use crate::jir::semantic::StandardOperation;
+        use crate::jir::types::{
+            EnumMeta, EnumTagLayout, FieldIdx, HeapAllocator, SpecializedEnumRepr, StructCandidate,
+            TypeofTag, TypeofUnionRepr, TypeofVariant, VariantDescriptor, VariantIdx, WireEnumRepr,
+        };
+
+        let (mut interns, t) = make_freeze_shared_licm_interns();
+        let align4 = std::num::NonZeroU64::new(4).expect("non-zero");
+        let align8 = std::num::NonZeroU64::new(8).expect("non-zero");
+
+        const STATES_VEC: TypeId = TypeId(460);
+        const SCHEMA: TypeId = TypeId(461);
+        const SLOT_REF_SCHEMA: TypeId = TypeId(462);
+        const VEC_U32: TypeId = TypeId(463);
+        const MUT_REF_VEC: TypeId = TypeId(464);
+        const SLICE_U32: TypeId = TypeId(465);
+        const MUT_SLICE_U32: TypeId = TypeId(466);
+        const LINE: TypeId = TypeId(467);
+        const MUT_REF_LINE: TypeId = TypeId(468);
+        const MUT_REF_U32_F: TypeId = TypeId(469);
+        const RAW_LINE: TypeId = TypeId(470);
+        const KEY_ENUM: TypeId = TypeId(471);
+        const OPT_KEY_ENUM: TypeId = TypeId(472);
+        const TAG_ENUM: TypeId = TypeId(473);
+        const OPT_TAG_ENUM: TypeId = TypeId(474);
+        const REF_U32_THIN: TypeId = TypeId(475);
+
+        let f_len = interns.intern_str("len");
+        let f_states = interns.intern_str("states");
+        let f_data = interns.intern_str("data");
+        let f_ext = interns.intern_str("extended");
+        let states_name = interns.intern_str("States");
+        let schema_name = interns.intern_str("Schema");
+        let vec_name = interns.intern_str("Vec");
+        let line_name = interns.intern_str("BufferLine");
+
+        let mut sv_js = base_js(STATES_VEC);
+        sv_js.is_indirect = true;
+        sv_js.is_freeze = true;
+        interns.intern_type(TypeDescriptor {
+            id: STATES_VEC,
+            name: None,
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 2,
+                    local_hash: 460,
+                },
+                args: Vec::new(),
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: states_name,
+                    fields: IndexVec::from(vec![FieldDescriptor {
+                        key: FieldKey::Name(f_len),
+                        ty: t.u32_ty,
+                        offset: 0,
+                    }]),
+                    meta: StructMeta::default(),
+                },
+            },
+            layout: LayoutFacts::sized(4, align4),
+            js: sv_js,
+        });
+        let mut sc_js = base_js(SCHEMA);
+        sc_js.is_indirect = true;
+        sc_js.is_freeze = true;
+        interns.intern_type(TypeDescriptor {
+            id: SCHEMA,
+            name: None,
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 2,
+                    local_hash: 461,
+                },
+                args: Vec::new(),
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: schema_name,
+                    fields: IndexVec::from(vec![FieldDescriptor {
+                        key: FieldKey::Name(f_states),
+                        ty: STATES_VEC,
+                        offset: 0,
+                    }]),
+                    meta: StructMeta::default(),
+                },
+            },
+            layout: LayoutFacts::sized(8, align4),
+            js: sc_js,
+        });
+        let mut slot_ref_js = base_js(SLOT_REF_SCHEMA);
+        slot_ref_js.shape = JsShape::Pointer(PointerForm::Slot);
+        slot_ref_js.is_freeze = true;
+        interns.intern_type(TypeDescriptor {
+            id: SLOT_REF_SCHEMA,
+            name: None,
+            kind: TypeKind::Reference {
+                pointee: SCHEMA,
+                mutable: false,
+            },
+            layout: LayoutFacts::sized(8, align8),
+            js: slot_ref_js,
+        });
+
+        // Vec<u32> + BufferLine { data: Vec<u32>, extended: u32 }
+        let mut vec_js = base_js(VEC_U32);
+        vec_js.is_indirect = true;
+        vec_js.is_freeze = true;
+        interns.intern_type(TypeDescriptor {
+            id: VEC_U32,
+            name: None,
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 2,
+                    local_hash: 463,
+                },
+                args: vec![t.u32_ty],
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: vec_name,
+                    fields: IndexVec::new(),
+                    meta: StructMeta {
+                        candidate: StructCandidate::Vec(HeapAllocator::Global),
+                        ..StructMeta::default()
+                    },
+                },
+            },
+            layout: LayoutFacts::sized(16, align8),
+            js: vec_js,
+        });
+        for (id, pointee, mutable, form, is_raw) in [
+            (MUT_REF_VEC, VEC_U32, true, PointerForm::Thin, false),
+            (MUT_REF_LINE, LINE, true, PointerForm::Thin, false),
+            (MUT_REF_U32_F, t.u32_ty, true, PointerForm::Slot, false),
+            (RAW_LINE, LINE, true, PointerForm::Thin, true),
+            (REF_U32_THIN, t.u32_ty, false, PointerForm::Thin, false),
+        ] {
+            let mut js = base_js(id);
+            js.shape = JsShape::Pointer(form);
+            js.is_freeze = true;
+            interns.intern_type(TypeDescriptor {
+                id,
+                name: None,
+                kind: if is_raw {
+                    TypeKind::RawPointer { pointee, mutable }
+                } else {
+                    TypeKind::Reference { pointee, mutable }
+                },
+                layout: LayoutFacts::sized(8, align8),
+                js,
+            });
+        }
+        interns.intern_type(TypeDescriptor {
+            id: SLICE_U32,
+            name: None,
+            kind: TypeKind::Slice(t.u32_ty),
+            layout: LayoutFacts::default(),
+            js: base_js(SLICE_U32),
+        });
+        let mut ms_js = base_js(MUT_SLICE_U32);
+        ms_js.shape = JsShape::Pointer(PointerForm::FatSlice);
+        interns.intern_type(TypeDescriptor {
+            id: MUT_SLICE_U32,
+            name: None,
+            kind: TypeKind::Reference {
+                pointee: SLICE_U32,
+                mutable: true,
+            },
+            layout: LayoutFacts::sized(16, align8),
+            js: ms_js,
+        });
+        let mut line_js = base_js(LINE);
+        line_js.is_indirect = true;
+        line_js.is_freeze = true;
+        interns.intern_type(TypeDescriptor {
+            id: LINE,
+            name: None,
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 2,
+                    local_hash: 467,
+                },
+                args: Vec::new(),
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: line_name,
+                    fields: IndexVec::from(vec![
+                        FieldDescriptor {
+                            key: FieldKey::Name(f_data),
+                            ty: VEC_U32,
+                            offset: 0,
+                        },
+                        FieldDescriptor {
+                            key: FieldKey::Name(f_ext),
+                            ty: t.u32_ty,
+                            offset: 16,
+                        },
+                    ]),
+                    meta: StructMeta::default(),
+                },
+            },
+            layout: LayoutFacts::sized(24, align8),
+            js: line_js,
+        });
+
+        // TypeofUnion Key + NullNiche Option<Key>, vs Tag enum + NullNiche Option<TagEnum>
+        let mk_inner_enum = |id: TypeId, hash: u64, num_name, other_name| {
+            let mut js = base_js(id);
+            js.shape = JsShape::Enum(WireEnumRepr::Tag { fieldless: false });
+            TypeDescriptor {
+                id,
+                name: None,
+                kind: TypeKind::Adt {
+                    def: DefinitionId {
+                        crate_id: 2,
+                        local_hash: hash,
+                    },
+                    args: Vec::new(),
+                    abi: NominalAbi::Rust,
+                    boundary: PinnedBoundary::None,
+                    kind: AdtKind::Enum {
+                        variants: IndexVec::from(vec![
+                            VariantDescriptor {
+                                name: num_name,
+                                fields: IndexVec::from(vec![FieldDescriptor {
+                                    key: FieldKey::Index(0),
+                                    ty: t.u32_ty,
+                                    offset: 0,
+                                }]),
+                                logical_discr: 0,
+                            },
+                            VariantDescriptor {
+                                name: other_name,
+                                fields: IndexVec::from(vec![FieldDescriptor {
+                                    key: FieldKey::Index(0),
+                                    ty: STATES_VEC,
+                                    offset: 0,
+                                }]),
+                                logical_discr: 1,
+                            },
+                        ]),
+                        tag_layout: EnumTagLayout::Direct(IntWidth::W8),
+                        result_ok_variant: None,
+                        tag_key: None,
+                        meta: EnumMeta::default(),
+                    },
+                },
+                layout: LayoutFacts::sized(8, align4),
+                js,
+            }
+        };
+        let num_sym = interns.intern_str("Num");
+        let other_sym = interns.intern_str("Other");
+        let none_sym = interns.intern_str("None");
+        let some_sym = interns.intern_str("Some");
+        interns.intern_type(mk_inner_enum(KEY_ENUM, 471, num_sym, other_sym));
+        interns.types.set_specialized_enum_repr(
+            KEY_ENUM,
+            SpecializedEnumRepr::TypeofUnion(
+                TypeofUnionRepr::try_new(&[
+                    TypeofVariant::payload(TypeofTag::Number, FieldIdx(0)).unwrap(),
+                    TypeofVariant::payload(TypeofTag::Object, FieldIdx(0)).unwrap(),
+                ])
+                .unwrap(),
+            ),
+        );
+        interns.intern_type(mk_inner_enum(TAG_ENUM, 473, num_sym, other_sym));
+
+        for (opt_id, hash, payload_ty) in [
+            (OPT_KEY_ENUM, 472u64, KEY_ENUM),
+            (OPT_TAG_ENUM, 474u64, TAG_ENUM),
+        ] {
+            let mut js = base_js(opt_id);
+            js.shape = JsShape::Enum(WireEnumRepr::Tag { fieldless: false });
+            interns.intern_type(TypeDescriptor {
+                id: opt_id,
+                name: None,
+                kind: TypeKind::Adt {
+                    def: DefinitionId {
+                        crate_id: 2,
+                        local_hash: hash,
+                    },
+                    args: Vec::new(),
+                    abi: NominalAbi::Rust,
+                    boundary: PinnedBoundary::None,
+                    kind: AdtKind::Enum {
+                        variants: IndexVec::from(vec![
+                            VariantDescriptor {
+                                name: none_sym,
+                                fields: IndexVec::new(),
+                                logical_discr: 0,
+                            },
+                            VariantDescriptor {
+                                name: some_sym,
+                                fields: IndexVec::from(vec![FieldDescriptor {
+                                    key: FieldKey::Index(0),
+                                    ty: payload_ty,
+                                    offset: 0,
+                                }]),
+                                logical_discr: 1,
+                            },
+                        ]),
+                        tag_layout: EnumTagLayout::Direct(IntWidth::W8),
+                        result_ok_variant: None,
+                        tag_key: None,
+                        meta: EnumMeta::default(),
+                    },
+                },
+                layout: LayoutFacts::sized(8, align4),
+                js,
+            });
+            interns.types.set_specialized_enum_repr(
+                opt_id,
+                SpecializedEnumRepr::NullNiche {
+                    none_variant: VariantIdx(0),
+                    some_variant: VariantIdx(1),
+                },
+            );
+        }
+
+        let entry = FuncBuilder::ENTRY;
+        let vec_len_callee = RCallee::Direct {
+            item: ItemId {
+                definition: DefinitionId {
+                    crate_id: 2,
+                    local_hash: 490,
+                },
+                instantiation: 0,
+            },
+            link_name: interns.intern_str("vec_len"),
+        };
+        let vec_as_mut_callee = RCallee::Direct {
+            item: ItemId {
+                definition: DefinitionId {
+                    crate_id: 2,
+                    local_hash: 491,
+                },
+                instantiation: 0,
+            },
+            link_name: interns.intern_str("vec_as_mut_slice"),
+        };
+
+        // 1. Positive: `PointerForm::Slot` `Deref` + `Freeze` `Field` chain hoists across opaque call.
+        {
+            let mut lp = FreezeLicmLoop::new(&t, SLOT_REF_SCHEMA);
+            let d = lp.b.op(lp.body, OpKind::Deref(lp.p), SCHEMA, ORIGIN);
+            let states = lp.b.op(
+                lp.body,
+                OpKind::Field {
+                    base: d,
+                    variant: None,
+                    field: 0,
+                },
+                STATES_VEC,
+                ORIGIN,
+            );
+            let len = lp.b.op(
+                lp.body,
+                OpKind::Field {
+                    base: states,
+                    variant: None,
+                    field: 0,
+                },
+                t.u32_ty,
+                ORIGIN,
+            );
+            lp.b.effect(
+                lp.body,
+                OpKind::Call {
+                    callee: t.opaque_callee,
+                    args: vec![lp.p],
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Ordinary,
+                },
+                ORIGIN,
+            );
+            let mut func = lp.finish(&t, len);
+            func.verify(&interns.types).expect("pre verify slot");
+            assert!(
+                run(&mut func, &interns.types, Some(&interns), None),
+                "Slot Deref -> Freeze Field chain must hoist across opaque call"
+            );
+            func.verify(&interns.types).expect("post verify slot");
+            for v in [d, states, len] {
+                assert!(
+                    func.blocks[entry]
+                        .plain_ops
+                        .iter()
+                        .any(|op| op.result == Some(v)),
+                    "expected {v:?} to hoist into entry"
+                );
+            }
+        }
+
+        // 2. Positive + Negative: exclusive `&mut BufferLine` hoists `BorrowView(&mut a.data)` +
+        //    `VecLen` + `VecAsMutSlice` across a disjoint `&mut a.extended` call, but fails closed
+        //    when the call receives `&mut a.data` or `&mut a`.
+        for (mode, should_hoist) in [(0u8, true), (1u8, false), (2u8, false)] {
+            let mut lp = FreezeLicmLoop::new(&t, MUT_REF_LINE);
+            let data_ref = lp.b.op(
+                lp.body,
+                OpKind::BorrowView {
+                    root: Root::Value(lp.p),
+                    path: vec![
+                        Proj::Deref,
+                        Proj::Field {
+                            field: 0,
+                            ty: VEC_U32,
+                        },
+                    ],
+                    mutable: true,
+                },
+                MUT_REF_VEC,
+                ORIGIN,
+            );
+            let vlen = lp.b.op(
+                lp.body,
+                OpKind::Call {
+                    callee: vec_len_callee,
+                    args: vec![data_ref],
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Standard(StandardOperation::VecLen),
+                },
+                t.u32_ty,
+                ORIGIN,
+            );
+            let _slice = lp.b.op(
+                lp.body,
+                OpKind::Call {
+                    callee: vec_as_mut_callee,
+                    args: vec![data_ref],
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Standard(StandardOperation::VecAsMutSlice),
+                },
+                MUT_SLICE_U32,
+                ORIGIN,
+            );
+            let call_arg = match mode {
+                0 => lp.b.op(
+                    lp.body,
+                    OpKind::BorrowView {
+                        root: Root::Value(lp.p),
+                        path: vec![
+                            Proj::Deref,
+                            Proj::Field {
+                                field: 1,
+                                ty: t.u32_ty,
+                            },
+                        ],
+                        mutable: true,
+                    },
+                    MUT_REF_U32_F,
+                    ORIGIN,
+                ),
+                1 => data_ref,
+                _ => lp.p,
+            };
+            lp.b.effect(
+                lp.body,
+                OpKind::Call {
+                    callee: t.opaque_callee,
+                    args: vec![call_arg],
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Ordinary,
+                },
+                ORIGIN,
+            );
+            let mut func = lp.finish(&t, vlen);
+            func.verify(&interns.types).expect("pre verify mut line");
+            let changed = run(&mut func, &interns.types, Some(&interns), None);
+            func.verify(&interns.types).expect("post verify mut line");
+            let vlen_hoisted = func.blocks[entry]
+                .plain_ops
+                .iter()
+                .any(|op| op.result == Some(vlen));
+            assert_eq!(
+                vlen_hoisted, should_hoist,
+                "mode={mode}: changed={changed}, vlen_hoisted={vlen_hoisted}"
+            );
+        }
+
+        // 3. Positive + Negative: NullNiche -> TypeofUnion Field + Discriminant hoists safely,
+        //    whereas NullNiche -> Tag enum MUST fail closed (could throw `.TAG` on `null`).
+        for (opt_ty, inner_ty, should_hoist) in [
+            (OPT_KEY_ENUM, KEY_ENUM, true),
+            (OPT_TAG_ENUM, TAG_ENUM, false),
+        ] {
+            let mut lp = FreezeLicmLoop::new(&t, opt_ty);
+            let inner = lp.b.op(
+                lp.body,
+                OpKind::Field {
+                    base: lp.p,
+                    variant: Some(1),
+                    field: 0,
+                },
+                inner_ty,
+                ORIGIN,
+            );
+            let tag =
+                lp.b.op(lp.body, OpKind::Discriminant(inner), t.u32_ty, ORIGIN);
+            let mut func = lp.finish(&t, tag);
+            func.verify(&interns.types)
+                .expect("pre verify niche typeof");
+            let changed = run(&mut func, &interns.types, Some(&interns), None);
+            func.verify(&interns.types)
+                .expect("post verify niche typeof");
+            let tag_hoisted = func.blocks[entry]
+                .plain_ops
+                .iter()
+                .any(|op| op.result == Some(tag));
+            assert_eq!(
+                tag_hoisted, should_hoist,
+                "should_hoist={should_hoist}: changed={changed}, tag_hoisted={tag_hoisted}"
+            );
+        }
+
+        // 4. Negative (PEA + LICM guard): a `&u32` `BlockParam` receiving `Const(Unit)` on one
+        //    edge MUST NOT speculatively hoist `Deref(param)` out of a guarded loop body!
+        {
+            let mut b = builder(vec![REF_U32_THIN, t.u32_ty], t.u32_ty);
+            let p_ref = b.param(REF_U32_THIN, ORIGIN);
+            let flag = b.param(t.u32_ty, ORIGIN);
+            let c0 = b.op(
+                entry,
+                OpKind::Const(ConstTree::Scalar {
+                    bits: 0,
+                    width: IntWidth::W32,
+                }),
+                t.u32_ty,
+                ORIGIN,
+            );
+            let c1 = b.op(
+                entry,
+                OpKind::Const(ConstTree::Scalar {
+                    bits: 1,
+                    width: IntWidth::W32,
+                }),
+                t.u32_ty,
+                ORIGIN,
+            );
+            let dummy = b.op(entry, OpKind::Const(ConstTree::Unit), REF_U32_THIN, ORIGIN);
+            let pre = b.block();
+            let merged_ref = b.block_param(pre, REF_U32_THIN, ORIGIN);
+            let hdr = b.block();
+            let i = b.block_param(hdr, t.u32_ty, ORIGIN);
+            let body = b.block();
+            let exit = b.block();
+            b.terminate(
+                entry,
+                RTerm::Switch {
+                    scrut: flag,
+                    scrut_ty: t.u32_ty,
+                    cases: vec![SwitchCase::new(0, BlockTarget::new(pre, vec![dummy]))],
+                    default: BlockTarget::new(pre, vec![p_ref]),
+                },
+            );
+            b.terminate(pre, RTerm::Goto(BlockTarget::new(hdr, vec![c0])));
+            b.terminate(
+                hdr,
+                RTerm::Switch {
+                    scrut: flag,
+                    scrut_ty: t.u32_ty,
+                    cases: vec![SwitchCase::bare(0, exit)],
+                    default: BlockTarget::bare(body),
+                },
+            );
+            let loaded = b.op(body, OpKind::Deref(merged_ref), t.u32_ty, ORIGIN);
+            let next_i = b.op(
+                body,
+                OpKind::Binary {
+                    op: BinaryOp::Add,
+                    l: i,
+                    r: c1,
+                    ty: t.u32_ty,
+                },
+                t.u32_ty,
+                ORIGIN,
+            );
+            b.terminate(body, RTerm::Goto(BlockTarget::new(hdr, vec![next_i])));
+            b.terminate(exit, RTerm::Return(Some(i)));
+
+            let mut func = b.finish();
+            func.verify(&interns.types).expect("pre verify dummy ref");
+            let _ = run(&mut func, &interns.types, Some(&interns), None);
+            func.verify(&interns.types).expect("post verify dummy ref");
+            assert!(
+                func.blocks[body]
+                    .plain_ops
+                    .iter()
+                    .any(|op| op.result == Some(loaded)),
+                "Deref of BlockParam with ConstTree::Unit incoming edge must NOT hoist speculatively"
             );
         }
     }

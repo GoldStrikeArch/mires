@@ -321,6 +321,20 @@ pub(super) enum ExprKey {
     },
 }
 
+/// Key identifying a condition or bounds check already established by a dominating
+/// `OpKind::Assert`, used to eliminate dominated redundant assertions.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub(super) enum AssertKey {
+    /// Exact boolean SSA value and expected truth value from a dominating `OpKind::Assert`.
+    Cond { cond: ValueId, expected: bool },
+    /// Canonical `(index, length)` bounds check (`index < length` expected true) established by a
+    /// dominating `RAssertMessage::BoundsCheck` assert.
+    BoundsCheck {
+        index: OperandKey,
+        length: OperandKey,
+    },
+}
+
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub(in crate::opt) enum PlaceRoot {
     Value(ValueId),

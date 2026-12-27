@@ -433,7 +433,19 @@ fn wire_round_trip_and_fail_closed_corruption() {
             ZstKey::Array0,
             ZstKey::Other,
         ])),
-        any_dyn_unref: true,
+        dyn_unsized_by_principal: BTreeMap::from([(def_a, boxed_set.clone())]),
+        dyn_unsized_zsts_by_principal: BTreeMap::from([(
+            def_a,
+            TrackedSet::Exact(BTreeSet::from([ZstKey::Unit, ZstKey::Adt(def_b)])),
+        )]),
+        dyn_unref_principals: BTreeSet::from([def_b]),
+        dyn_upcast_edges: BTreeSet::from([(def_a, def_b)]),
+        any_opaque_dyn_unref: true,
+        has_identity_only_raw_ptrs: true,
+        identity_map_key_ptrs: BoxedSet {
+            boxed_defs: BTreeSet::from([def_c]),
+            ..BoxedSet::default()
+        },
         zst_erased_refs: BTreeMap::from([(ZstKey::Adt(def_b), boxed_set.clone())]),
         zst_ptr_edges: BTreeSet::from([(ZstKey::Unit, ZstKey::Adt(def_a))]),
         observed_zst_ptrs: BTreeSet::from([ZstKey::Array0]),
@@ -6595,5 +6607,392 @@ fn closed_world_dyn_trait_drop_freeness_monolithic_thinlto_parity_and_fail_close
         hash_p0(&removed_clean),
         h_base,
         "removing partition-referenced def_clean from noop_drop_dyn_principals MUST invalidate Partition 0 cache key"
+    );
+}
+
+#[test]
+fn per_principal_dyn_unref_thinlto_parity_and_str_slice_field_tracking() {
+    let mut interns = Interns::new();
+    let u32_ty = TypeId(1);
+    let u8_ty = TypeId(2);
+    let raw_u8_ty = TypeId(3);
+    let str_ty = TypeId(4);
+    let arr_u32_ty = TypeId(5);
+    let slice_u32_ty = TypeId(6);
+    let impl_a_ty = TypeId(10);
+    let impl_b_ty = TypeId(11);
+    let impl_sub_ty = TypeId(12);
+    let ref_a_ty = TypeId(20);
+    let ref_b_ty = TypeId(21);
+    let ref_sub_ty = TypeId(22);
+    let dyn_a_ty = TypeId(30);
+    let dyn_b_ty = TypeId(31);
+    let dyn_sub_ty = TypeId(32);
+    let ref_dyn_a_ty = TypeId(40);
+    let ref_dyn_b_ty = TypeId(41);
+    let ref_dyn_sub_ty = TypeId(42);
+    let raw_dyn_a_ty = TypeId(50);
+
+    let def_a = DefinitionId {
+        crate_id: 4,
+        local_hash: 1,
+    };
+    let def_b = DefinitionId {
+        crate_id: 4,
+        local_hash: 2,
+    };
+    let def_sub = DefinitionId {
+        crate_id: 4,
+        local_hash: 3,
+    };
+    let trait_a = DefinitionId {
+        crate_id: 4,
+        local_hash: 100,
+    };
+    let trait_b = DefinitionId {
+        crate_id: 4,
+        local_hash: 101,
+    };
+    let trait_sub = DefinitionId {
+        crate_id: 4,
+        local_hash: 102,
+    };
+
+    interns.types.insert(mk_desc(
+        u32_ty.0,
+        TypeKind::Integer {
+            signed: false,
+            width: IntWidth::W32,
+        },
+        4,
+        false,
+    ));
+    interns.types.insert(mk_desc(
+        u8_ty.0,
+        TypeKind::Integer {
+            signed: false,
+            width: IntWidth::W8,
+        },
+        1,
+        false,
+    ));
+    let mut raw_u8 = mk_desc(
+        raw_u8_ty.0,
+        TypeKind::RawPointer {
+            mutable: true,
+            pointee: u8_ty,
+        },
+        4,
+        false,
+    );
+    raw_u8.js.shape = JsShape::Pointer(PointerForm::Slot);
+    interns.types.insert(raw_u8);
+    let mut str_d = mk_desc(str_ty.0, TypeKind::Str, 0, true);
+    str_d.layout = LayoutFacts {
+        shape: mires_object::jir::types::LayoutShape::Unsized {
+            prefix_size: 0,
+            align: NonZeroU64::new(1).unwrap(),
+        },
+        drop: mires_object::jir::types::DropKind::None,
+    };
+    interns.types.insert(str_d);
+    interns.types.insert(mk_desc(
+        arr_u32_ty.0,
+        TypeKind::Array {
+            element: u32_ty,
+            length: 4,
+        },
+        16,
+        true,
+    ));
+    let mut sl_d = mk_desc(slice_u32_ty.0, TypeKind::Slice(u32_ty), 0, true);
+    sl_d.layout = LayoutFacts {
+        shape: mires_object::jir::types::LayoutShape::Unsized {
+            prefix_size: 0,
+            align: NonZeroU64::new(4).unwrap(),
+        },
+        drop: mires_object::jir::types::DropKind::None,
+    };
+    interns.types.insert(sl_d);
+
+    for (tid, def, name_str) in [
+        (impl_a_ty, def_a, "ImplA"),
+        (impl_b_ty, def_b, "ImplB"),
+        (impl_sub_ty, def_sub, "ImplSub"),
+    ] {
+        let s = interns.intern_str(name_str);
+        let mut d = mk_desc(
+            tid.0,
+            TypeKind::Adt {
+                def,
+                args: Vec::new(),
+                kind: AdtKind::Struct {
+                    name: s,
+                    fields: IndexVec::from(vec![FieldDescriptor {
+                        key: FieldKey::Name(interns.intern_str("x")),
+                        ty: u32_ty,
+                        offset: 0,
+                    }]),
+                    meta: StructMeta::default(),
+                },
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+            },
+            4,
+            true,
+        );
+        d.name = Some(s);
+        interns.types.insert(d);
+    }
+    for (rty, pt) in [
+        (ref_a_ty, impl_a_ty),
+        (ref_b_ty, impl_b_ty),
+        (ref_sub_ty, impl_sub_ty),
+    ] {
+        let mut d = mk_desc(
+            rty.0,
+            TypeKind::Reference {
+                mutable: false,
+                pointee: pt,
+            },
+            4,
+            false,
+        );
+        d.js.shape = JsShape::Pointer(PointerForm::Thin);
+        interns.types.insert(d);
+    }
+    for (dty, principal) in [
+        (dyn_a_ty, Some(trait_a)),
+        (dyn_b_ty, Some(trait_b)),
+        (dyn_sub_ty, Some(trait_sub)),
+    ] {
+        let mut d = mk_desc(
+            dty.0,
+            TypeKind::Dynamic {
+                principal,
+                auto: Vec::new(),
+            },
+            0,
+            true,
+        );
+        d.layout = LayoutFacts {
+            shape: mires_object::jir::types::LayoutShape::Unsized {
+                prefix_size: 0,
+                align: NonZeroU64::new(1).unwrap(),
+            },
+            drop: mires_object::jir::types::DropKind::None,
+        };
+        interns.types.insert(d);
+    }
+    for (rty, dty) in [
+        (ref_dyn_a_ty, dyn_a_ty),
+        (ref_dyn_b_ty, dyn_b_ty),
+        (ref_dyn_sub_ty, dyn_sub_ty),
+    ] {
+        let mut d = mk_desc(
+            rty.0,
+            TypeKind::Reference {
+                mutable: false,
+                pointee: dty,
+            },
+            8,
+            false,
+        );
+        d.js.shape = JsShape::Pointer(PointerForm::FatDyn);
+        interns.types.insert(d);
+    }
+    let mut raw_da = mk_desc(
+        raw_dyn_a_ty.0,
+        TypeKind::RawPointer {
+            mutable: false,
+            pointee: dyn_a_ty,
+        },
+        8,
+        false,
+    );
+    raw_da.js.shape = JsShape::Pointer(PointerForm::FatDyn);
+    interns.types.insert(raw_da);
+
+    let interns = Arc::new(interns);
+
+    // Partition 0: unsizes ImplA -> dyn A, ImplB -> dyn B, ImplSub -> dyn Sub.
+    let f0 = {
+        let mut fb = mires_jir_ssa::repr::FuncBuilder::new(
+            ItemId {
+                definition: DefinitionId {
+                    crate_id: 4,
+                    local_hash: 201,
+                },
+                instantiation: 0,
+            },
+            Signature {
+                arguments: vec![ref_a_ty, ref_b_ty, ref_sub_ty],
+                result: u32_ty,
+                abi: AbiSignature::default(),
+            },
+        );
+        let e = mires_jir_ssa::repr::FuncBuilder::ENTRY;
+        let pa = fb.param(ref_a_ty, NO_ORIGIN);
+        let pb = fb.param(ref_b_ty, NO_ORIGIN);
+        let ps = fb.param(ref_sub_ty, NO_ORIGIN);
+        let _ = fb.op(
+            e,
+            OpKind::Cast {
+                kind: CastKind::PointerCoercion,
+                v: pa,
+                from: ref_a_ty,
+                to: ref_dyn_a_ty,
+            },
+            ref_dyn_a_ty,
+            NO_ORIGIN,
+        );
+        let _ = fb.op(
+            e,
+            OpKind::Cast {
+                kind: CastKind::PointerCoercion,
+                v: pb,
+                from: ref_b_ty,
+                to: ref_dyn_b_ty,
+            },
+            ref_dyn_b_ty,
+            NO_ORIGIN,
+        );
+        let _ = fb.op(
+            e,
+            OpKind::Cast {
+                kind: CastKind::PointerCoercion,
+                v: ps,
+                from: ref_sub_ty,
+                to: ref_dyn_sub_ty,
+            },
+            ref_dyn_sub_ty,
+            NO_ORIGIN,
+        );
+        fb.terminate(e, RTerm::Return(None));
+        fb.finish()
+    };
+
+    // Partition 1: upcasts dyn Sub -> dyn A and unrefs dyn A -> *mut u8.
+    let f1 = {
+        let mut fb = mires_jir_ssa::repr::FuncBuilder::new(
+            ItemId {
+                definition: DefinitionId {
+                    crate_id: 4,
+                    local_hash: 202,
+                },
+                instantiation: 0,
+            },
+            Signature {
+                arguments: vec![ref_dyn_sub_ty, ref_dyn_a_ty],
+                result: u32_ty,
+                abi: AbiSignature::default(),
+            },
+        );
+        let e = mires_jir_ssa::repr::FuncBuilder::ENTRY;
+        let p_sub = fb.param(ref_dyn_sub_ty, NO_ORIGIN);
+        let p_a = fb.param(ref_dyn_a_ty, NO_ORIGIN);
+        let _ = fb.op(
+            e,
+            OpKind::Cast {
+                kind: CastKind::DynUpcast { slot: Some(3) },
+                v: p_sub,
+                from: ref_dyn_sub_ty,
+                to: ref_dyn_a_ty,
+            },
+            ref_dyn_a_ty,
+            NO_ORIGIN,
+        );
+        let raw_a = fb.op(
+            e,
+            OpKind::Cast {
+                kind: CastKind::PointerCoercion,
+                v: p_a,
+                from: ref_dyn_a_ty,
+                to: raw_dyn_a_ty,
+            },
+            raw_dyn_a_ty,
+            NO_ORIGIN,
+        );
+        let _ = fb.op(
+            e,
+            OpKind::Cast {
+                kind: CastKind::PtrToPtr,
+                v: raw_a,
+                from: raw_dyn_a_ty,
+                to: raw_u8_ty,
+            },
+            raw_u8_ty,
+            NO_ORIGIN,
+        );
+        fb.terminate(e, RTerm::Return(None));
+        fb.finish()
+    };
+
+    let n0 = JsName::from("p0_unsize");
+    let n1 = JsName::from("p1_unref");
+    let mut table = BTreeMap::new();
+    table.insert(
+        n0.clone(),
+        mk_fn_item(FnItemSpec {
+            name: "p0_unsize",
+            crate_name: "app",
+            debug_path: "app::p0_unsize",
+            root: true,
+            provider: AllocatorProvider::Default,
+            interns: interns.clone(),
+            semantic: BodySemantic::Ordinary,
+            refs: &[],
+            crate_id: 4,
+            local_hash: 201,
+        }),
+    );
+    table.insert(
+        n1.clone(),
+        mk_fn_item(FnItemSpec {
+            name: "p1_unref",
+            crate_name: "app",
+            debug_path: "app::p1_unref",
+            root: true,
+            provider: AllocatorProvider::Default,
+            interns: interns.clone(),
+            semantic: BodySemantic::Ordinary,
+            refs: &[],
+            crate_id: 4,
+            local_hash: 202,
+        }),
+    );
+    let mut funcs: BTreeMap<JsName, Result<Func, Decline>> = BTreeMap::new();
+    funcs.insert(n0.clone(), Ok(f0));
+    funcs.insert(n1.clone(), Ok(f1));
+
+    let partitions = vec![vec![n0], vec![n1]];
+    let opts = speed_opts();
+    let solved = assert_full_parity(&table, &funcs, &partitions, &opts, ParityConfig::default());
+    let plan = &solved.analysis.plan;
+
+    assert!(plan.ty_needs_field_box_tracking(&interns.types, impl_a_ty));
+    assert!(plan.ty_needs_field_box_tracking(&interns.types, impl_sub_ty));
+    assert!(
+        !plan.ty_needs_field_box_tracking(&interns.types, impl_b_ty),
+        "unrelated ImplB must stay unboxed across partitions"
+    );
+
+    // Check strengthened `ty_needs_field_box_tracking` for `Str`, `Array`, `Slice`.
+    assert!(
+        !plan.ty_needs_field_box_tracking(&interns.types, str_ty),
+        "non-fat Str should not require field box tracking"
+    );
+    let fat_heap = plan.clone().with_fat_str(true);
+    assert!(
+        fat_heap.ty_needs_field_box_tracking(&interns.types, str_ty),
+        "fat Str MUST require field box tracking"
+    );
+    assert!(
+        !plan.ty_needs_field_box_tracking(&interns.types, arr_u32_ty),
+        "unboxed [u32; 4] must not require field box tracking"
+    );
+    assert!(
+        !plan.ty_needs_field_box_tracking(&interns.types, slice_u32_ty),
+        "unboxed [u32] must not require field box tracking"
     );
 }

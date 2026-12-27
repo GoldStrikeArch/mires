@@ -1364,7 +1364,30 @@ where
             self.seed_signature_closure(body, TypeEscapeFlags::EXPORTED, interns);
             return;
         }
-        if is_js_boundary_item(item) {
+        if super::scan::is_marshaled_js_export_out_item(item, body, item_is_offered) {
+            self.seed_signature_closure(body, TypeEscapeFlags::EXPORTED, interns);
+            if let Some(fn_body) = body.as_fn() {
+                let mut unmarshaled = Vec::new();
+                super::scan::collect_unmarshaled_boundary_roots(
+                    fn_body.signature.arguments[0],
+                    true,
+                    local,
+                    &mut unmarshaled,
+                );
+                for ty in unmarshaled {
+                    self.seed_closure(ty, TypeEscapeFlags::HOST_BOUNDARY, interns);
+                }
+            }
+            return;
+        }
+        if super::scan::is_marshaled_js_export_item(item, body, item_is_offered) {
+            self.seed_signature_closure(body, TypeEscapeFlags::EXPORTED, interns);
+            if let Some(fn_body) = body.as_fn() {
+                for ty in super::scan::collect_unmarshaled_js_export_roots(fn_body, local) {
+                    self.seed_closure(ty, TypeEscapeFlags::HOST_BOUNDARY, interns);
+                }
+            }
+        } else if is_js_boundary_item(item) {
             self.seed_signature_closure(
                 body,
                 TypeEscapeFlags::EXPORTED | TypeEscapeFlags::HOST_BOUNDARY,

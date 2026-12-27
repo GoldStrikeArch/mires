@@ -259,16 +259,23 @@ fn bypass_switch_empty_forwarders(
         let mut case_rewrites: Vec<(usize, BlockTarget)> = Vec::new();
         let mut default_rewrite: Option<BlockTarget> = None;
         if let RTerm::Switch { cases, default, .. } = &func.blocks[bid].term {
-            // Only bypass empty forwarders on multi-arm switches (`cases.len() >= 2`) or 2-arm
-            // atomic switches; general 1-case branch folding belongs to `cfg_simplify`.
+            // Only bypass empty forwarders on multi-arm switches (`cases.len() >= 2`), 2-arm
+            // atomic switches, or dead 1-case diamonds whose both arms resolve to the exact same
+            // target (e.g. after `fold_two_arm_const_params` empties both constant-producing arms);
+            // general 1-case branch forwarding belongs to `cfg_simplify`.
             let eligible = cases.len() >= 2
-                || (cases.len() == 1
-                    && (block_has_atomic_intrinsic(func, cases[0].target.block, interns)
+                || (cases.len() == 1 && {
+                    let c_res = resolve(func, &cases[0].target);
+                    let d_res = resolve(func, default);
+                    let dead_diamond = (c_res.is_some() || d_res.is_some())
+                        && c_res.as_ref().unwrap_or(&cases[0].target)
+                            == d_res.as_ref().unwrap_or(default);
+                    dead_diamond
+                        || block_has_atomic_intrinsic(func, cases[0].target.block, interns)
                         || block_has_atomic_intrinsic(func, default.block, interns)
-                        || resolve(func, &cases[0].target)
-                            .is_some_and(|t| block_has_atomic_intrinsic(func, t.block, interns))
-                        || resolve(func, default)
-                            .is_some_and(|t| block_has_atomic_intrinsic(func, t.block, interns))));
+                        || c_res.is_some_and(|t| block_has_atomic_intrinsic(func, t.block, interns))
+                        || d_res.is_some_and(|t| block_has_atomic_intrinsic(func, t.block, interns))
+                });
             if !eligible {
                 continue;
             }

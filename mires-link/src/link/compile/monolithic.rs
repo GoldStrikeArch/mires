@@ -1946,6 +1946,22 @@ impl<'a> PhaseB1Opt<'a> {
             }
         }
         abi_excluded.extend(self.stage_b1.str_region.abi_excluded_ids());
+        if self.core.indexes.heap().native_string_enabled()
+            && !self.core.indexes.fat_str()
+            && !matches!(
+                self.stage_b1.str_region.host_str_mask(),
+                crate::plan::bstr_abi::HostStrMask::None
+            )
+        {
+            crate::analysis::host_str_region::collect_str_join_abi_excluded_ids(
+                self.stage_b1
+                    .world
+                    .live()
+                    .iter()
+                    .filter_map(|name| self.stage_b1.world.table().get(name)),
+                &mut abi_excluded,
+            );
+        }
         // Preserve unflattened `&[[E; N]]` / `&mut [[E; N]]` parameters on functions proven safe
         // for windowed chunk slices so `abi_flat` does not strip `$w` into `(buf, off, len)` lanes
         // and force callers back onto `__rt.chunk_slice` (`new Proxy`).
@@ -1954,12 +1970,20 @@ impl<'a> PhaseB1Opt<'a> {
                 abi_excluded.insert(func.item);
             }
         }
+        let encode_utf16_abi_opaque = !self.core.indexes.heap().utf16_str_enabled()
+            && !self.core.indexes.fat_str()
+            && (self.core.indexes.heap().native_string_enabled()
+                || !matches!(
+                    self.stage_b1.str_region.host_str_mask(),
+                    crate::plan::bstr_abi::HostStrMask::None
+                ));
         let mut abi_opaque_types;
         let opaque_types = if self.core.indexes.pod_flat().is_empty()
             && self.core.indexes.flat_i64_array.is_empty()
             && self.core.indexes.flat_fields.is_empty()
             && self.core.indexes.heap().split_i64_fields().is_empty()
             && !self.core.indexes.heap().utf16_str_enabled()
+            && !encode_utf16_abi_opaque
         {
             Some(&repr_outcome.committed_native_types)
         } else {
@@ -1977,6 +2001,15 @@ impl<'a> PhaseB1Opt<'a> {
             );
             if self.core.indexes.heap().utf16_str_enabled() {
                 crate::analysis::utf16_str::collect_abi_opaque_types(
+                    self.stage_b1
+                        .world
+                        .live()
+                        .iter()
+                        .filter_map(|name| self.stage_b1.world.table().get(name)),
+                    &mut abi_opaque_types,
+                );
+            } else if encode_utf16_abi_opaque {
+                crate::analysis::utf16_str::collect_encode_utf16_abi_opaque_types(
                     self.stage_b1
                         .world
                         .live()

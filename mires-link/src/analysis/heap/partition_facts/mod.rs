@@ -144,7 +144,7 @@ fn try_map_vec<T, U>(src: Vec<T>, mut f: impl FnMut(T) -> Option<U>) -> Option<V
 }
 
 /// Wire schema version embedded in [`PartitionHeapFacts::to_wire_bytes`].
-pub const PARTITION_HEAP_FACTS_SCHEMA: u32 = 19;
+pub const PARTITION_HEAP_FACTS_SCHEMA: u32 = 20;
 
 // Bitflags packed into `ItemHeapFact::flags`.
 const FLAG_IS_ROOT: u64 = 1 << 0;
@@ -312,7 +312,13 @@ struct CompactBoxScanAcc {
     tail_adts: CompactBoxedSet,
     dyn_unsized: CompactBoxedSet,
     dyn_unsized_zsts: CompactTrackedZsts,
-    any_dyn_unref: bool,
+    dyn_unsized_by_principal: Vec<(DefinitionId, CompactBoxedSet)>,
+    dyn_unsized_zsts_by_principal: Vec<(DefinitionId, CompactTrackedZsts)>,
+    dyn_unref_principals: Vec<DefinitionId>,
+    dyn_upcast_edges: Vec<(DefinitionId, DefinitionId)>,
+    any_opaque_dyn_unref: bool,
+    has_identity_only_raw_ptrs: bool,
+    identity_map_key_ptrs: CompactBoxedSet,
     zst_erased_refs: Vec<(ZstKey, CompactBoxedSet)>,
     zst_ptr_edges: Vec<(ZstKey, ZstKey)>,
     observed_zst_ptrs: Vec<ZstKey>,
@@ -328,18 +334,42 @@ struct CompactBoxScanAcc {
 }
 
 impl CompactBoxScanAcc {
-    fn from_box_acc(acc: &BoxScanAcc) -> Self {
-        let dyn_unsized_zsts = match &acc.dyn_unsized_zsts {
+    fn from_tracked_zsts(zsts: &TrackedSet<ZstKey>) -> CompactTrackedZsts {
+        match zsts {
             TrackedSet::All => CompactTrackedZsts::All,
             TrackedSet::Exact(s) => CompactTrackedZsts::Specific(s.iter().copied().collect()),
-        };
+        }
+    }
+
+    fn to_tracked_zsts(zsts: &CompactTrackedZsts) -> TrackedSet<ZstKey> {
+        match zsts {
+            CompactTrackedZsts::All => TrackedSet::All,
+            CompactTrackedZsts::Specific(v) => TrackedSet::Exact(v.iter().copied().collect()),
+        }
+    }
+
+    fn from_box_acc(acc: &BoxScanAcc) -> Self {
         Self {
             boxed: CompactBoxedSet::from_boxed_set(&acc.boxed),
             copy_one_boxed: CompactBoxedSet::from_boxed_set(&acc.copy_one_boxed),
             tail_adts: CompactBoxedSet::from_boxed_set(&acc.tail_adts),
             dyn_unsized: CompactBoxedSet::from_boxed_set(&acc.dyn_unsized),
-            dyn_unsized_zsts,
-            any_dyn_unref: acc.any_dyn_unref,
+            dyn_unsized_zsts: Self::from_tracked_zsts(&acc.dyn_unsized_zsts),
+            dyn_unsized_by_principal: acc
+                .dyn_unsized_by_principal
+                .iter()
+                .map(|(&p, v)| (p, CompactBoxedSet::from_boxed_set(v)))
+                .collect(),
+            dyn_unsized_zsts_by_principal: acc
+                .dyn_unsized_zsts_by_principal
+                .iter()
+                .map(|(&p, z)| (p, Self::from_tracked_zsts(z)))
+                .collect(),
+            dyn_unref_principals: acc.dyn_unref_principals.iter().copied().collect(),
+            dyn_upcast_edges: acc.dyn_upcast_edges.iter().copied().collect(),
+            any_opaque_dyn_unref: acc.any_opaque_dyn_unref,
+            has_identity_only_raw_ptrs: acc.has_identity_only_raw_ptrs,
+            identity_map_key_ptrs: CompactBoxedSet::from_boxed_set(&acc.identity_map_key_ptrs),
             zst_erased_refs: acc
                 .zst_erased_refs
                 .iter()
@@ -368,17 +398,27 @@ impl CompactBoxScanAcc {
     }
 
     fn to_box_acc(&self) -> BoxScanAcc {
-        let dyn_unsized_zsts = match &self.dyn_unsized_zsts {
-            CompactTrackedZsts::All => TrackedSet::All,
-            CompactTrackedZsts::Specific(v) => TrackedSet::Exact(v.iter().copied().collect()),
-        };
         BoxScanAcc {
             boxed: self.boxed.to_boxed_set(),
             copy_one_boxed: self.copy_one_boxed.to_boxed_set(),
             tail_adts: self.tail_adts.to_boxed_set(),
             dyn_unsized: self.dyn_unsized.to_boxed_set(),
-            dyn_unsized_zsts,
-            any_dyn_unref: self.any_dyn_unref,
+            dyn_unsized_zsts: Self::to_tracked_zsts(&self.dyn_unsized_zsts),
+            dyn_unsized_by_principal: self
+                .dyn_unsized_by_principal
+                .iter()
+                .map(|(p, v)| (*p, v.to_boxed_set()))
+                .collect(),
+            dyn_unsized_zsts_by_principal: self
+                .dyn_unsized_zsts_by_principal
+                .iter()
+                .map(|(p, z)| (*p, Self::to_tracked_zsts(z)))
+                .collect(),
+            dyn_unref_principals: self.dyn_unref_principals.iter().copied().collect(),
+            dyn_upcast_edges: self.dyn_upcast_edges.iter().copied().collect(),
+            any_opaque_dyn_unref: self.any_opaque_dyn_unref,
+            has_identity_only_raw_ptrs: self.has_identity_only_raw_ptrs,
+            identity_map_key_ptrs: self.identity_map_key_ptrs.to_boxed_set(),
             zst_erased_refs: self
                 .zst_erased_refs
                 .iter()

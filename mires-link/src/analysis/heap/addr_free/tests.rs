@@ -5301,3 +5301,413 @@ fn field_sensitive_wrapped_agg_heap_boundary_and_format_argument_display() {
         "DebugStruct::field closure capturing &&dyn Debug must prove param 1 NoAddrNoRet"
     );
 }
+
+#[test]
+fn opkind_host_subtype_wrapped_agg_and_boxref_closure_oracle() {
+    use mires_jir_ssa::repr::FuncBuilder;
+    use mires_object::jir::semantic::HostPayload;
+
+    let mut interns = Interns::new();
+    let u32_ty = TypeId(1);
+    let unit_ty = TypeId(2);
+    let ref_u32_ty = TypeId(3);
+    let ref_u32_short_ty = TypeId(4);
+    let tup_ty = TypeId(5);
+    let tup_short_ty = TypeId(6);
+    let box_ty = TypeId(7);
+    let clos_ok_ty = TypeId(8);
+    let clos_bad_ty = TypeId(9);
+    let clos_drop_ty = TypeId(10);
+    let raw_map_ty = TypeId(11);
+
+    let s_try_get = interns.intern_str("try_get");
+    let s_set = interns.intern_str("set");
+    let s_u8from = interns.intern_str("mires.host.u8arrayfrombytes");
+    let s_rawtojs = interns.intern_str("mires.host.rawtojs");
+    let s_boxref = interns.intern_str("mires.host.boxref");
+
+    let mk_t =
+        |id: TypeId, kind: TypeKind, size: u64, needs_drop: bool, pf: Option<PointerForm>| {
+            let mut layout = if size == 0 {
+                LayoutFacts::zst()
+            } else {
+                LayoutFacts::sized(size, NonZeroU64::new(size).unwrap())
+            };
+            if needs_drop {
+                layout.drop = mires_object::jir::types::DropKind::Own;
+            }
+            TypeDescriptor {
+                id,
+                name: None,
+                kind,
+                layout,
+                js: JsFacts {
+                    shape: pf.map(JsShape::Pointer).unwrap_or(JsShape::Plain),
+                    ..JsFacts::plain(id)
+                },
+            }
+        };
+
+    interns.types.insert(mk_t(
+        u32_ty,
+        TypeKind::Integer {
+            signed: false,
+            width: IntWidth::W32,
+        },
+        4,
+        false,
+        None,
+    ));
+    interns
+        .types
+        .insert(mk_t(unit_ty, TypeKind::Tuple(Vec::new()), 0, false, None));
+    interns.types.insert(mk_t(
+        ref_u32_ty,
+        TypeKind::Reference {
+            mutable: false,
+            pointee: u32_ty,
+        },
+        4,
+        false,
+        Some(PointerForm::Slot),
+    ));
+    interns.types.insert(mk_t(
+        ref_u32_short_ty,
+        TypeKind::Reference {
+            mutable: false,
+            pointee: u32_ty,
+        },
+        4,
+        false,
+        Some(PointerForm::Slot),
+    ));
+    interns.types.insert(mk_t(
+        tup_ty,
+        TypeKind::Tuple(vec![ref_u32_ty, u32_ty]),
+        8,
+        false,
+        None,
+    ));
+    interns.types.insert(mk_t(
+        tup_short_ty,
+        TypeKind::Tuple(vec![ref_u32_short_ty, u32_ty]),
+        8,
+        false,
+        None,
+    ));
+    interns
+        .types
+        .insert(mk_t(box_ty, TypeKind::Opaque, 4, false, None));
+    interns
+        .types
+        .insert(mk_t(raw_map_ty, TypeKind::Opaque, 4, false, None));
+    for (tid, hash, needs_drop) in [
+        (clos_ok_ty, 101u64, false),
+        (clos_bad_ty, 102u64, false),
+        (clos_drop_ty, 103u64, true),
+    ] {
+        interns.types.insert(mk_t(
+            tid,
+            TypeKind::Closure {
+                def: DefinitionId {
+                    crate_id: 7,
+                    local_hash: hash,
+                },
+                upvars: vec![ref_u32_ty],
+                fn_pointer_shim: None,
+            },
+            4,
+            needs_drop,
+            None,
+        ));
+    }
+
+    // 1. Whole-program summary check: `OpKind::Host` (`try_get` + `u8arrayfrombytes` + fail-closed
+    //    `set` value + `rawtojs`) and `CastKind::Subtype` on `WrappedInAgg` tuple `(&'a u32, u32)`.
+    let mk_op_host_fn =
+        |hash: u64, payload: HostPayload, params: Vec<TypeId>, arg_idxs: &[usize]| {
+            let mut fb = FuncBuilder::new(
+                ItemId {
+                    definition: DefinitionId {
+                        crate_id: 7,
+                        local_hash: hash,
+                    },
+                    instantiation: 0,
+                },
+                Signature {
+                    arguments: params.clone(),
+                    result: unit_ty,
+                    abi: AbiSignature::default(),
+                },
+            );
+            let pvals: Vec<ValueId> = params.iter().map(|&t| fb.param(t, O)).collect();
+            let args: Vec<ValueId> = arg_idxs.iter().map(|&i| pvals[i]).collect();
+            let _ = fb.op(
+                FuncBuilder::ENTRY,
+                OpKind::Host { payload, args },
+                unit_ty,
+                O,
+            );
+            fb.terminate(FuncBuilder::ENTRY, RTerm::Return(None));
+            fb.finish()
+        };
+
+    let f_host_try_get = mk_op_host_fn(
+        901,
+        HostPayload::Map { marker: s_try_get },
+        vec![raw_map_ty, ref_u32_ty],
+        &[0, 1],
+    );
+    let f_host_set = mk_op_host_fn(
+        902,
+        HostPayload::Map { marker: s_set },
+        vec![raw_map_ty, ref_u32_ty, ref_u32_ty],
+        &[0, 1, 2],
+    );
+    let f_host_u8 = mk_op_host_fn(
+        903,
+        HostPayload::Marker {
+            section: s_u8from,
+            def: DefinitionId {
+                crate_id: 7,
+                local_hash: 990,
+            },
+            helpers: Vec::new(),
+        },
+        vec![ref_u32_ty],
+        &[0],
+    );
+    let f_host_raw = mk_op_host_fn(
+        904,
+        HostPayload::Marker {
+            section: s_rawtojs,
+            def: DefinitionId {
+                crate_id: 7,
+                local_hash: 991,
+            },
+            helpers: Vec::new(),
+        },
+        vec![ref_u32_ty],
+        &[0],
+    );
+
+    // Function wrapping `param 0: &u32` into `(&u32, u32)`, shortening lifetime via
+    // `CastKind::Subtype`, then projecting field 0 and dereferencing.
+    let f_subtype_tup = {
+        let mut fb = FuncBuilder::new(
+            ItemId {
+                definition: DefinitionId {
+                    crate_id: 7,
+                    local_hash: 905,
+                },
+                instantiation: 0,
+            },
+            Signature {
+                arguments: vec![ref_u32_ty, u32_ty],
+                result: u32_ty,
+                abi: AbiSignature::default(),
+            },
+        );
+        let p_ref = fb.param(ref_u32_ty, O);
+        let p_val = fb.param(u32_ty, O);
+        let tup = fb.op(
+            FuncBuilder::ENTRY,
+            OpKind::Aggregate {
+                ty: tup_ty,
+                variant: 0,
+                active_field: None,
+                fields: vec![p_ref, p_val],
+            },
+            tup_ty,
+            O,
+        );
+        let tup_short = fb.op(
+            FuncBuilder::ENTRY,
+            OpKind::Cast {
+                kind: CastKind::Subtype,
+                v: tup,
+                from: tup_ty,
+                to: tup_short_ty,
+            },
+            tup_short_ty,
+            O,
+        );
+        let f0 = fb.op(
+            FuncBuilder::ENTRY,
+            OpKind::Field {
+                base: tup_short,
+                variant: None,
+                field: 0,
+            },
+            ref_u32_short_ty,
+            O,
+        );
+        let loaded = fb.op(FuncBuilder::ENTRY, OpKind::Deref(f0), u32_ty, O);
+        fb.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(loaded)));
+        fb.finish()
+    };
+
+    let interns_arc = Arc::new(interns);
+    let entries = [
+        (
+            JsName::from("op_host_try_get"),
+            mk_item("op_host_try_get", interns_arc.clone(), 901),
+            f_host_try_get,
+        ),
+        (
+            JsName::from("op_host_set"),
+            mk_item("op_host_set", interns_arc.clone(), 902),
+            f_host_set,
+        ),
+        (
+            JsName::from("op_host_u8"),
+            mk_item("op_host_u8", interns_arc.clone(), 903),
+            f_host_u8,
+        ),
+        (
+            JsName::from("op_host_raw"),
+            mk_item("op_host_raw", interns_arc.clone(), 904),
+            f_host_raw,
+        ),
+        (
+            JsName::from("subtype_tup"),
+            mk_item("subtype_tup", interns_arc.clone(), 905),
+            f_subtype_tup,
+        ),
+    ];
+    let refs: Vec<(&JsName, &LinkItem, &Func, &Interns)> = entries
+        .iter()
+        .map(|(n, it, f)| (n, it, f, interns_arc.as_ref()))
+        .collect();
+    let solved = compute_addr_free_ref_params(&refs);
+
+    assert_eq!(
+        solved.lookup("op_host_try_get", 1),
+        StdOpArgAddrMode::NoAddrNoRet,
+        "OpKind::Host mires.map.try_get key arg 1 must be NoAddrNoRet"
+    );
+    assert_eq!(
+        solved.lookup("op_host_set", 1),
+        StdOpArgAddrMode::NoAddrNoRet,
+        "OpKind::Host mires.map.set key arg 1 must be NoAddrNoRet"
+    );
+    assert_eq!(
+        solved.lookup("op_host_set", 2),
+        StdOpArgAddrMode::MayObserveOrEscape,
+        "OpKind::Host mires.map.set value arg 2 MUST fail closed"
+    );
+    assert_eq!(
+        solved.lookup("op_host_u8", 0),
+        StdOpArgAddrMode::NoAddrNoRet,
+        "OpKind::Host mires.host.u8arrayfrombytes arg 0 must be NoAddrNoRet"
+    );
+    assert_eq!(
+        solved.lookup("op_host_raw", 0),
+        StdOpArgAddrMode::MayObserveOrEscape,
+        "OpKind::Host mires.host.rawtojs MUST fail closed"
+    );
+    assert_eq!(
+        solved.lookup("subtype_tup", 0),
+        StdOpArgAddrMode::NoAddrNoRet,
+        "CastKind::Subtype on WrappedInAgg tuple (&'a u32, u32) must preserve addr-free"
+    );
+
+    // 2. Local oracle check for `HostBox::with_ref` closure (`HostIntrinsic::BoxRef`).
+    struct BoxRefTestOracle {
+        ok_ty: TypeId,
+    }
+    impl LocalAddrFreeOracle for BoxRefTestOracle {
+        fn pre_abi_arg_index(&self, _item: ItemId, arg_idx: usize) -> Option<usize> {
+            Some(arg_idx)
+        }
+        fn lookup_direct(&self, _: ItemId, _: StrId, _: usize) -> StdOpArgAddrMode {
+            StdOpArgAddrMode::MayObserveOrEscape
+        }
+        fn lookup_name(&self, _: &str, _: usize) -> StdOpArgAddrMode {
+            StdOpArgAddrMode::MayObserveOrEscape
+        }
+        fn lookup_unsize(&self, _: TypeId, _: TypeId, _: DefinitionId, _: bool) -> bool {
+            false
+        }
+        fn is_committed_fmt_kernel_arg_call(&self, _: &Op, _: ValueId) -> bool {
+            false
+        }
+        fn lookup_box_borrow_closure(&self, closure_ty: TypeId) -> StdOpArgAddrMode {
+            if closure_ty == self.ok_ty {
+                StdOpArgAddrMode::NoAddrNoRet
+            } else {
+                StdOpArgAddrMode::MayObserveOrEscape
+            }
+        }
+    }
+
+    let run_box_ref = |clos_ty: TypeId| {
+        let mut fb = FuncBuilder::new(
+            ItemId {
+                definition: DefinitionId {
+                    crate_id: 7,
+                    local_hash: 950,
+                },
+                instantiation: 0,
+            },
+            Signature {
+                arguments: vec![box_ty, ref_u32_ty],
+                result: unit_ty,
+                abi: AbiSignature::default(),
+            },
+        );
+        let p_box = fb.param(box_ty, O);
+        let p_ref = fb.param(ref_u32_ty, O);
+        let clos = fb.op(
+            FuncBuilder::ENTRY,
+            OpKind::Aggregate {
+                ty: clos_ty,
+                variant: 0,
+                active_field: None,
+                fields: vec![p_ref],
+            },
+            clos_ty,
+            O,
+        );
+        let _ = fb.op(
+            FuncBuilder::ENTRY,
+            OpKind::Host {
+                payload: HostPayload::Marker {
+                    section: s_boxref,
+                    def: DefinitionId {
+                        crate_id: 7,
+                        local_hash: 992,
+                    },
+                    helpers: Vec::new(),
+                },
+                args: vec![p_box, clos],
+            },
+            unit_ty,
+            O,
+        );
+        fb.terminate(FuncBuilder::ENTRY, RTerm::Return(None));
+        let func = fb.finish();
+        let oracle = BoxRefTestOracle { ok_ty: clos_ok_ty };
+        local_view_is_addr_free(
+            &func,
+            &interns_arc.types,
+            &interns_arc,
+            &BTreeSet::new(),
+            &oracle,
+            p_ref,
+        )
+    };
+
+    assert!(
+        run_box_ref(clos_ok_ty),
+        "non-dropping NoAddrNoRet HostBox::with_ref closure must prove local_view_is_addr_free"
+    );
+    assert!(
+        !run_box_ref(clos_bad_ty),
+        "address-observing HostBox::with_ref closure MUST fail closed"
+    );
+    assert!(
+        !run_box_ref(clos_drop_ty),
+        "needs_drop() HostBox::with_ref closure MUST fail closed"
+    );
+}

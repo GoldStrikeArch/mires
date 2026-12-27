@@ -514,6 +514,29 @@ fn style_spread_and_inline_if_for_expand_cleanly() {
         "duplicate key before spread must stop batching and apply override via prop_set:\n{dup_before_spread}"
     );
 
+    let single_spread = expand_ok(r#"<div {...rest} />"#);
+    assert!(
+        single_spread.contains("single_spread_probe (& __mires_spread_in)")
+            && single_spread.contains(". into_single_spread (__mires_spread_in)")
+            && !single_spread.contains("props_assign (")
+            && !single_spread.contains("obj0 ()"),
+        "sole spread HTML element must avoid obj0() + props_assign:\n{single_spread}"
+    );
+
+    let single_spread_with_child = expand_ok(r#"<div {...rest}>"hi"</div>"#);
+    assert!(
+        single_spread_with_child.contains("props_assign (& __mires_props , rest)")
+            && !single_spread_with_child.contains("single_spread_probe"),
+        "spread element with children must still clone via props_assign:\n{single_spread_with_child}"
+    );
+
+    let spread_with_extra_attr = expand_ok(r#"<div {...rest} id="x" />"#);
+    assert!(
+        spread_with_extra_attr.contains("props_assign (& __mires_props , rest)")
+            && !spread_with_extra_attr.contains("single_spread_probe"),
+        "spread element with extra attributes must still clone via props_assign:\n{spread_with_extra_attr}"
+    );
+
     let spread_comp = expand_ok(r#"<MuiButton variant="contained" {...extra}>"Go"</MuiButton>"#);
     assert!(
         spread_comp.contains(". __mires_spread (extra)"),

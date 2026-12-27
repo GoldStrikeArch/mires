@@ -106,6 +106,10 @@ fn build_meta(
 /// For primitive `&K`, `&&str`, `&&[u16]`, `&&[u8]`, and `&(A, B)` packed tuples, dereferences
 /// and tuple-field projections are emitted as ordinary SSA `Deref`/`Field` ops so `promote_cell_borrows`
 /// and `partial_escape` eliminate temporary cells and tuple allocations automatically after inlining.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "SSA lookup key lowering carries builder, block, type tables, key descriptors, config, and committed_rcfree set"
+)]
 fn emit_ssa_lookup_key(
     b: &mut FuncBuilder,
     bb: RBlockId,
@@ -114,6 +118,8 @@ fn emit_ssa_lookup_key(
     k_kind: KeyKind,
     arg_val: ValueId,
     arg_ty: TypeId,
+    cfg: MapLowerConfig,
+    committed_rcfree: &BTreeSet<TypeId>,
 ) -> Option<NativeMapKey> {
     let peeled_arg = table.peeled(arg_ty);
     let TypeKind::Reference {
@@ -128,10 +134,29 @@ fn emit_ssa_lookup_key(
     match k_kind {
         KeyKind::StrPair { .. }
         | KeyKind::IntPair64(_)
-        | KeyKind::RcStr
         | KeyKind::CowStr
         | KeyKind::ThinRawPtr { .. }
         | KeyKind::ObjIdRawPtr(ObjIdRawPtrMode::UnwrapSlotToObj) => None,
+        KeyKind::RcStr => {
+            if cfg.str_repr.is_fat() {
+                return None;
+            }
+            if q_desc.kind == TypeKind::Str {
+                Some(NativeMapKey::StrRef { val: arg_val })
+            } else if q_ty == k_desc.id
+                && !k_desc.js.is_indirect
+                && (committed_rcfree.contains(&k_desc.id)
+                    || committed_rcfree.contains(&table.peeled(k_desc.id)))
+            {
+                let s = b.op(bb, OpKind::Deref(arg_val), pointee, NO_ORIGIN);
+                Some(NativeMapKey::Direct {
+                    val: s,
+                    is_bool: false,
+                })
+            } else {
+                None
+            }
+        }
         KeyKind::JsString | KeyKind::ObjIdRawPtr(ObjIdRawPtrMode::DirectObj) => {
             if q_ty != k_desc.id {
                 return None;
@@ -286,6 +311,8 @@ fn emit_ssa_owned_key(
     table: &TypeTable,
     validated: &super::classify::ValidatedCollection<'_>,
     arg: OwnedKeyArg,
+    cfg: MapLowerConfig,
+    committed_rcfree: &BTreeSet<TypeId>,
 ) -> Option<NativeMapKey> {
     let k_desc = validated.k_desc;
     let k_kind = validated.k_kind;
@@ -296,10 +323,24 @@ fn emit_ssa_owned_key(
     match k_kind {
         KeyKind::StrPair { .. }
         | KeyKind::IntPair64(_)
-        | KeyKind::RcStr
         | KeyKind::CowStr
         | KeyKind::ThinRawPtr { .. }
         | KeyKind::ObjIdRawPtr(ObjIdRawPtrMode::UnwrapSlotToObj) => None,
+        KeyKind::RcStr => {
+            if !arg.preserve
+                && !cfg.str_repr.is_fat()
+                && !k_desc.js.is_indirect
+                && (committed_rcfree.contains(&k_desc.id)
+                    || committed_rcfree.contains(&table.peeled(k_desc.id)))
+            {
+                Some(NativeMapKey::Direct {
+                    val: arg.val,
+                    is_bool: false,
+                })
+            } else {
+                None
+            }
+        }
         KeyKind::JsString | KeyKind::ObjIdRawPtr(ObjIdRawPtrMode::DirectObj) => {
             Some(NativeMapKey::Direct {
                 val: arg.val,
@@ -549,6 +590,8 @@ pub(crate) fn try_build_ssa_op_with_proofs(
                 validated.k_kind,
                 params[1],
                 arg1_ty,
+                cfg,
+                committed_rcfree,
             )?;
             // Emit `Probe` + `SlotIsHit` so GVN unifies `contains_key(&k)` + `get(&k)` into one lookup.
             uses_native_map_carrier = true;
@@ -587,6 +630,8 @@ pub(crate) fn try_build_ssa_op_with_proofs(
                 validated.k_kind,
                 params[1],
                 arg1_ty,
+                cfg,
+                committed_rcfree,
             )?;
             uses_native_map_carrier = true;
             let tok = b.op_with_carrier(
@@ -699,6 +744,8 @@ pub(crate) fn try_build_ssa_op_with_proofs(
                     ty: arg1_ty,
                     preserve: cfg.preserve_key,
                 },
+                cfg,
+                committed_rcfree,
             )?;
             let action = if kind == NativeCollectionKind::StdHashSet {
                 NativeMapAction::SetInsert { map, key }
@@ -729,6 +776,8 @@ pub(crate) fn try_build_ssa_op_with_proofs(
                 validated.k_kind,
                 params[1],
                 arg1_ty,
+                cfg,
+                committed_rcfree,
             )?;
             let res = b.op(
                 entry,

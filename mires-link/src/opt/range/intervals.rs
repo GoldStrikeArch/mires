@@ -18,8 +18,8 @@ use super::super::cfg::{mask, Cfg};
 use super::super::witness::{ClosedWitness, CmpOp};
 use super::domain::{
     active_fact_indices, build_term_fact_table, collect_param_edges, const_shift_amount,
-    eval_domain_comparison, exclude_ne_endpoints, ActiveFacts, CmpIntervals, CmpQuery, DomainEnv,
-    IntDomain, UnsignedDomain,
+    eval_domain_comparison, eval_relational_fact_cmp, exclude_ne_endpoints, ActiveFacts,
+    CmpIntervals, CmpQuery, DomainEnv, IntDomain, PeeledPair, UnsignedDomain,
 };
 use super::gvn::LenOrigin;
 use super::iv::{
@@ -2264,9 +2264,11 @@ impl Analysis {
         )
     }
 
-    /// Returns `true` when `base` is an unsigned `AddWithOverflow` / `SubWithOverflow` /
-    /// `MulWithOverflow` whose proven operand intervals at `site` guarantee the `.1` overflow flag
-    /// is unconditionally `false` (e.g. `NonZeroU32::get() - 1` cannot underflow).
+    /// Returns `true` when `base` is an unsigned or signed `AddWithOverflow` / `SubWithOverflow` /
+    /// `MulWithOverflow` whose proven operand intervals or dominating relational facts at `site`
+    /// guarantee the `.1` overflow flag is unconditionally `false` (e.g. `NonZeroU32::get() - 1`
+    /// cannot underflow, and signed `a < b` guarantees `b - 1` cannot underflow and `a + 1`
+    /// cannot overflow).
     pub(super) fn overflow_flag_is_false(
         &self,
         eval: Phase2Ctx<'_>,
@@ -2283,22 +2285,82 @@ impl Analysis {
         ) {
             return false;
         }
-        let Some((false, bits)) = eval.table.int_info(*ty) else {
+        let Some((is_signed, bits)) = eval.table.int_info(*ty) else {
             return false;
         };
+        if is_signed {
+            return eval
+                .signed
+                .is_some_and(|sa| sa.overflow_flag_is_false(eval, self, site, *op, *l, *r, bits));
+        }
         if self.widths[*l] != Some(bits) || self.widths[*r] != Some(bits) {
             return false;
         }
         let (active_facts, active_ne) = self.active_facts_at(site.block, site.index, eval.deleted);
-        let Some(l_iv) = self.interval_under_in(*l, site.block, &active_facts, &active_ne) else {
+        let active = ActiveFacts {
+            facts: &active_facts,
+            ne_facts: &active_ne,
+        };
+        let Some(l_iv) = self.interval_under_in(*l, site.block, active.facts, active.ne_facts)
+        else {
             return false;
         };
-        let Some(r_iv) = self.interval_under_in(*r, site.block, &active_facts, &active_ne) else {
+        let Some(r_iv) = self.interval_under_in(*r, site.block, active.facts, active.ne_facts)
+        else {
             return false;
         };
         let max = width_max(bits);
         match op {
-            BinaryOp::SubWithOverflow => l_iv.lo() >= r_iv.hi(),
+            BinaryOp::SubWithOverflow => {
+                if l_iv.lo() >= r_iv.hi() {
+                    return true;
+                }
+                let env = DomainEnv::<UnsignedDomain, Fact> {
+                    unsigned: self,
+                    facts: &self.facts,
+                    ne_facts: &self.ne_facts,
+                    widths: &self.widths,
+                    active,
+                };
+                let lc = self.canon(*l);
+                let rc = self.canon(*r);
+                if lc == rc {
+                    return true;
+                }
+                if eval_relational_fact_cmp(
+                    &env,
+                    CmpOp::Ge,
+                    bits,
+                    PeeledPair {
+                        a: lc,
+                        a_off: 0,
+                        b: rc,
+                        b_off: 0,
+                    },
+                ) == Some(true)
+                {
+                    return true;
+                }
+                let (l_base, l_off) =
+                    self.peel_dom_under(eval.func, eval.table, site.block, *l, active);
+                let (r_base, r_off) =
+                    self.peel_dom_under(eval.func, eval.table, site.block, *r, active);
+                if l_base == r_base {
+                    return l_off >= r_off;
+                }
+                ((l_base, l_off) != (lc, 0) || (r_base, r_off) != (rc, 0))
+                    && eval_relational_fact_cmp(
+                        &env,
+                        CmpOp::Ge,
+                        bits,
+                        PeeledPair {
+                            a: l_base,
+                            a_off: l_off,
+                            b: r_base,
+                            b_off: r_off,
+                        },
+                    ) == Some(true)
+            }
             BinaryOp::AddWithOverflow => l_iv.hi().checked_add(r_iv.hi()).is_some_and(|s| s <= max),
             BinaryOp::MulWithOverflow => l_iv.hi().checked_mul(r_iv.hi()).is_some_and(|p| p <= max),
             _ => false,
@@ -2396,6 +2458,11 @@ impl Analysis {
                                 ..cmp
                             },
                         )
+                    })
+                    .or_else(|| {
+                        eval.signed.and_then(|sa| {
+                            sa.unsigned_cast_comparison(eval, self, site, active, cmp)
+                        })
                     })
             },
         )
@@ -3306,47 +3373,22 @@ impl Analysis {
                         };
 
                         // Rule 1: `arg` is `prev - k` with `prev in visited` and no underflow at
-                        // `pred` (`prev >= k` for `sub_k == 0`, `prev >= sub_k + k` for `sub_k >= 1`).
-                        let dec_ok = if sub_k == 0 {
-                            match self.def_kind(func, arg_c) {
-                                Some(OpKind::Binary {
-                                    op: BinaryOp::Sub | BinaryOp::SubUnchecked,
-                                    l,
-                                    r,
-                                    ty,
-                                }) if matches!(table.int_info(*ty), Some((false, _)))
-                                    && visited
-                                        .contains(&self.peel_transparent_int(func, table, *l)) =>
-                                {
-                                    match self.def_kind(func, self.canon(*r)) {
-                                        Some(OpKind::Const(ConstTree::Scalar {
-                                            bits: kb,
-                                            width,
-                                        })) => {
-                                            let k = mask(*kb, width.bytes()).min(max);
-                                            k >= 1
-                                                && self
-                                                    .interval_under(*l, pf, pne)
-                                                    .is_some_and(|iv| iv.lo() >= k)
-                                        }
-                                        _ => false,
-                                    }
-                                }
-                                _ => false,
-                            }
-                        } else {
-                            self.extract_const_sub_peeled(func, table, interns, arg)
-                                .is_some_and(|(prev_p, step_k, step_bits)| {
-                                    step_bits == bits
-                                        && visited.contains(&prev_p)
-                                        && sub_k.checked_add(step_k).is_some_and(|need| {
-                                            need <= max
-                                                && self
-                                                    .interval_under(prev_p, pf, pne)
-                                                    .is_some_and(|iv| iv.lo() >= need)
-                                        })
-                                })
-                        };
+                        // `pred` (`prev >= k` for `sub_k == 0`, `prev >= sub_k + k` for `sub_k >= 1`),
+                        // covering `Sub`, `SubUnchecked`, `SubWithOverflow.0`, and wrapping/unchecked
+                        // sub intrinsics.
+                        let dec_ok = self
+                            .extract_const_sub_peeled(func, table, interns, arg)
+                            .is_some_and(|(prev_p, step_k, step_bits)| {
+                                step_bits == bits
+                                    && step_k >= 1
+                                    && visited.contains(&prev_p)
+                                    && sub_k.checked_add(step_k).is_some_and(|need| {
+                                        need <= max
+                                            && self
+                                                .interval_under(prev_p, pf, pne)
+                                                .is_some_and(|iv| iv.lo() >= need)
+                                    })
+                            });
                         if dec_ok {
                             continue;
                         }

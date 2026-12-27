@@ -1316,7 +1316,13 @@ struct FastBoxScanAcc {
     dyn_unsized: FastBoxedSet,
     dyn_unsized_zsts_all: bool,
     dyn_unsized_zsts: LookupSet<HashZstKey>,
-    any_dyn_unref: bool,
+    dyn_unsized_by_principal: LookupMap<DefinitionId, FastBoxedSet>,
+    dyn_unsized_zsts_by_principal: LookupMap<DefinitionId, (bool, LookupSet<HashZstKey>)>,
+    dyn_unref_principals: LookupSet<DefinitionId>,
+    dyn_upcast_edges: LookupSet<(DefinitionId, DefinitionId)>,
+    any_opaque_dyn_unref: bool,
+    has_identity_only_raw_ptrs: bool,
+    identity_map_key_ptrs: FastBoxedSet,
     zst_erased_refs: LookupMap<HashZstKey, FastBoxedSet>,
     zst_ptr_edges: LookupSet<(HashZstKey, HashZstKey)>,
     observed_zst_ptrs: LookupSet<HashZstKey>,
@@ -1345,7 +1351,33 @@ impl FastBoxScanAcc {
             }
             CompactTrackedZsts::Specific(_) => {}
         }
-        self.any_dyn_unref |= other.any_dyn_unref;
+        for (p, v) in &other.dyn_unsized_by_principal {
+            self.dyn_unsized_by_principal
+                .entry(*p)
+                .or_default()
+                .merge_compact(v);
+        }
+        for (p, zsts) in &other.dyn_unsized_zsts_by_principal {
+            let entry = self.dyn_unsized_zsts_by_principal.entry(*p).or_default();
+            match zsts {
+                CompactTrackedZsts::All => {
+                    entry.0 = true;
+                    entry.1.clear();
+                }
+                CompactTrackedZsts::Specific(v) if !entry.0 => {
+                    entry.1.extend(v.iter().map(|&z| HashZstKey(z)));
+                }
+                CompactTrackedZsts::Specific(_) => {}
+            }
+        }
+        self.dyn_unref_principals
+            .extend(other.dyn_unref_principals.iter().copied());
+        self.dyn_upcast_edges
+            .extend(other.dyn_upcast_edges.iter().copied());
+        self.any_opaque_dyn_unref |= other.any_opaque_dyn_unref;
+        self.has_identity_only_raw_ptrs |= other.has_identity_only_raw_ptrs;
+        self.identity_map_key_ptrs
+            .merge_compact(&other.identity_map_key_ptrs);
         for (k, v) in &other.zst_erased_refs {
             self.zst_erased_refs
                 .entry(HashZstKey(*k))
@@ -1416,13 +1448,45 @@ impl FastBoxScanAcc {
                     .collect(),
             )
         };
+        let dyn_unsized_zsts_by_principal = self
+            .dyn_unsized_zsts_by_principal
+            .into_sorted_vec()
+            .into_iter()
+            .map(|(p, (all, set))| {
+                let tracked = if all {
+                    TrackedSet::All
+                } else {
+                    TrackedSet::Exact(set.into_sorted_vec().into_iter().map(|z| z.0).collect())
+                };
+                (p, tracked)
+            })
+            .collect();
         BoxScanAcc {
             boxed: self.boxed.into_boxed_set(),
             copy_one_boxed: self.copy_one_boxed.into_boxed_set(),
             tail_adts: self.tail_adts.into_boxed_set(),
             dyn_unsized: self.dyn_unsized.into_boxed_set(),
             dyn_unsized_zsts,
-            any_dyn_unref: self.any_dyn_unref,
+            dyn_unsized_by_principal: self
+                .dyn_unsized_by_principal
+                .into_sorted_vec()
+                .into_iter()
+                .map(|(p, v)| (p, v.into_boxed_set()))
+                .collect(),
+            dyn_unsized_zsts_by_principal,
+            dyn_unref_principals: self
+                .dyn_unref_principals
+                .into_sorted_vec()
+                .into_iter()
+                .collect(),
+            dyn_upcast_edges: self
+                .dyn_upcast_edges
+                .into_sorted_vec()
+                .into_iter()
+                .collect(),
+            any_opaque_dyn_unref: self.any_opaque_dyn_unref,
+            has_identity_only_raw_ptrs: self.has_identity_only_raw_ptrs,
+            identity_map_key_ptrs: self.identity_map_key_ptrs.into_boxed_set(),
             zst_erased_refs: self
                 .zst_erased_refs
                 .into_sorted_vec()

@@ -170,13 +170,27 @@ fn pea_allows_multi_enum_repr(desc: &TypeDescriptor, repr: Option<EnumRepr>) -> 
     }
 }
 
-/// Field types for a transparent 1-non-ZST-upvar `TypeKind::Closure` (such as `OnceCell::get_or_init`'s
-/// outer closure wrapping an inner closure).
+/// Field types for a transparent 1-non-ZST-field wrapper:
+/// - a transparent 1-non-ZST-upvar `TypeKind::Closure` (such as `OnceCell::get_or_init`'s outer
+///   closure wrapping an inner closure), or
+/// - a transparent 1-non-ZST-field `AdtKind::Struct` (such as `core::iter::Rev<Range<isize>>`)
+///   wrapping a PEA-eligible aggregate.
 ///
-/// Transparent closures have no wrapper object in JS (`rvalue/aggregate.rs` lowers `Aggregate`
-/// directly to the single non-ZST upvar), so scalarizing them in PEA exposes inner captured
-/// closures and cell borrows without changing JS layout or introducing allocations.
-fn pea_transparent_closure_fields(table: &TypeTable, desc: &TypeDescriptor) -> Option<Vec<TypeId>> {
+/// Transparent wrappers have no wrapper object in JS (`rvalue/aggregate.rs` lowers `Aggregate`
+/// directly to the single non-ZST field), so scalarizing them in PEA exposes inner captured
+/// closures, iterators, and cell borrows without changing JS layout or introducing allocations.
+fn pea_transparent_wrapper_fields(table: &TypeTable, desc: &TypeDescriptor) -> Option<Vec<TypeId>> {
+    pea_transparent_wrapper_fields_at(table, desc, 0)
+}
+
+fn pea_transparent_wrapper_fields_at(
+    table: &TypeTable,
+    desc: &TypeDescriptor,
+    depth: u8,
+) -> Option<Vec<TypeId>> {
+    if depth >= 4 {
+        return None;
+    }
     let inner = desc.js.transparent?;
     let layout = desc.layout;
     if !layout.is_sized()
@@ -190,37 +204,63 @@ fn pea_transparent_closure_fields(table: &TypeTable, desc: &TypeDescriptor) -> O
     {
         return None;
     }
-    let TypeKind::Closure { upvars, .. } = &desc.kind else {
-        return None;
-    };
-    if upvars.is_empty()
-        || upvars.len() > MAX_PEA_FIELDS
-        || inner.field.as_usize() >= upvars.len()
-        || upvars[inner.field.as_usize()] != inner.ty
-        || upvars
-            .iter()
-            .enumerate()
-            .any(|(idx, &u)| idx != inner.field.as_usize() && !table.is_zst(u))
-    {
-        return None;
+    match &desc.kind {
+        TypeKind::Closure { upvars, .. } => {
+            if upvars.is_empty()
+                || upvars.len() > MAX_PEA_FIELDS
+                || inner.field.as_usize() >= upvars.len()
+                || upvars[inner.field.as_usize()] != inner.ty
+                || upvars
+                    .iter()
+                    .enumerate()
+                    .any(|(idx, &u)| idx != inner.field.as_usize() && !table.is_zst(u))
+            {
+                return None;
+            }
+            Some(upvars.clone())
+        }
+        TypeKind::Adt {
+            kind: AdtKind::Struct { fields, .. },
+            ..
+        } => {
+            if fields.is_empty()
+                || fields.len() > MAX_PEA_FIELDS
+                || inner.field.as_usize() >= fields.len()
+                || fields[inner.field].ty != inner.ty
+                || fields
+                    .iter()
+                    .enumerate()
+                    .any(|(idx, f)| idx != inner.field.as_usize() && !table.is_zst(f.ty))
+            {
+                return None;
+            }
+            // Only scalarize a transparent struct wrapper when its inner field is itself a
+            // PEA-eligible aggregate (e.g. `Rev<Range<isize>>`), avoiding churn on transparent
+            // scalar newtypes like `struct Meter(u32)` that JS already unboxes for free.
+            let inner_desc = table.get(inner.ty)?;
+            if !could_be_pea_desc_at(table, inner.ty, inner_desc, depth + 1) {
+                return None;
+            }
+            Some(fields.iter().map(|f| f.ty).collect())
+        }
+        _ => None,
     }
-    Some(upvars.clone())
 }
 
-/// PEA-local scalar shape that additionally admits transparent 1-non-ZST-upvar closures for
+/// PEA-local scalar shape that additionally admits transparent 1-non-ZST-field closures/structs for
 /// block-parameter discovery without exposing transparent types to ABI-reshaping `opt::candidates`.
 fn pea_scalar_shape_allow_drop(table: &TypeTable, ty: TypeId) -> Option<Vec<TypeId>> {
     if let Some(shape) = candidates::scalar_shape_allow_drop(table, ty) {
         return Some(shape.fields);
     }
     let desc = table.get(ty)?;
-    pea_transparent_closure_fields(table, desc)
+    pea_transparent_wrapper_fields(table, desc)
 }
 
 /// PEA-local variant shape that additionally admits strictly non-escaping internal
 /// `BoundaryKind::None` / `BoundaryKind::Result` niche-specialized enums (`NullNiche`,
-/// `SentinelNiche`, `ZeroNicheU32`, `ErrBox`) and transparent 1-non-ZST-upvar closures without
-/// exposing them to ABI-reshaping consumers of `opt::candidates`.
+/// `SentinelNiche`, `ZeroNicheU32`, `ErrBox`) and transparent 1-non-ZST-field closures/structs
+/// without exposing them to ABI-reshaping consumers of `opt::candidates`.
 fn pea_variant_shape_allow_drop(
     table: &TypeTable,
     ty: TypeId,
@@ -231,7 +271,7 @@ fn pea_variant_shape_allow_drop(
     }
     let desc = table.get(ty)?;
     if variant == 0 {
-        if let Some(fields) = pea_transparent_closure_fields(table, desc) {
+        if let Some(fields) = pea_transparent_wrapper_fields(table, desc) {
             return Some(fields);
         }
     }
@@ -334,8 +374,12 @@ fn pea_enum_shape(table: &TypeTable, ty: TypeId) -> Option<candidates::EnumShape
 
 #[inline]
 fn could_be_pea_desc(table: &TypeTable, ty: TypeId, desc: &TypeDescriptor) -> bool {
+    could_be_pea_desc_at(table, ty, desc, 0)
+}
+
+fn could_be_pea_desc_at(table: &TypeTable, ty: TypeId, desc: &TypeDescriptor, depth: u8) -> bool {
     if desc.js.transparent.is_some() {
-        return pea_transparent_closure_fields(table, desc).is_some();
+        return pea_transparent_wrapper_fields_at(table, desc, depth).is_some();
     }
     let layout = desc.layout;
     if desc.js.unsized_tail().is_some()
@@ -993,17 +1037,36 @@ pub(crate) fn run_with_options_tracked(
     let post_scan =
         if pre_slice_changed || pre_copy_changed || promoted_agg_cells || presence.needs_analysis()
         {
-            let analysis = Analysis::of(func, table, &cfg);
-            let objects = analysis.nodes.len() as u32;
-            let escaped = analysis.escaped_count as u32;
-            stats.objects = objects;
-            stats.scalarized = objects - escaped;
-            stats.escaped = escaped;
-            if stats.scalarized > 0 {
-                match rewrite(func, table, &analysis, &cfg) {
+            let mut last_post_scan = presence;
+            for pea_round in 0..3 {
+                let round_cfg = rebuilt_cfg.as_ref().unwrap_or(&cfg);
+                let analysis = Analysis::of(func, table, round_cfg);
+                let objects = analysis.nodes.len() as u32;
+                let escaped = analysis.escaped_count as u32;
+                let round_scalarized = objects - escaped;
+                last_post_scan = analysis.post_scan;
+                if pea_round == 0 {
+                    stats.objects = objects;
+                    stats.escaped = escaped;
+                }
+                if round_scalarized == 0 {
+                    break;
+                }
+                let had_multi_enum_or_nested = analysis.nodes.iter().enumerate().any(|(i, n)| {
+                    !analysis.is_escaped(i)
+                        && (n.enum_info().is_some()
+                            || table
+                                .get(n.shape.ty)
+                                .is_some_and(|d| d.js.transparent.is_some()))
+                });
+                match rewrite(func, table, &analysis, round_cfg) {
                     Some((built, params_added)) => {
                         *func.raw_mut() = built;
-                        stats.params_added = params_added;
+                        stats.scalarized += round_scalarized;
+                        stats.params_added += params_added;
+                        if pea_round > 0 {
+                            stats.objects += round_scalarized;
+                        }
                         if !func.cells.is_empty() {
                             if promote_cell_borrows_tracked(func, table) {
                                 sweep_dead_cell_views(func, table);
@@ -1012,16 +1075,22 @@ pub(crate) fn run_with_options_tracked(
                         }
                         reach_cache = None;
                         rebuilt_cfg = Some(Cfg::of(func));
+                        if !had_multi_enum_or_nested {
+                            break;
+                        }
                     }
                     // The rewrite found the function in a shape it does not model. Doing nothing is
                     // always correct here, so the function is left exactly as the builder made it.
                     None => {
-                        stats.scalarized = 0;
-                        stats.escaped = objects;
+                        if pea_round == 0 {
+                            stats.scalarized = 0;
+                            stats.escaped = objects;
+                        }
+                        break;
                     }
                 }
             }
-            analysis.post_scan
+            last_post_scan
         } else {
             presence
         };
@@ -3033,15 +3102,22 @@ fn fits_int(value: i128, signed: bool, bits: u32) -> bool {
 }
 
 fn default_const_tree(table: &TypeTable, ty: TypeId) -> Option<ConstTree> {
+    default_const_tree_at(table, ty, 0)
+}
+
+fn default_const_tree_at(table: &TypeTable, ty: TypeId, depth: u8) -> Option<ConstTree> {
+    if depth >= 8 {
+        return None;
+    }
     let descriptor = table.get(ty)?;
     if descriptor.layout.is_zst() {
         return candidates::is_inhabited_zst(table, ty).then_some(ConstTree::Unit);
     }
     if let Some(inner) = descriptor.js.transparent {
-        return default_const_tree(table, inner.ty);
+        return default_const_tree_at(table, inner.ty, depth + 1);
     }
     match &descriptor.kind {
-        TypeKind::Pattern(base) => default_const_tree(table, *base),
+        TypeKind::Pattern(base) => default_const_tree_at(table, *base, depth + 1),
         TypeKind::Bool => Some(ConstTree::Scalar {
             bits: 0,
             width: IntWidth::W8,
@@ -3058,18 +3134,30 @@ fn default_const_tree(table: &TypeTable, ty: TypeId) -> Option<ConstTree> {
             bits: 0,
             width: IntWidth::from_bytes(width.bytes())?,
         }),
-        TypeKind::RawPointer { pointee, .. }
-            if table.get(*pointee).is_some_and(|d| d.layout.is_sized()) =>
-        {
-            Some(ConstTree::Address(0))
+        // Inactive enum payload slots holding references (e.g. `Option<&T>`, `Option<ContentMatch>`,
+        // `Option<slice::Iter>`) are never dereferenced on the `None` path; `ConstTree::Unit`
+        // lowers to `undefined` (`void 0`) in both baseline JS and `fast_dev` with zero allocation.
+        TypeKind::Reference { .. } => Some(ConstTree::Unit),
+        TypeKind::FnPtr { .. } => Some(ConstTree::Address(0)),
+        TypeKind::RawPointer { pointee, .. } => {
+            if table.get(*pointee).is_some_and(|d| d.layout.is_sized()) {
+                Some(ConstTree::Address(0))
+            } else {
+                Some(ConstTree::Unit)
+            }
         }
         TypeKind::Tuple(elems) => elems
             .iter()
-            .map(|elem| default_const_tree(table, *elem))
+            .map(|elem| default_const_tree_at(table, *elem, depth + 1))
+            .collect::<Option<Vec<_>>>()
+            .map(ConstTree::Aggregate),
+        TypeKind::Closure { upvars, .. } if upvars.len() <= MAX_PEA_FIELDS => upvars
+            .iter()
+            .map(|upvar| default_const_tree_at(table, *upvar, depth + 1))
             .collect::<Option<Vec<_>>>()
             .map(ConstTree::Aggregate),
         TypeKind::Array { element, length } if *length <= 16 => {
-            let elem = default_const_tree(table, *element)?;
+            let elem = default_const_tree_at(table, *element, depth + 1)?;
             Some(ConstTree::Aggregate(vec![elem; *length as usize]))
         }
         TypeKind::Adt {
@@ -3077,7 +3165,7 @@ fn default_const_tree(table: &TypeTable, ty: TypeId) -> Option<ConstTree> {
             ..
         } => fields
             .iter()
-            .map(|field| default_const_tree(table, field.ty))
+            .map(|field| default_const_tree_at(table, field.ty, depth + 1))
             .collect::<Option<Vec<_>>>()
             .map(ConstTree::Aggregate),
         TypeKind::Adt {
@@ -3095,7 +3183,7 @@ fn default_const_tree(table: &TypeTable, ty: TypeId) -> Option<ConstTree> {
                 if let Some(fields) = variant
                     .fields
                     .iter()
-                    .map(|field| default_const_tree(table, field.ty))
+                    .map(|field| default_const_tree_at(table, field.ty, depth + 1))
                     .collect::<Option<Vec<_>>>()
                 {
                     return Some(ConstTree::Variant {
@@ -3130,7 +3218,7 @@ fn default_const_tree(table: &TypeTable, ty: TypeId) -> Option<ConstTree> {
                 .get(none_variant)?
                 .fields
                 .iter()
-                .map(|field| default_const_tree(table, field.ty))
+                .map(|field| default_const_tree_at(table, field.ty, depth + 1))
                 .collect::<Option<Vec<_>>>()?;
             Some(ConstTree::Variant {
                 variant: none_variant,
@@ -3922,7 +4010,7 @@ impl Analysis {
                 d.layout.needs_drop()
                     || d.boundary_kind() != BoundaryKind::None
                     || (d.js.transparent.is_some()
-                        && pea_transparent_closure_fields(table, d).is_none())
+                        && pea_transparent_wrapper_fields(table, d).is_none())
             })
             && !fields.is_empty()
             && fields
@@ -4416,8 +4504,9 @@ impl Analysis {
     }
 
     /// Resolves a `BorrowView` projection path rooted at `start_node`, supporting depth-0 (`[]`),
-    /// depth-1 (`[Field]` / `[Downcast, Field]` / constant array index), and up to 3 nested
-    /// `self.nested` hops (e.g. `Chain -> Option -> Rev -> Range -> start`).
+    /// depth-1 (`[Field]` / `[Downcast, Field]` / constant array index), and up to 5 nested
+    /// `self.nested` hops (e.g. `Chain -> Option -> Rev -> Range -> start`, or
+    /// `Flatten -> Option -> Filter -> TakeWhile -> slice::Iter -> pos`).
     fn resolve_view_path(
         &self,
         start_node: NodeId,
@@ -4428,12 +4517,12 @@ impl Analysis {
         let mut cur_node = start_node;
         let mut rest = path;
         let mut links: Vec<(NodeId, NodeId)> = Vec::new();
-        for hop in 0..4 {
+        for hop in 0..6 {
             if rest.is_empty() {
                 return Some((ViewTarget::Whole(cur_node), links));
             }
             let (slot, tail) = step_node_proj(&self.nodes[cur_node], rest, table, const_uints)?;
-            if hop < 3 {
+            if hop < 5 {
                 if let Some(child) = self.nested_get(cur_node, slot as u32) {
                     if child != cur_node {
                         links.push((child, cur_node));
@@ -4529,6 +4618,10 @@ impl Analysis {
         if self.has_nested {
             self.unpin_merges_and_loops(func, table, cfg, &loop_headers, &mut constraints);
         }
+        // Avoid synthesizing wasted `Const(Aggregate)` dummy allocations on the `None` branch of a
+        // `NullNiche`/`SentinelNiche`/`ZeroNicheU32` `MultiEnum` `BlockParam` whose indirect
+        // payload immediately escapes as a whole object (so round 2 could not scalarize it away).
+        self.escape_niche_params_with_escaping_indirect_payload(func, table, &mut constraints);
         self.add_param_and_copy_implications(func, table, cfg, incoming, &mut constraints);
         let edges = constraints.build_edges(n_nodes);
         constraints.close_worklist(&edges);
@@ -4725,7 +4818,7 @@ impl Analysis {
             let mut mutated_in_subtree: Vec<bool> = (0..self.nodes.len())
                 .map(|n| self.is_node_mutated(n))
                 .collect();
-            for _ in 0..4 {
+            for _ in 0..6 {
                 let mut changed = false;
                 for &(child, parent) in &self.view_parent_links {
                     if mutated_in_subtree[child] && !mutated_in_subtree[parent] {
@@ -5059,6 +5152,150 @@ impl Analysis {
             }
         }
         has_preheader && has_varying_backedge
+    }
+
+    fn escape_niche_params_with_escaping_indirect_payload(
+        &self,
+        func: &Func,
+        table: &TypeTable,
+        constraints: &mut EscapeConstraints,
+    ) {
+        let mut candidate_params: LookupMap<ValueId, NodeId> = LookupMap::new();
+        for (block_id, block) in func.blocks.iter_enumerated().skip(1) {
+            if block.params.is_empty() {
+                continue;
+            }
+            for &param in &block.params {
+                let Some(node_id) = self.node_of(param) else {
+                    continue;
+                };
+                if constraints.escaped[node_id] || self.nodes[node_id].block != block_id {
+                    continue;
+                }
+                let node = &self.nodes[node_id];
+                let Some(info) = node.enum_info() else {
+                    continue;
+                };
+                let is_niche = matches!(
+                    table.enum_repr(node.shape.ty),
+                    Some(EnumRepr::Specialized(
+                        SpecializedEnumRepr::NullNiche { .. }
+                            | SpecializedEnumRepr::SentinelNiche { .. }
+                            | SpecializedEnumRepr::ZeroNicheU32 { .. }
+                    ))
+                );
+                if !is_niche {
+                    continue;
+                }
+                if info.slots[1..].iter().any(|s| table.is_indirect(s.ty)) {
+                    candidate_params.insert(param, node_id);
+                }
+            }
+        }
+        if candidate_params.is_empty() {
+            return;
+        }
+        // Collect every indirect payload `Field(param, ..)` read off a candidate niche `BlockParam`
+        // (following simple `Move` aliases).
+        let mut payload_owner: LookupMap<ValueId, NodeId> = LookupMap::new();
+        for block in &func.blocks {
+            for op in &block.plain_ops {
+                if let (Some(res), OpKind::Field { base, .. }) = (op.result, &op.kind) {
+                    if let Some(&owner) = candidate_params.get(base) {
+                        if table.is_indirect(func.values[res].ty) {
+                            payload_owner.insert(res, owner);
+                        }
+                    }
+                }
+            }
+        }
+        if payload_owner.is_empty() {
+            return;
+        }
+        for _ in 0..3 {
+            let mut grew = false;
+            for block in &func.blocks {
+                for op in &block.plain_ops {
+                    if let (Some(res), OpKind::Move(src)) = (op.result, &op.kind) {
+                        if let Some(&owner) = payload_owner.get(src) {
+                            if !payload_owner.contains_key(&res) {
+                                payload_owner.insert(res, owner);
+                                grew = true;
+                            }
+                        }
+                    }
+                }
+            }
+            if !grew {
+                break;
+            }
+        }
+        for block in &func.blocks {
+            for op in block.all_ops() {
+                op.kind.for_each_use(|v| {
+                    let Some(&owner) = payload_owner.get(&v) else {
+                        return;
+                    };
+                    if constraints.escaped[owner] {
+                        return;
+                    }
+                    let virtualizable_use = match &op.kind {
+                        OpKind::Field { base, .. }
+                        | OpKind::SetField { base, .. }
+                        | OpKind::Discriminant(base)
+                        | OpKind::SetDiscriminant { base, .. }
+                            if *base == v =>
+                        {
+                            true
+                        }
+                        OpKind::Move(src) | OpKind::Copy(src) if *src == v => true,
+                        OpKind::BorrowView {
+                            root: Root::Value(r),
+                            ..
+                        } if *r == v => true,
+                        OpKind::Drop {
+                            root: Root::Value(r),
+                            glue: DropGlue::None,
+                            ..
+                        } if *r == v => true,
+                        _ => false,
+                    };
+                    if !virtualizable_use {
+                        constraints.seed_node(owner);
+                    }
+                });
+            }
+            match &block.term {
+                RTerm::Return(Some(v)) | RTerm::Throw(Some(v)) => {
+                    if let Some(&owner) = payload_owner.get(v) {
+                        constraints.seed_node(owner);
+                    }
+                }
+                RTerm::Invoke { op, .. } => {
+                    op.kind.for_each_use(|v| {
+                        if let Some(&owner) = payload_owner.get(&v) {
+                            constraints.seed_node(owner);
+                        }
+                    });
+                }
+                _ => {}
+            }
+            for (target, args) in block.term.edges() {
+                let params = &func.blocks[target].params;
+                for (pos, &arg) in args.iter().enumerate() {
+                    let Some(&owner) = payload_owner.get(&arg) else {
+                        continue;
+                    };
+                    let ok = params.get(pos).is_some_and(|&p| {
+                        func.values[p].ty == func.values[arg].ty
+                            && could_be_pea_type(table, func.values[p].ty)
+                    });
+                    if !ok {
+                        constraints.seed_node(owner);
+                    }
+                }
+            }
+        }
     }
 
     fn add_param_and_copy_implications(
@@ -5780,6 +6017,8 @@ fn rewrite(func: &Func, table: &TypeTable, analysis: &Analysis, cfg: &Cfg) -> Op
         materialized: LookupMap::new(),
         unpacked: LookupMap::new(),
         unpacked_header_field_params: BTreeSet::new(),
+        enum_payload_slot_params: BTreeSet::new(),
+        dummy_enum_consts: LookupSet::new(),
         invoke_ops,
         params_added: 0,
     };
@@ -5799,8 +6038,14 @@ fn rewrite(func: &Func, table: &TypeTable, analysis: &Analysis, cfg: &Cfg) -> Op
             }
         }
     }
-    if !rewriter.unpacked_header_field_params.is_empty()
-        && collapse_invariant_unpacked_params(&mut built, &rewriter.unpacked_header_field_params)
+    if (!rewriter.unpacked_header_field_params.is_empty()
+        || !rewriter.enum_payload_slot_params.is_empty())
+        && collapse_invariant_unpacked_params(
+            &mut built,
+            &rewriter.unpacked_header_field_params,
+            &rewriter.enum_payload_slot_params,
+            &rewriter.dummy_enum_consts,
+        )
     {
         crate::opt::dce::cleanup::compact_values(&mut built);
     }
@@ -5814,21 +6059,31 @@ fn rewrite(func: &Func, table: &TypeTable, analysis: &Analysis, cfg: &Cfg) -> Op
     Some((built, rewriter.params_added))
 }
 
-/// Collapses loop-invariant field parameters introduced by loop-header real-argument unpacking
-/// (where every incoming edge passes either `param` itself or the exact same strictly-dominating
-/// preheader value `v`, such as `schema: &Schema` in `ContentMatch`) directly to `v`.
+/// Collapses:
+/// 1. loop-invariant field parameters introduced by loop-header real-argument unpacking (where
+///    every incoming edge passes either `param` itself or the exact same strictly-dominating
+///    preheader value `v`, such as `schema: &Schema` in `ContentMatch`), and
+/// 2. `MultiEnum` payload slot parameters where every incoming edge passes either `param`, a
+///    PEA-synthesized inactive-variant dummy constant (`dummy_enum_consts`), or the exact same
+///    strictly-dominating non-mutated value `v` (e.g. `Option<&T>` merges in slice-iterator loops
+///    such as `if x == None { None } else { Some(slot_ptr) }`), collapsing straight to `v`.
 ///
-/// Unlike general `dce` trivial-parameter elimination, this runs even when `v` is a single-use
-/// preheader `OpKind::Field` so `opt::licm` immediately sees `v` as loop-invariant and hoists
-/// downstream `Freeze` loads out of the loop.
+/// Running immediately after rewrite lets `opt::licm` and `slice_sink` see the unmerged value in
+/// the same round without waiting for `dce`.
 fn collapse_invariant_unpacked_params(
     func: &mut Func,
     unpacked_params: &BTreeSet<(RBlockId, ValueId)>,
+    enum_payload_params: &BTreeSet<(RBlockId, ValueId)>,
+    dummy_enum_consts: &LookupSet<ValueId>,
 ) -> bool {
+    if unpacked_params.is_empty() && enum_payload_params.is_empty() {
+        return false;
+    }
     let cfg = Cfg::of(func);
     let mut def_block: IndexVec<ValueId, Option<RBlockId>> =
         IndexVec::from_elem(None, func.values.len());
     let mut moved: BitSet<ValueId> = BitSet::with_capacity(func.values.len());
+    let mut mutated: BitSet<ValueId> = BitSet::with_capacity(func.values.len());
     for (bb, block) in func.blocks.iter_enumerated() {
         for &p in &block.params {
             def_block[p] = Some(bb);
@@ -5840,100 +6095,123 @@ fn collapse_invariant_unpacked_params(
             if let Some(m) = op.kind.moved() {
                 moved.insert(m);
             }
+            match &op.kind {
+                OpKind::SetField { base, .. } | OpKind::SetDiscriminant { base, .. } => {
+                    mutated.insert(*base);
+                }
+                OpKind::BorrowView {
+                    root: Root::Value(v),
+                    mutable: true,
+                    ..
+                }
+                | OpKind::RawView {
+                    root: Root::Value(v),
+                    ..
+                } => {
+                    mutated.insert(*v);
+                }
+                _ => {}
+            }
         }
     }
 
     let mut target_blocks: BTreeSet<RBlockId> = BTreeSet::new();
-    for &(bb, _) in unpacked_params {
+    for &(bb, _) in unpacked_params.iter().chain(enum_payload_params.iter()) {
         target_blocks.insert(bb);
     }
 
-    let mut removals: BTreeMap<RBlockId, Vec<usize>> = BTreeMap::new();
-    let mut replacements: Vec<(ValueId, ValueId)> = Vec::new();
+    let mut any_changed = false;
+    for _ in 0..3 {
+        let mut removals: BTreeMap<RBlockId, Vec<usize>> = BTreeMap::new();
+        let mut replacements: Vec<(ValueId, ValueId)> = Vec::new();
 
-    for &bb in &target_blocks {
-        let mut incoming: Vec<Vec<ValueId>> = Vec::new();
-        for block in &func.blocks {
-            for (target, args) in block.term.edges() {
-                if target == bb {
-                    incoming.push(args.to_vec());
-                }
-            }
-        }
-        if incoming.is_empty() {
-            continue;
-        }
-        for (pos, &param) in func.blocks[bb].params.iter().enumerate() {
-            if !unpacked_params.contains(&(bb, param)) || moved.contains(param) {
-                continue;
-            }
-            let mut single: Option<ValueId> = None;
-            let mut ok = true;
-            for args in &incoming {
-                let Some(&arg) = args.get(pos) else {
-                    ok = false;
-                    break;
-                };
-                if arg == param {
-                    continue;
-                }
-                match single {
-                    None => single = Some(arg),
-                    Some(prev) if prev == arg => {}
-                    Some(_) => {
-                        ok = false;
-                        break;
+        for &bb in &target_blocks {
+            let mut incoming: Vec<Vec<ValueId>> = Vec::new();
+            for block in &func.blocks {
+                for (target, args) in block.term.edges() {
+                    if target == bb {
+                        incoming.push(args.to_vec());
                     }
                 }
             }
-            if !ok {
+            if incoming.is_empty() {
                 continue;
             }
-            let Some(val) = single else {
-                continue;
-            };
-            if val == param
-                || moved.contains(val)
-                || func.values[val].ty != func.values[param].ty
-                || func.values[val].carrier != func.values[param].carrier
-            {
-                continue;
-            }
-            let Some(val_bb) = def_block[val] else {
-                continue;
-            };
-            if val_bb == bb || !cfg.doms.dominates(val_bb, bb) {
-                continue;
-            }
-            replacements.push((param, val));
-            removals.entry(bb).or_default().push(pos);
-        }
-    }
-
-    if replacements.is_empty() {
-        return false;
-    }
-
-    substitute_dense(func, &replacements);
-    for (bb, mut positions) in removals {
-        positions.sort_unstable();
-        positions.dedup();
-        for &pos in positions.iter().rev() {
-            func.blocks[bb].params.remove(pos);
-        }
-        for block in &mut func.blocks {
-            block.term.for_each_target_mut(|target| {
-                if target.block == bb {
-                    for &pos in positions.iter().rev() {
-                        if pos < target.args.len() {
-                            target.args.remove(pos);
+            for (pos, &param) in func.blocks[bb].params.iter().enumerate() {
+                let is_unpacked = unpacked_params.contains(&(bb, param));
+                let is_enum_payload = enum_payload_params.contains(&(bb, param));
+                if (!is_unpacked && !is_enum_payload) || moved.contains(param) {
+                    continue;
+                }
+                let mut single: Option<ValueId> = None;
+                let mut ok = true;
+                for args in &incoming {
+                    let Some(&arg) = args.get(pos) else {
+                        ok = false;
+                        break;
+                    };
+                    if arg == param || (is_enum_payload && dummy_enum_consts.contains(&arg)) {
+                        continue;
+                    }
+                    match single {
+                        None => single = Some(arg),
+                        Some(prev) if prev == arg => {}
+                        Some(_) => {
+                            ok = false;
+                            break;
                         }
                     }
                 }
-            });
+                if !ok {
+                    continue;
+                }
+                let Some(val) = single else {
+                    continue;
+                };
+                if val == param
+                    || moved.contains(val)
+                    || (is_enum_payload && (mutated.contains(val) || mutated.contains(param)))
+                    || func.values[val].ty != func.values[param].ty
+                    || func.values[val].carrier != func.values[param].carrier
+                {
+                    continue;
+                }
+                let Some(val_bb) = def_block[val] else {
+                    continue;
+                };
+                if val_bb == bb || !cfg.doms.dominates(val_bb, bb) {
+                    continue;
+                }
+                replacements.push((param, val));
+                removals.entry(bb).or_default().push(pos);
+            }
+        }
+
+        if replacements.is_empty() {
+            break;
+        }
+        any_changed = true;
+        substitute_dense(func, &replacements);
+        for (bb, mut positions) in removals {
+            positions.sort_unstable();
+            positions.dedup();
+            for &pos in positions.iter().rev() {
+                func.blocks[bb].params.remove(pos);
+            }
+            for block in &mut func.blocks {
+                block.term.for_each_target_mut(|target| {
+                    if target.block == bb {
+                        for &pos in positions.iter().rev() {
+                            if pos < target.args.len() {
+                                target.args.remove(pos);
+                            }
+                        }
+                    }
+                });
+            }
         }
     }
-    true
+    any_changed
 }
 
 /// Backward node liveness over `active` nodes: `live_in[b]` contains every `node ∈ active`
@@ -6106,6 +6384,12 @@ struct Rewriter<'a> {
     /// loop-invariant unpacked fields (e.g. `schema: &Schema`) collapse straight to their
     /// preheader value for LICM.
     unpacked_header_field_params: BTreeSet<(RBlockId, ValueId)>,
+    /// `(block, payload_param)` pairs created for `MultiEnum` payload slots (`slot >= 1`), so
+    /// merges receiving only inactive-variant dummy constants and a single dominating value
+    /// collapse directly to that dominating value.
+    enum_payload_slot_params: BTreeSet<(RBlockId, ValueId)>,
+    /// Inactive-variant dummy constant values emitted by `define_enum_slots`.
+    dummy_enum_consts: LookupSet<ValueId>,
     /// Remapped protected ops for `RTerm::Invoke` blocks, prepared during the RPO op walk so
     /// their result values are mapped before `normal` successors run.
     invoke_ops: IndexVec<RBlockId, Option<InvokeOp>>,
@@ -6329,6 +6613,7 @@ impl Rewriter<'_> {
     /// One block parameter per field of `node`.
     fn fresh_params(&mut self, id: RBlockId, node: NodeId, origin: OriginId) -> Vec<FieldVal> {
         let fields = self.analysis.nodes[node].slots();
+        let is_multi_enum = self.analysis.nodes[node].enum_info().is_some();
         let track_unpacked = self
             .analysis
             .unpackable_header_params
@@ -6337,10 +6622,13 @@ impl Rewriter<'_> {
             .unwrap_or(false);
         self.params_added += fields.len() as u32;
         let mut out = Vec::with_capacity(fields.len());
-        for &shape in fields {
+        for (slot_idx, &shape) in fields.iter().enumerate() {
             let p = self.field_param(id, shape, origin);
             if track_unpacked {
                 self.unpacked_header_field_params.insert((id, p));
+            }
+            if is_multi_enum && slot_idx > 0 {
+                self.enum_payload_slot_params.insert((id, p));
             }
             out.push(FieldVal::Value(p));
         }
@@ -6572,6 +6860,7 @@ impl Rewriter<'_> {
                 for &field_ty in &variant.fields {
                     let default_tree = default_const_tree(self.table, field_ty)?;
                     let val = self.emit_const(id, default_tree, field_ty, origin);
+                    self.dummy_enum_consts.insert(val);
                     out.push(FieldVal::Value(val));
                 }
             }
@@ -9414,5 +9703,790 @@ mod guard_tests {
                 .any(|op| matches!(op.kind, OpKind::Aggregate { ty, .. } if ty == PAIR)),
             "exit_bb must late-materialize PAIR once right before finish(d_out)"
         );
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "bundled NullNiche Option<SmallStruct>, Option<&T>, transparent wrapper, and escaping-payload fail-closed tests"
+    )]
+    fn pea_scalarizes_loop_carried_null_niche_option_small_struct_and_ref_slot_and_transparent_wrapper(
+    ) {
+        use crate::jir::origin::CallerLocation;
+        use crate::jir::semantic::CallSemantic;
+        use mires_object::jir::types::{
+            EnumMeta, EnumTagLayout, FieldIdx, TransparentField, VariantDescriptor, VariantIdx,
+            WireEnumRepr,
+        };
+
+        const BOOL: TypeId = TypeId(40);
+        const REF_SCHEMA: TypeId = TypeId(41);
+        const CMATCH: TypeId = TypeId(42);
+        const OPT_CMATCH: TypeId = TypeId(43);
+        const OPT_REF: TypeId = TypeId(44);
+        const RANGE: TypeId = TypeId(45);
+        const REV_RANGE: TypeId = TypeId(46);
+        const CHAIN: TypeId = TypeId(47);
+
+        let mut table = make_table();
+        let align4 = NonZeroU64::new(4).unwrap();
+        let align8 = NonZeroU64::new(8).unwrap();
+
+        table.insert(TypeDescriptor {
+            id: BOOL,
+            name: None,
+            kind: TypeKind::Bool,
+            layout: LayoutFacts::sized(1, NonZeroU64::MIN),
+            js: base_js(BOOL),
+        });
+        let mut ref_js = base_js(REF_SCHEMA);
+        ref_js.shape = JsShape::Pointer(PointerForm::Thin);
+        table.insert(TypeDescriptor {
+            id: REF_SCHEMA,
+            name: None,
+            kind: TypeKind::Reference {
+                pointee: U32,
+                mutable: false,
+            },
+            layout: LayoutFacts::sized(8, align8),
+            js: ref_js,
+        });
+
+        let mut cmatch_js = base_js(CMATCH);
+        cmatch_js.is_indirect = true;
+        cmatch_js.needs_clone = true;
+        table.insert(TypeDescriptor {
+            id: CMATCH,
+            name: None,
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 420,
+                },
+                args: Vec::new(),
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: StrId(420),
+                    fields: IndexVec::from(vec![
+                        FieldDescriptor {
+                            key: FieldKey::Name(StrId(421)),
+                            ty: REF_SCHEMA,
+                            offset: 0,
+                        },
+                        FieldDescriptor {
+                            key: FieldKey::Name(StrId(422)),
+                            ty: U32,
+                            offset: 8,
+                        },
+                    ]),
+                    meta: StructMeta::default(),
+                },
+            },
+            layout: LayoutFacts::sized(16, align8),
+            js: cmatch_js,
+        });
+
+        let mk_null_niche_opt = |id: TypeId, hash: u64, payload_ty: TypeId, needs_clone: bool| {
+            let mut js = base_js(id);
+            js.is_indirect = true;
+            js.needs_clone = needs_clone;
+            js.shape = JsShape::Enum(WireEnumRepr::Tag { fieldless: false });
+            TypeDescriptor {
+                id,
+                name: None,
+                kind: TypeKind::Adt {
+                    def: DefinitionId {
+                        crate_id: 1,
+                        local_hash: hash,
+                    },
+                    args: Vec::new(),
+                    abi: NominalAbi::Rust,
+                    boundary: PinnedBoundary::None,
+                    kind: AdtKind::Enum {
+                        variants: IndexVec::from(vec![
+                            VariantDescriptor {
+                                name: StrId(100),
+                                fields: IndexVec::new(),
+                                logical_discr: 0,
+                            },
+                            VariantDescriptor {
+                                name: StrId(101),
+                                fields: IndexVec::from(vec![FieldDescriptor {
+                                    key: FieldKey::Index(0),
+                                    ty: payload_ty,
+                                    offset: 0,
+                                }]),
+                                logical_discr: 1,
+                            },
+                        ]),
+                        tag_layout: EnumTagLayout::Direct(IntWidth::W8),
+                        result_ok_variant: None,
+                        tag_key: None,
+                        meta: EnumMeta::default(),
+                    },
+                },
+                layout: LayoutFacts::sized(16, align8),
+                js,
+            }
+        };
+        table.insert(mk_null_niche_opt(OPT_CMATCH, 430, CMATCH, true));
+        table.set_specialized_enum_repr(
+            OPT_CMATCH,
+            SpecializedEnumRepr::NullNiche {
+                none_variant: VariantIdx(0),
+                some_variant: VariantIdx(1),
+            },
+        );
+        table.insert(mk_null_niche_opt(OPT_REF, 440, REF_SCHEMA, false));
+        table.set_specialized_enum_repr(
+            OPT_REF,
+            SpecializedEnumRepr::NullNiche {
+                none_variant: VariantIdx(0),
+                some_variant: VariantIdx(1),
+            },
+        );
+
+        // Range { start: u32, end: u32 }, transparent Rev(Range), Chain { a: Rev, b: Range }
+        let mut range_js = base_js(RANGE);
+        range_js.is_indirect = true;
+        range_js.needs_clone = true;
+        table.insert(TypeDescriptor {
+            id: RANGE,
+            name: None,
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 450,
+                },
+                args: Vec::new(),
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: StrId(450),
+                    fields: IndexVec::from(vec![
+                        FieldDescriptor {
+                            key: FieldKey::Name(StrId(451)),
+                            ty: U32,
+                            offset: 0,
+                        },
+                        FieldDescriptor {
+                            key: FieldKey::Name(StrId(452)),
+                            ty: U32,
+                            offset: 4,
+                        },
+                    ]),
+                    meta: StructMeta::default(),
+                },
+            },
+            layout: LayoutFacts::sized(8, align4),
+            js: range_js,
+        });
+        let mut rev_js = base_js(REV_RANGE);
+        rev_js.is_indirect = true;
+        rev_js.needs_clone = true;
+        rev_js.transparent = Some(TransparentField {
+            field: FieldIdx(0),
+            ty: RANGE,
+        });
+        rev_js.peeled = RANGE;
+        table.insert(TypeDescriptor {
+            id: REV_RANGE,
+            name: None,
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 460,
+                },
+                args: Vec::new(),
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: StrId(460),
+                    fields: IndexVec::from(vec![FieldDescriptor {
+                        key: FieldKey::Name(StrId(461)),
+                        ty: RANGE,
+                        offset: 0,
+                    }]),
+                    meta: StructMeta::default(),
+                },
+            },
+            layout: LayoutFacts::sized(8, align4),
+            js: rev_js,
+        });
+        let mut chain_js = base_js(CHAIN);
+        chain_js.is_indirect = true;
+        chain_js.needs_clone = true;
+        table.insert(TypeDescriptor {
+            id: CHAIN,
+            name: None,
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 470,
+                },
+                args: Vec::new(),
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: StrId(470),
+                    fields: IndexVec::from(vec![
+                        FieldDescriptor {
+                            key: FieldKey::Name(StrId(471)),
+                            ty: REV_RANGE,
+                            offset: 0,
+                        },
+                        FieldDescriptor {
+                            key: FieldKey::Name(StrId(472)),
+                            ty: RANGE,
+                            offset: 8,
+                        },
+                    ]),
+                    meta: StructMeta::default(),
+                },
+            },
+            layout: LayoutFacts::sized(16, align4),
+            js: chain_js,
+        });
+
+        // 1. Positive: loop-carried NullNiche `Option<ContentMatch { schema: &u32, id: u32 }>`
+        //    scalarizes across both enum + payload struct in a single `partial_escape::run`.
+        {
+            let mut b = FuncBuilder::new(
+                ItemId {
+                    definition: DefinitionId {
+                        crate_id: 1,
+                        local_hash: 480,
+                    },
+                    instantiation: 0,
+                },
+                Signature {
+                    arguments: vec![REF_SCHEMA, U32, BOOL],
+                    result: U32,
+                    abi: AbiSignature {
+                        parameters: 3,
+                        ..AbiSignature::default()
+                    },
+                },
+            );
+            let entry = FuncBuilder::ENTRY;
+            let schema = b.param(REF_SCHEMA, O);
+            let init_id = b.param(U32, O);
+            let cont_flag = b.param(BOOL, O);
+            let c1 = b.op(
+                entry,
+                OpKind::Const(ConstTree::Scalar {
+                    bits: 1,
+                    width: IntWidth::W32,
+                }),
+                U32,
+                O,
+            );
+            let cm0 = b.op(
+                entry,
+                OpKind::Aggregate {
+                    ty: CMATCH,
+                    variant: 0,
+                    active_field: None,
+                    fields: vec![schema, init_id],
+                },
+                CMATCH,
+                O,
+            );
+            let opt0 = b.op(
+                entry,
+                OpKind::Aggregate {
+                    ty: OPT_CMATCH,
+                    variant: 1,
+                    active_field: None,
+                    fields: vec![cm0],
+                },
+                OPT_CMATCH,
+                O,
+            );
+            let hdr = b.block();
+            let cur_opt = b.block_param(hdr, OPT_CMATCH, O);
+            let acc = b.block_param(hdr, U32, O);
+            b.terminate(
+                entry,
+                RTerm::Goto(BlockTarget::new(hdr, vec![opt0, init_id])),
+            );
+
+            let some_bb = b.block();
+            let next_some = b.block();
+            let next_none = b.block();
+            let exit_bb = b.block();
+
+            let tag = b.op(hdr, OpKind::Discriminant(cur_opt), U32, O);
+            b.terminate(
+                hdr,
+                RTerm::Switch {
+                    scrut: tag,
+                    scrut_ty: U32,
+                    cases: vec![SwitchCase::bare(1, some_bb)],
+                    default: BlockTarget::bare(exit_bb),
+                },
+            );
+            let cm = b.op(
+                some_bb,
+                OpKind::Field {
+                    base: cur_opt,
+                    variant: Some(1),
+                    field: 0,
+                },
+                CMATCH,
+                O,
+            );
+            let cm_schema = b.op(
+                some_bb,
+                OpKind::Field {
+                    base: cm,
+                    variant: None,
+                    field: 0,
+                },
+                REF_SCHEMA,
+                O,
+            );
+            let cm_id = b.op(
+                some_bb,
+                OpKind::Field {
+                    base: cm,
+                    variant: None,
+                    field: 1,
+                },
+                U32,
+                O,
+            );
+            let next_id = b.op(
+                some_bb,
+                OpKind::Binary {
+                    op: BinaryOp::Add,
+                    l: cm_id,
+                    r: c1,
+                    ty: U32,
+                },
+                U32,
+                O,
+            );
+            b.terminate(
+                some_bb,
+                RTerm::Switch {
+                    scrut: cont_flag,
+                    scrut_ty: BOOL,
+                    cases: vec![SwitchCase::bare(1, next_some)],
+                    default: BlockTarget::bare(next_none),
+                },
+            );
+            let cm1 = b.op(
+                next_some,
+                OpKind::Aggregate {
+                    ty: CMATCH,
+                    variant: 0,
+                    active_field: None,
+                    fields: vec![cm_schema, next_id],
+                },
+                CMATCH,
+                O,
+            );
+            let opt1 = b.op(
+                next_some,
+                OpKind::Aggregate {
+                    ty: OPT_CMATCH,
+                    variant: 1,
+                    active_field: None,
+                    fields: vec![cm1],
+                },
+                OPT_CMATCH,
+                O,
+            );
+            b.terminate(
+                next_some,
+                RTerm::Goto(BlockTarget::new(hdr, vec![opt1, next_id])),
+            );
+            let opt_none = b.op(
+                next_none,
+                OpKind::Aggregate {
+                    ty: OPT_CMATCH,
+                    variant: 0,
+                    active_field: None,
+                    fields: Vec::new(),
+                },
+                OPT_CMATCH,
+                O,
+            );
+            b.terminate(
+                next_none,
+                RTerm::Goto(BlockTarget::new(hdr, vec![opt_none, next_id])),
+            );
+            b.terminate(exit_bb, RTerm::Return(Some(acc)));
+
+            let mut func = b.finish();
+            func.verify(&table).expect("pre verify NullNiche CMATCH");
+            let stats = run(&mut func, &table);
+            func.verify(&table).expect("post verify NullNiche CMATCH");
+            assert!(
+                stats.scalarized >= 4,
+                "loop-carried NullNiche Option<CMATCH> must scalarize across enum and payload, got {stats:?}"
+            );
+            for bb in [entry, hdr, some_bb, next_some, next_none] {
+                assert!(
+                    !func.blocks[bb]
+                        .plain_ops
+                        .iter()
+                        .any(|op| matches!(op.kind, OpKind::Aggregate { .. })),
+                    "expected zero Aggregates in bb{} after NullNiche PEA",
+                    bb.0
+                );
+            }
+        }
+
+        // 2. Positive: `Option<&u32>` loop merge (`phi(None, Some(ptr))`) collapses its payload
+        //    param directly to the invariant dominating `ptr` (no dummy `Const(Unit)` phi).
+        {
+            let mut b = FuncBuilder::new(
+                ItemId {
+                    definition: DefinitionId {
+                        crate_id: 1,
+                        local_hash: 481,
+                    },
+                    instantiation: 0,
+                },
+                Signature {
+                    arguments: vec![REF_SCHEMA, BOOL],
+                    result: U32,
+                    abi: AbiSignature {
+                        parameters: 2,
+                        ..AbiSignature::default()
+                    },
+                },
+            );
+            let entry = FuncBuilder::ENTRY;
+            let ptr = b.param(REF_SCHEMA, O);
+            let flag = b.param(BOOL, O);
+            let opt_some = b.op(
+                entry,
+                OpKind::Aggregate {
+                    ty: OPT_REF,
+                    variant: 1,
+                    active_field: None,
+                    fields: vec![ptr],
+                },
+                OPT_REF,
+                O,
+            );
+            let hdr = b.block();
+            let cur = b.block_param(hdr, OPT_REF, O);
+            b.terminate(entry, RTerm::Goto(BlockTarget::new(hdr, vec![opt_some])));
+            let some_bb = b.block();
+            let none_bb = b.block();
+            let tag = b.op(hdr, OpKind::Discriminant(cur), U32, O);
+            b.terminate(
+                hdr,
+                RTerm::Switch {
+                    scrut: tag,
+                    scrut_ty: U32,
+                    cases: vec![SwitchCase::bare(1, some_bb)],
+                    default: BlockTarget::bare(none_bb),
+                },
+            );
+            let p_out = b.op(
+                some_bb,
+                OpKind::Field {
+                    base: cur,
+                    variant: Some(1),
+                    field: 0,
+                },
+                REF_SCHEMA,
+                O,
+            );
+            let loaded = b.op(some_bb, OpKind::Deref(p_out), U32, O);
+            let back_none = b.op(
+                some_bb,
+                OpKind::Aggregate {
+                    ty: OPT_REF,
+                    variant: 0,
+                    active_field: None,
+                    fields: Vec::new(),
+                },
+                OPT_REF,
+                O,
+            );
+            let ret_bb = b.block();
+            b.terminate(
+                some_bb,
+                RTerm::Switch {
+                    scrut: flag,
+                    scrut_ty: BOOL,
+                    cases: vec![SwitchCase::new(1, BlockTarget::new(hdr, vec![back_none]))],
+                    default: BlockTarget::bare(ret_bb),
+                },
+            );
+            b.terminate(ret_bb, RTerm::Return(Some(loaded)));
+            let z = b.op(
+                none_bb,
+                OpKind::Const(ConstTree::Scalar {
+                    bits: 0,
+                    width: IntWidth::W32,
+                }),
+                U32,
+                O,
+            );
+            b.terminate(none_bb, RTerm::Return(Some(z)));
+
+            let mut func = b.finish();
+            func.verify(&table).expect("pre verify Option<&u32>");
+            let stats = run(&mut func, &table);
+            func.verify(&table).expect("post verify Option<&u32>");
+            assert!(
+                stats.scalarized >= 2,
+                "Option<&u32> NullNiche must scalarize, got {stats:?}"
+            );
+            assert!(
+                !func.blocks[hdr]
+                    .params
+                    .iter()
+                    .any(|&p| func.values[p].ty == REF_SCHEMA),
+                "invariant Option<&u32> payload param must collapse to dominating ptr"
+            );
+        }
+
+        // 3. Positive: `Chain { a: Rev(Range), b: Range }` with transparent 1-field `Rev` wrapper
+        //    scalarizes completely.
+        {
+            let mut b = FuncBuilder::new(
+                ItemId {
+                    definition: DefinitionId {
+                        crate_id: 1,
+                        local_hash: 482,
+                    },
+                    instantiation: 0,
+                },
+                Signature {
+                    arguments: vec![U32, U32],
+                    result: U32,
+                    abi: AbiSignature {
+                        parameters: 2,
+                        ..AbiSignature::default()
+                    },
+                },
+            );
+            let entry = FuncBuilder::ENTRY;
+            let s = b.param(U32, O);
+            let e = b.param(U32, O);
+            let r1 = b.op(
+                entry,
+                OpKind::Aggregate {
+                    ty: RANGE,
+                    variant: 0,
+                    active_field: None,
+                    fields: vec![s, e],
+                },
+                RANGE,
+                O,
+            );
+            let rev = b.op(
+                entry,
+                OpKind::Aggregate {
+                    ty: REV_RANGE,
+                    variant: 0,
+                    active_field: None,
+                    fields: vec![r1],
+                },
+                REV_RANGE,
+                O,
+            );
+            let r2 = b.op(
+                entry,
+                OpKind::Aggregate {
+                    ty: RANGE,
+                    variant: 0,
+                    active_field: None,
+                    fields: vec![s, e],
+                },
+                RANGE,
+                O,
+            );
+            let chain = b.op(
+                entry,
+                OpKind::Aggregate {
+                    ty: CHAIN,
+                    variant: 0,
+                    active_field: None,
+                    fields: vec![rev, r2],
+                },
+                CHAIN,
+                O,
+            );
+            let p_rev = b.op(
+                entry,
+                OpKind::BorrowView {
+                    root: Root::Value(chain),
+                    path: vec![
+                        Proj::Field {
+                            field: 0,
+                            ty: REV_RANGE,
+                        },
+                        Proj::Field {
+                            field: 0,
+                            ty: RANGE,
+                        },
+                        Proj::Field { field: 1, ty: U32 },
+                    ],
+                    mutable: false,
+                },
+                MUT_REF_U32,
+                O,
+            );
+            let v = b.op(entry, OpKind::Deref(p_rev), U32, O);
+            b.terminate(entry, RTerm::Return(Some(v)));
+
+            let mut func = b.finish();
+            func.verify(&table).expect("pre verify Chain<Rev<Range>>");
+            let stats = run(&mut func, &table);
+            func.verify(&table).expect("post verify Chain<Rev<Range>>");
+            assert!(
+                stats.scalarized >= 3,
+                "Chain<Rev<Range>, Range> must scalarize through transparent Rev wrapper, got {stats:?}"
+            );
+            assert!(
+                !func.blocks[entry]
+                    .plain_ops
+                    .iter()
+                    .any(|op| matches!(op.kind, OpKind::Aggregate { .. })),
+                "zero Aggregates should remain after scalarizing Chain<Rev<Range>, Range>"
+            );
+        }
+
+        // 4. Negative: NullNiche `Option<CMATCH>` whose `Some` payload immediately escapes as a
+        //    whole object to a `Call` must fail closed (do NOT synthesize wasted `Const(Aggregate)`
+        //    on the `None` branch!).
+        {
+            let mut b = FuncBuilder::new(
+                ItemId {
+                    definition: DefinitionId {
+                        crate_id: 1,
+                        local_hash: 483,
+                    },
+                    instantiation: 0,
+                },
+                Signature {
+                    arguments: vec![REF_SCHEMA, U32, BOOL],
+                    result: U32,
+                    abi: AbiSignature {
+                        parameters: 3,
+                        ..AbiSignature::default()
+                    },
+                },
+            );
+            let entry = FuncBuilder::ENTRY;
+            let schema = b.param(REF_SCHEMA, O);
+            let id = b.param(U32, O);
+            let flag = b.param(BOOL, O);
+            let b_some = b.block();
+            let b_none = b.block();
+            let merge = b.block();
+            let opt_p = b.block_param(merge, OPT_CMATCH, O);
+            b.terminate(
+                entry,
+                RTerm::Switch {
+                    scrut: flag,
+                    scrut_ty: BOOL,
+                    cases: vec![SwitchCase::bare(1, b_some)],
+                    default: BlockTarget::bare(b_none),
+                },
+            );
+            let cm = b.op(
+                b_some,
+                OpKind::Aggregate {
+                    ty: CMATCH,
+                    variant: 0,
+                    active_field: None,
+                    fields: vec![schema, id],
+                },
+                CMATCH,
+                O,
+            );
+            let opt_s = b.op(
+                b_some,
+                OpKind::Aggregate {
+                    ty: OPT_CMATCH,
+                    variant: 1,
+                    active_field: None,
+                    fields: vec![cm],
+                },
+                OPT_CMATCH,
+                O,
+            );
+            b.terminate(b_some, RTerm::Goto(BlockTarget::new(merge, vec![opt_s])));
+            let opt_n = b.op(
+                b_none,
+                OpKind::Aggregate {
+                    ty: OPT_CMATCH,
+                    variant: 0,
+                    active_field: None,
+                    fields: Vec::new(),
+                },
+                OPT_CMATCH,
+                O,
+            );
+            b.terminate(b_none, RTerm::Goto(BlockTarget::new(merge, vec![opt_n])));
+
+            let use_some = b.block();
+            let use_none = b.block();
+            let tag = b.op(merge, OpKind::Discriminant(opt_p), U32, O);
+            b.terminate(
+                merge,
+                RTerm::Switch {
+                    scrut: tag,
+                    scrut_ty: U32,
+                    cases: vec![SwitchCase::bare(1, use_some)],
+                    default: BlockTarget::bare(use_none),
+                },
+            );
+            let extracted = b.op(
+                use_some,
+                OpKind::Field {
+                    base: opt_p,
+                    variant: Some(1),
+                    field: 0,
+                },
+                CMATCH,
+                O,
+            );
+            let res = b.op(
+                use_some,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: ItemId {
+                            definition: DefinitionId {
+                                crate_id: 1,
+                                local_hash: 484,
+                            },
+                            instantiation: 0,
+                        },
+                        link_name: StrId(484),
+                    },
+                    args: vec![extracted],
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Ordinary,
+                },
+                U32,
+                O,
+            );
+            b.terminate(use_some, RTerm::Return(Some(res)));
+            b.terminate(use_none, RTerm::Return(Some(id)));
+
+            let mut func = b.finish();
+            func.verify(&table).expect("pre verify neg NullNiche");
+            let _stats = run(&mut func, &table);
+            func.verify(&table).expect("post verify neg NullNiche");
+            assert!(
+                !func.blocks[b_none]
+                    .plain_ops
+                    .iter()
+                    .any(|op| matches!(op.kind, OpKind::Const(ConstTree::Aggregate { .. }))),
+                "escaping indirect NullNiche payload must NOT synthesize wasted Const(Aggregate) on None edge"
+            );
+        }
     }
 }

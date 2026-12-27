@@ -1435,6 +1435,43 @@ pub(super) fn ty_effectively_needs_drop_for_heap_with_rc_plan(
             }
             return true;
         }
+        // JS-backed `HostHashMap`/`HostHashSet` and default-allocator `StdHashMap`/`StdHashSet`
+        // under unregistered typed heap only need dropping when their keys/values/hasher do.
+        if let TypeKind::Adt { args, .. } = &desc.kind {
+            match desc.boundary_kind() {
+                BoundaryKind::HostHashMap if args.len() == 2 => {
+                    work.push(args[0]);
+                    work.push(args[1]);
+                    continue;
+                }
+                BoundaryKind::HostHashSet if args.len() == 1 => {
+                    work.push(args[0]);
+                    continue;
+                }
+                BoundaryKind::StdHashMap
+                    if args.len() == 3
+                        && desc.allocator() != AllocatorIdentity::Custom
+                        && heap.typed_heap_enabled()
+                        && !heap.non_rc_raw_alloc_reachable() =>
+                {
+                    work.push(args[0]);
+                    work.push(args[1]);
+                    work.push(args[2]);
+                    continue;
+                }
+                BoundaryKind::StdHashSet
+                    if args.len() == 2
+                        && desc.allocator() != AllocatorIdentity::Custom
+                        && heap.typed_heap_enabled()
+                        && !heap.non_rc_raw_alloc_reachable() =>
+                {
+                    work.push(args[0]);
+                    work.push(args[1]);
+                    continue;
+                }
+                _ => {}
+            }
+        }
         // Check `TypeKind::Dynamic` before `has_own_drop()` because trait objects may carry
         // `DropKind::Own`; closed-world CHA proves every concrete vtable's drop is a no-op.
         if let TypeKind::Dynamic {
@@ -1675,6 +1712,37 @@ pub(super) fn extract_vtable_drop_deps(table: &TypeTable, concrete_ty: TypeId) -
             }
             deps.always_needs_drop = true;
             return deps;
+        }
+        if let TypeKind::Adt { args, .. } = &desc.kind {
+            match desc.boundary_kind() {
+                BoundaryKind::HostHashMap if args.len() == 2 => {
+                    work.push(args[0]);
+                    work.push(args[1]);
+                    continue;
+                }
+                BoundaryKind::HostHashSet if args.len() == 1 => {
+                    work.push(args[0]);
+                    continue;
+                }
+                BoundaryKind::StdHashMap
+                    if args.len() == 3 && desc.allocator() != AllocatorIdentity::Custom =>
+                {
+                    deps.needs_unregistered_box = true;
+                    work.push(args[0]);
+                    work.push(args[1]);
+                    work.push(args[2]);
+                    continue;
+                }
+                BoundaryKind::StdHashSet
+                    if args.len() == 2 && desc.allocator() != AllocatorIdentity::Custom =>
+                {
+                    deps.needs_unregistered_box = true;
+                    work.push(args[0]);
+                    work.push(args[1]);
+                    continue;
+                }
+                _ => {}
+            }
         }
         if let TypeKind::Dynamic {
             principal: Some(def),
@@ -8769,6 +8837,301 @@ mod packed_drop_loop_tests {
         assert!(
             cand_bad && disq_bad,
             "escaping as_ptr pointer must disqualify packed_arr_vec"
+        );
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "verifies HostHashMap/HostHashSet/StdHashMap/StdHashSet and committed rcfree Rc<dyn Trait> drop elision and fail-closed controls"
+    )]
+    fn host_hash_containers_and_rcfree_dyn_elide_drop_and_fail_closed() {
+        use mires_object::jir::types::{
+            DropKind, HeapAllocator, LayoutShape, StructBoundaryKind, StructCandidate,
+        };
+        use std::num::NonZeroU64;
+
+        let mut interns = Interns::new();
+        let nz1 = NonZeroU64::new(1).unwrap();
+        let nz4 = NonZeroU64::new(4).unwrap();
+        let nz8 = NonZeroU64::new(8).unwrap();
+
+        let u32_ty = TypeId(1);
+        let drop_ty = TypeId(2);
+        let dyn_ty = TypeId(3);
+        let rc_dyn_ty = TypeId(4);
+        let holder_rc_dyn = TypeId(5);
+        let host_map_clean = TypeId(6);
+        let host_map_drop = TypeId(7);
+        let host_set_clean = TypeId(8);
+        let std_map_clean = TypeId(9);
+        let std_set_clean = TypeId(10);
+        let std_map_drop_hasher = TypeId(11);
+
+        let s_drop = interns.intern_str("CustomDrop");
+        let s_rc = interns.intern_str("Rc");
+        let s_holder = interns.intern_str("Holder");
+        let s_f = interns.intern_str("f");
+        let s_hm = interns.intern_str("HostMap");
+        let s_hs = interns.intern_str("HostSet");
+        let s_sm = interns.intern_str("StdMap");
+        let s_ss = interns.intern_str("StdSet");
+
+        interns.types.insert(TypeDescriptor {
+            id: u32_ty,
+            name: None,
+            kind: TypeKind::Integer {
+                signed: false,
+                width: IntWidth::W32,
+            },
+            layout: LayoutFacts::sized(4, nz4),
+            js: JsFacts::plain(u32_ty),
+        });
+        interns.types.insert(TypeDescriptor {
+            id: drop_ty,
+            name: Some(s_drop),
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 2,
+                },
+                args: Vec::new(),
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: s_drop,
+                    fields: IndexVec::new(),
+                    meta: StructMeta::default(),
+                },
+            },
+            layout: LayoutFacts::sized(4, nz4).with_drop(DropKind::Own),
+            js: JsFacts::plain(drop_ty),
+        });
+        interns.types.insert(TypeDescriptor {
+            id: dyn_ty,
+            name: None,
+            kind: TypeKind::Dynamic {
+                principal: Some(DefinitionId {
+                    crate_id: 1,
+                    local_hash: 3,
+                }),
+                auto: Vec::new(),
+            },
+            layout: LayoutFacts {
+                shape: LayoutShape::Unsized {
+                    prefix_size: 0,
+                    align: nz1,
+                },
+                drop: DropKind::None,
+            },
+            js: JsFacts {
+                is_indirect: true,
+                needs_clone: true,
+                ..JsFacts::plain(dyn_ty)
+            },
+        });
+        interns.types.insert(TypeDescriptor {
+            id: rc_dyn_ty,
+            name: Some(s_rc),
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 2,
+                    local_hash: 4,
+                },
+                args: vec![dyn_ty],
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: s_rc,
+                    fields: IndexVec::new(),
+                    meta: StructMeta {
+                        candidate: StructCandidate::Rc(HeapAllocator::Global),
+                        ..StructMeta::default()
+                    },
+                },
+            },
+            layout: LayoutFacts::sized(8, nz8).with_drop(DropKind::Own),
+            js: JsFacts {
+                is_indirect: true,
+                needs_clone: true,
+                ..JsFacts::plain(rc_dyn_ty)
+            },
+        });
+        interns.types.insert(TypeDescriptor {
+            id: holder_rc_dyn,
+            name: Some(s_holder),
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 5,
+                },
+                args: Vec::new(),
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: s_holder,
+                    fields: IndexVec::from(vec![FieldDescriptor {
+                        key: FieldKey::Name(s_f),
+                        ty: rc_dyn_ty,
+                        offset: 0,
+                    }]),
+                    meta: StructMeta::default(),
+                },
+            },
+            layout: LayoutFacts::sized(8, nz8).with_drop(DropKind::Structural),
+            js: JsFacts {
+                is_indirect: true,
+                needs_clone: true,
+                ..JsFacts::plain(holder_rc_dyn)
+            },
+        });
+
+        for (id, hash, name_s, bk, args) in [
+            (
+                host_map_clean,
+                6u64,
+                s_hm,
+                StructBoundaryKind::HostHashMap,
+                vec![u32_ty, u32_ty],
+            ),
+            (
+                host_map_drop,
+                7u64,
+                s_hm,
+                StructBoundaryKind::HostHashMap,
+                vec![u32_ty, drop_ty],
+            ),
+            (
+                host_set_clean,
+                8u64,
+                s_hs,
+                StructBoundaryKind::HostHashSet,
+                vec![u32_ty],
+            ),
+            (
+                std_map_clean,
+                9u64,
+                s_sm,
+                StructBoundaryKind::StdHashMap,
+                vec![u32_ty, u32_ty, u32_ty],
+            ),
+            (
+                std_set_clean,
+                10u64,
+                s_ss,
+                StructBoundaryKind::StdHashSet,
+                vec![u32_ty, u32_ty],
+            ),
+            (
+                std_map_drop_hasher,
+                11u64,
+                s_sm,
+                StructBoundaryKind::StdHashMap,
+                vec![u32_ty, u32_ty, drop_ty],
+            ),
+        ] {
+            interns.types.insert(TypeDescriptor {
+                id,
+                name: Some(name_s),
+                kind: TypeKind::Adt {
+                    def: DefinitionId {
+                        crate_id: 3,
+                        local_hash: hash,
+                    },
+                    args,
+                    abi: NominalAbi::Rust,
+                    boundary: PinnedBoundary::None,
+                    kind: AdtKind::Struct {
+                        name: name_s,
+                        fields: IndexVec::new(),
+                        meta: StructMeta {
+                            boundary_kind: bk,
+                            ..StructMeta::default()
+                        },
+                    },
+                },
+                layout: LayoutFacts::sized(8, nz8).with_drop(DropKind::Own),
+                js: JsFacts {
+                    is_indirect: true,
+                    needs_clone: true,
+                    ..JsFacts::plain(id)
+                },
+            });
+        }
+
+        let unreg_heap = HeapPlan::test_unregistered();
+        let default_heap = HeapPlan::default();
+        let empty_rcfree = BTreeSet::new();
+        let with_rcfree_dyn = BTreeSet::from([rc_dyn_ty]);
+
+        assert!(!ty_effectively_needs_drop_for_heap(
+            &interns.types,
+            host_map_clean,
+            &default_heap,
+            &empty_rcfree,
+        ));
+        assert!(!ty_effectively_needs_drop_for_heap(
+            &interns.types,
+            host_set_clean,
+            &default_heap,
+            &empty_rcfree,
+        ));
+        assert!(
+            ty_effectively_needs_drop_for_heap(
+                &interns.types,
+                host_map_drop,
+                &unreg_heap,
+                &empty_rcfree,
+            ),
+            "HostHashMap<u32, CustomDrop> MUST fail closed and retain drop obligation"
+        );
+        assert!(!ty_effectively_needs_drop_for_heap(
+            &interns.types,
+            std_map_clean,
+            &unreg_heap,
+            &empty_rcfree,
+        ));
+        assert!(!ty_effectively_needs_drop_for_heap(
+            &interns.types,
+            std_set_clean,
+            &unreg_heap,
+            &empty_rcfree,
+        ));
+        assert!(
+            ty_effectively_needs_drop_for_heap(
+                &interns.types,
+                std_map_drop_hasher,
+                &unreg_heap,
+                &empty_rcfree,
+            ),
+            "StdHashMap<u32, u32, CustomDrop> MUST fail closed and retain drop obligation"
+        );
+        assert!(
+            ty_effectively_needs_drop_for_heap(
+                &interns.types,
+                std_map_clean,
+                &default_heap,
+                &empty_rcfree,
+            ),
+            "StdHashMap when unregistered_box_enabled = false MUST fail closed"
+        );
+        assert!(
+            !ty_effectively_needs_drop_for_heap(
+                &interns.types,
+                holder_rc_dyn,
+                &unreg_heap,
+                &with_rcfree_dyn,
+            ),
+            "struct holding committed rcfree Rc<dyn Trait> must need zero drop / FinalizationRegistry"
+        );
+        assert!(
+            ty_effectively_needs_drop_for_heap(
+                &interns.types,
+                holder_rc_dyn,
+                &unreg_heap,
+                &empty_rcfree,
+            ),
+            "struct holding uncommitted non-noop Rc<dyn Trait> MUST fail closed"
         );
     }
 }

@@ -584,13 +584,47 @@ pub(in crate::opt) fn is_freeze_shared_read_place(
     if !is_freeze_and_non_union_leaf(table, loaded_ty) {
         return false;
     }
-    let cx = FreezeReadCx {
-        func,
-        table,
-        interns,
-        defs,
-        val_flags,
+    is_shared_read_place_path(
+        FreezeReadCx {
+            func,
+            table,
+            interns,
+            defs,
+            val_flags,
+        },
+        root,
+        path,
+        loaded_ty,
+    )
+}
+
+/// Returns `true` iff `(root, path)` reaches a `RepresentationCandidate::Rc` slot strictly
+/// through live shared references without crossing any `UnsafeCell` or union. While the shared
+/// borrow is live, the `Rc` pointer slot itself cannot be overwritten (even if `Rc<T>` is marked
+/// `!Freeze` due to its interior refcount cell), so `Rc::deref` returns a stable `&T`.
+fn is_shared_rc_slot_place(
+    cx: FreezeReadCx<'_>,
+    root: PlaceRoot,
+    path: &[ProjKey],
+    rc_ty: TypeId,
+) -> bool {
+    let Some(desc) = cx.table.get(cx.table.peeled(rc_ty)) else {
+        return false;
     };
+    desc.candidate() == RepresentationCandidate::Rc
+        && !cx.table.crosses_transparent_union(rc_ty)
+        && is_shared_read_place_path(cx, root, path, rc_ty)
+}
+
+fn is_shared_read_place_path(
+    cx: FreezeReadCx<'_>,
+    root: PlaceRoot,
+    path: &[ProjKey],
+    loaded_ty: TypeId,
+) -> bool {
+    let table = cx.table;
+    let interns = cx.interns;
+    let func = cx.func;
     let Some((cur_v, owned_path)) = resolve_freeze_shared_root(cx, root, path) else {
         return false;
     };
@@ -718,7 +752,8 @@ fn recv_is_freeze_shared_read(cx: FreezeReadCx<'_>, std_op: StdReadOp, recv: &Re
                 PlaceRoot::Value(*v),
                 &[ProjKey::Deref],
                 pointee,
-            )
+            ) || (std_op == StdReadOp::RcDeref
+                && is_shared_rc_slot_place(cx, PlaceRoot::Value(*v), &[ProjKey::Deref], pointee))
         }
         RecvKey::Place { root, path } => {
             let Some(target_ty) = safe_place_target_ty(cx.func, cx.table, *root, path) else {
@@ -733,7 +768,8 @@ fn recv_is_freeze_shared_read(cx: FreezeReadCx<'_>, std_op: StdReadOp, recv: &Re
                 *root,
                 path,
                 target_ty,
-            )
+            ) || (std_op == StdReadOp::RcDeref
+                && is_shared_rc_slot_place(cx, *root, path, target_ty))
         }
     }
 }
@@ -754,7 +790,7 @@ fn thin_borrow_is_freeze_shared(
             root,
             path,
             pointee,
-        )
+        ) || is_shared_rc_slot_place(cx, root, path, pointee)
     })
 }
 
@@ -1014,6 +1050,24 @@ fn is_readonly_intrinsic(name: &str) -> bool {
             | "fabsf64"
             | "sqrtf32"
             | "sqrtf64"
+            | "sinf32"
+            | "sinf64"
+            | "cosf32"
+            | "cosf64"
+            | "expf32"
+            | "expf64"
+            | "exp2f32"
+            | "exp2f64"
+            | "logf32"
+            | "logf64"
+            | "log2f32"
+            | "log2f64"
+            | "log10f32"
+            | "log10f64"
+            | "powf32"
+            | "powf64"
+            | "powif32"
+            | "powif64"
             | "floorf32"
             | "floorf64"
             | "ceilf32"
@@ -1068,6 +1122,24 @@ fn is_pure_total_intrinsic(name: &str) -> bool {
             | "fabsf64"
             | "sqrtf32"
             | "sqrtf64"
+            | "sinf32"
+            | "sinf64"
+            | "cosf32"
+            | "cosf64"
+            | "expf32"
+            | "expf64"
+            | "exp2f32"
+            | "exp2f64"
+            | "logf32"
+            | "logf64"
+            | "log2f32"
+            | "log2f64"
+            | "log10f32"
+            | "log10f64"
+            | "powf32"
+            | "powf64"
+            | "powif32"
+            | "powif64"
             | "floorf32"
             | "floorf64"
             | "ceilf32"
@@ -1091,15 +1163,29 @@ fn is_pure_total_intrinsic(name: &str) -> bool {
     )
 }
 
-/// Pure 1- or 2-argument arithmetic/bit/float compiler intrinsics eligible for SSA expression GVN.
-/// Returns `Some((arity, is_commutative))`.
+/// Pure 1- or 2-argument arithmetic/bit/float/pointer compiler intrinsics eligible for SSA
+/// expression GVN. Returns `Some((arity, is_commutative))`.
 pub(super) fn pure_cse_intrinsic_info(name: &str) -> Option<(u8, bool)> {
     Some(match name {
         "wrapping_add" | "wrapping_mul" | "saturating_add" | "unchecked_add" | "unchecked_mul"
         | "disjoint_bitor" | "integer_min" | "integer_max" | "minimumf32" | "maximumf32"
         | "minimumf64" | "maximumf64" => (2, true),
-        "wrapping_sub" | "saturating_sub" | "unchecked_sub" | "unchecked_shl" | "unchecked_shr"
-        | "rotate_left" | "rotate_right" | "copysignf32" | "copysignf64" => (2, false),
+        "wrapping_sub"
+        | "saturating_sub"
+        | "unchecked_sub"
+        | "unchecked_shl"
+        | "unchecked_shr"
+        | "rotate_left"
+        | "rotate_right"
+        | "copysignf32"
+        | "copysignf64"
+        | "powf32"
+        | "powf64"
+        | "powif32"
+        | "powif64"
+        | "offset"
+        | "arith_offset"
+        | "slice_get_unchecked" => (2, false),
         "ctlz"
         | "ctlz_nonzero"
         | "cttz"
@@ -1111,6 +1197,20 @@ pub(super) fn pure_cse_intrinsic_info(name: &str) -> Option<(u8, bool)> {
         | "fabsf64"
         | "sqrtf32"
         | "sqrtf64"
+        | "sinf32"
+        | "sinf64"
+        | "cosf32"
+        | "cosf64"
+        | "expf32"
+        | "expf64"
+        | "exp2f32"
+        | "exp2f64"
+        | "logf32"
+        | "logf64"
+        | "log2f32"
+        | "log2f64"
+        | "log10f32"
+        | "log10f64"
         | "floorf32"
         | "floorf64"
         | "ceilf32"

@@ -8,7 +8,7 @@ use mires_jir_ssa::repr::{Func, OpKind, PreAbi, RBlockId, RCallee, RTerm, ValueI
 use mires_object::jir::interns::Interns;
 use mires_object::jir::origin::CallerLocation;
 use mires_object::jir::semantic::{
-    BodySemantic, CastKind, ConstTree, DropGlue, Signature, StandardOperation,
+    BodySemantic, CastKind, ConstTree, DefinitionId, DropGlue, Signature, StandardOperation,
 };
 use mires_object::jir::types::{
     AdtKind, AllocatorIdentity, BoundaryKind, EnumRepr, FieldKey, IntRepr, IntWidth,
@@ -71,17 +71,21 @@ fn rc_payload_kind(
     table: &TypeTable,
     interns: &Interns,
     payload_ty: TypeId,
-    fat_str: bool,
-    utf16_str_enabled: bool,
-) -> Option<RcPayloadKind> {
+    heap: &crate::analysis::heap::HeapPlan,
+) -> Option<(RcPayloadKind, Option<DefinitionId>)> {
+    let fat_str = heap.fat_str();
+    let utf16_str_enabled = heap.utf16_str_enabled();
     let desc = table.get(payload_ty)?;
     if desc.layout.is_sized() {
         let peeled = table.peeled(payload_ty);
         let zst = table.is_zst(peeled);
-        return Some(RcPayloadKind::Sized {
-            indirect: !zst && table.is_indirect(peeled),
-            zst,
-        });
+        return Some((
+            RcPayloadKind::Sized {
+                indirect: !zst && table.is_indirect(peeled),
+                zst,
+            },
+            None,
+        ));
     }
     let peeled = table.peeled(payload_ty);
     match &table.get(peeled)?.kind {
@@ -100,16 +104,31 @@ fn rc_payload_kind(
                 .flatten();
             let elem_utf16_str =
                 utf16_str_enabled && crate::analysis::utf16_str::is_u16_ty(table, *elem_ty);
-            Some(RcPayloadKind::Slice {
-                elem_ty: *elem_ty,
-                elem_zst,
-                elem_align,
-                elem_indirect,
-                elem_ta,
-                elem_utf16_str,
-            })
+            Some((
+                RcPayloadKind::Slice {
+                    elem_ty: *elem_ty,
+                    elem_zst,
+                    elem_align,
+                    elem_indirect,
+                    elem_ta,
+                    elem_utf16_str,
+                },
+                None,
+            ))
         }
-        TypeKind::Str if !fat_str => Some(RcPayloadKind::Str),
+        TypeKind::Str if !fat_str => Some((RcPayloadKind::Str, None)),
+        // CHA-closed `Rc<dyn Trait>` (`rcfree` only): allowed when closed-world CHA proves every
+        // concrete implementor's drop is a no-op (`noop_drop_dyn_principals`).
+        TypeKind::Dynamic {
+            principal: Some(def),
+            ..
+        } if heap.is_noop_drop_dyn_principal(*def) => Some((
+            RcPayloadKind::Sized {
+                indirect: true,
+                zst: false,
+            },
+            Some(*def),
+        )),
         TypeKind::Str
         | TypeKind::Dynamic { .. }
         | TypeKind::Foreign(_)
@@ -441,9 +460,15 @@ fn valid_rc_ty(
     table: &TypeTable,
     interns: &Interns,
     ty: TypeId,
-    fat_str: bool,
-    utf16_str_enabled: bool,
-) -> Option<(bool, bool, TypeId, RcPayloadKind, bool)> {
+    heap: &crate::analysis::heap::HeapPlan,
+) -> Option<(
+    bool,
+    bool,
+    TypeId,
+    RcPayloadKind,
+    Option<DefinitionId>,
+    bool,
+)> {
     let desc = table.get(ty)?;
     let is_arc = match desc.candidate() {
         RepresentationCandidate::Rc => false,
@@ -474,12 +499,13 @@ fn valid_rc_ty(
     let rc_direct = !table.is_indirect(ty);
     let payload_ty = adt_first_arg(table, ty)?;
     let payload_needs_drop = table.get(payload_ty)?.layout.needs_drop();
-    let payload_kind = rc_payload_kind(table, interns, payload_ty, fat_str, utf16_str_enabled)?;
+    let (payload_kind, dyn_principal) = rc_payload_kind(table, interns, payload_ty, heap)?;
     Some((
         is_arc,
         rc_direct,
         payload_ty,
         payload_kind,
+        dyn_principal,
         payload_needs_drop,
     ))
 }
@@ -1234,11 +1260,16 @@ pub(super) struct Discovery {
     pub(super) cell_candidates: BTreeMap<TypeId, CellCandidate>,
     pub(super) supported_rc_items: BTreeMap<JsName, SupportedRcItem>,
     pub(super) supported_cell_items: BTreeMap<JsName, SupportedCellItem>,
+    /// `Rc::ptr_eq` / `Arc::ptr_eq` items (plus pure forwarding wrappers) on `Rc<str>` /
+    /// `Arc<str>` that require every reachable call site to be a verified `PartialEq` shortcut.
+    pub(super) rc_str_ptr_eq_items: BTreeSet<JsName>,
     /// Maps UNPEELED guard `TypeId` (`Ref`/`RefMut`/`MutexGuard`/`RwLockReadGuard`/
     /// `RwLockWriteGuard`) to its owning cell `TypeId`.
     pub(super) guard_to_cell: BTreeMap<TypeId, TypeId>,
     /// Maps UNPEELED `LockResult<Guard>` / `TryLockResult<Guard>` `TypeId` to its owning cell.
     pub(super) guard_result_to_cell: BTreeMap<TypeId, TypeId>,
+    /// Maps UNPEELED `Option<Guard>` `TypeId` to `(owning_cell_ty, some_variant_idx)`.
+    pub(super) guard_option_to_cell: BTreeMap<TypeId, (TypeId, u32)>,
     /// Maps UNPEELED `PoisonError<Guard>` / `TryLockError<Guard>` `TypeId` to its owning cell.
     pub(super) guard_err_to_cell: BTreeMap<TypeId, TypeId>,
 }
@@ -1953,9 +1984,11 @@ struct DiscoveryBuilder<'a, F> {
     cell_candidates: BTreeMap<TypeId, CellCandidate>,
     supported_rc_items: BTreeMap<JsName, SupportedRcItem>,
     supported_cell_items: BTreeMap<JsName, SupportedCellItem>,
+    rc_str_ptr_eq_items: BTreeSet<JsName>,
     payload_to_cell: BTreeMap<(CellKind, TypeId), Option<TypeId>>,
     guard_to_cell: BTreeMap<TypeId, TypeId>,
     guard_result_to_cell: BTreeMap<TypeId, TypeId>,
+    guard_option_to_cell: BTreeMap<TypeId, (TypeId, u32)>,
     guard_err_to_cell: BTreeMap<TypeId, TypeId>,
     pending_guards: Vec<PendingGuardItem>,
     pending_other_drop_glues: Vec<(JsName, TypeId)>,
@@ -1989,9 +2022,11 @@ impl<'a, F: Borrow<Func>> DiscoveryBuilder<'a, F> {
             cell_candidates: BTreeMap::new(),
             supported_rc_items: BTreeMap::new(),
             supported_cell_items: BTreeMap::new(),
+            rc_str_ptr_eq_items: BTreeSet::new(),
             payload_to_cell: BTreeMap::new(),
             guard_to_cell: BTreeMap::new(),
             guard_result_to_cell: BTreeMap::new(),
+            guard_option_to_cell: BTreeMap::new(),
             guard_err_to_cell: BTreeMap::new(),
             pending_guards: Vec::new(),
             pending_other_drop_glues: Vec::new(),
@@ -2037,10 +2072,31 @@ impl<'a, F: Borrow<Func>> DiscoveryBuilder<'a, F> {
         interns: &Interns,
         sig: &Signature,
         kind: RcOpKind,
-        payload: (TypeId, &RcPayloadKind),
+        payload: (TypeId, &RcPayloadKind, Option<DefinitionId>),
     ) -> RcOpValidation {
-        let (payload_ty, payload_kind) = payload;
+        let (payload_ty, payload_kind, dyn_principal) = payload;
         let types = &interns.types;
+        if dyn_principal.is_some() {
+            return match kind {
+                RcOpKind::Clone | RcOpKind::Deref | RcOpKind::Drop | RcOpKind::DropGlue => {
+                    RcOpValidation::RequireFree
+                }
+                RcOpKind::New
+                | RcOpKind::FromVec
+                | RcOpKind::FromSliceCopy
+                | RcOpKind::FromBox
+                | RcOpKind::FromStr
+                | RcOpKind::FromString
+                | RcOpKind::SameAlloc
+                | RcOpKind::PtrEq
+                | RcOpKind::StrongCount
+                | RcOpKind::GetMut
+                | RcOpKind::MakeMut
+                | RcOpKind::TryUnwrap => {
+                    RcOpValidation::Decline("legality.rc-dyn-op unsupported op on Rc<dyn Trait>")
+                }
+            };
+        }
         match kind {
             RcOpKind::New => {
                 if matches!(payload_kind, RcPayloadKind::Sized { indirect, zst } if !(*indirect && *zst))
@@ -2164,14 +2220,20 @@ impl<'a, F: Borrow<Func>> DiscoveryBuilder<'a, F> {
                 }
             }
             RcOpKind::PtrEq => match payload_kind {
+                // `Rc::ptr_eq` on `Rc<str>` is provisionally admitted for `rcfree` ONLY when
+                // every reachable caller is audited as a pure `PartialEq` identity shortcut
+                // (`ptr_eq(a, b) || *a == *b` / `!ptr_eq(a, b) && *a != *b`), where value-equal
+                // JS strings (`a === b`) are 100% observationally identical. Any non-`PartialEq`
+                // caller or escape fails closed in `audit.rs`.
+                RcPayloadKind::Str => RcOpValidation::RequireFree,
                 // `Rc::ptr_eq(a, b)` must return `false` for two distinct allocations even when
-                // their values are equal. JS strings compare by value, and empty/ZST/UTF-16 slices
-                // can share backing buffers or string values.
-                RcPayloadKind::Str
-                | RcPayloadKind::Slice { .. }
-                | RcPayloadKind::Counted { .. } => RcOpValidation::Decline(
-                    "legality.rc-ptr-eq requires sized payload with unique object identity",
-                ),
+                // their values are equal. Empty/ZST/UTF-16 slices can share backing buffers or
+                // string values.
+                RcPayloadKind::Slice { .. } | RcPayloadKind::Counted { .. } => {
+                    RcOpValidation::Decline(
+                        "legality.rc-ptr-eq requires sized payload with unique object identity",
+                    )
+                }
                 // Direct scalars and ZSTs allocate a fresh 1-element JS array slot
                 // `{ $b: [v], $o: 0 }` on every `Rc::new` (or fresh `{ $rc, v }` in `rc_counted`).
                 RcPayloadKind::Sized {
@@ -2211,7 +2273,14 @@ impl<'a, F: Borrow<Func>> DiscoveryBuilder<'a, F> {
                 } => RcOpValidation::Decline("legality.rc-ptr-eq unexpected indirect zst payload"),
             },
             RcOpKind::StrongCount | RcOpKind::GetMut | RcOpKind::MakeMut | RcOpKind::TryUnwrap => {
-                self.validate_rc_counted_op(name, rc_ty, interns, sig, kind, payload)
+                self.validate_rc_counted_op(
+                    name,
+                    rc_ty,
+                    interns,
+                    sig,
+                    kind,
+                    (payload_ty, payload_kind),
+                )
             }
             RcOpKind::Clone
             | RcOpKind::Deref
@@ -2386,28 +2455,30 @@ impl<'a, F: Borrow<Func>> DiscoveryBuilder<'a, F> {
             }
             RcTypeSource::ArgDeref => deref_unpeeled(types, sig.arguments[0]),
         };
-        let Some((is_arc, rc_direct, payload_ty, payload_kind, payload_needs_drop)) = valid_rc_ty(
-            types,
-            interns,
-            rc_ty,
-            self.cx.heap.fat_str(),
-            self.cx.heap.utf16_str_enabled(),
-        ) else {
+        let Some((is_arc, rc_direct, payload_ty, payload_kind, dyn_principal, payload_needs_drop)) =
+            valid_rc_ty(types, interns, rc_ty, self.cx.heap)
+        else {
             return;
         };
         let peeled_payload = types.peeled(payload_ty);
         let elem_drop_glue =
             self.resolve_elem_drop_glue(payload_ty, peeled_payload, payload_needs_drop);
-        let payload_support =
-            intrusive_rc_payload_support(types, interns, payload_ty, self.cx.heap);
+        let payload_support = if dyn_principal.is_some() {
+            IntrusivePayloadSupport::None
+        } else {
+            intrusive_rc_payload_support(types, interns, payload_ty, self.cx.heap)
+        };
         let intrusive_eligible = !is_intrusive_disqualifying_rc_op(spec.op, payload_support);
+        let is_rc_str_ptr_eq = spec.op == RcOpKind::PtrEq
+            && payload_kind == RcPayloadKind::Str
+            && dyn_principal.is_none();
         match self.validate_rc_std_op(
             name,
             rc_ty,
             interns,
             sig,
             spec.op,
-            (payload_ty, &payload_kind),
+            (payload_ty, &payload_kind, dyn_principal),
         ) {
             RcOpValidation::Decline(reason) => {
                 self.rc_candidates
@@ -2423,6 +2494,7 @@ impl<'a, F: Borrow<Func>> DiscoveryBuilder<'a, F> {
                         rc_direct,
                         payload_ty,
                         payload_kind,
+                        dyn_principal,
                         payload_needs_drop,
                         elem_drop_glue,
                         intrusive: RcIntrusiveMode::Disqualified,
@@ -2435,6 +2507,7 @@ impl<'a, F: Borrow<Func>> DiscoveryBuilder<'a, F> {
                     rc_direct,
                     payload_ty,
                     payload_kind,
+                    dyn_principal,
                     payload_needs_drop,
                     elem_drop_glue,
                     intrusive: RcIntrusiveMode::from_bool(intrusive_eligible),
@@ -2460,6 +2533,7 @@ impl<'a, F: Borrow<Func>> DiscoveryBuilder<'a, F> {
                     rc_direct,
                     payload_ty,
                     payload_kind,
+                    dyn_principal,
                     payload_needs_drop,
                     elem_drop_glue,
                     intrusive: RcIntrusiveMode::Disqualified,
@@ -2471,6 +2545,9 @@ impl<'a, F: Borrow<Func>> DiscoveryBuilder<'a, F> {
                         "legality.rc-tier-conflict unsized op incompatible with rc_counted",
                     );
                     return;
+                }
+                if is_rc_str_ptr_eq {
+                    self.rc_str_ptr_eq_items.insert(name.clone());
                 }
                 self.supported_rc_items.insert(
                     name.clone(),
@@ -2495,6 +2572,7 @@ impl<'a, F: Borrow<Func>> DiscoveryBuilder<'a, F> {
                     rc_direct,
                     payload_ty,
                     payload_kind,
+                    dyn_principal,
                     payload_needs_drop,
                     elem_drop_glue,
                     intrusive: RcIntrusiveMode::from_bool(intrusive_ok),
@@ -2676,26 +2754,27 @@ impl<'a, F: Borrow<Func>> DiscoveryBuilder<'a, F> {
             RepresentationCandidate::Rc | RepresentationCandidate::Arc
                 if self.default_allocator =>
             {
-                if let Some((is_arc, rc_direct, payload_ty, payload_kind, payload_needs_drop)) =
-                    valid_rc_ty(
-                        types,
-                        interns,
-                        ty,
-                        self.cx.heap.fat_str(),
-                        self.cx.heap.utf16_str_enabled(),
-                    )
+                if let Some((
+                    is_arc,
+                    rc_direct,
+                    payload_ty,
+                    payload_kind,
+                    dyn_principal,
+                    payload_needs_drop,
+                )) = valid_rc_ty(types, interns, ty, self.cx.heap)
                 {
                     let peeled_payload = types.peeled(payload_ty);
                     let elem_drop_glue =
                         self.resolve_elem_drop_glue(payload_ty, peeled_payload, payload_needs_drop);
-                    let intrusive_eligible =
-                        intrusive_rc_payload_support(types, interns, payload_ty, self.cx.heap)
+                    let intrusive_eligible = dyn_principal.is_none()
+                        && intrusive_rc_payload_support(types, interns, payload_ty, self.cx.heap)
                             != IntrusivePayloadSupport::None;
                     let entry = self.rc_candidates.entry(ty).or_insert(RcCandidate {
                         is_arc,
                         rc_direct,
                         payload_ty,
                         payload_kind,
+                        dyn_principal,
                         payload_needs_drop,
                         elem_drop_glue,
                         intrusive: RcIntrusiveMode::from_bool(intrusive_eligible),
@@ -2957,6 +3036,14 @@ impl<'a, F: Borrow<Func>> DiscoveryBuilder<'a, F> {
                 break;
             }
             for (name, info) in newly_matched {
+                if info.op == RcOpKind::PtrEq
+                    && self
+                        .rc_candidates
+                        .get(&info.rc_ty)
+                        .is_some_and(|c| c.payload_kind == RcPayloadKind::Str)
+                {
+                    self.rc_str_ptr_eq_items.insert(name.clone());
+                }
                 self.supported_rc_items.insert(name, info);
             }
         }
@@ -3021,12 +3108,75 @@ impl<'a, F: Borrow<Func>> DiscoveryBuilder<'a, F> {
             }
         }
 
-        // Attach `DropGlue(LockResult<Guard> | TryLockResult<Guard> | PoisonError<Guard> | TryLockError<Guard>)`.
+        // Also discover `Option<Guard>` types (2-variant `BoundaryKind::Option` enums with one
+        // empty `None` variant and one single-field `Some(guard)` variant where `guard` belongs
+        // to an active `RefCell`/`Mutex`/`RwLock` candidate) so `DropGlue(Option<Ref<T>>)` /
+        // `DropGlue(Option<RefMut<T>>)` registers as a valid no-op borrow-release glue rather
+        // than failing `sig_guards`, while still rejecting non-drop-glue `Option<Guard>` escapes.
+        if !self.guard_to_cell.is_empty() {
+            for name in self.live {
+                let Some(interns) = self.table.get(name).and_then(|i| i.jir.interns()) else {
+                    continue;
+                };
+                let types = &interns.types;
+                for desc in types.iter() {
+                    if desc.boundary_kind() != BoundaryKind::Option
+                        || self.guard_option_to_cell.contains_key(&desc.id)
+                    {
+                        continue;
+                    }
+                    let TypeKind::Adt {
+                        kind: AdtKind::Enum { variants, .. },
+                        ..
+                    } = &desc.kind
+                    else {
+                        continue;
+                    };
+                    if variants.len() != 2 {
+                        continue;
+                    }
+                    let mut empty_seen = false;
+                    let mut some_match: Option<(TypeId, u32)> = None;
+                    let mut valid = true;
+                    for (vi, v) in variants.iter().enumerate() {
+                        let mut non_zst = v.fields.iter().filter(|f| !types.is_zst(f.ty));
+                        match (non_zst.next(), non_zst.next()) {
+                            (None, _) => {
+                                if empty_seen {
+                                    valid = false;
+                                }
+                                empty_seen = true;
+                            }
+                            (Some(f), None) => {
+                                if some_match.is_some() {
+                                    valid = false;
+                                } else if let Some(&cell_ty) = self.guard_to_cell.get(&f.ty) {
+                                    some_match = Some((cell_ty, vi as u32));
+                                } else {
+                                    valid = false;
+                                }
+                            }
+                            _ => {
+                                valid = false;
+                            }
+                        }
+                    }
+                    if valid && empty_seen {
+                        if let Some((cell_ty, some_v)) = some_match {
+                            self.guard_option_to_cell.insert(desc.id, (cell_ty, some_v));
+                        }
+                    }
+                }
+            }
+        }
+
+        // Attach `DropGlue(LockResult<Guard> | TryLockResult<Guard> | Option<Guard> | PoisonError<Guard> | TryLockError<Guard>)`.
         for (name, ty) in self.pending_other_drop_glues {
             let cell_ty = self
                 .guard_result_to_cell
                 .get(&ty)
                 .copied()
+                .or_else(|| self.guard_option_to_cell.get(&ty).map(|&(c, _)| c))
                 .or_else(|| self.guard_err_to_cell.get(&ty).copied());
             if let Some(cell_ty) = cell_ty {
                 self.supported_cell_items.insert(
@@ -3047,8 +3197,10 @@ impl<'a, F: Borrow<Func>> DiscoveryBuilder<'a, F> {
             cell_candidates: self.cell_candidates,
             supported_rc_items: self.supported_rc_items,
             supported_cell_items: self.supported_cell_items,
+            rc_str_ptr_eq_items: self.rc_str_ptr_eq_items,
             guard_to_cell: self.guard_to_cell,
             guard_result_to_cell: self.guard_result_to_cell,
+            guard_option_to_cell: self.guard_option_to_cell,
             guard_err_to_cell: self.guard_err_to_cell,
         }
     }
@@ -3356,7 +3508,15 @@ pub(super) fn payload_is_drop_free(
                     }
                 }
             }
-            // Fail closed on unions, opaque ADTs, closures/coroutines, trait objects, and any
+            TypeKind::Closure { upvars, .. } => {
+                for &u in upvars {
+                    stack.push(u);
+                }
+            }
+            TypeKind::Pattern(base) => {
+                stack.push(*base);
+            }
+            // Fail closed on unions, opaque ADTs, coroutines, unverified trait objects, and any
             // other non-structurally-decomposable type that reported `needs_drop()`.
             TypeKind::Adt {
                 kind: AdtKind::Union { .. } | AdtKind::Opaque,
@@ -3370,12 +3530,10 @@ pub(super) fn payload_is_drop_free(
             | TypeKind::Never
             | TypeKind::Reference { .. }
             | TypeKind::RawPointer { .. }
-            | TypeKind::Pattern(_)
             | TypeKind::Opaque
             | TypeKind::FnDef { .. }
             | TypeKind::FnPtr { .. }
             | TypeKind::Dynamic { .. }
-            | TypeKind::Closure { .. }
             | TypeKind::Coroutine(_)
             | TypeKind::CoroutineClosure { .. }
             | TypeKind::Foreign(_) => return false,

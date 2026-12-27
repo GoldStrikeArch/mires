@@ -947,7 +947,7 @@ impl CollectionEmitter<'_, '_> {
             return Err(SemanticDecline::WrongReturnType);
         }
         if self.is_set() {
-            if matches!(self.validated.k_kind, KeyKind::RcStr) {
+            if matches!(self.validated.k_kind, KeyKind::RcStr) && self.cfg.preserve_key {
                 return Err(SemanticDecline::WrongArgumentType(0));
             }
             if self.adaptive_str {
@@ -2175,19 +2175,27 @@ impl CollectionEmitter<'_, '_> {
             if self.iter.is_snapshot() {
                 let arr = jsast::cond(
                     jsast::binary(
-                        BinOp::StrictNe,
-                        jsast::member(map_expr.clone(), "d"),
-                        jsast::null(),
+                        BinOp::StrictEq,
+                        jsast::member(map_expr.clone(), "size"),
+                        jsast::num(0),
                     ),
-                    dict_arr,
-                    jsast::method_call(
-                        jsast::id("Array"),
-                        "from",
-                        vec![jsast::method_call(
-                            jsast::member(map_expr, "m"),
-                            method,
-                            vec![],
-                        )],
+                    jsast::array(vec![]),
+                    jsast::cond(
+                        jsast::binary(
+                            BinOp::StrictNe,
+                            jsast::member(map_expr.clone(), "d"),
+                            jsast::null(),
+                        ),
+                        dict_arr,
+                        jsast::method_call(
+                            jsast::id("Array"),
+                            "from",
+                            vec![jsast::method_call(
+                                jsast::member(map_expr, "m"),
+                                method,
+                                vec![],
+                            )],
+                        ),
                     ),
                 );
                 stmts.push(jsast::ret(jsast::object_of(vec![
@@ -2212,10 +2220,18 @@ impl CollectionEmitter<'_, '_> {
             return Ok(stmts);
         }
         if self.iter.is_snapshot() {
-            let arr = jsast::method_call(
-                jsast::id("Array"),
-                "from",
-                vec![jsast::method_call(map_expr, method, vec![])],
+            let arr = jsast::cond(
+                jsast::binary(
+                    BinOp::StrictEq,
+                    jsast::member(map_expr.clone(), "size"),
+                    jsast::num(0),
+                ),
+                jsast::array(vec![]),
+                jsast::method_call(
+                    jsast::id("Array"),
+                    "from",
+                    vec![jsast::method_call(map_expr, method, vec![])],
+                ),
             );
             stmts.push(jsast::ret(jsast::object_of(vec![
                 ("a", arr),

@@ -10122,3 +10122,686 @@ fn masked_loop_iv_and_transitive_bitmask_bounds_eliminate_with_witnesses() {
         );
     }
 }
+
+#[test]
+fn signed_and_unsigned_sub_add_overflow_flag_proofs_and_fail_closed() {
+    const I32: TypeId = TypeId(20);
+    const BOOL: TypeId = TypeId(21);
+    const I32_OVF: TypeId = TypeId(22);
+    const U32_OVF: TypeId = TypeId(23);
+
+    let mut tbl = table();
+    let sized = LayoutFacts::unknown(true);
+    let mut i32_js = JsFacts::plain(I32);
+    i32_js.shape = JsShape::Int(IntFacts {
+        signed: true,
+        width: IntWidth::W32,
+    });
+    tbl.insert(TypeDescriptor {
+        id: I32,
+        name: None,
+        kind: TypeKind::Integer {
+            signed: true,
+            width: IntWidth::W32,
+        },
+        layout: sized,
+        js: i32_js,
+    });
+    tbl.insert(TypeDescriptor {
+        id: BOOL,
+        name: None,
+        kind: TypeKind::Bool,
+        layout: sized,
+        js: JsFacts::plain(BOOL),
+    });
+    tbl.insert(TypeDescriptor {
+        id: I32_OVF,
+        name: None,
+        kind: TypeKind::Tuple(vec![I32, BOOL]),
+        layout: sized,
+        js: JsFacts::plain(I32_OVF),
+    });
+    tbl.insert(TypeDescriptor {
+        id: U32_OVF,
+        name: None,
+        kind: TypeKind::Tuple(vec![U32, BOOL]),
+        layout: sized,
+        js: JsFacts::plain(U32_OVF),
+    });
+
+    // 1. Signed `a < b` folds BOTH `SubWithOverflow(b, 1).1` AND `AddWithOverflow(a, 1).1` to
+    //    `false`, while unguarded fails closed (since `i32::MIN - 1` / `i32::MAX + 1` overflow).
+    for guarded in [true, false] {
+        let mut b = builder();
+        let entry = FuncBuilder::ENTRY;
+        let body = b.block();
+        let exit = b.block();
+        let a = b.param(I32, NO_ORIGIN);
+        let bv = b.param(I32, NO_ORIGIN);
+        let one = b.op(
+            entry,
+            OpKind::Const(ConstTree::Scalar {
+                bits: 1,
+                width: IntWidth::W32,
+            }),
+            I32,
+            NO_ORIGIN,
+        );
+        if guarded {
+            let lt = b.op(
+                entry,
+                OpKind::Binary {
+                    op: BinaryOp::Lt,
+                    l: a,
+                    r: bv,
+                    ty: I32,
+                },
+                BOOL,
+                NO_ORIGIN,
+            );
+            b.terminate(
+                entry,
+                RTerm::Switch {
+                    scrut: lt,
+                    scrut_ty: BOOL,
+                    cases: vec![SwitchCase::bare(0, exit)],
+                    default: BlockTarget::bare(body),
+                },
+            );
+        } else {
+            b.terminate(entry, RTerm::Goto(BlockTarget::bare(body)));
+        }
+        let sub_pair = b.op(
+            body,
+            OpKind::Binary {
+                op: BinaryOp::SubWithOverflow,
+                l: bv,
+                r: one,
+                ty: I32,
+            },
+            I32_OVF,
+            NO_ORIGIN,
+        );
+        let sub_ovf = b.op(
+            body,
+            OpKind::Field {
+                base: sub_pair,
+                variant: None,
+                field: 1,
+            },
+            BOOL,
+            NO_ORIGIN,
+        );
+        let add_pair = b.op(
+            body,
+            OpKind::Binary {
+                op: BinaryOp::AddWithOverflow,
+                l: a,
+                r: one,
+                ty: I32,
+            },
+            I32_OVF,
+            NO_ORIGIN,
+        );
+        let add_ovf = b.op(
+            body,
+            OpKind::Field {
+                base: add_pair,
+                variant: None,
+                field: 1,
+            },
+            BOOL,
+            NO_ORIGIN,
+        );
+        let _both = b.op(
+            body,
+            OpKind::Binary {
+                op: BinaryOp::BitOr,
+                l: sub_ovf,
+                r: add_ovf,
+                ty: BOOL,
+            },
+            BOOL,
+            NO_ORIGIN,
+        );
+        let z_body = constant(&mut b, body, 0);
+        b.terminate(body, RTerm::Return(Some(z_body)));
+        let z_exit = constant(&mut b, exit, 0);
+        b.terminate(exit, RTerm::Return(Some(z_exit)));
+
+        let mut func = finished(b);
+        func.verify(&tbl).expect("pre verify signed ovf");
+        let mut ws = WitnessBatch::new();
+        let stats = run(&mut func, &tbl, &mut ws);
+        func.verify(&tbl).expect("post verify signed ovf");
+        ws.check(&func, &tbl).expect("witness valid");
+        let is_const_false = |v: ValueId| {
+            func.blocks[body].plain_ops.iter().any(|op| {
+                op.result == Some(v)
+                    && matches!(op.kind, OpKind::Const(ConstTree::Scalar { bits: 0, .. }))
+            })
+        };
+        assert_eq!(
+            is_const_false(sub_ovf),
+            guarded,
+            "guarded={guarded}: SubWithOverflow(b, 1).1 fold mismatch (stats={stats:?})"
+        );
+        assert_eq!(
+            is_const_false(add_ovf),
+            guarded,
+            "guarded={guarded}: AddWithOverflow(a, 1).1 fold mismatch (stats={stats:?})"
+        );
+    }
+
+    // 2. Unsigned `a <= b` folds `SubWithOverflow(b, a).1` to `false`; unguarded fails closed.
+    for guarded in [true, false] {
+        let mut b = builder();
+        let entry = FuncBuilder::ENTRY;
+        let body = b.block();
+        let exit = b.block();
+        let a = b.param(U32, NO_ORIGIN);
+        let bv = b.param(U32, NO_ORIGIN);
+        if guarded {
+            let le = b.op(
+                entry,
+                OpKind::Binary {
+                    op: BinaryOp::Le,
+                    l: a,
+                    r: bv,
+                    ty: U32,
+                },
+                BOOL,
+                NO_ORIGIN,
+            );
+            b.terminate(
+                entry,
+                RTerm::Switch {
+                    scrut: le,
+                    scrut_ty: BOOL,
+                    cases: vec![SwitchCase::bare(0, exit)],
+                    default: BlockTarget::bare(body),
+                },
+            );
+        } else {
+            b.terminate(entry, RTerm::Goto(BlockTarget::bare(body)));
+        }
+        let sub_pair = b.op(
+            body,
+            OpKind::Binary {
+                op: BinaryOp::SubWithOverflow,
+                l: bv,
+                r: a,
+                ty: U32,
+            },
+            U32_OVF,
+            NO_ORIGIN,
+        );
+        let sub_ovf = b.op(
+            body,
+            OpKind::Field {
+                base: sub_pair,
+                variant: None,
+                field: 1,
+            },
+            BOOL,
+            NO_ORIGIN,
+        );
+        let z_body = constant(&mut b, body, 0);
+        b.terminate(body, RTerm::Return(Some(z_body)));
+        let z_exit = constant(&mut b, exit, 0);
+        b.terminate(exit, RTerm::Return(Some(z_exit)));
+
+        let mut func = finished(b);
+        let mut ws = WitnessBatch::new();
+        let _stats = run(&mut func, &tbl, &mut ws);
+        ws.check(&func, &tbl).expect("witness valid");
+        let folded = func.blocks[body].plain_ops.iter().any(|op| {
+            op.result == Some(sub_ovf)
+                && matches!(op.kind, OpKind::Const(ConstTree::Scalar { bits: 0, .. }))
+        });
+        assert_eq!(
+            folded, guarded,
+            "unsigned SubWithOverflow(b, a).1 guarded={guarded}"
+        );
+    }
+}
+
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "bundled signed and unsigned reverse range loop bounds-check positive and fail-closed negative tests"
+)]
+fn signed_and_unsigned_reverse_range_loop_bounds_checks_and_witnesses() {
+    const I32: TypeId = TypeId(20);
+    const BOOL: TypeId = TypeId(21);
+    const I32_OVF: TypeId = TypeId(22);
+    const U32_OVF: TypeId = TypeId(23);
+
+    let mut tbl = table();
+    let sized = LayoutFacts::unknown(true);
+    let mut i32_js = JsFacts::plain(I32);
+    i32_js.shape = JsShape::Int(IntFacts {
+        signed: true,
+        width: IntWidth::W32,
+    });
+    tbl.insert(TypeDescriptor {
+        id: I32,
+        name: None,
+        kind: TypeKind::Integer {
+            signed: true,
+            width: IntWidth::W32,
+        },
+        layout: sized,
+        js: i32_js,
+    });
+    tbl.insert(TypeDescriptor {
+        id: BOOL,
+        name: None,
+        kind: TypeKind::Bool,
+        layout: sized,
+        js: JsFacts::plain(BOOL),
+    });
+    tbl.insert(TypeDescriptor {
+        id: I32_OVF,
+        name: None,
+        kind: TypeKind::Tuple(vec![I32, BOOL]),
+        layout: sized,
+        js: JsFacts::plain(I32_OVF),
+    });
+    tbl.insert(TypeDescriptor {
+        id: U32_OVF,
+        name: None,
+        kind: TypeKind::Tuple(vec![U32, BOOL]),
+        layout: sized,
+        js: JsFacts::plain(U32_OVF),
+    });
+
+    // 1. Signed reverse range loop `0 <= start <= j < end <= (len_u as i32)`:
+    //    folds `j >= 0`, `j < (len_u as i32)`, `SubWithOverflow(p_end, 1).1 == false`, AND
+    //    `(j as u32) < len_u == true`. Without `0 <= start`, fails closed on `j >= 0` & `(j as u32) < len_u`!
+    for has_nonneg_start in [true, false] {
+        let mut b = builder();
+        let entry = FuncBuilder::ENTRY;
+        let pre = b.block();
+        let hdr = b.block();
+        let body = b.block();
+        let exit = b.block();
+        let slice = b.param(REF_SLICE, NO_ORIGIN);
+        let start = b.param(I32, NO_ORIGIN);
+        let end = b.param(I32, NO_ORIGIN);
+        let c0 = b.op(
+            entry,
+            OpKind::Const(ConstTree::Scalar {
+                bits: 0,
+                width: IntWidth::W32,
+            }),
+            I32,
+            NO_ORIGIN,
+        );
+        let c1 = b.op(
+            entry,
+            OpKind::Const(ConstTree::Scalar {
+                bits: 1,
+                width: IntWidth::W32,
+            }),
+            I32,
+            NO_ORIGIN,
+        );
+        let len_u = b.op(
+            entry,
+            OpKind::Unary {
+                op: UnaryOp::PtrMetadata,
+                v: slice,
+                ty: REF_SLICE,
+            },
+            U32,
+            NO_ORIGIN,
+        );
+        let len_s = b.op(
+            entry,
+            OpKind::Cast {
+                kind: CastKind::IntToInt,
+                v: len_u,
+                from: U32,
+                to: I32,
+            },
+            I32,
+            NO_ORIGIN,
+        );
+        let end_le_len = b.op(
+            entry,
+            OpKind::Binary {
+                op: BinaryOp::Le,
+                l: end,
+                r: len_s,
+                ty: I32,
+            },
+            BOOL,
+            NO_ORIGIN,
+        );
+        b.terminate(
+            entry,
+            RTerm::Switch {
+                scrut: end_le_len,
+                scrut_ty: BOOL,
+                cases: vec![SwitchCase::bare(0, exit)],
+                default: BlockTarget::bare(pre),
+            },
+        );
+        if has_nonneg_start {
+            let start_ge_0 = b.op(
+                pre,
+                OpKind::Binary {
+                    op: BinaryOp::Ge,
+                    l: start,
+                    r: c0,
+                    ty: I32,
+                },
+                BOOL,
+                NO_ORIGIN,
+            );
+            b.terminate(
+                pre,
+                RTerm::Switch {
+                    scrut: start_ge_0,
+                    scrut_ty: BOOL,
+                    cases: vec![SwitchCase::bare(0, exit)],
+                    default: BlockTarget::new(hdr, vec![end]),
+                },
+            );
+        } else {
+            b.terminate(pre, RTerm::Goto(BlockTarget::new(hdr, vec![end])));
+        }
+        let p_end = b.block_param(hdr, I32, NO_ORIGIN);
+        let has_more = b.op(
+            hdr,
+            OpKind::Binary {
+                op: BinaryOp::Lt,
+                l: start,
+                r: p_end,
+                ty: I32,
+            },
+            BOOL,
+            NO_ORIGIN,
+        );
+        b.terminate(
+            hdr,
+            RTerm::Switch {
+                scrut: has_more,
+                scrut_ty: BOOL,
+                cases: vec![SwitchCase::bare(0, exit)],
+                default: BlockTarget::bare(body),
+            },
+        );
+        let dec_pair = b.op(
+            body,
+            OpKind::Binary {
+                op: BinaryOp::SubWithOverflow,
+                l: p_end,
+                r: c1,
+                ty: I32,
+            },
+            I32_OVF,
+            NO_ORIGIN,
+        );
+        let j = b.op(
+            body,
+            OpKind::Field {
+                base: dec_pair,
+                variant: None,
+                field: 0,
+            },
+            I32,
+            NO_ORIGIN,
+        );
+        let dec_ovf = b.op(
+            body,
+            OpKind::Field {
+                base: dec_pair,
+                variant: None,
+                field: 1,
+            },
+            BOOL,
+            NO_ORIGIN,
+        );
+        let j_ge_0 = b.op(
+            body,
+            OpKind::Binary {
+                op: BinaryOp::Ge,
+                l: j,
+                r: c0,
+                ty: I32,
+            },
+            BOOL,
+            NO_ORIGIN,
+        );
+        let j_lt_len_s = b.op(
+            body,
+            OpKind::Binary {
+                op: BinaryOp::Lt,
+                l: j,
+                r: len_s,
+                ty: I32,
+            },
+            BOOL,
+            NO_ORIGIN,
+        );
+        let j_u = b.op(
+            body,
+            OpKind::Cast {
+                kind: CastKind::IntToInt,
+                v: j,
+                from: I32,
+                to: U32,
+            },
+            U32,
+            NO_ORIGIN,
+        );
+        let j_u_lt_len_u = b.op(
+            body,
+            OpKind::Binary {
+                op: BinaryOp::Lt,
+                l: j_u,
+                r: len_u,
+                ty: U32,
+            },
+            BOOL,
+            NO_ORIGIN,
+        );
+        let _keep = b.op(
+            body,
+            OpKind::Binary {
+                op: BinaryOp::BitOr,
+                l: dec_ovf,
+                r: j_ge_0,
+                ty: BOOL,
+            },
+            BOOL,
+            NO_ORIGIN,
+        );
+        let _keep2 = b.op(
+            body,
+            OpKind::Binary {
+                op: BinaryOp::BitOr,
+                l: j_lt_len_s,
+                r: j_u_lt_len_u,
+                ty: BOOL,
+            },
+            BOOL,
+            NO_ORIGIN,
+        );
+        b.terminate(body, RTerm::Goto(BlockTarget::new(hdr, vec![j])));
+        let z_exit = constant(&mut b, exit, 0);
+        b.terminate(exit, RTerm::Return(Some(z_exit)));
+
+        let mut func = finished(b);
+        func.verify(&tbl).expect("pre verify signed rev loop");
+        let mut ws = WitnessBatch::new();
+        let _stats = run(&mut func, &tbl, &mut ws);
+        func.verify(&tbl).expect("post verify signed rev loop");
+        ws.check(&func, &tbl).expect("witness valid");
+        let const_bool = |v: ValueId| -> Option<bool> {
+            func.blocks[body].plain_ops.iter().find_map(|op| {
+                (op.result == Some(v)).then_some(match op.kind {
+                    OpKind::Const(ConstTree::Scalar { bits: 0, .. }) => Some(false),
+                    OpKind::Const(ConstTree::Scalar { bits: 1, .. }) => Some(true),
+                    _ => None,
+                })?
+            })
+        };
+        // `start < p_end` ALWAYS proves `p_end - 1` doesn't underflow and `j < len_s`!
+        assert_eq!(
+            const_bool(dec_ovf),
+            Some(false),
+            "p_end - 1 cannot underflow"
+        );
+        assert_eq!(
+            const_bool(j_lt_len_s),
+            Some(true),
+            "j < len_s must fold to true"
+        );
+        // `j >= 0` and `(j as u32) < len_u` hold ONLY when `0 <= start`!
+        assert_eq!(
+            const_bool(j_ge_0),
+            has_nonneg_start.then_some(true),
+            "j >= 0 mismatch for has_nonneg_start={has_nonneg_start}"
+        );
+        assert_eq!(
+            const_bool(j_u_lt_len_u),
+            has_nonneg_start.then_some(true),
+            "(j as u32) < len_u mismatch for has_nonneg_start={has_nonneg_start}"
+        );
+    }
+
+    // 2. Unsigned reverse range loop `for j in (start..end).rev()` using `SubWithOverflow(p_end, 1).0`:
+    //    eliminates `BoundsCheck(j < len)` with verified `DownwardLoop` witness when `end <= len`,
+    //    and fails closed without `end <= len`.
+    for has_end_le_len in [true, false] {
+        let mut b = builder();
+        let entry = FuncBuilder::ENTRY;
+        let pre = b.block();
+        let hdr = b.block();
+        let body = b.block();
+        let exit = b.block();
+        let slice = b.param(REF_SLICE, NO_ORIGIN);
+        let start = b.param(U32, NO_ORIGIN);
+        let end = b.param(U32, NO_ORIGIN);
+        let c1 = constant(&mut b, entry, 1);
+        let len = b.op(
+            entry,
+            OpKind::Unary {
+                op: UnaryOp::PtrMetadata,
+                v: slice,
+                ty: REF_SLICE,
+            },
+            U32,
+            NO_ORIGIN,
+        );
+        if has_end_le_len {
+            let ok = b.op(
+                entry,
+                OpKind::Binary {
+                    op: BinaryOp::Le,
+                    l: end,
+                    r: len,
+                    ty: U32,
+                },
+                BOOL,
+                NO_ORIGIN,
+            );
+            b.terminate(
+                entry,
+                RTerm::Switch {
+                    scrut: ok,
+                    scrut_ty: BOOL,
+                    cases: vec![SwitchCase::bare(0, exit)],
+                    default: BlockTarget::bare(pre),
+                },
+            );
+        } else {
+            b.terminate(entry, RTerm::Goto(BlockTarget::bare(pre)));
+        }
+        b.terminate(pre, RTerm::Goto(BlockTarget::new(hdr, vec![end])));
+        let p_end = b.block_param(hdr, U32, NO_ORIGIN);
+        let has_more = b.op(
+            hdr,
+            OpKind::Binary {
+                op: BinaryOp::Lt,
+                l: start,
+                r: p_end,
+                ty: U32,
+            },
+            BOOL,
+            NO_ORIGIN,
+        );
+        b.terminate(
+            hdr,
+            RTerm::Switch {
+                scrut: has_more,
+                scrut_ty: BOOL,
+                cases: vec![SwitchCase::bare(0, exit)],
+                default: BlockTarget::bare(body),
+            },
+        );
+        let dec_pair = b.op(
+            body,
+            OpKind::Binary {
+                op: BinaryOp::SubWithOverflow,
+                l: p_end,
+                r: c1,
+                ty: U32,
+            },
+            U32_OVF,
+            NO_ORIGIN,
+        );
+        let j = b.op(
+            body,
+            OpKind::Field {
+                base: dec_pair,
+                variant: None,
+                field: 0,
+            },
+            U32,
+            NO_ORIGIN,
+        );
+        let cond = b.op(
+            body,
+            OpKind::Binary {
+                op: BinaryOp::Lt,
+                l: j,
+                r: len,
+                ty: U32,
+            },
+            BOOL,
+            NO_ORIGIN,
+        );
+        b.effect(
+            body,
+            OpKind::Assert {
+                cond,
+                expected: true,
+                msg: RAssertMessage::BoundsCheck {
+                    length: len,
+                    index: j,
+                },
+                track_caller: CallerLocation::None,
+            },
+            NO_ORIGIN,
+        );
+        b.terminate(body, RTerm::Goto(BlockTarget::new(hdr, vec![j])));
+        let z_exit = constant(&mut b, exit, 0);
+        b.terminate(exit, RTerm::Return(Some(z_exit)));
+
+        let mut func = finished(b);
+        func.verify(&tbl).expect("pre verify unsigned rev loop");
+        let mut ws = WitnessBatch::new();
+        let stats = run(&mut func, &tbl, &mut ws);
+        func.verify(&tbl).expect("post verify unsigned rev loop");
+        ws.check(&func, &tbl).expect("DownwardLoop witness valid");
+        assert_eq!(
+            stats.asserts_removed,
+            u32::from(has_end_le_len),
+            "unsigned SubWithOverflow reverse range BCE mismatch for has_end_le_len={has_end_le_len}"
+        );
+    }
+}

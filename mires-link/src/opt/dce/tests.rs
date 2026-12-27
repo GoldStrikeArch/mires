@@ -902,8 +902,19 @@ fn a_parameter_fed_one_constant_value_twice_folds() {
     let mut func = finished(b);
 
     assert!(run(&mut func, &table()));
-    let join_block = &func.blocks[RBlockId(3)];
+    let join_block = func
+        .blocks
+        .iter()
+        .find(|b| matches!(b.term, RTerm::Return(_)))
+        .expect("return block");
     assert!(join_block.params.is_empty(), "the parameter folded");
+    assert!(
+        !func
+            .blocks
+            .iter()
+            .any(|b| matches!(b.term, RTerm::Switch { .. })),
+        "dead empty diamond switch collapses once both arms fold to the same constant"
+    );
     assert!(
         matches!(join_block.term, RTerm::Return(Some(v))
         if matches!(

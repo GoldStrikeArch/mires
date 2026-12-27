@@ -65,7 +65,19 @@ type WireBoxScanAccPart2 = (
     Vec<u32>,
     WireBoxedSet,
 );
-type WireBoxScanAcc = (WireBoxScanAccPart1, WireBoxScanAccPart2);
+type WireBoxScanAccPart3 = (
+    Vec<(u32, WireBoxedSet)>,
+    Vec<(u32, WireTrackedZsts)>,
+    Vec<u32>,
+    Vec<(u32, u32)>,
+    bool,
+    WireBoxedSet,
+);
+type WireBoxScanAcc = (
+    WireBoxScanAccPart1,
+    WireBoxScanAccPart2,
+    WireBoxScanAccPart3,
+);
 type WireFieldRefCallDep = (u32, u8, bool);
 type WireFieldRefParamSummary = (
     u8,
@@ -442,21 +454,39 @@ fn decode_boxed_set(
     })
 }
 
-fn encode_box_acc(acc: &CompactBoxScanAcc, pools: &mut WirePoolsBuilder) -> WireBoxScanAcc {
-    let dyn_zsts: WireTrackedZsts = match &acc.dyn_unsized_zsts {
+fn encode_tracked_zsts(zsts: &CompactTrackedZsts, pools: &mut WirePoolsBuilder) -> WireTrackedZsts {
+    match zsts {
         CompactTrackedZsts::All => (true, Vec::new()),
         CompactTrackedZsts::Specific(set) => (
             false,
             set.iter().map(|&z| encode_zst_key(z, pools)).collect(),
         ),
-    };
+    }
+}
+
+fn decode_tracked_zsts(
+    raw: WireTrackedZsts,
+    resolver: &WirePoolsResolver<'_>,
+) -> Option<CompactTrackedZsts> {
+    let (all, vec) = raw;
+    if all {
+        Some(CompactTrackedZsts::All)
+    } else {
+        Some(CompactTrackedZsts::Specific(try_map_vec(vec, |z| {
+            decode_zst_key(z, resolver)
+        })?))
+    }
+}
+
+fn encode_box_acc(acc: &CompactBoxScanAcc, pools: &mut WirePoolsBuilder) -> WireBoxScanAcc {
+    let dyn_zsts = encode_tracked_zsts(&acc.dyn_unsized_zsts, pools);
     let part1: WireBoxScanAccPart1 = (
         encode_boxed_set(&acc.boxed, pools),
         encode_boxed_set(&acc.copy_one_boxed, pools),
         encode_boxed_set(&acc.tail_adts, pools),
         encode_boxed_set(&acc.dyn_unsized, pools),
         dyn_zsts,
-        acc.any_dyn_unref,
+        acc.any_opaque_dyn_unref,
         acc.zst_erased_refs
             .iter()
             .map(|(k, v)| (encode_zst_key(*k, pools), encode_boxed_set(v, pools)))
@@ -510,7 +540,27 @@ fn encode_box_acc(acc: &CompactBoxScanAcc, pools: &mut WirePoolsBuilder) -> Wire
             .collect(),
         encode_boxed_set(&acc.raw_field_projected, pools),
     );
-    (part1, part2)
+    let part3: WireBoxScanAccPart3 = (
+        acc.dyn_unsized_by_principal
+            .iter()
+            .map(|(p, v)| (pools.intern_def(*p), encode_boxed_set(v, pools)))
+            .collect(),
+        acc.dyn_unsized_zsts_by_principal
+            .iter()
+            .map(|(p, z)| (pools.intern_def(*p), encode_tracked_zsts(z, pools)))
+            .collect(),
+        acc.dyn_unref_principals
+            .iter()
+            .map(|&p| pools.intern_def(p))
+            .collect(),
+        acc.dyn_upcast_edges
+            .iter()
+            .map(|&(a, b)| (pools.intern_def(a), pools.intern_def(b)))
+            .collect(),
+        acc.has_identity_only_raw_ptrs,
+        encode_boxed_set(&acc.identity_map_key_ptrs, pools),
+    );
+    (part1, part2, part3)
 }
 
 fn decode_box_acc(
@@ -523,8 +573,8 @@ fn decode_box_acc(
             copy_one_raw,
             tail_raw,
             dyn_raw,
-            (dyn_zst_all, dyn_zst_vec),
-            any_dyn_unref,
+            dyn_zst_raw,
+            any_opaque_dyn_unref,
             zst_erased_raw,
             zst_edges_raw,
             obs_zst_raw,
@@ -540,19 +590,34 @@ fn decode_box_acc(
             weakmap_raw,
             raw_field_proj_raw,
         ),
+        (
+            dyn_by_p_raw,
+            dyn_zsts_by_p_raw,
+            dyn_unref_p_raw,
+            dyn_upcast_raw,
+            has_identity_only_raw_ptrs,
+            identity_map_key_raw,
+        ),
     ) = raw;
-    let dyn_unsized_zsts = if dyn_zst_all {
-        CompactTrackedZsts::All
-    } else {
-        CompactTrackedZsts::Specific(try_map_vec(dyn_zst_vec, |z| decode_zst_key(z, resolver))?)
-    };
     Some(CompactBoxScanAcc {
         boxed: decode_boxed_set(boxed_raw, resolver)?,
         copy_one_boxed: decode_boxed_set(copy_one_raw, resolver)?,
         tail_adts: decode_boxed_set(tail_raw, resolver)?,
         dyn_unsized: decode_boxed_set(dyn_raw, resolver)?,
-        dyn_unsized_zsts,
-        any_dyn_unref,
+        dyn_unsized_zsts: decode_tracked_zsts(dyn_zst_raw, resolver)?,
+        dyn_unsized_by_principal: try_map_vec(dyn_by_p_raw, |(p, v)| {
+            Some((resolver.def(p)?, decode_boxed_set(v, resolver)?))
+        })?,
+        dyn_unsized_zsts_by_principal: try_map_vec(dyn_zsts_by_p_raw, |(p, z)| {
+            Some((resolver.def(p)?, decode_tracked_zsts(z, resolver)?))
+        })?,
+        dyn_unref_principals: try_map_vec(dyn_unref_p_raw, |p| resolver.def(p))?,
+        dyn_upcast_edges: try_map_vec(dyn_upcast_raw, |(a, b)| {
+            Some((resolver.def(a)?, resolver.def(b)?))
+        })?,
+        any_opaque_dyn_unref,
+        has_identity_only_raw_ptrs,
+        identity_map_key_ptrs: decode_boxed_set(identity_map_key_raw, resolver)?,
         zst_erased_refs: try_map_vec(zst_erased_raw, |(k, v)| {
             Some((decode_zst_key(k, resolver)?, decode_boxed_set(v, resolver)?))
         })?,

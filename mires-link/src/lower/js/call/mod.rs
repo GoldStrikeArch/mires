@@ -360,6 +360,14 @@ impl JsCx<'_> {
             return Ok(Some(lowered));
         }
 
+        if self.is_host_utf16() && self.heap().native_string_enabled() && !self.is_fat_str() {
+            if let Some(lowered) =
+                self.try_lower_str_slice_join_call(op, callee, args, track_caller, semantic)?
+            {
+                return Ok(Some(lowered));
+            }
+        }
+
         if let Some(lowered) =
             self.try_lower_standard_semantic_call(op, callee, args, track_caller, semantic)?
         {

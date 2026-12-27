@@ -323,7 +323,7 @@ fn pure_expr_gvn_across_dom_tree_with_commutativity() {
 }
 
 #[test]
-fn duplicate_load_across_assert_and_branch_enables_range_bounds_elision() {
+fn duplicate_load_across_assert_and_branch_eliminates_duplicate_assert_in_gvn() {
     let table = make_table();
     let mut func = build_reloaded_slice_bounds_func();
     func.verify(&table).expect("initial func verifies");
@@ -337,6 +337,24 @@ fn duplicate_load_across_assert_and_branch_enables_range_bounds_elision() {
         &mut witnesses.closed
     ));
     func.verify(&table).expect("post-GVN func verifies");
+    assert_eq!(
+        func.blocks[FuncBuilder::ENTRY]
+            .plain_ops
+            .iter()
+            .filter(|op| matches!(op.kind, OpKind::Assert { .. }))
+            .count(),
+        1,
+        "dominating entry bounds check must be preserved"
+    );
+    assert_eq!(
+        func.blocks[RBlockId(1)]
+            .plain_ops
+            .iter()
+            .filter(|op| matches!(op.kind, OpKind::Assert { .. }))
+            .count(),
+        0,
+        "dominated duplicate bounds check must be eliminated directly by GVN"
+    );
     assert!(dce::run_with(
         &mut func,
         &table,
@@ -345,8 +363,7 @@ fn duplicate_load_across_assert_and_branch_enables_range_bounds_elision() {
     ));
     func.verify(&table).expect("post-DCE func verifies");
 
-    let range_stats = range::run(&mut func, &table, &mut witnesses);
-    assert_eq!(range_stats.asserts_removed, 1);
+    let _range_stats = range::run(&mut func, &table, &mut witnesses);
     func.verify(&table).expect("post-range func verifies");
     witnesses.check(&func, &table).expect("all witnesses check");
 }
@@ -363,8 +380,17 @@ fn pipeline_optimize_unifies_reloaded_slice_and_elides_bounds_check_with_witness
     let mut stats = crate::opt::OptStats::default();
     crate::opt::optimize(&mut func, table, &interns, &opts, &mut stats)
         .expect("full pipeline with witness check succeeds");
-    assert_eq!(stats.asserts_removed, 1);
     assert_eq!(stats.witnesses_failed, 0);
+    let remaining_asserts: usize = func
+        .blocks
+        .iter()
+        .flat_map(|b| b.plain_ops.iter())
+        .filter(|op| matches!(op.kind, OpKind::Assert { .. }))
+        .count();
+    assert_eq!(
+        remaining_asserts, 1,
+        "only the single dominating entry bounds check should remain after full optimization"
+    );
     func.verify(table).expect("final optimized func verifies");
 }
 
@@ -7687,5 +7713,640 @@ fn gvn_freeze_shared_ref_fails_closed_on_interior_mut_mut_ref_raw_union_and_loca
         b.finish(),
         v2,
         "local Cell field mutated after shared borrow ends must NOT CSE",
+    );
+}
+
+const GVN_CLOSURE_TUP: TypeId = TypeId(401);
+const GVN_MUT_REF_SLICE_U32: TypeId = TypeId(402);
+const GVN_MUT_REF_U32_LOC: TypeId = TypeId(403);
+const GVN_F64_TY: TypeId = TypeId(404);
+
+fn make_gvn_closure_and_math_interns() -> (Interns, StrId, StrId, StrId) {
+    let mut interns = Interns::new();
+    for desc in make_table().iter() {
+        interns.intern_type(desc.clone());
+    }
+    let align4 = std::num::NonZeroU64::new(4).unwrap();
+    let align8 = std::num::NonZeroU64::new(8).unwrap();
+
+    let mut tup_js = base_js(GVN_CLOSURE_TUP);
+    tup_js.is_indirect = true;
+    interns.intern_type(TypeDescriptor {
+        id: GVN_CLOSURE_TUP,
+        name: None,
+        kind: TypeKind::Tuple(vec![U32, REF_SLICE_U32]),
+        layout: LayoutFacts::sized(12, align4),
+        js: tup_js,
+    });
+    let mut mut_slice_js = base_js(GVN_MUT_REF_SLICE_U32);
+    mut_slice_js.shape = JsShape::Pointer(PointerForm::FatSlice);
+    interns.intern_type(TypeDescriptor {
+        id: GVN_MUT_REF_SLICE_U32,
+        name: None,
+        kind: TypeKind::Reference {
+            pointee: SLICE_U32,
+            mutable: true,
+        },
+        layout: LayoutFacts::sized(8, align4),
+        js: mut_slice_js,
+    });
+    let mut mut_u32_js = base_js(GVN_MUT_REF_U32_LOC);
+    mut_u32_js.shape = JsShape::Pointer(PointerForm::Slot);
+    interns.intern_type(TypeDescriptor {
+        id: GVN_MUT_REF_U32_LOC,
+        name: None,
+        kind: TypeKind::Reference {
+            pointee: U32,
+            mutable: true,
+        },
+        layout: LayoutFacts::sized(4, align4),
+        js: mut_u32_js,
+    });
+    let f64_js = base_js(GVN_F64_TY);
+    interns.intern_type(TypeDescriptor {
+        id: GVN_F64_TY,
+        name: None,
+        kind: TypeKind::Float(crate::jir::types::FloatWidth::F64),
+        layout: LayoutFacts::sized(8, align8),
+        js: f64_js,
+    });
+    let sin_sym = interns.intern_str("sinf64");
+    let cos_sym = interns.intern_str("cosf64");
+    let get_unchecked_sym = interns.intern_str("slice_get_unchecked");
+    (interns, sin_sym, cos_sym, get_unchecked_sym)
+}
+
+#[test]
+fn gvn_dedups_dominated_bounds_check_and_immutable_slice_loads_across_closures() {
+    let (interns, _, _, _) = make_gvn_closure_and_math_interns();
+    let table = &interns.types;
+
+    // Two closure aggregates sharing immutable `s: &[u32]`, swapped `Lt`/`Gt` bounds checks
+    // across dominating blocks, plus duplicate `Deref(BorrowView([Deref, Index(c)]))`.
+    let mut b = builder(vec![REF_SLICE_U32, U32, U32, U32, BOOL], U32);
+    let entry = FuncBuilder::ENTRY;
+    let then_bb = b.block();
+    let else_bb = b.block();
+    let s = b.param(REF_SLICE_U32, O);
+    let c = b.param(U32, O);
+    let lim1 = b.param(U32, O);
+    let lim2 = b.param(U32, O);
+    let flag = b.param(BOOL, O);
+
+    let q = b.op(
+        entry,
+        OpKind::Aggregate {
+            ty: GVN_CLOSURE_TUP,
+            variant: 0,
+            active_field: None,
+            fields: vec![lim1, s],
+        },
+        GVN_CLOSURE_TUP,
+        O,
+    );
+    let u = b.op(
+        entry,
+        OpKind::Aggregate {
+            ty: GVN_CLOSURE_TUP,
+            variant: 0,
+            active_field: None,
+            fields: vec![lim2, s],
+        },
+        GVN_CLOSURE_TUP,
+        O,
+    );
+    let t = b.op(
+        entry,
+        OpKind::Field {
+            base: q,
+            variant: None,
+            field: 1,
+        },
+        REF_SLICE_U32,
+        O,
+    );
+    let len1 = b.op(
+        entry,
+        OpKind::Unary {
+            op: UnaryOp::PtrMetadata,
+            v: t,
+            ty: REF_SLICE_U32,
+        },
+        U32,
+        O,
+    );
+    let cmp1 = b.op(
+        entry,
+        OpKind::Binary {
+            op: BinaryOp::Lt,
+            l: c,
+            r: len1,
+            ty: U32,
+        },
+        BOOL,
+        O,
+    );
+    b.effect(
+        entry,
+        OpKind::Assert {
+            cond: cmp1,
+            expected: true,
+            msg: RAssertMessage::BoundsCheck {
+                length: len1,
+                index: c,
+            },
+            track_caller: CallerLocation::NotTracked,
+        },
+        O,
+    );
+    let p1 = b.op(
+        entry,
+        OpKind::BorrowView {
+            root: Root::Value(t),
+            path: vec![Proj::Deref, Proj::Index(c)],
+            mutable: false,
+        },
+        REF_U32,
+        O,
+    );
+    let h = b.op(entry, OpKind::Deref(p1), U32, O);
+    b.terminate(
+        entry,
+        RTerm::Switch {
+            scrut: flag,
+            scrut_ty: BOOL,
+            cases: vec![SwitchCase::bare(0, else_bb)],
+            default: BlockTarget::bare(then_bb),
+        },
+    );
+
+    let v = b.op(
+        then_bb,
+        OpKind::Field {
+            base: u,
+            variant: None,
+            field: 1,
+        },
+        REF_SLICE_U32,
+        O,
+    );
+    let len2 = b.op(
+        then_bb,
+        OpKind::Unary {
+            op: UnaryOp::PtrMetadata,
+            v,
+            ty: REF_SLICE_U32,
+        },
+        U32,
+        O,
+    );
+    let cmp2 = b.op(
+        then_bb,
+        OpKind::Binary {
+            op: BinaryOp::Gt,
+            l: len2,
+            r: c,
+            ty: U32,
+        },
+        BOOL,
+        O,
+    );
+    b.effect(
+        then_bb,
+        OpKind::Assert {
+            cond: cmp2,
+            expected: true,
+            msg: RAssertMessage::BoundsCheck {
+                length: len2,
+                index: c,
+            },
+            track_caller: CallerLocation::NotTracked,
+        },
+        O,
+    );
+    let p2 = b.op(
+        then_bb,
+        OpKind::BorrowView {
+            root: Root::Value(v),
+            path: vec![Proj::Deref, Proj::Index(c)],
+            mutable: false,
+        },
+        REF_U32,
+        O,
+    );
+    let l = b.op(then_bb, OpKind::Deref(p2), U32, O);
+    let sum = b.op(
+        then_bb,
+        OpKind::Binary {
+            op: BinaryOp::Add,
+            l: h,
+            r: l,
+            ty: U32,
+        },
+        U32,
+        O,
+    );
+    b.terminate(then_bb, RTerm::Return(Some(sum)));
+    b.terminate(else_bb, RTerm::Return(Some(h)));
+
+    let mut func = b.finish();
+    func.verify(table).expect("pre-GVN verifies");
+    let mut w = Vec::new();
+    assert!(run_with_interns_and_effects(
+        &mut func,
+        table,
+        Some(&interns),
+        None,
+        &mut w
+    ));
+    func.verify(table).expect("post-GVN verifies");
+    assert_eq!(
+        func.blocks[then_bb]
+            .plain_ops
+            .iter()
+            .filter(|op| matches!(op.kind, OpKind::Assert { .. }))
+            .count(),
+        0,
+        "duplicate dominated BoundsCheck with swapped `len > c` must be eliminated"
+    );
+    let sum_op = func.blocks[then_bb]
+        .plain_ops
+        .iter()
+        .find(|op| op.result == Some(sum))
+        .expect("sum op");
+    assert_eq!(
+        sum_op.kind,
+        OpKind::Binary {
+            op: BinaryOp::Add,
+            l: h,
+            r: h,
+            ty: U32,
+        },
+        "second immutable slice element load must CSE to first load `h`"
+    );
+}
+
+#[test]
+fn gvn_slice_get_unchecked_and_non_dominating_asserts_fail_closed() {
+    let (interns, _, _, get_unchecked_sym) = make_gvn_closure_and_math_interns();
+    let table = &interns.types;
+
+    // 1. Positive: `Deref(Intrinsic("slice_get_unchecked", [s, c]))` CSEs for shared `&[u32]`.
+    {
+        let mut b = builder(vec![REF_SLICE_U32, U32], U32);
+        let e = FuncBuilder::ENTRY;
+        let s = b.param(REF_SLICE_U32, O);
+        let c = b.param(U32, O);
+        let ptr1 = b.op(
+            e,
+            OpKind::Intrinsic {
+                name: get_unchecked_sym,
+                args: vec![s, c],
+                types: Vec::new(),
+                fallback: None,
+                track_caller: CallerLocation::None,
+            },
+            REF_U32,
+            O,
+        );
+        let v1 = b.op(e, OpKind::Deref(ptr1), U32, O);
+        let ptr2 = b.op(
+            e,
+            OpKind::Intrinsic {
+                name: get_unchecked_sym,
+                args: vec![s, c],
+                types: Vec::new(),
+                fallback: None,
+                track_caller: CallerLocation::None,
+            },
+            REF_U32,
+            O,
+        );
+        let v2 = b.op(e, OpKind::Deref(ptr2), U32, O);
+        let sum = b.op(
+            e,
+            OpKind::Binary {
+                op: BinaryOp::Add,
+                l: v1,
+                r: v2,
+                ty: U32,
+            },
+            U32,
+            O,
+        );
+        b.terminate(e, RTerm::Return(Some(sum)));
+        let mut func = b.finish();
+        let mut w = Vec::new();
+        assert!(run_with_interns_and_effects(
+            &mut func,
+            table,
+            Some(&interns),
+            None,
+            &mut w
+        ));
+        func.verify(table).expect("post-GVN verifies");
+        let sum_op = func.blocks[e]
+            .plain_ops
+            .iter()
+            .find(|op| op.result == Some(sum))
+            .expect("sum");
+        assert_eq!(
+            sum_op.kind,
+            OpKind::Binary {
+                op: BinaryOp::Add,
+                l: v1,
+                r: v1,
+                ty: U32,
+            }
+        );
+    }
+
+    // 2. Fail closed: `&mut [u32]` with intervening `StoreThrough` must NOT CSE second load.
+    {
+        let mut bm = builder(vec![GVN_MUT_REF_SLICE_U32, U32, U32], U32);
+        let em = FuncBuilder::ENTRY;
+        let sm = bm.param(GVN_MUT_REF_SLICE_U32, O);
+        let cm = bm.param(U32, O);
+        let val = bm.param(U32, O);
+        let mp1 = bm.op(
+            em,
+            OpKind::BorrowView {
+                root: Root::Value(sm),
+                path: vec![Proj::Deref, Proj::Index(cm)],
+                mutable: true,
+            },
+            GVN_MUT_REF_U32_LOC,
+            O,
+        );
+        let mv1 = bm.op(em, OpKind::Deref(mp1), U32, O);
+        let mp_w = bm.op(
+            em,
+            OpKind::BorrowView {
+                root: Root::Value(sm),
+                path: vec![Proj::Deref, Proj::Index(val)],
+                mutable: true,
+            },
+            GVN_MUT_REF_U32_LOC,
+            O,
+        );
+        bm.effect(em, OpKind::StoreThrough { ptr: mp_w, v: val }, O);
+        let mp2 = bm.op(
+            em,
+            OpKind::BorrowView {
+                root: Root::Value(sm),
+                path: vec![Proj::Deref, Proj::Index(cm)],
+                mutable: false,
+            },
+            REF_U32,
+            O,
+        );
+        let mv2 = bm.op(em, OpKind::Deref(mp2), U32, O);
+        let msum = bm.op(
+            em,
+            OpKind::Binary {
+                op: BinaryOp::Add,
+                l: mv1,
+                r: mv2,
+                ty: U32,
+            },
+            U32,
+            O,
+        );
+        bm.terminate(em, RTerm::Return(Some(msum)));
+        let mut mfunc = bm.finish();
+        let mut w = Vec::new();
+        let _ = run_with_interns_and_effects(&mut mfunc, table, Some(&interns), None, &mut w);
+        mfunc.verify(table).expect("post-GVN mut verifies");
+        let msum_op = mfunc.blocks[em]
+            .plain_ops
+            .iter()
+            .find(|op| op.result == Some(msum))
+            .expect("msum");
+        assert_eq!(
+            msum_op.kind,
+            OpKind::Binary {
+                op: BinaryOp::Add,
+                l: mv1,
+                r: mv2,
+                ty: U32,
+            },
+            "intervening dynamic StoreThrough on &mut [u32] must prevent CSE of slice element load"
+        );
+    }
+
+    // 3. Fail closed: sibling non-dominating blocks with identical `Assert` keep both asserts.
+    {
+        let mut b = builder(vec![U32, U32, BOOL], U32);
+        let e = FuncBuilder::ENTRY;
+        let b1 = b.block();
+        let b2 = b.block();
+        let idx = b.param(U32, O);
+        let len = b.param(U32, O);
+        let flag = b.param(BOOL, O);
+        let cmp = b.op(
+            e,
+            OpKind::Binary {
+                op: BinaryOp::Lt,
+                l: idx,
+                r: len,
+                ty: U32,
+            },
+            BOOL,
+            O,
+        );
+        b.terminate(
+            e,
+            RTerm::Switch {
+                scrut: flag,
+                scrut_ty: BOOL,
+                cases: vec![SwitchCase::bare(0, b2)],
+                default: BlockTarget::bare(b1),
+            },
+        );
+        for arm in [b1, b2] {
+            b.effect(
+                arm,
+                OpKind::Assert {
+                    cond: cmp,
+                    expected: true,
+                    msg: RAssertMessage::BoundsCheck {
+                        length: len,
+                        index: idx,
+                    },
+                    track_caller: CallerLocation::NotTracked,
+                },
+                O,
+            );
+            b.terminate(arm, RTerm::Return(Some(idx)));
+        }
+        let mut func = b.finish();
+        let mut w = Vec::new();
+        let _ = run_with_interns_and_effects(&mut func, table, Some(&interns), None, &mut w);
+        assert_eq!(
+            func.blocks[b1]
+                .plain_ops
+                .iter()
+                .filter(|op| matches!(op.kind, OpKind::Assert { .. }))
+                .count(),
+            1
+        );
+        assert_eq!(
+            func.blocks[b2]
+                .plain_ops
+                .iter()
+                .filter(|op| matches!(op.kind, OpKind::Assert { .. }))
+                .count(),
+            1,
+            "sibling non-dominating Assert must NOT be eliminated"
+        );
+    }
+}
+
+#[test]
+fn gvn_cses_pure_sinf64_cosf64_across_dominating_blocks() {
+    let (interns, sin_sym, cos_sym, _) = make_gvn_closure_and_math_interns();
+    let table = &interns.types;
+
+    let mut b = builder(vec![GVN_F64_TY, GVN_F64_TY, BOOL], GVN_F64_TY);
+    let e = FuncBuilder::ENTRY;
+    let then_bb = b.block();
+    let else_bb = b.block();
+    let x = b.param(GVN_F64_TY, O);
+    let y = b.param(GVN_F64_TY, O);
+    let flag = b.param(BOOL, O);
+    let s1 = b.op(
+        e,
+        OpKind::Intrinsic {
+            name: sin_sym,
+            args: vec![x],
+            types: Vec::new(),
+            fallback: None,
+            track_caller: CallerLocation::None,
+        },
+        GVN_F64_TY,
+        O,
+    );
+    let c1 = b.op(
+        e,
+        OpKind::Intrinsic {
+            name: cos_sym,
+            args: vec![x],
+            types: Vec::new(),
+            fallback: None,
+            track_caller: CallerLocation::None,
+        },
+        GVN_F64_TY,
+        O,
+    );
+    b.terminate(
+        e,
+        RTerm::Switch {
+            scrut: flag,
+            scrut_ty: BOOL,
+            cases: vec![SwitchCase::bare(0, else_bb)],
+            default: BlockTarget::bare(then_bb),
+        },
+    );
+    let s2 = b.op(
+        then_bb,
+        OpKind::Intrinsic {
+            name: sin_sym,
+            args: vec![x],
+            types: Vec::new(),
+            fallback: None,
+            track_caller: CallerLocation::None,
+        },
+        GVN_F64_TY,
+        O,
+    );
+    let c2 = b.op(
+        then_bb,
+        OpKind::Intrinsic {
+            name: cos_sym,
+            args: vec![x],
+            types: Vec::new(),
+            fallback: None,
+            track_caller: CallerLocation::None,
+        },
+        GVN_F64_TY,
+        O,
+    );
+    let sy = b.op(
+        then_bb,
+        OpKind::Intrinsic {
+            name: sin_sym,
+            args: vec![y],
+            types: Vec::new(),
+            fallback: None,
+            track_caller: CallerLocation::None,
+        },
+        GVN_F64_TY,
+        O,
+    );
+    let t1 = b.op(
+        then_bb,
+        OpKind::Binary {
+            op: BinaryOp::Add,
+            l: s2,
+            r: c2,
+            ty: GVN_F64_TY,
+        },
+        GVN_F64_TY,
+        O,
+    );
+    let t2 = b.op(
+        then_bb,
+        OpKind::Binary {
+            op: BinaryOp::Add,
+            l: t1,
+            r: sy,
+            ty: GVN_F64_TY,
+        },
+        GVN_F64_TY,
+        O,
+    );
+    b.terminate(then_bb, RTerm::Return(Some(t2)));
+    b.terminate(else_bb, RTerm::Return(Some(s1)));
+
+    let mut func = b.finish();
+    func.verify(table).expect("pre-GVN sin/cos verifies");
+    let mut w = Vec::new();
+    assert!(run_with_interns_and_effects(
+        &mut func,
+        table,
+        Some(&interns),
+        None,
+        &mut w
+    ));
+    func.verify(table).expect("post-GVN sin/cos verifies");
+    let add1 = func.blocks[then_bb]
+        .plain_ops
+        .iter()
+        .find(|op| op.result == Some(t1))
+        .expect("t1");
+    assert_eq!(
+        add1.kind,
+        OpKind::Binary {
+            op: BinaryOp::Add,
+            l: s1,
+            r: c1,
+            ty: GVN_F64_TY,
+        },
+        "dominated duplicate sinf64(x) and cosf64(x) must CSE to s1 and c1"
+    );
+    let add2 = func.blocks[then_bb]
+        .plain_ops
+        .iter()
+        .find(|op| op.result == Some(t2))
+        .expect("t2");
+    assert_eq!(
+        add2.kind,
+        OpKind::Binary {
+            op: BinaryOp::Add,
+            l: t1,
+            r: sy,
+            ty: GVN_F64_TY,
+        },
+        "sinf64(y) on distinct operand must NOT CSE with sinf64(x)"
     );
 }

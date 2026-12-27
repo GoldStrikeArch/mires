@@ -62,12 +62,17 @@ pub(super) fn plan_and_screen_miss_partitions(
         host_str,
     } = *ctx;
     let op_policy = crate::analysis::reach::InterceptedOpPolicy::from_heap(env.heap, env.fat_str);
+    let encode_utf16_abi_opaque = !env.heap.utf16_str_enabled()
+        && !env.fat_str
+        && (env.heap.native_string_enabled()
+            || !matches!(host_str, crate::plan::bstr_abi::HostStrMask::None));
     let opaque_types: Option<BTreeSet<TypeId>> = if committed_native_types.is_empty()
         && plan.pod_flat.is_empty()
         && env.flat_i64_array.is_empty()
         && env.flat_fields.is_empty()
         && env.heap.split_i64_fields().is_empty()
         && !env.heap.utf16_str_enabled()
+        && !encode_utf16_abi_opaque
     {
         None
     } else {
@@ -81,8 +86,27 @@ pub(super) fn plan_and_screen_miss_partitions(
                 live.iter().filter_map(|name| table.get(name)),
                 &mut set,
             );
+        } else if encode_utf16_abi_opaque {
+            crate::analysis::utf16_str::collect_encode_utf16_abi_opaque_types(
+                live.iter().filter_map(|name| table.get(name)),
+                &mut set,
+            );
         }
         Some(set)
+    };
+
+    let str_join_excluded: BTreeSet<ItemId> = if env.heap.native_string_enabled()
+        && !env.fat_str
+        && !matches!(host_str, crate::plan::bstr_abi::HostStrMask::None)
+    {
+        let mut set = BTreeSet::new();
+        crate::analysis::host_str_region::collect_str_join_abi_excluded_ids(
+            live.iter().filter_map(|name| table.get(name)),
+            &mut set,
+        );
+        set
+    } else {
+        BTreeSet::new()
     };
 
     let run_one = |pos: usize, entry: &PartitionPreAbi| {
@@ -112,16 +136,20 @@ pub(super) fn plan_and_screen_miss_partitions(
             },
         );
         let part_windowed = part_array_params.get(pos).map(|(_, w)| w);
-        let local_excluded_owned: Option<BTreeSet<ItemId>> =
-            part_windowed.filter(|w| !w.is_empty()).map(|w| {
-                let mut set = base_abi_excluded.clone();
+        let has_extra_excluded =
+            !str_join_excluded.is_empty() || part_windowed.is_some_and(|w| !w.is_empty());
+        let local_excluded_owned: Option<BTreeSet<ItemId>> = has_extra_excluded.then(|| {
+            let mut set = base_abi_excluded.clone();
+            set.extend(str_join_excluded.iter().copied());
+            if let Some(w) = part_windowed {
                 for name in w.keys() {
                     if let Some(Ok(func)) = part_funcs.get(name) {
                         set.insert(func.item);
                     }
                 }
-                set
-            });
+            }
+            set
+        });
         let abi_excluded = local_excluded_owned.as_ref().unwrap_or(base_abi_excluded);
         let candidate = AbiPlan::plan_partition_local(
             AbiPlan::input(table, part_funcs, env.opts, abi_excluded, op_policy)

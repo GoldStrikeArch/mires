@@ -7825,3 +7825,376 @@ fn adaptive_str_vec_u16_map_and_set_execute_under_polluted_object_prototype() {
         String::from_utf8_lossy(&out.stderr)
     );
 }
+
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "lowers and executes Tier1 IterNext/IterDrop and Snapshot empty guards in Node"
+)]
+fn tier1_iter_empty_fast_path_and_snapshot_empty_guard_run_in_node() {
+    use mires_object::jir::types::{EnumTagLayout, IntWidth, PointerForm, StructBoundaryKind};
+
+    let mut interns = Interns::default();
+    let s_map = interns.intern_str("HashMap");
+    let s_hmap = interns.intern_str("HostHashMap");
+    let s_rs = interns.intern_str("RandomState");
+    let s_iter = interns.intern_str("Iter");
+    let s_none = interns.intern_str("None");
+    let s_some = interns.intern_str("Some");
+    let s_f0 = interns.intern_str("_0");
+    let nz4 = std::num::NonZeroU64::new(4).unwrap();
+
+    let u32_ty = TypeId(1);
+    let ref_u32 = TypeId(2);
+    let rs_ty = TypeId(3);
+    let t1_map = TypeId(4);
+    let iter_ty = TypeId(5);
+    let mut_iter = TypeId(6);
+    let opt_ref_u32 = TypeId(7);
+    let host_map = TypeId(8);
+    let ref_host_map = TypeId(9);
+    let str_ty = TypeId(10);
+    let ref_str = TypeId(11);
+
+    interns.types.insert(TypeDescriptor {
+        id: u32_ty,
+        name: None,
+        kind: TypeKind::Integer {
+            signed: false,
+            width: IntWidth::W32,
+        },
+        layout: LayoutFacts::sized(4, nz4),
+        js: JsFacts::plain(u32_ty),
+    });
+    let mut ref_u32_js = JsFacts::plain(ref_u32);
+    ref_u32_js.shape = JsShape::Pointer(PointerForm::Slot);
+    interns.types.insert(TypeDescriptor {
+        id: ref_u32,
+        name: None,
+        kind: TypeKind::Reference {
+            pointee: u32_ty,
+            mutable: false,
+        },
+        layout: LayoutFacts::sized(4, nz4),
+        js: ref_u32_js,
+    });
+    interns.types.insert(TypeDescriptor {
+        id: rs_ty,
+        name: None,
+        kind: TypeKind::Adt {
+            def: DefinitionId {
+                crate_id: 2,
+                local_hash: 3,
+            },
+            args: Vec::new(),
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
+            kind: AdtKind::Struct {
+                name: s_rs,
+                fields: IndexVec::new(),
+                meta: StructMeta::default(),
+            },
+        },
+        layout: LayoutFacts::sized(16, nz4),
+        js: JsFacts {
+            is_indirect: true,
+            ..JsFacts::plain(rs_ty)
+        },
+    });
+    interns.types.insert(TypeDescriptor {
+        id: t1_map,
+        name: None,
+        kind: TypeKind::Adt {
+            def: DefinitionId {
+                crate_id: 2,
+                local_hash: 4,
+            },
+            args: vec![u32_ty, u32_ty, rs_ty],
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
+            kind: AdtKind::Struct {
+                name: s_map,
+                fields: IndexVec::new(),
+                meta: StructMeta {
+                    boundary_kind: StructBoundaryKind::StdHashMap,
+                    ..StructMeta::default()
+                },
+            },
+        },
+        layout: LayoutFacts::sized(16, nz4),
+        js: JsFacts {
+            is_indirect: true,
+            ..JsFacts::plain(t1_map)
+        },
+    });
+    interns.types.insert(TypeDescriptor {
+        id: iter_ty,
+        name: None,
+        kind: TypeKind::Adt {
+            def: DefinitionId {
+                crate_id: 2,
+                local_hash: 5,
+            },
+            args: Vec::new(),
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
+            kind: AdtKind::Struct {
+                name: s_iter,
+                fields: IndexVec::new(),
+                meta: StructMeta::default(),
+            },
+        },
+        layout: LayoutFacts::sized(8, nz4),
+        js: JsFacts {
+            is_indirect: true,
+            ..JsFacts::plain(iter_ty)
+        },
+    });
+    interns.types.insert(TypeDescriptor {
+        id: mut_iter,
+        name: None,
+        kind: TypeKind::Reference {
+            pointee: iter_ty,
+            mutable: true,
+        },
+        layout: LayoutFacts::sized(4, nz4),
+        js: JsFacts {
+            shape: JsShape::Pointer(PointerForm::Thin),
+            ..JsFacts::plain(mut_iter)
+        },
+    });
+    interns.types.insert(TypeDescriptor {
+        id: opt_ref_u32,
+        name: None,
+        kind: TypeKind::Adt {
+            def: DefinitionId {
+                crate_id: 3,
+                local_hash: 7,
+            },
+            args: vec![ref_u32],
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
+            kind: AdtKind::Enum {
+                variants: IndexVec::from(vec![
+                    VariantDescriptor {
+                        name: s_none,
+                        logical_discr: 0,
+                        fields: IndexVec::new(),
+                    },
+                    VariantDescriptor {
+                        name: s_some,
+                        logical_discr: 1,
+                        fields: IndexVec::from(vec![FieldDescriptor {
+                            key: FieldKey::Name(s_f0),
+                            ty: ref_u32,
+                            offset: 0,
+                        }]),
+                    },
+                ]),
+                tag_layout: EnumTagLayout::None,
+                result_ok_variant: None,
+                tag_key: None,
+                meta: EnumMeta {
+                    boundary_kind: EnumBoundaryKind::Option,
+                    ..EnumMeta::default()
+                },
+            },
+        },
+        layout: LayoutFacts::sized(4, nz4),
+        js: JsFacts {
+            shape: JsShape::Enum(WireEnumRepr::Tag { fieldless: false }),
+            ..JsFacts::plain(opt_ref_u32)
+        },
+    });
+    interns.types.set_specialized_enum_repr(
+        opt_ref_u32,
+        SpecializedEnumRepr::NullNiche {
+            none_variant: VariantIdx(0),
+            some_variant: VariantIdx(1),
+        },
+    );
+    interns.types.insert(TypeDescriptor {
+        id: str_ty,
+        name: None,
+        kind: TypeKind::Str,
+        layout: LayoutFacts::unsized_layout(0, std::num::NonZeroU64::new(1).unwrap()),
+        js: JsFacts::plain(str_ty),
+    });
+    interns.types.insert(TypeDescriptor {
+        id: ref_str,
+        name: None,
+        kind: TypeKind::Reference {
+            pointee: str_ty,
+            mutable: false,
+        },
+        layout: LayoutFacts::sized(4, nz4),
+        js: JsFacts::plain(ref_str),
+    });
+    interns.types.insert(TypeDescriptor {
+        id: host_map,
+        name: None,
+        kind: TypeKind::Adt {
+            def: DefinitionId {
+                crate_id: 4,
+                local_hash: 8,
+            },
+            args: vec![ref_str, u32_ty],
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
+            kind: AdtKind::Struct {
+                name: s_hmap,
+                fields: IndexVec::new(),
+                meta: StructMeta {
+                    boundary_kind: StructBoundaryKind::HostHashMap,
+                    ..StructMeta::default()
+                },
+            },
+        },
+        layout: LayoutFacts::sized(4, nz4),
+        js: JsFacts {
+            is_indirect: true,
+            ..JsFacts::plain(host_map)
+        },
+    });
+    interns.types.insert(TypeDescriptor {
+        id: ref_host_map,
+        name: None,
+        kind: TypeKind::Reference {
+            pointee: host_map,
+            mutable: false,
+        },
+        layout: LayoutFacts::sized(4, nz4),
+        js: JsFacts {
+            shape: JsShape::Pointer(PointerForm::Thin),
+            ..JsFacts::plain(ref_host_map)
+        },
+    });
+
+    let sig_next = Signature {
+        abi: AbiSignature {
+            parameters: 1,
+            ..AbiSignature::default()
+        },
+        arguments: vec![mut_iter],
+        result: opt_ref_u32,
+    };
+    let cx_next = LowerCx {
+        semantic: BodySemantic::Ordinary,
+        table: &interns.types,
+        interns: &interns,
+        sig: &sig_next,
+        element_glue: None,
+        str_repr: crate::lower::StrWireRepr::Bytes,
+        native_string_enabled: true,
+        native_vec_enabled: true,
+        utf16_str_enabled: false,
+    };
+    let t1_storage = MapStorage::Tier1(Tier1Layout {
+        key: Tier1KeyKind::U32,
+        val: Tier1ValKind::Typed(TypedArrayKind::U32),
+        key_is_bool: false,
+    });
+    let rw_next = rewrite_hash_aux_with_proofs(
+        &cx_next,
+        NativeCollectionKind::StdHashMap,
+        t1_map,
+        HashAuxOp::IterNext(HashIterFamily::MapKeys),
+        t1_storage,
+        MapLowerConfig::default(),
+        &BTreeSet::new(),
+        &MapProofs::default(),
+    )
+    .expect("Tier-1 Keys::next must lower");
+    let js_next = jsast::stmt_to_string(&jsast::function(
+        "t1_keys_next",
+        rw_next.parameters,
+        rw_next.statements,
+    ));
+    assert!(
+        js_next.contains("$native0.n === 0"),
+        "Tier-1 Keys::next must early-exit when $native0.n === 0:\n{js_next}"
+    );
+
+    let sig_snap = Signature {
+        abi: AbiSignature {
+            parameters: 1,
+            ..AbiSignature::default()
+        },
+        arguments: vec![ref_host_map],
+        result: iter_ty,
+    };
+    let cx_snap = LowerCx {
+        semantic: BodySemantic::Ordinary,
+        table: &interns.types,
+        interns: &interns,
+        sig: &sig_snap,
+        element_glue: None,
+        str_repr: crate::lower::StrWireRepr::Bytes,
+        native_string_enabled: true,
+        native_vec_enabled: true,
+        utf16_str_enabled: false,
+    };
+    let snap_storage = MapStorage::JsMap {
+        values: JsMapValueMode::UnboxedDirect,
+        iter: JsMapIterMode::Snapshot,
+    };
+    let rw_keys = rewrite_collection_with_proofs(
+        &cx_snap,
+        NativeCollectionKind::HostHashMap,
+        MapOp::Keys,
+        snap_storage,
+        MapLowerConfig::default(),
+        &BTreeSet::new(),
+        &MapProofs::default(),
+    )
+    .expect("HostHashMap::keys snapshot must lower");
+    let js_keys = jsast::stmt_to_string(&jsast::function(
+        "host_keys_snap",
+        rw_keys.parameters,
+        rw_keys.statements,
+    ));
+    assert!(
+        js_keys.contains(".size === 0 ? [] : Array.from("),
+        "Snapshot keys() must short-circuit empty map without Array.from:\n{js_keys}"
+    );
+
+    let script = format!(
+        "'use strict';\n\
+         const assert = require('node:assert/strict');\n\
+         let nextSlotCalls = 0;\n\
+         const __rt = {{\n\
+           t1_next_slot(m, i) {{ nextSlotCalls++; const c = m.c; while (i < c.length && c[i] < 128) i++; return i < c.length ? i : -1; }},\n\
+         }};\n\
+         {js_next}\n{js_keys}\n\
+         // Empty Tier-1 iterator with 100% tombstones must NOT invoke t1_next_slot!\n\
+         const emptyIter = {{ m: {{ c: new Uint8Array(64).fill(1), k: new Uint32Array(64) }}, i: 0, n: 0 }};\n\
+         assert.strictEqual(t1_keys_next(emptyIter), null);\n\
+         assert.strictEqual(nextSlotCalls, 0);\n\
+         // Non-empty Tier-1 iterator advances and then short-circuits once exhausted!\n\
+         const it = {{ m: {{ c: new Uint8Array([1, 0x80, 1, 1]), k: new Uint32Array([0, 77, 0, 0]) }}, i: 0, n: 1 }};\n\
+         const r = t1_keys_next(it);\n\
+         assert.strictEqual(r.$b[r.$o], 77);\n\
+         assert.strictEqual(it.n, 0);\n\
+         assert.strictEqual(nextSlotCalls, 1);\n\
+         assert.strictEqual(t1_keys_next(it), null);\n\
+         assert.strictEqual(nextSlotCalls, 1);\n\
+         // Snapshot HostHashMap::keys on empty map must NOT call Array.from!\n\
+         const origFrom = Array.from;\n\
+         let fromCalls = 0;\n\
+         Array.from = function(...a) {{ fromCalls++; return origFrom.apply(Array, a); }};\n\
+         const mEmpty = new Map();\n\
+         const snapEmpty = host_keys_snap(mEmpty);\n\
+         assert.deepStrictEqual(snapEmpty, {{ a: [], i: 0 }});\n\
+         assert.strictEqual(fromCalls, 0);\n\
+         const mFull = new Map([['a', 1], ['b', 2]]);\n\
+         const snapFull = host_keys_snap(mFull);\n\
+         assert.deepStrictEqual(snapFull, {{ a: ['a', 'b'], i: 0 }});\n\
+         assert.strictEqual(fromCalls, 1);\n"
+    );
+    let out = test_node::run(test_node::Node::Stdin(&script)).expect("node failed");
+    assert!(
+        out.status.success(),
+        "Tier1/Snapshot empty guard Node execution failed:\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}

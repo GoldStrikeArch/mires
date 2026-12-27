@@ -10,8 +10,8 @@ use mires_object::index_vec::IndexVec;
 use crate::descriptor::{BindingRoot, Descriptor, JsOp, ReturnKind};
 use crate::jir::interns::Interns;
 use crate::jir::repr::{
-    Carrier, CellId, Func, FuncMut, NativeMapAction, NativeMapKey, Op, OpKind, Proj, RBlockId,
-    RCallee, RTerm, Root, ValueDef, ValueId,
+    BlockTarget, Carrier, CellId, Func, FuncMut, NativeMapAction, NativeMapKey, Op, OpKind, Proj,
+    RBlockId, RCallee, RTerm, Root, SwitchCase, ValueDef, ValueId,
 };
 use crate::jir::semantic::{
     BinaryOp, CallSemantic, CastKind, ConstTree, DropGlue, HostPayload, StandardOperation, TypeId,
@@ -5370,6 +5370,598 @@ pub(super) fn fold_dominating_absent_map_inserts(
     true
 }
 
+#[derive(Clone, Copy)]
+enum TwoArmParamDomain {
+    Scalar {
+        bits: u32,
+        c_true: u128,
+        c_false: u128,
+    },
+    Enum {
+        discr_true: i128,
+        discr_false: i128,
+    },
+}
+
+#[derive(Clone, Copy)]
+enum BoolFoldMode {
+    ConstTrue,
+    ConstFalse,
+    SameCond,
+    NotCond,
+}
+
+fn scalar_exact_bit_width(table: &TypeTable, ty: TypeId) -> Option<u32> {
+    if table.crosses_transparent_union(ty) {
+        return None;
+    }
+    let desc = peeled_desc(table, ty)?;
+    if desc.js.is_indirect || desc.js.needs_clone {
+        return None;
+    }
+    match desc.kind {
+        TypeKind::Bool => Some(1),
+        TypeKind::Char => Some(32),
+        TypeKind::Integer { width, .. } => Some(width.bits()),
+        _ => None,
+    }
+}
+
+fn term_edge_args_slice(term: &RTerm, edge: usize) -> Option<&[ValueId]> {
+    match term {
+        RTerm::Goto(t) => (edge == 0).then_some(t.args.as_slice()),
+        RTerm::Switch { cases, default, .. } => {
+            if edge < cases.len() {
+                Some(cases[edge].target.args.as_slice())
+            } else if edge == cases.len() {
+                Some(default.args.as_slice())
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+/// Extracts `(cond, true_edge_idx, false_edge_idx)` from a 2-way `bool` `RTerm::Switch`.
+fn extract_bool_switch_edges(
+    func: &Func,
+    table: &TypeTable,
+    term: &RTerm,
+) -> Option<(ValueId, usize, usize)> {
+    let RTerm::Switch {
+        scrut,
+        scrut_ty,
+        cases,
+        ..
+    } = term
+    else {
+        return None;
+    };
+    if func.values[*scrut].carrier != Carrier::Baseline
+        || !matches!(
+            peeled_desc(table, *scrut_ty).map(|d| &d.kind),
+            Some(TypeKind::Bool)
+        )
+        || !matches!(
+            peeled_desc(table, func.values[*scrut].ty).map(|d| &d.kind),
+            Some(TypeKind::Bool)
+        )
+    {
+        return None;
+    }
+    let mut true_edge: Option<usize> = None;
+    let mut false_edge: Option<usize> = None;
+    let default_idx = cases.len();
+    for (idx, case) in cases.iter().enumerate() {
+        match mask(case.value, 1) {
+            0 => {
+                if false_edge.is_some() {
+                    return None;
+                }
+                false_edge = Some(idx);
+            }
+            1 => {
+                if true_edge.is_some() {
+                    return None;
+                }
+                true_edge = Some(idx);
+            }
+            _ => return None,
+        }
+    }
+    let t_idx = true_edge.unwrap_or(default_idx);
+    let f_idx = false_edge.unwrap_or(default_idx);
+    (t_idx != f_idx).then_some((*scrut, t_idx, f_idx))
+}
+
+/// Folds 2-arm constant-producing diamond block parameters (such as `Ordering::Less` /
+/// `Ordering::Greater` materialized by `binary_search_by` / `partition_point` comparators:
+/// `if cond { p = -1 } else { p = 1 }; z = (p == 1)` or `match p { Equal => ..., _ => ... }`)
+/// directly onto the dominating `bool` branch condition `cond` / `!cond` / constant, preserving
+/// exact IEEE-754 `NaN` semantics (never flipping float comparison operators).
+struct TwoArmDiamond {
+    merge: RBlockId,
+    cond: ValueId,
+    pred_t: RBlockId,
+    edge_t: usize,
+    pred_f: RBlockId,
+    edge_f: usize,
+}
+
+fn find_two_arm_diamonds(func: &Func, table: &TypeTable, cfg: &mut CfgCache) -> Vec<TwoArmDiamond> {
+    let n_blocks = func.blocks.len();
+    let mut incoming: IndexVec<RBlockId, Vec<(RBlockId, usize)>> =
+        IndexVec::from_elem(Vec::new(), n_blocks);
+    let mut has_invoke_pred: IndexVec<RBlockId, bool> = IndexVec::from_elem(false, n_blocks);
+    for (pred_id, pred) in func.blocks.iter_enumerated() {
+        if matches!(pred.term, RTerm::Invoke { .. }) {
+            pred.term.for_each_target(|t| {
+                has_invoke_pred[t.block] = true;
+            });
+            continue;
+        }
+        let mut edge = 0usize;
+        pred.term.for_each_target(|t| {
+            incoming[t.block].push((pred_id, edge));
+            edge += 1;
+        });
+    }
+
+    let mut diamonds = Vec::new();
+    for bi in 1..n_blocks {
+        let merge = RBlockId(bi as u32);
+        if func.blocks[merge].params.is_empty()
+            || has_invoke_pred[merge]
+            || incoming[merge].len() != 2
+        {
+            continue;
+        }
+        let (p0, e0) = incoming[merge][0];
+        let (p1, e1) = incoming[merge][1];
+        let lift_pred = |p: RBlockId, e: usize| -> [Option<(RBlockId, usize)>; 2] {
+            let via_arm = if p != RBlockId(0)
+                && p != merge
+                && !has_invoke_pred[p]
+                && incoming[p].len() == 1
+                && matches!(&func.blocks[p].term, RTerm::Goto(t) if t.block == merge)
+            {
+                Some(incoming[p][0])
+            } else {
+                None
+            };
+            [Some((p, e)), via_arm]
+        };
+        let c0 = lift_pred(p0, e0);
+        let c1 = lift_pred(p1, e1);
+        let mut matched = None;
+        'find_branch: for opt0 in c0.into_iter().flatten() {
+            for opt1 in c1.into_iter().flatten() {
+                if opt0.0 != opt1.0 || opt0.1 == opt1.1 {
+                    continue;
+                }
+                let branch = opt0.0;
+                if let Some((cond, t_idx, f_idx)) =
+                    extract_bool_switch_edges(func, table, &func.blocks[branch].term)
+                {
+                    if opt0.1 == t_idx && opt1.1 == f_idx && cfg.doms(func).dominates(branch, merge)
+                    {
+                        matched = Some(TwoArmDiamond {
+                            merge,
+                            cond,
+                            pred_t: p0,
+                            edge_t: e0,
+                            pred_f: p1,
+                            edge_f: e1,
+                        });
+                        break 'find_branch;
+                    }
+                    if opt0.1 == f_idx && opt1.1 == t_idx && cfg.doms(func).dominates(branch, merge)
+                    {
+                        matched = Some(TwoArmDiamond {
+                            merge,
+                            cond,
+                            pred_t: p1,
+                            edge_t: e1,
+                            pred_f: p0,
+                            edge_f: e0,
+                        });
+                        break 'find_branch;
+                    }
+                }
+            }
+        }
+        if let Some(d) = matched {
+            diamonds.push(d);
+        }
+    }
+    diamonds
+}
+
+fn collect_two_arm_aliases(
+    func: &Func,
+    table: &TypeTable,
+    param: ValueId,
+    domain: TwoArmParamDomain,
+) -> BTreeMap<ValueId, TwoArmParamDomain> {
+    let mut aliases: BTreeMap<ValueId, TwoArmParamDomain> = BTreeMap::new();
+    aliases.insert(param, domain);
+    for _ in 0..4 {
+        let mut added = false;
+        for block in &func.blocks {
+            for op in &block.plain_ops {
+                let Some(res) = op.result else {
+                    continue;
+                };
+                if aliases.contains_key(&res) || func.values[res].carrier != Carrier::Baseline {
+                    continue;
+                }
+                match &op.kind {
+                    OpKind::Copy(src) | OpKind::Move(src) => {
+                        if let Some(&dom) = aliases.get(src) {
+                            if func.values[res].ty == func.values[*src].ty
+                                && is_direct_non_cloned(table, func.values[res].ty)
+                            {
+                                aliases.insert(res, dom);
+                                added = true;
+                            }
+                        }
+                    }
+                    OpKind::Discriminant(base) => {
+                        if let Some(&TwoArmParamDomain::Enum {
+                            discr_true,
+                            discr_false,
+                        }) = aliases.get(base)
+                        {
+                            if let Some(d_bits) = scalar_exact_bit_width(table, func.values[res].ty)
+                            {
+                                let c_true = mask_bits(discr_true as u128, d_bits);
+                                let c_false = mask_bits(discr_false as u128, d_bits);
+                                if c_true != c_false {
+                                    aliases.insert(
+                                        res,
+                                        TwoArmParamDomain::Scalar {
+                                            bits: d_bits,
+                                            c_true,
+                                            c_false,
+                                        },
+                                    );
+                                    added = true;
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if !added {
+            break;
+        }
+    }
+    aliases
+}
+
+#[expect(
+    clippy::type_complexity,
+    reason = "paired per-op and per-terminator rewrite lists for a single diamond parameter"
+)]
+fn collect_foldable_two_arm_uses(
+    func: &Func,
+    table: &TypeTable,
+    const_scalars: &IndexVec<ValueId, Option<(u128, u8)>>,
+    aliases: &BTreeMap<ValueId, TwoArmParamDomain>,
+    (cond, cond_ty): (ValueId, TypeId),
+    bin_rewrites: &BTreeMap<(RBlockId, usize), (ValueId, TypeId, BoolFoldMode)>,
+    term_rewrites: &BTreeMap<RBlockId, RTerm>,
+) -> Option<(Vec<(RBlockId, usize, BoolFoldMode)>, Vec<(RBlockId, RTerm)>)> {
+    let mut local_bin_rewrites: Vec<(RBlockId, usize, BoolFoldMode)> = Vec::new();
+    let mut local_term_rewrites: Vec<(RBlockId, RTerm)> = Vec::new();
+
+    for (bb, block) in func.blocks.iter_enumerated() {
+        for (op_idx, op) in block.plain_ops.iter().enumerate() {
+            let mut touches_alias = false;
+            op.kind.for_each_use(|u| {
+                if aliases.contains_key(&u) {
+                    touches_alias = true;
+                }
+            });
+            if !touches_alias {
+                continue;
+            }
+            match &op.kind {
+                OpKind::Copy(_) | OpKind::Move(_) | OpKind::Discriminant(_)
+                    if op.result.is_some_and(|r| aliases.contains_key(&r)) => {}
+                OpKind::Drop {
+                    glue: DropGlue::None,
+                    ..
+                } => {}
+                OpKind::Binary {
+                    op: bin @ (BinaryOp::Eq | BinaryOp::Ne),
+                    l,
+                    r,
+                    ty,
+                } => {
+                    let res = op.result?;
+                    if func.values[res].carrier != Carrier::Baseline
+                        || func.values[res].ty != cond_ty
+                    {
+                        return None;
+                    }
+                    let cmp_bits = scalar_exact_bit_width(table, *ty)?;
+                    let (alias_dom, k_bits) = match (aliases.get(l), aliases.get(r)) {
+                        (Some(&dom), None) => (dom, const_scalars[*r]?.0),
+                        (None, Some(&dom)) => (dom, const_scalars[*l]?.0),
+                        _ => return None,
+                    };
+                    let TwoArmParamDomain::Scalar {
+                        bits,
+                        c_true,
+                        c_false,
+                    } = alias_dom
+                    else {
+                        return None;
+                    };
+                    if bits != cmp_bits || bin_rewrites.contains_key(&(bb, op_idx)) {
+                        return None;
+                    }
+                    let km = mask_bits(k_bits, bits);
+                    let (m_true, m_false) = match bin {
+                        BinaryOp::Eq => (c_true == km, c_false == km),
+                        BinaryOp::Ne => (c_true != km, c_false != km),
+                        _ => unreachable!(),
+                    };
+                    let mode = match (m_true, m_false) {
+                        (true, true) => BoolFoldMode::ConstTrue,
+                        (false, false) => BoolFoldMode::ConstFalse,
+                        (true, false) => BoolFoldMode::SameCond,
+                        (false, true) => BoolFoldMode::NotCond,
+                    };
+                    local_bin_rewrites.push((bb, op_idx, mode));
+                }
+                _ => return None,
+            }
+        }
+        if let Some(inv) = block.invoke_op() {
+            let mut inv_uses = false;
+            inv.kind.for_each_use(|u| {
+                if aliases.contains_key(&u) {
+                    inv_uses = true;
+                }
+            });
+            if inv_uses {
+                return None;
+            }
+        }
+        let mut term_uses = false;
+        block.term.for_each_use(|u| {
+            if aliases.contains_key(&u) {
+                term_uses = true;
+            }
+        });
+        if !term_uses {
+            continue;
+        }
+        let RTerm::Switch {
+            scrut,
+            scrut_ty,
+            cases,
+            default,
+        } = &block.term
+        else {
+            return None;
+        };
+        if term_rewrites.contains_key(&bb)
+            || !aliases.contains_key(scrut)
+            || cases
+                .iter()
+                .any(|c| c.target.args.iter().any(|a| aliases.contains_key(a)))
+            || default.args.iter().any(|a| aliases.contains_key(a))
+        {
+            return None;
+        }
+        let scrut_bits = scalar_exact_bit_width(table, *scrut_ty)?;
+        let TwoArmParamDomain::Scalar {
+            bits,
+            c_true,
+            c_false,
+        } = aliases[scrut]
+        else {
+            return None;
+        };
+        if bits != scrut_bits {
+            return None;
+        }
+        let select_target = |val: u128| -> BlockTarget {
+            cases
+                .iter()
+                .find(|c| mask_bits(c.value, bits) == val)
+                .map(|c| c.target.clone())
+                .unwrap_or_else(|| default.clone())
+        };
+        let target_true = select_target(c_true);
+        let target_false = select_target(c_false);
+        let new_term = if target_true == target_false {
+            RTerm::Goto(target_true)
+        } else {
+            RTerm::Switch {
+                scrut: cond,
+                scrut_ty: cond_ty,
+                cases: vec![SwitchCase {
+                    value: 0,
+                    target: target_false,
+                }],
+                default: target_true,
+            }
+        };
+        local_term_rewrites.push((bb, new_term));
+    }
+
+    if local_bin_rewrites.is_empty() && local_term_rewrites.is_empty() {
+        None
+    } else {
+        Some((local_bin_rewrites, local_term_rewrites))
+    }
+}
+
+pub(super) fn fold_two_arm_const_params(
+    func: &mut FuncMut<'_>,
+    table: &TypeTable,
+    cfg: &mut CfgCache,
+    cache: &mut RoundCache,
+) -> CfgMutation {
+    if func.blocks.len() < 3 {
+        return CfgMutation::Unchanged;
+    }
+    let diamonds = find_two_arm_diamonds(func, table, cfg);
+    if diamonds.is_empty() {
+        return CfgMutation::Unchanged;
+    }
+
+    let n_values = func.values.len();
+    let mut const_scalars: IndexVec<ValueId, Option<(u128, u8)>> =
+        IndexVec::from_elem(None, n_values);
+    for block in &func.blocks {
+        for op in &block.plain_ops {
+            if let (Some(res), OpKind::Const(ConstTree::Scalar { bits, width })) =
+                (op.result, &op.kind)
+            {
+                const_scalars[res] = Some((*bits, width.bytes()));
+            }
+        }
+    }
+
+    let (_, built) = cache.pinned_and_built(func, table);
+    let mut bin_rewrites: BTreeMap<(RBlockId, usize), (ValueId, TypeId, BoolFoldMode)> =
+        BTreeMap::new();
+    let mut term_rewrites: BTreeMap<RBlockId, RTerm> = BTreeMap::new();
+
+    for d in &diamonds {
+        if func.values[d.cond].carrier != Carrier::Baseline {
+            continue;
+        }
+        let cond_ty = func.values[d.cond].ty;
+        let Some(args_t) = term_edge_args_slice(&func.blocks[d.pred_t].term, d.edge_t) else {
+            continue;
+        };
+        let Some(args_f) = term_edge_args_slice(&func.blocks[d.pred_f].term, d.edge_f) else {
+            continue;
+        };
+        for (pos, &param) in func.blocks[d.merge].params.iter().enumerate() {
+            if func.values[param].carrier != Carrier::Baseline {
+                continue;
+            }
+            let (Some(&arg_t), Some(&arg_f)) = (args_t.get(pos), args_f.get(pos)) else {
+                continue;
+            };
+            let p_ty = func.values[param].ty;
+            let domain = if let Some(bits) = scalar_exact_bit_width(table, p_ty) {
+                let (Some((bt, _)), Some((bf, _))) = (const_scalars[arg_t], const_scalars[arg_f])
+                else {
+                    continue;
+                };
+                let c_true = mask_bits(bt, bits);
+                let c_false = mask_bits(bf, bits);
+                if c_true == c_false {
+                    continue;
+                }
+                TwoArmParamDomain::Scalar {
+                    bits,
+                    c_true,
+                    c_false,
+                }
+            } else if !table.crosses_transparent_union(p_ty)
+                && matches!(
+                    peeled_desc(table, p_ty).map(|desc| &desc.kind),
+                    Some(TypeKind::Adt {
+                        kind: AdtKind::Enum { .. },
+                        ..
+                    })
+                )
+            {
+                let (Some((ty_t, var_t)), Some((ty_f, var_f))) =
+                    (built.get(arg_t), built.get(arg_f))
+                else {
+                    continue;
+                };
+                if table.peeled(ty_t) != table.peeled(p_ty)
+                    || table.peeled(ty_f) != table.peeled(p_ty)
+                {
+                    continue;
+                }
+                let peeled_p = table.peeled(p_ty);
+                let (Some(discr_true), Some(discr_false)) = (
+                    table.logical_discriminant(peeled_p, VariantIdx(var_t)),
+                    table.logical_discriminant(peeled_p, VariantIdx(var_f)),
+                ) else {
+                    continue;
+                };
+                if discr_true == discr_false {
+                    continue;
+                }
+                TwoArmParamDomain::Enum {
+                    discr_true,
+                    discr_false,
+                }
+            } else {
+                continue;
+            };
+
+            let aliases = collect_two_arm_aliases(func, table, param, domain);
+            if let Some((local_bins, local_terms)) = collect_foldable_two_arm_uses(
+                func,
+                table,
+                &const_scalars,
+                &aliases,
+                (d.cond, cond_ty),
+                &bin_rewrites,
+                &term_rewrites,
+            ) {
+                for (bb, idx, mode) in local_bins {
+                    bin_rewrites.insert((bb, idx), (d.cond, cond_ty, mode));
+                }
+                for (bb, new_term) in local_terms {
+                    term_rewrites.insert(bb, new_term);
+                }
+            }
+        }
+    }
+
+    if bin_rewrites.is_empty() && term_rewrites.is_empty() {
+        return CfgMutation::Unchanged;
+    }
+
+    for ((bb, idx), (cond, cond_ty, mode)) in bin_rewrites {
+        func.plain_ops_mut(bb)[idx].kind = match mode {
+            BoolFoldMode::ConstTrue => OpKind::Const(ConstTree::Scalar {
+                bits: 1,
+                width: IntWidth::W8,
+            }),
+            BoolFoldMode::ConstFalse => OpKind::Const(ConstTree::Scalar {
+                bits: 0,
+                width: IntWidth::W8,
+            }),
+            BoolFoldMode::SameCond => OpKind::Copy(cond),
+            BoolFoldMode::NotCond => OpKind::Unary {
+                op: UnaryOp::Not,
+                v: cond,
+                ty: cond_ty,
+            },
+        };
+    }
+
+    let cfg_changed = !term_rewrites.is_empty();
+    for (bb, new_term) in term_rewrites {
+        *func.term_mut(bb) = new_term;
+    }
+
+    if cfg_changed {
+        CfgMutation::CfgChanged
+    } else {
+        CfgMutation::OpsOnly
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -6070,5 +6662,463 @@ mod tests {
         });
         assert_eq!(res_partial, CfgMutation::Unchanged);
         assert!(!dirty_partial);
+    }
+
+    fn make_ordering_test_table() -> TypeTable {
+        use crate::jir::types::{EnumTagLayout, VariantDescriptor, WireEnumRepr};
+
+        let mut table = TypeTable::new();
+        let align1 = std::num::NonZeroU64::new(1).unwrap();
+        let align8 = std::num::NonZeroU64::new(8).unwrap();
+        table.insert(TypeDescriptor {
+            id: TypeId(10),
+            name: None,
+            kind: TypeKind::Bool,
+            layout: LayoutFacts::sized(1, align1),
+            js: JsFacts::plain(TypeId(10)),
+        });
+        let mut i8_js = JsFacts::plain(TypeId(11));
+        i8_js.shape = JsShape::Int(IntFacts {
+            signed: true,
+            width: IntWidth::W8,
+        });
+        table.insert(TypeDescriptor {
+            id: TypeId(11),
+            name: None,
+            kind: TypeKind::Integer {
+                signed: true,
+                width: IntWidth::W8,
+            },
+            layout: LayoutFacts::sized(1, align1),
+            js: i8_js,
+        });
+        table.insert(TypeDescriptor {
+            id: TypeId(12),
+            name: None,
+            kind: TypeKind::Float(FloatWidth::F64),
+            layout: LayoutFacts::sized(8, align8),
+            js: JsFacts::plain(TypeId(12)),
+        });
+        let mut ord_js = JsFacts::plain(TypeId(13));
+        ord_js.shape = JsShape::Enum(WireEnumRepr::Tag { fieldless: true });
+        table.insert(TypeDescriptor {
+            id: TypeId(13),
+            name: None,
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 500,
+                },
+                args: Vec::new(),
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Enum {
+                    tag_layout: EnumTagLayout::Direct(IntWidth::W8),
+                    variants: IndexVec::from(vec![
+                        VariantDescriptor {
+                            name: crate::jir::interns::StrId(1),
+                            fields: IndexVec::new(),
+                            logical_discr: -1,
+                        },
+                        VariantDescriptor {
+                            name: crate::jir::interns::StrId(2),
+                            fields: IndexVec::new(),
+                            logical_discr: 0,
+                        },
+                        VariantDescriptor {
+                            name: crate::jir::interns::StrId(3),
+                            fields: IndexVec::new(),
+                            logical_discr: 1,
+                        },
+                    ]),
+                    result_ok_variant: None,
+                    tag_key: None,
+                    meta: EnumMeta::default(),
+                },
+            },
+            layout: LayoutFacts::sized(1, align1),
+            js: ord_js,
+        });
+        table
+    }
+
+    #[test]
+    fn folds_two_arm_ordering_diamond_phi_preserving_float_nan() {
+        const BOOL: TypeId = TypeId(10);
+        const I8: TypeId = TypeId(11);
+        const F64: TypeId = TypeId(12);
+        const ORDERING: TypeId = TypeId(13);
+        const O: crate::jir::origin::OriginId = crate::jir::origin::OriginId(0);
+        let table = make_ordering_test_table();
+
+        // Float NaN soundness: `if (a < b) { ord = Less(-1) } else { ord = Greater(1) };`
+        // followed by `Switch(Discriminant(ord), [0 -> eq_bb], default: ne_bb)` and `z = (d == 1)`.
+        // `eq_bb` must collapse as unreachable, `z` must become `Unary(Not, a < b)` (NOT `a >= b`!),
+        // and the entire diamond must dissolve after full DCE.
+        let mut b = FuncBuilder::new(
+            ItemId {
+                definition: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 501,
+                },
+                instantiation: 0,
+            },
+            Signature {
+                abi: AbiSignature {
+                    parameters: 2,
+                    ..AbiSignature::default()
+                },
+                arguments: vec![F64, F64],
+                result: BOOL,
+            },
+        );
+        let entry = FuncBuilder::ENTRY;
+        let arm_t = b.block();
+        let arm_f = b.block();
+        let merge = b.block();
+        let eq_bb = b.block();
+        let ne_bb = b.block();
+
+        let a = b.param(F64, O);
+        let bv = b.param(F64, O);
+        let cond = b.op(
+            entry,
+            OpKind::Binary {
+                op: BinaryOp::Lt,
+                l: a,
+                r: bv,
+                ty: F64,
+            },
+            BOOL,
+            O,
+        );
+        b.terminate(
+            entry,
+            RTerm::Switch {
+                scrut: cond,
+                scrut_ty: BOOL,
+                cases: vec![SwitchCase::bare(0, arm_f)],
+                default: BlockTarget::bare(arm_t),
+            },
+        );
+        let c_less = b.op(
+            arm_t,
+            OpKind::Const(ConstTree::Scalar {
+                bits: 255,
+                width: IntWidth::W8,
+            }),
+            ORDERING,
+            O,
+        );
+        b.terminate(arm_t, RTerm::Goto(BlockTarget::new(merge, vec![c_less])));
+        let c_greater = b.op(
+            arm_f,
+            OpKind::Const(ConstTree::Scalar {
+                bits: 1,
+                width: IntWidth::W8,
+            }),
+            ORDERING,
+            O,
+        );
+        b.terminate(arm_f, RTerm::Goto(BlockTarget::new(merge, vec![c_greater])));
+
+        let p = b.block_param(merge, ORDERING, O);
+        let d = b.op(merge, OpKind::Discriminant(p), I8, O);
+        b.terminate(
+            merge,
+            RTerm::Switch {
+                scrut: d,
+                scrut_ty: I8,
+                cases: vec![SwitchCase::bare(0, eq_bb)],
+                default: BlockTarget::bare(ne_bb),
+            },
+        );
+        let c_true = b.op(
+            eq_bb,
+            OpKind::Const(ConstTree::Scalar {
+                bits: 1,
+                width: IntWidth::W8,
+            }),
+            BOOL,
+            O,
+        );
+        b.terminate(eq_bb, RTerm::Return(Some(c_true)));
+
+        let c_one = b.op(
+            ne_bb,
+            OpKind::Const(ConstTree::Scalar {
+                bits: 1,
+                width: IntWidth::W8,
+            }),
+            I8,
+            O,
+        );
+        let is_gt = b.op(
+            ne_bb,
+            OpKind::Binary {
+                op: BinaryOp::Eq,
+                l: d,
+                r: c_one,
+                ty: I8,
+            },
+            BOOL,
+            O,
+        );
+        b.terminate(ne_bb, RTerm::Return(Some(is_gt)));
+
+        let mut func = b.finish();
+        func.verify(&table).expect("pre-DCE verifies");
+        assert!(crate::opt::dce::run(&mut func, &table));
+        func.verify(&table).expect("post-DCE verifies");
+        assert!(
+            !func
+                .blocks
+                .iter()
+                .any(|blk| matches!(blk.term, RTerm::Switch { .. })),
+            "Ordering diamond + impossible Equal switch must dissolve completely: {func:?}"
+        );
+        let has_not_lt = func.blocks.iter().any(|blk| {
+            blk.plain_ops.iter().any(|op| {
+                matches!(
+                    op.kind,
+                    OpKind::Unary {
+                        op: UnaryOp::Not,
+                        ..
+                    }
+                )
+            })
+        });
+        assert!(
+            has_not_lt,
+            "float `!(a < b)` must preserve `UnaryOp::Not` without flipping `<` to `>=`"
+        );
+
+        let script = r#"
+function orig(a, b) {
+  let ord;
+  if (a < b) { ord = -1; } else { ord = 1; }
+  if (ord === 0) return true;
+  return ord === 1;
+}
+function folded(a, b) {
+  return !(a < b);
+}
+const vals = [NaN, -Infinity, -1.0, -0.0, 0.0, 1.0, 2.0, Infinity];
+for (const a of vals) {
+  for (const b of vals) {
+    if (orig(a, b) !== folded(a, b)) {
+      throw new Error(`NaN/float mismatch at (${a}, ${b}): orig=${orig(a, b)}, folded=${folded(a, b)}`);
+    }
+  }
+}
+"#;
+        let out = std::process::Command::new("node")
+            .arg("-e")
+            .arg(script)
+            .output()
+            .expect("node must run");
+        assert!(
+            out.status.success(),
+            "Node float NaN check failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    #[test]
+    fn two_arm_const_param_fails_closed_when_returned_directly() {
+        const BOOL: TypeId = TypeId(10);
+        const I8: TypeId = TypeId(11);
+        const O: crate::jir::origin::OriginId = crate::jir::origin::OriginId(0);
+        let table = make_ordering_test_table();
+
+        let mut b = FuncBuilder::new(
+            ItemId {
+                definition: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 502,
+                },
+                instantiation: 0,
+            },
+            Signature {
+                abi: AbiSignature {
+                    parameters: 1,
+                    ..AbiSignature::default()
+                },
+                arguments: vec![BOOL],
+                result: I8,
+            },
+        );
+        let entry = FuncBuilder::ENTRY;
+        let arm_t = b.block();
+        let arm_f = b.block();
+        let merge = b.block();
+        let cond = b.param(BOOL, O);
+        b.terminate(
+            entry,
+            RTerm::Switch {
+                scrut: cond,
+                scrut_ty: BOOL,
+                cases: vec![SwitchCase::bare(0, arm_f)],
+                default: BlockTarget::bare(arm_t),
+            },
+        );
+        let cm1 = b.op(
+            arm_t,
+            OpKind::Const(ConstTree::Scalar {
+                bits: 255,
+                width: IntWidth::W8,
+            }),
+            I8,
+            O,
+        );
+        b.terminate(arm_t, RTerm::Goto(BlockTarget::new(merge, vec![cm1])));
+        let c1 = b.op(
+            arm_f,
+            OpKind::Const(ConstTree::Scalar {
+                bits: 1,
+                width: IntWidth::W8,
+            }),
+            I8,
+            O,
+        );
+        b.terminate(arm_f, RTerm::Goto(BlockTarget::new(merge, vec![c1])));
+        let p = b.block_param(merge, I8, O);
+        let c1_cmp = b.op(
+            merge,
+            OpKind::Const(ConstTree::Scalar {
+                bits: 1,
+                width: IntWidth::W8,
+            }),
+            I8,
+            O,
+        );
+        let _eq = b.op(
+            merge,
+            OpKind::Binary {
+                op: BinaryOp::Eq,
+                l: p,
+                r: c1_cmp,
+                ty: I8,
+            },
+            BOOL,
+            O,
+        );
+        b.terminate(merge, RTerm::Return(Some(p)));
+        let mut func = b.finish();
+        func.verify(&table).expect("fail-closed func verifies");
+        let mut cfg = CfgCache::new();
+        let mut cache = RoundCache::new();
+        let (mut_res, dirty) = FuncMut::track(&mut func, |fm| {
+            fold_two_arm_const_params(fm, &table, &mut cfg, &mut cache)
+        });
+        assert_eq!(mut_res, CfgMutation::Unchanged);
+        assert!(!dirty);
+    }
+
+    #[test]
+    fn folds_two_arm_scalar_i8_diamond_phi_into_direct_bool() {
+        const BOOL: TypeId = TypeId(10);
+        const I8: TypeId = TypeId(11);
+        const O: crate::jir::origin::OriginId = crate::jir::origin::OriginId(0);
+        let table = make_ordering_test_table();
+
+        // `if (cond) { n = -1i8 } else { n = 1i8 }; return n == 1i8;` -> `return !cond;`
+        let mut b = FuncBuilder::new(
+            ItemId {
+                definition: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 503,
+                },
+                instantiation: 0,
+            },
+            Signature {
+                abi: AbiSignature {
+                    parameters: 1,
+                    ..AbiSignature::default()
+                },
+                arguments: vec![BOOL],
+                result: BOOL,
+            },
+        );
+        let entry = FuncBuilder::ENTRY;
+        let arm_t = b.block();
+        let arm_f = b.block();
+        let merge = b.block();
+        let cond = b.param(BOOL, O);
+        b.terminate(
+            entry,
+            RTerm::Switch {
+                scrut: cond,
+                scrut_ty: BOOL,
+                cases: vec![SwitchCase::bare(0, arm_f)],
+                default: BlockTarget::bare(arm_t),
+            },
+        );
+        let cm1 = b.op(
+            arm_t,
+            OpKind::Const(ConstTree::Scalar {
+                bits: 255,
+                width: IntWidth::W8,
+            }),
+            I8,
+            O,
+        );
+        b.terminate(arm_t, RTerm::Goto(BlockTarget::new(merge, vec![cm1])));
+        let c1 = b.op(
+            arm_f,
+            OpKind::Const(ConstTree::Scalar {
+                bits: 1,
+                width: IntWidth::W8,
+            }),
+            I8,
+            O,
+        );
+        b.terminate(arm_f, RTerm::Goto(BlockTarget::new(merge, vec![c1])));
+        let p = b.block_param(merge, I8, O);
+        let k1 = b.op(
+            merge,
+            OpKind::Const(ConstTree::Scalar {
+                bits: 1,
+                width: IntWidth::W8,
+            }),
+            I8,
+            O,
+        );
+        let eq = b.op(
+            merge,
+            OpKind::Binary {
+                op: BinaryOp::Eq,
+                l: p,
+                r: k1,
+                ty: I8,
+            },
+            BOOL,
+            O,
+        );
+        b.terminate(merge, RTerm::Return(Some(eq)));
+
+        let mut func = b.finish();
+        func.verify(&table).expect("pre-DCE scalar verifies");
+        assert!(crate::opt::dce::run(&mut func, &table));
+        func.verify(&table).expect("post-DCE scalar verifies");
+        assert!(
+            !func
+                .blocks
+                .iter()
+                .any(|blk| matches!(blk.term, RTerm::Switch { .. })),
+            "scalar i8 2-arm diamond must dissolve completely: {func:?}"
+        );
+        assert!(
+            func.blocks.iter().any(|blk| blk.plain_ops.iter().any(|op| {
+                matches!(
+                    op.kind,
+                    OpKind::Unary {
+                        op: UnaryOp::Not,
+                        ..
+                    }
+                )
+            })),
+            "expected `UnaryOp::Not` on original condition"
+        );
     }
 }

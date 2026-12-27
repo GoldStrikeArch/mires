@@ -717,6 +717,138 @@ pub(super) fn callee_has_call_free_fast_path(callee: &Func) -> bool {
     false
 }
 
+/// Whether `callee` has a fast early-exit path from a branching `ENTRY` block to `RTerm::Return(_)`
+/// visiting at most `4` non-looping blocks with zero non-leaf calls and no non-noop `Invoke`s
+/// (e.g., an entry `if x.is_none() { return true; }` guard bypassing an inner multi-loop scan).
+pub(super) fn callee_has_entry_early_exit(callee: &Func) -> bool {
+    if callee.blocks.len() < 2 || callee_always_diverges(callee) {
+        return false;
+    }
+    let entry_succs: BTreeSet<RBlockId> = callee.blocks[RBlockId(0)]
+        .term
+        .successors()
+        .into_iter()
+        .collect();
+    if entry_succs.len() < 2 {
+        return false;
+    }
+    let looping = Cfg::of(callee).looping_blocks();
+    if looping[0] {
+        return false;
+    }
+    let mut visited = vec![false; callee.blocks.len()];
+    let mut work: Vec<(RBlockId, u8)> = vec![(RBlockId(0), 1)];
+    visited[0] = true;
+    while let Some((cur, depth)) = work.pop() {
+        let block = &callee.blocks[cur];
+        if let RTerm::Invoke { unwind, .. } = &block.term {
+            if !is_noop_rethrow_block(callee, unwind.block) {
+                continue;
+            }
+        }
+        if block.all_ops().any(is_non_leaf_call) {
+            continue;
+        }
+        if matches!(block.term, RTerm::Return(_)) {
+            return true;
+        }
+        if depth >= 4 {
+            continue;
+        }
+        for succ in block.term.successors() {
+            let idx = succ.0 as usize;
+            if idx < visited.len() && !visited[idx] && !looping[idx] {
+                visited[idx] = true;
+                work.push((succ, depth + 1));
+            }
+        }
+    }
+    false
+}
+
+/// Whether `callee` is an acyclic, non-diverging helper with a branching `ENTRY` block that has a
+/// compact fast-exit path (`<= 6` blocks, no non-noop `Invoke`) to `RTerm::Return(_)` containing
+/// either zero non-leaf calls (cache hit) or a single direct call (fast-path closure invocation).
+pub(super) fn callee_has_fast_exit_closure_path(callee: &Func) -> bool {
+    if callee.blocks.len() < 2 || callee_always_diverges(callee) || callee_has_loop(callee) {
+        return false;
+    }
+    let entry_succs: BTreeSet<RBlockId> = callee.blocks[RBlockId(0)]
+        .term
+        .successors()
+        .into_iter()
+        .collect();
+    if entry_succs.len() < 2 {
+        return false;
+    }
+    // Track minimum non-leaf calls seen reaching each block (`u8::MAX` = unvisited).
+    let mut best_calls = vec![u8::MAX; callee.blocks.len()];
+    let mut work: Vec<(RBlockId, u8, u8)> = vec![(RBlockId(0), 1, 0)];
+    while let Some((cur, depth, calls_before)) = work.pop() {
+        let block = &callee.blocks[cur];
+        if let RTerm::Invoke { unwind, .. } = &block.term {
+            if !is_noop_rethrow_block(callee, unwind.block) {
+                continue;
+            }
+        }
+        let block_calls = block
+            .all_ops()
+            .filter(|op| is_non_leaf_call(op))
+            .count()
+            .min(2) as u8;
+        let total_calls = calls_before.saturating_add(block_calls);
+        if total_calls > 1 {
+            continue;
+        }
+        let idx = cur.0 as usize;
+        if total_calls >= best_calls[idx] {
+            continue;
+        }
+        best_calls[idx] = total_calls;
+        if matches!(block.term, RTerm::Return(_)) {
+            return true;
+        }
+        if depth >= 6 {
+            continue;
+        }
+        for succ in block.term.successors() {
+            let s_idx = succ.0 as usize;
+            if s_idx < best_calls.len() && total_calls < best_calls[s_idx] {
+                work.push((succ, depth + 1, total_calls));
+            }
+        }
+    }
+    false
+}
+
+/// Whether `callee` takes a mutable reference (`&mut Struct` / `&mut Tuple`) to a non-ZST,
+/// non-union aggregate parameter (such as an iterator adapter state machine `&mut Self`), where
+/// inlining exposes partial escape analysis (PEA) scalarization of the mutable state struct.
+pub(super) fn callee_has_mut_struct_param(callee: &Func, table: &TypeTable) -> bool {
+    callee.sig.arguments.iter().any(|&arg_ty| {
+        let Some(TypeKind::Reference {
+            pointee,
+            mutable: true,
+        }) = table.get(table.peeled(arg_ty)).map(|d| &d.kind)
+        else {
+            return false;
+        };
+        let peeled_pt = table.peeled(*pointee);
+        if table.is_zst(peeled_pt) || table.crosses_transparent_union(peeled_pt) {
+            return false;
+        }
+        matches!(
+            table.get(peeled_pt).map(|d| &d.kind),
+            Some(
+                TypeKind::Adt {
+                    kind: AdtKind::Struct { .. },
+                    ..
+                } | TypeKind::Tuple(_)
+            )
+        )
+    })
+}
+
 fn is_closure_ty(mut ty: TypeId, table: &TypeTable) -> bool {
     for _ in 0..3 {
         let Some(desc) = table.get(table.peeled(ty)) else {

@@ -459,6 +459,25 @@ fn wrap_drop_with_cell_release(
     body
 }
 
+/// Returns `true` when `ty` is an `Rc<dyn Trait>` / `Arc<dyn Trait>` (or `dyn Trait` pointee)
+/// whose principal trait is proven drop-free by closed-world CHA (`noop_drop_dyn_principals`).
+fn dyn_pointee_is_noop_drop(
+    table: &TypeTable,
+    heap: &crate::analysis::heap::HeapPlan,
+    rc_or_pointee_ty: TypeId,
+) -> bool {
+    let pointee = heap
+        .native_rc_or_weak_pointee(table, rc_or_pointee_ty)
+        .unwrap_or(rc_or_pointee_ty);
+    matches!(
+        value::kind(table, table.peeled(pointee)),
+        Some(TypeKind::Dynamic {
+            principal: Some(def),
+            ..
+        }) if heap.is_noop_drop_dyn_principal(*def)
+    )
+}
+
 /// Emits the complete `NativeRc` strong-count decrement and conditional payload drop statements
 /// for an already-bound `carrier` (`r`) and `cell` (`c`), returning `None` only when the pointee
 /// needs dropping and its drop glue is unavailable in `plans.drop_glue`.
@@ -466,6 +485,20 @@ pub(in super::super) fn build_native_rc_drop_stmts(
     table: &TypeTable,
     plans: &WholeProgramPlans<'_>,
     pointee: NativeRcPointee,
+    carrier: &Expr,
+    cell: &Expr,
+    alloc_temp: &mut impl FnMut() -> String,
+) -> Option<Vec<Stmt>> {
+    build_native_rc_drop_stmts_with_dyn_noop(
+        table, plans, pointee, false, carrier, cell, alloc_temp,
+    )
+}
+
+fn build_native_rc_drop_stmts_with_dyn_noop(
+    table: &TypeTable,
+    plans: &WholeProgramPlans<'_>,
+    pointee: NativeRcPointee,
+    dyn_noop: bool,
     carrier: &Expr,
     cell: &Expr,
     alloc_temp: &mut impl FnMut() -> String,
@@ -508,6 +541,7 @@ pub(in super::super) fn build_native_rc_drop_stmts(
                 alloc_temp,
             ),
         },
+        NativeRcPointee::Dyn if dyn_noop => cell_release_stmts(cell),
         NativeRcPointee::Dyn => {
             let m_name = alloc_temp();
             let m_id = jsast::id(m_name.clone());
@@ -1249,11 +1283,17 @@ impl JsCx<'_> {
         };
         let table = self.table;
         let plans = self.plans;
-        let Some(drop_stmts) =
-            build_native_rc_drop_stmts(table, plans, pointee, &r_id, &c_id, &mut || {
-                self.alloc_temp()
-            })
-        else {
+        let dyn_noop = matches!(pointee, NativeRcPointee::Dyn)
+            && dyn_pointee_is_noop_drop(table, plans.heap, rc_ty);
+        let Some(drop_stmts) = build_native_rc_drop_stmts_with_dyn_noop(
+            table,
+            plans,
+            pointee,
+            dyn_noop,
+            &r_id,
+            &c_id,
+            &mut || self.alloc_temp(),
+        ) else {
             return Err(decline(
                 OpClass::Call,
                 "NativeRcDrop requires pointee drop glue in WholeProgramPlans::drop_glue",
@@ -1343,6 +1383,14 @@ impl JsCx<'_> {
         let r_expr = self.expr_of(*recv)?;
         let mut prelude = Vec::new();
         let carrier = self.unwrap_native_rc_ref(rc_ty, r_expr, &mut prelude);
+        let ephemeral =
+            crate::analysis::heap::native_rc::find_ephemeral_ptr_eq_weak_ops(self.func, self.table);
+        if ephemeral.elided_downgrade_vals.contains(&res_v) {
+            return Ok(Some(Lowered::Value(
+                prelude,
+                self.wrap_native_rc_val(weak_ty, carrier),
+            )));
+        }
         let (b_r, r_id) = self.temp(carrier);
         prelude.push(b_r);
         let cell = if pointee.is_fat() {
@@ -2013,11 +2061,17 @@ impl JsCx<'_> {
         };
         let table = self.table;
         let plans = self.plans;
-        let Some(drop_stmts) =
-            build_native_rc_drop_stmts(table, plans, pointee, &r_id, &c_id, &mut || {
-                self.alloc_temp()
-            })
-        else {
+        let dyn_noop = matches!(pointee, NativeRcPointee::Dyn)
+            && dyn_pointee_is_noop_drop(table, plans.heap, pointee_ty);
+        let Some(drop_stmts) = build_native_rc_drop_stmts_with_dyn_noop(
+            table,
+            plans,
+            pointee,
+            dyn_noop,
+            &r_id,
+            &c_id,
+            &mut || self.alloc_temp(),
+        ) else {
             return Err(decline(
                 OpClass::Call,
                 "NativeRcDecStrong requires pointee drop glue in WholeProgramPlans::drop_glue",
@@ -2168,6 +2222,11 @@ impl JsCx<'_> {
         let Some(pointee) = self.classify_weak_ty(weak_ty) else {
             return Ok(None);
         };
+        let ephemeral =
+            crate::analysis::heap::native_rc::find_ephemeral_ptr_eq_weak_ops(self.func, self.table);
+        if ephemeral.elided_weak_drop_args.contains(recv) {
+            return Ok(Some(Lowered::Done(Vec::new())));
+        }
         let w_expr = self.expr_of(*recv)?;
         let mut stmts = Vec::new();
         let carrier = self.unwrap_native_rc_ref(weak_ty, w_expr, &mut stmts);
@@ -2744,6 +2803,18 @@ impl JsCx<'_> {
         };
 
         if let Some(pointee) = self.classify_weak_ty(target_ty) {
+            if !nullable && path.is_empty() {
+                let ephemeral = crate::analysis::heap::native_rc::find_ephemeral_ptr_eq_weak_ops(
+                    self.func, self.table,
+                );
+                let is_elided = match root {
+                    Root::Value(v) => ephemeral.elided_weak_vals.contains(v),
+                    Root::Cell(c) => ephemeral.elided_weak_cells.contains(c),
+                };
+                if is_elided {
+                    return Ok(Some(Lowered::Done(Vec::new())));
+                }
+            }
             let walk = self.walk_place(root, path)?;
             let raw_val = self.read_place(&walk.place);
             let mut stmts = Vec::new();
@@ -2776,6 +2847,8 @@ impl JsCx<'_> {
         let Some(pointee) = self.classify_rc_ty(target_ty) else {
             return Ok(None);
         };
+        let dyn_noop = matches!(pointee, NativeRcPointee::Dyn)
+            && dyn_pointee_is_noop_drop(self.table, self.plans.heap, target_ty);
         // Keep droppable slice loops out of inline drop sites to avoid duplicating loops;
         // their canonical `DropGlue(Rc<[U]>)` handles the element drop loop compactly.
         match pointee {
@@ -2795,7 +2868,7 @@ impl JsCx<'_> {
             {
                 return Ok(None);
             }
-            NativeRcPointee::Dyn if self.plans.track_panic_unwind => {
+            NativeRcPointee::Dyn if self.plans.track_panic_unwind && !dyn_noop => {
                 return Ok(None);
             }
             _ => {}
@@ -2823,11 +2896,15 @@ impl JsCx<'_> {
         };
         let table = self.table;
         let plans = self.plans;
-        let Some(drop_stmts) =
-            build_native_rc_drop_stmts(table, plans, pointee, &carrier, &c_id, &mut || {
-                self.alloc_temp()
-            })
-        else {
+        let Some(drop_stmts) = build_native_rc_drop_stmts_with_dyn_noop(
+            table,
+            plans,
+            pointee,
+            dyn_noop,
+            &carrier,
+            &c_id,
+            &mut || self.alloc_temp(),
+        ) else {
             return Ok(None);
         };
         inner_stmts.extend(drop_stmts);
@@ -3070,6 +3147,855 @@ mod tests {
         assert!(
             out.status.success(),
             "elided NativeRc raw-ptr Node test failed:\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr),
+        );
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "end-to-end Node execution tests for ephemeral Rc::ptr_eq $wc elision and rcfree Rc<dyn Trait>"
+    )]
+    fn node_exec_ephemeral_ptr_eq_and_rcfree_rc_dyn_trait() {
+        use crate::analysis::byte_views::ByteViewPlan;
+        use crate::analysis::heap::HeapPlan;
+        use crate::lower::js::host::{DropGlueIndex, ItemEntry, ItemIndex};
+        use crate::lower::js::unsize::VtableIndex;
+        use crate::lower::{CommittedReprBundle, LowerInput, WholeProgramPlans};
+        use crate::plan::rc_cell::{RcCellInlineOp, RcPayloadKind};
+        use mires_jir_ssa::repr::{FuncBuilder, OpKind, RCallee, Root};
+        use mires_object::jir::origin::{CallerLocation, OriginId};
+        use mires_object::jir::semantic::{
+            Body, BodySemantic, CallSemantic, CastKind, FnBody, StandardOperation,
+        };
+        use mires_object::jir::types::{
+            AdtKind, DropKind, FieldDescriptor, FieldKey, HeapAllocator, IntFacts, IntWidth,
+            JsFacts, JsShape, LayoutFacts, LayoutShape, NominalAbi, PinnedBoundary, PointerForm,
+            StructCandidate, StructMeta, TypeDescriptor, TypeKind,
+        };
+        use std::collections::BTreeMap;
+        use std::num::NonZeroU64;
+
+        let mut interns = Interns::new();
+        let nz1 = NonZeroU64::new(1).unwrap();
+        let nz4 = NonZeroU64::new(4).unwrap();
+        let nz8 = NonZeroU64::new(8).unwrap();
+        const O: OriginId = OriginId(0);
+
+        let unit_ty = TypeId(1);
+        let bool_ty = TypeId(2);
+        let u32_ty = TypeId(3);
+        let conc_ty = TypeId(4);
+        let dyn_sub_ty = TypeId(5);
+        let dyn_super_ty = TypeId(6);
+        let rc_conc_ty = TypeId(7);
+        let rc_dyn_sub_ty = TypeId(8);
+        let rc_dyn_super_ty = TypeId(9);
+        let weak_dyn_sub_ty = TypeId(10);
+        let ref_rc_dyn_sub_ty = TypeId(11);
+        let ref_rc_dyn_super_ty = TypeId(12);
+        let ref_weak_dyn_sub_ty = TypeId(13);
+        let mut_weak_dyn_sub_ty = TypeId(14);
+        let ref_dyn_super_ty = TypeId(15);
+        let mut_rc_dyn_super_ty = TypeId(16);
+
+        let trait_sub = DefinitionId {
+            crate_id: 7,
+            local_hash: 100,
+        };
+        let trait_super = DefinitionId {
+            crate_id: 7,
+            local_hash: 101,
+        };
+
+        let s_conc = interns.intern_str("Handler");
+        let s_val = interns.intern_str("val");
+        let s_rc = interns.intern_str("Rc");
+        let s_weak = interns.intern_str("Weak");
+        let s_rc_new = interns.intern_str("rc_conc_new");
+        let s_rc_sub_clone = interns.intern_str("rc_dyn_sub_clone");
+        let s_rc_super_deref = interns.intern_str("rc_dyn_super_deref");
+        let s_rc_super_drop = interns.intern_str("rc_dyn_super_drop");
+        let s_downgrade = interns.intern_str("mires_rc_downgrade_dyn");
+        let s_weak_ptr_eq = interns.intern_str("mires_weak_ptr_eq_dyn");
+        let s_weak_drop = interns.intern_str("mires_weak_drop_dyn");
+        let s_side = interns.intern_str("side_effect");
+
+        interns.types.insert(TypeDescriptor {
+            id: unit_ty,
+            name: None,
+            kind: TypeKind::Tuple(Vec::new()),
+            layout: LayoutFacts::zst(),
+            js: JsFacts::plain(unit_ty),
+        });
+        interns.types.insert(TypeDescriptor {
+            id: bool_ty,
+            name: None,
+            kind: TypeKind::Bool,
+            layout: LayoutFacts::sized(1, nz1),
+            js: JsFacts::plain(bool_ty),
+        });
+        interns.types.insert(TypeDescriptor {
+            id: u32_ty,
+            name: None,
+            kind: TypeKind::Integer {
+                signed: false,
+                width: IntWidth::W32,
+            },
+            layout: LayoutFacts::sized(4, nz4),
+            js: JsFacts {
+                shape: JsShape::Int(IntFacts {
+                    signed: false,
+                    width: IntWidth::W32,
+                }),
+                ..JsFacts::plain(u32_ty)
+            },
+        });
+        interns.types.insert(TypeDescriptor {
+            id: conc_ty,
+            name: Some(s_conc),
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 7,
+                    local_hash: 20,
+                },
+                args: Vec::new(),
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: s_conc,
+                    fields: IndexVec::from(vec![FieldDescriptor {
+                        key: FieldKey::Name(s_val),
+                        ty: u32_ty,
+                        offset: 0,
+                    }]),
+                    meta: StructMeta::default(),
+                },
+            },
+            layout: LayoutFacts::sized(4, nz4),
+            js: JsFacts {
+                is_indirect: true,
+                needs_clone: true,
+                ..JsFacts::plain(conc_ty)
+            },
+        });
+        for (dty, principal) in [(dyn_sub_ty, trait_sub), (dyn_super_ty, trait_super)] {
+            interns.types.insert(TypeDescriptor {
+                id: dty,
+                name: None,
+                kind: TypeKind::Dynamic {
+                    principal: Some(principal),
+                    auto: Vec::new(),
+                },
+                layout: LayoutFacts {
+                    shape: LayoutShape::Unsized {
+                        prefix_size: 0,
+                        align: nz1,
+                    },
+                    drop: DropKind::None,
+                },
+                js: JsFacts {
+                    is_indirect: true,
+                    needs_clone: true,
+                    ..JsFacts::plain(dty)
+                },
+            });
+        }
+        let global_ty = TypeId(17);
+        let inner_dyn_sub_ty = TypeId(18);
+        let ptr_inner_dyn_sub_ty = TypeId(19);
+        let s_global = interns.intern_str("Global");
+        let s_inner = interns.intern_str("RcInner");
+        let s_strong = interns.intern_str("strong");
+        let s_weak_f = interns.intern_str("weak");
+        let s_ptr = interns.intern_str("ptr");
+        let s_alloc = interns.intern_str("alloc");
+        interns.types.insert(TypeDescriptor {
+            id: global_ty,
+            name: Some(s_global),
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 2,
+                    local_hash: 1,
+                },
+                args: Vec::new(),
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: s_global,
+                    fields: IndexVec::new(),
+                    meta: StructMeta::default(),
+                },
+            },
+            layout: LayoutFacts::zst(),
+            js: JsFacts::plain(global_ty),
+        });
+        interns.types.insert(TypeDescriptor {
+            id: inner_dyn_sub_ty,
+            name: Some(s_inner),
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 2,
+                    local_hash: 2,
+                },
+                args: vec![dyn_sub_ty],
+                abi: NominalAbi::C,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: s_inner,
+                    fields: IndexVec::from(vec![
+                        FieldDescriptor {
+                            key: FieldKey::Name(s_strong),
+                            ty: u32_ty,
+                            offset: 0,
+                        },
+                        FieldDescriptor {
+                            key: FieldKey::Name(s_weak_f),
+                            ty: u32_ty,
+                            offset: 4,
+                        },
+                        FieldDescriptor {
+                            key: FieldKey::Name(s_val),
+                            ty: dyn_sub_ty,
+                            offset: 8,
+                        },
+                    ]),
+                    meta: StructMeta::default(),
+                },
+            },
+            layout: LayoutFacts::unsized_layout(8, nz4),
+            js: JsFacts::plain(inner_dyn_sub_ty),
+        });
+        interns.types.insert(TypeDescriptor {
+            id: ptr_inner_dyn_sub_ty,
+            name: None,
+            kind: TypeKind::RawPointer {
+                pointee: inner_dyn_sub_ty,
+                mutable: false,
+            },
+            layout: LayoutFacts::sized(8, nz4),
+            js: JsFacts::plain(ptr_inner_dyn_sub_ty),
+        });
+        for (rty, hash, arg_ty) in [
+            (rc_conc_ty, 30u64, conc_ty),
+            (rc_dyn_sub_ty, 31u64, dyn_sub_ty),
+            (rc_dyn_super_ty, 32u64, dyn_super_ty),
+        ] {
+            interns.types.insert(TypeDescriptor {
+                id: rty,
+                name: Some(s_rc),
+                kind: TypeKind::Adt {
+                    def: DefinitionId {
+                        crate_id: 2,
+                        local_hash: hash,
+                    },
+                    args: vec![arg_ty, global_ty],
+                    abi: NominalAbi::Rust,
+                    boundary: PinnedBoundary::None,
+                    kind: AdtKind::Struct {
+                        name: s_rc,
+                        fields: IndexVec::from(vec![
+                            FieldDescriptor {
+                                key: FieldKey::Name(s_ptr),
+                                ty: ptr_inner_dyn_sub_ty,
+                                offset: 0,
+                            },
+                            FieldDescriptor {
+                                key: FieldKey::Name(s_alloc),
+                                ty: global_ty,
+                                offset: 8,
+                            },
+                        ]),
+                        meta: StructMeta {
+                            candidate: StructCandidate::Rc(HeapAllocator::Global),
+                            ..StructMeta::default()
+                        },
+                    },
+                },
+                layout: LayoutFacts::sized(8, nz8).with_drop(DropKind::Own),
+                js: JsFacts {
+                    is_indirect: true,
+                    needs_clone: true,
+                    ..JsFacts::plain(rty)
+                },
+            });
+        }
+        interns.types.insert(TypeDescriptor {
+            id: weak_dyn_sub_ty,
+            name: Some(s_weak),
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 2,
+                    local_hash: 33,
+                },
+                args: vec![dyn_sub_ty, global_ty],
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: s_weak,
+                    fields: IndexVec::from(vec![
+                        FieldDescriptor {
+                            key: FieldKey::Name(s_ptr),
+                            ty: ptr_inner_dyn_sub_ty,
+                            offset: 0,
+                        },
+                        FieldDescriptor {
+                            key: FieldKey::Name(s_alloc),
+                            ty: global_ty,
+                            offset: 8,
+                        },
+                    ]),
+                    meta: StructMeta::default(),
+                },
+            },
+            layout: LayoutFacts::sized(8, nz8).with_drop(DropKind::Own),
+            js: JsFacts {
+                is_indirect: true,
+                needs_clone: true,
+                ..JsFacts::plain(weak_dyn_sub_ty)
+            },
+        });
+        for (id, pointee, mutable, pf) in [
+            (ref_rc_dyn_sub_ty, rc_dyn_sub_ty, false, PointerForm::Thin),
+            (
+                ref_rc_dyn_super_ty,
+                rc_dyn_super_ty,
+                false,
+                PointerForm::Thin,
+            ),
+            (
+                mut_rc_dyn_super_ty,
+                rc_dyn_super_ty,
+                true,
+                PointerForm::Thin,
+            ),
+            (
+                ref_weak_dyn_sub_ty,
+                weak_dyn_sub_ty,
+                false,
+                PointerForm::Thin,
+            ),
+            (
+                mut_weak_dyn_sub_ty,
+                weak_dyn_sub_ty,
+                true,
+                PointerForm::Thin,
+            ),
+            (ref_dyn_super_ty, dyn_super_ty, false, PointerForm::FatDyn),
+        ] {
+            interns.types.insert(TypeDescriptor {
+                id,
+                name: None,
+                kind: TypeKind::Reference { pointee, mutable },
+                layout: LayoutFacts::sized(
+                    if matches!(pf, PointerForm::FatDyn) {
+                        8
+                    } else {
+                        4
+                    },
+                    nz4,
+                ),
+                js: JsFacts {
+                    shape: JsShape::Pointer(pf),
+                    ..JsFacts::plain(id)
+                },
+            });
+        }
+
+        let mk_item = |h: u64| ItemId {
+            definition: DefinitionId {
+                crate_id: 7,
+                local_hash: h,
+            },
+            instantiation: 0,
+        };
+        let opts = crate::opts::Opts::default()
+            .with_optimizer(crate::opts::OptimizerConfig::on())
+            .with_profile(Some(Profile::ReleaseSpeed));
+        let drop_glue = DropGlueIndex::new();
+
+        // --- Part 1: Tier-2 ephemeral `Rc::ptr_eq` on `Rc<dyn Sub>` elides `$wc` ---
+        let build_ptr_eq_fn = |hash: u64, with_intervening_call: bool| -> Func {
+            let mut b = FuncBuilder::new(
+                mk_item(hash),
+                Signature {
+                    arguments: vec![ref_rc_dyn_sub_ty, ref_rc_dyn_sub_ty],
+                    result: bool_ty,
+                    abi: AbiSignature {
+                        parameters: 2,
+                        ..AbiSignature::default()
+                    },
+                },
+            );
+            let e = FuncBuilder::ENTRY;
+            let pa = b.param(ref_rc_dyn_sub_ty, O);
+            let pb = b.param(ref_rc_dyn_sub_ty, O);
+            let wa = b.op(
+                e,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: mk_item(601),
+                        link_name: s_downgrade,
+                    },
+                    args: vec![pa],
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Standard(StandardOperation::NativeRcDowngrade),
+                },
+                weak_dyn_sub_ty,
+                O,
+            );
+            let wb = b.op(
+                e,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: mk_item(601),
+                        link_name: s_downgrade,
+                    },
+                    args: vec![pb],
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Standard(StandardOperation::NativeRcDowngrade),
+                },
+                weak_dyn_sub_ty,
+                O,
+            );
+            let rwa = b.op(
+                e,
+                OpKind::BorrowView {
+                    root: Root::Value(wa),
+                    path: Vec::new(),
+                    mutable: false,
+                },
+                ref_weak_dyn_sub_ty,
+                O,
+            );
+            let rwb = b.op(
+                e,
+                OpKind::BorrowView {
+                    root: Root::Value(wb),
+                    path: Vec::new(),
+                    mutable: false,
+                },
+                ref_weak_dyn_sub_ty,
+                O,
+            );
+            let eq = b.op(
+                e,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: mk_item(602),
+                        link_name: s_weak_ptr_eq,
+                    },
+                    args: vec![rwa, rwb],
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Standard(StandardOperation::NativeWeakPtrEq),
+                },
+                bool_ty,
+                O,
+            );
+            if with_intervening_call {
+                b.effect(
+                    e,
+                    OpKind::Call {
+                        callee: RCallee::Direct {
+                            item: mk_item(699),
+                            link_name: s_side,
+                        },
+                        args: Vec::new(),
+                        track_caller: CallerLocation::None,
+                        semantic: CallSemantic::Ordinary,
+                    },
+                    O,
+                );
+            }
+            let mwa = b.op(
+                e,
+                OpKind::BorrowView {
+                    root: Root::Value(wa),
+                    path: Vec::new(),
+                    mutable: true,
+                },
+                mut_weak_dyn_sub_ty,
+                O,
+            );
+            let mwb = b.op(
+                e,
+                OpKind::BorrowView {
+                    root: Root::Value(wb),
+                    path: Vec::new(),
+                    mutable: true,
+                },
+                mut_weak_dyn_sub_ty,
+                O,
+            );
+            b.effect(
+                e,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: mk_item(603),
+                        link_name: s_weak_drop,
+                    },
+                    args: vec![mwa],
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Standard(StandardOperation::NativeWeakDrop),
+                },
+                O,
+            );
+            b.effect(
+                e,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: mk_item(603),
+                        link_name: s_weak_drop,
+                    },
+                    args: vec![mwb],
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Standard(StandardOperation::NativeWeakDrop),
+                },
+                O,
+            );
+            b.terminate(e, RTerm::Return(Some(eq)));
+            b.finish()
+        };
+
+        let f_ptr_eq_elided = build_ptr_eq_fn(701, false);
+        let f_ptr_eq_kept = build_ptr_eq_fn(702, true);
+
+        let heap_tier2 = HeapPlan::test_unregistered().with_native_rc(true);
+        let empty_items = ItemIndex::new();
+        let empty_vtables = VtableIndex::new();
+        let plans_tier2 = WholeProgramPlans {
+            items: &empty_items,
+            drop_glue: &drop_glue,
+            vtables: &empty_vtables,
+            byte_views: ByteViewPlan::ProxyFreeElideScalar,
+            heap: &heap_tier2,
+            track_panic_unwind: false,
+            ..WholeProgramPlans::default()
+        };
+
+        let lower_one = |name: &str, func: &Func, plans: &WholeProgramPlans<'_>| -> String {
+            let body = Body::Function(FnBody {
+                item: func.item,
+                locals: IndexVec::new(),
+                blocks: IndexVec::new(),
+                semantic: BodySemantic::Ordinary,
+                signature: func.sig.clone(),
+            });
+            let summary = ItemSummary::synthetic_available(JsName::from(name), None);
+            let js_name = JsName::new(name.to_owned());
+            let input = LowerInput {
+                name: &js_name,
+                summary: &summary,
+                body: crate::item::BodyRef::Decoded(&body),
+                origins: None,
+                interns: &interns,
+                table: &interns.types,
+                opts: &opts,
+                call_retargets: crate::lower::EMPTY_CALL_RETARGETS,
+                str_repr: crate::lower::StrWireRepr::Bytes,
+                origin_object: None,
+                plans,
+                ascii: None,
+            };
+            let verified = func
+                .clone()
+                .into_verified::<crate::jir::repr::AnyStage>(input.table)
+                .expect("valid func");
+            let lowered = crate::lower::lower_func_probe(&input, &verified).expect("lower");
+            jsast::stmt_to_string(&lowered.decl)
+        };
+
+        let js_ptr_eq_elided = lower_one("ptr_eq_elided", &f_ptr_eq_elided, &plans_tier2);
+        let js_ptr_eq_kept = lower_one("ptr_eq_kept", &f_ptr_eq_kept, &plans_tier2);
+        assert!(
+            !js_ptr_eq_elided.contains("$wc"),
+            "ephemeral Rc::ptr_eq must emit ZERO $wc mutations:\n{js_ptr_eq_elided}"
+        );
+        assert!(
+            js_ptr_eq_kept.contains("$wc"),
+            "non-elided downgrade across intervening call MUST retain $wc mutation:\n{js_ptr_eq_kept}"
+        );
+
+        // --- Part 2: `rcfree` `Rc<Handler>` -> `Rc<dyn Sub>` -> clone -> upcast `Rc<dyn Super>` -> deref -> virtual call -> drop ---
+        let f_rcfree_dyn = {
+            let mut b = FuncBuilder::new(
+                mk_item(710),
+                Signature {
+                    arguments: vec![u32_ty, u32_ty],
+                    result: u32_ty,
+                    abi: AbiSignature {
+                        parameters: 2,
+                        ..AbiSignature::default()
+                    },
+                },
+            );
+            let e = FuncBuilder::ENTRY;
+            let p_val = b.param(u32_ty, O);
+            let p_add = b.param(u32_ty, O);
+            let h_val = b.op(
+                e,
+                OpKind::Aggregate {
+                    ty: conc_ty,
+                    variant: 0,
+                    active_field: None,
+                    fields: vec![p_val],
+                },
+                conc_ty,
+                O,
+            );
+            let rc_c = b.op(
+                e,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: mk_item(801),
+                        link_name: s_rc_new,
+                    },
+                    args: vec![h_val],
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Standard(StandardOperation::RcNew),
+                },
+                rc_conc_ty,
+                O,
+            );
+            let rc_sub = b.op(
+                e,
+                OpKind::Cast {
+                    kind: CastKind::PointerCoercion,
+                    v: rc_c,
+                    from: rc_conc_ty,
+                    to: rc_dyn_sub_ty,
+                },
+                rc_dyn_sub_ty,
+                O,
+            );
+            let r_sub = b.op(
+                e,
+                OpKind::BorrowView {
+                    root: Root::Value(rc_sub),
+                    path: Vec::new(),
+                    mutable: false,
+                },
+                ref_rc_dyn_sub_ty,
+                O,
+            );
+            let rc_sub2 = b.op(
+                e,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: mk_item(802),
+                        link_name: s_rc_sub_clone,
+                    },
+                    args: vec![r_sub],
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Standard(StandardOperation::RcClone),
+                },
+                rc_dyn_sub_ty,
+                O,
+            );
+            let rc_super = b.op(
+                e,
+                OpKind::Cast {
+                    kind: CastKind::DynUpcast { slot: Some(4) },
+                    v: rc_sub2,
+                    from: rc_dyn_sub_ty,
+                    to: rc_dyn_super_ty,
+                },
+                rc_dyn_super_ty,
+                O,
+            );
+            let r_super = b.op(
+                e,
+                OpKind::BorrowView {
+                    root: Root::Value(rc_super),
+                    path: Vec::new(),
+                    mutable: false,
+                },
+                ref_rc_dyn_super_ty,
+                O,
+            );
+            let d_super = b.op(
+                e,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: mk_item(803),
+                        link_name: s_rc_super_deref,
+                    },
+                    args: vec![r_super],
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Standard(StandardOperation::RcDeref),
+                },
+                ref_dyn_super_ty,
+                O,
+            );
+            let out = b.op(
+                e,
+                OpKind::Call {
+                    callee: RCallee::Virtual {
+                        receiver: dyn_super_ty,
+                        slot: 3,
+                    },
+                    args: vec![d_super, p_add],
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Ordinary,
+                },
+                u32_ty,
+                O,
+            );
+            let m_super = b.op(
+                e,
+                OpKind::BorrowView {
+                    root: Root::Value(rc_super),
+                    path: Vec::new(),
+                    mutable: true,
+                },
+                mut_rc_dyn_super_ty,
+                O,
+            );
+            b.effect(
+                e,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: mk_item(804),
+                        link_name: s_rc_super_drop,
+                    },
+                    args: vec![m_super],
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Standard(StandardOperation::RcDrop),
+                },
+                O,
+            );
+            b.terminate(e, RTerm::Return(Some(out)));
+            b.finish()
+        };
+
+        let mut items_rcfree = ItemIndex::new();
+        let mk_entry = |name: &str, arguments: Vec<TypeId>, result: TypeId| ItemEntry {
+            name: name.to_owned(),
+            params: Some(arguments.len()),
+            result: Some(result),
+            arguments,
+            caller_location: false,
+            caller_location_def: None,
+            is_core: false,
+            is_zst_closure_receiver: false,
+            standard: None,
+        };
+        items_rcfree.insert(
+            mk_item(801),
+            mk_entry("rc_conc_new", vec![conc_ty], rc_conc_ty),
+        );
+        items_rcfree.insert(
+            mk_item(802),
+            mk_entry("rc_dyn_sub_clone", vec![ref_rc_dyn_sub_ty], rc_dyn_sub_ty),
+        );
+        items_rcfree.insert(
+            mk_item(803),
+            mk_entry(
+                "rc_dyn_super_deref",
+                vec![ref_rc_dyn_super_ty],
+                ref_dyn_super_ty,
+            ),
+        );
+        items_rcfree.insert(
+            mk_item(804),
+            mk_entry("rc_dyn_super_drop", vec![mut_rc_dyn_super_ty], unit_ty),
+        );
+        items_rcfree.insert(
+            mk_item(805),
+            mk_entry("rc_dyn_sub_drop", vec![ref_rc_dyn_sub_ty], unit_ty),
+        );
+
+        let mk_inline = |op: StandardOperation| RcCellInlineOp {
+            op,
+            payload_indirect: true,
+            payload_zst: false,
+            rc_payload: Some(RcPayloadKind::Sized {
+                indirect: true,
+                zst: false,
+            }),
+            rc_direct: false,
+            guard_direct: false,
+            lock_ok_repr: None,
+        };
+        let mut rc_cell_ops = BTreeMap::new();
+        rc_cell_ops.insert(
+            JsName::from("rc_conc_new"),
+            mk_inline(StandardOperation::RcNew),
+        );
+        rc_cell_ops.insert(
+            JsName::from("rc_dyn_sub_clone"),
+            mk_inline(StandardOperation::RcClone),
+        );
+        rc_cell_ops.insert(
+            JsName::from("rc_dyn_super_deref"),
+            mk_inline(StandardOperation::RcDeref),
+        );
+        rc_cell_ops.insert(
+            JsName::from("rc_dyn_super_drop"),
+            mk_inline(StandardOperation::RcDrop),
+        );
+        rc_cell_ops.insert(
+            JsName::from("rc_dyn_sub_drop"),
+            mk_inline(StandardOperation::RcDrop),
+        );
+
+        let mut vtables_rcfree = VtableIndex::new();
+        vtables_rcfree.insert((conc_ty, Some(trait_sub)), "VT_HANDLER_SUB".to_owned());
+
+        let plans_rcfree = WholeProgramPlans {
+            items: &items_rcfree,
+            drop_glue: &drop_glue,
+            vtables: &vtables_rcfree,
+            byte_views: ByteViewPlan::ProxyFreeElideScalar,
+            heap: &heap_tier2,
+            repr: CommittedReprBundle {
+                rc_cell_ops: Some(&rc_cell_ops),
+                has_rc_cell: true,
+                ..CommittedReprBundle::EMPTY
+            },
+            track_panic_unwind: false,
+            ..WholeProgramPlans::default()
+        };
+
+        let js_rcfree_dyn = lower_one("run_rcfree_dyn", &f_rcfree_dyn, &plans_rcfree);
+        assert!(
+            !js_rcfree_dyn.contains("$rc") && !js_rcfree_dyn.contains("$wc"),
+            "rcfree Rc<dyn Trait> must emit ZERO $rc/$wc refcount traffic:\n{js_rcfree_dyn}"
+        );
+        assert!(
+            js_rcfree_dyn.contains("VT_HANDLER_SUB"),
+            "rcfree CoerceUnsized must wire concrete vtable directly:\n{js_rcfree_dyn}"
+        );
+
+        let script = format!(
+            "'use strict';\n\
+             const assert = require('node:assert/strict');\n\
+             let sideCalls = 0;\n\
+             function side_effect() {{ sideCalls++; }}\n\
+             const VT_HANDLER_SUPER = [null, 4, 4, (self, add) => (self.val + add) >>> 0];\n\
+             const VT_HANDLER_SUB = [null, 4, 4, null, VT_HANDLER_SUPER];\n\
+             {js_ptr_eq_elided}\n\
+             {js_ptr_eq_kept}\n\
+             {js_rcfree_dyn}\n\
+             const c1 = {{ $rc: 1, $wc: 1, $v: {{ val: 10 }} }};\n\
+             const c2 = {{ $rc: 1, $wc: 1, $v: {{ val: 10 }} }};\n\
+             const r1a = {{ ptr: {{ $p: c1, $m: VT_HANDLER_SUB }} }};\n\
+             const r1b = {{ ptr: {{ $p: c1, $m: VT_HANDLER_SUB }} }};\n\
+             const r2  = {{ ptr: {{ $p: c2, $m: VT_HANDLER_SUB }} }};\n\
+             assert.strictEqual(ptr_eq_elided(r1a, r1b), true);\n\
+             assert.strictEqual(ptr_eq_elided(r1a, r2), false);\n\
+             assert.strictEqual(c1.$wc, 1, 'elided ptr_eq must leave $wc untouched');\n\
+             assert.strictEqual(c2.$wc, 1, 'elided ptr_eq must leave $wc untouched');\n\
+             assert.strictEqual(ptr_eq_kept(r1a, r1b), true);\n\
+             assert.strictEqual(sideCalls, 1);\n\
+             assert.strictEqual(c1.$wc, 1, 'kept ptr_eq must balance $wc');\n\
+             assert.strictEqual(run_rcfree_dyn(30, 12), 42);\n"
+        );
+        let out = test_node::run(test_node::Node::Stdin(&script)).expect("node");
+        assert!(
+            out.status.success(),
+            "Node ephemeral ptr_eq + rcfree Rc<dyn Trait> test failed:\nstdout: {}\nstderr: {}\n{js_ptr_eq_elided}\n{js_rcfree_dyn}",
             String::from_utf8_lossy(&out.stdout),
             String::from_utf8_lossy(&out.stderr),
         );

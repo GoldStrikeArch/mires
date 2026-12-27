@@ -9,17 +9,17 @@ use crate::jir::repr::{Func, OpKind, RBlockId, RTerm, ValueId};
 use crate::jir::semantic::{BinaryOp, CastKind, ConstTree, TypeId};
 use crate::jir::TypeTable;
 
-use super::super::cfg::{mask, mask_bits, sign_extend};
-use super::super::witness::ClosedWitness;
+use super::super::cfg::{mask, mask_bits, sign_extend, Cfg};
+use super::super::witness::{ClosedWitness, CmpOp};
 use super::domain::{
     active_fact_indices, build_term_fact_table, collect_param_edges, const_shift_amount,
     eval_domain_comparison, exclude_ne_endpoints, interval_at_dom, normalize_cmp_binary,
-    peel_affine_under, scope_fact_list, single_switch_edge, ActiveFacts, Bound, CmpIntervals,
-    CmpQuery, DomainEnv, HasSite, IntDomain, NeFactEntry, NormalizedCmp, OrderFactView,
-    SignedDomain,
+    peel_affine_under, scope_fact_list, single_switch_edge, term_fact_indices, ActiveFacts, Bound,
+    CmpIntervals, CmpQuery, DomainEnv, HasSite, IntDomain, NeFactEntry, NormalizedCmp,
+    OrderFactView, SignedDomain,
 };
 use super::intervals::{BinTransfer, Phase2Ctx};
-use super::iv::{signed_bounds, SIv};
+use super::iv::{flip_cmp, signed_bounds, width_max, SIv};
 use super::{is_bool_ty, Analysis, OpSite, Rel, Site};
 
 type SBound = Bound<i128>;
@@ -121,6 +121,11 @@ impl SignedAnalysis {
             sa.collect_facts(func, table, unsigned, excluded_asserts);
             sa.scope_facts(unsigned);
             sa.compute_intervals(func, table, unsigned);
+            if sa.collect_loop_facts(func, table, unsigned) {
+                sa.scope_facts(unsigned);
+                sa.intervals.as_mut_slice().fill(None);
+                sa.compute_intervals(func, table, unsigned);
+            }
         }
         sa
     }
@@ -213,15 +218,36 @@ impl SignedAnalysis {
         }
 
         for (block_id, _block) in func.blocks.iter_enumerated().skip(1) {
-            let [pred] = unsigned.doms.preds[block_id].as_slice() else {
+            if !unsigned.doms.is_reachable(block_id) {
+                continue;
+            }
+            // Admit both single-predecessor blocks and loop headers entered via a unique
+            // non-backedge predecessor: every path from entry to `block_id` must traverse
+            // `pred -> block_id`, and SSA operands of `scrut` are immutable across backedges.
+            let mut non_back_pred: Option<RBlockId> = None;
+            let mut multiple_entries = false;
+            for &p in &unsigned.doms.preds[block_id] {
+                if unsigned.doms.dominates(block_id, p) {
+                    continue;
+                }
+                if non_back_pred.is_some() {
+                    multiple_entries = true;
+                    break;
+                }
+                non_back_pred = Some(p);
+            }
+            let (Some(pred), false) = (non_back_pred, multiple_entries) else {
                 continue;
             };
+            if !unsigned.doms.dominates(pred, block_id) {
+                continue;
+            }
             let RTerm::Switch {
                 scrut,
                 scrut_ty,
                 cases,
                 default,
-            } = &func.blocks[*pred].term
+            } = &func.blocks[pred].term
             else {
                 continue;
             };
@@ -334,13 +360,31 @@ impl SignedAnalysis {
         block: RBlockId,
         active: ActiveFacts<'_>,
     ) -> Option<SIv> {
+        self.interval_under_in_depth(unsigned, v, block, active, 4)
+    }
+
+    fn interval_under_in_depth(
+        &self,
+        unsigned: &Analysis,
+        v: ValueId,
+        block: RBlockId,
+        active: ActiveFacts<'_>,
+        depth: u8,
+    ) -> Option<SIv> {
         let mut iv = self.interval_at(unsigned, v, block)?;
         let canon = unsigned.canon(v);
         for &index in active.facts {
             let fact = &self.facts[index];
             if matches!(fact.x, SBound::Value(x) if unsigned.canon(x) == canon) {
                 let bound_hi = match fact.y {
-                    SBound::Value(y) => self.interval_at(unsigned, y, block).map(SIv::hi),
+                    SBound::Value(y) => {
+                        if depth >= 2 && unsigned.canon(y) != canon {
+                            self.interval_under_in_depth(unsigned, y, block, active, depth - 2)
+                                .map(SIv::hi)
+                        } else {
+                            self.interval_at(unsigned, y, block).map(SIv::hi)
+                        }
+                    }
                     SBound::Const(c) => Some(c),
                 };
                 if let Some(bound_hi) = bound_hi {
@@ -349,7 +393,14 @@ impl SignedAnalysis {
             }
             if matches!(fact.y, SBound::Value(y) if unsigned.canon(y) == canon) {
                 let bound_lo = match fact.x {
-                    SBound::Value(x) => self.interval_at(unsigned, x, block).map(SIv::lo),
+                    SBound::Value(x) => {
+                        if depth >= 2 && unsigned.canon(x) != canon {
+                            self.interval_under_in_depth(unsigned, x, block, active, depth - 2)
+                                .map(SIv::lo)
+                        } else {
+                            self.interval_at(unsigned, x, block).map(SIv::lo)
+                        }
+                    }
                     SBound::Const(c) => Some(c),
                 };
                 if let Some(bound_lo) = bound_lo {
@@ -448,35 +499,79 @@ impl SignedAnalysis {
             &src_needed,
         );
 
-        let mut pending_slots: Vec<Option<SIv>> = vec![None; func.values.len()];
+        // Pre-transfer ops that depend only on entry params and constants so Round 0 parameter
+        // joins immediately see constant/cast initializers.
+        for &block in &unsigned.doms.rpo {
+            for op in func.blocks[block].all_ops() {
+                let Some(result) = op.result else {
+                    continue;
+                };
+                let Some(bits) = self.widths[result] else {
+                    continue;
+                };
+                self.intervals[result] =
+                    self.transfer(func, table, unsigned, block, &op.kind, bits);
+            }
+        }
+
+        let mut pending_slots: Vec<Option<(SIv, i128, i128)>> = vec![None; func.values.len()];
         let mut pending_keys: Vec<ValueId> = Vec::new();
+        let mut param_growths: Vec<u8> = vec![0; func.values.len()];
         let mut stable = false;
-        for round in 0..CAP {
+        for _round in 0..CAP {
             let mut changed = false;
 
             for &(block, param, arg) in &param_edges {
-                let Some(contribution) = self.interval_under_in(
-                    unsigned,
-                    arg,
-                    block,
-                    ActiveFacts {
-                        facts: &term_facts[block],
-                        ne_facts: &term_ne_facts[block],
-                    },
-                ) else {
+                let active = ActiveFacts {
+                    facts: &term_facts[block],
+                    ne_facts: &term_ne_facts[block],
+                };
+                let Some(contribution) = self.interval_under_in(unsigned, arg, block, active)
+                else {
                     continue;
                 };
+                let bits = self.widths[param].expect("joined params are signed");
+                let (smin, smax) = signed_bounds(bits);
+                let is_backedge = unsigned.doms.dominates(unsigned.def_blocks[param], block);
+                let mut edge_floor = if is_backedge { smin } else { contribution.lo() };
+                let mut edge_cap = if is_backedge { smax } else { contribution.hi() };
+                if is_backedge {
+                    if let Some((base, k)) =
+                        self.extract_signed_const_sub(func, table, unsigned, arg, bits)
+                    {
+                        if let Some(base_iv) = self.interval_under_in(unsigned, base, block, active)
+                        {
+                            if let Some(fl) = base_iv.lo().checked_sub(k).filter(|&v| v >= smin) {
+                                edge_floor = edge_floor.max(fl);
+                            }
+                        }
+                    }
+                    if let Some((base, k)) =
+                        self.extract_signed_const_add(func, table, unsigned, arg, bits)
+                    {
+                        if let Some(base_iv) = self.interval_under_in(unsigned, base, block, active)
+                        {
+                            if let Some(cp) = base_iv.hi().checked_add(k).filter(|&v| v <= smax) {
+                                edge_cap = edge_cap.min(cp);
+                            }
+                        }
+                    }
+                }
                 let slot = &mut pending_slots[param.0 as usize];
                 match slot {
-                    Some(iv) => *iv = iv.join(contribution),
+                    Some((iv, cap, floor)) => {
+                        *iv = iv.join(contribution);
+                        *cap = (*cap).max(edge_cap);
+                        *floor = (*floor).min(edge_floor);
+                    }
                     None => {
-                        *slot = Some(contribution);
+                        *slot = Some((contribution, edge_cap, edge_floor));
                         pending_keys.push(param);
                     }
                 }
             }
             for param in pending_keys.drain(..) {
-                let joined = pending_slots[param.0 as usize]
+                let (joined, cap, floor) = pending_slots[param.0 as usize]
                     .take()
                     .expect("invariant: pending_keys tracks populated pending_slots");
                 let slot = &mut self.intervals[param];
@@ -484,14 +579,30 @@ impl SignedAnalysis {
                     Some(old) => old.join(joined),
                     None => joined,
                 };
-                if round >= WIDEN {
-                    let bits = self.widths[param].expect("joined params are signed");
-                    let (smin, smax) = signed_bounds(bits);
-                    if slot.is_some_and(|old| old.hi() < next.hi()) {
-                        next = next.widen_hi(smax);
-                    }
-                    if slot.is_some_and(|old| next.lo() < old.lo()) {
-                        next = next.widen_lo(smin);
+                let grew_hi = slot.is_some_and(|old| old.hi() < next.hi());
+                let grew_lo = slot.is_some_and(|old| next.lo() < old.lo());
+                if grew_hi || grew_lo {
+                    let count = &mut param_growths[param.0 as usize];
+                    *count = count.saturating_add(1);
+                    if usize::from(*count) >= WIDEN {
+                        let bits = self.widths[param].expect("joined params are signed");
+                        let (smin, smax) = signed_bounds(bits);
+                        if grew_hi {
+                            let target_hi = if usize::from(*count) == WIDEN && cap < smax {
+                                cap.max(next.hi())
+                            } else {
+                                smax
+                            };
+                            next = next.widen_hi(target_hi);
+                        }
+                        if grew_lo {
+                            let target_lo = if usize::from(*count) == WIDEN && floor > smin {
+                                floor.min(next.lo())
+                            } else {
+                                smin
+                            };
+                            next = next.widen_lo(target_lo);
+                        }
                     }
                 }
                 if *slot != Some(next) {
@@ -804,6 +915,760 @@ impl SignedAnalysis {
             |v| self.peel_signed_under(eval.func, eval.table, unsigned, site.block, v, active),
             || None,
         )
+    }
+
+    fn signed_const_val(
+        &self,
+        func: &Func,
+        unsigned: &Analysis,
+        v: ValueId,
+        bits: u32,
+    ) -> Option<i128> {
+        let cv = unsigned.canon(v);
+        if self.widths[cv] != Some(bits) {
+            return None;
+        }
+        match unsigned.def_kind(func, cv) {
+            Some(OpKind::Const(ConstTree::Scalar { bits: raw, width })) => {
+                Some(SignedDomain::decode_scalar(*raw, width.bytes(), bits))
+            }
+            _ => None,
+        }
+    }
+
+    /// Extracts `(base, k)` with `k >= 1` when `v` is a signed `base - k` (`Sub`, `SubUnchecked`,
+    /// or `SubWithOverflow.0`) of width `bits`.
+    fn extract_signed_const_sub(
+        &self,
+        func: &Func,
+        table: &TypeTable,
+        unsigned: &Analysis,
+        v: ValueId,
+        bits: u32,
+    ) -> Option<(ValueId, i128)> {
+        let cv = unsigned.canon(v);
+        let (l, r) = match unsigned.def_kind(func, cv)? {
+            OpKind::Binary {
+                op: BinaryOp::Sub | BinaryOp::SubUnchecked,
+                l,
+                r,
+                ty,
+            } if table.int_info(*ty) == Some((true, bits)) => (*l, *r),
+            OpKind::Field {
+                base,
+                variant: None,
+                field: 0,
+            } => match unsigned.def_kind(func, unsigned.canon(*base))? {
+                OpKind::Binary {
+                    op: BinaryOp::SubWithOverflow,
+                    l,
+                    r,
+                    ty,
+                } if table.int_info(*ty) == Some((true, bits)) => (*l, *r),
+                _ => return None,
+            },
+            _ => return None,
+        };
+        let k = self.signed_const_val(func, unsigned, r, bits)?;
+        (k >= 1).then_some((l, k))
+    }
+
+    /// Extracts `(base, k)` with `k >= 1` when `v` is a signed `base + k` (`Add`, `AddUnchecked`,
+    /// or `AddWithOverflow.0`) of width `bits`.
+    fn extract_signed_const_add(
+        &self,
+        func: &Func,
+        table: &TypeTable,
+        unsigned: &Analysis,
+        v: ValueId,
+        bits: u32,
+    ) -> Option<(ValueId, i128)> {
+        let cv = unsigned.canon(v);
+        let (l, r) = match unsigned.def_kind(func, cv)? {
+            OpKind::Binary {
+                op: BinaryOp::Add | BinaryOp::AddUnchecked,
+                l,
+                r,
+                ty,
+            } if table.int_info(*ty) == Some((true, bits)) => (*l, *r),
+            OpKind::Field {
+                base,
+                variant: None,
+                field: 0,
+            } => match unsigned.def_kind(func, unsigned.canon(*base))? {
+                OpKind::Binary {
+                    op: BinaryOp::AddWithOverflow,
+                    l,
+                    r,
+                    ty,
+                } if table.int_info(*ty) == Some((true, bits)) => (*l, *r),
+                _ => return None,
+            },
+            _ => return None,
+        };
+        if let Some(k) = self.signed_const_val(func, unsigned, r, bits) {
+            return (k >= 1).then_some((l, k));
+        }
+        if let Some(k) = self.signed_const_val(func, unsigned, l, bits) {
+            return (k >= 1).then_some((r, k));
+        }
+        None
+    }
+
+    /// Derives inductive relational bounds for signed monotone loop parameters:
+    /// - Downward non-underflowing loops (`p' = p - k` with `k >= 1` and `p >= smin + k` at each
+    ///   backedge): `p <= init` and any dominating entry upper bound `init </<= cap` persist at
+    ///   `header` (and when `floor <= init` and `k == 1` with `floor < p` at each backedge,
+    ///   `floor <= p` persists at `header`).
+    /// - Upward non-overflowing loops (`p' = p + k` with `k >= 1` and `p <= smax - k` at each
+    ///   backedge): `init <= p` and any dominating entry lower bound `floor </<= init` persist at
+    ///   `header` (and when `init <= cap` and `k == 1` with `p < cap` at each backedge,
+    ///   `p <= cap` persists at `header`).
+    #[expect(
+        clippy::too_many_lines,
+        reason = "symmetric downward and upward monotone signed loop relational fact collector"
+    )]
+    fn collect_loop_facts(&mut self, func: &Func, table: &TypeTable, unsigned: &Analysis) -> bool {
+        if func.blocks.len() <= 1 {
+            return false;
+        }
+        let mut pred_needed: Option<IndexVec<RBlockId, bool>> = None;
+        for &header in &unsigned.doms.rpo {
+            if header.0 == 0 || unsigned.doms.preds[header].len() < 2 {
+                continue;
+            }
+            if func.blocks[header]
+                .params
+                .iter()
+                .any(|&p| self.widths[p].is_some())
+                && unsigned.doms.preds[header]
+                    .iter()
+                    .any(|&p| unsigned.doms.dominates(header, p))
+            {
+                let needed = pred_needed
+                    .get_or_insert_with(|| IndexVec::from_elem(false, func.blocks.len()));
+                for &p in &unsigned.doms.preds[header] {
+                    needed[p] = true;
+                }
+            }
+        }
+        let Some(pred_needed) = pred_needed else {
+            return false;
+        };
+        let incoming = Cfg::incoming_edges(func);
+        let term_facts: IndexVec<RBlockId, Vec<usize>> =
+            IndexVec::from_fn(func.blocks.len(), |b| {
+                if pred_needed[b] {
+                    term_fact_indices(&self.entry_facts[b], &self.block_assert_facts[b])
+                } else {
+                    Vec::new()
+                }
+            });
+        let term_ne_facts: IndexVec<RBlockId, Vec<usize>> =
+            IndexVec::from_fn(func.blocks.len(), |b| {
+                if pred_needed[b] {
+                    term_fact_indices(&self.entry_ne_facts[b], &self.block_assert_ne_facts[b])
+                } else {
+                    Vec::new()
+                }
+            });
+
+        let mut added: Vec<SFact> = Vec::new();
+        for &header in &unsigned.doms.rpo {
+            if header.0 == 0 {
+                continue;
+            }
+            let h = header.0 as usize;
+            if incoming[h].len() < 2 {
+                continue;
+            }
+            for (pos, &param) in func.blocks[header].params.iter().enumerate() {
+                let Some(bits) = self.widths[param] else {
+                    continue;
+                };
+                let (smin, smax) = signed_bounds(bits);
+                let param_c = unsigned.canon(param);
+                let mut entry_args: Vec<(RBlockId, ValueId)> = Vec::new();
+                let mut back_edges: Vec<(RBlockId, ValueId)> = Vec::new();
+                let mut valid = true;
+                for (pred, args) in &incoming[h] {
+                    let Some(&arg) = args.get(pos) else {
+                        valid = false;
+                        break;
+                    };
+                    if unsigned.doms.dominates(header, *pred) {
+                        back_edges.push((*pred, arg));
+                    } else {
+                        entry_args.push((*pred, arg));
+                    }
+                }
+                if !valid || entry_args.is_empty() || back_edges.is_empty() {
+                    continue;
+                }
+                let site = Site::Edge {
+                    target: header,
+                    cond: param,
+                };
+                let (first_pred, first_arg) = entry_args[0];
+                let first_c = unsigned.canon(first_arg);
+                let same_entry = entry_args
+                    .iter()
+                    .all(|&(_, ea)| unsigned.canon(ea) == first_c);
+
+                let bound_doms_header = |b: SBound| match b {
+                    SBound::Const(_) => true,
+                    SBound::Value(v) => {
+                        self.widths[v] == Some(bits)
+                            && unsigned.doms.dominates(unsigned.def_blocks[v], header)
+                    }
+                };
+                let bound_eq = |a: SBound, b: SBound| match (a, b) {
+                    (SBound::Const(x), SBound::Const(y)) => x == y,
+                    (SBound::Value(x), SBound::Value(y)) => unsigned.canon(x) == unsigned.canon(y),
+                    _ => false,
+                };
+
+                // Check downward monotonicity across all backedges: `arg == param` or
+                // `arg == param - k` (`k >= 1`) with `param >= smin + k` at the backedge.
+                let mut all_down = true;
+                let mut all_down_unit = true;
+                for &(pred, arg) in &back_edges {
+                    if unsigned.canon(arg) == param_c {
+                        continue;
+                    }
+                    let Some((base, k)) =
+                        self.extract_signed_const_sub(func, table, unsigned, arg, bits)
+                    else {
+                        all_down = false;
+                        break;
+                    };
+                    if unsigned.canon(base) != param_c {
+                        all_down = false;
+                        break;
+                    }
+                    let active = ActiveFacts {
+                        facts: &term_facts[pred],
+                        ne_facts: &term_ne_facts[pred],
+                    };
+                    let no_underflow = self
+                        .interval_under_in(unsigned, base, pred, active)
+                        .is_some_and(|iv| smin.checked_add(k).is_some_and(|need| iv.lo() >= need));
+                    if !no_underflow {
+                        all_down = false;
+                        break;
+                    }
+                    if k != 1 {
+                        all_down_unit = false;
+                    }
+                }
+                if all_down {
+                    if same_entry
+                        && unsigned
+                            .doms
+                            .dominates(unsigned.def_blocks[first_arg], header)
+                    {
+                        added.push(SFact {
+                            x: SBound::Value(param),
+                            rel: Rel::Le,
+                            y: SBound::Value(first_arg),
+                            site,
+                        });
+                    }
+                    // Inherit dominating upper bounds `entry_arg </<= cap` holding on all entry edges.
+                    for &fi in &term_facts[first_pred] {
+                        let f = &self.facts[fi];
+                        if !matches!(f.x, SBound::Value(x) if unsigned.canon(x) == first_c)
+                            || !bound_doms_header(f.y)
+                        {
+                            continue;
+                        }
+                        let strict = f.rel == Rel::Lt;
+                        let all_match = entry_args.iter().skip(1).all(|&(ep, ea)| {
+                            let eac = unsigned.canon(ea);
+                            eac == first_c
+                                || term_facts[ep].iter().any(|&efi| {
+                                    let ef = &self.facts[efi];
+                                    matches!(ef.x, SBound::Value(x) if unsigned.canon(x) == eac)
+                                        && bound_eq(ef.y, f.y)
+                                        && (!strict || ef.rel == Rel::Lt)
+                                })
+                        });
+                        if all_match {
+                            added.push(SFact {
+                                x: SBound::Value(param),
+                                rel: f.rel,
+                                y: f.y,
+                                site,
+                            });
+                        }
+                    }
+                    // Preserve dominating lower bound `floor <= param` when `floor <= entry_arg`
+                    // on all entry edges and every decrement backedge has `k == 1` & `floor < param`.
+                    if all_down_unit {
+                        for &fi in &term_facts[first_pred] {
+                            let f = &self.facts[fi];
+                            if !matches!(f.y, SBound::Value(y) if unsigned.canon(y) == first_c)
+                                || !bound_doms_header(f.x)
+                            {
+                                continue;
+                            }
+                            let entries_ok = entry_args.iter().skip(1).all(|&(ep, ea)| {
+                                let eac = unsigned.canon(ea);
+                                eac == first_c
+                                    || term_facts[ep].iter().any(|&efi| {
+                                        let ef = &self.facts[efi];
+                                        bound_eq(ef.x, f.x)
+                                            && matches!(ef.y, SBound::Value(y) if unsigned.canon(y) == eac)
+                                    })
+                            });
+                            if !entries_ok {
+                                continue;
+                            }
+                            let backs_ok = back_edges.iter().all(|&(bp, ba)| {
+                                unsigned.canon(ba) == param_c
+                                    || term_facts[bp].iter().any(|&bfi| {
+                                        let bf = &self.facts[bfi];
+                                        bf.rel == Rel::Lt
+                                            && bound_eq(bf.x, f.x)
+                                            && matches!(bf.y, SBound::Value(y) if unsigned.canon(y) == param_c)
+                                    })
+                            });
+                            if backs_ok {
+                                added.push(SFact {
+                                    x: f.x,
+                                    rel: Rel::Le,
+                                    y: SBound::Value(param),
+                                    site,
+                                });
+                            }
+                        }
+                    }
+                }
+
+                // Check upward monotonicity across all backedges: `arg == param` or
+                // `arg == param + k` (`k >= 1`) with `param <= smax - k` at the backedge.
+                let mut all_up = true;
+                let mut all_up_unit = true;
+                for &(pred, arg) in &back_edges {
+                    if unsigned.canon(arg) == param_c {
+                        continue;
+                    }
+                    let Some((base, k)) =
+                        self.extract_signed_const_add(func, table, unsigned, arg, bits)
+                    else {
+                        all_up = false;
+                        break;
+                    };
+                    if unsigned.canon(base) != param_c {
+                        all_up = false;
+                        break;
+                    }
+                    let active = ActiveFacts {
+                        facts: &term_facts[pred],
+                        ne_facts: &term_ne_facts[pred],
+                    };
+                    let no_overflow = self
+                        .interval_under_in(unsigned, base, pred, active)
+                        .is_some_and(|iv| smax.checked_sub(k).is_some_and(|lim| iv.hi() <= lim));
+                    if !no_overflow {
+                        all_up = false;
+                        break;
+                    }
+                    if k != 1 {
+                        all_up_unit = false;
+                    }
+                }
+                if all_up {
+                    if same_entry
+                        && unsigned
+                            .doms
+                            .dominates(unsigned.def_blocks[first_arg], header)
+                    {
+                        added.push(SFact {
+                            x: SBound::Value(first_arg),
+                            rel: Rel::Le,
+                            y: SBound::Value(param),
+                            site,
+                        });
+                    }
+                    // Inherit dominating lower bounds `floor </<= entry_arg` holding on all entry edges.
+                    for &fi in &term_facts[first_pred] {
+                        let f = &self.facts[fi];
+                        if !matches!(f.y, SBound::Value(y) if unsigned.canon(y) == first_c)
+                            || !bound_doms_header(f.x)
+                        {
+                            continue;
+                        }
+                        let strict = f.rel == Rel::Lt;
+                        let all_match = entry_args.iter().skip(1).all(|&(ep, ea)| {
+                            let eac = unsigned.canon(ea);
+                            eac == first_c || term_facts[ep].iter().any(|&efi| {
+                                let ef = &self.facts[efi];
+                                bound_eq(ef.x, f.x)
+                                    && matches!(ef.y, SBound::Value(y) if unsigned.canon(y) == eac)
+                                    && (!strict || ef.rel == Rel::Lt)
+                            })
+                        });
+                        if all_match {
+                            added.push(SFact {
+                                x: f.x,
+                                rel: f.rel,
+                                y: SBound::Value(param),
+                                site,
+                            });
+                        }
+                    }
+                    // Preserve dominating upper bound `param <= cap` when `entry_arg <= cap` on
+                    // all entry edges and every increment backedge has `k == 1` & `param < cap`.
+                    if all_up_unit {
+                        for &fi in &term_facts[first_pred] {
+                            let f = &self.facts[fi];
+                            if !matches!(f.x, SBound::Value(x) if unsigned.canon(x) == first_c)
+                                || !bound_doms_header(f.y)
+                            {
+                                continue;
+                            }
+                            let entries_ok = entry_args.iter().skip(1).all(|&(ep, ea)| {
+                                let eac = unsigned.canon(ea);
+                                eac == first_c
+                                    || term_facts[ep].iter().any(|&efi| {
+                                        let ef = &self.facts[efi];
+                                        matches!(ef.x, SBound::Value(x) if unsigned.canon(x) == eac)
+                                            && bound_eq(ef.y, f.y)
+                                    })
+                            });
+                            if !entries_ok {
+                                continue;
+                            }
+                            let backs_ok = back_edges.iter().all(|&(bp, ba)| {
+                                unsigned.canon(ba) == param_c
+                                    || term_facts[bp].iter().any(|&bfi| {
+                                        let bf = &self.facts[bfi];
+                                        bf.rel == Rel::Lt
+                                            && matches!(bf.x, SBound::Value(x) if unsigned.canon(x) == param_c)
+                                            && bound_eq(bf.y, f.y)
+                                    })
+                            });
+                            if backs_ok {
+                                added.push(SFact {
+                                    x: SBound::Value(param),
+                                    rel: Rel::Le,
+                                    y: f.y,
+                                    site,
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if added.is_empty() {
+            return false;
+        }
+        self.facts.extend(added);
+        true
+    }
+
+    /// Returns `true` when a signed `AddWithOverflow` / `SubWithOverflow` / `MulWithOverflow`
+    /// cannot overflow or underflow under the proven signed intervals and active facts at `site`
+    /// (for example, `a < b` guarantees `b - 1` cannot underflow and `a + 1` cannot overflow).
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "signed overflow checker receiving analysis context, site, op, operands, and bit width"
+    )]
+    pub(super) fn overflow_flag_is_false(
+        &self,
+        eval: Phase2Ctx<'_>,
+        unsigned: &Analysis,
+        site: OpSite,
+        op: BinaryOp,
+        l: ValueId,
+        r: ValueId,
+        bits: u32,
+    ) -> bool {
+        if self.widths[l] != Some(bits) || self.widths[r] != Some(bits) {
+            return false;
+        }
+        let (active_facts, active_ne) = self.active_facts_at(site.block, site.index, eval.deleted);
+        let active = ActiveFacts {
+            facts: &active_facts,
+            ne_facts: &active_ne,
+        };
+        let Some(l_iv) = self.interval_under_in(unsigned, l, site.block, active) else {
+            return false;
+        };
+        let Some(r_iv) = self.interval_under_in(unsigned, r, site.block, active) else {
+            return false;
+        };
+        let (smin, smax) = signed_bounds(bits);
+        let fits = |lo: i128, hi: i128| lo >= smin && hi <= smax;
+        match op {
+            BinaryOp::AddWithOverflow => {
+                matches!(
+                    (l_iv.lo().checked_add(r_iv.lo()), l_iv.hi().checked_add(r_iv.hi())),
+                    (Some(lo), Some(hi)) if fits(lo, hi)
+                )
+            }
+            BinaryOp::SubWithOverflow => {
+                matches!(
+                    (l_iv.lo().checked_sub(r_iv.hi()), l_iv.hi().checked_sub(r_iv.lo())),
+                    (Some(lo), Some(hi)) if fits(lo, hi)
+                )
+            }
+            BinaryOp::MulWithOverflow => {
+                let (Some(p0), Some(p1), Some(p2), Some(p3)) = (
+                    l_iv.lo().checked_mul(r_iv.lo()),
+                    l_iv.lo().checked_mul(r_iv.hi()),
+                    l_iv.hi().checked_mul(r_iv.lo()),
+                    l_iv.hi().checked_mul(r_iv.hi()),
+                ) else {
+                    return false;
+                };
+                let lo = p0.min(p1).min(p2).min(p3);
+                let hi = p0.max(p1).max(p2).max(p3);
+                fits(lo, hi)
+            }
+            _ => false,
+        }
+    }
+
+    fn peel_signed_to_unsigned(
+        &self,
+        func: &Func,
+        table: &TypeTable,
+        unsigned: &Analysis,
+        block: RBlockId,
+        v: ValueId,
+        u_bits: u32,
+    ) -> Option<(ValueId, u32)> {
+        let mut cur = v;
+        for _ in 0..8 {
+            if unsigned.defs[cur].is_none() {
+                let c = unsigned.canon(cur);
+                if c != cur && unsigned.doms.dominates(unsigned.def_blocks[c], block) {
+                    cur = c;
+                }
+            }
+            match unsigned.def_kind(func, cur)? {
+                OpKind::Copy(src) | OpKind::Move(src) => cur = *src,
+                OpKind::Cast {
+                    kind: CastKind::IntToInt | CastKind::Transmute | CastKind::Subtype,
+                    v: src,
+                    from,
+                    to,
+                } if table.int_info(*from) == Some((false, u_bits))
+                    && table.int_info(*to) == Some((false, u_bits)) =>
+                {
+                    cur = *src;
+                }
+                OpKind::Cast {
+                    kind: CastKind::IntToInt,
+                    v: src,
+                    from,
+                    to,
+                } => {
+                    let (Some((true, s_bits)), Some((false, to_bits))) =
+                        (table.int_info(*from), table.int_info(*to))
+                    else {
+                        return None;
+                    };
+                    if to_bits == u_bits && self.widths[*src] == Some(s_bits) {
+                        return Some((*src, s_bits));
+                    }
+                    return None;
+                }
+                _ => return None,
+            }
+        }
+        None
+    }
+
+    fn is_unsigned_to_signed_cast_of(
+        &self,
+        eval: Phase2Ctx<'_>,
+        unsigned: &Analysis,
+        block: RBlockId,
+        sv: ValueId,
+        target_u: ValueId,
+        widths: (u32, u32),
+    ) -> bool {
+        let (u_bits, s_bits) = widths;
+        if self.widths[sv] != Some(s_bits) {
+            return false;
+        }
+        let target_c = unsigned.canon(target_u);
+        let mut cur = sv;
+        for _ in 0..8 {
+            if unsigned.defs[cur].is_none() {
+                let c = unsigned.canon(cur);
+                if c != cur && unsigned.doms.dominates(unsigned.def_blocks[c], block) {
+                    cur = c;
+                }
+            }
+            match unsigned.def_kind(eval.func, cur) {
+                Some(OpKind::Copy(src) | OpKind::Move(src)) => cur = *src,
+                Some(OpKind::Cast {
+                    kind: CastKind::IntToInt,
+                    v: src,
+                    from,
+                    to,
+                }) => {
+                    return eval.table.int_info(*from) == Some((false, u_bits))
+                        && eval.table.int_info(*to) == Some((true, s_bits))
+                        && unsigned.canon(*src) == target_c;
+                }
+                _ => return false,
+            }
+        }
+        false
+    }
+
+    /// Evaluates an unsigned comparison `cmp.l cmp.op cmp.r` via proven non-negative signed
+    /// source casts (e.g. `(j as usize) < slice.len()` where signed loop facts prove
+    /// `0 <= j < (slice.len() as isize)`).
+    pub(super) fn unsigned_cast_comparison(
+        &self,
+        eval: Phase2Ctx<'_>,
+        unsigned: &Analysis,
+        site: OpSite,
+        u_active: ActiveFacts<'_>,
+        cmp: CmpQuery,
+    ) -> Option<bool> {
+        self.unsigned_cast_comparison_dir(eval, unsigned, site, u_active, cmp)
+            .or_else(|| {
+                self.unsigned_cast_comparison_dir(
+                    eval,
+                    unsigned,
+                    site,
+                    u_active,
+                    CmpQuery {
+                        op: flip_cmp(cmp.op),
+                        l: cmp.r,
+                        r: cmp.l,
+                        ..cmp
+                    },
+                )
+            })
+    }
+
+    fn unsigned_cast_comparison_dir(
+        &self,
+        eval: Phase2Ctx<'_>,
+        unsigned: &Analysis,
+        site: OpSite,
+        u_active: ActiveFacts<'_>,
+        cmp: CmpQuery,
+    ) -> Option<bool> {
+        let (l_s, s_bits) = self.peel_signed_to_unsigned(
+            eval.func, eval.table, unsigned, site.block, cmp.l, cmp.bits,
+        )?;
+        let (s_facts, s_ne) = self.active_facts_at(site.block, site.index, eval.deleted);
+        let s_active = ActiveFacts {
+            facts: &s_facts,
+            ne_facts: &s_ne,
+        };
+        let l_s_iv = self.interval_under_in(unsigned, l_s, site.block, s_active)?;
+        let u_max = width_max(cmp.bits);
+        // Require `0 <= l_s <= u_max` so `cmp.l == l_s` as exact mathematical integers.
+        if l_s_iv.lo() < 0 || (l_s_iv.hi() as u128) > u_max {
+            return None;
+        }
+        let s_ty = eval.func.values[l_s].ty;
+
+        // Case A: both sides cast from non-negative signed values of the same width.
+        if let Some((r_s, r_s_bits)) = self
+            .peel_signed_to_unsigned(eval.func, eval.table, unsigned, site.block, cmp.r, cmp.bits)
+        {
+            if r_s_bits == s_bits {
+                if let Some(r_s_iv) = self.interval_under_in(unsigned, r_s, site.block, s_active) {
+                    if r_s_iv.lo() >= 0 && (r_s_iv.hi() as u128) <= u_max {
+                        if let Some((res, _)) = self.interval_comparison(
+                            eval,
+                            unsigned,
+                            site,
+                            CmpQuery {
+                                op: cmp.op,
+                                l: l_s,
+                                r: r_s,
+                                ty: s_ty,
+                                bits: s_bits,
+                            },
+                        ) {
+                            return Some(res);
+                        }
+                    }
+                }
+            }
+        }
+
+        // Case B: `cmp.r` has a non-truncating unsigned->signed cast `r_s = cmp.r as iS`
+        // referenced in active signed facts, and `cmp.r == r_s` holds on every reachable path.
+        if s_bits < cmp.bits {
+            return None;
+        }
+        let (_, smax) = signed_bounds(s_bits);
+        let r_u_fits_signed = s_bits > cmp.bits
+            || unsigned
+                .interval_under_in(cmp.r, site.block, u_active.facts, u_active.ne_facts)
+                .is_some_and(|uiv| uiv.hi() <= smax as u128);
+        for &fi in s_active.facts {
+            let fact = &self.facts[fi];
+            for bound in [fact.x, fact.y] {
+                let SBound::Value(r_s) = bound else {
+                    continue;
+                };
+                if !self.is_unsigned_to_signed_cast_of(
+                    eval,
+                    unsigned,
+                    site.block,
+                    r_s,
+                    cmp.r,
+                    (cmp.bits, s_bits),
+                ) {
+                    continue;
+                }
+                let Some(r_s_iv) = self.interval_under_in(unsigned, r_s, site.block, s_active)
+                else {
+                    continue;
+                };
+                // `r_s == cmp.r` holds whenever `cmp.r <= smax`, `r_s >= 0`, or `0 <= l_s <= r_s`
+                // (since `l_s >= 0` and `l_s <= r_s` force `r_s >= 0` on every reachable path).
+                let r_exact = r_u_fits_signed
+                    || r_s_iv.lo() >= 0
+                    || self
+                        .interval_comparison(
+                            eval,
+                            unsigned,
+                            site,
+                            CmpQuery {
+                                op: CmpOp::Le,
+                                l: l_s,
+                                r: r_s,
+                                ty: s_ty,
+                                bits: s_bits,
+                            },
+                        )
+                        .is_some_and(|(ok, _)| ok);
+                if !r_exact {
+                    continue;
+                }
+                if let Some((res, _)) = self.interval_comparison(
+                    eval,
+                    unsigned,
+                    site,
+                    CmpQuery {
+                        op: cmp.op,
+                        l: l_s,
+                        r: r_s,
+                        ty: s_ty,
+                        bits: s_bits,
+                    },
+                ) {
+                    return Some(res);
+                }
+            }
+        }
+        None
     }
 }
 

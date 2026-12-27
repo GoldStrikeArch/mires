@@ -175,6 +175,19 @@ pub(crate) fn value_is_provably_non_undefined(
     value_is_provably_non_undefined_rec(table, raw_ty, 8, false)
 }
 
+/// Variant of [`value_is_provably_non_undefined`] that optionally permits indirect (`is_indirect`)
+/// non-host, non-union Rust aggregates (`String`, `Struct`, `Tuple`, `Array`, indirect `Enum`)
+/// whose JS runtime representation is always an object/array and never `undefined`.
+pub(crate) fn value_is_provably_non_undefined_with_indirect(
+    table: &TypeTable,
+    raw_ty: TypeId,
+    str_repr: crate::lower::StrWireRepr,
+    allow_indirect: bool,
+) -> bool {
+    let _ = str_repr;
+    value_is_provably_non_undefined_rec(table, raw_ty, 8, allow_indirect)
+}
+
 fn value_is_provably_non_undefined_rec(
     table: &TypeTable,
     raw_ty: TypeId,
@@ -226,11 +239,22 @@ fn value_is_provably_non_undefined_rec(
     let Some(desc) = table.get(peeled) else {
         return false;
     };
-    if !desc.layout.is_sized() || desc.layout.is_zst() || desc.js.transparent.is_some() {
+    if !desc.layout.is_sized()
+        || desc.layout.is_zst()
+        || desc.js.transparent.is_some()
+        || desc.boundary() == PinnedBoundary::Host
+    {
         return false;
     }
     if allow_indirect && desc.js.is_indirect {
-        return true;
+        return matches!(
+            desc.kind,
+            TypeKind::Adt {
+                kind: AdtKind::Struct { .. } | AdtKind::Enum { .. },
+                ..
+            } | TypeKind::Tuple(_)
+                | TypeKind::Array { .. }
+        );
     }
     match desc.kind {
         TypeKind::Bool | TypeKind::Char | TypeKind::Integer { .. } | TypeKind::Float(_) => true,
@@ -721,23 +745,62 @@ pub(crate) fn is_u8_ty(table: &TypeTable, ty: TypeId) -> bool {
 }
 
 pub(super) fn classify_key(table: &TypeTable, desc: &TypeDescriptor) -> Option<KeyKind> {
-    if !desc.layout.is_sized() || desc.layout.is_zst() || desc.layout.has_own_drop() {
+    classify_key_with_rcfree(table, desc, &BTreeSet::new())
+}
+
+/// Classifies a leaf map/set key type, additionally admitting global `Rc<str>` / `Arc<str>` as
+/// [`KeyKind::RcStr`] ONLY when `committed_rcfree` proves the handle lowered to a plain JS string
+/// (zero refcount/drop/custom-drop observability). Fails closed otherwise.
+pub(super) fn classify_key_with_rcfree(
+    table: &TypeTable,
+    desc: &TypeDescriptor,
+    committed_rcfree: &BTreeSet<TypeId>,
+) -> Option<KeyKind> {
+    if !desc.layout.is_sized() || desc.layout.is_zst() {
         return None;
     }
-    match desc.kind {
-        TypeKind::Bool | TypeKind::Char => Some(KeyKind::Primitive),
-        TypeKind::Integer { width, .. } if width.bits() <= 64 => Some(KeyKind::Primitive),
-        TypeKind::Reference {
-            pointee,
-            mutable: false,
-        } if table.get(pointee).is_some_and(|p| p.kind == TypeKind::Str) => Some(KeyKind::StrRef),
-        _ if desc.candidate() == RepresentationCandidate::String
-            && desc.allocator() == AllocatorIdentity::Global =>
-        {
-            Some(KeyKind::OwnedString)
+    if !desc.layout.has_own_drop() {
+        match desc.kind {
+            TypeKind::Bool | TypeKind::Char => return Some(KeyKind::Primitive),
+            TypeKind::Integer { width, .. } if width.bits() <= 64 => {
+                return Some(KeyKind::Primitive);
+            }
+            TypeKind::Reference {
+                pointee,
+                mutable: false,
+            } if table.get(pointee).is_some_and(|p| p.kind == TypeKind::Str) => {
+                return Some(KeyKind::StrRef);
+            }
+            _ if desc.candidate() == RepresentationCandidate::String
+                && desc.allocator() == AllocatorIdentity::Global =>
+            {
+                return Some(KeyKind::OwnedString);
+            }
+            _ => {}
         }
-        _ => None,
     }
+    if !desc.js.is_indirect
+        && matches!(
+            desc.candidate(),
+            RepresentationCandidate::Rc | RepresentationCandidate::Arc
+        )
+        && desc.allocator() == AllocatorIdentity::Global
+        && desc.abi() == NominalAbi::Rust
+        && desc.boundary() == PinnedBoundary::None
+        && (committed_rcfree.contains(&desc.id)
+            || committed_rcfree.contains(&table.peeled(desc.id)))
+    {
+        if let TypeKind::Adt { args, .. } = &desc.kind {
+            if args
+                .first()
+                .and_then(|&t| table.get(table.peeled(t)))
+                .is_some_and(|p| p.kind == TypeKind::Str)
+            {
+                return Some(KeyKind::RcStr);
+            }
+        }
+    }
+    None
 }
 
 fn classify_packed_elem(table: &TypeTable, ty: TypeId) -> Option<PackedElemSpec> {
@@ -1187,6 +1250,7 @@ pub(crate) fn key_ty_is_adaptive_str(table: &TypeTable, interns: &Interns, key_t
             KeyKind::OwnedString
                 | KeyKind::StrRef
                 | KeyKind::JsString
+                | KeyKind::RcStr
                 | KeyKind::OwnedU16Vec
                 | KeyKind::U16SliceRef
                 | KeyKind::OwnedU8Vec
@@ -1356,6 +1420,11 @@ pub(crate) fn classify_entry_meta_with_proofs(
         KeyKind::JsString => EntryKeyEncoding::Direct { is_bool: false },
         KeyKind::PackedIntTuple(spec) => EntryKeyEncoding::PackedTuple(spec),
         KeyKind::StrRef if !cx.str_repr.is_fat() => EntryKeyEncoding::Direct { is_bool: false },
+        KeyKind::RcStr
+            if !cx.str_repr.is_fat() && !cfg.preserve_key && !validated.k_desc.js.is_indirect =>
+        {
+            EntryKeyEncoding::Direct { is_bool: false }
+        }
         KeyKind::OwnedString if cx.native_string_enabled => EntryKeyEncoding::NativeString,
         KeyKind::OwnedU16Vec if cx.utf16_str_enabled && cx.native_vec_enabled => {
             EntryKeyEncoding::NativeUtf16StrVec
@@ -1498,7 +1567,8 @@ pub(super) fn validate_collection_desc_with_proofs<'a>(
             return Err(SemanticDecline::WrongArgumentType(1));
         }
         let inner_desc = type_get(cx.table, nt.inner_ty)?;
-        let Some(inner_kind) = classify_key(cx.table, inner_desc) else {
+        let Some(inner_kind) = classify_key_with_rcfree(cx.table, inner_desc, committed_rcfree)
+        else {
             return Err(SemanticDecline::WrongArgumentType(1));
         };
         (inner_desc, Some(nt.clone()), inner_kind)

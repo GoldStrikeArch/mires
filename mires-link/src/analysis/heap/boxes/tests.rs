@@ -1092,8 +1092,8 @@ fn raw_dyn_global_dealloc_does_not_set_dyn_unref_and_custom_alloc_fails_closed()
     ] {
         let (acc, str_def, boxed_def) = run(case);
         assert!(
-            !acc.any_dyn_unref,
-            "{label}: dealloc-only `*mut dyn -> *mut u8` must not set any_dyn_unref"
+            !acc.has_any_dyn_unref(),
+            "{label}: dealloc-only `*mut dyn -> *mut u8` must not set dyn_unref"
         );
         let unreg = acc.clone().finalize(BoxFinalizeCtx {
             typed_heap_enabled: true,
@@ -1130,8 +1130,8 @@ fn raw_dyn_global_dealloc_does_not_set_dyn_unref_and_custom_alloc_fails_closed()
     ] {
         let (acc, str_def, _) = run(case);
         assert!(
-            acc.any_dyn_unref,
-            "{label}: custom allocator or non-dealloc call MUST fail closed and set any_dyn_unref"
+            acc.has_any_dyn_unref(),
+            "{label}: custom allocator or non-dealloc call MUST fail closed and set dyn_unref"
         );
         let fin = acc.finalize(BoxFinalizeCtx {
             typed_heap_enabled: true,
@@ -3544,4 +3544,913 @@ fn fmt_placeholder_direct_ref_and_scalar_erasure_does_not_poison_boxed_defs() {
         !esc_acc.slot_to_zst_edges.is_empty() && esc_plan.boxed_defs.contains(&node_def),
         "escaping non-Placeholder 2-step &&Fragment -> *const () erasure MUST fail closed and box NodeData"
     );
+}
+
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "covers per-principal dyn_unref isolation, DynUpcast propagation, safe immutable downcast_ref, and fail-closed hazards"
+)]
+fn per_principal_dyn_unref_and_safe_immut_downcast_ref() {
+    #[derive(Clone, Copy)]
+    enum Mode {
+        UnrefTraitA,
+        SafeImmutDowncastAny,
+        FailMutDowncastAny,
+        FailOffsetDowncastAny,
+        FailOpaqueDynUnref,
+    }
+
+    let run = |mode: Mode| {
+        let mut interns = Interns::new();
+        let o0 = OriginId(0);
+        let u32_ty = TypeId(1);
+        let u8_ty = TypeId(2);
+        let raw_u8_ty = TypeId(3);
+        let impl_a_ty = TypeId(10);
+        let impl_b_ty = TypeId(11);
+        let impl_sub_ty = TypeId(12);
+        let impl_any_ty = TypeId(13);
+        let ref_a_ty = TypeId(20);
+        let ref_b_ty = TypeId(21);
+        let ref_sub_ty = TypeId(22);
+        let ref_any_ty = TypeId(23);
+        let raw_any_const_ty = TypeId(24);
+        let raw_any_mut_ty = TypeId(25);
+        let dyn_a_ty = TypeId(30);
+        let dyn_b_ty = TypeId(31);
+        let dyn_sub_ty = TypeId(32);
+        let dyn_any_ty = TypeId(33);
+        let dyn_opaque_ty = TypeId(34);
+        let ref_dyn_a_ty = TypeId(40);
+        let ref_dyn_b_ty = TypeId(41);
+        let ref_dyn_sub_ty = TypeId(42);
+        let ref_dyn_any_ty = TypeId(43);
+        let ref_dyn_opaque_ty = TypeId(44);
+        let raw_dyn_a_ty = TypeId(50);
+        let raw_dyn_any_const_ty = TypeId(51);
+        let raw_dyn_any_mut_ty = TypeId(52);
+        let raw_dyn_opaque_ty = TypeId(53);
+        let isize_ty = TypeId(60);
+
+        let def_impl_a = DefinitionId {
+            crate_id: 2,
+            local_hash: 1,
+        };
+        let def_impl_b = DefinitionId {
+            crate_id: 2,
+            local_hash: 2,
+        };
+        let def_impl_sub = DefinitionId {
+            crate_id: 2,
+            local_hash: 3,
+        };
+        let def_impl_any = DefinitionId {
+            crate_id: 2,
+            local_hash: 4,
+        };
+        let def_trait_a = DefinitionId {
+            crate_id: 2,
+            local_hash: 100,
+        };
+        let def_trait_b = DefinitionId {
+            crate_id: 2,
+            local_hash: 101,
+        };
+        let def_trait_sub = DefinitionId {
+            crate_id: 2,
+            local_hash: 102,
+        };
+        let def_trait_any = DefinitionId {
+            crate_id: 2,
+            local_hash: 103,
+        };
+
+        interns.types.insert(mk_desc(
+            u32_ty,
+            TypeKind::Integer {
+                signed: false,
+                width: IntWidth::W32,
+            },
+            4,
+            false,
+            None,
+        ));
+        interns.types.insert(mk_desc(
+            u8_ty,
+            TypeKind::Integer {
+                signed: false,
+                width: IntWidth::W8,
+            },
+            1,
+            false,
+            None,
+        ));
+        interns.types.insert(mk_desc(
+            isize_ty,
+            TypeKind::Integer {
+                signed: true,
+                width: IntWidth::W32,
+            },
+            4,
+            false,
+            None,
+        ));
+        interns.types.insert(mk_desc(
+            raw_u8_ty,
+            TypeKind::RawPointer {
+                mutable: true,
+                pointee: u8_ty,
+            },
+            4,
+            false,
+            Some(PointerForm::Slot),
+        ));
+
+        for (ty, def, name_str) in [
+            (impl_a_ty, def_impl_a, "ImplA"),
+            (impl_b_ty, def_impl_b, "ImplB"),
+            (impl_sub_ty, def_impl_sub, "ImplSub"),
+            (impl_any_ty, def_impl_any, "ImplAny"),
+        ] {
+            let s = interns.intern_str(name_str);
+            let s_v = interns.intern_str("v");
+            interns.types.insert(mk_desc(
+                ty,
+                TypeKind::Adt {
+                    def,
+                    args: Vec::new(),
+                    kind: AdtKind::Struct {
+                        name: s,
+                        fields: IndexVec::from(vec![FieldDescriptor {
+                            key: FieldKey::Name(s_v),
+                            ty: u32_ty,
+                            offset: 0,
+                        }]),
+                        meta: StructMeta::default(),
+                    },
+                    abi: NominalAbi::Rust,
+                    boundary: PinnedBoundary::None,
+                },
+                4,
+                true,
+                None,
+            ));
+            interns.types.get_mut(ty).unwrap().name = Some(s);
+        }
+
+        for (rty, pt) in [
+            (ref_a_ty, impl_a_ty),
+            (ref_b_ty, impl_b_ty),
+            (ref_sub_ty, impl_sub_ty),
+            (ref_any_ty, impl_any_ty),
+        ] {
+            interns.types.insert(mk_desc(
+                rty,
+                TypeKind::Reference {
+                    mutable: false,
+                    pointee: pt,
+                },
+                4,
+                false,
+                Some(PointerForm::Thin),
+            ));
+        }
+        interns.types.insert(mk_desc(
+            raw_any_const_ty,
+            TypeKind::RawPointer {
+                mutable: false,
+                pointee: impl_any_ty,
+            },
+            4,
+            false,
+            Some(PointerForm::Slot),
+        ));
+        interns.types.insert(mk_desc(
+            raw_any_mut_ty,
+            TypeKind::RawPointer {
+                mutable: true,
+                pointee: impl_any_ty,
+            },
+            4,
+            false,
+            Some(PointerForm::Slot),
+        ));
+
+        for (dty, principal) in [
+            (dyn_a_ty, Some(def_trait_a)),
+            (dyn_b_ty, Some(def_trait_b)),
+            (dyn_sub_ty, Some(def_trait_sub)),
+            (dyn_any_ty, Some(def_trait_any)),
+            (dyn_opaque_ty, None),
+        ] {
+            let mut d = mk_desc(
+                dty,
+                TypeKind::Dynamic {
+                    principal,
+                    auto: Vec::new(),
+                },
+                0,
+                true,
+                None,
+            );
+            d.layout = LayoutFacts {
+                shape: mires_object::jir::types::LayoutShape::Unsized {
+                    prefix_size: 0,
+                    align: std::num::NonZeroU64::new(1).unwrap(),
+                },
+                drop: mires_object::jir::types::DropKind::None,
+            };
+            interns.types.insert(d);
+        }
+        for (rty, dty) in [
+            (ref_dyn_a_ty, dyn_a_ty),
+            (ref_dyn_b_ty, dyn_b_ty),
+            (ref_dyn_sub_ty, dyn_sub_ty),
+            (ref_dyn_any_ty, dyn_any_ty),
+            (ref_dyn_opaque_ty, dyn_opaque_ty),
+        ] {
+            interns.types.insert(mk_desc(
+                rty,
+                TypeKind::Reference {
+                    mutable: false,
+                    pointee: dty,
+                },
+                8,
+                false,
+                Some(PointerForm::FatDyn),
+            ));
+        }
+        for (rty, dty, mutable) in [
+            (raw_dyn_a_ty, dyn_a_ty, false),
+            (raw_dyn_any_const_ty, dyn_any_ty, false),
+            (raw_dyn_any_mut_ty, dyn_any_ty, true),
+            (raw_dyn_opaque_ty, dyn_opaque_ty, false),
+        ] {
+            interns.types.insert(mk_desc(
+                rty,
+                TypeKind::RawPointer {
+                    mutable,
+                    pointee: dty,
+                },
+                8,
+                false,
+                Some(PointerForm::FatDyn),
+            ));
+        }
+
+        let fn_item = ItemId {
+            definition: DefinitionId {
+                crate_id: 2,
+                local_hash: 500,
+            },
+            instantiation: 0,
+        };
+        let mut fb = FuncBuilder::new(
+            fn_item,
+            Signature {
+                arguments: Vec::new(),
+                result: u32_ty,
+                abi: AbiSignature::default(),
+            },
+        );
+        let e = FuncBuilder::ENTRY;
+        let p_a = fb.param(ref_a_ty, o0);
+        let p_b = fb.param(ref_b_ty, o0);
+        let p_sub = fb.param(ref_sub_ty, o0);
+        let p_any = fb.param(ref_any_ty, o0);
+
+        let d_a = fb.op(
+            e,
+            OpKind::Cast {
+                kind: CastKind::PointerCoercion,
+                v: p_a,
+                from: ref_a_ty,
+                to: ref_dyn_a_ty,
+            },
+            ref_dyn_a_ty,
+            o0,
+        );
+        let _d_b = fb.op(
+            e,
+            OpKind::Cast {
+                kind: CastKind::PointerCoercion,
+                v: p_b,
+                from: ref_b_ty,
+                to: ref_dyn_b_ty,
+            },
+            ref_dyn_b_ty,
+            o0,
+        );
+        let d_sub = fb.op(
+            e,
+            OpKind::Cast {
+                kind: CastKind::PointerCoercion,
+                v: p_sub,
+                from: ref_sub_ty,
+                to: ref_dyn_sub_ty,
+            },
+            ref_dyn_sub_ty,
+            o0,
+        );
+        let _upcast_sub_to_a = fb.op(
+            e,
+            OpKind::Cast {
+                kind: CastKind::DynUpcast { slot: Some(3) },
+                v: d_sub,
+                from: ref_dyn_sub_ty,
+                to: ref_dyn_a_ty,
+            },
+            ref_dyn_a_ty,
+            o0,
+        );
+        let d_any = fb.op(
+            e,
+            OpKind::Cast {
+                kind: CastKind::PointerCoercion,
+                v: p_any,
+                from: ref_any_ty,
+                to: ref_dyn_any_ty,
+            },
+            ref_dyn_any_ty,
+            o0,
+        );
+
+        match mode {
+            Mode::UnrefTraitA => {
+                let raw_a = fb.op(
+                    e,
+                    OpKind::Cast {
+                        kind: CastKind::PointerCoercion,
+                        v: d_a,
+                        from: ref_dyn_a_ty,
+                        to: raw_dyn_a_ty,
+                    },
+                    raw_dyn_a_ty,
+                    o0,
+                );
+                let _erased = fb.op(
+                    e,
+                    OpKind::Cast {
+                        kind: CastKind::PtrToPtr,
+                        v: raw_a,
+                        from: raw_dyn_a_ty,
+                        to: raw_u8_ty,
+                    },
+                    raw_u8_ty,
+                    o0,
+                );
+            }
+            Mode::SafeImmutDowncastAny => {
+                let raw_any = fb.op(
+                    e,
+                    OpKind::Cast {
+                        kind: CastKind::PointerCoercion,
+                        v: d_any,
+                        from: ref_dyn_any_ty,
+                        to: raw_dyn_any_const_ty,
+                    },
+                    raw_dyn_any_const_ty,
+                    o0,
+                );
+                let raw_conc = fb.op(
+                    e,
+                    OpKind::Cast {
+                        kind: CastKind::PtrToPtr,
+                        v: raw_any,
+                        from: raw_dyn_any_const_ty,
+                        to: raw_any_const_ty,
+                    },
+                    raw_any_const_ty,
+                    o0,
+                );
+                let _reborrow = fb.op(
+                    e,
+                    OpKind::BorrowView {
+                        root: Root::Value(raw_conc),
+                        path: vec![Proj::Deref],
+                        mutable: false,
+                    },
+                    ref_any_ty,
+                    o0,
+                );
+            }
+            Mode::FailMutDowncastAny => {
+                let raw_any = fb.op(
+                    e,
+                    OpKind::Cast {
+                        kind: CastKind::PointerCoercion,
+                        v: d_any,
+                        from: ref_dyn_any_ty,
+                        to: raw_dyn_any_const_ty,
+                    },
+                    raw_dyn_any_const_ty,
+                    o0,
+                );
+                let _raw_mut = fb.op(
+                    e,
+                    OpKind::Cast {
+                        kind: CastKind::PtrToPtr,
+                        v: raw_any,
+                        from: raw_dyn_any_const_ty,
+                        to: raw_any_mut_ty,
+                    },
+                    raw_any_mut_ty,
+                    o0,
+                );
+            }
+            Mode::FailOffsetDowncastAny => {
+                let raw_any = fb.op(
+                    e,
+                    OpKind::Cast {
+                        kind: CastKind::PointerCoercion,
+                        v: d_any,
+                        from: ref_dyn_any_ty,
+                        to: raw_dyn_any_const_ty,
+                    },
+                    raw_dyn_any_const_ty,
+                    o0,
+                );
+                let raw_conc = fb.op(
+                    e,
+                    OpKind::Cast {
+                        kind: CastKind::PtrToPtr,
+                        v: raw_any,
+                        from: raw_dyn_any_const_ty,
+                        to: raw_any_const_ty,
+                    },
+                    raw_any_const_ty,
+                    o0,
+                );
+                let c1 = fb.op(
+                    e,
+                    OpKind::Const(ConstTree::Scalar {
+                        bits: 1,
+                        width: IntWidth::W32,
+                    }),
+                    isize_ty,
+                    o0,
+                );
+                let _off = fb.op(
+                    e,
+                    OpKind::Binary {
+                        op: BinaryOp::Offset,
+                        l: raw_conc,
+                        r: c1,
+                        ty: raw_any_const_ty,
+                    },
+                    raw_any_const_ty,
+                    o0,
+                );
+            }
+            Mode::FailOpaqueDynUnref => {
+                let d_op = fb.op(
+                    e,
+                    OpKind::Cast {
+                        kind: CastKind::PointerCoercion,
+                        v: p_a,
+                        from: ref_a_ty,
+                        to: ref_dyn_opaque_ty,
+                    },
+                    ref_dyn_opaque_ty,
+                    o0,
+                );
+                let raw_op = fb.op(
+                    e,
+                    OpKind::Cast {
+                        kind: CastKind::PointerCoercion,
+                        v: d_op,
+                        from: ref_dyn_opaque_ty,
+                        to: raw_dyn_opaque_ty,
+                    },
+                    raw_dyn_opaque_ty,
+                    o0,
+                );
+                let _erased = fb.op(
+                    e,
+                    OpKind::Cast {
+                        kind: CastKind::PtrToPtr,
+                        v: raw_op,
+                        from: raw_dyn_opaque_ty,
+                        to: raw_u8_ty,
+                    },
+                    raw_u8_ty,
+                    o0,
+                );
+            }
+        }
+        fb.terminate(e, RTerm::Return(None));
+        let func = fb.finish();
+        let mut acc = BoxScanAcc::default();
+        scan_func_for_boxes(&func, &interns.types, &interns, false, &mut acc);
+        let plan = acc.clone().finalize(BoxFinalizeCtx {
+            typed_heap_enabled: true,
+            raw_alloc_reach: RawAllocReach::None,
+            byte_views: ByteViewPlan::proxy_free_elide_scalar(),
+            has_fallback_fn: false,
+        });
+        (
+            acc,
+            plan,
+            (def_impl_a, def_impl_b, def_impl_sub, def_impl_any),
+            (def_trait_a, def_trait_any),
+        )
+    };
+
+    // 1. Per-principal isolation + supertrait upcast closure:
+    let (acc_a, plan_a, (def_a, def_b, def_sub, def_any), (tr_a, _)) = run(Mode::UnrefTraitA);
+    assert!(acc_a.dyn_unref_principals.contains(&tr_a));
+    assert!(!acc_a.any_opaque_dyn_unref);
+    assert!(
+        plan_a.boxed_defs.contains(&def_a),
+        "ImplA must be boxed when dyn TraitA is unref'd"
+    );
+    assert!(
+        plan_a.boxed_defs.contains(&def_sub),
+        "ImplSub (upcast dyn SubTrait -> dyn TraitA) must be boxed via upcast closure"
+    );
+    assert!(
+        !plan_a.boxed_defs.contains(&def_b),
+        "unrelated ImplB (dyn TraitB) must remain UNBOXED"
+    );
+    assert!(
+        !plan_a.boxed_defs.contains(&def_any),
+        "unrelated ImplAny (dyn Any) must remain UNBOXED"
+    );
+
+    // 2. Safe immutable dyn Any::downcast_ref:
+    let (acc_safe, plan_safe, (def_a, def_b, def_sub, def_any), _) =
+        run(Mode::SafeImmutDowncastAny);
+    assert!(
+        !acc_safe.has_any_dyn_unref(),
+        "safe immutable dyn Any::downcast_ref must NOT trigger dyn_unref"
+    );
+    assert!(
+        !plan_safe.boxed_defs.contains(&def_a)
+            && !plan_safe.boxed_defs.contains(&def_b)
+            && !plan_safe.boxed_defs.contains(&def_sub)
+            && !plan_safe.boxed_defs.contains(&def_any),
+        "safe immutable downcast_ref must leave ALL dyn types unboxed"
+    );
+
+    // 3. Fail-closed negative: mutable downcast or pointer offset on downcasted pointer:
+    for (label, mode) in [
+        ("mutable downcast", Mode::FailMutDowncastAny),
+        ("offset on downcast", Mode::FailOffsetDowncastAny),
+    ] {
+        let (acc_fail, plan_fail, (_, def_b, _, def_any), (_, tr_any)) = run(mode);
+        assert!(
+            acc_fail.dyn_unref_principals.contains(&tr_any),
+            "{label} MUST fail closed and record dyn Any principal"
+        );
+        assert!(
+            plan_fail.boxed_defs.contains(&def_any),
+            "{label} MUST box ImplAny"
+        );
+        assert!(
+            !plan_fail.boxed_defs.contains(&def_b),
+            "{label} must still leave unrelated ImplB unboxed"
+        );
+    }
+
+    // 4. Fail-closed negative: principal-less opaque dyn_unref boxes everything:
+    let (acc_op, plan_op, (def_a, def_b, def_sub, def_any), _) = run(Mode::FailOpaqueDynUnref);
+    assert!(acc_op.any_opaque_dyn_unref);
+    assert!(
+        plan_op.boxed_defs.contains(&def_a)
+            && plan_op.boxed_defs.contains(&def_b)
+            && plan_op.boxed_defs.contains(&def_sub)
+            && plan_op.boxed_defs.contains(&def_any),
+        "opaque principal-less dyn_unref MUST fail closed and box all dyn_unsized defs"
+    );
+}
+
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "covers StrictEqOnly and SoleAdtMapKey from_ref identity-only tracking plus Deref and Offset fail-closed checks"
+)]
+fn identity_only_from_ref_keeps_boxed_defs_empty_and_plain_box_only_false() {
+    #[derive(Clone, Copy)]
+    enum Mode {
+        StrictPtrEq,
+        SoleAdtMapKey,
+        FailDeref,
+        FailEscapeCall,
+        FailExposeAddr,
+        FailOffset,
+    }
+
+    let run = |mode: Mode| {
+        let mut interns = Interns::new();
+        let o0 = OriginId(0);
+        let u32_ty = TypeId(1);
+        let bool_ty = TypeId(2);
+        let isize_ty = TypeId(3);
+        let schema_ty = TypeId(10);
+        let ref_schema_ty = TypeId(11);
+        let raw_schema_ty = TypeId(12);
+        let map_ty = TypeId(13);
+        let ref_map_ty = TypeId(14);
+        let schema_def = DefinitionId {
+            crate_id: 3,
+            local_hash: 1,
+        };
+        let map_def = DefinitionId {
+            crate_id: 3,
+            local_hash: 2,
+        };
+        let schema_name = interns.intern_str("Schema");
+        let map_name = interns.intern_str("HashMap");
+        let map_get_name = interns.intern_str("hash_map_get");
+
+        interns.types.insert(mk_desc(
+            u32_ty,
+            TypeKind::Integer {
+                signed: false,
+                width: IntWidth::W32,
+            },
+            4,
+            false,
+            None,
+        ));
+        interns
+            .types
+            .insert(mk_desc(bool_ty, TypeKind::Bool, 1, false, None));
+        interns.types.insert(mk_desc(
+            isize_ty,
+            TypeKind::Integer {
+                signed: true,
+                width: IntWidth::W32,
+            },
+            4,
+            false,
+            None,
+        ));
+        let s_id = interns.intern_str("id");
+        interns.types.insert(mk_desc(
+            schema_ty,
+            TypeKind::Adt {
+                def: schema_def,
+                args: Vec::new(),
+                kind: AdtKind::Struct {
+                    name: schema_name,
+                    fields: IndexVec::from(vec![FieldDescriptor {
+                        key: FieldKey::Name(s_id),
+                        ty: u32_ty,
+                        offset: 0,
+                    }]),
+                    meta: StructMeta::default(),
+                },
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+            },
+            4,
+            true,
+            None,
+        ));
+        interns.types.get_mut(schema_ty).unwrap().name = Some(schema_name);
+        interns.types.insert(mk_desc(
+            ref_schema_ty,
+            TypeKind::Reference {
+                mutable: false,
+                pointee: schema_ty,
+            },
+            4,
+            false,
+            Some(PointerForm::Thin),
+        ));
+        interns.types.insert(mk_desc(
+            raw_schema_ty,
+            TypeKind::RawPointer {
+                mutable: false,
+                pointee: schema_ty,
+            },
+            4,
+            false,
+            Some(PointerForm::Slot),
+        ));
+        interns.types.insert(mk_desc(
+            map_ty,
+            TypeKind::Adt {
+                def: map_def,
+                args: vec![raw_schema_ty, u32_ty],
+                kind: AdtKind::Struct {
+                    name: map_name,
+                    fields: IndexVec::new(),
+                    meta: StructMeta {
+                        boundary_kind: mires_object::jir::types::StructBoundaryKind::StdHashMap,
+                        ..StructMeta::default()
+                    },
+                },
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+            },
+            8,
+            true,
+            None,
+        ));
+        interns.types.get_mut(map_ty).unwrap().name = Some(map_name);
+        interns.types.insert(mk_desc(
+            ref_map_ty,
+            TypeKind::Reference {
+                mutable: false,
+                pointee: map_ty,
+            },
+            4,
+            false,
+            Some(PointerForm::Thin),
+        ));
+
+        let fn_item = ItemId {
+            definition: DefinitionId {
+                crate_id: 3,
+                local_hash: 99,
+            },
+            instantiation: 0,
+        };
+        let mut fb = FuncBuilder::new(
+            fn_item,
+            Signature {
+                arguments: Vec::new(),
+                result: bool_ty,
+                abi: AbiSignature::default(),
+            },
+        );
+        let e = FuncBuilder::ENTRY;
+        let p_a = fb.param(ref_schema_ty, o0);
+        let p_b = fb.param(ref_schema_ty, o0);
+        let p_map = fb.param(ref_map_ty, o0);
+
+        let raw_a = fb.op(
+            e,
+            OpKind::RawView {
+                root: Root::Value(p_a),
+                path: vec![Proj::Deref],
+                mutable: false,
+            },
+            raw_schema_ty,
+            o0,
+        );
+        match mode {
+            Mode::StrictPtrEq => {
+                let raw_b = fb.op(
+                    e,
+                    OpKind::RawView {
+                        root: Root::Value(p_b),
+                        path: vec![Proj::Deref],
+                        mutable: false,
+                    },
+                    raw_schema_ty,
+                    o0,
+                );
+                let _eq = fb.op(
+                    e,
+                    OpKind::Binary {
+                        op: BinaryOp::Eq,
+                        l: raw_a,
+                        r: raw_b,
+                        ty: raw_schema_ty,
+                    },
+                    bool_ty,
+                    o0,
+                );
+            }
+            Mode::SoleAdtMapKey => {
+                let _res = fb.op(
+                    e,
+                    OpKind::Call {
+                        callee: RCallee::Direct {
+                            item: ItemId {
+                                definition: DefinitionId {
+                                    crate_id: 3,
+                                    local_hash: 200,
+                                },
+                                instantiation: 0,
+                            },
+                            link_name: map_get_name,
+                        },
+                        args: vec![p_map, raw_a],
+                        semantic: CallSemantic::Ordinary,
+                        track_caller: CallerLocation::None,
+                    },
+                    bool_ty,
+                    o0,
+                );
+            }
+            Mode::FailDeref => {
+                let _d = fb.op(e, OpKind::Deref(raw_a), schema_ty, o0);
+            }
+            Mode::FailEscapeCall => {
+                fb.effect(
+                    e,
+                    OpKind::Call {
+                        callee: RCallee::Direct {
+                            item: ItemId {
+                                definition: DefinitionId {
+                                    crate_id: 3,
+                                    local_hash: 201,
+                                },
+                                instantiation: 0,
+                            },
+                            link_name: map_get_name,
+                        },
+                        args: vec![raw_a],
+                        semantic: CallSemantic::Ordinary,
+                        track_caller: CallerLocation::None,
+                    },
+                    o0,
+                );
+            }
+            Mode::FailExposeAddr => {
+                let _addr = fb.op(
+                    e,
+                    OpKind::Cast {
+                        kind: CastKind::PointerExposeProvenance,
+                        v: raw_a,
+                        from: raw_schema_ty,
+                        to: u32_ty,
+                    },
+                    u32_ty,
+                    o0,
+                );
+            }
+            Mode::FailOffset => {
+                let c1 = fb.op(
+                    e,
+                    OpKind::Const(ConstTree::Scalar {
+                        bits: 1,
+                        width: IntWidth::W32,
+                    }),
+                    isize_ty,
+                    o0,
+                );
+                let _off = fb.op(
+                    e,
+                    OpKind::Binary {
+                        op: BinaryOp::Offset,
+                        l: raw_a,
+                        r: c1,
+                        ty: raw_schema_ty,
+                    },
+                    raw_schema_ty,
+                    o0,
+                );
+            }
+        }
+        fb.terminate(e, RTerm::Return(None));
+        let func = fb.finish();
+        let mut acc = BoxScanAcc::default();
+        scan_func_for_boxes(&func, &interns.types, &interns, false, &mut acc);
+        let plan = acc.clone().finalize(BoxFinalizeCtx {
+            typed_heap_enabled: true,
+            raw_alloc_reach: RawAllocReach::None,
+            byte_views: ByteViewPlan::proxy_free_elide_scalar(),
+            has_fallback_fn: false,
+        });
+        (acc, plan, schema_def)
+    };
+
+    for (label, mode) in [
+        ("strict ptr::eq", Mode::StrictPtrEq),
+        ("sole-ADT HashMap key", Mode::SoleAdtMapKey),
+    ] {
+        let (acc, plan, schema_def) = run(mode);
+        assert!(
+            acc.has_identity_only_raw_ptrs,
+            "{label}: must record has_identity_only_raw_ptrs"
+        );
+        assert!(
+            !plan.boxed_defs.contains(&schema_def),
+            "{label}: Schema must NOT be added to boxed_defs"
+        );
+        assert!(
+            !plan.plain_box_only,
+            "{label}: plain_box_only MUST stay false so __rt.box preserves _boxed identity caching"
+        );
+    }
+
+    for (label, mode) in [
+        ("deref of RawView", Mode::FailDeref),
+        ("escaping direct call on RawView", Mode::FailEscapeCall),
+    ] {
+        let (acc, _plan, schema_def) = run(mode);
+        assert!(
+            !acc.has_identity_only_raw_ptrs
+                && (acc.boxed.boxed_defs.contains(&schema_def)
+                    || acc.copy_one_boxed.boxed_defs.contains(&schema_def)),
+            "{label}: MUST reject identity-only classification and record Schema in acc.boxed/copy_one_boxed"
+        );
+    }
+
+    for (label, mode) in [
+        ("exposed pointer address cast", Mode::FailExposeAddr),
+        ("offset of RawView", Mode::FailOffset),
+    ] {
+        let (_acc, plan, schema_def) = run(mode);
+        assert!(
+            plan.boxed_defs.contains(&schema_def),
+            "{label}: MUST fail closed and add Schema to boxed_defs"
+        );
+    }
 }

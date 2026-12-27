@@ -17,13 +17,13 @@ use crate::jir::types::{TypeId, TypeTable};
 use super::cost::CostPolicy;
 use super::driver::{CallSiteAbi, InternsResolver, SiteLookup};
 use super::eligibility::{
-    callee_has_call_free_fast_path, callee_has_host_boundary, callee_has_loop,
-    callee_has_only_noop_invokes, callee_invoke_safe, callee_is_closure,
+    callee_has_call_free_fast_path, callee_has_fast_exit_closure_path, callee_has_host_boundary,
+    callee_has_loop, callee_has_only_noop_invokes, callee_invoke_safe, callee_is_closure,
     callee_is_tiny_for_recursive_caller, callee_is_tiny_sole_mutual_helper,
-    callee_retargets_collide, callee_total_ops, count_direct_sites, count_item_refs,
-    directly_calls_self, has_non_baseline_carrier, has_origin_sensitive_slice_align_cast,
-    is_const_char_arg, is_core_encode_utf8_const_link_name, is_direct_alloc_call,
-    is_host_boundary_op, is_intercepted_native_vec_method_call,
+    callee_retargets_collide, callee_takes_closure_param, callee_total_ops, count_direct_sites,
+    count_item_refs, directly_calls_self, has_non_baseline_carrier,
+    has_origin_sensitive_slice_align_cast, is_const_char_arg, is_core_encode_utf8_const_link_name,
+    is_direct_alloc_call, is_host_boundary_op, is_intercepted_native_vec_method_call,
     is_intercepted_native_vec_method_site, is_post_repr_dropping_elem_vec_drop_glue,
     is_protected_core_slice_standard_op, is_ta_vec_resize_receiver, is_u16_utf16_str_op_site,
     location_param_fields, unused_caller_location,
@@ -500,9 +500,14 @@ impl SiteCollector<'_> {
         }
         let callee_bytes = self.config.sizes.get(callee).copied().unwrap_or(u64::MAX);
         let direct_sites = cx.direct_site_counts.get(name).copied().unwrap_or(0);
+        let fast_exit_closure = !callee_has_loop(cf)
+            && callee_takes_closure_param(cf, view.base_types())
+            && callee_has_fast_exit_closure_path(cf);
         if (self.config.sole_referrer)(callee, cx.caller) && !self.is_mutual_callee_inlined(callee)
         {
-            let max_sole = if (cx.is_looping(block_id) && !callee_has_loop(cf))
+            let max_sole = if fast_exit_closure {
+                super::SPEED_SOLE_CLOSURE_HELPER_FOOTPRINT
+            } else if (cx.is_looping(block_id) && !callee_has_loop(cf))
                 || cf.sig.abi.inline.wants_inline()
                 || callee_is_closure(cf, view.base_types())
             {
@@ -536,15 +541,19 @@ impl SiteCollector<'_> {
                 .unwrap_or(u64::MAX);
             let max_bytes = if in_loop {
                 super::SPEED_LOOP_ACYCLIC_HELPER_FOOTPRINT
+            } else if fast_exit_closure {
+                super::SPEED_FAST_EXIT_CLOSURE_HELPER_FOOTPRINT
             } else {
                 super::SPEED_INTRA_SCC_SMALL_FOOTPRINT
             };
             let max_ops = if in_loop {
                 super::SPEED_INTRA_SCC_LOOP_MAX_OPS
+            } else if fast_exit_closure {
+                super::SPEED_FAST_EXIT_CLOSURE_INTRA_SCC_MAX_OPS
             } else {
                 super::SPEED_INTRA_SCC_SMALL_MAX_OPS
             };
-            let max_caller = if in_loop {
+            let max_caller = if in_loop || fast_exit_closure {
                 super::SPEED_RECURSIVE_LOOP_CALLER_CAP
             } else {
                 super::SPEED_RECURSIVE_CALLER_CAP
@@ -561,6 +570,8 @@ impl SiteCollector<'_> {
             super::SPEED_FAST_PATH_SCC_LOOP_FOOTPRINT
         } else if in_loop {
             super::SPEED_LOOP_SCC_WRAPPER_FOOTPRINT
+        } else if fast_exit_closure {
+            super::SPEED_FAST_EXIT_CLOSURE_HELPER_FOOTPRINT
         } else if cf.sig.abi.inline.is_always() {
             super::SPEED_INLINE_ALWAYS_FOOTPRINT
         } else if cf.sig.abi.inline.is_hint() {

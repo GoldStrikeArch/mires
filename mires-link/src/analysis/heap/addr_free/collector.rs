@@ -58,6 +58,11 @@ pub(crate) trait LocalAddrFreeOracle {
     /// Returns `true` iff `op` is a committed (`Carrier != Baseline`) `fmt_kernel`
     /// `FormatArgumentNew*` call consuming only `cur`.
     fn is_committed_fmt_kernel_arg_call(&self, op: &Op, cur: ValueId) -> bool;
+    /// Queries whole-program `addr_free` mode for the environment parameter (`param 0`) of a
+    /// non-dropping `HostBox::with_ref` / `with_mut` closure (`TypeKind::Closure`).
+    fn lookup_box_borrow_closure(&self, _closure_ty: TypeId) -> StdOpArgAddrMode {
+        StdOpArgAddrMode::MayObserveOrEscape
+    }
 }
 
 /// Internal field-sensitive tracking state for [`AddrFreeDepCollector`].
@@ -897,6 +902,30 @@ impl<'a> AddrFreeDepCollector<'a> {
                 }
                 true
             }
+            OpKind::Intrinsic { name, .. }
+                if matches!(
+                    self.env.interns.str(*name),
+                    Some(
+                        "forget"
+                            | "needs_drop"
+                            | "discriminant_value"
+                            | "size_of_val"
+                            | "align_of_val"
+                    )
+                ) =>
+            {
+                true
+            }
+            OpKind::Cast {
+                kind: CastKind::Subtype,
+                v: u,
+                ..
+            } if *u == v => {
+                if let Some(r) = op.result {
+                    self.queue.push((r, TrackState::WrappedInAgg(mask)));
+                }
+                true
+            }
             OpKind::Field {
                 base,
                 variant,
@@ -915,6 +944,9 @@ impl<'a> AddrFreeDepCollector<'a> {
                 op.result.is_none_or(|r| self.push_loaded_ty_state(r))
             }
             OpKind::Call { .. } => self.handle_call_dep(op, v, TrackState::WrappedInAgg(mask)),
+            OpKind::Host { payload, args } => {
+                self.handle_host_dep(op, payload, args, None, v, TrackState::WrappedInAgg(mask))
+            }
             _ => false,
         }
     }
@@ -1038,6 +1070,16 @@ impl<'a> AddrFreeDepCollector<'a> {
             OpKind::Intrinsic { name, args, .. }
                 if is_select_unpredictable_branch(self.env.interns, *name, args, v) =>
             {
+                if let Some(r) = op.result {
+                    self.queue.push((r, TrackState::WrappedRefToAgg(mask)));
+                }
+                true
+            }
+            OpKind::Cast {
+                kind: CastKind::Subtype,
+                v: u,
+                ..
+            } if *u == v => {
                 if let Some(r) = op.result {
                     self.queue.push((r, TrackState::WrappedRefToAgg(mask)));
                 }
@@ -1204,6 +1246,9 @@ impl<'a> AddrFreeDepCollector<'a> {
                 true
             }
             OpKind::Call { .. } => self.handle_call_dep(op, v, TrackState::DirectRef),
+            OpKind::Host { payload, args } => {
+                self.handle_host_dep(op, payload, args, None, v, TrackState::DirectRef)
+            }
             _ => false,
         }
     }
@@ -1694,36 +1739,11 @@ impl<'a> AddrFreeDepCollector<'a> {
                     }
                 }
                 CallSemantic::Host(payload) => {
-                    let intrinsic = match (input_state, payload) {
-                        (TrackState::DirectRef, HostPayload::Marker { section, .. }) => self
-                            .env
-                            .interns
-                            .str(*section)
-                            .and_then(HostIntrinsic::from_section),
-                        (TrackState::DirectRef, HostPayload::Map { marker }) => self
-                            .env
-                            .interns
-                            .str(*marker)
-                            .and_then(MapIntrinsic::from_marker)
-                            .map(HostIntrinsic::Map),
-                        (TrackState::DirectRef, HostPayload::Block(_) | HostPayload::Extern(_))
-                        | (
-                            TrackState::WrappedInAgg(_)
-                            | TrackState::RefToWrappedAgg(_)
-                            | TrackState::WrappedRefToAgg(_),
-                            _,
-                        ) => None,
+                    let callee_item = match callee {
+                        RCallee::Direct { item, .. } => Some(*item),
+                        _ => None,
                     };
-                    let mode = intrinsic.map_or(StdOpArgAddrMode::MayObserveOrEscape, |h| {
-                        host_intrinsic_addr_free_arg_mode(h, pre_idx)
-                    });
-                    match mode {
-                        StdOpArgAddrMode::NoAddrNoRet => {}
-                        StdOpArgAddrMode::NoAddrMayRet => {
-                            std_may_ret = true;
-                        }
-                        StdOpArgAddrMode::MayObserveOrEscape => return false,
-                    }
+                    return self.handle_host_dep(op, payload, args, callee_item, v, input_state);
                 }
                 CallSemantic::GlobalAllocator | CallSemantic::RawParts => {
                     return false;
@@ -1778,6 +1798,109 @@ impl<'a> AddrFreeDepCollector<'a> {
             });
         }
         true
+    }
+
+    fn handle_host_dep(
+        &mut self,
+        op: &Op,
+        payload: &HostPayload,
+        args: &[ValueId],
+        callee_item: Option<ItemId>,
+        v: ValueId,
+        input_state: TrackState,
+    ) -> bool {
+        let intrinsic = match payload {
+            HostPayload::Marker { section, .. } => self
+                .env
+                .interns
+                .str(*section)
+                .and_then(HostIntrinsic::from_section),
+            HostPayload::Map { marker } => self
+                .env
+                .interns
+                .str(*marker)
+                .and_then(MapIntrinsic::from_marker)
+                .map(HostIntrinsic::Map),
+            HostPayload::Block(_) | HostPayload::Extern(_) => None,
+        };
+        let Some(intrinsic) = intrinsic else {
+            return false;
+        };
+        let result_state = match op.result {
+            None => None,
+            Some(r) => match self.classify_result_state(r) {
+                Ok(st) => st,
+                Err(()) => return false,
+            },
+        };
+        match input_state {
+            TrackState::DirectRef => {
+                let mut matched = false;
+                let mut may_ret = false;
+                for (arg_idx, &arg) in args.iter().enumerate() {
+                    if arg != v {
+                        continue;
+                    }
+                    matched = true;
+                    let pre_idx = match (self.env.oracle, callee_item) {
+                        (Some(oracle), Some(item)) => {
+                            let Some(pi) = oracle.pre_abi_arg_index(item, arg_idx) else {
+                                return false;
+                            };
+                            pi
+                        }
+                        _ => arg_idx,
+                    };
+                    match host_intrinsic_addr_free_arg_mode(intrinsic, pre_idx) {
+                        StdOpArgAddrMode::NoAddrNoRet => {}
+                        StdOpArgAddrMode::NoAddrMayRet => may_ret = true,
+                        StdOpArgAddrMode::MayObserveOrEscape => return false,
+                    }
+                }
+                if !matched {
+                    return false;
+                }
+                if may_ret {
+                    if let Some((r, st)) = result_state {
+                        self.queue.push((r, st));
+                    }
+                }
+                true
+            }
+            TrackState::WrappedInAgg(_) => {
+                if !matches!(intrinsic, HostIntrinsic::BoxRef | HostIntrinsic::BoxMut)
+                    || args.len() != 2
+                    || args[1] != v
+                    || args[0] == v
+                {
+                    return false;
+                }
+                let Some(oracle) = self.env.oracle else {
+                    return false;
+                };
+                let Some(closure_ty) = self.env.func.ty(v) else {
+                    return false;
+                };
+                let peeled = self.env.table.peeled(closure_ty);
+                let Some(desc) = self.env.table.get(peeled) else {
+                    return false;
+                };
+                if desc.layout.needs_drop() || !matches!(desc.kind, TypeKind::Closure { .. }) {
+                    return false;
+                }
+                match oracle.lookup_box_borrow_closure(closure_ty) {
+                    StdOpArgAddrMode::NoAddrNoRet => true,
+                    StdOpArgAddrMode::NoAddrMayRet => {
+                        if let Some((r, st)) = result_state {
+                            self.queue.push((r, st));
+                        }
+                        true
+                    }
+                    StdOpArgAddrMode::MayObserveOrEscape => false,
+                }
+            }
+            TrackState::RefToWrappedAgg(_) | TrackState::WrappedRefToAgg(_) => false,
+        }
     }
 }
 

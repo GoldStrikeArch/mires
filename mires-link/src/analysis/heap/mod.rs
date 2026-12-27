@@ -1580,7 +1580,18 @@ impl HeapPlan {
                 }
                 TypeKind::Array { element, .. } => {
                     if !table.is_zst(*element) {
-                        return true;
+                        let elem_key = non_adt_elem_key(table, *element);
+                        let array_key_boxed = non_adt_box_key(table, peeled).is_none_or(|key| {
+                            self.boxed_non_adt_keys.contains(&key)
+                                || self.raw_field_projected_non_adt_keys.contains(&key)
+                        });
+                        if self
+                            .ext()
+                            .is_none_or(|ext| ext.boxed_array_elems.contains(&elem_key))
+                            || array_key_boxed
+                        {
+                            return true;
+                        }
                     }
                 }
                 TypeKind::Tuple(_)
@@ -1594,11 +1605,23 @@ impl HeapPlan {
                 {
                     return true;
                 }
-                TypeKind::Dynamic { .. }
-                | TypeKind::Opaque
-                | TypeKind::Foreign(_)
-                | TypeKind::Slice(_)
-                | TypeKind::Str => return true,
+                TypeKind::Str => {
+                    if self.fat_str() {
+                        return true;
+                    }
+                    continue;
+                }
+                TypeKind::Slice(element) => {
+                    if !table.is_zst(*element)
+                        && self.ext().is_none_or(|ext| {
+                            ext.boxed_array_elems
+                                .contains(&non_adt_elem_key(table, *element))
+                        })
+                    {
+                        return true;
+                    }
+                }
+                TypeKind::Dynamic { .. } | TypeKind::Opaque | TypeKind::Foreign(_) => return true,
                 _ => {}
             }
             let Some(desc) = cur_desc else {

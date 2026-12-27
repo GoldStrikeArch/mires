@@ -204,23 +204,637 @@ fn encode_utf16_matches_patched_chars_layout(
     s_ok && is_uint(start_ty) && is_uint(end_ty)
 }
 
-/// Whether `repr_bodies` contains `Utf16StrPlan` fallback stubs (which guarantees Phase B2 adds
-/// every `EncodeUtf16` `TypeId` to `abi_opaque_types` via `utf16_str::collect_abi_opaque_types`).
-fn repr_bodies_has_utf16_str_stubs(repr_bodies: &BTreeMap<JsName, NativeBody>) -> bool {
-    repr_bodies.values().any(|nb| {
-        nb.statements.iter().any(|stmt| {
-            matches!(
-                stmt,
-                crate::jsast::Stmt::Throw(crate::jsast::Expr::New(ctor, args))
-                    if matches!(ctor.as_ref(), crate::jsast::Expr::Ident(n) if n == "Error")
-                        && matches!(
-                            args.as_slice(),
-                            [crate::jsast::ArgOrElem::Value(crate::jsast::Expr::Str(msg))]
-                                if msg == "mires: unreachable Utf16Str fallback body called"
-                        )
+/// Element type of an intercepted `alloc::slice::Join::join` / `alloc::str::join_generic_copy`
+/// string-slice join call.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum StrJoinElemKind {
+    /// `&[alloc::string::String]` (unpeeled `String`).
+    OwnedString,
+    /// `&[&str]` (unpeeled shared `&str`).
+    StrRef,
+}
+
+/// Classification of an authenticated stdlib string-slice join call.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum StrJoinKind {
+    /// `<[S] as alloc::slice::Join<&str>>::join(slice: &[S], sep: &str) -> String`
+    /// or `alloc::slice::<impl [S]>::join(slice: &[S], sep: &str) -> String`.
+    SliceJoinStr { elem: StrJoinElemKind },
+    /// Private stdlib helper `alloc::str::join_generic_copy(slice: &[S], sep: &[u8]) -> Vec<u8, Global>`
+    /// produced when rustc inlines `<[S] as Join<&str>>::join`. Only safe to intercept when fused
+    /// with its consuming `StandardOperation::NativeStrFromVec` (`String::from_utf8_unchecked`).
+    JoinGenericCopyBytes { elem: StrJoinElemKind },
+}
+
+/// Function-wide map of fused `NativeStrFromVec(alloc::str::join_generic_copy(slice, sep))`
+/// pairs in one SSA function.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct FusedStrJoins {
+    /// Maps a fused `join_generic_copy` call result `ValueId` (`Vec<u8>`) to
+    /// `(elem_kind, optional_sep_str_val)`. When `optional_sep_str_val` is `Some(sep_str)`,
+    /// `sep` originated from a single-use same-block `&str -> &[u8]` cast recorded in
+    /// `elided_sep_casts`.
+    pub(crate) join_calls: BTreeMap<ValueId, (StrJoinElemKind, Option<ValueId>)>,
+    /// `StandardOperation::NativeStrFromVec` call result `ValueId`s whose `Vec<u8>` operand comes
+    /// from a fused `join_generic_copy` call -> the `join_generic_copy` callee `ItemId` (so
+    /// lowering checks the exact same ABI gate on both halves of the fused pair).
+    pub(crate) from_vec_calls: BTreeMap<ValueId, ItemId>,
+    /// Single-use same-block `&str -> &[u8]` `OpKind::Cast` results feeding a fused
+    /// `join_generic_copy` call -> the `join_generic_copy` callee `ItemId`.
+    pub(crate) elided_sep_casts: BTreeMap<ValueId, ItemId>,
+}
+
+fn strip_mires_hash_suffix(name: &str) -> &str {
+    if let Some((stem, suffix)) = name.rsplit_once("$h") {
+        if suffix.len() == 16
+            && suffix
+                .bytes()
+                .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+        {
+            return stem;
+        }
+    }
+    name
+}
+
+fn is_alloc_impl_join_stem(stem: &str) -> bool {
+    let rest = stem
+        .strip_prefix("alloc$str$impl_")
+        .or_else(|| stem.strip_prefix("alloc$slice$impl_"));
+    let Some(mid) = rest.and_then(|s| s.strip_suffix("_join")) else {
+        return false;
+    };
+    !mid.is_empty() && mid.bytes().all(|b| b.is_ascii_digit())
+}
+
+fn unpeeled_string_alloc_crate_id(types: &TypeTable, ty: TypeId) -> Option<u64> {
+    let desc = types.get(ty)?;
+    if desc.js.transparent.is_some() || desc.candidate() != RepresentationCandidate::String {
+        return None;
+    }
+    match desc.kind {
+        TypeKind::Adt { def, .. } => Some(def.crate_id),
+        _ => None,
+    }
+}
+
+fn unpeeled_u8_vec_alloc_crate_id(types: &TypeTable, ty: TypeId) -> Option<u64> {
+    let desc = types.get(ty)?;
+    if desc.js.transparent.is_some() {
+        return None;
+    }
+    let elem_ty = crate::analysis::heap::global_vec_elem_ty(types, ty)?;
+    let elem_desc = types.get(elem_ty)?;
+    if elem_desc.js.transparent.is_some()
+        || !matches!(
+            elem_desc.kind,
+            TypeKind::Integer {
+                signed: false,
+                width: mires_object::jir::types::IntWidth::W8,
+            }
+        )
+    {
+        return None;
+    }
+    match desc.kind {
+        TypeKind::Adt { def, .. } => Some(def.crate_id),
+        _ => None,
+    }
+}
+
+fn is_unpeeled_const_str_ref(types: &TypeTable, ty: TypeId) -> bool {
+    let Some(desc) = types.get(ty) else {
+        return false;
+    };
+    if desc.js.transparent.is_some() {
+        return false;
+    }
+    let TypeKind::Reference {
+        pointee,
+        mutable: false,
+    } = desc.kind
+    else {
+        return false;
+    };
+    types
+        .get(pointee)
+        .is_some_and(|p| p.js.transparent.is_none() && matches!(p.kind, TypeKind::Str))
+}
+
+fn is_unpeeled_const_u8_slice_ref(types: &TypeTable, ty: TypeId) -> bool {
+    let Some(desc) = types.get(ty) else {
+        return false;
+    };
+    if desc.js.transparent.is_some() {
+        return false;
+    }
+    let TypeKind::Reference {
+        pointee,
+        mutable: false,
+    } = desc.kind
+    else {
+        return false;
+    };
+    let Some(TypeKind::Slice(elem)) = types
+        .get(pointee)
+        .and_then(|p| p.js.transparent.is_none().then_some(&p.kind))
+    else {
+        return false;
+    };
+    types.get(*elem).is_some_and(|e| {
+        e.js.transparent.is_none()
+            && matches!(
+                e.kind,
+                TypeKind::Integer {
+                    signed: false,
+                    width: mires_object::jir::types::IntWidth::W8,
+                }
             )
-        })
     })
+}
+
+fn classify_str_join_slice_elem(types: &TypeTable, ty: TypeId) -> Option<StrJoinElemKind> {
+    let desc = types.get(ty)?;
+    if desc.js.transparent.is_some() {
+        return None;
+    }
+    let TypeKind::Reference {
+        pointee,
+        mutable: false,
+    } = desc.kind
+    else {
+        return None;
+    };
+    let Some(TypeKind::Slice(elem)) = types
+        .get(pointee)
+        .and_then(|p| p.js.transparent.is_none().then_some(&p.kind))
+    else {
+        return None;
+    };
+    if unpeeled_string_alloc_crate_id(types, *elem).is_some() {
+        Some(StrJoinElemKind::OwnedString)
+    } else if is_unpeeled_const_str_ref(types, *elem) {
+        Some(StrJoinElemKind::StrRef)
+    } else {
+        None
+    }
+}
+
+fn classify_str_join_parts(
+    name: &str,
+    callee_item: ItemId,
+    slice_ty: TypeId,
+    sep_ty: TypeId,
+    res_ty: TypeId,
+    types: &TypeTable,
+) -> Option<StrJoinKind> {
+    let elem = classify_str_join_slice_elem(types, slice_ty)?;
+    let stem = strip_mires_hash_suffix(name);
+    if stem == "alloc$str$join_generic_copy" {
+        let alloc_crate = unpeeled_u8_vec_alloc_crate_id(types, res_ty)?;
+        if callee_item.definition.crate_id != alloc_crate
+            || !is_unpeeled_const_u8_slice_ref(types, sep_ty)
+        {
+            return None;
+        }
+        return Some(StrJoinKind::JoinGenericCopyBytes { elem });
+    }
+    if stem == "alloc$slice$Join$join" || is_alloc_impl_join_stem(stem) {
+        let alloc_crate = unpeeled_string_alloc_crate_id(types, res_ty)?;
+        if callee_item.definition.crate_id != alloc_crate
+            || !is_unpeeled_const_str_ref(types, sep_ty)
+        {
+            return None;
+        }
+        return Some(StrJoinKind::SliceJoinStr { elem });
+    }
+    None
+}
+
+/// Classifies an authenticated stdlib `alloc::slice::Join::join` or
+/// `alloc::str::join_generic_copy` call on `&[String]` or `&[&str]`.
+///
+/// Fails closed unless the callee's `crate_id` matches the unforgeable `alloc` `crate_id` of the
+/// unpeeled `String`/`Vec<u8, Global>` return type and all argument/return types are unpeeled
+/// stdlib types (rejecting user transparent newtypes with custom `Borrow<str>`).
+pub(crate) fn classify_str_slice_join_call(
+    callee: &RCallee,
+    args: &[ValueId],
+    result: Option<ValueId>,
+    func: &Func,
+    interns: &Interns,
+) -> Option<StrJoinKind> {
+    let RCallee::Direct { item, link_name } = callee else {
+        return None;
+    };
+    let [slice_v, sep_v] = args else {
+        return None;
+    };
+    let res_v = result?;
+    let name = interns.str(*link_name)?;
+    classify_str_join_parts(
+        name,
+        *item,
+        func.values[*slice_v].ty,
+        func.values[*sep_v].ty,
+        func.values[res_v].ty,
+        &interns.types,
+    )
+}
+
+/// Collects `ItemId`s of authenticated `alloc::slice::Join::join` / `alloc::str::join_generic_copy`
+/// string-slice join items so `abi_flat` never rewrites their signatures away from the 2-arg form
+/// expected by `HostUtf16` call-site lowering.
+pub(crate) fn collect_str_join_abi_excluded_ids<'a>(
+    items: impl IntoIterator<Item = &'a LinkItem>,
+    out: &mut BTreeSet<ItemId>,
+) {
+    for item in items {
+        let Some(sig) = item.jir.fn_signature() else {
+            continue;
+        };
+        if sig.abi.spread.is_some() || sig.abi.caller_location || sig.arguments.len() != 2 {
+            continue;
+        }
+        let Some(interns) = item.jir.interns() else {
+            continue;
+        };
+        let Some(item_id) = item
+            .jir
+            .body()
+            .map(|b| b.item())
+            .or_else(|| item.jir.summary().and_then(|s| s.key.item))
+        else {
+            continue;
+        };
+        if classify_str_join_parts(
+            item.name.as_str(),
+            item_id,
+            sig.arguments[0],
+            sig.arguments[1],
+            sig.result,
+            &interns.types,
+        )
+        .is_some()
+        {
+            out.insert(item_id);
+        }
+    }
+}
+
+/// Finds all fused `NativeStrFromVec(alloc::str::join_generic_copy(slice, sep))` pairs in `func`,
+/// along with any single-use same-block `&str -> &[u8]` separator casts feeding them.
+pub(crate) fn find_fused_str_joins(func: &Func, interns: &Interns) -> FusedStrJoins {
+    let mut candidates: Vec<(
+        RBlockId,
+        usize,
+        bool,
+        ItemId,
+        ValueId,
+        StrJoinElemKind,
+        ValueId,
+    )> = Vec::new();
+    for (bi, block) in func.blocks.iter().enumerate() {
+        let bb = RBlockId::new(bi);
+        let plain_len = block.plain_ops.len();
+        for (oi, op) in block.all_ops().enumerate() {
+            if let OpKind::Call {
+                callee,
+                args,
+                track_caller,
+                ..
+            } = &op.kind
+            {
+                if track_caller.is_tracked() {
+                    continue;
+                }
+                let RCallee::Direct {
+                    item: join_item, ..
+                } = callee
+                else {
+                    continue;
+                };
+                if let Some(StrJoinKind::JoinGenericCopyBytes { elem }) =
+                    classify_str_slice_join_call(callee, args, op.result, func, interns)
+                {
+                    if let Some(res) = op.result {
+                        candidates.push((bb, oi, oi >= plain_len, *join_item, res, elem, args[1]));
+                    }
+                }
+            }
+        }
+    }
+    if candidates.is_empty() {
+        return FusedStrJoins::default();
+    }
+
+    let n_vals = func.values.len();
+    let mut def_loc: Vec<Option<(RBlockId, usize)>> = vec![None; n_vals];
+    let mut op_uses: Vec<Vec<(RBlockId, usize)>> = vec![Vec::new(); n_vals];
+    let mut term_uses: Vec<usize> = vec![0; n_vals];
+    let mut pred_counts: Vec<usize> = vec![0; func.blocks.len()];
+
+    for (bi, block) in func.blocks.iter().enumerate() {
+        let bb = RBlockId::new(bi);
+        for (oi, op) in block.all_ops().enumerate() {
+            if let Some(res) = op.result {
+                def_loc[res.0 as usize] = Some((bb, oi));
+            }
+            op.kind
+                .for_each_use(|v| op_uses[v.0 as usize].push((bb, oi)));
+        }
+        match &block.term {
+            RTerm::Return(Some(v)) | RTerm::Throw(Some(v)) => {
+                term_uses[v.0 as usize] += 1;
+            }
+            RTerm::Switch { scrut, .. } => {
+                term_uses[scrut.0 as usize] += 1;
+            }
+            _ => {}
+        }
+        block.term.for_each_target(|t| {
+            pred_counts[t.block.0 as usize] += 1;
+            for &arg in &t.args {
+                term_uses[arg.0 as usize] += 1;
+            }
+        });
+    }
+
+    let op_at = |bb: RBlockId, oi: usize| -> Option<&Op> {
+        let blk = &func.blocks[bb];
+        blk.all_ops().nth(oi)
+    };
+    let is_benign_between = |op: &Op| -> bool {
+        matches!(
+            &op.kind,
+            OpKind::Copy(_)
+                | OpKind::Move(_)
+                | OpKind::Const(_)
+                | OpKind::Cast {
+                    kind: CastKind::Subtype,
+                    ..
+                }
+                | OpKind::Drop {
+                    glue: DropGlue::None,
+                    ..
+                }
+        )
+    };
+    let single_real_consumer = |v: ValueId| -> Option<(RBlockId, usize)> {
+        if term_uses[v.0 as usize] != 0 {
+            return None;
+        }
+        let mut found = None;
+        for &(ubb, uoi) in &op_uses[v.0 as usize] {
+            let op = op_at(ubb, uoi)?;
+            if matches!(
+                op.kind,
+                OpKind::Drop {
+                    glue: DropGlue::None,
+                    ..
+                }
+            ) {
+                continue;
+            }
+            if found.is_some() {
+                return None;
+            }
+            found = Some((ubb, uoi));
+        }
+        found
+    };
+
+    let types = &interns.types;
+    let mut fused = FusedStrJoins::default();
+
+    for (join_bb, join_oi, is_invoke, join_item, join_res, elem, sep_arg) in candidates {
+        let normal_sole_succ = if is_invoke {
+            match &func.blocks[join_bb].term {
+                RTerm::Invoke { normal, .. }
+                    if normal.args.is_empty()
+                        && normal.block != join_bb
+                        && pred_counts[normal.block.0 as usize] == 1 =>
+                {
+                    Some(normal.block)
+                }
+                _ => None,
+            }
+        } else {
+            None
+        };
+
+        let mut cur_val = join_res;
+        let mut cur_bb = join_bb;
+        let mut cur_oi = join_oi;
+        let mut matched_from_vec: Option<ValueId> = None;
+
+        for _ in 0..8 {
+            let Some((ubb, uoi)) = single_real_consumer(cur_val) else {
+                break;
+            };
+            let order_ok = if ubb == cur_bb {
+                uoi > cur_oi
+                    && (cur_oi + 1..uoi).all(|k| op_at(cur_bb, k).is_some_and(is_benign_between))
+            } else if cur_bb == join_bb && normal_sole_succ == Some(ubb) {
+                (0..uoi).all(|k| op_at(ubb, k).is_some_and(is_benign_between))
+            } else {
+                false
+            };
+            if !order_ok {
+                break;
+            }
+            let Some(uop) = op_at(ubb, uoi) else {
+                break;
+            };
+            match &uop.kind {
+                OpKind::Move(src)
+                | OpKind::Cast {
+                    kind: CastKind::Subtype,
+                    v: src,
+                    ..
+                } if *src == cur_val => {
+                    let Some(next_res) = uop.result else {
+                        break;
+                    };
+                    cur_val = next_res;
+                    cur_bb = ubb;
+                    cur_oi = uoi;
+                }
+                OpKind::Call {
+                    args,
+                    track_caller,
+                    semantic: CallSemantic::Standard(StandardOperation::NativeStrFromVec),
+                    ..
+                } if !track_caller.is_tracked() && args.as_slice() == [cur_val] => {
+                    if let Some(res) = uop.result {
+                        if unpeeled_string_alloc_crate_id(types, func.values[res].ty).is_some() {
+                            matched_from_vec = Some(res);
+                        }
+                    }
+                    break;
+                }
+                _ => break,
+            }
+        }
+
+        let Some(from_vec_res) = matched_from_vec else {
+            continue;
+        };
+
+        // Optionally match a single-use same-block `&str -> &[u8]` cast feeding `sep_arg`.
+        let mut sep_str_opt: Option<ValueId> = None;
+        let mut sep_cast_opt: Option<ValueId> = None;
+        let mut walk_v = sep_arg;
+        let mut consumer_oi = join_oi;
+        for _ in 0..8 {
+            let Some((dbb, doi)) = def_loc[walk_v.0 as usize] else {
+                break;
+            };
+            if dbb != join_bb || doi >= consumer_oi {
+                break;
+            }
+            if single_real_consumer(walk_v) != Some((join_bb, consumer_oi)) {
+                break;
+            }
+            if !(doi + 1..consumer_oi).all(|k| op_at(join_bb, k).is_some_and(is_benign_between)) {
+                break;
+            }
+            let Some(dop) = op_at(join_bb, doi) else {
+                break;
+            };
+            match &dop.kind {
+                OpKind::Copy(src)
+                | OpKind::Move(src)
+                | OpKind::Cast {
+                    kind: CastKind::Subtype,
+                    v: src,
+                    ..
+                } => {
+                    walk_v = *src;
+                    consumer_oi = doi;
+                }
+                OpKind::Cast {
+                    kind: CastKind::Transmute | CastKind::PtrToPtr,
+                    v: src_str,
+                    from,
+                    to,
+                } if is_unpeeled_const_str_ref(types, *from)
+                    && is_unpeeled_const_u8_slice_ref(types, *to) =>
+                {
+                    sep_str_opt = Some(*src_str);
+                    sep_cast_opt = Some(walk_v);
+                    break;
+                }
+                _ => break,
+            }
+        }
+
+        if let Some(cast_v) = sep_cast_opt {
+            fused.elided_sep_casts.insert(cast_v, join_item);
+        }
+        fused.join_calls.insert(join_res, (elem, sep_str_opt));
+        fused.from_vec_calls.insert(from_vec_res, join_item);
+    }
+
+    fused
+}
+
+/// Collects `Chars` aggregate `ValueId`s whose sole real use is feeding a matched fresh
+/// `EncodeUtf16` `OpKind::Aggregate` in `func`.
+fn collect_matched_encode_utf16_chars(func: &Func, interns: &Interns) -> BTreeSet<ValueId> {
+    let mut matched = BTreeSet::new();
+    let types = &interns.types;
+    let mut use_counts = vec![0usize; func.values.len()];
+    for block in &func.blocks {
+        for op in block.all_ops() {
+            if matches!(
+                op.kind,
+                OpKind::Drop {
+                    glue: DropGlue::None,
+                    ..
+                }
+            ) {
+                continue;
+            }
+            op.kind.for_each_use(|v| use_counts[v.0 as usize] += 1);
+        }
+        match &block.term {
+            RTerm::Return(Some(v)) | RTerm::Throw(Some(v)) => use_counts[v.0 as usize] += 1,
+            RTerm::Switch { scrut, .. } => use_counts[scrut.0 as usize] += 1,
+            _ => {}
+        }
+        block.term.for_each_target(|t| {
+            for &arg in &t.args {
+                use_counts[arg.0 as usize] += 1;
+            }
+        });
+    }
+    for block in &func.blocks {
+        for op in block.all_ops() {
+            let OpKind::Aggregate {
+                ty,
+                variant,
+                fields,
+                ..
+            } = &op.kind
+            else {
+                continue;
+            };
+            if crate::analysis::utf16_str::match_func_str_encode_utf16_aggregate(
+                func, interns, *ty, *variant, fields,
+            )
+            .is_none()
+            {
+                continue;
+            }
+            // Walk the `chars` field back through single-use Copy/Move/Subtype chains.
+            let Some(TypeKind::Adt {
+                kind: AdtKind::Struct { fields: fdefs, .. },
+                ..
+            }) = types.get(types.peeled(*ty)).map(|d| &d.kind)
+            else {
+                continue;
+            };
+            let Some(chars_idx) = fdefs
+                .iter()
+                .position(|f| value::key_name(interns, f.key).as_deref() == Some("chars"))
+            else {
+                continue;
+            };
+            let Some(&mut_cur) = fields.get(chars_idx) else {
+                continue;
+            };
+            let mut cur = mut_cur;
+            for _ in 0..8 {
+                if use_counts[cur.0 as usize] != 1 {
+                    break;
+                }
+                let def = func
+                    .blocks
+                    .iter()
+                    .flat_map(|b| b.all_ops())
+                    .find(|o| o.result == Some(cur));
+                let Some(def) = def else {
+                    break;
+                };
+                match &def.kind {
+                    OpKind::Copy(src)
+                    | OpKind::Move(src)
+                    | OpKind::Cast {
+                        kind: CastKind::Subtype,
+                        v: src,
+                        ..
+                    } => cur = *src,
+                    OpKind::Aggregate { ty: cty, .. } if is_str_chars_ty(types, interns, *cty) => {
+                        matched.insert(cur);
+                        break;
+                    }
+                    _ => break,
+                }
+            }
+        }
+    }
+    matched
 }
 
 /// Whether `ty` is `core::str::iter::EncodeUtf16<'_>` (or a reference/pointer to it).
@@ -1774,23 +2388,53 @@ pub(crate) fn func_locally_requires_bytes(func: &Func, interns: &Interns) -> boo
             .iter()
             .any(|&t| is_str_chars_ty(types, interns, t))
         || (ty_contains_encode_utf16(types, interns, func.sig.result)
-            && !encode_utf16_sig_ty_is_abi_safe(types, interns, func.sig.result, false))
+            && !encode_utf16_sig_ty_is_abi_safe(types, interns, func.sig.result, true))
         || func.sig.arguments.iter().any(|&t| {
             ty_contains_encode_utf16(types, interns, t)
-                && !encode_utf16_sig_ty_is_abi_safe(types, interns, t, false)
+                && !encode_utf16_sig_ty_is_abi_safe(types, interns, t, true)
         })
     {
         return true;
     }
+    let fused_str_joins = find_fused_str_joins(func, interns);
+    let matched_encode_chars = collect_matched_encode_utf16_chars(func, interns);
     for block in &func.blocks {
         for op in block.all_ops() {
             match &op.kind {
                 OpKind::Cast { kind, from, to, .. } => {
+                    if op
+                        .result
+                        .is_some_and(|r| fused_str_joins.elided_sep_casts.contains_key(&r))
+                    {
+                        continue;
+                    }
                     if cast_requires_bytes(types, *kind, *from, *to)
                         || (!matches!(kind, CastKind::Subtype)
                             && (ty_contains_encode_utf16(types, interns, *from)
                                 || ty_contains_encode_utf16(types, interns, *to)))
                     {
+                        return true;
+                    }
+                }
+                OpKind::Aggregate {
+                    ty,
+                    variant,
+                    fields,
+                    ..
+                } => {
+                    if is_encode_utf16_ty(types, interns, *ty) {
+                        if crate::analysis::utf16_str::match_func_str_encode_utf16_aggregate(
+                            func, interns, *ty, *variant, fields,
+                        )
+                        .is_none()
+                        {
+                            return true;
+                        }
+                    } else if is_str_chars_ty(types, interns, *ty) {
+                        if !op.result.is_some_and(|r| matched_encode_chars.contains(&r)) {
+                            return true;
+                        }
+                    } else if is_owned_string(types, *ty) {
                         return true;
                     }
                 }
@@ -1862,6 +2506,12 @@ pub(crate) fn func_locally_requires_bytes(func: &Func, interns: &Interns) -> boo
                     semantic: CallSemantic::Standard(std_op),
                     ..
                 } if std_op_requires_bytes(*std_op, args, op.result, func, types) => {
+                    if op
+                        .result
+                        .is_some_and(|r| fused_str_joins.from_vec_calls.contains_key(&r))
+                    {
+                        continue;
+                    }
                     return true;
                 }
                 _ => {}
@@ -1958,6 +2608,8 @@ struct FuncScanCx<'a> {
     drop_glue: &'a DropGlueIndex,
     native_vec_enabled: bool,
     encode_utf16_opaque: bool,
+    fused_str_joins: FusedStrJoins,
+    matched_encode_chars: BTreeSet<ValueId>,
 }
 
 impl FuncScanCx<'_> {
@@ -2135,6 +2787,25 @@ impl FuncScanCx<'_> {
                     scan.requires_bytes = true;
                     return;
                 };
+                if op.result.is_some_and(|r| {
+                    self.fused_str_joins.from_vec_calls.contains_key(&r)
+                        || self.fused_str_joins.join_calls.contains_key(&r)
+                }) {
+                    scan.has_host_win = true;
+                    scan.str_presence.mark_real();
+                    return;
+                }
+                if !matches!(
+                    &op.kind,
+                    OpKind::Call { track_caller, .. } if track_caller.is_tracked()
+                ) && matches!(
+                    classify_str_slice_join_call(callee, args, op.result, self.func, self.interns),
+                    Some(StrJoinKind::SliceJoinStr { .. })
+                ) {
+                    scan.has_host_win = true;
+                    scan.str_presence.mark_real();
+                    return;
+                }
                 if let CallSemantic::Standard(std_op) = semantic {
                     if std_op_requires_bytes(*std_op, args, op.result, self.func, self.types) {
                         scan.requires_bytes = true;
@@ -2444,7 +3115,46 @@ impl FuncScanCx<'_> {
             }
             OpKind::Cast {
                 kind, v, from, to, ..
-            } => self.scan_cast_op(*kind, *v, *from, *to, scan),
+            } => {
+                if !op
+                    .result
+                    .is_some_and(|r| self.fused_str_joins.elided_sep_casts.contains_key(&r))
+                {
+                    self.scan_cast_op(*kind, *v, *from, *to, scan);
+                }
+            }
+            OpKind::Aggregate {
+                ty,
+                variant,
+                fields,
+                ..
+            } => {
+                if is_encode_utf16_ty(self.types, self.interns, *ty) {
+                    if crate::analysis::utf16_str::match_func_str_encode_utf16_aggregate(
+                        self.func,
+                        self.interns,
+                        *ty,
+                        *variant,
+                        fields,
+                    )
+                    .is_some()
+                    {
+                        scan.has_host_win = true;
+                        scan.str_presence.mark_real();
+                    } else {
+                        scan.requires_bytes = true;
+                    }
+                } else if is_str_chars_ty(self.types, self.interns, *ty) {
+                    if !op
+                        .result
+                        .is_some_and(|r| self.matched_encode_chars.contains(&r))
+                    {
+                        scan.requires_bytes = true;
+                    }
+                } else if is_owned_string(self.types, *ty) {
+                    scan.requires_bytes = true;
+                }
+            }
             OpKind::Field { base, .. } | OpKind::SetField { base, .. } => {
                 if self.is_bytes_only_aggregate(self.func.values[*base].ty) {
                     scan.requires_bytes = true;
@@ -2713,6 +3423,8 @@ fn scan_func(item: &LinkItem, func: &Func, env: &ScanEnv<'_>) -> FuncScan {
     let div_blocks = diverging_blocks(func);
     let (in_loop, unconditional_in_loop, unconditional_return) =
         loop_block_hotness(func, types, &div_blocks);
+    let fused_str_joins = find_fused_str_joins(func, interns);
+    let matched_encode_chars = collect_matched_encode_utf16_chars(func, interns);
     let cx = FuncScanCx {
         func,
         interns,
@@ -2723,6 +3435,8 @@ fn scan_func(item: &LinkItem, func: &Func, env: &ScanEnv<'_>) -> FuncScan {
         drop_glue,
         native_vec_enabled,
         encode_utf16_opaque,
+        fused_str_joins,
+        matched_encode_chars,
     };
 
     for (b_idx, block) in func.blocks.iter().enumerate() {
@@ -3649,7 +4363,10 @@ pub(crate) fn compute_host_str_region<F: Borrow<Func>>(
         item_index,
         drop_glue,
         native_vec_enabled,
-        encode_utf16_opaque: repr_bodies_has_utf16_str_stubs(repr_bodies),
+        // `monolithic.rs` and `thin_lto/stage2/abi.rs` keep `EncodeUtf16` in `abi_opaque_types`
+        // whenever `native_string_enabled && !fat_str`, even when whole-program `Utf16StrPlan`
+        // declines.
+        encode_utf16_opaque: true,
     };
 
     let mut scans: BTreeMap<JsName, FuncScan> = BTreeMap::new();
@@ -7047,6 +7764,482 @@ mod tests {
                 || matches!(&region, HostStrRegion::Partitioned(a)
                     if a.host_items.contains(&n_root) && a.host_items.contains(&n_map)),
             "by-value Map<EncodeUtf16> with patched 3-field Chars + reborrow must stay HostUtf16, got {region:?}"
+        );
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "tests Join::join, fused NativeStrFromVec(join_generic_copy) + sep cast, and fail-closed spoofed/transparent/unfused negatives"
+    )]
+    fn str_slice_join_and_fused_join_generic_copy_stay_host_utf16_and_fail_closed() {
+        use mires_jir_ssa::repr::BlockTarget;
+        use mires_object::jir::types::{
+            FieldDescriptor, FieldKey, HeapAllocator, IntWidth, JsFacts, JsShape, LayoutFacts,
+            NominalAbi, PinnedBoundary, PointerForm, StructCandidate, StructMeta, TransparentField,
+            TypeDescriptor,
+        };
+
+        let mut interns = Interns::new();
+        let alloc_crate = 8888u64;
+        let user_crate = 9999u64;
+        let sym_string = interns.intern_str("String");
+        let sym_vec = interns.intern_str("Vec");
+        let sym_wrap = interns.intern_str("BadNewtype");
+        let sym_inner = interns.intern_str("_0");
+        let sym_join = interns.intern_str("alloc$str$impl_7_join$h0123456789abcdef");
+        let sym_jgc = interns.intern_str("alloc$str$join_generic_copy$h9dae5ad3a620cc0b");
+        let sym_from_vec = interns.intern_str("alloc$string$mires_str_from_vec");
+
+        let mk_td = |id: TypeId, kind: TypeKind, is_indirect: bool| TypeDescriptor {
+            id,
+            name: None,
+            kind,
+            layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
+            js: JsFacts {
+                is_indirect,
+                ..JsFacts::plain(id)
+            },
+        };
+
+        let t_u8 = TypeId(10);
+        let t_str = TypeId(11);
+        let t_ref_str = TypeId(12);
+        let t_slice_u8 = TypeId(13);
+        let t_ref_u8_slice = TypeId(14);
+        let t_string = TypeId(15);
+        let t_vec_u8 = TypeId(16);
+        let t_slice_string = TypeId(17);
+        let t_ref_slice_string = TypeId(18);
+        let t_slice_rstr = TypeId(19);
+        let t_ref_slice_rstr = TypeId(20);
+        let t_bad_wrap = TypeId(21);
+        let t_slice_bad = TypeId(22);
+        let t_ref_slice_bad = TypeId(23);
+
+        interns.intern_type(mk_td(
+            t_u8,
+            TypeKind::Integer {
+                signed: false,
+                width: IntWidth::W8,
+            },
+            false,
+        ));
+        let mut d_str = mk_td(t_str, TypeKind::Str, true);
+        d_str.layout = LayoutFacts::unsized_layout(0, std::num::NonZeroU64::new(1).unwrap());
+        interns.intern_type(d_str);
+        let mut d_rstr = mk_td(
+            t_ref_str,
+            TypeKind::Reference {
+                pointee: t_str,
+                mutable: false,
+            },
+            false,
+        );
+        d_rstr.js.shape = JsShape::Pointer(PointerForm::Str);
+        interns.intern_type(d_rstr);
+        let mut d_su8 = mk_td(t_slice_u8, TypeKind::Slice(t_u8), true);
+        d_su8.layout = LayoutFacts::unsized_layout(0, std::num::NonZeroU64::new(1).unwrap());
+        interns.intern_type(d_su8);
+        let mut d_rsu8 = mk_td(
+            t_ref_u8_slice,
+            TypeKind::Reference {
+                pointee: t_slice_u8,
+                mutable: false,
+            },
+            false,
+        );
+        d_rsu8.js.shape = JsShape::Pointer(PointerForm::FatSlice);
+        interns.intern_type(d_rsu8);
+        interns.intern_type(mk_td(
+            t_string,
+            TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: alloc_crate,
+                    local_hash: 1,
+                },
+                args: Vec::new(),
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: sym_string,
+                    fields: IndexVec::new(),
+                    meta: StructMeta {
+                        candidate: StructCandidate::String,
+                        ..StructMeta::default()
+                    },
+                },
+            },
+            true,
+        ));
+        interns.intern_type(mk_td(
+            t_vec_u8,
+            TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: alloc_crate,
+                    local_hash: 2,
+                },
+                args: vec![t_u8],
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: sym_vec,
+                    fields: IndexVec::new(),
+                    meta: StructMeta {
+                        candidate: StructCandidate::Vec(HeapAllocator::Global),
+                        ..StructMeta::default()
+                    },
+                },
+            },
+            true,
+        ));
+        let mut d_ss = mk_td(t_slice_string, TypeKind::Slice(t_string), true);
+        d_ss.layout = LayoutFacts::unsized_layout(0, std::num::NonZeroU64::new(4).unwrap());
+        interns.intern_type(d_ss);
+        let mut d_rss = mk_td(
+            t_ref_slice_string,
+            TypeKind::Reference {
+                pointee: t_slice_string,
+                mutable: false,
+            },
+            false,
+        );
+        d_rss.js.shape = JsShape::Pointer(PointerForm::FatSlice);
+        interns.intern_type(d_rss);
+        let mut d_sr = mk_td(t_slice_rstr, TypeKind::Slice(t_ref_str), true);
+        d_sr.layout = LayoutFacts::unsized_layout(0, std::num::NonZeroU64::new(4).unwrap());
+        interns.intern_type(d_sr);
+        let mut d_rsr = mk_td(
+            t_ref_slice_rstr,
+            TypeKind::Reference {
+                pointee: t_slice_rstr,
+                mutable: false,
+            },
+            false,
+        );
+        d_rsr.js.shape = JsShape::Pointer(PointerForm::FatSlice);
+        interns.intern_type(d_rsr);
+
+        // User transparent newtype `#[repr(transparent)] struct BadNewtype(String)`.
+        let mut d_bad = mk_td(
+            t_bad_wrap,
+            TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: user_crate,
+                    local_hash: 9,
+                },
+                args: Vec::new(),
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: sym_wrap,
+                    fields: IndexVec::from(vec![FieldDescriptor {
+                        key: FieldKey::Name(sym_inner),
+                        ty: t_string,
+                        offset: 0,
+                    }]),
+                    meta: StructMeta::default(),
+                },
+            },
+            true,
+        );
+        d_bad.js.transparent = Some(TransparentField {
+            field: mires_object::jir::types::FieldIdx(0),
+            ty: t_string,
+        });
+        d_bad.js.peeled = t_string;
+        interns.intern_type(d_bad);
+        let mut d_sb = mk_td(t_slice_bad, TypeKind::Slice(t_bad_wrap), true);
+        d_sb.layout = LayoutFacts::unsized_layout(0, std::num::NonZeroU64::new(4).unwrap());
+        interns.intern_type(d_sb);
+        let mut d_rsb = mk_td(
+            t_ref_slice_bad,
+            TypeKind::Reference {
+                pointee: t_slice_bad,
+                mutable: false,
+            },
+            false,
+        );
+        d_rsb.js.shape = JsShape::Pointer(PointerForm::FatSlice);
+        interns.intern_type(d_rsb);
+
+        let alloc_callee = |local_hash: u64, link_name| RCallee::Direct {
+            item: ItemId {
+                definition: DefinitionId {
+                    crate_id: alloc_crate,
+                    local_hash,
+                },
+                instantiation: 0,
+            },
+            link_name,
+        };
+        let spoof_callee = |local_hash: u64, link_name| RCallee::Direct {
+            item: ItemId {
+                definition: DefinitionId {
+                    crate_id: user_crate,
+                    local_hash,
+                },
+                instantiation: 0,
+            },
+            link_name,
+        };
+
+        // 1. Positive: Fused `NativeStrFromVec(Invoke(join_generic_copy(&[String], sep as &[u8])))`.
+        let sig_fused = Signature {
+            arguments: vec![t_ref_slice_string, t_ref_str],
+            result: t_string,
+            abi: AbiSignature::default(),
+        };
+        let f_fused = {
+            let mut b = FuncBuilder::new(
+                ItemId {
+                    definition: DefinitionId {
+                        crate_id: user_crate,
+                        local_hash: 1,
+                    },
+                    instantiation: 0,
+                },
+                sig_fused.clone(),
+            );
+            let p_sl = b.param(t_ref_slice_string, OriginId(0));
+            let p_sep = b.param(t_ref_str, OriginId(0));
+            let bb_norm = b.block();
+            let bb_unw = b.block();
+            let sep_bytes = b.op(
+                FuncBuilder::ENTRY,
+                OpKind::Cast {
+                    kind: CastKind::Transmute,
+                    v: p_sep,
+                    from: t_ref_str,
+                    to: t_ref_u8_slice,
+                },
+                t_ref_u8_slice,
+                OriginId(0),
+            );
+            let vec_res = b.invoke_op(
+                FuncBuilder::ENTRY,
+                mires_jir_ssa::repr::CallLikeThrowingOpKind::Call {
+                    callee: alloc_callee(10, sym_jgc),
+                    args: vec![p_sl, sep_bytes],
+                    semantic: CallSemantic::Ordinary,
+                    track_caller: CallerLocation::None,
+                },
+                t_vec_u8,
+                OriginId(0),
+                BlockTarget::bare(bb_norm),
+                BlockTarget::bare(bb_unw),
+            );
+            let str_res = b.op(
+                bb_norm,
+                OpKind::Call {
+                    callee: alloc_callee(11, sym_from_vec),
+                    args: vec![vec_res],
+                    semantic: CallSemantic::Standard(StandardOperation::NativeStrFromVec),
+                    track_caller: CallerLocation::None,
+                },
+                t_string,
+                OriginId(0),
+            );
+            b.terminate(bb_norm, RTerm::Return(Some(str_res)));
+            b.terminate(bb_unw, RTerm::Throw(None));
+            b.finish()
+        };
+        assert!(
+            !func_locally_requires_bytes(&f_fused, &interns),
+            "fused Invoke(join_generic_copy) + sep cast + NativeStrFromVec must stay HostUtf16"
+        );
+        let fused = find_fused_str_joins(&f_fused, &interns);
+        assert_eq!(fused.join_calls.len(), 1);
+        assert_eq!(fused.from_vec_calls.len(), 1);
+        assert_eq!(fused.elided_sep_casts.len(), 1);
+
+        // 2. Positive: Direct `<[&str] as Join<&str>>::join` stays HostUtf16.
+        let sig_direct = Signature {
+            arguments: vec![t_ref_slice_rstr, t_ref_str],
+            result: t_string,
+            abi: AbiSignature::default(),
+        };
+        let f_direct = {
+            let mut b = FuncBuilder::new(
+                ItemId {
+                    definition: DefinitionId {
+                        crate_id: user_crate,
+                        local_hash: 2,
+                    },
+                    instantiation: 0,
+                },
+                sig_direct.clone(),
+            );
+            let p_sl = b.param(t_ref_slice_rstr, OriginId(0));
+            let p_sep = b.param(t_ref_str, OriginId(0));
+            let res = b.op(
+                FuncBuilder::ENTRY,
+                OpKind::Call {
+                    callee: alloc_callee(12, sym_join),
+                    args: vec![p_sl, p_sep],
+                    semantic: CallSemantic::Ordinary,
+                    track_caller: CallerLocation::None,
+                },
+                t_string,
+                OriginId(0),
+            );
+            b.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(res)));
+            b.finish()
+        };
+        assert!(!func_locally_requires_bytes(&f_direct, &interns));
+        let OpKind::Call { callee, args, .. } =
+            &f_direct.blocks[FuncBuilder::ENTRY].plain_ops[0].kind
+        else {
+            unreachable!()
+        };
+        assert_eq!(
+            classify_str_slice_join_call(
+                callee,
+                args,
+                f_direct.blocks[FuncBuilder::ENTRY].plain_ops[0].result,
+                &f_direct,
+                &interns,
+            ),
+            Some(StrJoinKind::SliceJoinStr {
+                elem: StrJoinElemKind::StrRef
+            })
+        );
+
+        // 3. Negative: Spoofed user crate_id with stdlib link_name MUST fail closed.
+        assert_eq!(
+            classify_str_slice_join_call(
+                &spoof_callee(12, sym_join),
+                args,
+                f_direct.blocks[FuncBuilder::ENTRY].plain_ops[0].result,
+                &f_direct,
+                &interns,
+            ),
+            None,
+            "spoofed non-alloc crate_id must be rejected"
+        );
+
+        // 4. Negative: Transparent user newtype slice `&[BadNewtype]` MUST fail closed.
+        let f_bad_elem = {
+            let mut b = FuncBuilder::new(
+                ItemId {
+                    definition: DefinitionId {
+                        crate_id: user_crate,
+                        local_hash: 3,
+                    },
+                    instantiation: 0,
+                },
+                Signature {
+                    arguments: vec![t_ref_slice_bad, t_ref_str],
+                    result: t_string,
+                    abi: AbiSignature::default(),
+                },
+            );
+            let p_sl = b.param(t_ref_slice_bad, OriginId(0));
+            let p_sep = b.param(t_ref_str, OriginId(0));
+            let res = b.op(
+                FuncBuilder::ENTRY,
+                OpKind::Call {
+                    callee: alloc_callee(13, sym_join),
+                    args: vec![p_sl, p_sep],
+                    semantic: CallSemantic::Ordinary,
+                    track_caller: CallerLocation::None,
+                },
+                t_string,
+                OriginId(0),
+            );
+            b.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(res)));
+            b.finish()
+        };
+        let OpKind::Call { callee, args, .. } =
+            &f_bad_elem.blocks[FuncBuilder::ENTRY].plain_ops[0].kind
+        else {
+            unreachable!()
+        };
+        assert_eq!(
+            classify_str_slice_join_call(
+                callee,
+                args,
+                f_bad_elem.blocks[FuncBuilder::ENTRY].plain_ops[0].result,
+                &f_bad_elem,
+                &interns,
+            ),
+            None,
+            "transparent user newtype over String must be rejected"
+        );
+
+        // 5. Negative: Unfused `join_generic_copy` (returns `Vec<u8>` directly) MUST NOT fuse.
+        let f_unfused = {
+            let mut b = FuncBuilder::new(
+                ItemId {
+                    definition: DefinitionId {
+                        crate_id: user_crate,
+                        local_hash: 4,
+                    },
+                    instantiation: 0,
+                },
+                Signature {
+                    arguments: vec![t_ref_slice_string, t_ref_u8_slice],
+                    result: t_vec_u8,
+                    abi: AbiSignature::default(),
+                },
+            );
+            let p_sl = b.param(t_ref_slice_string, OriginId(0));
+            let p_sep = b.param(t_ref_u8_slice, OriginId(0));
+            let vec_res = b.op(
+                FuncBuilder::ENTRY,
+                OpKind::Call {
+                    callee: alloc_callee(10, sym_jgc),
+                    args: vec![p_sl, p_sep],
+                    semantic: CallSemantic::Ordinary,
+                    track_caller: CallerLocation::None,
+                },
+                t_vec_u8,
+                OriginId(0),
+            );
+            b.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(vec_res)));
+            b.finish()
+        };
+        assert!(
+            find_fused_str_joins(&f_unfused, &interns)
+                .join_calls
+                .is_empty(),
+            "unfused join_generic_copy must not be fused"
+        );
+
+        // 6. Region check: `f_fused` and `f_direct` stay HostUtf16 even when `join_generic_copy`'s
+        //    own body is in `bytes_items`!
+        let shared = std::sync::Arc::new(interns);
+        let n_fused = JsName::new("exp_fused".to_owned());
+        let n_direct = JsName::new("exp_direct".to_owned());
+        let table = BTreeMap::from([
+            (
+                n_fused.clone(),
+                mk_test_str_link_item("exp_fused", f_fused.item, sig_fused, &shared, true),
+            ),
+            (
+                n_direct.clone(),
+                mk_test_str_link_item("exp_direct", f_direct.item, sig_direct, &shared, true),
+            ),
+        ]);
+        let funcs = BTreeMap::from([
+            (n_fused.clone(), Ok(&f_fused)),
+            (n_direct.clone(), Ok(&f_direct)),
+        ]);
+        let region = compute_host_str_region(HostStrRegionInput {
+            table: &table,
+            funcs: &funcs,
+            repr_bodies: &BTreeMap::new(),
+            item_index: &ItemIndex::new(),
+            drop_glue: &DropGlueIndex::new(),
+            native_string_enabled: true,
+            native_vec_enabled: true,
+            string_capacity_observed: false,
+        });
+        assert!(
+            matches!(region, HostStrRegion::WholeProgram)
+                || matches!(&region, HostStrRegion::Partitioned(a)
+                    if a.host_items.contains(&n_fused) && a.host_items.contains(&n_direct)),
+            "StrJoin callers must stay in HostUtf16 region, got {region:?}"
         );
     }
 }

@@ -457,9 +457,25 @@ fn scan_range_candidates(func: &Func, table: &TypeTable) -> RangeCandidates {
                     ty,
                     ..
                 } if !c.has(RangeCandidates::OVERFLOW_FLAG)
-                    && matches!(table.int_info(*ty), Some((false, _))) =>
+                    || !c.has(RangeCandidates::SIGNED_CMP_OR_SWITCH) =>
                 {
-                    c.set(RangeCandidates::OVERFLOW_FLAG);
+                    if let Some((signed, _)) = table.int_info(*ty) {
+                        c.set(RangeCandidates::OVERFLOW_FLAG);
+                        if signed {
+                            c.set(RangeCandidates::SIGNED_CMP_OR_SWITCH);
+                        }
+                    }
+                }
+                OpKind::Cast {
+                    kind: CastKind::IntToInt,
+                    from,
+                    to,
+                    ..
+                } if !c.has(RangeCandidates::SIGNED_CMP_OR_SWITCH)
+                    && matches!(table.int_info(*from), Some((true, _)))
+                    && matches!(table.int_info(*to), Some((false, _))) =>
+                {
+                    c.set(RangeCandidates::SIGNED_CMP_OR_SWITCH);
                 }
                 _ => {}
             }
@@ -687,6 +703,7 @@ fn plan_phase2_rewrites(
 
 fn apply_phase2_rewrites(
     func: &mut FuncMut<'_>,
+    table: &TypeTable,
     plan: Phase2Plan,
     has_bounds_witnesses: bool,
     protected: &ProtectedBoundsInfo,
@@ -740,8 +757,17 @@ fn apply_phase2_rewrites(
             OpKind::NativeMap(_)
         ) {
             if let OpKind::NativeMap(m) = &mut func.plain_ops_mut(block)[index].kind {
+                let preserve_adaptive_cap = cap_hi >= 64
+                    && matches!(
+                        crate::lower::semantic_ops::map::collection_kind_of(table, m.meta.map_ty),
+                        Some((
+                            crate::lower::semantic_ops::map::NativeCollectionKind::StdHashMap
+                                | crate::lower::semantic_ops::map::NativeCollectionKind::StdHashSet,
+                            _
+                        ))
+                    );
                 m.meta.checks_hash_capacity = false;
-                if !m.meta.kind().is_tier1() {
+                if !m.meta.kind().is_tier1() && !preserve_adaptive_cap {
                     m.action = NativeMapAction::New;
                 }
                 witnesses.record_anchored(AnchoredWitness::HashCapacityCheckElided {
@@ -833,6 +859,7 @@ fn run_impl(
     );
     apply_phase2_rewrites(
         func,
+        table,
         plan,
         !verified_witnesses.is_empty(),
         &protected,

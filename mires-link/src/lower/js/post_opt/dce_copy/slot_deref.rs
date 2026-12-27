@@ -497,6 +497,90 @@ fn expr_has_heap_write_or_call(expr: &Expr) -> bool {
     MutFinder.visit_expr(expr).is_break()
 }
 
+/// True iff `expr` is a pure 1-argument `recv.has(key)` native `Map`/`Set` probe whose receiver
+/// and argument have no heap writes or non-probe calls.
+fn is_pure_probe_call(expr: &Expr) -> bool {
+    let Expr::Call(callee, args) = expr else {
+        return false;
+    };
+    if args.len() != 1 {
+        return false;
+    }
+    let ArgOrElem::Value(arg) = &args[0] else {
+        return false;
+    };
+    let Expr::Member(recv, prop) = callee.as_ref() else {
+        return false;
+    };
+    prop == "has"
+        && !expr_has_heap_write_or_mutating_call(recv)
+        && !expr_has_heap_write_or_mutating_call(arg)
+}
+
+/// True iff `stmts` (outside nested functions) may write heap properties/elements or invoke any
+/// call other than a pure 1-argument `.has(key)` probe.
+fn stmts_have_heap_write_or_mutating_call(stmts: &[Stmt]) -> bool {
+    struct MutFinder;
+    impl TryVisit for MutFinder {
+        type Break = ();
+        fn visit_stmt(&mut self, stmt: &Stmt) -> std::ops::ControlFlow<()> {
+            if matches!(stmt, Stmt::FunctionDecl { .. }) {
+                return std::ops::ControlFlow::Continue(());
+            }
+            jsast::try_walk_stmt(self, stmt)
+        }
+        fn visit_expr(&mut self, expr: &Expr) -> std::ops::ControlFlow<()> {
+            match expr {
+                Expr::Arrow(..) => std::ops::ControlFlow::Continue(()),
+                Expr::Call(..) if is_pure_probe_call(expr) => std::ops::ControlFlow::Continue(()),
+                Expr::Call(..)
+                | Expr::New(..)
+                | Expr::Raw(..)
+                | Expr::Assign(AssignTarget::Member { .. } | AssignTarget::Index(..), _)
+                | Expr::CompoundAssign(
+                    _,
+                    AssignTarget::Member { .. } | AssignTarget::Index(..),
+                    _,
+                ) => std::ops::ControlFlow::Break(()),
+                _ => jsast::try_walk_expr(self, expr),
+            }
+        }
+    }
+    MutFinder.visit_stmts(stmts).is_break()
+}
+
+/// True iff `expr` may write heap properties/elements or invoke any call other than a pure
+/// 1-argument `.has(key)` probe.
+fn expr_has_heap_write_or_mutating_call(expr: &Expr) -> bool {
+    struct MutFinder;
+    impl TryVisit for MutFinder {
+        type Break = ();
+        fn visit_stmt(&mut self, stmt: &Stmt) -> std::ops::ControlFlow<()> {
+            if matches!(stmt, Stmt::FunctionDecl { .. }) {
+                return std::ops::ControlFlow::Continue(());
+            }
+            jsast::try_walk_stmt(self, stmt)
+        }
+        fn visit_expr(&mut self, expr: &Expr) -> std::ops::ControlFlow<()> {
+            match expr {
+                Expr::Arrow(..) => std::ops::ControlFlow::Continue(()),
+                Expr::Call(..) if is_pure_probe_call(expr) => std::ops::ControlFlow::Continue(()),
+                Expr::Call(..)
+                | Expr::New(..)
+                | Expr::Raw(..)
+                | Expr::Assign(AssignTarget::Member { .. } | AssignTarget::Index(..), _)
+                | Expr::CompoundAssign(
+                    _,
+                    AssignTarget::Member { .. } | AssignTarget::Index(..),
+                    _,
+                ) => std::ops::ControlFlow::Break(()),
+                _ => jsast::try_walk_expr(self, expr),
+            }
+        }
+    }
+    MutFinder.visit_expr(expr).is_break()
+}
+
 /// True iff `stmts` contains any control-flow exit (`return`, `throw`, `break`, `continue`) or
 /// `try/catch` outside nested functions.
 fn stmts_have_early_exit(stmts: &[Stmt]) -> bool {
@@ -965,6 +1049,46 @@ fn rewrite_slot_derefs_expr(expr: &mut Expr, var: &str, buf: &Expr, off: &Expr) 
     rw.rewrote
 }
 
+struct SlotDerefToIdentRewriter<'a> {
+    var: &'a str,
+    rewrote: usize,
+}
+
+impl VisitMut for SlotDerefToIdentRewriter<'_> {
+    fn visit_stmt_mut(&mut self, stmt: &mut Stmt) {
+        if matches!(stmt, Stmt::FunctionDecl { .. }) {
+            return;
+        }
+        jsast::walk_stmt_mut(self, stmt);
+    }
+
+    fn visit_expr_mut(&mut self, expr: &mut Expr) {
+        if matches!(expr, Expr::Arrow(..)) {
+            return;
+        }
+        if let Expr::Index(obj, idx) = expr {
+            if is_slot_deref_parts(obj, idx, self.var) {
+                *expr = Expr::Ident(self.var.to_owned());
+                self.rewrote += 1;
+                return;
+            }
+        }
+        jsast::walk_expr_mut(self, expr);
+    }
+}
+
+fn rewrite_slot_derefs_to_ident_stmt(stmt: &mut Stmt, var: &str) -> usize {
+    let mut rw = SlotDerefToIdentRewriter { var, rewrote: 0 };
+    rw.visit_stmt_mut(stmt);
+    rw.rewrote
+}
+
+fn rewrite_slot_derefs_to_ident_expr(expr: &mut Expr, var: &str) -> usize {
+    let mut rw = SlotDerefToIdentRewriter { var, rewrote: 0 };
+    rw.visit_expr_mut(expr);
+    rw.rewrote
+}
+
 // =============================================================================================
 // Pass 1: Fuse local slot-offset & zero-guarded slot-offset derefs
 // =============================================================================================
@@ -1208,10 +1332,10 @@ fn expr_has_deref(expr: &Expr, var: &str) -> bool {
     scan.total_derefs() > 0
 }
 
-/// Checks whether evaluating `expr` can execute a heap write or call BEFORE a `var.$b[var.$o]`
-/// deref inside `expr`.
+/// Checks whether evaluating `expr` can execute a heap write or non-probe call BEFORE a
+/// `var.$b[var.$o]` deref inside `expr`.
 fn expr_has_heap_effect_before_deref(expr: &Expr, var: &str) -> bool {
-    if !expr_has_heap_write_or_call(expr) || !expr_has_deref(expr, var) {
+    if !expr_has_heap_write_or_mutating_call(expr) || !expr_has_deref(expr, var) {
         return false;
     }
     match expr {
@@ -1224,14 +1348,14 @@ fn expr_has_heap_effect_before_deref(expr: &Expr, var: &str) -> bool {
             if expr_has_heap_effect_before_deref(obj, var) {
                 return true;
             }
-            let obj_eff = expr_has_heap_write_or_call(obj);
+            let obj_eff = expr_has_heap_write_or_mutating_call(obj);
             if obj_eff && expr_has_deref(idx, var) {
                 return true;
             }
             if expr_has_heap_effect_before_deref(idx, var) {
                 return true;
             }
-            let idx_eff = obj_eff || expr_has_heap_write_or_call(idx);
+            let idx_eff = obj_eff || expr_has_heap_write_or_mutating_call(idx);
             if idx_eff && expr_has_deref(rhs, var) {
                 return true;
             }
@@ -1242,7 +1366,7 @@ fn expr_has_heap_effect_before_deref(expr: &Expr, var: &str) -> bool {
             if expr_has_heap_effect_before_deref(object, var) {
                 return true;
             }
-            if expr_has_heap_write_or_call(object) && expr_has_deref(rhs, var) {
+            if expr_has_heap_write_or_mutating_call(object) && expr_has_deref(rhs, var) {
                 return true;
             }
             expr_has_heap_effect_before_deref(rhs, var)
@@ -1255,7 +1379,7 @@ fn expr_has_heap_effect_before_deref(expr: &Expr, var: &str) -> bool {
             if expr_has_heap_effect_before_deref(obj, var) {
                 return true;
             }
-            if expr_has_heap_write_or_call(obj) && expr_has_deref(idx, var) {
+            if expr_has_heap_write_or_mutating_call(obj) && expr_has_deref(idx, var) {
                 return true;
             }
             expr_has_heap_effect_before_deref(idx, var)
@@ -1264,13 +1388,13 @@ fn expr_has_heap_effect_before_deref(expr: &Expr, var: &str) -> bool {
             if expr_has_heap_effect_before_deref(lhs, var) {
                 return true;
             }
-            if expr_has_heap_write_or_call(lhs) && expr_has_deref(rhs, var) {
+            if expr_has_heap_write_or_mutating_call(lhs) && expr_has_deref(rhs, var) {
                 return true;
             }
             expr_has_heap_effect_before_deref(rhs, var)
         }
         Expr::Call(callee, args) => {
-            if expr_has_heap_write_or_call(callee) {
+            if expr_has_heap_write_or_mutating_call(callee) {
                 return true;
             }
             let mut seen_effect = false;
@@ -1283,7 +1407,7 @@ fn expr_has_heap_effect_before_deref(expr: &Expr, var: &str) -> bool {
                 {
                     return true;
                 }
-                if expr_has_heap_write_or_call(ae) {
+                if expr_has_heap_write_or_mutating_call(ae) {
                     seen_effect = true;
                 }
             }
@@ -1294,8 +1418,9 @@ fn expr_has_heap_effect_before_deref(expr: &Expr, var: &str) -> bool {
 }
 
 /// Scans `stmts` sequentially starting with `seen_effect`, returning `Ok(after_effect)` iff NO
-/// `var.$b[var.$o]` deref can execute after a heap write or call. Handles `Stmt::If` branches
-/// precisely (sibling arms are mutually exclusive) and fails closed on loops/switches/try.
+/// `var.$b[var.$o]` deref can execute after a heap write or non-probe call. Handles `Stmt::If`
+/// branches precisely (sibling arms are mutually exclusive) and fails closed on
+/// loops/switches/try.
 fn check_stmts_heap_effect_before_deref(
     stmts: &[Stmt],
     var: &str,
@@ -1311,7 +1436,7 @@ fn check_stmts_heap_effect_before_deref(
                 } else if expr_has_heap_effect_before_deref(expr, var) {
                     return Err(());
                 }
-                if expr_has_heap_write_or_call(expr) {
+                if expr_has_heap_write_or_mutating_call(expr) {
                     seen_effect = true;
                 }
             }
@@ -1323,7 +1448,7 @@ fn check_stmts_heap_effect_before_deref(
                 } else if expr_has_heap_effect_before_deref(cond, var) {
                     return Err(());
                 }
-                let cond_effect = seen_effect || expr_has_heap_write_or_call(cond);
+                let cond_effect = seen_effect || expr_has_heap_write_or_mutating_call(cond);
                 let then_after =
                     check_stmts_heap_effect_before_deref(then_stmts, var, cond_effect)?;
                 let else_after = match else_stmts {
@@ -1352,7 +1477,7 @@ fn check_stmts_heap_effect_before_deref(
                 if scan.total_derefs() > 0 {
                     return Err(());
                 }
-                if stmts_have_heap_write_or_call(std::slice::from_ref(other)) {
+                if stmts_have_heap_write_or_mutating_call(std::slice::from_ref(other)) {
                     seen_effect = true;
                 }
             }
@@ -1502,6 +1627,415 @@ fn expr_unconditionally_derefs(expr: &Expr, var: &str) -> bool {
     }
 }
 
+fn stmt_unconditionally_derefs_before_effect(stmt: &Stmt, var: &str) -> bool {
+    let expr = match stmt {
+        Stmt::ExprStmt(e) | Stmt::Return(Some(e)) => e,
+        Stmt::If(cond, _, _) => cond,
+        _ => return false,
+    };
+    expr_unconditionally_derefs_before_effect(expr, var)
+}
+
+/// True iff `expr` is guaranteed to evaluate `var.$b[var.$o]` before any call, heap write, local
+/// assignment side effect, or conditional short-circuit.
+fn expr_unconditionally_derefs_before_effect(expr: &Expr, var: &str) -> bool {
+    match expr {
+        Expr::Index(obj, idx) if is_slot_deref_parts(obj, idx, var) => true,
+        Expr::Member(inner, _) | Expr::Unary(_, inner) => {
+            expr_unconditionally_derefs_before_effect(inner, var)
+        }
+        Expr::Index(obj, idx) => {
+            expr_unconditionally_derefs_before_effect(obj, var)
+                || (!expr_has_side_effect(obj)
+                    && !expr_reads_heap(obj)
+                    && expr_unconditionally_derefs_before_effect(idx, var))
+        }
+        Expr::Assign(AssignTarget::Ident(_), rhs) => {
+            expr_unconditionally_derefs_before_effect(rhs, var)
+        }
+        Expr::Binary(op, lhs, rhs) => {
+            expr_unconditionally_derefs_before_effect(lhs, var)
+                || (!matches!(op, BinOp::And | BinOp::Or)
+                    && !expr_has_side_effect(lhs)
+                    && !expr_reads_heap(lhs)
+                    && expr_unconditionally_derefs_before_effect(rhs, var))
+        }
+        Expr::Call(callee, args) => {
+            if expr_unconditionally_derefs_before_effect(callee, var) {
+                return true;
+            }
+            if expr_has_side_effect(callee) {
+                return false;
+            }
+            for a in args {
+                let ArgOrElem::Value(e) = a else {
+                    return false;
+                };
+                if expr_unconditionally_derefs_before_effect(e, var) {
+                    return true;
+                }
+                if expr_has_side_effect(e) || expr_reads_heap(e) {
+                    return false;
+                }
+            }
+            false
+        }
+        _ => false,
+    }
+}
+
+/// Enclosing control-flow continuation frame used to prove a multi-def local is dead along every
+/// path leaving a block (normal fallthrough, `continue` back to a loop header that overwrites it
+/// before reading, or `break` to post-loop statements).
+#[derive(Clone, Copy)]
+enum ExitFrame<'a> {
+    Seq {
+        tail: &'a [Stmt],
+    },
+    Loop {
+        label: Option<&'a str>,
+        header_prefix: &'a [Stmt],
+        while_cond: Option<&'a Expr>,
+    },
+    LabeledBlock {
+        label: &'a str,
+    },
+    Unknown,
+}
+
+#[derive(Clone, Copy)]
+struct SelfLoopInfo<'a> {
+    label: Option<&'a str>,
+    while_cond: Option<&'a Expr>,
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum VarKillState {
+    /// Definitely overwritten before any read, or definitely returned/thrown/exited into a dead
+    /// continuation.
+    Dead,
+    /// Falls through without reading or unconditionally killing `var`.
+    Fallthrough,
+    /// May read `var` before killing it, or hit unmodeled control flow (fail closed).
+    Live,
+}
+
+/// True iff `expr` may read `var` (or contains `Expr::Raw`, failing closed). Top-level
+/// `Assign(Ident(lhs), rhs)` reads only `rhs`; `CompoundAssign` reads both target and `rhs`.
+fn expr_may_read_ident(expr: &Expr, var: &str) -> bool {
+    struct ReadFinder<'a> {
+        var: &'a str,
+    }
+    impl TryVisit for ReadFinder<'_> {
+        type Break = ();
+        fn visit_stmt(&mut self, stmt: &Stmt) -> std::ops::ControlFlow<()> {
+            if matches!(stmt, Stmt::FunctionDecl { .. }) {
+                return std::ops::ControlFlow::Continue(());
+            }
+            jsast::try_walk_stmt(self, stmt)
+        }
+        fn visit_expr(&mut self, expr: &Expr) -> std::ops::ControlFlow<()> {
+            match expr {
+                Expr::Arrow(..) => std::ops::ControlFlow::Continue(()),
+                Expr::Raw(..) => std::ops::ControlFlow::Break(()),
+                Expr::Ident(id) if id == self.var => std::ops::ControlFlow::Break(()),
+                Expr::Assign(AssignTarget::Ident(_), rhs) => self.visit_expr(rhs),
+                Expr::CompoundAssign(_, AssignTarget::Ident(id), rhs) => {
+                    if id == self.var {
+                        return std::ops::ControlFlow::Break(());
+                    }
+                    self.visit_expr(rhs)
+                }
+                _ => jsast::try_walk_expr(self, expr),
+            }
+        }
+    }
+    ReadFinder { var }.visit_expr(expr).is_break()
+}
+
+fn stmts_may_read_ident_or_outer_jump(stmts: &[Stmt], var: &str) -> bool {
+    struct Finder<'a> {
+        var: &'a str,
+    }
+    impl TryVisit for Finder<'_> {
+        type Break = ();
+        fn visit_stmt(&mut self, stmt: &Stmt) -> std::ops::ControlFlow<()> {
+            match stmt {
+                Stmt::FunctionDecl { .. } => std::ops::ControlFlow::Continue(()),
+                Stmt::Break(Some(_)) | Stmt::Continue(Some(_)) | Stmt::TryCatch { .. } => {
+                    std::ops::ControlFlow::Break(())
+                }
+                _ => jsast::try_walk_stmt(self, stmt),
+            }
+        }
+        fn visit_expr(&mut self, expr: &Expr) -> std::ops::ControlFlow<()> {
+            match expr {
+                Expr::Arrow(..) => std::ops::ControlFlow::Continue(()),
+                Expr::Raw(..) => std::ops::ControlFlow::Break(()),
+                Expr::Ident(id) if id == self.var => std::ops::ControlFlow::Break(()),
+                _ => jsast::try_walk_expr(self, expr),
+            }
+        }
+    }
+    Finder { var }.visit_stmts(stmts).is_break()
+}
+
+fn check_stmts_var_dead(
+    stmts: &[Stmt],
+    var: &str,
+    frames: &[ExitFrame<'_>],
+    depth: u8,
+) -> VarKillState {
+    if depth > 16 {
+        return VarKillState::Live;
+    }
+    for stmt in stmts {
+        match stmt {
+            Stmt::Loc(_) | Stmt::Comment(_) | Stmt::FunctionDecl { .. } => {}
+            Stmt::ExprStmt(expr) => {
+                if let Expr::Assign(AssignTarget::Ident(lhs), rhs) = expr {
+                    if lhs == var {
+                        return if expr_may_read_ident(rhs, var) {
+                            VarKillState::Live
+                        } else {
+                            VarKillState::Dead
+                        };
+                    }
+                }
+                if expr_may_read_ident(expr, var) {
+                    return VarKillState::Live;
+                }
+            }
+            Stmt::Let(lhs, init) => {
+                if init.as_ref().is_some_and(|e| expr_may_read_ident(e, var)) {
+                    return VarKillState::Live;
+                }
+                if lhs == var {
+                    return VarKillState::Dead;
+                }
+            }
+            Stmt::Const(lhs, init) => {
+                if expr_may_read_ident(init, var) {
+                    return VarKillState::Live;
+                }
+                if lhs == var {
+                    return VarKillState::Dead;
+                }
+            }
+            Stmt::Return(opt_e) => {
+                return if opt_e.as_ref().is_some_and(|e| expr_may_read_ident(e, var)) {
+                    VarKillState::Live
+                } else {
+                    VarKillState::Dead
+                };
+            }
+            Stmt::Throw(e) => {
+                return if expr_may_read_ident(e, var) {
+                    VarKillState::Live
+                } else {
+                    VarKillState::Dead
+                };
+            }
+            Stmt::Continue(lbl) => {
+                let target = frames.iter().enumerate().rev().find(|(_, f)| match f {
+                    ExitFrame::Loop { label, .. } => match lbl.as_deref() {
+                        None => true,
+                        Some(want) => *label == Some(want),
+                    },
+                    _ => false,
+                });
+                let Some((
+                    idx,
+                    ExitFrame::Loop {
+                        header_prefix,
+                        while_cond,
+                        ..
+                    },
+                )) = target
+                else {
+                    return VarKillState::Live;
+                };
+                if while_cond.is_some_and(|c| expr_may_read_ident(c, var)) {
+                    return VarKillState::Live;
+                }
+                return if check_stmts_var_dead(header_prefix, var, &frames[..idx], depth + 1)
+                    == VarKillState::Dead
+                {
+                    VarKillState::Dead
+                } else {
+                    VarKillState::Live
+                };
+            }
+            Stmt::Break(lbl) => {
+                let target = frames.iter().enumerate().rev().find(|(_, f)| match f {
+                    ExitFrame::Loop { label, .. } => match lbl.as_deref() {
+                        None => true,
+                        Some(want) => *label == Some(want),
+                    },
+                    ExitFrame::LabeledBlock { label } => {
+                        lbl.as_deref().is_some_and(|want| want == *label)
+                    }
+                    _ => false,
+                });
+                let Some((idx, _)) = target else {
+                    return VarKillState::Live;
+                };
+                return if var_dead_from_frames(var, &frames[..idx], depth + 1) {
+                    VarKillState::Dead
+                } else {
+                    VarKillState::Live
+                };
+            }
+            Stmt::If(cond, then_b, else_b) => {
+                if expr_may_read_ident(cond, var) {
+                    return VarKillState::Live;
+                }
+                let then_st = check_stmts_var_dead(then_b, var, frames, depth + 1);
+                if then_st == VarKillState::Live {
+                    return VarKillState::Live;
+                }
+                let else_st = match else_b {
+                    Some(eb) => check_stmts_var_dead(eb, var, frames, depth + 1),
+                    None => VarKillState::Fallthrough,
+                };
+                if else_st == VarKillState::Live {
+                    return VarKillState::Live;
+                }
+                if then_st == VarKillState::Dead && else_st == VarKillState::Dead {
+                    return VarKillState::Dead;
+                }
+            }
+            Stmt::Block(inner) => match check_stmts_var_dead(inner, var, frames, depth + 1) {
+                VarKillState::Live => return VarKillState::Live,
+                VarKillState::Dead => return VarKillState::Dead,
+                VarKillState::Fallthrough => {}
+            },
+            Stmt::While(cond, body) => {
+                if expr_may_read_ident(cond, var) || stmts_may_read_ident_or_outer_jump(body, var) {
+                    return VarKillState::Live;
+                }
+            }
+            Stmt::LoopForever(body) => {
+                if stmts_may_read_ident_or_outer_jump(body, var) {
+                    return VarKillState::Live;
+                }
+            }
+            _ => return VarKillState::Live,
+        }
+    }
+    VarKillState::Fallthrough
+}
+
+fn var_dead_from_frames(var: &str, frames: &[ExitFrame<'_>], depth: u8) -> bool {
+    if depth > 16 {
+        return false;
+    }
+    for idx in (0..frames.len()).rev() {
+        match frames[idx] {
+            ExitFrame::Seq { tail } => {
+                match check_stmts_var_dead(tail, var, &frames[..idx], depth + 1) {
+                    VarKillState::Dead => return true,
+                    VarKillState::Live => return false,
+                    VarKillState::Fallthrough => {}
+                }
+            }
+            ExitFrame::Loop {
+                header_prefix,
+                while_cond,
+                ..
+            } => {
+                if while_cond.is_some_and(|c| expr_may_read_ident(c, var)) {
+                    return false;
+                }
+                // If `header_prefix` falls through without killing `var`, execution re-enters the
+                // current statement where `var` might be read: fail closed!
+                return check_stmts_var_dead(header_prefix, var, &frames[..idx], depth + 1)
+                    == VarKillState::Dead;
+            }
+            ExitFrame::LabeledBlock { .. } => {}
+            ExitFrame::Unknown => return false,
+        }
+    }
+    // Reached end of function body: non-captured local `var` is dead.
+    true
+}
+
+/// Checks that every `break`/`continue` inside `stmts` (targeting an enclosing frame outside
+/// `stmts`) lands where `var` is dead. Fails closed on `try/catch`, `switch`, or unknown labels.
+fn exits_inside_range_kill_var(
+    stmts: &[Stmt],
+    var: &str,
+    frames: &[ExitFrame<'_>],
+    nested_loop_depth: u32,
+) -> bool {
+    for stmt in stmts {
+        match stmt {
+            Stmt::FunctionDecl { .. }
+            | Stmt::ExprStmt(_)
+            | Stmt::Let(..)
+            | Stmt::Const(..)
+            | Stmt::Lets(..)
+            | Stmt::Return(_)
+            | Stmt::Throw(_)
+            | Stmt::Loc(_)
+            | Stmt::Comment(_) => {}
+            Stmt::Break(None) => {
+                if nested_loop_depth == 0
+                    && check_stmts_var_dead(std::slice::from_ref(stmt), var, frames, 0)
+                        != VarKillState::Dead
+                {
+                    return false;
+                }
+            }
+            Stmt::Continue(None) => {
+                if nested_loop_depth == 0
+                    && check_stmts_var_dead(std::slice::from_ref(stmt), var, frames, 0)
+                        != VarKillState::Dead
+                {
+                    return false;
+                }
+            }
+            Stmt::Break(Some(_)) | Stmt::Continue(Some(_)) => {
+                if check_stmts_var_dead(std::slice::from_ref(stmt), var, frames, 0)
+                    != VarKillState::Dead
+                {
+                    return false;
+                }
+            }
+            Stmt::If(_, then_b, else_b) => {
+                if !exits_inside_range_kill_var(then_b, var, frames, nested_loop_depth) {
+                    return false;
+                }
+                if let Some(eb) = else_b {
+                    if !exits_inside_range_kill_var(eb, var, frames, nested_loop_depth) {
+                        return false;
+                    }
+                }
+            }
+            Stmt::Block(inner) => {
+                if !exits_inside_range_kill_var(inner, var, frames, nested_loop_depth) {
+                    return false;
+                }
+            }
+            Stmt::While(_, inner) | Stmt::LoopForever(inner) => {
+                if !exits_inside_range_kill_var(inner, var, frames, nested_loop_depth + 1) {
+                    return false;
+                }
+            }
+            _ => return false,
+        }
+    }
+    true
+}
+
+fn is_var_dead_after_stmts(after: &[Stmt], var: &str, frames: &[ExitFrame<'_>]) -> bool {
+    match check_stmts_var_dead(after, var, frames, 0) {
+        VarKillState::Dead => true,
+        VarKillState::Live => false,
+        VarKillState::Fallthrough => var_dead_from_frames(var, frames, 0),
+    }
+}
+
 struct SlotFuseCtx<'a> {
     local_names: &'a HashSet<String>,
     rw: LocalRwSummary,
@@ -1577,8 +2111,13 @@ fn stmts_escape_or_write_slot_base(stmts: &[Stmt], base: &str) -> bool {
     s.bad
 }
 
-fn walk_slot_fuse_blocks_mut(stmts: &mut Vec<Stmt>, ctx: &mut SlotFuseCtx<'_>) -> bool {
-    let mut changed = fuse_local_slot_offset_derefs_in_block(stmts, ctx);
+fn walk_slot_fuse_blocks_mut(
+    stmts: &mut Vec<Stmt>,
+    ctx: &mut SlotFuseCtx<'_>,
+    frames: &[ExitFrame<'_>],
+    self_loop: Option<SelfLoopInfo<'_>>,
+) -> bool {
+    let mut changed = fuse_local_slot_offset_derefs_in_block(stmts, ctx, frames, self_loop);
     let mut added_local_aliases: Vec<(String, Option<(String, &'static str)>)> = Vec::new();
     let len = stmts.len();
     for i in 0..len {
@@ -1631,30 +2170,100 @@ fn walk_slot_fuse_blocks_mut(stmts: &mut Vec<Stmt>, ctx: &mut SlotFuseCtx<'_>) -
                 }
             }
         }
-        match &mut stmts[i] {
+        let (before_and_cur, tail) = stmts.split_at_mut(i + 1);
+        let (before, cur_slice) = before_and_cur.split_at_mut(i);
+        let cur = &mut cur_slice[0];
+        let mut child_frames: Vec<ExitFrame<'_>> = Vec::with_capacity(frames.len() + 2);
+        child_frames.extend_from_slice(frames);
+        if let Some(lp) = self_loop {
+            child_frames.push(ExitFrame::Loop {
+                label: lp.label,
+                header_prefix: before,
+                while_cond: lp.while_cond,
+            });
+        }
+        if !tail.is_empty() {
+            child_frames.push(ExitFrame::Seq { tail });
+        }
+        match cur {
             Stmt::FunctionDecl { .. } => {}
-            Stmt::Block(inner) | Stmt::While(_, inner) | Stmt::LoopForever(inner) => {
-                changed |= walk_slot_fuse_blocks_mut(inner, ctx);
+            Stmt::Block(inner) => {
+                changed |= walk_slot_fuse_blocks_mut(inner, ctx, &child_frames, None);
+            }
+            Stmt::LoopForever(inner) => {
+                changed |= walk_slot_fuse_blocks_mut(
+                    inner,
+                    ctx,
+                    &child_frames,
+                    Some(SelfLoopInfo {
+                        label: None,
+                        while_cond: None,
+                    }),
+                );
+            }
+            Stmt::While(cond, inner) => {
+                changed |= walk_slot_fuse_blocks_mut(
+                    inner,
+                    ctx,
+                    &child_frames,
+                    Some(SelfLoopInfo {
+                        label: None,
+                        while_cond: Some(cond),
+                    }),
+                );
             }
             Stmt::If(_, then_b, else_b) => {
-                changed |= walk_slot_fuse_blocks_mut(then_b, ctx);
+                changed |= walk_slot_fuse_blocks_mut(then_b, ctx, &child_frames, None);
                 if let Some(eb) = else_b {
-                    changed |= walk_slot_fuse_blocks_mut(eb, ctx);
+                    changed |= walk_slot_fuse_blocks_mut(eb, ctx, &child_frames, None);
                 }
             }
-            Stmt::Labeled(_, inner) => {
-                let mut tmp = vec![std::mem::replace(inner.as_mut(), Stmt::Block(Vec::new()))];
-                changed |= walk_slot_fuse_blocks_mut(&mut tmp, ctx);
-                **inner = tmp.pop().unwrap_or_else(|| Stmt::Block(Vec::new()));
-            }
+            Stmt::Labeled(lbl, inner) => match inner.as_mut() {
+                Stmt::LoopForever(body) => {
+                    changed |= walk_slot_fuse_blocks_mut(
+                        body,
+                        ctx,
+                        &child_frames,
+                        Some(SelfLoopInfo {
+                            label: Some(lbl.as_str()),
+                            while_cond: None,
+                        }),
+                    );
+                }
+                Stmt::While(cond, body) => {
+                    changed |= walk_slot_fuse_blocks_mut(
+                        body,
+                        ctx,
+                        &child_frames,
+                        Some(SelfLoopInfo {
+                            label: Some(lbl.as_str()),
+                            while_cond: Some(cond),
+                        }),
+                    );
+                }
+                Stmt::Block(body) => {
+                    child_frames.push(ExitFrame::LabeledBlock {
+                        label: lbl.as_str(),
+                    });
+                    changed |= walk_slot_fuse_blocks_mut(body, ctx, &child_frames, None);
+                }
+                _ => {
+                    child_frames.push(ExitFrame::Unknown);
+                    let mut tmp = vec![std::mem::replace(inner.as_mut(), Stmt::Block(Vec::new()))];
+                    changed |= walk_slot_fuse_blocks_mut(&mut tmp, ctx, &child_frames, None);
+                    **inner = tmp.pop().unwrap_or_else(|| Stmt::Block(Vec::new()));
+                }
+            },
             Stmt::Switch(_, cases) => {
+                child_frames.push(ExitFrame::Unknown);
                 for c in cases {
-                    changed |= walk_slot_fuse_blocks_mut(c.body_mut(), ctx);
+                    changed |= walk_slot_fuse_blocks_mut(c.body_mut(), ctx, &child_frames, None);
                 }
             }
             Stmt::TryCatch { body, handler, .. } => {
-                changed |= walk_slot_fuse_blocks_mut(body, ctx);
-                changed |= walk_slot_fuse_blocks_mut(handler, ctx);
+                child_frames.push(ExitFrame::Unknown);
+                changed |= walk_slot_fuse_blocks_mut(body, ctx, &child_frames, None);
+                changed |= walk_slot_fuse_blocks_mut(handler, ctx, &child_frames, None);
             }
             _ => {}
         }
@@ -1721,7 +2330,7 @@ pub(in super::super) fn fuse_local_slot_offset_derefs_with_slices(
             proven_num_locals,
         };
 
-        let pass_changed = walk_slot_fuse_blocks_mut(body, &mut ctx);
+        let pass_changed = walk_slot_fuse_blocks_mut(body, &mut ctx, &[], None);
 
         if !pass_changed {
             break;
@@ -1732,7 +2341,16 @@ pub(in super::super) fn fuse_local_slot_offset_derefs_with_slices(
     any_changed
 }
 
-fn fuse_local_slot_offset_derefs_in_block(block: &mut Vec<Stmt>, ctx: &SlotFuseCtx<'_>) -> bool {
+#[expect(
+    clippy::too_many_lines,
+    reason = "local slot-offset fusion loop handling live-range scan, continuation liveness, readonly CSE, and inline delta rewrite"
+)]
+fn fuse_local_slot_offset_derefs_in_block(
+    block: &mut Vec<Stmt>,
+    ctx: &SlotFuseCtx<'_>,
+    frames: &[ExitFrame<'_>],
+    self_loop: Option<SelfLoopInfo<'_>>,
+) -> bool {
     let local_names = ctx.local_names;
     let rw = &ctx.rw;
     let has_try = ctx.has_try;
@@ -1774,6 +2392,7 @@ fn fuse_local_slot_offset_derefs_in_block(block: &mut Vec<Stmt>, ctx: &SlotFuseC
 
         // Walk forward from `idx + 1` to determine the live range of this definition of `v`.
         let mut total_scan = SlotUseScan::default();
+        let mut first_use_idx: Option<usize> = None;
         let mut last_use_idx: Option<usize> = None;
         let mut killed_at: Option<usize> = None;
         let mut first_use_unconditional = false;
@@ -1790,11 +2409,11 @@ fn fuse_local_slot_offset_derefs_in_block(block: &mut Vec<Stmt>, ctx: &SlotFuseC
                         break;
                     }
                     if rhs_scan.total_derefs() > 0 {
-                        if last_use_idx.is_none()
-                            && !seen_control_before_use
-                            && expr_unconditionally_derefs(rhs, &v)
-                        {
-                            first_use_unconditional = true;
+                        if last_use_idx.is_none() {
+                            first_use_idx = Some(j);
+                            if !seen_control_before_use && expr_unconditionally_derefs(rhs, &v) {
+                                first_use_unconditional = true;
+                            }
                         }
                         total_scan.deref_reads += rhs_scan.deref_reads;
                         total_scan.deref_writes += rhs_scan.deref_writes;
@@ -1812,11 +2431,11 @@ fn fuse_local_slot_offset_derefs_in_block(block: &mut Vec<Stmt>, ctx: &SlotFuseC
                 break;
             }
             if stmt_scan.total_derefs() > 0 {
-                if last_use_idx.is_none()
-                    && !seen_control_before_use
-                    && stmt_unconditionally_derefs(stmt, &v)
-                {
-                    first_use_unconditional = true;
+                if last_use_idx.is_none() {
+                    first_use_idx = Some(j);
+                    if !seen_control_before_use && stmt_unconditionally_derefs(stmt, &v) {
+                        first_use_unconditional = true;
+                    }
                 }
                 total_scan.deref_reads += stmt_scan.deref_reads;
                 total_scan.deref_writes += stmt_scan.deref_writes;
@@ -1841,6 +2460,18 @@ fn fuse_local_slot_offset_derefs_in_block(block: &mut Vec<Stmt>, ctx: &SlotFuseC
             true
         } else if let Some(kill_j) = killed_at {
             !has_try && !stmts_have_early_exit(&block[idx + 1..kill_j])
+        } else if !has_try {
+            let mut cur_frames: Vec<ExitFrame<'_>> = Vec::with_capacity(frames.len() + 1);
+            cur_frames.extend_from_slice(frames);
+            if let Some(lp) = self_loop {
+                cur_frames.push(ExitFrame::Loop {
+                    label: lp.label,
+                    header_prefix: &block[..idx],
+                    while_cond: lp.while_cond,
+                });
+            }
+            exits_inside_range_kill_var(&block[idx + 1..=last_use], &v, &cur_frames, 0)
+                && is_var_dead_after_stmts(&block[last_use + 1..], &v, &cur_frames)
         } else {
             false
         };
@@ -1857,6 +2488,9 @@ fn fuse_local_slot_offset_derefs_in_block(block: &mut Vec<Stmt>, ctx: &SlotFuseC
             continue;
         }
 
+        let mid = &block[idx + 1..last_use];
+        let last_stmt = &block[last_use];
+
         // Decide whether to inline `delta_init` directly or preserve `u = delta_init;`.
         let inline_delta_init = if let Some((ref u, ref init)) = matched.delta_bind {
             let u_only_in_def = rw.usage.get(u).is_some_and(|uu| {
@@ -1868,8 +2502,6 @@ fn fuse_local_slot_offset_derefs_in_block(block: &mut Vec<Stmt>, ctx: &SlotFuseC
                 collect_read_idents_expr(init, &mut init_deps);
                 let init_reads_heap = expr_reads_heap(init);
                 let init_reads_mut_heap = expr_reads_mutable_heap(init, immutable_slot_bases);
-                let mid = &block[idx + 1..last_use];
-                let last_stmt = &block[last_use];
                 let init_written = stmts_write_any(mid, &init_deps)
                     || stmt_writes_deps_before_deref(
                         last_stmt,
@@ -1917,12 +2549,80 @@ fn fuse_local_slot_offset_derefs_in_block(block: &mut Vec<Stmt>, ctx: &SlotFuseC
             continue;
         }
 
-        let mid = &block[idx + 1..last_use];
-        let last_stmt = &block[last_use];
         if stmts_write_any(mid, &deps)
             || stmt_writes_deps_before_deref(last_stmt, &v, &deps, killed_at == Some(last_use))
         {
             idx += 1;
+            continue;
+        }
+
+        // CSE fast path: when `v` has >= 2 read-only `v.$b[v.$o]` derefs, the first deref runs
+        // unconditionally before any side effect or throw (and is NOT already a bare `x = v.$b[v.$o]`
+        // copy, e.g. `h = b.$b[b.$o].id.s; if (i.has(h)) g = b.$b[b.$o]`), and no heap write or
+        // non-probe call precedes any deref in `block[idx + 1 ..= last_use]`, replace `block[idx]`
+        // directly with `v = buf[total_off]` and rewrite every `v.$b[v.$o]` to `v`.
+        let first_use_is_bare_copy = first_use_idx.is_some_and(|fu| {
+            matches!(
+                &block[fu],
+                Stmt::ExprStmt(Expr::Assign(AssignTarget::Ident(_), rhs))
+                    if matches!(rhs.as_ref(), Expr::Index(obj, ix) if is_slot_deref_parts(obj, ix, &v))
+            )
+        });
+        let can_cse_readonly_load = total_scan.deref_writes == 0
+            && total_scan.deref_reads >= 2
+            && first_use_unconditional
+            && !first_use_is_bare_copy
+            && first_use_idx.is_some_and(|fu| {
+                let pre = &block[idx + 1..fu];
+                !stmts_have_early_exit(pre)
+                    && !stmts_have_heap_write_or_call(pre)
+                    && pre.iter().all(|s| match s {
+                        Stmt::ExprStmt(e) => !expr_has_side_effect(e) && !expr_reads_heap(e),
+                        Stmt::Loc(_) | Stmt::Comment(_) => true,
+                        _ => false,
+                    })
+                    && stmt_unconditionally_derefs_before_effect(&block[fu], &v)
+            })
+            && !range_has_heap_effect_before_deref(mid, last_stmt, &v, killed_at == Some(last_use));
+
+        if can_cse_readonly_load {
+            let inline_cse_delta = if let Some((ref u, ref init)) = matched.delta_bind {
+                let u_only_in_def = rw
+                    .usage
+                    .get(u)
+                    .is_some_and(|uu| uu.writes == 1 && uu.reads == 2);
+                (u_only_in_def && !expr_has_side_effect(init)).then(|| init.clone())
+            } else {
+                None
+            };
+            let total_off = matched.total_off(inline_cse_delta.as_ref(), proven_num_locals);
+            let load_expr = jsast::index(matched.buf.clone(), total_off);
+            let new_rhs = if inline_cse_delta.is_none() {
+                if let Some((u, init)) = matched.delta_bind {
+                    Expr::Seq(vec![jsast::assign(AssignTarget::ident(u), init), load_expr])
+                } else {
+                    load_expr
+                }
+            } else {
+                load_expr
+            };
+            let mut rewrote_count = 0usize;
+            for stmt in &mut block[idx + 1..last_use] {
+                rewrote_count += rewrite_slot_derefs_to_ident_stmt(stmt, &v);
+            }
+            if killed_at == Some(last_use) {
+                if let Stmt::ExprStmt(Expr::Assign(AssignTarget::Ident(_), rhs)) =
+                    &mut block[last_use]
+                {
+                    rewrote_count += rewrite_slot_derefs_to_ident_expr(rhs, &v);
+                }
+            } else {
+                rewrote_count += rewrite_slot_derefs_to_ident_stmt(&mut block[last_use], &v);
+            }
+            debug_assert_eq!(rewrote_count, total_scan.total_derefs());
+            block[idx] = Stmt::ExprStmt(jsast::assign(AssignTarget::ident(v), new_rhs));
+            idx += 1;
+            pass_changed = true;
             continue;
         }
 
@@ -4116,6 +4816,221 @@ mod tests {
         assert!(
             bad_mut.contains("$b:"),
             "mutated field-ref slot must fail closed:\n{bad_mut}"
+        );
+    }
+
+    #[test]
+    fn fuses_self_delta_slot_in_loop_arm_dead_via_loop_header_redef_and_fails_closed() {
+        let mk_self_delta_loop = |header_assign_rhs: Expr, post_loop_ret: Expr| {
+            run_fuse(
+                &["p", "z", "len"],
+                vec![
+                    jsast::lets(vec![("o".to_owned(), None), ("e".to_owned(), None)]),
+                    Stmt::LoopForever(vec![
+                        Stmt::ExprStmt(jsast::assign(AssignTarget::ident("o"), header_assign_rhs)),
+                        Stmt::If(
+                            jsast::binary(BinOp::Ge, jsast::id("o"), jsast::id("len")),
+                            vec![Stmt::Break(None)],
+                            Some(vec![
+                                Stmt::ExprStmt(jsast::assign(
+                                    AssignTarget::member(jsast::id("p"), "pos"),
+                                    jsast::binary(BinOp::Add, jsast::id("o"), jsast::num(1.0)),
+                                )),
+                                Stmt::ExprStmt(jsast::assign(
+                                    AssignTarget::ident("o"),
+                                    jsast::cond(
+                                        jsast::binary(
+                                            BinOp::StrictEq,
+                                            jsast::id("o"),
+                                            jsast::num(0.0),
+                                        ),
+                                        jsast::id("z"),
+                                        jsast::object_of(vec![
+                                            (ptr::BUF, jsast::member(jsast::id("z"), ptr::BUF)),
+                                            (
+                                                ptr::OFF,
+                                                jsast::binary(
+                                                    BinOp::Add,
+                                                    jsast::member(jsast::id("z"), ptr::OFF),
+                                                    jsast::id("o"),
+                                                ),
+                                            ),
+                                        ]),
+                                    ),
+                                )),
+                                Stmt::ExprStmt(jsast::assign(
+                                    AssignTarget::ident("e"),
+                                    slot_deref("o"),
+                                )),
+                            ]),
+                        ),
+                    ]),
+                    Stmt::Return(Some(post_loop_ret)),
+                ],
+            )
+        };
+
+        // 1. Positive: `o = p.pos` at loop header kills `o` before reading it on every backedge,
+        //    and post-loop returns `e` (not `o`), so self-delta `o = o === 0 ? z : { ... }` fuses
+        //    directly into `e = z.$b[z.$o + o]` with zero `{ $b, $o }` allocations!
+        let ok_js = mk_self_delta_loop(jsast::member(jsast::id("p"), "pos"), jsast::id("e"));
+        assert!(
+            !ok_js.contains("$b:") && ok_js.contains("z.$b[z.$o + o]"),
+            "self-delta slot dead via loop-header redef must fuse directly:\n{ok_js}"
+        );
+
+        // 2. Negative 1: loop header reads `o` (`o = o + 1`) before overwriting -> MUST fail closed!
+        let bad_header_read = mk_self_delta_loop(
+            jsast::binary(BinOp::Add, jsast::id("o"), jsast::num(1.0)),
+            jsast::id("e"),
+        );
+        assert!(
+            bad_header_read.contains("$b:"),
+            "loop header reading `o` before overwrite must fail closed:\n{bad_header_read}"
+        );
+
+        // 3. Negative 2: `break` inside `else` arm exits loop where post-loop reads `o` -> MUST fail closed!
+        let bad_post_break_read = run_fuse(
+            &["p", "z", "len", "stop"],
+            vec![
+                jsast::lets(vec![("o".to_owned(), None), ("e".to_owned(), None)]),
+                Stmt::LoopForever(vec![
+                    Stmt::ExprStmt(jsast::assign(
+                        AssignTarget::ident("o"),
+                        jsast::member(jsast::id("p"), "pos"),
+                    )),
+                    Stmt::If(
+                        jsast::binary(BinOp::Ge, jsast::id("o"), jsast::id("len")),
+                        vec![Stmt::Break(None)],
+                        Some(vec![
+                            Stmt::ExprStmt(jsast::assign(
+                                AssignTarget::ident("o"),
+                                jsast::cond(
+                                    jsast::binary(BinOp::StrictEq, jsast::id("o"), jsast::num(0.0)),
+                                    jsast::id("z"),
+                                    jsast::object_of(vec![
+                                        (ptr::BUF, jsast::member(jsast::id("z"), ptr::BUF)),
+                                        (
+                                            ptr::OFF,
+                                            jsast::binary(
+                                                BinOp::Add,
+                                                jsast::member(jsast::id("z"), ptr::OFF),
+                                                jsast::id("o"),
+                                            ),
+                                        ),
+                                    ]),
+                                ),
+                            )),
+                            Stmt::ExprStmt(jsast::assign(
+                                AssignTarget::ident("e"),
+                                slot_deref("o"),
+                            )),
+                            Stmt::If(jsast::id("stop"), vec![Stmt::Break(None)], None),
+                        ]),
+                    ),
+                ]),
+                Stmt::Return(Some(jsast::id("o"))),
+            ],
+        );
+        assert!(
+            bad_post_break_read.contains("$b:"),
+            "post-loop read of `o` reachable via break must fail closed:\n{bad_post_break_read}"
+        );
+    }
+
+    #[test]
+    fn cses_readonly_slot_derefs_across_pure_has_probe_and_fails_closed() {
+        let mk_probe_body = |mid_stmt: Option<Stmt>, cond_expr: Expr| {
+            let mut stmts = vec![
+                jsast::lets(vec![
+                    ("e".to_owned(), None),
+                    ("b".to_owned(), None),
+                    ("h".to_owned(), None),
+                    ("g".to_owned(), None),
+                ]),
+                Stmt::ExprStmt(jsast::assign(
+                    AssignTarget::ident("e"),
+                    jsast::member(jsast::id("c"), "ptr"),
+                )),
+                Stmt::ExprStmt(jsast::assign(
+                    AssignTarget::ident("b"),
+                    jsast::cond(
+                        jsast::binary(BinOp::StrictEq, jsast::id("d"), jsast::num(0.0)),
+                        jsast::id("e"),
+                        jsast::object_of(vec![
+                            (ptr::BUF, jsast::member(jsast::id("e"), ptr::BUF)),
+                            (
+                                ptr::OFF,
+                                jsast::binary(
+                                    BinOp::Add,
+                                    jsast::member(jsast::id("e"), ptr::OFF),
+                                    jsast::id("d"),
+                                ),
+                            ),
+                        ]),
+                    ),
+                )),
+                Stmt::ExprStmt(jsast::assign(
+                    AssignTarget::ident("h"),
+                    jsast::member(jsast::member(slot_deref("b"), "id"), "s"),
+                )),
+            ];
+            if let Some(m) = mid_stmt {
+                stmts.push(m);
+            }
+            stmts.push(Stmt::If(
+                cond_expr,
+                vec![Stmt::ExprStmt(jsast::assign(
+                    AssignTarget::ident("g"),
+                    slot_deref("b"),
+                ))],
+                None,
+            ));
+            stmts.push(Stmt::Return(Some(jsast::id("g"))));
+            run_fuse(&["c", "d", "i"], stmts)
+        };
+
+        // 1. Positive: pure 1-arg `i.has(h)` CSEs `b = e.$b[e.$o + d]; h = b.id.s; if (i.has(h)) g = b`.
+        let ok_js = mk_probe_body(
+            None,
+            jsast::method_call(jsast::id("i"), "has", vec![jsast::id("h")]),
+        );
+        assert!(
+            !ok_js.contains("$b:")
+                && ok_js.contains("b = e.$b[e.$o + d];")
+                && ok_js.contains("h = b.id.s;")
+                && ok_js.contains("g = b;"),
+            "read-only slot derefs across pure .has(h) must CSE into single load:\n{ok_js}"
+        );
+
+        // 2. Negative 1: mutating call `i.set(h, 1)` -> MUST fail closed!
+        let bad_set = mk_probe_body(
+            None,
+            jsast::method_call(jsast::id("i"), "set", vec![jsast::id("h"), jsast::num(1.0)]),
+        );
+        assert!(
+            bad_set.contains("$b:"),
+            "mutating i.set(h, 1) call must fail closed:\n{bad_set}"
+        );
+
+        // 3. Negative 2: heap write `e.$o = 0` before second deref -> MUST fail closed!
+        let bad_write = mk_probe_body(
+            Some(Stmt::ExprStmt(jsast::assign(
+                AssignTarget::member(jsast::id("e"), ptr::OFF),
+                jsast::num(0.0),
+            ))),
+            jsast::method_call(jsast::id("i"), "has", vec![jsast::id("h")]),
+        );
+        assert!(
+            bad_write.contains("$b:"),
+            "heap write to e.$o before second deref must fail closed:\n{bad_write}"
+        );
+
+        // 4. Negative 3: arbitrary opaque call `foo(h)` -> MUST fail closed!
+        let bad_opaque = mk_probe_body(None, jsast::call(jsast::id("foo"), vec![jsast::id("h")]));
+        assert!(
+            bad_opaque.contains("$b:"),
+            "arbitrary opaque call before second deref must fail closed:\n{bad_opaque}"
         );
     }
 }

@@ -19,12 +19,14 @@ use mires_jsast::jsast::{self, BinOp, CompoundOp, Expr, Stmt};
 use mires_object::item::AllocatorProvider;
 use mires_object::jir::interns::Interns;
 use mires_object::jir::semantic::{
-    BodySemantic, CallSemantic, Callee, ConstTree, DropGlue, StandardOperation, Terminator,
+    AggregateKind, AssertMessage, BinaryOp, BlockId, Body, BodySemantic, BorrowKind, Call,
+    CallSemantic, Callee, CastKind, ConstTree, Constant, DropGlue, FnBody, LocalId, Operand,
+    OperandKind, Place, Projection, Rvalue, StandardOperation, StatementKind, Terminator, UnaryOp,
 };
 use mires_object::jir::types::{
-    AdtKind, AllocatorIdentity, BoundaryKind, EnumRepr, FieldKey, NominalAbi, PinnedBoundary,
-    PointerForm, RepresentationCandidate, SpecializedEnumRepr, TypeDescriptor, TypeId, TypeKind,
-    TypeTable, WireEnumRepr,
+    AdtKind, AllocatorIdentity, BoundaryKind, EnumRepr, FieldKey, IntWidth, IteratorIdentity,
+    NominalAbi, PinnedBoundary, PointerForm, RepresentationCandidate, SpecializedEnumRepr,
+    TypeDescriptor, TypeId, TypeKind, TypeTable, WireEnumRepr,
 };
 use mires_runtime::rt_helper::ShimHelper;
 
@@ -32,7 +34,8 @@ use crate::item::{JsName, LinkItem};
 use crate::link::compile::{ReprBlock, ReprDecision};
 use crate::lower::semantic_ops::map::{
     self, HashAuxOp, HashIterFamily, JsMapIterMode, JsMapValueMode, MapInlineOp, MapOp, MapProofs,
-    MapStorage, NativeCollectionKind, ObjIdRawPtrMode, Tier1Layout, ValueClonePlan,
+    MapStorage, NativeCollectionKind, ObjIdRawPtrMode, Tier1IterNextMeta, Tier1Layout,
+    ValueClonePlan,
 };
 use crate::lower::semantic_ops::{self, LowerCx, MapLowerConfig, SemanticDecline};
 use crate::lower::StrWireRepr;
@@ -1030,6 +1033,8 @@ struct LockedMapState<'a> {
     configs: &'a BTreeMap<TypeId, (MapStorage, MapLowerConfig)>,
     proofs: &'a BTreeMap<TypeId, MapProofs>,
     hybrid_btrees: &'a BTreeSet<TypeId>,
+    committed_rcfree: &'a BTreeSet<TypeId>,
+    prev_inline_ops: &'a BTreeMap<JsName, MapInlineOp>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -1085,6 +1090,8 @@ pub(crate) fn plan_and_commit_post_o<F: std::borrow::Borrow<Func>>(
             configs: &prev.committed_map_configs,
             proofs: &prev.committed_map_proofs,
             hybrid_btrees: &prev.committed_hybrid_btrees,
+            committed_rcfree: &prev.committed_rcfree_types,
+            prev_inline_ops: &prev.map_inline_ops,
         }),
     )
 }
@@ -1097,29 +1104,83 @@ fn plan_and_commit_with_locked<F: std::borrow::Borrow<Func>>(
     locked_state: Option<LockedMapState<'_>>,
 ) -> ReprOutcome {
     let empty_excluded = BTreeMap::new();
-    let (outcome1, rc_only_bodies1, has_declined_maps1) =
-        run_plan_and_commit_once(table, funcs, live, cx, locked_state, &empty_excluded);
+    let empty_rcfree = BTreeSet::new();
+    let initial_rcfree = locked_state.map_or(&empty_rcfree, |s| s.committed_rcfree);
+    let (outcome1, rc_only_bodies1, has_declined_maps1) = run_plan_and_commit_once(
+        table,
+        funcs,
+        live,
+        cx,
+        locked_state,
+        &empty_excluded,
+        initial_rcfree,
+    );
 
-    // Joint `rc_cell` + `native_types` pass-2 refinement: when `rc_cell` replaced `Rc::drop` /
-    // `Weak::drop` / `RefCell` methods in pass 1 and at least one candidate map was declined,
-    // re-run once treating those replaced `rc_cell` bodies as opaque native bodies (still
-    // following all `native_body_idents` they invoke). Commit pass 2 ONLY if strictly more maps
-    // commit, pass-1 compatibility holds, and every assumed `rc_cell` body remains replaced in
-    // pass 2 with a subset of the assumed identifier calls (fail closed back to pass 1 otherwise).
-    if has_declined_maps1 && !rc_only_bodies1.is_empty() {
-        let (outcome2, rc_only_bodies2, _) =
-            run_plan_and_commit_once(table, funcs, live, cx, locked_state, &rc_only_bodies1);
-        let rc_assumptions_verified = outcome2.committed_collections.len()
-            > outcome1.committed_collections.len()
-            && outcome1.is_compatible_post_o_upgrade(&outcome2)
-            && rc_only_bodies1.iter().all(|(name, assumed_body)| {
-                rc_only_bodies2.get(name).is_some_and(|actual_body| {
-                    let assumed_idents = crate::analysis::reach::native_body_idents(assumed_body);
-                    crate::analysis::reach::native_body_idents(actual_body)
-                        .is_subset(&assumed_idents)
+    // Joint `rc_cell` + `native_types` pass-2 refinement:
+    // 1. When `rc_cell` replaced `Rc::drop`/`Weak::drop`/`RefCell` bodies in pass 1 and at least
+    //    one candidate map was declined, re-run treating those replaced bodies as opaque native
+    //    bodies to admit newly unblocked maps.
+    // 2. On initial planning (`locked_state.is_none()`), when `rc_cell` committed `Rc<str>` /
+    //    `Arc<str>` to `rcfree`, re-run with `assumed_rcfree = outcome1.committed_rcfree_types` so
+    //    `HashMap<Rc<str>, V>` / `HashSet<Rc<str>>` drops `preserve_key`/`key_drop_glue`, gains
+    //    `AdaptiveStrMap` + typed SSA `OpKind::NativeMap` lifting, and upgrades `Rc<str>` keys
+    //    to zero-overhead plain JS strings.
+    // Fail closed back to pass 1 unless every assumed `rcfree` type and replaced body still
+    // commits in pass 2 without losing any committed collection.
+    let has_rcfree_str_upgrade = locked_state.is_none()
+        && !outcome1.committed_rcfree_types.is_empty()
+        && outcome1.committed_map_configs.iter().any(|(&m, &(_, cfg))| {
+            cfg.preserve_key
+                && table.values().any(|it| {
+                    it.jir.interns().is_some_and(|interns| {
+                        interns.types.get(m).is_some_and(|d| {
+                            matches!(&d.kind, TypeKind::Adt { args, .. } if args.first().is_some_and(|&kt| {
+                                ty_is_rc_str_key(&interns.types, kt)
+                                    && (outcome1.committed_rcfree_types.contains(&kt)
+                                        || outcome1.committed_rcfree_types.contains(&interns.types.peeled(kt)))
+                            }))
+                        })
+                    })
                 })
-            });
-        if rc_assumptions_verified {
+        });
+    if (has_declined_maps1 && !rc_only_bodies1.is_empty()) || has_rcfree_str_upgrade {
+        let assumed_rcfree = if locked_state.is_none() {
+            &outcome1.committed_rcfree_types
+        } else {
+            initial_rcfree
+        };
+        let (outcome2, rc_only_bodies2, _) = run_plan_and_commit_once(
+            table,
+            funcs,
+            live,
+            cx,
+            locked_state,
+            &rc_only_bodies1,
+            assumed_rcfree,
+        );
+        let bodies_verified = rc_only_bodies1.iter().all(|(name, assumed_body)| {
+            rc_only_bodies2.get(name).is_some_and(|actual_body| {
+                let assumed_idents = crate::analysis::reach::native_body_idents(assumed_body);
+                crate::analysis::reach::native_body_idents(actual_body).is_subset(&assumed_idents)
+            })
+        });
+        let rcfree_verified = assumed_rcfree.is_subset(&outcome2.committed_rcfree_types);
+        let more_maps = outcome2.committed_collections.len() > outcome1.committed_collections.len()
+            && outcome1.is_compatible_post_o_upgrade(&outcome2);
+        let rc_str_improved = has_rcfree_str_upgrade
+            && outcome2.committed_collections.len() >= outcome1.committed_collections.len()
+            && (outcome2.ssa_bodies.len() > outcome1.ssa_bodies.len()
+                || outcome2
+                    .committed_map_configs
+                    .values()
+                    .filter(|(_, cfg)| cfg.preserve_key)
+                    .count()
+                    < outcome1
+                        .committed_map_configs
+                        .values()
+                        .filter(|(_, cfg)| cfg.preserve_key)
+                        .count());
+        if bodies_verified && rcfree_verified && (more_maps || rc_str_improved) {
             return outcome2;
         }
     }
@@ -1138,6 +1199,7 @@ fn run_plan_and_commit_once<F: std::borrow::Borrow<Func>>(
     cx: &ReprCx<'_>,
     locked_state: Option<LockedMapState<'_>>,
     excluded_replaced_bodies: &BTreeMap<JsName, NativeBody>,
+    assumed_rcfree: &BTreeSet<TypeId>,
 ) -> (ReprOutcome, BTreeMap<JsName, NativeBody>, bool) {
     let allocator_provider = table
         .values()
@@ -1201,7 +1263,6 @@ fn run_plan_and_commit_once<F: std::borrow::Borrow<Func>>(
 
     // 1b. Resolve required element drop glues (for `BTreeMap`, `StdHashMap`, and `HostHashMap`)
     //     and default-allocator / iterator-conflict constraints before the fixpoint.
-    let empty_rcfree = BTreeSet::new();
     for (&map_ty, entry) in &mut index.maps {
         if !default_allocator && entry.kind != NativeCollectionKind::HostHashMap {
             entry.decline("legality.custom-allocator non-default global allocator".to_owned());
@@ -1221,21 +1282,27 @@ fn run_plan_and_commit_once<F: std::borrow::Borrow<Func>>(
             continue;
         };
 
-        let key_drop_glue =
-            match resolve_collection_key_drop_glue(&interns.types, entry.kind, map_ty, cx, live) {
-                Ok(glue) => glue,
-                Err(reason) => {
-                    entry.decline(reason);
-                    continue;
-                }
-            };
+        let key_drop_glue = match resolve_collection_key_drop_glue(
+            &interns.types,
+            entry.kind,
+            map_ty,
+            cx,
+            live,
+            assumed_rcfree,
+        ) {
+            Ok(glue) => glue,
+            Err(reason) => {
+                entry.decline(reason);
+                continue;
+            }
+        };
 
         match required_collection_value_drop_ty(
             &interns.types,
             interns,
             entry.kind,
             map_ty,
-            &empty_rcfree,
+            assumed_rcfree,
         ) {
             Ok(None) => {
                 entry.state = MapPlanState::Active {
@@ -1426,6 +1493,7 @@ fn run_plan_and_commit_once<F: std::borrow::Borrow<Func>>(
                 cx,
                 locked_state,
                 core_crate_id,
+                assumed_rcfree,
             ) {
                 Ok(validated) => {
                     next_rewrites.insert(canon, validated);
@@ -1491,9 +1559,17 @@ fn run_plan_and_commit_once<F: std::borrow::Borrow<Func>>(
     outcome.committed_map_configs = committed_map_configs;
 
     // 6. Authenticate reachable `RandomState::{new, default}` constructors for dead/discarded
-    //    elimination right before post-repr Phase O.
+    //    elimination right before post-repr Phase O, and prove pure fieldwise transparent-newtype
+    //    `Clone::clone` wrappers (e.g. `struct Node(Rc<NodeData>)`) for `<[T]>::to_vec` /
+    //    `Vec<T>::clone` fast-path peeling in Phase C.
     if cx.opts.is_optimized() {
         outcome.authenticated_random_state_ctors = authenticate_random_state_ctors(table, live);
+        collect_pure_transparent_clones(
+            table,
+            live,
+            locked_state.map(|s| s.prev_inline_ops),
+            &mut outcome.map_inline_ops,
+        );
     }
 
     outcome.block.applied = outcome.block.committed;
@@ -2859,6 +2935,7 @@ fn resolve_collection_key_drop_glue(
     map_ty: TypeId,
     cx: &ReprCx<'_>,
     live: &BTreeSet<JsName>,
+    assumed_rcfree: &BTreeSet<TypeId>,
 ) -> Result<Option<JsName>, String> {
     let Some(desc) = types.get(map_ty) else {
         return Ok(None);
@@ -2872,6 +2949,16 @@ fn resolve_collection_key_drop_glue(
     if !ty_is_rc_str_key(types, k_ty) {
         return Ok(None);
     }
+    let peeled_k = types.peeled(k_ty);
+    if !cx.heap.fat_str()
+        && matches!(
+            kind,
+            NativeCollectionKind::StdHashMap | NativeCollectionKind::StdHashSet
+        )
+        && (assumed_rcfree.contains(&k_ty) || assumed_rcfree.contains(&peeled_k))
+    {
+        return Ok(None);
+    }
     if kind != NativeCollectionKind::StdHashMap || !cx.heap.native_rc_enabled() || cx.heap.fat_str()
     {
         return Err(
@@ -2879,7 +2966,6 @@ fn resolve_collection_key_drop_glue(
                 .to_owned(),
         );
     }
-    let peeled_k = types.peeled(k_ty);
     let glue = cx
         .drop_glue
         .get(&k_ty)
@@ -2935,6 +3021,7 @@ fn map_has_owned_heap_key(
     items_for_map: &[JsName],
     allow_extended: bool,
     proofs: &MapProofs,
+    assumed_rcfree: &BTreeSet<TypeId>,
 ) -> bool {
     for name in items_for_map {
         let Some(interns) = table.get(name).and_then(|item| item.jir.interns()) else {
@@ -2950,6 +3037,12 @@ fn map_has_owned_heap_key(
                         .map_or(raw_k_ty, |nt| nt.inner_ty);
                     if proofs.obj_id_raw_ptr == Some(ObjIdRawPtrMode::DirectObj)
                         && ty_is_thin_raw_ptr_key(&interns.types, k_ty)
+                    {
+                        return false;
+                    }
+                    if ty_is_rc_str_key(&interns.types, k_ty)
+                        && (assumed_rcfree.contains(&k_ty)
+                            || assumed_rcfree.contains(&interns.types.peeled(k_ty)))
                     {
                         return false;
                     }
@@ -3241,6 +3334,7 @@ fn compute_group_storage(
     audit: &TypeAudit,
     map_proofs: &BTreeMap<TypeId, MapProofs>,
     cx: &ReprCx<'_>,
+    assumed_rcfree: &BTreeSet<TypeId>,
 ) -> (MapStorage, MapLowerConfig, JsMapIterMode) {
     let default_proofs = MapProofs::default();
     let proofs_for = |m: TypeId| map_proofs.get(&m).unwrap_or(&default_proofs);
@@ -3278,6 +3372,7 @@ fn compute_group_storage(
                     items_for_group,
                     kind == NativeCollectionKind::StdHashMap,
                     proofs_for(m),
+                    assumed_rcfree,
                 )
             }));
     let str_repr = StrWireRepr::from_fat(cx.heap.fat_str());
@@ -3348,12 +3443,15 @@ fn compute_group_storage(
                 sample_interns_for(m).is_some_and(|interns| {
                     map::collection_value_ty(&interns.types, kind, m).is_some_and(|raw_v_ty| {
                         let peeled = interns.types.peeled(raw_v_ty);
-                        interns.types.get(peeled).is_some_and(|d| !d.js.is_indirect)
-                            && map::value_is_provably_non_undefined(
-                                &interns.types,
-                                raw_v_ty,
-                                str_repr,
-                            )
+                        interns.types.get(peeled).is_some_and(|d| {
+                            (!d.js.is_indirect || !has_get_mut)
+                                && map::value_is_provably_non_undefined_with_indirect(
+                                    &interns.types,
+                                    raw_v_ty,
+                                    str_repr,
+                                    d.js.is_indirect,
+                                )
+                        })
                     })
                 })
             })
@@ -3683,6 +3781,7 @@ struct GroupRewriteParams<'a> {
     core_crate_id: Option<u64>,
     map_proofs: &'a BTreeMap<TypeId, MapProofs>,
     cx: &'a ReprCx<'a>,
+    assumed_rcfree: &'a BTreeSet<TypeId>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -3691,11 +3790,1506 @@ enum RetainCallAbi {
     Tuple,
 }
 
+/// Pure, side-effect-free scalar predicate expression over a collection key `K` and read-only
+/// closure captures (`$native1`), extracted from either a non-inlined `FnMut::call_mut` closure
+/// body or a rustc-inlined `HashMap::retain` / `HashSet::retain` MIR loop.
+#[derive(Clone, Debug, PartialEq)]
+enum InlinedRetainExpr {
+    /// Unboxed 8/16/32-bit integer / `char` / `bool` key read directly from the collection slot.
+    Key,
+    /// Closure value (`$native1`).
+    ClosureArg,
+    /// Field projection off a closure struct/tuple capture.
+    ClosureField {
+        base: Box<Self>,
+        prop: Option<String>,
+        index: u32,
+        is_tuple: bool,
+    },
+    /// Immutable dereference of a `{ $b, $o }` slot reference captured by the closure (`&u32`, etc.).
+    DerefSlot(Box<Self>),
+    ConstNum(f64),
+    ConstBool(bool),
+    Binary {
+        op: BinOp,
+        l: Box<Self>,
+        r: Box<Self>,
+        unsigned_u32: bool,
+        signed_i32: bool,
+    },
+    Not(Box<Self>),
+    And(Box<Self>, Box<Self>),
+    Or(Box<Self>, Box<Self>),
+}
+
+enum RetainPredicate {
+    Call {
+        call_mut: JsName,
+        call_abi: RetainCallAbi,
+    },
+    Inline(InlinedRetainExpr),
+}
+
 pub(super) struct RetainPlan {
-    pub(super) call_mut: JsName,
-    call_abi: RetainCallAbi,
+    pred: RetainPredicate,
     f_ty: TypeId,
     pub(super) f_drop_glue: Option<JsName>,
+}
+
+impl RetainPlan {
+    pub(super) fn call_mut(&self) -> Option<&JsName> {
+        match &self.pred {
+            RetainPredicate::Call { call_mut, .. } => Some(call_mut),
+            RetainPredicate::Inline(_) => None,
+        }
+    }
+}
+
+fn is_scalar_inline_retain_ty(types: &TypeTable, ty: TypeId) -> bool {
+    let peeled = types.peeled(ty);
+    types.get(peeled).is_some_and(|d| {
+        !d.js.is_indirect
+            && !d.layout.is_zst()
+            && !d.layout.has_own_drop()
+            && matches!(
+                d.kind,
+                TypeKind::Bool
+                    | TypeKind::Char
+                    | TypeKind::Integer {
+                        width: IntWidth::W8 | IntWidth::W16 | IntWidth::W32,
+                        ..
+                    }
+            )
+    })
+}
+
+fn scalar_const_to_retain_expr(
+    types: &TypeTable,
+    ty: TypeId,
+    tree: &ConstTree,
+) -> Option<InlinedRetainExpr> {
+    let peeled = types.peeled(ty);
+    let desc = types.get(peeled)?;
+    match (tree, &desc.kind) {
+        (ConstTree::Scalar { bits, .. }, TypeKind::Bool) => {
+            Some(InlinedRetainExpr::ConstBool(*bits != 0))
+        }
+        (ConstTree::Scalar { bits, .. }, TypeKind::Char) => {
+            Some(InlinedRetainExpr::ConstNum((*bits as u32) as f64))
+        }
+        (
+            ConstTree::Scalar { bits, .. },
+            TypeKind::Integer {
+                signed: false,
+                width: IntWidth::W8,
+            },
+        ) => Some(InlinedRetainExpr::ConstNum(f64::from(*bits as u8))),
+        (
+            ConstTree::Scalar { bits, .. },
+            TypeKind::Integer {
+                signed: true,
+                width: IntWidth::W8,
+            },
+        ) => Some(InlinedRetainExpr::ConstNum(f64::from(*bits as i8))),
+        (
+            ConstTree::Scalar { bits, .. },
+            TypeKind::Integer {
+                signed: false,
+                width: IntWidth::W16,
+            },
+        ) => Some(InlinedRetainExpr::ConstNum(f64::from(*bits as u16))),
+        (
+            ConstTree::Scalar { bits, .. },
+            TypeKind::Integer {
+                signed: true,
+                width: IntWidth::W16,
+            },
+        ) => Some(InlinedRetainExpr::ConstNum(f64::from(*bits as i16))),
+        (
+            ConstTree::Scalar { bits, .. },
+            TypeKind::Integer {
+                signed: false,
+                width: IntWidth::W32,
+            },
+        ) => Some(InlinedRetainExpr::ConstNum(f64::from(*bits as u32))),
+        (
+            ConstTree::Scalar { bits, .. },
+            TypeKind::Integer {
+                signed: true,
+                width: IntWidth::W32,
+            },
+        ) => Some(InlinedRetainExpr::ConstNum(f64::from(*bits as i32))),
+        _ => None,
+    }
+}
+
+fn project_closure_field_expr(
+    types: &TypeTable,
+    interns: &Interns,
+    base_ty: TypeId,
+    base_expr: InlinedRetainExpr,
+    field: u32,
+) -> Option<(InlinedRetainExpr, TypeId)> {
+    let desc = types.get(base_ty)?;
+    if desc.js.crosses_transparent_union {
+        return None;
+    }
+    if let Some(tr) = desc.js.transparent {
+        if tr.field.0 == field {
+            return Some((base_expr, tr.ty));
+        }
+        return None;
+    }
+    let peeled = types.peeled(base_ty);
+    let p_desc = types.get(peeled)?;
+    match &p_desc.kind {
+        TypeKind::Closure { upvars, .. } => {
+            let &cap_ty = upvars.get(field as usize)?;
+            Some((
+                InlinedRetainExpr::ClosureField {
+                    base: Box::new(base_expr),
+                    prop: None,
+                    index: field,
+                    is_tuple: true,
+                },
+                cap_ty,
+            ))
+        }
+        TypeKind::Tuple(elems) => {
+            let &elem_ty = elems.get(field as usize)?;
+            Some((
+                InlinedRetainExpr::ClosureField {
+                    base: Box::new(base_expr),
+                    prop: None,
+                    index: field,
+                    is_tuple: true,
+                },
+                elem_ty,
+            ))
+        }
+        TypeKind::Adt {
+            kind: AdtKind::Struct { fields, .. },
+            ..
+        } => {
+            let f_desc = fields.get(mires_object::jir::types::FieldIdx(field))?;
+            match f_desc.key {
+                FieldKey::Transparent => Some((base_expr, f_desc.ty)),
+                FieldKey::Index(i) => Some((
+                    InlinedRetainExpr::ClosureField {
+                        base: Box::new(base_expr),
+                        prop: None,
+                        index: i,
+                        is_tuple: true,
+                    },
+                    f_desc.ty,
+                )),
+                FieldKey::Name(sym) => Some((
+                    InlinedRetainExpr::ClosureField {
+                        base: Box::new(base_expr),
+                        prop: Some(interns.str(sym)?.to_owned()),
+                        index: field,
+                        is_tuple: false,
+                    },
+                    f_desc.ty,
+                )),
+            }
+        }
+        TypeKind::Bool
+        | TypeKind::Char
+        | TypeKind::Integer { .. }
+        | TypeKind::Float(_)
+        | TypeKind::Str
+        | TypeKind::Never
+        | TypeKind::Array { .. }
+        | TypeKind::Slice(_)
+        | TypeKind::Reference { .. }
+        | TypeKind::RawPointer { .. }
+        | TypeKind::Adt { .. }
+        | TypeKind::Pattern(_)
+        | TypeKind::Opaque
+        | TypeKind::FnDef { .. }
+        | TypeKind::FnPtr { .. }
+        | TypeKind::Dynamic { .. }
+        | TypeKind::Coroutine(_)
+        | TypeKind::CoroutineClosure { .. }
+        | TypeKind::Foreign(_) => None,
+    }
+}
+
+#[derive(Clone)]
+enum MirRetainVal {
+    /// Holds a pure scalar/closure expression of type `ty`.
+    Expr { expr: InlinedRetainExpr, ty: TypeId },
+    /// Holds a shared reference to a pure expression of pointee type `pointee_ty`.
+    RefTo {
+        expr: InlinedRetainExpr,
+        pointee_ty: TypeId,
+    },
+    /// Holds a `FnMut::call_mut` argument tuple `(&K, &mut V)` or `(&K,)` whose field `0` is `&K`.
+    ArgsTuple { key_ty: TypeId },
+    /// Holds a `&[K]` slice referencing `self.keys` (valid for indexing by loop index `i`).
+    KeysSlice,
+    /// Holds a `&mut [V]` slice referencing `self.vals` (unused in pure key predicates).
+    ValsSlice,
+    /// Holds an unused `&mut V` / `&V` element reference derived from `ValsSlice`; any read or
+    /// write through it fails closed.
+    DeadValRef,
+    /// Holds the loop index `i`.
+    LoopIdx,
+}
+
+fn eval_mir_place_for_retain(
+    place: &Place,
+    env: &BTreeMap<LocalId, MirRetainVal>,
+    types: &TypeTable,
+    interns: &Interns,
+    body: &FnBody,
+    key_peeled: TypeId,
+    loop_idx_local: Option<LocalId>,
+) -> Option<MirRetainVal> {
+    let mut cur = env.get(&place.local)?.clone();
+    let mut cur_ty = body.locals.get(place.local)?.ty;
+    for proj in &place.projection {
+        match proj {
+            Projection::Deref => match cur {
+                MirRetainVal::RefTo { expr, pointee_ty } => {
+                    cur = MirRetainVal::Expr {
+                        expr,
+                        ty: pointee_ty,
+                    };
+                    cur_ty = pointee_ty;
+                }
+                MirRetainVal::Expr { expr, ty } => {
+                    let p_ty = types.peeled(ty);
+                    let TypeKind::Reference {
+                        pointee,
+                        mutable: false,
+                    } = types.get(p_ty)?.kind
+                    else {
+                        return None;
+                    };
+                    let pt_peeled = types.peeled(pointee);
+                    let pt_desc = types.get(pt_peeled)?;
+                    if pt_desc.js.is_indirect {
+                        cur = MirRetainVal::Expr { expr, ty: pointee };
+                    } else if is_scalar_inline_retain_ty(types, pointee) {
+                        cur = MirRetainVal::Expr {
+                            expr: InlinedRetainExpr::DerefSlot(Box::new(expr)),
+                            ty: pointee,
+                        };
+                    } else {
+                        return None;
+                    }
+                    cur_ty = pointee;
+                }
+                MirRetainVal::KeysSlice | MirRetainVal::ValsSlice => {
+                    let TypeKind::Reference { pointee, .. } = types.get(types.peeled(cur_ty))?.kind
+                    else {
+                        return None;
+                    };
+                    cur_ty = pointee;
+                }
+                MirRetainVal::ArgsTuple { .. }
+                | MirRetainVal::DeadValRef
+                | MirRetainVal::LoopIdx => return None,
+            },
+            Projection::Index(idx_local) => {
+                if loop_idx_local != Some(*idx_local) {
+                    return None;
+                }
+                match cur {
+                    MirRetainVal::KeysSlice => {
+                        let TypeKind::Slice(elem_ty) = types.get(types.peeled(cur_ty))?.kind else {
+                            return None;
+                        };
+                        if types.peeled(elem_ty) != key_peeled {
+                            return None;
+                        }
+                        cur = MirRetainVal::Expr {
+                            expr: InlinedRetainExpr::Key,
+                            ty: elem_ty,
+                        };
+                        cur_ty = elem_ty;
+                    }
+                    MirRetainVal::ValsSlice => {
+                        let TypeKind::Slice(elem_ty) = types.get(types.peeled(cur_ty))?.kind else {
+                            return None;
+                        };
+                        cur = MirRetainVal::DeadValRef;
+                        cur_ty = elem_ty;
+                    }
+                    MirRetainVal::Expr { .. }
+                    | MirRetainVal::RefTo { .. }
+                    | MirRetainVal::ArgsTuple { .. }
+                    | MirRetainVal::DeadValRef
+                    | MirRetainVal::LoopIdx => return None,
+                }
+            }
+            Projection::Field { field, ty } => match cur {
+                MirRetainVal::Expr { expr, ty: base_ty } => {
+                    let (next_expr, next_ty) =
+                        project_closure_field_expr(types, interns, base_ty, expr, field.0)?;
+                    let resolved_ty = if types.get(*ty).is_some() {
+                        *ty
+                    } else {
+                        next_ty
+                    };
+                    cur = MirRetainVal::Expr {
+                        expr: next_expr,
+                        ty: resolved_ty,
+                    };
+                    cur_ty = resolved_ty;
+                }
+                MirRetainVal::ArgsTuple { key_ty } if field.0 == 0 => {
+                    cur = MirRetainVal::RefTo {
+                        expr: InlinedRetainExpr::Key,
+                        pointee_ty: key_ty,
+                    };
+                    cur_ty = *ty;
+                }
+                MirRetainVal::ArgsTuple { .. } if field.0 == 1 => {
+                    cur = MirRetainVal::DeadValRef;
+                    cur_ty = *ty;
+                }
+                MirRetainVal::RefTo { .. }
+                | MirRetainVal::ArgsTuple { .. }
+                | MirRetainVal::KeysSlice
+                | MirRetainVal::ValsSlice
+                | MirRetainVal::DeadValRef
+                | MirRetainVal::LoopIdx => return None,
+            },
+            Projection::ConstantIndex { .. }
+            | Projection::Subslice { .. }
+            | Projection::Downcast { .. }
+            | Projection::OpaqueCast(_)
+            | Projection::UnwrapUnsafeBinder(_) => return None,
+        }
+    }
+    Some(cur)
+}
+
+fn eval_mir_operand_for_retain(
+    op: &Operand,
+    env: &BTreeMap<LocalId, MirRetainVal>,
+    types: &TypeTable,
+    interns: &Interns,
+    body: &FnBody,
+    key_peeled: TypeId,
+    loop_idx_local: Option<LocalId>,
+) -> Option<MirRetainVal> {
+    match &op.kind {
+        OperandKind::Copy(place) | OperandKind::Move(place) => {
+            eval_mir_place_for_retain(place, env, types, interns, body, key_peeled, loop_idx_local)
+        }
+        OperandKind::Constant(c) => {
+            let tree = match c {
+                Constant::Scalar { bits, width } => ConstTree::Scalar {
+                    bits: *bits,
+                    width: *width,
+                },
+                Constant::Memory(t) => t.clone(),
+                Constant::ZeroSized | Constant::String(_) | Constant::Pointer { .. } => {
+                    return None;
+                }
+            };
+            let expr = scalar_const_to_retain_expr(types, op.ty, &tree)?;
+            Some(MirRetainVal::Expr { expr, ty: op.ty })
+        }
+        OperandKind::RuntimeCheck(b) => Some(MirRetainVal::Expr {
+            expr: InlinedRetainExpr::ConstBool(*b),
+            ty: op.ty,
+        }),
+    }
+}
+
+fn eval_mir_binary_for_retain(
+    op: BinaryOp,
+    l: InlinedRetainExpr,
+    r: InlinedRetainExpr,
+    l_ty: TypeId,
+    r_ty: TypeId,
+    types: &TypeTable,
+) -> Option<(InlinedRetainExpr, TypeId)> {
+    if !is_scalar_inline_retain_ty(types, l_ty) || !is_scalar_inline_retain_ty(types, r_ty) {
+        return None;
+    }
+    let l_peeled = types.peeled(l_ty);
+    let r_peeled = types.peeled(r_ty);
+    if l_peeled != r_peeled {
+        return None;
+    }
+    let bool_ty = types
+        .iter()
+        .find_map(|d| (d.kind == TypeKind::Bool).then_some(d.id))
+        .unwrap_or(l_ty);
+    let (unsigned_u32, signed_i32) = match types.get(l_peeled).map(|d| &d.kind) {
+        Some(TypeKind::Integer {
+            signed: false,
+            width: IntWidth::W32,
+        }) => (true, false),
+        Some(TypeKind::Integer {
+            signed: true,
+            width: IntWidth::W32,
+        }) => (false, true),
+        _ => (false, false),
+    };
+    let (js_op, res_ty) = match op {
+        BinaryOp::Eq => (BinOp::StrictEq, bool_ty),
+        BinaryOp::Ne => (BinOp::StrictNe, bool_ty),
+        BinaryOp::Lt => (BinOp::Lt, bool_ty),
+        BinaryOp::Le => (BinOp::Le, bool_ty),
+        BinaryOp::Gt => (BinOp::Gt, bool_ty),
+        BinaryOp::Ge => (BinOp::Ge, bool_ty),
+        BinaryOp::BitAnd => (BinOp::BitAnd, l_ty),
+        BinaryOp::BitOr => (BinOp::BitOr, l_ty),
+        BinaryOp::BitXor => (BinOp::BitXor, l_ty),
+        BinaryOp::Add
+        | BinaryOp::AddUnchecked
+        | BinaryOp::AddWithOverflow
+        | BinaryOp::Sub
+        | BinaryOp::SubUnchecked
+        | BinaryOp::SubWithOverflow
+        | BinaryOp::Mul
+        | BinaryOp::MulUnchecked
+        | BinaryOp::MulWithOverflow
+        | BinaryOp::Div
+        | BinaryOp::Rem
+        | BinaryOp::Shl
+        | BinaryOp::ShlUnchecked
+        | BinaryOp::Shr
+        | BinaryOp::ShrUnchecked
+        | BinaryOp::Cmp
+        | BinaryOp::Offset => return None,
+    };
+    let apply_u32 = matches!(js_op, BinOp::BitAnd | BinOp::BitOr | BinOp::BitXor) && unsigned_u32;
+    let apply_i32 = matches!(js_op, BinOp::BitAnd | BinOp::BitOr | BinOp::BitXor) && signed_i32;
+    Some((
+        InlinedRetainExpr::Binary {
+            op: js_op,
+            l: Box::new(l),
+            r: Box::new(r),
+            unsigned_u32: apply_u32,
+            signed_i32: apply_i32,
+        },
+        res_ty,
+    ))
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "MIR retain block stepper needs block, env, type tables, body, key type, loop index, and prefix mode"
+)]
+fn step_mir_retain_block_stmts(
+    block: &mires_object::jir::semantic::BasicBlock,
+    env: &mut BTreeMap<LocalId, MirRetainVal>,
+    types: &TypeTable,
+    interns: &Interns,
+    body: &FnBody,
+    key_peeled: TypeId,
+    loop_idx_local: Option<LocalId>,
+    allow_unused_vals_setup: bool,
+) -> bool {
+    for stmt in &block.statements {
+        match &stmt.kind {
+            StatementKind::StorageLive(_) | StatementKind::StorageDead(_) | StatementKind::Nop => {}
+            StatementKind::Assign { destination, value } => {
+                // Reject any write through a pointer/field (e.g., mutating closure captures or `*v`).
+                if !destination.projection.is_empty() {
+                    return false;
+                }
+                let next_val = match value {
+                    Rvalue::Use(op) => eval_mir_operand_for_retain(
+                        op,
+                        env,
+                        types,
+                        interns,
+                        body,
+                        key_peeled,
+                        loop_idx_local,
+                    ),
+                    Rvalue::CopyForDeref(place) => eval_mir_place_for_retain(
+                        place,
+                        env,
+                        types,
+                        interns,
+                        body,
+                        key_peeled,
+                        loop_idx_local,
+                    ),
+                    Rvalue::Reference {
+                        kind: BorrowKind::Shared | BorrowKind::FakeShallow | BorrowKind::FakeDeep,
+                        place,
+                    } => {
+                        match eval_mir_place_for_retain(
+                            place,
+                            env,
+                            types,
+                            interns,
+                            body,
+                            key_peeled,
+                            loop_idx_local,
+                        ) {
+                            Some(MirRetainVal::Expr { expr, ty }) => Some(MirRetainVal::RefTo {
+                                expr,
+                                pointee_ty: ty,
+                            }),
+                            Some(MirRetainVal::DeadValRef) => Some(MirRetainVal::DeadValRef),
+                            _ => None,
+                        }
+                    }
+                    Rvalue::Reference {
+                        kind: BorrowKind::Mutable | BorrowKind::TwoPhase,
+                        place,
+                    } => {
+                        if allow_unused_vals_setup && place.local == LocalId(1) {
+                            // Tolerate dead `&mut self.vals` preparation before `NativeVecAsMutSlice`
+                            // inside `HashMap::retain`'s loop body; value is intentionally unbound so
+                            // any actual use of it in the predicate fails closed.
+                            env.remove(&destination.local);
+                            continue;
+                        }
+                        if place.projection.as_slice() == [Projection::Deref]
+                            && matches!(env.get(&place.local), Some(MirRetainVal::DeadValRef))
+                        {
+                            Some(MirRetainVal::DeadValRef)
+                        } else {
+                            match eval_mir_place_for_retain(
+                                place,
+                                env,
+                                types,
+                                interns,
+                                body,
+                                key_peeled,
+                                loop_idx_local,
+                            ) {
+                                // Read-only `&mut f` created when rustc inlines `FnMut::call_mut`;
+                                // any write through the borrow fails closed via
+                                // `!destination.projection.is_empty()`.
+                                Some(MirRetainVal::Expr { expr, ty }) => {
+                                    Some(MirRetainVal::RefTo {
+                                        expr,
+                                        pointee_ty: ty,
+                                    })
+                                }
+                                // Dead `&mut (*vals_slice)[i]` from `f(&self.keys[i], &mut self.vals[i])`;
+                                // any read or write through it fails closed.
+                                Some(MirRetainVal::DeadValRef) => Some(MirRetainVal::DeadValRef),
+                                _ => None,
+                            }
+                        }
+                    }
+                    Rvalue::Binary { op, left, right } => {
+                        let lv = eval_mir_operand_for_retain(
+                            left,
+                            env,
+                            types,
+                            interns,
+                            body,
+                            key_peeled,
+                            loop_idx_local,
+                        );
+                        let rv = eval_mir_operand_for_retain(
+                            right,
+                            env,
+                            types,
+                            interns,
+                            body,
+                            key_peeled,
+                            loop_idx_local,
+                        );
+                        match (lv, rv) {
+                            (
+                                Some(MirRetainVal::Expr { expr: le, ty: lt }),
+                                Some(MirRetainVal::Expr { expr: re, ty: rt }),
+                            ) => eval_mir_binary_for_retain(*op, le, re, lt, rt, types)
+                                .map(|(expr, ty)| MirRetainVal::Expr { expr, ty }),
+                            _ => None,
+                        }
+                    }
+                    Rvalue::Unary {
+                        op: UnaryOp::Not,
+                        value: op,
+                    } => match eval_mir_operand_for_retain(
+                        op,
+                        env,
+                        types,
+                        interns,
+                        body,
+                        key_peeled,
+                        loop_idx_local,
+                    ) {
+                        Some(MirRetainVal::Expr { expr, ty })
+                            if types
+                                .get(types.peeled(ty))
+                                .is_some_and(|d| d.kind == TypeKind::Bool) =>
+                        {
+                            Some(MirRetainVal::Expr {
+                                expr: InlinedRetainExpr::Not(Box::new(expr)),
+                                ty,
+                            })
+                        }
+                        _ => None,
+                    },
+                    Rvalue::Unary {
+                        op: UnaryOp::PtrMetadata,
+                        ..
+                    } if allow_unused_vals_setup => {
+                        // Bounds check metadata for `self.keys`/`self.vals` slice length.
+                        env.remove(&destination.local);
+                        continue;
+                    }
+                    Rvalue::Repeat { .. }
+                    | Rvalue::Reference { .. }
+                    | Rvalue::RawPointer { .. }
+                    | Rvalue::Cast { .. }
+                    | Rvalue::Unary { .. }
+                    | Rvalue::Discriminant(_)
+                    | Rvalue::Aggregate { .. }
+                    | Rvalue::WrapUnsafeBinder(_)
+                    | Rvalue::Reborrow { .. } => None,
+                };
+                match next_val {
+                    Some(v) => {
+                        env.insert(destination.local, v);
+                    }
+                    None if allow_unused_vals_setup => {
+                        // Only unbind locals for non-mutating reads (like `self.vals` bounds check
+                        // comparisons); still reject calls/writes/derefs of unknown pointers.
+                        let is_pure_bounds_read = matches!(
+                            value,
+                            Rvalue::Binary {
+                                op: BinaryOp::Lt,
+                                ..
+                            } | Rvalue::Use(_)
+                                | Rvalue::Reference {
+                                    kind: BorrowKind::Shared,
+                                    ..
+                                }
+                        );
+                        if !is_pure_bounds_read {
+                            return false;
+                        }
+                        env.remove(&destination.local);
+                    }
+                    None => return false,
+                }
+            }
+            StatementKind::SetDiscriminant { .. }
+            | StatementKind::Assume(_)
+            | StatementKind::CopyNonOverlapping { .. } => return false,
+        }
+    }
+    true
+}
+
+/// Evaluates an acyclic MIR predicate CFG rooted at `bb` into a single boolean
+/// [`InlinedRetainExpr`] whose `true` paths land strictly on `keep_bb` and `false` paths land
+/// strictly on `remove_bb` (or, for a standalone closure body, returns `_0: bool`).
+#[expect(
+    clippy::too_many_arguments,
+    reason = "bounded recursive CFG evaluator carries MIR body, type tables, env, and keep/remove targets"
+)]
+fn eval_mir_pred_cfg(
+    body: &FnBody,
+    types: &TypeTable,
+    interns: &Interns,
+    bb: BlockId,
+    mut env: BTreeMap<LocalId, MirRetainVal>,
+    key_peeled: TypeId,
+    loop_idx_local: Option<LocalId>,
+    targets: Option<(BlockId, BlockId)>,
+    depth: u8,
+    visited: &mut BTreeSet<BlockId>,
+) -> Option<InlinedRetainExpr> {
+    if depth == 0 || !visited.insert(bb) {
+        return None;
+    }
+    if let Some((keep_bb, remove_bb)) = targets {
+        if bb == keep_bb {
+            visited.remove(&bb);
+            return Some(InlinedRetainExpr::ConstBool(true));
+        }
+        if bb == remove_bb {
+            visited.remove(&bb);
+            return Some(InlinedRetainExpr::ConstBool(false));
+        }
+    }
+    let block = body.blocks.get(bb)?;
+    if block.cleanup {
+        visited.remove(&bb);
+        return None;
+    }
+    if !step_mir_retain_block_stmts(
+        block,
+        &mut env,
+        types,
+        interns,
+        body,
+        key_peeled,
+        loop_idx_local,
+        false,
+    ) {
+        visited.remove(&bb);
+        return None;
+    }
+    let res = match &block.terminator {
+        Terminator::Goto(next) => eval_mir_pred_cfg(
+            body,
+            types,
+            interns,
+            *next,
+            env,
+            key_peeled,
+            loop_idx_local,
+            targets,
+            depth - 1,
+            visited,
+        ),
+        Terminator::Return if targets.is_none() => match env.get(&LocalId(0)) {
+            Some(MirRetainVal::Expr { expr, ty })
+                if types
+                    .get(types.peeled(*ty))
+                    .is_some_and(|d| d.kind == TypeKind::Bool) =>
+            {
+                Some(expr.clone())
+            }
+            _ => None,
+        },
+        Terminator::Switch {
+            discriminant,
+            targets: switch_targets,
+            otherwise,
+        } => {
+            if switch_targets.len() != 1 || switch_targets[0].0 != 0 {
+                visited.remove(&bb);
+                return None;
+            }
+            let cond_val = eval_mir_operand_for_retain(
+                discriminant,
+                &env,
+                types,
+                interns,
+                body,
+                key_peeled,
+                loop_idx_local,
+            )?;
+            let MirRetainVal::Expr {
+                expr: cond_expr,
+                ty: cond_ty,
+            } = cond_val
+            else {
+                visited.remove(&bb);
+                return None;
+            };
+            if types.get(types.peeled(cond_ty)).map(|d| &d.kind) != Some(&TypeKind::Bool) {
+                visited.remove(&bb);
+                return None;
+            }
+            let false_bb = switch_targets[0].1;
+            let true_bb = *otherwise;
+            let t_expr = eval_mir_pred_cfg(
+                body,
+                types,
+                interns,
+                true_bb,
+                env.clone(),
+                key_peeled,
+                loop_idx_local,
+                targets,
+                depth - 1,
+                visited,
+            )?;
+            let f_expr = eval_mir_pred_cfg(
+                body,
+                types,
+                interns,
+                false_bb,
+                env,
+                key_peeled,
+                loop_idx_local,
+                targets,
+                depth - 1,
+                visited,
+            )?;
+            Some(simplify_retain_bool_branch(cond_expr, t_expr, f_expr))
+        }
+        Terminator::Return
+        | Terminator::Unreachable
+        | Terminator::Call(_)
+        | Terminator::Drop { .. }
+        | Terminator::Assert { .. }
+        | Terminator::UnwindResume
+        | Terminator::UnwindTerminate(_)
+        | Terminator::FalseEdge { .. }
+        | Terminator::FalseUnwind { .. } => None,
+    };
+    visited.remove(&bb);
+    res
+}
+
+fn simplify_retain_bool_branch(
+    cond: InlinedRetainExpr,
+    t_branch: InlinedRetainExpr,
+    f_branch: InlinedRetainExpr,
+) -> InlinedRetainExpr {
+    match (t_branch, f_branch) {
+        (InlinedRetainExpr::ConstBool(true), InlinedRetainExpr::ConstBool(false)) => cond,
+        (InlinedRetainExpr::ConstBool(false), InlinedRetainExpr::ConstBool(true)) => {
+            InlinedRetainExpr::Not(Box::new(cond))
+        }
+        (InlinedRetainExpr::ConstBool(true), InlinedRetainExpr::ConstBool(true)) => {
+            InlinedRetainExpr::ConstBool(true)
+        }
+        (InlinedRetainExpr::ConstBool(false), InlinedRetainExpr::ConstBool(false)) => {
+            InlinedRetainExpr::ConstBool(false)
+        }
+        (t, InlinedRetainExpr::ConstBool(false)) => {
+            InlinedRetainExpr::And(Box::new(cond), Box::new(t))
+        }
+        (InlinedRetainExpr::ConstBool(true), f) => {
+            InlinedRetainExpr::Or(Box::new(cond), Box::new(f))
+        }
+        (InlinedRetainExpr::ConstBool(false), f) => InlinedRetainExpr::And(
+            Box::new(InlinedRetainExpr::Not(Box::new(cond))),
+            Box::new(f),
+        ),
+        (t, InlinedRetainExpr::ConstBool(true)) => InlinedRetainExpr::Or(
+            Box::new(InlinedRetainExpr::Not(Box::new(cond))),
+            Box::new(t),
+        ),
+        (t, f) => InlinedRetainExpr::Or(
+            Box::new(InlinedRetainExpr::And(Box::new(cond.clone()), Box::new(t))),
+            Box::new(InlinedRetainExpr::And(
+                Box::new(InlinedRetainExpr::Not(Box::new(cond))),
+                Box::new(f),
+            )),
+        ),
+    }
+}
+
+/// Attempts to extract a pure scalar key predicate from a non-inlined `FnMut::call_mut` closure
+/// body so Tier-1 `HashMap::retain` / `HashSet::retain` can evaluate the predicate inline with
+/// zero closure call and zero key-slot allocation.
+fn extract_pure_closure_key_pred(
+    callee_item: &LinkItem,
+    f_peeled: TypeId,
+    k_peeled: TypeId,
+    call_abi: RetainCallAbi,
+) -> Option<InlinedRetainExpr> {
+    let interns = callee_item.jir.interns()?;
+    let types = &interns.types;
+    if !is_scalar_inline_retain_ty(types, k_peeled) {
+        return None;
+    }
+    let body = callee_item.jir.body()?.as_fn()?;
+    if body.signature.arguments.len() < 2 {
+        return None;
+    }
+    let mut env = BTreeMap::new();
+    env.insert(
+        LocalId(1),
+        MirRetainVal::RefTo {
+            expr: InlinedRetainExpr::ClosureArg,
+            pointee_ty: f_peeled,
+        },
+    );
+    match call_abi {
+        RetainCallAbi::Positional => {
+            env.insert(
+                LocalId(2),
+                MirRetainVal::RefTo {
+                    expr: InlinedRetainExpr::Key,
+                    pointee_ty: k_peeled,
+                },
+            );
+            if body.signature.arguments.len() >= 3 {
+                env.insert(LocalId(3), MirRetainVal::DeadValRef);
+            }
+        }
+        RetainCallAbi::Tuple => {
+            env.insert(LocalId(2), MirRetainVal::ArgsTuple { key_ty: k_peeled });
+        }
+    }
+    let mut visited = BTreeSet::new();
+    eval_mir_pred_cfg(
+        body,
+        types,
+        interns,
+        BlockId(0),
+        env,
+        k_peeled,
+        None,
+        None,
+        12,
+        &mut visited,
+    )
+}
+
+/// Verifies a rustc-inlined `HashMap::retain` / `HashSet::retain` MIR body whose predicate was
+/// inlined away (leaving no `Terminator::Call` to `FnMut::call_mut`) and extracts the exact pure
+/// scalar key predicate expression.
+///
+/// Fails closed (`None`) unless the body strictly matches `mires-std`'s dense retain loop skeleton
+/// (`i = 0; while i < keys.len() { if pure_key_pred(keys[i], f) { i += 1; } else {
+/// remove_dense_entry_at(self, i); } }`) with zero mutations of `f` or `vals` and zero arbitrary
+/// calls or side effects.
+#[expect(
+    clippy::too_many_lines,
+    reason = "single-pass MIR verification of inlined HashMap/HashSet::retain loop skeleton and predicate CFG"
+)]
+fn extract_inlined_retain_key_pred(
+    body: &FnBody,
+    interns: &Interns,
+    table: &BTreeMap<JsName, LinkItem>,
+    k_peeled: TypeId,
+    f_ty: TypeId,
+) -> Option<InlinedRetainExpr> {
+    let types = &interns.types;
+    if !is_scalar_inline_retain_ty(types, k_peeled) {
+        return None;
+    }
+    if body.blocks.len() < 5 || body.blocks.len() > 48 {
+        return None;
+    }
+
+    // 1. Identify `remove_bb` (unique non-cleanup block calling `remove_dense_entry_at(self, i)`
+    //    and returning to `loop_hdr`) and loop index local `idx_local`.
+    let mut remove_info: Option<(BlockId, BlockId, LocalId)> = None;
+    for (bb_id, block) in body.blocks.iter_enumerated() {
+        if block.cleanup {
+            continue;
+        }
+        let Terminator::Call(call) = &block.terminator else {
+            continue;
+        };
+        let Callee::Direct(callee_ref) = &call.callee else {
+            continue;
+        };
+        let Some(link_str) = interns.str(callee_ref.link_name) else {
+            continue;
+        };
+        let is_remove_dense = table
+            .get(link_str)
+            .and_then(|it| {
+                it.jir
+                    .interns()
+                    .map(|ci| semantic_ops::item_origin_info(it, ci).1)
+            })
+            .is_some_and(|p| p.contains("remove_dense_entry_at"))
+            || link_str.contains("remove_dense_entry_at");
+        if !is_remove_dense {
+            continue;
+        }
+        let next_hdr = call.target?;
+        if call.arguments.len() != 2 {
+            return None;
+        }
+        let (OperandKind::Copy(idx_place) | OperandKind::Move(idx_place)) = &call.arguments[1].kind
+        else {
+            return None;
+        };
+        if !idx_place.projection.is_empty() {
+            return None;
+        }
+        // Only allow pure reborrows of `LocalId(1)` (`&mut *self`) and storage markers in `remove_bb`.
+        for stmt in &block.statements {
+            match &stmt.kind {
+                StatementKind::StorageLive(_)
+                | StatementKind::StorageDead(_)
+                | StatementKind::Nop => {}
+                StatementKind::Assign {
+                    destination,
+                    value:
+                        Rvalue::Reference {
+                            kind: BorrowKind::Mutable | BorrowKind::TwoPhase,
+                            place,
+                        }
+                        | Rvalue::Use(Operand {
+                            kind: OperandKind::Copy(place) | OperandKind::Move(place),
+                            ..
+                        }),
+                } if destination.projection.is_empty() && place.local == LocalId(1) => {}
+                StatementKind::Assign { .. }
+                | StatementKind::SetDiscriminant { .. }
+                | StatementKind::Assume(_)
+                | StatementKind::CopyNonOverlapping { .. } => return None,
+            }
+        }
+        if remove_info.is_some() {
+            return None;
+        }
+        remove_info = Some((bb_id, next_hdr, idx_place.local));
+    }
+    let (remove_bb, loop_hdr, idx_local) = remove_info?;
+
+    // 2. Verify `bb0` initializes `idx_local = 0` and jumps to `loop_hdr`, capturing any simple
+    //    `Copy`/`Move` aliases of closure arg `LocalId(2)` hoisted into `bb0`.
+    let mut base_env = BTreeMap::new();
+    base_env.insert(
+        LocalId(2),
+        MirRetainVal::Expr {
+            expr: InlinedRetainExpr::ClosureArg,
+            ty: f_ty,
+        },
+    );
+    let bb0 = body.blocks.get(BlockId(0))?;
+    let mut saw_idx_zero = false;
+    for stmt in &bb0.statements {
+        match &stmt.kind {
+            StatementKind::StorageLive(_) | StatementKind::StorageDead(_) | StatementKind::Nop => {}
+            StatementKind::Assign { destination, value } if destination.projection.is_empty() => {
+                if destination.local == idx_local {
+                    if let Rvalue::Use(Operand {
+                        kind: OperandKind::Constant(c),
+                        ..
+                    }) = value
+                    {
+                        if matches!(
+                            c,
+                            Constant::Scalar { bits: 0, .. }
+                                | Constant::Memory(ConstTree::Scalar { bits: 0, .. })
+                        ) {
+                            saw_idx_zero = true;
+                            base_env.insert(idx_local, MirRetainVal::LoopIdx);
+                            continue;
+                        }
+                    }
+                    return None;
+                }
+                match value {
+                    Rvalue::Use(op) => {
+                        let v = eval_mir_operand_for_retain(
+                            op,
+                            &base_env,
+                            types,
+                            interns,
+                            body,
+                            k_peeled,
+                            Some(idx_local),
+                        )?;
+                        base_env.insert(destination.local, v);
+                    }
+                    Rvalue::Repeat { .. }
+                    | Rvalue::Reference { .. }
+                    | Rvalue::RawPointer { .. }
+                    | Rvalue::Cast { .. }
+                    | Rvalue::Binary { .. }
+                    | Rvalue::Unary { .. }
+                    | Rvalue::Discriminant(_)
+                    | Rvalue::Aggregate { .. }
+                    | Rvalue::CopyForDeref(_)
+                    | Rvalue::WrapUnsafeBinder(_)
+                    | Rvalue::Reborrow { .. } => return None,
+                }
+            }
+            StatementKind::Assign { .. }
+            | StatementKind::SetDiscriminant { .. }
+            | StatementKind::Assume(_)
+            | StatementKind::CopyNonOverlapping { .. } => return None,
+        }
+    }
+    if !saw_idx_zero || bb0.terminator != Terminator::Goto(loop_hdr) {
+        return None;
+    }
+
+    // 3. Verify `loop_hdr` checks `idx_local < self.keys.len()` (stepping past optional
+    //    `VecLen`/`NativeVecLen` call block) and switches to `exit_bb` (`Return`) vs `body_start`.
+    let mut hdr_bb = loop_hdr;
+    let mut hdr_seen = BTreeSet::new();
+    let (exit_bb, body_start) = loop {
+        if !hdr_seen.insert(hdr_bb) || hdr_seen.len() > 4 {
+            return None;
+        }
+        let hb = body.blocks.get(hdr_bb)?;
+        if hb.cleanup {
+            return None;
+        }
+        match &hb.terminator {
+            Terminator::Call(call)
+                if matches!(
+                    call.semantic,
+                    CallSemantic::Standard(StandardOperation::VecLen)
+                ) =>
+            {
+                hdr_bb = call.target?;
+            }
+            Terminator::Goto(next) => {
+                hdr_bb = *next;
+            }
+            Terminator::Switch {
+                targets: hdr_targets,
+                otherwise,
+                ..
+            } if hdr_targets.len() == 1 && hdr_targets[0].0 == 0 => {
+                break (hdr_targets[0].1, *otherwise);
+            }
+            Terminator::Switch { .. }
+            | Terminator::Return
+            | Terminator::Unreachable
+            | Terminator::Call(_)
+            | Terminator::Drop { .. }
+            | Terminator::Assert { .. }
+            | Terminator::UnwindResume
+            | Terminator::UnwindTerminate(_)
+            | Terminator::FalseEdge { .. }
+            | Terminator::FalseUnwind { .. } => return None,
+        }
+    };
+    // Verify `exit_bb` only performs storage cleanup / drops of `LocalId(2)` (or pure `Return`).
+    let mut cur_exit = exit_bb;
+    for _ in 0..4 {
+        let eb = body.blocks.get(cur_exit)?;
+        if eb.cleanup {
+            return None;
+        }
+        for stmt in &eb.statements {
+            if !matches!(
+                stmt.kind,
+                StatementKind::StorageLive(_) | StatementKind::StorageDead(_) | StatementKind::Nop
+            ) {
+                return None;
+            }
+        }
+        match &eb.terminator {
+            Terminator::Return => break,
+            Terminator::Goto(next) => cur_exit = *next,
+            Terminator::Drop {
+                place,
+                target,
+                glue: DropGlue::None | DropGlue::Direct(_),
+                ..
+            } if place.local == LocalId(2) && place.projection.is_empty() => {
+                cur_exit = *target;
+            }
+            Terminator::Switch { .. }
+            | Terminator::Unreachable
+            | Terminator::Call(_)
+            | Terminator::Drop { .. }
+            | Terminator::Assert { .. }
+            | Terminator::UnwindResume
+            | Terminator::UnwindTerminate(_)
+            | Terminator::FalseEdge { .. }
+            | Terminator::FalseUnwind { .. } => return None,
+        }
+    }
+    if body.blocks.get(cur_exit)?.terminator != Terminator::Return {
+        return None;
+    }
+
+    // 4. Identify `keep_bb`: the unique non-cleanup block that computes `idx_local += 1` (with
+    //    optional overflow assert) and jumps back to `loop_hdr`.
+    let mut keep_bb = None;
+    for (bb_id, block) in body.blocks.iter_enumerated() {
+        if block.cleanup || bb_id == BlockId(0) || bb_id == loop_hdr || bb_id == remove_bb {
+            continue;
+        }
+        let mut updates_idx_by_one = false;
+        let mut only_idx_step = true;
+        for stmt in &block.statements {
+            match &stmt.kind {
+                StatementKind::StorageLive(_)
+                | StatementKind::StorageDead(_)
+                | StatementKind::Nop => {}
+                StatementKind::Assign { destination, value }
+                    if destination.projection.is_empty() =>
+                {
+                    let is_add_one = matches!(
+                        value,
+                        Rvalue::Binary {
+                            op: BinaryOp::Add | BinaryOp::AddUnchecked | BinaryOp::AddWithOverflow,
+                            left: Operand {
+                                kind: OperandKind::Copy(lp) | OperandKind::Move(lp),
+                                ..
+                            },
+                            right: Operand {
+                                kind: OperandKind::Constant(rc),
+                                ..
+                            },
+                        } if lp.local == idx_local
+                            && lp.projection.is_empty()
+                            && matches!(
+                                rc,
+                                Constant::Scalar { bits: 1, .. }
+                                    | Constant::Memory(ConstTree::Scalar { bits: 1, .. })
+                            )
+                    );
+                    if is_add_one {
+                        updates_idx_by_one = true;
+                    } else if destination.local == idx_local && matches!(value, Rvalue::Use(_)) {
+                        // e.g. `idx_local = move tmp.0` after `AddWithOverflow`.
+                    } else {
+                        only_idx_step = false;
+                    }
+                }
+                StatementKind::Assign { .. }
+                | StatementKind::SetDiscriminant { .. }
+                | StatementKind::Assume(_)
+                | StatementKind::CopyNonOverlapping { .. } => only_idx_step = false,
+            }
+        }
+        if !updates_idx_by_one || !only_idx_step {
+            continue;
+        }
+        let reaches_hdr = match &block.terminator {
+            Terminator::Goto(t) => *t == loop_hdr,
+            Terminator::Assert {
+                message: AssertMessage::Overflow { .. },
+                target,
+                ..
+            } => body.blocks.get(*target).is_some_and(|nb| {
+                nb.terminator == Terminator::Goto(loop_hdr)
+                    && nb.statements.iter().all(|s| match &s.kind {
+                        StatementKind::StorageLive(_)
+                        | StatementKind::StorageDead(_)
+                        | StatementKind::Nop => true,
+                        StatementKind::Assign { destination, value } => {
+                            destination.local == idx_local
+                                && destination.projection.is_empty()
+                                && matches!(value, Rvalue::Use(_))
+                        }
+                        StatementKind::SetDiscriminant { .. }
+                        | StatementKind::Assume(_)
+                        | StatementKind::CopyNonOverlapping { .. } => false,
+                    })
+            }),
+            Terminator::Switch { .. }
+            | Terminator::Return
+            | Terminator::Unreachable
+            | Terminator::Call(_)
+            | Terminator::Drop { .. }
+            | Terminator::Assert { .. }
+            | Terminator::UnwindResume
+            | Terminator::UnwindTerminate(_)
+            | Terminator::FalseEdge { .. }
+            | Terminator::FalseUnwind { .. } => false,
+        };
+        if reaches_hdr {
+            if keep_bb.is_some() {
+                return None;
+            }
+            keep_bb = Some(bb_id);
+        }
+    }
+    let keep_bb = keep_bb?;
+
+    // 5. Walk the linear loop-body prefix from `body_start` across `NativeVecAsSlice` / `VecAsSlice`
+    //    / `VecIndex` (binding `KeysSlice` or `&K`), `NativeVecAsMutSlice` / `VecAsMutSlice` /
+    //    `VecIndexMut` (binding `ValsSlice` / `DeadValRef`), and their `BoundsCheck` asserts until
+    //    we reach the predicate block.
+    let mut env = base_env;
+    let mut cur_bb = body_start;
+    let mut saw_keys_slice = false;
+    let mut prefix_seen = BTreeSet::new();
+    for _ in 0..12 {
+        if !prefix_seen.insert(cur_bb) {
+            return None;
+        }
+        let block = body.blocks.get(cur_bb)?;
+        if block.cleanup {
+            return None;
+        }
+        match &block.terminator {
+            Terminator::Call(call) => {
+                if !step_mir_retain_block_stmts(
+                    block,
+                    &mut env,
+                    types,
+                    interns,
+                    body,
+                    k_peeled,
+                    Some(idx_local),
+                    true,
+                ) {
+                    return None;
+                }
+                let next_bb = call.target?;
+                match call.semantic {
+                    CallSemantic::Standard(
+                        StandardOperation::NativeVecAsSlice | StandardOperation::VecAsSlice,
+                    ) => {
+                        let dest = &call.destination;
+                        if !dest.projection.is_empty() {
+                            return None;
+                        }
+                        let TypeKind::Reference { pointee, .. } =
+                            types.get(types.peeled(dest.ty))?.kind
+                        else {
+                            return None;
+                        };
+                        let TypeKind::Slice(elem_ty) = types.get(types.peeled(pointee))?.kind
+                        else {
+                            return None;
+                        };
+                        if types.peeled(elem_ty) == k_peeled {
+                            env.insert(dest.local, MirRetainVal::KeysSlice);
+                            saw_keys_slice = true;
+                        }
+                    }
+                    CallSemantic::Standard(StandardOperation::VecIndex) => {
+                        let dest = &call.destination;
+                        if !dest.projection.is_empty() || call.arguments.len() != 2 {
+                            return None;
+                        }
+                        let (OperandKind::Copy(ip) | OperandKind::Move(ip)) =
+                            &call.arguments[1].kind
+                        else {
+                            return None;
+                        };
+                        if ip.local != idx_local || !ip.projection.is_empty() {
+                            return None;
+                        }
+                        let TypeKind::Reference {
+                            pointee,
+                            mutable: false,
+                        } = types.get(types.peeled(dest.ty))?.kind
+                        else {
+                            return None;
+                        };
+                        if types.peeled(pointee) != k_peeled {
+                            return None;
+                        }
+                        env.insert(
+                            dest.local,
+                            MirRetainVal::RefTo {
+                                expr: InlinedRetainExpr::Key,
+                                pointee_ty: pointee,
+                            },
+                        );
+                        saw_keys_slice = true;
+                    }
+                    CallSemantic::Standard(
+                        StandardOperation::NativeVecAsMutSlice | StandardOperation::VecAsMutSlice,
+                    ) => {
+                        let dest = &call.destination;
+                        if dest.projection.is_empty() {
+                            env.insert(dest.local, MirRetainVal::ValsSlice);
+                        }
+                    }
+                    CallSemantic::Standard(StandardOperation::VecIndexMut) => {
+                        let dest = &call.destination;
+                        if dest.projection.is_empty() {
+                            env.insert(dest.local, MirRetainVal::DeadValRef);
+                        }
+                    }
+                    CallSemantic::Ordinary
+                    | CallSemantic::GlobalAllocator
+                    | CallSemantic::RawParts
+                    | CallSemantic::Host(_)
+                    | CallSemantic::Standard(_) => return None,
+                }
+                cur_bb = next_bb;
+            }
+            Terminator::Assert {
+                message: AssertMessage::BoundsCheck { .. },
+                target,
+                ..
+            } => {
+                if !step_mir_retain_block_stmts(
+                    block,
+                    &mut env,
+                    types,
+                    interns,
+                    body,
+                    k_peeled,
+                    Some(idx_local),
+                    true,
+                ) {
+                    return None;
+                }
+                cur_bb = *target;
+            }
+            Terminator::Goto(_)
+            | Terminator::Switch { .. }
+            | Terminator::Return
+            | Terminator::Unreachable
+            | Terminator::Drop { .. }
+            | Terminator::Assert { .. }
+            | Terminator::UnwindResume
+            | Terminator::UnwindTerminate(_)
+            | Terminator::FalseEdge { .. }
+            | Terminator::FalseUnwind { .. } => break,
+        }
+    }
+    if !saw_keys_slice {
+        return None;
+    }
+
+    // 6. Evaluate the pure acyclic predicate CFG from `cur_bb` into `(keep_bb, remove_bb)`.
+    let mut visited = BTreeSet::new();
+    let pred_expr = eval_mir_pred_cfg(
+        body,
+        types,
+        interns,
+        cur_bb,
+        env,
+        k_peeled,
+        Some(idx_local),
+        Some((keep_bb, remove_bb)),
+        12,
+        &mut visited,
+    )?;
+    Some(pred_expr)
+}
+
+fn emit_inlined_retain_expr(expr: &InlinedRetainExpr, key_expr: &Expr, f_expr: &Expr) -> Expr {
+    match expr {
+        InlinedRetainExpr::Key => key_expr.clone(),
+        InlinedRetainExpr::ClosureArg => f_expr.clone(),
+        InlinedRetainExpr::ClosureField {
+            base,
+            prop,
+            index,
+            is_tuple,
+        } => {
+            let b = emit_inlined_retain_expr(base, key_expr, f_expr);
+            if *is_tuple {
+                jsast::index(b, jsast::num(f64::from(*index)))
+            } else if let Some(p) = prop {
+                jsast::member(b, p.as_str())
+            } else {
+                jsast::index(b, jsast::num(f64::from(*index)))
+            }
+        }
+        InlinedRetainExpr::DerefSlot(inner) => {
+            crate::ptr::slot_element(emit_inlined_retain_expr(inner, key_expr, f_expr))
+        }
+        InlinedRetainExpr::ConstNum(n) => jsast::num(*n),
+        InlinedRetainExpr::ConstBool(b) => jsast::boolean(*b),
+        InlinedRetainExpr::Binary {
+            op,
+            l,
+            r,
+            unsigned_u32,
+            signed_i32,
+        } => {
+            let raw = jsast::binary(
+                *op,
+                emit_inlined_retain_expr(l, key_expr, f_expr),
+                emit_inlined_retain_expr(r, key_expr, f_expr),
+            );
+            if *unsigned_u32 {
+                jsast::binary(BinOp::UShr, raw, jsast::num(0))
+            } else if *signed_i32 {
+                jsast::binary(BinOp::BitOr, raw, jsast::num(0))
+            } else {
+                raw
+            }
+        }
+        InlinedRetainExpr::Not(inner) => jsast::unary(
+            jsast::UnOp::Not,
+            emit_inlined_retain_expr(inner, key_expr, f_expr),
+        ),
+        InlinedRetainExpr::And(l, r) => jsast::binary(
+            BinOp::And,
+            emit_inlined_retain_expr(l, key_expr, f_expr),
+            emit_inlined_retain_expr(r, key_expr, f_expr),
+        ),
+        InlinedRetainExpr::Or(l, r) => jsast::binary(
+            BinOp::Or,
+            emit_inlined_retain_expr(l, key_expr, f_expr),
+            emit_inlined_retain_expr(r, key_expr, f_expr),
+        ),
+    }
 }
 
 fn is_ref_to_ty(table: &TypeTable, ty: TypeId, pointee_peeled: TypeId, mutable: bool) -> bool {
@@ -3812,7 +5406,7 @@ pub(super) fn resolve_retain_plan(
     let f_ty = sig.arguments[1];
     let f_peeled = types.peeled(f_ty);
 
-    let mut matched: Option<(JsName, RetainCallAbi)> = None;
+    let mut matched: Option<(JsName, RetainCallAbi, &LinkItem)> = None;
     for block in &body.blocks {
         let Terminator::Call(call) = &block.terminator else {
             continue;
@@ -3839,13 +5433,24 @@ pub(super) fn resolve_retain_plan(
             v_peeled,
         ) {
             match &matched {
-                None => matched = Some((callee_name.clone(), call_abi)),
-                Some((prev, prev_abi)) if prev == callee_name && *prev_abi == call_abi => {}
+                None => matched = Some((callee_name.clone(), call_abi, callee_item)),
+                Some((prev, prev_abi, _)) if prev == callee_name && *prev_abi == call_abi => {}
                 Some(_) => return None,
             }
         }
     }
-    let (call_mut, call_abi) = matched?;
+    let pred = if let Some((call_mut, call_abi, callee_item)) = matched {
+        if let Some(inline_expr) =
+            extract_pure_closure_key_pred(callee_item, f_peeled, k_peeled, call_abi)
+        {
+            RetainPredicate::Inline(inline_expr)
+        } else {
+            RetainPredicate::Call { call_mut, call_abi }
+        }
+    } else {
+        let inline_expr = extract_inlined_retain_key_pred(body, interns, table, k_peeled, f_ty)?;
+        RetainPredicate::Inline(inline_expr)
+    };
     let f_drop_glue =
         if crate::lower::semantic_ops::drop::element_drop_is_trivially_nonthrowing_with_rcfree(
             types,
@@ -3862,8 +5467,7 @@ pub(super) fn resolve_retain_plan(
             Some(JsName::from(glue.clone()))
         };
     Some(RetainPlan {
-        call_mut,
-        call_abi,
+        pred,
         f_ty,
         f_drop_glue,
     })
@@ -4063,15 +5667,34 @@ fn emit_retain_predicate_call(
     f_ref: Expr,
     k_ref: Expr,
     v_ref: Option<Expr>,
-) -> Expr {
-    let callee = jsast::id(plan.call_mut.as_str());
-    match (plan.call_abi, v_ref) {
-        (RetainCallAbi::Positional, Some(vr)) => jsast::call(callee, vec![f_ref, k_ref, vr]),
-        (RetainCallAbi::Positional, None) => jsast::call(callee, vec![f_ref, k_ref]),
-        (RetainCallAbi::Tuple, Some(vr)) => {
-            jsast::call(callee, vec![f_ref, jsast::array(vec![k_ref, vr])])
+    inline_key: Option<Expr>,
+) -> Result<Expr, String> {
+    match &plan.pred {
+        RetainPredicate::Call { call_mut, call_abi } => {
+            let callee = jsast::id(call_mut.as_str());
+            Ok(match (*call_abi, v_ref) {
+                (RetainCallAbi::Positional, Some(vr)) => {
+                    jsast::call(callee, vec![f_ref, k_ref, vr])
+                }
+                (RetainCallAbi::Positional, None) => jsast::call(callee, vec![f_ref, k_ref]),
+                (RetainCallAbi::Tuple, Some(vr)) => {
+                    jsast::call(callee, vec![f_ref, jsast::array(vec![k_ref, vr])])
+                }
+                (RetainCallAbi::Tuple, None) => {
+                    jsast::call(callee, vec![f_ref, jsast::array(vec![k_ref])])
+                }
+            })
         }
-        (RetainCallAbi::Tuple, None) => jsast::call(callee, vec![f_ref, jsast::array(vec![k_ref])]),
+        RetainPredicate::Inline(expr) => {
+            let key_expr = inline_key.ok_or_else(|| {
+                "legality.unsupported-retain inline predicate requires scalar key".to_owned()
+            })?;
+            Ok(emit_inlined_retain_expr(
+                expr,
+                &key_expr,
+                &jsast::id("$native1"),
+            ))
+        }
     }
 }
 
@@ -4176,7 +5799,9 @@ fn emit_retain_native_body(
     let mut prelude = vec![jsast::const_("$nm", recv_expr)];
     let f_ref = if f_desc.layout.is_zst() {
         retain_zst_ref(f_desc)
-    } else if f_desc.js.is_indirect {
+    } else if f_desc.js.is_indirect
+        || (matches!(plan.pred, RetainPredicate::Inline(_)) && plan.f_drop_glue.is_none())
+    {
         jsast::id("$native1")
     } else {
         prelude.push(jsast::const_(
@@ -4338,17 +5963,33 @@ fn emit_retain_js_map(
             ),
             jsast::const_("$rk", jsast::member(jsast::id("$ns"), "value")),
         ];
-        let k_ref = decode_retain_scalar_key(
-            types,
-            k_desc,
-            k_outer_desc,
-            newtype_prop,
-            jsast::id("$rk"),
-            false,
-            map_cfg.str_repr,
-        )
-        .ok_or_else(|| "legality.unsupported-retain non-reconstructible set key".to_owned())?;
-        let call_expr = emit_retain_predicate_call(plan, f_ref, k_ref, None);
+        let inline_key = (newtype_prop.is_none()
+            && !k_outer_desc.js.is_indirect
+            && matches!(
+                k_desc.kind,
+                TypeKind::Bool
+                    | TypeKind::Char
+                    | TypeKind::Integer {
+                        width: IntWidth::W8 | IntWidth::W16 | IntWidth::W32,
+                        ..
+                    }
+            ))
+        .then(|| jsast::id("$rk"));
+        let k_ref = if matches!(plan.pred, RetainPredicate::Inline(_)) {
+            jsast::undefined()
+        } else {
+            decode_retain_scalar_key(
+                types,
+                k_desc,
+                k_outer_desc,
+                newtype_prop,
+                jsast::id("$rk"),
+                false,
+                map_cfg.str_repr,
+            )
+            .ok_or_else(|| "legality.unsupported-retain non-reconstructible set key".to_owned())?
+        };
+        let call_expr = emit_retain_predicate_call(plan, f_ref, k_ref, None, inline_key)?;
         body.push(jsast::if_(
             jsast::unary(jsast::UnOp::Not, call_expr),
             vec![emit_delete_stmt()],
@@ -4369,15 +6010,18 @@ fn emit_retain_js_map(
                     "values",
                     vec![],
                 ),
-                jsast::method_call(jsast::member(nm, "m"), "values", vec![]),
+                jsast::method_call(jsast::member(nm.clone(), "m"), "values", vec![]),
             )
         } else {
-            jsast::method_call(nm, "values", vec![])
+            jsast::method_call(nm.clone(), "values", vec![])
         };
-        return Ok(vec![
-            jsast::const_("$nit", iter_init),
-            jsast::while_(jsast::boolean(true), body),
-        ]);
+        return Ok(vec![jsast::if_(
+            jsast::binary(BinOp::StrictNe, jsast::member(nm, "size"), jsast::num(0)),
+            vec![
+                jsast::const_("$nit", iter_init),
+                jsast::while_(jsast::boolean(true), body),
+            ],
+        )]);
     }
     let v_desc = v_desc.ok_or_else(|| "legality.missing-type missing map value desc".to_owned())?;
     if values.is_unboxed() && !v_desc.layout.is_zst() && !v_desc.js.is_indirect {
@@ -4394,7 +6038,22 @@ fn emit_retain_js_map(
         jsast::const_("$rk", jsast::index(jsast::id("$np"), jsast::num(0))),
         jsast::const_("$rv", jsast::index(jsast::id("$np"), jsast::num(1))),
     ];
-    let k_ref = if preserve {
+    let inline_key = (!preserve
+        && newtype_prop.is_none()
+        && !k_outer_desc.js.is_indirect
+        && matches!(
+            k_desc.kind,
+            TypeKind::Bool
+                | TypeKind::Char
+                | TypeKind::Integer {
+                    width: IntWidth::W8 | IntWidth::W16 | IntWidth::W32,
+                    ..
+                }
+        ))
+    .then(|| jsast::id("$rk"));
+    let k_ref = if matches!(plan.pred, RetainPredicate::Inline(_)) {
+        jsast::undefined()
+    } else if preserve {
         let orig_k = jsast::index(jsast::id("$rv"), jsast::num(1));
         if k_outer_desc.js.is_indirect {
             orig_k
@@ -4424,7 +6083,7 @@ fn emit_retain_js_map(
     } else {
         crate::ptr::slot(jsast::id("$rv"), jsast::num(0))
     };
-    let call_expr = emit_retain_predicate_call(plan, f_ref, k_ref, Some(v_ref));
+    let call_expr = emit_retain_predicate_call(plan, f_ref, k_ref, Some(v_ref), inline_key)?;
     let mut remove_stmts = vec![emit_delete_stmt()];
     let v_drop = element_glue.map(|g| {
         let arg = if v_desc.js.is_indirect {
@@ -4469,15 +6128,18 @@ fn emit_retain_js_map(
                 "values",
                 vec![],
             ),
-            jsast::method_call(jsast::member(nm, "m"), "entries", vec![]),
+            jsast::method_call(jsast::member(nm.clone(), "m"), "entries", vec![]),
         )
     } else {
-        jsast::method_call(nm, "entries", vec![])
+        jsast::method_call(nm.clone(), "entries", vec![])
     };
-    Ok(vec![
-        jsast::const_("$nit", iter_init),
-        jsast::while_(jsast::boolean(true), body),
-    ])
+    Ok(vec![jsast::if_(
+        jsast::binary(BinOp::StrictNe, jsast::member(nm, "size"), jsast::num(0)),
+        vec![
+            jsast::const_("$nit", iter_init),
+            jsast::while_(jsast::boolean(true), body),
+        ],
+    )])
 }
 
 #[expect(
@@ -4498,27 +6160,72 @@ fn emit_retain_tier1(
 ) -> Result<Vec<Stmt>, String> {
     let nm = jsast::id("$nm");
     let nc = jsast::id("$nc");
+    let nk = jsast::id("$nk");
     let ni = jsast::id("$ni");
-    let k_ref = decode_retain_scalar_key(
-        types,
-        k_desc,
-        k_outer_desc,
-        newtype_prop,
-        jsast::index(jsast::member(nm.clone(), "k"), ni.clone()),
-        layout.key_is_bool,
-        str_repr,
-    )
-    .ok_or_else(|| "legality.unsupported-retain non-reconstructible tier1 key".to_owned())?;
-    let v_ref = v_desc.map(|vd| {
-        if vd.layout.is_zst() {
-            retain_zst_ref(vd)
-        } else if vd.js.is_indirect {
-            jsast::index(jsast::member(nm.clone(), "v"), ni.clone())
+    let nrem = jsast::id("$nrem");
+    let raw_key = jsast::index(nk.clone(), ni.clone());
+    let inline_key = (newtype_prop.is_none()
+        && !k_outer_desc.js.is_indirect
+        && matches!(
+            k_desc.kind,
+            TypeKind::Bool
+                | TypeKind::Char
+                | TypeKind::Integer {
+                    width: IntWidth::W8 | IntWidth::W16 | IntWidth::W32,
+                    ..
+                }
+        ))
+    .then(|| {
+        if layout.key_is_bool {
+            jsast::binary(BinOp::StrictNe, raw_key.clone(), jsast::num(0))
         } else {
-            crate::ptr::slot(jsast::member(nm.clone(), "v"), ni.clone())
+            raw_key.clone()
         }
     });
-    let call_expr = emit_retain_predicate_call(plan, f_ref, k_ref, v_ref);
+    let k_ref = if matches!(plan.pred, RetainPredicate::Inline(_)) {
+        jsast::undefined()
+    } else if newtype_prop.is_none()
+        && !layout.key_is_bool
+        && !k_outer_desc.js.is_indirect
+        && k_desc.layout.size() == Some(4)
+        && matches!(
+            k_desc.kind,
+            TypeKind::Char
+                | TypeKind::Integer {
+                    width: IntWidth::W32,
+                    ..
+                }
+        )
+    {
+        // Tier-1 stores 4-byte scalar keys directly in a flat TypedArray (`$nk`); point the
+        // shared `&K` slot straight at `$nk[$ni]` instead of allocating `[k]` on every entry.
+        crate::ptr::slot(nk, ni.clone())
+    } else {
+        decode_retain_scalar_key(
+            types,
+            k_desc,
+            k_outer_desc,
+            newtype_prop,
+            raw_key,
+            layout.key_is_bool,
+            str_repr,
+        )
+        .ok_or_else(|| "legality.unsupported-retain non-reconstructible tier1 key".to_owned())?
+    };
+    let v_ref = if matches!(plan.pred, RetainPredicate::Inline(_)) {
+        None
+    } else {
+        v_desc.map(|vd| {
+            if vd.layout.is_zst() {
+                retain_zst_ref(vd)
+            } else if vd.js.is_indirect {
+                jsast::index(jsast::member(nm.clone(), "v"), ni.clone())
+            } else {
+                crate::ptr::slot(jsast::member(nm.clone(), "v"), ni.clone())
+            }
+        })
+    };
+    let call_expr = emit_retain_predicate_call(plan, f_ref, k_ref, v_ref, inline_key)?;
     let mut del_stmts = Vec::new();
     let v_drop_arg = if let (Some(g), Some(vd)) = (element_glue, v_desc) {
         del_stmts.push(jsast::const_(
@@ -4550,18 +6257,28 @@ fn emit_retain_tier1(
         ));
     }
     del_stmts.extend(emit_drop_pair_stmts(v_drop_arg, None));
-    Ok(vec![
-        jsast::const_("$nc", jsast::member(nm, "c")),
+    let scan_stmts = vec![
+        jsast::const_("$nc", jsast::member(nm.clone(), "c")),
+        jsast::const_("$nk", jsast::member(nm.clone(), "k")),
+        jsast::let_("$nrem", jsast::member(nm.clone(), "size")),
         jsast::let_("$ni", jsast::num(0)),
         jsast::while_(
-            jsast::binary(BinOp::Lt, ni.clone(), jsast::member(nc.clone(), "length")),
+            jsast::binary(
+                BinOp::And,
+                jsast::binary(BinOp::Gt, nrem, jsast::num(0)),
+                jsast::binary(BinOp::Lt, ni.clone(), jsast::member(nc.clone(), "length")),
+            ),
             vec![
                 jsast::if_(
-                    jsast::binary(BinOp::Ge, jsast::index(nc, ni), jsast::num(128)),
-                    vec![jsast::if_(
-                        jsast::unary(jsast::UnOp::Not, call_expr),
-                        del_stmts,
-                    )],
+                    jsast::binary(BinOp::Ge, jsast::index(nc.clone(), ni), jsast::num(128)),
+                    vec![
+                        jsast::expr_stmt(jsast::compound_assign(
+                            CompoundOp::Sub,
+                            jsast::AssignTarget::ident("$nrem"),
+                            jsast::num(1),
+                        )),
+                        jsast::if_(jsast::unary(jsast::UnOp::Not, call_expr), del_stmts),
+                    ],
                 ),
                 jsast::expr_stmt(jsast::compound_assign(
                     CompoundOp::Add,
@@ -4570,7 +6287,33 @@ fn emit_retain_tier1(
                 )),
             ],
         ),
-    ])
+        jsast::if_(
+            jsast::binary(
+                BinOp::And,
+                jsast::binary(
+                    BinOp::StrictEq,
+                    jsast::member(nm.clone(), "size"),
+                    jsast::num(0),
+                ),
+                jsast::binary(
+                    BinOp::StrictNe,
+                    jsast::member(nm.clone(), "tomb"),
+                    jsast::num(0),
+                ),
+            ),
+            vec![
+                jsast::expr_stmt(jsast::method_call(nc, "fill", vec![jsast::num(0)])),
+                jsast::assign_stmt(
+                    jsast::AssignTarget::member(nm.clone(), "tomb"),
+                    jsast::num(0),
+                ),
+            ],
+        ),
+    ];
+    Ok(vec![jsast::if_(
+        jsast::binary(BinOp::StrictNe, jsast::member(nm, "size"), jsast::num(0)),
+        scan_stmts,
+    )])
 }
 
 #[expect(
@@ -4671,7 +6414,7 @@ fn emit_retain_tier1_i64(
             crate::ptr::slot(jsast::member(nm.clone(), "v"), ni.clone())
         }
     });
-    let call_expr = emit_retain_predicate_call(plan, f_ref, k_ref, v_ref);
+    let call_expr = emit_retain_predicate_call(plan, f_ref, k_ref, v_ref, None)?;
     let mut del_stmts = Vec::new();
     let v_drop_arg = if let (Some(g), Some(vd)) = (element_glue, v_desc) {
         del_stmts.push(jsast::const_(
@@ -4703,18 +6446,28 @@ fn emit_retain_tier1_i64(
         ));
     }
     del_stmts.extend(emit_drop_pair_stmts(v_drop_arg, None));
-    Ok(vec![
-        jsast::const_("$nc", jsast::member(nm, "c")),
+    let nrem = jsast::id("$nrem");
+    let scan_stmts = vec![
+        jsast::const_("$nc", jsast::member(nm.clone(), "c")),
+        jsast::let_("$nrem", jsast::member(nm.clone(), "size")),
         jsast::let_("$ni", jsast::num(0)),
         jsast::while_(
-            jsast::binary(BinOp::Lt, ni.clone(), jsast::member(nc.clone(), "length")),
+            jsast::binary(
+                BinOp::And,
+                jsast::binary(BinOp::Gt, nrem, jsast::num(0)),
+                jsast::binary(BinOp::Lt, ni.clone(), jsast::member(nc.clone(), "length")),
+            ),
             vec![
                 jsast::if_(
-                    jsast::binary(BinOp::Ge, jsast::index(nc, ni), jsast::num(128)),
-                    vec![jsast::if_(
-                        jsast::unary(jsast::UnOp::Not, call_expr),
-                        del_stmts,
-                    )],
+                    jsast::binary(BinOp::Ge, jsast::index(nc.clone(), ni), jsast::num(128)),
+                    vec![
+                        jsast::expr_stmt(jsast::compound_assign(
+                            CompoundOp::Sub,
+                            jsast::AssignTarget::ident("$nrem"),
+                            jsast::num(1),
+                        )),
+                        jsast::if_(jsast::unary(jsast::UnOp::Not, call_expr), del_stmts),
+                    ],
                 ),
                 jsast::expr_stmt(jsast::compound_assign(
                     CompoundOp::Add,
@@ -4723,7 +6476,33 @@ fn emit_retain_tier1_i64(
                 )),
             ],
         ),
-    ])
+        jsast::if_(
+            jsast::binary(
+                BinOp::And,
+                jsast::binary(
+                    BinOp::StrictEq,
+                    jsast::member(nm.clone(), "size"),
+                    jsast::num(0),
+                ),
+                jsast::binary(
+                    BinOp::StrictNe,
+                    jsast::member(nm.clone(), "tomb"),
+                    jsast::num(0),
+                ),
+            ),
+            vec![
+                jsast::expr_stmt(jsast::method_call(nc, "fill", vec![jsast::num(0)])),
+                jsast::assign_stmt(
+                    jsast::AssignTarget::member(nm.clone(), "tomb"),
+                    jsast::num(0),
+                ),
+            ],
+        ),
+    ];
+    Ok(vec![jsast::if_(
+        jsast::binary(BinOp::StrictNe, jsast::member(nm, "size"), jsast::num(0)),
+        scan_stmts,
+    )])
 }
 
 #[expect(
@@ -4806,7 +6585,7 @@ fn emit_retain_nested_str(
                 vdrop,
             )
         };
-    let call_expr = emit_retain_predicate_call(plan, f_ref, k_ref, v_ref);
+    let call_expr = emit_retain_predicate_call(plan, f_ref, k_ref, v_ref, None)?;
     let mut del_stmts = vec![
         jsast::expr_stmt(jsast::method_call(
             jsast::id("$im"),
@@ -4835,45 +6614,52 @@ fn emit_retain_nested_str(
         jsast::unary(jsast::UnOp::Not, call_expr),
         del_stmts,
     ));
-    Ok(vec![
-        jsast::const_(
-            "$nit0",
-            jsast::method_call(jsast::member(nm.clone(), "m"), "entries", vec![]),
+    Ok(vec![jsast::if_(
+        jsast::binary(
+            BinOp::StrictNe,
+            jsast::member(nm.clone(), "size"),
+            jsast::num(0),
         ),
-        jsast::while_(
-            jsast::boolean(true),
-            vec![
-                jsast::const_(
-                    "$ns0",
-                    jsast::method_call(jsast::id("$nit0"), "next", vec![]),
-                ),
-                jsast::if_(
-                    jsast::member(jsast::id("$ns0"), "done"),
-                    vec![Stmt::Break(None)],
-                ),
-                jsast::const_("$np0", jsast::member(jsast::id("$ns0"), "value")),
-                jsast::const_("$k0", jsast::index(jsast::id("$np0"), jsast::num(0))),
-                jsast::const_("$im", jsast::index(jsast::id("$np0"), jsast::num(1))),
-                jsast::const_(
-                    "$nit1",
-                    jsast::method_call(jsast::id("$im"), inner_iter_method, vec![]),
-                ),
-                jsast::while_(jsast::boolean(true), inner_body),
-                jsast::if_(
-                    jsast::binary(
-                        BinOp::StrictEq,
-                        jsast::member(jsast::id("$im"), "size"),
-                        jsast::num(0),
+        vec![
+            jsast::const_(
+                "$nit0",
+                jsast::method_call(jsast::member(nm.clone(), "m"), "entries", vec![]),
+            ),
+            jsast::while_(
+                jsast::boolean(true),
+                vec![
+                    jsast::const_(
+                        "$ns0",
+                        jsast::method_call(jsast::id("$nit0"), "next", vec![]),
                     ),
-                    vec![jsast::expr_stmt(jsast::method_call(
-                        jsast::member(nm, "m"),
-                        "delete",
-                        vec![jsast::id("$k0")],
-                    ))],
-                ),
-            ],
-        ),
-    ])
+                    jsast::if_(
+                        jsast::member(jsast::id("$ns0"), "done"),
+                        vec![Stmt::Break(None)],
+                    ),
+                    jsast::const_("$np0", jsast::member(jsast::id("$ns0"), "value")),
+                    jsast::const_("$k0", jsast::index(jsast::id("$np0"), jsast::num(0))),
+                    jsast::const_("$im", jsast::index(jsast::id("$np0"), jsast::num(1))),
+                    jsast::const_(
+                        "$nit1",
+                        jsast::method_call(jsast::id("$im"), inner_iter_method, vec![]),
+                    ),
+                    jsast::while_(jsast::boolean(true), inner_body),
+                    jsast::if_(
+                        jsast::binary(
+                            BinOp::StrictEq,
+                            jsast::member(jsast::id("$im"), "size"),
+                            jsast::num(0),
+                        ),
+                        vec![jsast::expr_stmt(jsast::method_call(
+                            jsast::member(nm, "m"),
+                            "delete",
+                            vec![jsast::id("$k0")],
+                        ))],
+                    ),
+                ],
+            ),
+        ],
+    )])
 }
 
 fn rc_str_extract_expr(
@@ -7969,6 +9755,876 @@ fn is_entry_inline_aux_op(aux_op: HashAuxOp) -> bool {
     )
 }
 
+/// Classifies a committed Tier-1 `Keys::next` / `Set::Iter::next` / `Values::next` method for
+/// zero-allocation non-escaping scalarization in Phase C (`lower/js/map_entry.rs`).
+///
+/// Only admits direct scalar keys/values whose raw Tier-1 array element (`m.k[i]` / `m.v[i]`)
+/// decodes directly without allocating a tuple/newtype wrapper or calling a helper.
+fn classify_tier1_iter_next_inline_meta(
+    types: &TypeTable,
+    kind: NativeCollectionKind,
+    item_map_ty: TypeId,
+    canon_map_ty: TypeId,
+    family: HashIterFamily,
+    layout: Tier1Layout,
+    proofs: &MapProofs,
+) -> Option<Tier1IterNextMeta> {
+    let desc = types.get(item_map_ty)?;
+    let TypeKind::Adt { args, .. } = &desc.kind else {
+        return None;
+    };
+    match family {
+        HashIterFamily::MapKeys | HashIterFamily::SetIter => {
+            if proofs.newtype_key.is_some() {
+                return None;
+            }
+            let &raw_k = args.first()?;
+            let k_desc = types.get(types.peeled(raw_k))?;
+            if k_desc.js.is_indirect
+                || k_desc.layout.is_zst()
+                || k_desc.layout.has_own_drop()
+                || !matches!(
+                    k_desc.kind,
+                    TypeKind::Bool
+                        | TypeKind::Char
+                        | TypeKind::Integer {
+                            width: IntWidth::W8 | IntWidth::W16 | IntWidth::W32,
+                            ..
+                        }
+                )
+            {
+                return None;
+            }
+            Some(Tier1IterNextMeta {
+                map_ty: canon_map_ty,
+                family,
+                layout,
+            })
+        }
+        HashIterFamily::MapValues => {
+            if kind != NativeCollectionKind::StdHashMap {
+                return None;
+            }
+            let &raw_v = args.get(1)?;
+            let v_desc = types.get(types.peeled(raw_v))?;
+            if v_desc.js.is_indirect
+                || v_desc.layout.is_zst()
+                || v_desc.layout.has_own_drop()
+                || !matches!(
+                    v_desc.kind,
+                    TypeKind::Bool
+                        | TypeKind::Char
+                        | TypeKind::Integer {
+                            width: IntWidth::W8 | IntWidth::W16 | IntWidth::W32,
+                            ..
+                        }
+                        | TypeKind::Float(_)
+                )
+            {
+                return None;
+            }
+            Some(Tier1IterNextMeta {
+                map_ty: canon_map_ty,
+                family,
+                layout,
+            })
+        }
+        HashIterFamily::MapIter
+        | HashIterFamily::MapIterMut
+        | HashIterFamily::MapValuesMut
+        | HashIterFamily::MapIntoIter
+        | HashIterFamily::MapIntoKeys
+        | HashIterFamily::MapIntoValues
+        | HashIterFamily::SetIntoIter
+        | HashIterFamily::HostIter
+        | HashIterFamily::HostIterMut
+        | HashIterFamily::HostKeys => None,
+    }
+}
+
+/// Returns `(field_idx, inner_ty)` when `ty` is a direct single-non-ZST-field transparent struct
+/// (not crossing a transparent union) whose JS value is identically its single field.
+fn transparent_struct_single_field(types: &TypeTable, ty: TypeId) -> Option<(u32, TypeId)> {
+    let desc = types.get(ty)?;
+    if desc.js.is_indirect || desc.js.crosses_transparent_union || desc.layout.is_zst() {
+        return None;
+    }
+    let tr = desc.js.transparent?;
+    if tr.ty == ty {
+        return None;
+    }
+    if !matches!(
+        desc.kind,
+        TypeKind::Adt {
+            kind: AdtKind::Struct { .. },
+            ..
+        }
+    ) {
+        return None;
+    }
+    Some((tr.field.0, tr.ty))
+}
+
+fn callee_is_rc_or_arc_clone(
+    call: &Call,
+    interns: &Interns,
+    table: &BTreeMap<JsName, LinkItem>,
+    inner_ty: TypeId,
+) -> bool {
+    if matches!(
+        call.semantic,
+        CallSemantic::Standard(StandardOperation::RcClone)
+    ) {
+        return call.arguments.len() == 1
+            && matches!(
+                interns.types.get(interns.types.peeled(call.arguments[0].ty)).map(|d| &d.kind),
+                Some(TypeKind::Reference { pointee, mutable: false })
+                    if interns.types.peeled(*pointee) == interns.types.peeled(inner_ty)
+            );
+    }
+    let Callee::Direct(direct) = &call.callee else {
+        return false;
+    };
+    let Some(sym) = interns.str(direct.link_name) else {
+        return false;
+    };
+    let Some(inner_desc) = interns.types.get(interns.types.peeled(inner_ty)) else {
+        return false;
+    };
+    if !matches!(
+        inner_desc.candidate(),
+        RepresentationCandidate::Rc | RepresentationCandidate::Arc
+    ) {
+        return false;
+    }
+    let arg_matches = call.arguments.len() == 1
+        && matches!(
+            interns.types.get(interns.types.peeled(call.arguments[0].ty)).map(|d| &d.kind),
+            Some(TypeKind::Reference { pointee, mutable: false })
+                if interns.types.peeled(*pointee) == interns.types.peeled(inner_ty)
+        );
+    if !arg_matches {
+        return false;
+    }
+    let path = table.get(sym).and_then(|it| {
+        it.jir
+            .interns()
+            .map(|ci| semantic_ops::item_origin_info(it, ci).1)
+    });
+    path.is_some_and(|p| (p.contains("Rc<") || p.contains("Arc<")) && p.contains("Clone>::clone"))
+}
+
+/// Verifies a standalone `<Outer as Clone>::clone(&self) -> Outer` MIR body strictly clones or
+/// copies `(*self).field_idx` with zero side effects, zero mutations, and zero extra calls.
+fn verify_pure_transparent_clone_body(
+    body: &FnBody,
+    interns: &Interns,
+    table: &BTreeMap<JsName, LinkItem>,
+    outer_ty: TypeId,
+    field_idx: u32,
+    inner_ty: TypeId,
+    depth: u8,
+) -> bool {
+    if depth == 0 || body.blocks.len() > 16 || body.signature.arguments.len() != 1 {
+        return false;
+    }
+    let types = &interns.types;
+    let inner_peeled = types.peeled(inner_ty);
+    let inner_is_copy_prim =
+        crate::analysis::heap::is_trivial_copy_primitive_vec_elem(types, interns, inner_ty);
+
+    #[derive(Clone, Copy, Eq, PartialEq)]
+    enum CloneVal {
+        SelfRef,
+        FieldRef,
+        InnerCloned,
+        OuterCloned,
+    }
+
+    let mut env: BTreeMap<LocalId, CloneVal> = BTreeMap::new();
+    env.insert(LocalId(1), CloneVal::SelfRef);
+
+    let mut cur = BlockId(0);
+    let mut visited = BTreeSet::new();
+    let mut rc_clone_calls = 0u8;
+    while visited.insert(cur) {
+        let Some(block) = body.blocks.get(cur) else {
+            return false;
+        };
+        if block.cleanup {
+            return false;
+        }
+        for stmt in &block.statements {
+            match &stmt.kind {
+                StatementKind::StorageLive(_)
+                | StatementKind::StorageDead(_)
+                | StatementKind::Nop => {}
+                StatementKind::Assign { destination, value } => {
+                    if !destination.projection.is_empty() {
+                        return false;
+                    }
+                    let next = match value {
+                        Rvalue::Use(op) => match &op.kind {
+                            OperandKind::Copy(place) | OperandKind::Move(place) => {
+                                match (env.get(&place.local).copied(), place.projection.as_slice())
+                                {
+                                    (Some(v), []) => Some(v),
+                                    (Some(CloneVal::SelfRef), [Projection::Deref])
+                                        if inner_is_copy_prim =>
+                                    {
+                                        Some(CloneVal::OuterCloned)
+                                    }
+                                    (
+                                        Some(CloneVal::SelfRef),
+                                        [Projection::Deref, Projection::Field { field, .. }],
+                                    ) if inner_is_copy_prim && field.0 == field_idx => {
+                                        Some(CloneVal::InnerCloned)
+                                    }
+                                    (Some(CloneVal::FieldRef), [Projection::Deref])
+                                        if inner_is_copy_prim =>
+                                    {
+                                        Some(CloneVal::InnerCloned)
+                                    }
+                                    _ => None,
+                                }
+                            }
+                            OperandKind::Constant(_) | OperandKind::RuntimeCheck(_) => None,
+                        },
+                        Rvalue::CopyForDeref(place) => {
+                            if place.projection.is_empty() {
+                                env.get(&place.local).copied()
+                            } else {
+                                None
+                            }
+                        }
+                        Rvalue::Reference {
+                            kind:
+                                BorrowKind::Shared | BorrowKind::FakeShallow | BorrowKind::FakeDeep,
+                            place,
+                        } => match (env.get(&place.local).copied(), place.projection.as_slice()) {
+                            (
+                                Some(CloneVal::SelfRef),
+                                [Projection::Deref, Projection::Field { field, .. }],
+                            ) if field.0 == field_idx => Some(CloneVal::FieldRef),
+                            (Some(CloneVal::SelfRef), [Projection::Deref]) => {
+                                Some(CloneVal::SelfRef)
+                            }
+                            (Some(CloneVal::FieldRef), [Projection::Deref]) => {
+                                Some(CloneVal::FieldRef)
+                            }
+                            _ => None,
+                        },
+                        Rvalue::Aggregate {
+                            kind: AggregateKind::Adt { .. },
+                            operands,
+                            ..
+                        } => {
+                            let dest_ty = body.locals.get(destination.local).map(|l| l.ty);
+                            if dest_ty != Some(outer_ty) {
+                                return false;
+                            }
+                            let mut saw_inner = false;
+                            for (idx, op) in operands.iter().enumerate() {
+                                if idx as u32 == field_idx {
+                                    let is_cloned = matches!(
+                                        &op.kind,
+                                        OperandKind::Copy(p) | OperandKind::Move(p)
+                                            if p.projection.is_empty()
+                                                && env.get(&p.local) == Some(&CloneVal::InnerCloned)
+                                    );
+                                    if !is_cloned {
+                                        return false;
+                                    }
+                                    saw_inner = true;
+                                } else if !types.is_zst(op.ty) {
+                                    return false;
+                                }
+                            }
+                            saw_inner.then_some(CloneVal::OuterCloned)
+                        }
+                        Rvalue::Reborrow {
+                            mutable: false,
+                            place,
+                        } => match (env.get(&place.local).copied(), place.projection.as_slice()) {
+                            (
+                                Some(CloneVal::SelfRef),
+                                [Projection::Deref, Projection::Field { field, .. }],
+                            ) if field.0 == field_idx => Some(CloneVal::FieldRef),
+                            (Some(CloneVal::SelfRef), [Projection::Deref]) => {
+                                Some(CloneVal::SelfRef)
+                            }
+                            (Some(CloneVal::FieldRef), [Projection::Deref]) => {
+                                Some(CloneVal::FieldRef)
+                            }
+                            _ => None,
+                        },
+                        Rvalue::Reference {
+                            kind:
+                                BorrowKind::Mutable | BorrowKind::TwoPhase | BorrowKind::ClosureCapture,
+                            ..
+                        }
+                        | Rvalue::Reborrow { mutable: true, .. }
+                        | Rvalue::RawPointer { .. }
+                        | Rvalue::Cast { .. }
+                        | Rvalue::Binary { .. }
+                        | Rvalue::Unary { .. }
+                        | Rvalue::Discriminant(_)
+                        | Rvalue::Repeat { .. }
+                        | Rvalue::Aggregate {
+                            kind:
+                                AggregateKind::Array(_)
+                                | AggregateKind::Tuple
+                                | AggregateKind::Closure(_)
+                                | AggregateKind::Coroutine(_)
+                                | AggregateKind::CoroutineClosure(_)
+                                | AggregateKind::RawPointer { .. },
+                            ..
+                        }
+                        | Rvalue::WrapUnsafeBinder(_) => None,
+                    };
+                    let Some(v) = next else {
+                        return false;
+                    };
+                    env.insert(destination.local, v);
+                }
+                StatementKind::SetDiscriminant { .. }
+                | StatementKind::Assume(_)
+                | StatementKind::CopyNonOverlapping { .. } => return false,
+            }
+        }
+        match &block.terminator {
+            Terminator::Goto(next) => cur = *next,
+            Terminator::Return => {
+                return env.get(&LocalId(0)) == Some(&CloneVal::OuterCloned)
+                    && (inner_is_copy_prim || rc_clone_calls == 1);
+            }
+            Terminator::Drop {
+                glue: DropGlue::None,
+                target,
+                ..
+            } => cur = *target,
+            Terminator::Call(call) => {
+                let Some(next) = call.target else {
+                    return false;
+                };
+                let dest = &call.destination;
+                if !dest.projection.is_empty() || call.arguments.len() != 1 {
+                    return false;
+                }
+                let arg_is_field_ref = matches!(
+                    &call.arguments[0].kind,
+                    OperandKind::Copy(p) | OperandKind::Move(p)
+                        if p.projection.is_empty()
+                            && matches!(
+                                env.get(&p.local),
+                                Some(CloneVal::FieldRef | CloneVal::SelfRef)
+                            )
+                );
+                if !arg_is_field_ref || types.peeled(dest.ty) != inner_peeled {
+                    return false;
+                }
+                let pure_inner_call = if callee_is_rc_or_arc_clone(call, interns, table, inner_ty) {
+                    true
+                } else if let Some((inner_f, next_inner)) =
+                    transparent_struct_single_field(types, inner_ty)
+                {
+                    if let Callee::Direct(direct) = &call.callee {
+                        interns
+                            .str(direct.link_name)
+                            .and_then(|sym| table.get(sym))
+                            .is_some_and(|ci| {
+                                let (Some(c_body), Some(c_interns)) =
+                                    (ci.jir.body().and_then(Body::as_fn), ci.jir.interns())
+                                else {
+                                    return false;
+                                };
+                                verify_pure_transparent_clone_body(
+                                    c_body,
+                                    c_interns,
+                                    table,
+                                    inner_ty,
+                                    inner_f,
+                                    next_inner,
+                                    depth - 1,
+                                )
+                            })
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                };
+                if !pure_inner_call {
+                    return false;
+                }
+                rc_clone_calls = rc_clone_calls.saturating_add(1);
+                if rc_clone_calls > 1 {
+                    return false;
+                }
+                env.insert(dest.local, CloneVal::InnerCloned);
+                cur = next;
+            }
+            Terminator::Drop {
+                glue: DropGlue::Direct(_) | DropGlue::Dynamic,
+                ..
+            }
+            | Terminator::Switch { .. }
+            | Terminator::Assert { .. }
+            | Terminator::UnwindResume
+            | Terminator::UnwindTerminate(_)
+            | Terminator::Unreachable
+            | Terminator::FalseEdge { .. }
+            | Terminator::FalseUnwind { .. } => return false,
+        }
+    }
+    false
+}
+
+/// Verifies a `to_vec_global(&[Outer]) -> Vec<Outer>` MIR body where rustc inlined
+/// `<Outer as Clone>::clone` directly into the `for b in s { vec.push(b.clone()); }` loop.
+///
+/// Succeeds ONLY when `Outer` peels transparently to a direct `Rc`/`Arc` inner type `Inner`,
+/// the body performs ZERO side effects/statics/asserts/pointee-derefs, and every non-cleanup
+/// call is strictly `VecWithCapacity`/`VecPush`/slice-iter plumbing plus **exactly one**
+/// `RcClone` on `&Inner`.
+#[expect(
+    clippy::too_many_lines,
+    reason = "single-pass fail-closed MIR verification of inlined transparent Rc clone inside to_vec_global"
+)]
+fn verify_inlined_to_vec_transparent_rc_clone(
+    body: &FnBody,
+    interns: &Interns,
+    table: &BTreeMap<JsName, LinkItem>,
+    outer_ty: TypeId,
+    inner_ty: TypeId,
+) -> bool {
+    let types = &interns.types;
+    let Some(inner_desc) = types.get(types.peeled(inner_ty)) else {
+        return false;
+    };
+    if !matches!(
+        inner_desc.candidate(),
+        RepresentationCandidate::Rc | RepresentationCandidate::Arc
+    ) {
+        return false;
+    }
+    if body.blocks.len() > 32 {
+        return false;
+    }
+    let outer_peeled = types.peeled(outer_ty);
+    let inner_peeled = types.peeled(inner_ty);
+    let rc_pointee = match &inner_desc.kind {
+        TypeKind::Adt { args, .. } => args.first().copied().map(|t| types.peeled(t)),
+        TypeKind::Bool
+        | TypeKind::Char
+        | TypeKind::Integer { .. }
+        | TypeKind::Float(_)
+        | TypeKind::Str
+        | TypeKind::Never
+        | TypeKind::Tuple(_)
+        | TypeKind::Array { .. }
+        | TypeKind::Slice(_)
+        | TypeKind::Reference { .. }
+        | TypeKind::RawPointer { .. }
+        | TypeKind::Pattern(_)
+        | TypeKind::Opaque
+        | TypeKind::FnDef { .. }
+        | TypeKind::FnPtr { .. }
+        | TypeKind::Dynamic { .. }
+        | TypeKind::Closure { .. }
+        | TypeKind::Coroutine(_)
+        | TypeKind::CoroutineClosure { .. }
+        | TypeKind::Foreign(_) => None,
+    };
+
+    let mut rc_clone_count = 0u32;
+    let mut saw_vec_push = false;
+    let mut saw_vec_with_cap = false;
+    let mut non_cleanup_switches = 0u32;
+
+    let place_is_safe = |place: &Place, is_write: bool| -> bool {
+        let Some(local_decl) = body.locals.get(place.local) else {
+            return false;
+        };
+        let mut cur_ty = local_decl.ty;
+        let mut saw_deref = false;
+        for proj in &place.projection {
+            match proj {
+                Projection::Deref => {
+                    saw_deref = true;
+                    let peeled = types.peeled(cur_ty);
+                    let pt = match types.get(peeled).map(|d| &d.kind) {
+                        Some(
+                            TypeKind::Reference { pointee, .. }
+                            | TypeKind::RawPointer { pointee, .. },
+                        ) => *pointee,
+                        _ => return false,
+                    };
+                    let pt_peeled = types.peeled(pt);
+                    // Never allow dereferencing into the `Rc`/`Arc` pointee `NodeData`!
+                    if Some(pt_peeled) == rc_pointee {
+                        return false;
+                    }
+                    cur_ty = pt;
+                }
+                Projection::Field { ty, .. } => {
+                    cur_ty = *ty;
+                }
+                Projection::Index(_) | Projection::ConstantIndex { .. } => {
+                    cur_ty = match types.get(types.peeled(cur_ty)).map(|d| &d.kind) {
+                        Some(TypeKind::Slice(e) | TypeKind::Array { element: e, .. }) => *e,
+                        _ => return false,
+                    };
+                }
+                Projection::Downcast { .. } => {}
+                Projection::Subslice { .. }
+                | Projection::OpaqueCast(_)
+                | Projection::UnwrapUnsafeBinder(_) => return false,
+            }
+        }
+        if is_write && saw_deref {
+            // Only allow writes through local `&mut Vec` / `&mut slice::Iter` references.
+            let base_pt = match types.get(types.peeled(local_decl.ty)).map(|d| &d.kind) {
+                Some(TypeKind::Reference {
+                    pointee,
+                    mutable: true,
+                }) => types.peeled(*pointee),
+                _ => return false,
+            };
+            let is_vec_or_iter = types.get(base_pt).is_some_and(|d| {
+                d.candidate() == RepresentationCandidate::Vec
+                    || d.iterator() != IteratorIdentity::None
+            });
+            if !is_vec_or_iter {
+                return false;
+            }
+        }
+        true
+    };
+
+    let operand_is_safe = |op: &Operand| -> bool {
+        match &op.kind {
+            OperandKind::Copy(p) | OperandKind::Move(p) => place_is_safe(p, false),
+            OperandKind::Constant(c) => matches!(
+                c,
+                Constant::Scalar { .. }
+                    | Constant::ZeroSized
+                    | Constant::Memory(ConstTree::Scalar { .. } | ConstTree::Unit)
+            ),
+            OperandKind::RuntimeCheck(_) => true,
+        }
+    };
+
+    for block in &body.blocks {
+        if block.cleanup {
+            continue;
+        }
+        for stmt in &block.statements {
+            match &stmt.kind {
+                StatementKind::StorageLive(_)
+                | StatementKind::StorageDead(_)
+                | StatementKind::Nop => {}
+                StatementKind::Assign { destination, value } => {
+                    if !place_is_safe(destination, true) {
+                        return false;
+                    }
+                    let rhs_ok = match value {
+                        Rvalue::Use(op) => operand_is_safe(op),
+                        Rvalue::CopyForDeref(p) => place_is_safe(p, false),
+                        Rvalue::Reference { place, .. }
+                        | Rvalue::Reborrow { place, .. }
+                        | Rvalue::RawPointer { place, .. } => place_is_safe(place, false),
+                        Rvalue::Cast {
+                            kind:
+                                CastKind::PtrToPtr | CastKind::PointerCoercion | CastKind::IntToInt,
+                            value: op,
+                            ..
+                        } => operand_is_safe(op),
+                        Rvalue::Binary {
+                            op:
+                                BinaryOp::Eq
+                                | BinaryOp::Ne
+                                | BinaryOp::Lt
+                                | BinaryOp::Le
+                                | BinaryOp::Gt
+                                | BinaryOp::Ge
+                                | BinaryOp::Offset
+                                | BinaryOp::Add
+                                | BinaryOp::AddUnchecked
+                                | BinaryOp::Sub
+                                | BinaryOp::SubUnchecked,
+                            left,
+                            right,
+                        } => operand_is_safe(left) && operand_is_safe(right),
+                        Rvalue::Unary {
+                            op: UnaryOp::PtrMetadata | UnaryOp::Not,
+                            value: op,
+                        } => operand_is_safe(op),
+                        Rvalue::Discriminant(p) => place_is_safe(p, false),
+                        Rvalue::Aggregate { operands, .. } => operands.iter().all(&operand_is_safe),
+                        Rvalue::Cast { .. }
+                        | Rvalue::Binary { .. }
+                        | Rvalue::Unary { .. }
+                        | Rvalue::Repeat { .. }
+                        | Rvalue::WrapUnsafeBinder(_) => false,
+                    };
+                    if !rhs_ok {
+                        return false;
+                    }
+                }
+                StatementKind::SetDiscriminant { place, .. } => {
+                    if !place_is_safe(place, true) {
+                        return false;
+                    }
+                }
+                StatementKind::Assume(_) | StatementKind::CopyNonOverlapping { .. } => {
+                    return false;
+                }
+            }
+        }
+        match &block.terminator {
+            Terminator::Goto(_) | Terminator::Return | Terminator::Unreachable => {}
+            Terminator::Switch { discriminant, .. } => {
+                if !operand_is_safe(discriminant) {
+                    return false;
+                }
+                non_cleanup_switches += 1;
+                // Only allow the slice-iter loop termination + Option::Some dispatch switches.
+                if non_cleanup_switches > 2 {
+                    return false;
+                }
+            }
+            Terminator::Drop {
+                glue: DropGlue::None,
+                ..
+            } => {}
+            Terminator::Call(call) => {
+                if !call.arguments.iter().all(&operand_is_safe) {
+                    return false;
+                }
+                if callee_is_rc_or_arc_clone(call, interns, table, inner_ty) {
+                    rc_clone_count += 1;
+                    if rc_clone_count > 1 {
+                        return false;
+                    }
+                } else {
+                    let allowed_std = matches!(
+                        call.semantic,
+                        CallSemantic::Standard(
+                            StandardOperation::NativeVecWithCapacity
+                                | StandardOperation::VecWithCapacity
+                                | StandardOperation::NativeVecPush
+                                | StandardOperation::VecPush
+                                | StandardOperation::NativeVecPushMut
+                                | StandardOperation::VecPushMut
+                        )
+                    );
+                    if matches!(
+                        call.semantic,
+                        CallSemantic::Standard(
+                            StandardOperation::NativeVecWithCapacity
+                                | StandardOperation::VecWithCapacity
+                        )
+                    ) {
+                        saw_vec_with_cap = true;
+                    }
+                    if matches!(
+                        call.semantic,
+                        CallSemantic::Standard(
+                            StandardOperation::NativeVecPush
+                                | StandardOperation::VecPush
+                                | StandardOperation::NativeVecPushMut
+                                | StandardOperation::VecPushMut
+                        )
+                    ) {
+                        saw_vec_push = true;
+                    }
+                    let allowed_iter_plumbing = if allowed_std {
+                        true
+                    } else if let Callee::Direct(direct) = &call.callee {
+                        interns
+                            .str(direct.link_name)
+                            .and_then(|sym| table.get(sym))
+                            .and_then(|it| {
+                                it.jir
+                                    .interns()
+                                    .map(|ci| semantic_ops::item_origin_info(it, ci))
+                            })
+                            .is_some_and(|(_, path)| {
+                                (path.starts_with("core::")
+                                    || path.starts_with("alloc::")
+                                    || path.starts_with("std::"))
+                                    && (path.contains("slice::iter::Iter")
+                                        || path.contains("IntoIterator>::into_iter")
+                                        || path.contains("Vec::<") && path.contains("::push")
+                                        || path.contains("Vec::<")
+                                            && path.contains("::with_capacity"))
+                            })
+                    } else {
+                        false
+                    };
+                    if !allowed_iter_plumbing {
+                        return false;
+                    }
+                }
+            }
+            Terminator::Assert { .. }
+            | Terminator::Drop {
+                glue: DropGlue::Direct(_) | DropGlue::Dynamic,
+                ..
+            }
+            | Terminator::UnwindResume
+            | Terminator::UnwindTerminate(_)
+            | Terminator::FalseEdge { .. }
+            | Terminator::FalseUnwind { .. } => return false,
+        }
+    }
+
+    // Confirm signature is `(&[Outer]) -> Vec<Outer>` and we saw exact `with_capacity` + `RcClone` + `push`.
+    let sig_ok = body.signature.arguments.len() == 1
+        && matches!(
+            types.get(types.peeled(body.signature.arguments[0])).map(|d| &d.kind),
+            Some(TypeKind::Reference { pointee, mutable: false })
+                if matches!(
+                    types.get(types.peeled(*pointee)).map(|d| &d.kind),
+                    Some(TypeKind::Slice(elem)) if types.peeled(*elem) == outer_peeled
+                )
+        )
+        && matches!(
+            types.get(types.peeled(body.signature.result)),
+            Some(d) if d.candidate() == RepresentationCandidate::Vec
+                && matches!(&d.kind, TypeKind::Adt { args, .. } if args.first().is_some_and(|&e| types.peeled(e) == outer_peeled))
+        )
+        && inner_ty != outer_ty
+        && inner_peeled == outer_peeled;
+    sig_ok && rc_clone_count == 1 && saw_vec_with_cap && saw_vec_push
+}
+
+/// Discovers transparent single-non-ZST-field structs (`#[repr(transparent)] struct Node(Rc<T>)`)
+/// whose `Clone::clone` is a proven pure fieldwise clone with zero side effects, registering
+/// [`MapInlineOp::PureTransparentClone`] entries for Phase C `<[T]>::to_vec` / `Vec<T>::clone`.
+fn collect_pure_transparent_clones(
+    table: &BTreeMap<JsName, LinkItem>,
+    live: &BTreeSet<JsName>,
+    prev_inline_ops: Option<&BTreeMap<JsName, MapInlineOp>>,
+    out: &mut BTreeMap<JsName, MapInlineOp>,
+) {
+    let mut proven_outers: BTreeSet<TypeId> = BTreeSet::new();
+
+    // Preserve pure-transparent-clone proofs from pre-Phase-O planning (trait coherence guarantees
+    // `impl Clone for Outer` is unique program-wide even if Phase O inlined/pruned the item).
+    if let Some(prev) = prev_inline_ops {
+        for (name, &op) in prev {
+            if let MapInlineOp::PureTransparentClone { outer_ty, .. } = op {
+                if !out.contains_key(name) {
+                    out.insert(name.clone(), op);
+                    proven_outers.insert(outer_ty);
+                }
+            }
+        }
+    }
+
+    // Path A: standalone `<Outer as Clone>::clone(&self) -> Outer` items.
+    for name in live {
+        if out.contains_key(name) {
+            continue;
+        }
+        let Some(item) = table.get(name) else {
+            continue;
+        };
+        let (Some(body), Some(interns)) =
+            (item.jir.body().and_then(Body::as_fn), item.jir.interns())
+        else {
+            continue;
+        };
+        if body.signature.arguments.len() != 1 {
+            continue;
+        }
+        let (_, path) = semantic_ops::item_origin_info(item, interns);
+        if !path.contains("Clone>::clone") {
+            continue;
+        }
+        let types = &interns.types;
+        let outer_ty = body.signature.result;
+        if proven_outers.contains(&outer_ty) {
+            continue;
+        }
+        let arg_matches = matches!(
+            types.get(types.peeled(body.signature.arguments[0])).map(|d| &d.kind),
+            Some(TypeKind::Reference { pointee, mutable: false })
+                if *pointee == outer_ty || types.peeled(*pointee) == types.peeled(outer_ty)
+        );
+        if !arg_matches {
+            continue;
+        }
+        let Some((field_idx, inner_ty)) = transparent_struct_single_field(types, outer_ty) else {
+            continue;
+        };
+        if verify_pure_transparent_clone_body(
+            body, interns, table, outer_ty, field_idx, inner_ty, 8,
+        ) {
+            out.insert(
+                name.clone(),
+                MapInlineOp::PureTransparentClone { outer_ty, inner_ty },
+            );
+            proven_outers.insert(outer_ty);
+        }
+    }
+
+    // Path B: `alloc::slice::<impl [Outer]>::to_vec` / `to_vec_global` when rustc inlined
+    // `<Outer as Clone>::clone` directly into the `for b in s { vec.push(b.clone()); }` loop.
+    for name in live {
+        if out.contains_key(name) {
+            continue;
+        }
+        let Some(item) = table.get(name) else {
+            continue;
+        };
+        let (Some(body), Some(interns)) =
+            (item.jir.body().and_then(Body::as_fn), item.jir.interns())
+        else {
+            continue;
+        };
+        if body.signature.arguments.len() != 1 {
+            continue;
+        }
+        let (_, path) = semantic_ops::item_origin_info(item, interns);
+        if !(path.starts_with("alloc::slice::") || path.starts_with("std::slice::"))
+            || !(path.contains("to_vec_global") || path.ends_with("::to_vec"))
+        {
+            continue;
+        }
+        let types = &interns.types;
+        let Some(TypeKind::Reference {
+            pointee,
+            mutable: false,
+        }) = types
+            .get(types.peeled(body.signature.arguments[0]))
+            .map(|d| &d.kind)
+        else {
+            continue;
+        };
+        let Some(TypeKind::Slice(outer_ty)) = types.get(types.peeled(*pointee)).map(|d| &d.kind)
+        else {
+            continue;
+        };
+        let outer_ty = *outer_ty;
+        if proven_outers.contains(&outer_ty) {
+            continue;
+        }
+        let Some((_, inner_ty)) = transparent_struct_single_field(types, outer_ty) else {
+            continue;
+        };
+        if verify_inlined_to_vec_transparent_rc_clone(body, interns, table, outer_ty, inner_ty) {
+            out.insert(
+                name.clone(),
+                MapInlineOp::PureTransparentClone { outer_ty, inner_ty },
+            );
+            proven_outers.insert(outer_ty);
+        }
+    }
+}
+
 fn rewrite_collection_group_item(
     name: &JsName,
     item: &LinkItem,
@@ -8086,7 +10742,7 @@ fn rewrite_collection_group_item(
                 params.map_cfg,
                 proofs,
                 params.cx,
-                &BTreeSet::new(),
+                params.assumed_rcfree,
             )?
         }
         CollectionItemOp::Basic(map_op)
@@ -8161,7 +10817,7 @@ fn rewrite_collection_group_item(
                     map_op,
                     params.storage,
                     params.map_cfg,
-                    &BTreeSet::new(),
+                    params.assumed_rcfree,
                     proofs,
                 )
             }) {
@@ -8186,7 +10842,7 @@ fn rewrite_collection_group_item(
                 aux_op,
                 params.storage,
                 params.map_cfg,
-                &BTreeSet::new(),
+                params.assumed_rcfree,
                 proofs,
             )
             .map_err(decline_label)?;
@@ -8198,6 +10854,21 @@ fn rewrite_collection_group_item(
                         op: aux_op,
                     },
                 ));
+            } else if let (HashAuxOp::IterNext(family), Some(layout)) =
+                (aux_op, params.storage.tier1_layout())
+            {
+                if let Some(meta) = classify_tier1_iter_next_inline_meta(
+                    &interns.types,
+                    params.kind,
+                    item_map_ty,
+                    params.canon_map_ty,
+                    family,
+                    layout,
+                    proofs,
+                ) {
+                    out.inline_ops
+                        .push((name.clone(), MapInlineOp::Tier1IterNext(meta)));
+                }
             }
             NativeBody {
                 parameters: rewrite.parameters,
@@ -8364,6 +11035,7 @@ fn validate_collection_group_items(
     cx: &ReprCx<'_>,
     locked_state: Option<LockedMapState<'_>>,
     core_crate_id: Option<u64>,
+    assumed_rcfree: &BTreeSet<TypeId>,
 ) -> Result<ValidatedMapRewrites, String> {
     let canon_map_ty = *group.iter().next().expect("non-empty map group");
     let canon_entry = &index.maps[&canon_map_ty];
@@ -8379,6 +11051,7 @@ fn validate_collection_group_items(
         audit,
         map_proofs,
         cx,
+        assumed_rcfree,
     );
     let btree_backend = select_btree_backend(
         kind,
@@ -8511,6 +11184,7 @@ fn validate_collection_group_items(
         core_crate_id,
         map_proofs,
         cx,
+        assumed_rcfree,
     };
     let mut out = ValidatedMapRewrites {
         bodies: Vec::with_capacity(items_for_group.len()),

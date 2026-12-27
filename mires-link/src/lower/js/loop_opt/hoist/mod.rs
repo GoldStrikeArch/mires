@@ -1,6 +1,7 @@
 //! Loop-invariant property hoisting (LICM across cold diverging calls).
 
 mod alias;
+mod copy_opt;
 mod guarded;
 mod iv_norm;
 mod props;
@@ -268,8 +269,11 @@ fn hoist_loop_invariant_props_inner(
     };
     hoist_props_in_block(stmts, &mut cx, &mut state);
     let norm_changed = iv_norm::normalize_counted_loops_in_block(stmts);
+    let unswitch_changed = copy_opt::unswitch_invariant_loop_guards(stmts, cx.local_names);
+    let copy_changed =
+        copy_opt::optimize_typed_array_copy_loops(stmts, cx.local_names, cx.extra_decls);
     let iv_changed = iv_norm::strength_reduce_loop_iv_muls(stmts, cx.local_names, cx.extra_decls);
-    cx.changed || norm_changed || iv_changed
+    cx.changed || norm_changed || unswitch_changed || copy_changed || iv_changed
 }
 
 pub(super) fn hoist_props_in_block(

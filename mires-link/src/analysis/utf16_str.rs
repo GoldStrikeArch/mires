@@ -174,6 +174,14 @@ pub struct Utf16FuncChains {
     /// `VecTruncate(&mut cell, n)` op locations strictly dominated by a matching `push_saves` op
     /// with zero intervening mutation on `cell` -> shared `pair_id`.
     pub trunc_restores: BTreeMap<(RBlockId, u32), u32>,
+    /// `OpKind::Aggregate` values constructing a provably empty `Vec<u16, Global>` (`len == 0`
+    /// constant with pure non-length fields), lowered directly to `{ buf: "", len: 0 }` (or
+    /// `{ buf: __rt.nv_et(U16), len: 0 }` when in `typed_array_u16_values`).
+    pub empty_u16_vec_aggs: BTreeSet<ValueId>,
+    /// `OpKind::Aggregate` values constructing `core::str::iter::EncodeUtf16<'_>` from a fresh
+    /// `str::chars()` / patched 3-field `Chars { s, start: 0, end: len(s) }` and `extra == 0`,
+    /// mapped to the source `&str` `ValueId`.
+    pub encode_utf16_aggs: BTreeMap<ValueId, ValueId>,
     /// First legality violation found in this function, if any.
     pub illegal_reason: Option<&'static str>,
     /// Optional diagnostic detail populated only when `MIRES_UTF16_STR_DEBUG=1`.
@@ -825,6 +833,219 @@ pub fn is_encode_utf16_struct_ty(table: &TypeTable, interns: &Interns, ty: TypeI
                 .any(|f| value::key_name(interns, f.key).as_deref() == Some("extra"));
     }
     false
+}
+
+/// Peels local `Copy` / `Move` / `Cast(Subtype)` hops to the root SSA value using `def_of`.
+fn peel_local_copy_move_with<'a>(
+    mut v: ValueId,
+    def_of: &impl Fn(ValueId) -> Option<&'a mires_jir_ssa::repr::Op>,
+) -> ValueId {
+    for _ in 0..8 {
+        let Some(dop) = def_of(v) else {
+            break;
+        };
+        if let OpKind::Copy(src)
+        | OpKind::Move(src)
+        | OpKind::Cast {
+            kind: CastKind::Subtype,
+            v: src,
+            ..
+        } = &dop.kind
+        {
+            if *src != v {
+                v = *src;
+                continue;
+            }
+        }
+        break;
+    }
+    v
+}
+
+/// Whether `v` resolves through local `Copy`/`Move`/`Cast(Subtype)` hops to scalar constant `0`.
+fn is_local_const_zero_with<'a>(
+    v: ValueId,
+    def_of: &impl Fn(ValueId) -> Option<&'a mires_jir_ssa::repr::Op>,
+) -> bool {
+    let root = peel_local_copy_move_with(v, def_of);
+    matches!(
+        def_of(root).map(|op| &op.kind),
+        Some(OpKind::Const(ConstTree::Scalar { bits: 0, .. }))
+    )
+}
+
+/// Peels an optional `&str -> &[u8]` `Transmute` / `PtrToPtr` cast (from inlined `str::as_bytes`)
+/// after peeling local `Copy` / `Move` / `Cast(Subtype)` hops.
+fn peel_str_or_as_bytes_root_with<'a>(
+    table: &TypeTable,
+    v: ValueId,
+    def_of: &impl Fn(ValueId) -> Option<&'a mires_jir_ssa::repr::Op>,
+) -> ValueId {
+    let root = peel_local_copy_move_with(v, def_of);
+    if let Some(OpKind::Cast {
+        kind: CastKind::Transmute | CastKind::PtrToPtr,
+        v: src,
+        from,
+        ..
+    }) = def_of(root).map(|op| &op.kind)
+    {
+        if value::is_const_str_ptr(table, *from) {
+            return peel_local_copy_move_with(*src, def_of);
+        }
+    }
+    root
+}
+
+/// Matches a raw `OpKind::Aggregate` constructing `core::str::iter::EncodeUtf16<'_>` directly
+/// from `chars: self.chars()` (either `Call(StrChars, [s])` or patched 3-field
+/// `Aggregate(Chars { s, start: 0, end: len(s) })`) and `extra: 0u16`.
+///
+/// Returns `Some((source_str_val, chars_field_val))` when strictly verified, or `None`
+/// (failing closed on any non-zero `extra`, partially-stepped `Chars`, or unknown `chars` source).
+fn match_encode_utf16_aggregate_with<'a>(
+    func: &'a Func,
+    interns: &Interns,
+    ty: TypeId,
+    variant: u32,
+    fields: &[ValueId],
+    def_of: &impl Fn(ValueId) -> Option<&'a mires_jir_ssa::repr::Op>,
+) -> Option<(ValueId, ValueId)> {
+    let table = &interns.types;
+    if variant != 0 || fields.len() != 2 || !is_encode_utf16_struct_ty(table, interns, ty) {
+        return None;
+    }
+    let TypeKind::Adt {
+        kind: AdtKind::Struct {
+            fields: desc_fields,
+            ..
+        },
+        ..
+    } = &table.get(table.peeled(ty))?.kind
+    else {
+        return None;
+    };
+    let mut chars_v = None;
+    let mut extra_v = None;
+    for (fd, &fv) in desc_fields.iter().zip(fields.iter()) {
+        match value::key_name(interns, fd.key).as_deref() {
+            Some("chars") => chars_v = Some(fv),
+            Some("extra") => extra_v = Some(fv),
+            Some(_) | None => return None,
+        }
+    }
+    let (chars_v, extra_v) = (chars_v?, extra_v?);
+    if !is_local_const_zero_with(extra_v, def_of) {
+        return None;
+    }
+    let chars_root = peel_local_copy_move_with(chars_v, def_of);
+    let chars_op = def_of(chars_root)?;
+    if let OpKind::Call {
+        args,
+        semantic: CallSemantic::Standard(StandardOperation::StrChars),
+        ..
+    } = &chars_op.kind
+    {
+        let [s_v] = args.as_slice() else {
+            return None;
+        };
+        return value::is_const_str_ptr(table, func.values[*s_v].ty).then_some((*s_v, chars_v));
+    }
+    if let OpKind::Aggregate {
+        ty: c_ty,
+        variant: 0,
+        fields: c_fields,
+        ..
+    } = &chars_op.kind
+    {
+        if c_fields.len() != 3 {
+            return None;
+        }
+        let TypeKind::Adt {
+            kind:
+                AdtKind::Struct {
+                    name: c_name,
+                    fields: c_desc_fields,
+                    ..
+                },
+            ..
+        } = &table.get(table.peeled(*c_ty))?.kind
+        else {
+            return None;
+        };
+        if interns.str(*c_name) != Some("Chars") || c_desc_fields.len() != 3 {
+            return None;
+        }
+        let mut s_v = None;
+        let mut start_v = None;
+        let mut end_v = None;
+        for (fd, &fv) in c_desc_fields.iter().zip(c_fields.iter()) {
+            match value::key_name(interns, fd.key).as_deref() {
+                Some("s") => s_v = Some(fv),
+                Some("start") => start_v = Some(fv),
+                Some("end") => end_v = Some(fv),
+                Some(_) | None => return None,
+            }
+        }
+        let (s_v, start_v, end_v) = (s_v?, start_v?, end_v?);
+        if !value::is_const_str_ptr(table, func.values[s_v].ty)
+            || !is_local_const_zero_with(start_v, def_of)
+        {
+            return None;
+        }
+        let s_root = peel_local_copy_move_with(s_v, def_of);
+        let end_root = peel_local_copy_move_with(end_v, def_of);
+        let end_ok = if let Some(OpKind::Unary {
+            op: UnaryOp::PtrMetadata,
+            v: len_src,
+            ..
+        }) = def_of(end_root).map(|op| &op.kind)
+        {
+            peel_str_or_as_bytes_root_with(table, *len_src, def_of) == s_root
+        } else if let Some(OpKind::Call {
+            args,
+            semantic: CallSemantic::Standard(StandardOperation::StrLen),
+            ..
+        }) = def_of(end_root).map(|op| &op.kind)
+        {
+            args.len() == 1 && peel_local_copy_move_with(args[0], def_of) == s_root
+        } else if let Some(OpKind::Const(ConstTree::Scalar { bits, .. })) =
+            def_of(end_root).map(|op| &op.kind)
+        {
+            matches!(
+                def_of(s_root).map(|op| &op.kind),
+                Some(OpKind::Const(ConstTree::Str(sid)))
+                    if interns
+                        .str(*sid)
+                        .is_some_and(|text| text.len() as u128 == *bits)
+            )
+        } else {
+            false
+        };
+        return end_ok.then_some((s_v, chars_v));
+    }
+    None
+}
+
+/// Standalone fail-closed matcher for `OpKind::Aggregate` constructing `EncodeUtf16<'_>` from a
+/// fresh `str::chars()` / patched 3-field `Chars { s, start: 0, end: len(s) }` and `extra == 0`,
+/// returning the source `&str` `ValueId`.
+pub(crate) fn match_func_str_encode_utf16_aggregate(
+    func: &Func,
+    interns: &Interns,
+    ty: TypeId,
+    variant: u32,
+    fields: &[ValueId],
+) -> Option<ValueId> {
+    if variant != 0 || fields.len() != 2 || !is_encode_utf16_struct_ty(&interns.types, interns, ty)
+    {
+        return None;
+    }
+    let def_of = |v: ValueId| -> Option<&mires_jir_ssa::repr::Op> {
+        func.blocks
+            .iter()
+            .find_map(|b| b.all_ops().find(|op| op.result == Some(v)))
+    };
+    match_encode_utf16_aggregate_with(func, interns, ty, variant, fields, &def_of).map(|(s, _)| s)
 }
 
 /// Whether `ty` is a raw pointer to `EncodeUtf16<'_>` (including `Box`/`Rc`/`Arc` which peel to
@@ -4746,6 +4967,17 @@ impl<'a> Utf16FuncChainAnalyzer<'a> {
                             self.out.skipped_values.insert(res);
                             return true;
                         }
+                        if is_direct_u16_vec_ty(self.table, rty)
+                            && self.is_provably_empty_u16_vec_aggregate(rty, *variant, fields)
+                        {
+                            self.out.empty_u16_vec_aggs.insert(res);
+                            return true;
+                        }
+                        if is_encode_utf16_struct_ty(self.table, self.interns, rty)
+                            && self.try_accept_encode_utf16_aggregate(res, rty, *variant, fields)
+                        {
+                            return true;
+                        }
                         if self.debug {
                             let empty_vec =
                                 self.is_provably_empty_u16_vec_aggregate(rty, *variant, fields);
@@ -4839,16 +5071,130 @@ impl<'a> Utf16FuncChainAnalyzer<'a> {
         true
     }
 
+    fn try_accept_encode_utf16_aggregate(
+        &mut self,
+        res: ValueId,
+        rty: TypeId,
+        variant: u32,
+        fields: &[ValueId],
+    ) -> bool {
+        let def_of = |v: ValueId| {
+            let (dblk, doi) = self.def_site[v.0 as usize]?;
+            self.op_at(dblk, doi)
+        };
+        let Some((s_val, chars_field)) = match_encode_utf16_aggregate_with(
+            self.func,
+            self.interns,
+            rty,
+            variant,
+            fields,
+            &def_of,
+        ) else {
+            return false;
+        };
+        let mut chain = Vec::new();
+        let mut cur = chars_field;
+        let mut all_single = true;
+        for _ in 0..8 {
+            if self.uses[cur.0 as usize].len() != 1 || self.term_used.contains(&cur) {
+                all_single = false;
+                break;
+            }
+            chain.push(cur);
+            let Some(dop) = def_of(cur) else {
+                all_single = false;
+                break;
+            };
+            if let OpKind::Copy(src)
+            | OpKind::Move(src)
+            | OpKind::Cast {
+                kind: CastKind::Subtype,
+                v: src,
+                ..
+            } = &dop.kind
+            {
+                if *src != cur {
+                    cur = *src;
+                    continue;
+                }
+            }
+            break;
+        }
+        self.out.encode_utf16_aggs.insert(res, s_val);
+        if all_single {
+            self.out.skipped_values.extend(chain);
+        }
+        true
+    }
+
+    /// Whether `v` is a pure, side-effect-free backing field expression for an empty `Vec<u16>`
+    /// aggregate (e.g. `Const` `RawVec::NEW`, `Aggregate` of pure dangling-ptr/zero-cap/ZST
+    /// fields, or `Copy`/`Move`/pure `Cast`), so replacing the `Aggregate` with `{ buf: "", len: 0 }`
+    /// cannot drop observable side effects.
+    fn is_pure_empty_vec_field(&self, v: ValueId, depth: u8) -> bool {
+        if depth >= 6 {
+            return false;
+        }
+        let Some((dblk, doi)) = self.def_site[v.0 as usize] else {
+            return false;
+        };
+        let Some(dop) = self.op_at(dblk, doi) else {
+            return false;
+        };
+        match &dop.kind {
+            OpKind::Const(_) => true,
+            OpKind::Copy(src) | OpKind::Move(src) => self.is_pure_empty_vec_field(*src, depth + 1),
+            OpKind::Cast {
+                kind:
+                    CastKind::Subtype
+                    | CastKind::Transmute
+                    | CastKind::PtrToPtr
+                    | CastKind::PointerWithExposedProvenance
+                    | CastKind::IntToInt,
+                v: src,
+                ..
+            } => self.is_pure_empty_vec_field(*src, depth + 1),
+            OpKind::Aggregate { fields, .. } => fields
+                .iter()
+                .all(|&f| self.is_pure_empty_vec_field(f, depth + 1)),
+            OpKind::Repeat { v: elem, .. } => self.is_pure_empty_vec_field(*elem, depth + 1),
+            OpKind::Cast { .. }
+            | OpKind::Field { .. }
+            | OpKind::SetField { .. }
+            | OpKind::Discriminant(_)
+            | OpKind::SetDiscriminant { .. }
+            | OpKind::CellAlloc(_)
+            | OpKind::CellLoad(_)
+            | OpKind::CellStore { .. }
+            | OpKind::BorrowView { .. }
+            | OpKind::RawView { .. }
+            | OpKind::SliceView { .. }
+            | OpKind::Deref(_)
+            | OpKind::StoreThrough { .. }
+            | OpKind::Binary { .. }
+            | OpKind::Unary { .. }
+            | OpKind::Call { .. }
+            | OpKind::Intrinsic { .. }
+            | OpKind::Host { .. }
+            | OpKind::Drop { .. }
+            | OpKind::Assert { .. }
+            | OpKind::SpillRead(_)
+            | OpKind::SpillWrite { .. }
+            | OpKind::NativeMap(_)
+            | OpKind::VtableEq { .. } => false,
+        }
+    }
+
     /// Whether `OpKind::Aggregate` constructs a provably empty `Vec<u16, Global>` (`len == 0`
-    /// constant, unit struct, no observed backing data). Used for diagnostic detail and reserved
-    /// for lowering hooks that materialize empty `Vec<u16>` aggregates directly.
+    /// constant, pure non-length fields such as dangling/ZST `RawVec::NEW`, no observed backing
+    /// data). Accepted by `audit_op` and lowered directly in `emit/ops.rs`.
     fn is_provably_empty_u16_vec_aggregate(
         &self,
         rty: TypeId,
         variant: u32,
         fields: &[ValueId],
     ) -> bool {
-        if variant != 0 || !is_u16_vec_ty(self.table, rty) {
+        if variant != 0 || !is_direct_u16_vec_ty(self.table, rty) {
             return false;
         }
         let mut saw_len = false;
@@ -4908,6 +5254,8 @@ impl<'a> Utf16FuncChainAnalyzer<'a> {
                 if !is_zero {
                     return false;
                 }
+            } else if !self.is_pure_empty_vec_field(fv, 0) {
+                return false;
             }
         }
         saw_len
@@ -5638,6 +5986,9 @@ impl<'a> Utf16FuncChainAnalyzer<'a> {
                                 | StandardOperation::VecFromElem
                                 | StandardOperation::VecFromEncodeUtf16
                         ),
+                        OpKind::Aggregate { .. } if self.out.empty_u16_vec_aggs.contains(&v) => {
+                            true
+                        }
                         OpKind::Const(_)
                         | OpKind::Aggregate { .. }
                         | OpKind::Repeat { .. }
@@ -7499,6 +7850,30 @@ pub fn collect_abi_opaque_types<'a>(
                 || is_u16_mut_slice_ref(&interns.types, ty)
                 || is_encode_utf16_struct_ty(&interns.types, interns, ty)
             {
+                out.insert(ty);
+            }
+        }
+    }
+}
+
+/// Collects all `core::str::iter::EncodeUtf16<'_>` `TypeId`s across `items` into `out` so Phase B2
+/// `abi_flat` keeps `EncodeUtf16` opaque (never flattening `str::encode_utf16`'s return value)
+/// whenever `HostUtf16` or local `EncodeUtf16` interception applies, even when whole-program
+/// `Utf16StrPlan` declined.
+pub fn collect_encode_utf16_abi_opaque_types<'a>(
+    items: impl Iterator<Item = &'a LinkItem>,
+    out: &mut BTreeSet<TypeId>,
+) {
+    let mut seen_tables: BTreeSet<TypeTableKey<'a>> = BTreeSet::new();
+    for item in items {
+        let Some(interns) = item.jir.interns() else {
+            continue;
+        };
+        if !seen_tables.insert(TypeTableKey::of(&interns.types)) {
+            continue;
+        }
+        for ty in interns.types.ids() {
+            if is_encode_utf16_struct_ty(&interns.types, interns, ty) {
                 out.insert(ty);
             }
         }
@@ -14842,13 +15217,22 @@ mod tests {
             t_usize,
             OriginId(0),
         );
+        let len1 = fb_live.op(
+            FuncBuilder::ENTRY,
+            OpKind::Const(ConstTree::Scalar {
+                bits: 1,
+                width: IntWidth::W32,
+            }),
+            t_usize,
+            OriginId(0),
+        );
         let live_agg = fb_live.op(
             FuncBuilder::ENTRY,
             OpKind::Aggregate {
                 ty: t_vec_u16,
                 variant: 0,
                 active_field: None,
-                fields: vec![z2, z2],
+                fields: vec![z2, len1],
             },
             t_vec_u16,
             OriginId(0),
@@ -14858,7 +15242,7 @@ mod tests {
         assert_eq!(
             chains_live.illegal_reason,
             Some("raw Aggregate construction of u16 container"),
-            "live reachable Vec<u16> Aggregate must fail closed"
+            "live reachable non-empty Vec<u16> Aggregate must fail closed"
         );
 
         // 2. Non-escaping local `Writer { width, words: Vec<u16> }` struct cell with loop push
@@ -15038,6 +15422,436 @@ mod tests {
             !c_esc.typed_array_u16_values.contains(&v_new_esc)
                 && !c_esc.typed_array_u16_values.contains(&r_words_esc),
             "escaping local struct cell MUST fail closed and stay Utf16Str"
+        );
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "tests empty Vec<u16> Aggregate, fresh EncodeUtf16 Aggregate, fail-closed negatives, and collect_encode_utf16_abi_opaque_types"
+    )]
+    fn empty_u16_vec_and_encode_utf16_aggregates_and_abi_opaque_collection() {
+        use mires_object::index_vec::IndexVec;
+        use mires_object::item::Linkage;
+        use mires_object::jir::semantic::{Body, BodySemantic, FnBody};
+        use mires_object::jir::types::{
+            FieldDescriptor, FieldKey, HeapAllocator, IntWidth, JsFacts, JsShape, LayoutFacts,
+            NominalAbi, PinnedBoundary, PointerForm, StructCandidate, StructMeta, TypeDescriptor,
+        };
+
+        let mut interns = Interns::new();
+        let sym_raw_vec = interns.intern_str("RawVec");
+        let sym_buf = interns.intern_str("buf");
+        let sym_len = interns.intern_str("len");
+        let sym_vec = interns.intern_str("Vec");
+        let sym_chars = interns.intern_str("Chars");
+        let sym_enc = interns.intern_str("EncodeUtf16");
+        let sym_f_chars = interns.intern_str("chars");
+        let sym_f_extra = interns.intern_str("extra");
+        let sym_str_chars = interns.intern_str("core$str$chars");
+        let sym_enc_next = interns.intern_str("core$str$iter$EncodeUtf16$next");
+        let sym_none = interns.intern_str("None");
+        let sym_some = interns.intern_str("Some");
+        let sym_f0 = interns.intern_str("0");
+
+        let mk_td = |id: TypeId, kind: TypeKind, is_indirect: bool| TypeDescriptor {
+            id,
+            name: None,
+            kind,
+            layout: LayoutFacts::sized(8, std::num::NonZeroU64::new(4).unwrap()),
+            js: JsFacts {
+                is_indirect,
+                ..JsFacts::plain(id)
+            },
+        };
+
+        let t_u16 = TypeId(10);
+        let t_usize = TypeId(11);
+        let t_raw_vec = TypeId(12);
+        let t_vec_u16 = TypeId(13);
+        let t_str = TypeId(14);
+        let t_ref_str = TypeId(15);
+        let t_chars = TypeId(16);
+        let t_enc = TypeId(17);
+        let t_slice_u16 = TypeId(18);
+        let t_ref_slice_u16 = TypeId(19);
+        let t_mut_enc = TypeId(20);
+        let t_opt_u16 = TypeId(21);
+
+        interns.intern_type(mk_td(
+            t_u16,
+            TypeKind::Integer {
+                signed: false,
+                width: IntWidth::W16,
+            },
+            false,
+        ));
+        interns.intern_type(mk_td(
+            t_usize,
+            TypeKind::Integer {
+                signed: false,
+                width: IntWidth::W32,
+            },
+            false,
+        ));
+        interns.intern_type(mk_td(
+            t_raw_vec,
+            TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 2,
+                    local_hash: 1,
+                },
+                args: vec![t_u16],
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: sym_raw_vec,
+                    fields: IndexVec::new(),
+                    meta: StructMeta::default(),
+                },
+            },
+            false,
+        ));
+        interns.intern_type(mk_td(
+            t_vec_u16,
+            TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 2,
+                    local_hash: 2,
+                },
+                args: vec![t_u16],
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: sym_vec,
+                    fields: IndexVec::from(vec![
+                        FieldDescriptor {
+                            key: FieldKey::Name(sym_buf),
+                            ty: t_raw_vec,
+                            offset: 0,
+                        },
+                        FieldDescriptor {
+                            key: FieldKey::Name(sym_len),
+                            ty: t_usize,
+                            offset: 8,
+                        },
+                    ]),
+                    meta: StructMeta {
+                        candidate: StructCandidate::Vec(HeapAllocator::Global),
+                        ..StructMeta::default()
+                    },
+                },
+            },
+            true,
+        ));
+        let mut d_str = mk_td(t_str, TypeKind::Str, true);
+        d_str.layout = LayoutFacts::unsized_layout(0, std::num::NonZeroU64::new(1).unwrap());
+        interns.intern_type(d_str);
+        let mut d_rstr = mk_td(
+            t_ref_str,
+            TypeKind::Reference {
+                pointee: t_str,
+                mutable: false,
+            },
+            false,
+        );
+        d_rstr.js.shape = JsShape::Pointer(PointerForm::Str);
+        interns.intern_type(d_rstr);
+        interns.intern_type(mk_td(
+            t_chars,
+            TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 3,
+                },
+                args: Vec::new(),
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: sym_chars,
+                    fields: IndexVec::new(),
+                    meta: StructMeta::default(),
+                },
+            },
+            true,
+        ));
+        interns.intern_type(mk_td(
+            t_enc,
+            TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 4,
+                },
+                args: Vec::new(),
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: sym_enc,
+                    fields: IndexVec::from(vec![
+                        FieldDescriptor {
+                            key: FieldKey::Name(sym_f_chars),
+                            ty: t_chars,
+                            offset: 0,
+                        },
+                        FieldDescriptor {
+                            key: FieldKey::Name(sym_f_extra),
+                            ty: t_u16,
+                            offset: 16,
+                        },
+                    ]),
+                    meta: StructMeta::default(),
+                },
+            },
+            true,
+        ));
+        let mut d_su16 = mk_td(t_slice_u16, TypeKind::Slice(t_u16), true);
+        d_su16.layout = LayoutFacts::unsized_layout(0, std::num::NonZeroU64::new(2).unwrap());
+        interns.intern_type(d_su16);
+        let mut d_rsu16 = mk_td(
+            t_ref_slice_u16,
+            TypeKind::Reference {
+                pointee: t_slice_u16,
+                mutable: false,
+            },
+            false,
+        );
+        d_rsu16.js.shape = JsShape::Pointer(PointerForm::FatSlice);
+        interns.intern_type(d_rsu16);
+        let mut d_mut_enc = mk_td(
+            t_mut_enc,
+            TypeKind::Reference {
+                pointee: t_enc,
+                mutable: true,
+            },
+            false,
+        );
+        d_mut_enc.js.shape = JsShape::Pointer(PointerForm::Thin);
+        interns.intern_type(d_mut_enc);
+        interns.intern_type(mk_td(
+            t_opt_u16,
+            TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 5,
+                },
+                args: vec![t_u16],
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Enum {
+                    variants: IndexVec::from(vec![
+                        mires_object::jir::types::VariantDescriptor {
+                            name: sym_none,
+                            logical_discr: 0,
+                            fields: IndexVec::new(),
+                        },
+                        mires_object::jir::types::VariantDescriptor {
+                            name: sym_some,
+                            logical_discr: 1,
+                            fields: IndexVec::from(vec![FieldDescriptor {
+                                key: FieldKey::Name(sym_f0),
+                                ty: t_u16,
+                                offset: 0,
+                            }]),
+                        },
+                    ]),
+                    tag_layout: mires_object::jir::types::EnumTagLayout::Direct(IntWidth::W8),
+                    result_ok_variant: None,
+                    tag_key: None,
+                    meta: mires_object::jir::types::EnumMeta {
+                        boundary_kind: mires_object::jir::types::EnumBoundaryKind::Option,
+                        ..mires_object::jir::types::EnumMeta::default()
+                    },
+                },
+            },
+            true,
+        ));
+
+        let build_case = |vec_len: u128, enc_extra: u128| {
+            let mut fb = FuncBuilder::new(
+                ItemId {
+                    definition: DefinitionId {
+                        crate_id: 3,
+                        local_hash: 1,
+                    },
+                    instantiation: 0,
+                },
+                Signature {
+                    arguments: vec![t_ref_str],
+                    result: t_vec_u16,
+                    abi: AbiSignature::default(),
+                },
+            );
+            let p_s = fb.param(t_ref_str, OriginId(0));
+            let e = FuncBuilder::ENTRY;
+            let raw_buf = fb.op(
+                e,
+                OpKind::Const(ConstTree::Aggregate(Vec::new())),
+                t_raw_vec,
+                OriginId(0),
+            );
+            let len_c = fb.op(
+                e,
+                OpKind::Const(ConstTree::Scalar {
+                    bits: vec_len,
+                    width: IntWidth::W32,
+                }),
+                t_usize,
+                OriginId(0),
+            );
+            let vec_agg = fb.op(
+                e,
+                OpKind::Aggregate {
+                    ty: t_vec_u16,
+                    variant: 0,
+                    active_field: None,
+                    fields: vec![raw_buf, len_c],
+                },
+                t_vec_u16,
+                OriginId(0),
+            );
+            let ch = fb.op(
+                e,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: ItemId {
+                            definition: DefinitionId {
+                                crate_id: 1,
+                                local_hash: 50,
+                            },
+                            instantiation: 0,
+                        },
+                        link_name: sym_str_chars,
+                    },
+                    args: vec![p_s],
+                    semantic: CallSemantic::Standard(StandardOperation::StrChars),
+                    track_caller: CallerLocation::None,
+                },
+                t_chars,
+                OriginId(0),
+            );
+            let extra_c = fb.op(
+                e,
+                OpKind::Const(ConstTree::Scalar {
+                    bits: enc_extra,
+                    width: IntWidth::W16,
+                }),
+                t_u16,
+                OriginId(0),
+            );
+            let enc_agg = fb.op(
+                e,
+                OpKind::Aggregate {
+                    ty: t_enc,
+                    variant: 0,
+                    active_field: None,
+                    fields: vec![ch, extra_c],
+                },
+                t_enc,
+                OriginId(0),
+            );
+            let enc_mut = fb.op(
+                e,
+                OpKind::BorrowView {
+                    root: Root::Value(enc_agg),
+                    path: Vec::new(),
+                    mutable: true,
+                },
+                t_mut_enc,
+                OriginId(0),
+            );
+            let _next = fb.op(
+                e,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: ItemId {
+                            definition: DefinitionId {
+                                crate_id: 1,
+                                local_hash: 51,
+                            },
+                            instantiation: 0,
+                        },
+                        link_name: sym_enc_next,
+                    },
+                    args: vec![enc_mut],
+                    semantic: CallSemantic::Standard(StandardOperation::EncodeUtf16Next),
+                    track_caller: CallerLocation::None,
+                },
+                t_opt_u16,
+                OriginId(0),
+            );
+            fb.terminate(e, RTerm::Return(Some(vec_agg)));
+            (fb.finish(), vec_agg, enc_agg, p_s)
+        };
+
+        // Positive: len == 0 && extra == 0 accepted!
+        let (f_ok, v_vec_ok, v_enc_ok, p_s_ok) = build_case(0, 0);
+        let chains_ok = analyze_func_utf16_chains(&f_ok, &interns.types, &interns);
+        assert!(
+            chains_ok.illegal_reason.is_none(),
+            "empty Vec<u16> + fresh EncodeUtf16 aggregates must be accepted, got {:?}",
+            chains_ok.illegal_reason
+        );
+        assert!(chains_ok.empty_u16_vec_aggs.contains(&v_vec_ok));
+        assert_eq!(chains_ok.encode_utf16_aggs.get(&v_enc_ok), Some(&p_s_ok));
+
+        // Negative 1: non-zero Vec<u16> len MUST fail closed.
+        let (f_bad_len, _, _, _) = build_case(1, 0);
+        let chains_bad_len = analyze_func_utf16_chains(&f_bad_len, &interns.types, &interns);
+        assert!(
+            chains_bad_len.illegal_reason.is_some(),
+            "Vec<u16> Aggregate with len != 0 must fail closed"
+        );
+
+        // Negative 2: non-zero EncodeUtf16 extra MUST fail closed.
+        let (f_bad_extra, _, _, _) = build_case(0, 0xDC00);
+        let chains_bad_extra = analyze_func_utf16_chains(&f_bad_extra, &interns.types, &interns);
+        assert!(
+            chains_bad_extra.illegal_reason.is_some(),
+            "EncodeUtf16 Aggregate with extra != 0 must fail closed"
+        );
+
+        // Task 1.3: `collect_encode_utf16_abi_opaque_types` collects `EncodeUtf16` ONLY.
+        let shared = std::sync::Arc::new(interns);
+        let summary = crate::jir::summary::ItemSummary::synthetic_available(
+            JsName::new("test_enc_opaque".to_owned()),
+            None,
+        );
+        let link_item = crate::item::LinkItem {
+            name: JsName::new("test_enc_opaque".to_owned()),
+            kind: crate::item::ItemKind::Fn,
+            js: String::new(),
+            refs: BTreeSet::new(),
+            zombies: Vec::new(),
+            linkage: Linkage::internal(),
+            debug_path: String::new(),
+            crate_name: "test".to_owned(),
+            synthesized: None,
+            map: Default::default(),
+            dts: None,
+            optimization: Default::default(),
+            allocator_provider: Default::default(),
+            jir: crate::item::LinkJir::from_decoded(
+                summary,
+                Body::Function(FnBody {
+                    item: f_ok.item,
+                    locals: IndexVec::new(),
+                    blocks: IndexVec::new(),
+                    semantic: BodySemantic::Ordinary,
+                    signature: f_ok.sig,
+                }),
+                crate::jir::origin::OriginTable::empty(mires_object::jir::interns::StrId(0)),
+                shared,
+            ),
+        };
+        let mut opaque = BTreeSet::new();
+        collect_encode_utf16_abi_opaque_types(std::iter::once(&link_item), &mut opaque);
+        assert!(
+            opaque.contains(&t_enc),
+            "EncodeUtf16 must be collected as abi_opaque"
+        );
+        assert!(
+            !opaque.contains(&t_ref_slice_u16) && !opaque.contains(&t_vec_u16),
+            "collect_encode_utf16_abi_opaque_types must not mark &[u16] or Vec<u16> opaque"
         );
     }
 }

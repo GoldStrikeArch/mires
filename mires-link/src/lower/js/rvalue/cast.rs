@@ -562,6 +562,9 @@ impl<'a> JsCx<'a> {
     /// `Unsize` (`unsize.rs::coerce_unsized`), without the rows that need a vtable name.
     fn coerce_unsized(&mut self, value: Expr, from_ty: TypeId, to_ty: TypeId) -> Res<Expr> {
         let table = self.table;
+        if let Some(res) = self.try_coerce_rcfree_unsized(value.clone(), from_ty, to_ty) {
+            return res;
+        }
         if self.plans.heap.native_rc_enabled()
             && (self.plans.heap.is_native_rc_ty(table, from_ty)
                 || self.plans.heap.is_native_weak_ty(table, from_ty))

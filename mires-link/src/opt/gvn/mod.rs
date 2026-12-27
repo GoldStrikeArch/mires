@@ -80,6 +80,7 @@ fn has_gvn_work(func: &Func, table: &TypeTable) -> bool {
     let mut has_slice_view = false;
     let mut has_ptr_metadata = false;
     let mut has_eq_ne = false;
+    let mut has_aggregate = false;
     let mut switches = 0u8;
     let mut asserts = 0u8;
 
@@ -96,8 +97,14 @@ fn has_gvn_work(func: &Func, table: &TypeTable) -> bool {
         for op in &block.plain_ops {
             match &op.kind {
                 OpKind::Assert { .. } => {
-                    asserts = 1;
-                    if switches >= 1 || has_eq_ne || host_preds >= 1 {
+                    asserts = asserts.saturating_add(1);
+                    if asserts >= 2 || switches >= 1 || has_eq_ne || host_preds >= 1 {
+                        return true;
+                    }
+                }
+                OpKind::Aggregate { .. } if op.result.is_some() => {
+                    has_aggregate = true;
+                    if place_loads >= 1 {
                         return true;
                     }
                 }
@@ -181,7 +188,7 @@ fn has_gvn_work(func: &Func, table: &TypeTable) -> bool {
                     if op.result.is_some() =>
                 {
                     place_loads += 1;
-                    if place_loads >= 2 {
+                    if place_loads >= 2 || has_aggregate {
                         return true;
                     }
                 }
@@ -404,6 +411,7 @@ pub(crate) fn run_tracked_with_field_effects(
         thin_borrows: ScopedMap::new(multi_block),
         vec_slices: ScopedMap::new(multi_block),
         deref_alias: ScopedMap::new(multi_block),
+        known_asserts: ScopedMap::new(multi_block),
         known_val: ScopedDenseMap::new(n_values, multi_block),
         known_host_obj: ScopedDenseMap::new(n_values, multi_block),
         subst: ScopedDenseMap::new(n_values, multi_block),

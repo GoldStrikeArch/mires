@@ -211,20 +211,40 @@ fn peel_unsize_pointee(table: &TypeTable, mut ty: TypeId) -> Option<(TypeId, boo
 }
 
 pub(crate) fn target_is_dynamic(table: &TypeTable, ty: TypeId) -> bool {
-    let Some((pointee, _)) = peel_unsize_pointee(table, ty) else {
-        return false;
-    };
-    if matches!(
-        table.get(pointee).map(|d| &d.kind),
-        Some(TypeKind::Dynamic { .. })
-    ) {
-        return true;
+    dyn_principal_of_target(table, ty).is_some()
+}
+
+/// Extracts `Some(principal)` when `ty` targets a trait object (either directly as `&dyn Tr` /
+/// `Box<dyn Tr>` / `Rc<dyn Tr>` / `*const dyn Tr` or via an unsized DST tail `Struct<dyn Tr>`),
+/// where inner `Some(def)` is the principal trait's [`DefinitionId`] and inner `None` represents
+/// a principal-less/auto-trait-only `dyn Send` (fail-closed opaque). Returns `None` when `ty`
+/// does not target a trait object.
+pub(super) fn dyn_principal_of_target(
+    table: &TypeTable,
+    ty: TypeId,
+) -> Option<Option<DefinitionId>> {
+    let (pointee, _) = peel_unsize_pointee(table, ty)?;
+    dyn_principal_of_pointee(table, pointee)
+}
+
+/// Extracts `Some(principal)` when pointee `ty` is a `TypeKind::Dynamic` or has a `Dynamic`
+/// unsized tail; `None` if `ty` is not dynamic.
+pub(super) fn dyn_principal_of_pointee(
+    table: &TypeTable,
+    ty: TypeId,
+) -> Option<Option<DefinitionId>> {
+    let peeled = table.peeled(ty);
+    if let Some(TypeKind::Dynamic { principal, .. }) = table.get(peeled).map(|d| &d.kind) {
+        return Some(*principal);
     }
-    table.unsized_tail(pointee).is_some_and(|tail| {
-        matches!(
-            table.get(table.peeled(tail.ty)).map(|d| &d.kind),
-            Some(TypeKind::Dynamic { .. })
-        )
+    table.unsized_tail(peeled).and_then(|tail| {
+        if let Some(TypeKind::Dynamic { principal, .. }) =
+            table.get(table.peeled(tail.ty)).map(|d| &d.kind)
+        {
+            Some(*principal)
+        } else {
+            None
+        }
     })
 }
 
@@ -278,9 +298,27 @@ pub(super) struct BoxScanAcc {
     pub(super) boxed: BoxedSet,
     pub(super) copy_one_boxed: BoxedSet,
     pub(super) tail_adts: BoxedSet,
+    /// Concrete types unsized to principal-less/opaque `dyn` (merged when `any_opaque_dyn_unref`).
     pub(super) dyn_unsized: BoxedSet,
     pub(super) dyn_unsized_zsts: TrackedSet<ZstKey>,
-    pub(super) any_dyn_unref: bool,
+    /// Concrete types unsized to a specific principal trait `DefinitionId`, isolated per principal
+    /// so `unref` on e.g. `dyn Any` does not box types unsized to `dyn Fn` / `dyn Display`.
+    pub(super) dyn_unsized_by_principal: BTreeMap<DefinitionId, BoxedSet>,
+    pub(super) dyn_unsized_zsts_by_principal: BTreeMap<DefinitionId, TrackedSet<ZstKey>>,
+    /// Principal traits observed in a reachable `dyn` `unref` / raw-cast hazard.
+    pub(super) dyn_unref_principals: BTreeSet<DefinitionId>,
+    /// Trait-object supertrait upcast edges `(from_principal, to_principal)`: `unref` on `to`
+    /// propagates backward to `from`.
+    pub(super) dyn_upcast_edges: BTreeSet<(DefinitionId, DefinitionId)>,
+    /// Fail-closed fallback when an opaque/principal-less `dyn` undergoes `unref` or upcast.
+    pub(super) any_opaque_dyn_unref: bool,
+    /// True whenever a pointer-identity-only immutable `from_ref` was elided from `boxed`: keeps
+    /// `plain_box_only = false` so `__rt.box(x)` retains `_boxed` identity caching while avoiding
+    /// `_track_field`/`_track_elem` over-emission.
+    pub(super) has_identity_only_raw_ptrs: bool,
+    /// Indirect ADTs whose immutable `from_ref(&T)` flows strictly to `HashMap`/`HashSet` keys
+    /// (elided from `boxed` iff no other type in the program is boxed).
+    pub(super) identity_map_key_ptrs: BoxedSet,
     pub(super) zst_erased_refs: BTreeMap<ZstKey, BoxedSet>,
     pub(super) zst_ptr_edges: BTreeSet<(ZstKey, ZstKey)>,
     pub(super) observed_zst_ptrs: BTreeSet<ZstKey>,
@@ -303,13 +341,25 @@ pub(super) struct BoxFinalizeCtx {
 }
 
 impl BoxScanAcc {
+    #[inline]
+    #[cfg(test)]
+    pub(super) fn has_any_dyn_unref(&self) -> bool {
+        self.any_opaque_dyn_unref || !self.dyn_unref_principals.is_empty()
+    }
+
     pub(super) fn is_empty(&self) -> bool {
         self.boxed.is_empty()
             && self.copy_one_boxed.is_empty()
             && self.tail_adts.is_empty()
             && self.dyn_unsized.is_empty()
             && self.dyn_unsized_zsts.is_empty()
-            && !self.any_dyn_unref
+            && self.dyn_unsized_by_principal.is_empty()
+            && self.dyn_unsized_zsts_by_principal.is_empty()
+            && self.dyn_unref_principals.is_empty()
+            && self.dyn_upcast_edges.is_empty()
+            && !self.any_opaque_dyn_unref
+            && !self.has_identity_only_raw_ptrs
+            && self.identity_map_key_ptrs.is_empty()
             && self.zst_erased_refs.is_empty()
             && self.zst_ptr_edges.is_empty()
             && self.observed_zst_ptrs.is_empty()
@@ -336,7 +386,26 @@ impl BoxScanAcc {
         self.tail_adts.merge_ref(&other.tail_adts);
         self.dyn_unsized.merge_ref(&other.dyn_unsized);
         self.dyn_unsized_zsts.merge(other.dyn_unsized_zsts.clone());
-        self.any_dyn_unref |= other.any_dyn_unref;
+        for (&principal, set) in &other.dyn_unsized_by_principal {
+            self.dyn_unsized_by_principal
+                .entry(principal)
+                .or_default()
+                .merge_ref(set);
+        }
+        for (&principal, zsts) in &other.dyn_unsized_zsts_by_principal {
+            self.dyn_unsized_zsts_by_principal
+                .entry(principal)
+                .or_default()
+                .merge(zsts.clone());
+        }
+        self.dyn_unref_principals
+            .extend(other.dyn_unref_principals.iter().copied());
+        self.dyn_upcast_edges
+            .extend(other.dyn_upcast_edges.iter().copied());
+        self.any_opaque_dyn_unref |= other.any_opaque_dyn_unref;
+        self.has_identity_only_raw_ptrs |= other.has_identity_only_raw_ptrs;
+        self.identity_map_key_ptrs
+            .merge_ref(&other.identity_map_key_ptrs);
         for (key, set) in &other.zst_erased_refs {
             self.zst_erased_refs.entry(*key).or_default().merge_ref(set);
         }
@@ -378,7 +447,24 @@ impl BoxScanAcc {
         self.tail_adts.merge(other.tail_adts);
         self.dyn_unsized.merge(other.dyn_unsized);
         self.dyn_unsized_zsts.merge(other.dyn_unsized_zsts);
-        self.any_dyn_unref |= other.any_dyn_unref;
+        for (principal, set) in other.dyn_unsized_by_principal {
+            self.dyn_unsized_by_principal
+                .entry(principal)
+                .or_default()
+                .merge(set);
+        }
+        for (principal, zsts) in other.dyn_unsized_zsts_by_principal {
+            self.dyn_unsized_zsts_by_principal
+                .entry(principal)
+                .or_default()
+                .merge(zsts);
+        }
+        self.dyn_unref_principals.extend(other.dyn_unref_principals);
+        self.dyn_upcast_edges.extend(other.dyn_upcast_edges);
+        self.any_opaque_dyn_unref |= other.any_opaque_dyn_unref;
+        self.has_identity_only_raw_ptrs |= other.has_identity_only_raw_ptrs;
+        self.identity_map_key_ptrs
+            .merge(other.identity_map_key_ptrs);
         for (key, set) in other.zst_erased_refs {
             self.zst_erased_refs.entry(key).or_default().merge(set);
         }
@@ -424,10 +510,38 @@ impl BoxScanAcc {
         if raw_alloc_reachable {
             self.boxed.merge(self.tail_adts);
         }
-        if self.any_dyn_unref {
+        // Close `dyn_unref_principals` backward along `DynUpcast` edges (`Sub -> Super`).
+        loop {
+            let mut changed = false;
+            for &(from_p, to_p) in &self.dyn_upcast_edges {
+                if self.dyn_unref_principals.contains(&to_p)
+                    && self.dyn_unref_principals.insert(from_p)
+                {
+                    changed = true;
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+        let any_dyn_unref = !self.dyn_unref_principals.is_empty() || self.any_opaque_dyn_unref;
+        if self.any_opaque_dyn_unref {
             self.needs_weakmap_box
                 .extend(self.dyn_unsized.boxed_defs.iter().copied());
             self.boxed.merge(self.dyn_unsized);
+            for (_, set) in std::mem::take(&mut self.dyn_unsized_by_principal) {
+                self.needs_weakmap_box
+                    .extend(set.boxed_defs.iter().copied());
+                self.boxed.merge(set);
+            }
+        } else {
+            for principal in &self.dyn_unref_principals {
+                if let Some(set) = self.dyn_unsized_by_principal.remove(principal) {
+                    self.needs_weakmap_box
+                        .extend(set.boxed_defs.iter().copied());
+                    self.boxed.merge(set);
+                }
+            }
         }
         // Close observed ZST pointer types backward along `*const Z1 -> *const Z2` casts.
         loop {
@@ -471,8 +585,17 @@ impl BoxScanAcc {
                     .collect(),
             )
         };
-        if self.any_dyn_unref {
+        if self.any_opaque_dyn_unref {
             observed_zst_fields.merge(self.dyn_unsized_zsts);
+            for (_, zsts) in std::mem::take(&mut self.dyn_unsized_zsts_by_principal) {
+                observed_zst_fields.merge(zsts);
+            }
+        } else {
+            for principal in &self.dyn_unref_principals {
+                if let Some(zsts) = self.dyn_unsized_zsts_by_principal.remove(principal) {
+                    observed_zst_fields.merge(zsts);
+                }
+            }
         }
         for (zkey, set) in std::mem::take(&mut self.zst_field_containers) {
             if observed_zst_fields.contains(&zkey) {
@@ -524,15 +647,43 @@ impl BoxScanAcc {
         self.needs_weakmap_box
             .extend(self.raw_field_projected.boxed_defs.iter().copied());
 
+        // Map-key-only immutable `from_ref(&T)`: when `T` is the sole indirect ADT whose address
+        // is observed via `from_ref` (and zero other types are boxed or have `dyn_unref` / ZST
+        // erasure), no parent struct `Outer` can ever have its address compared against
+        // `&Outer.t`, so `_track_field`/`_track_elem` is unnecessary for `T` (while keeping
+        // `plain_box_only = false` so `__rt.box(x)` preserves object identity). Otherwise fail
+        // closed and merge `identity_map_key_ptrs` into `boxed`.
+        if !self.identity_map_key_ptrs.is_empty() {
+            let sole_adt_only = self.boxed.is_empty()
+                && !self.any_opaque_dyn_unref
+                && self.dyn_unref_principals.is_empty()
+                && !any_observed_zst_erasure
+                && !has_fallback_fn
+                && !self.identity_map_key_ptrs.all_adts_boxed
+                && !self.identity_map_key_ptrs.all_non_adt_boxed
+                && !self.identity_map_key_ptrs.all_arrays_boxed
+                && self.identity_map_key_ptrs.boxed_non_adt_keys.is_empty()
+                && self.identity_map_key_ptrs.boxed_array_elems.is_empty()
+                && self.identity_map_key_ptrs.boxed_defs.len() <= 1;
+            if sole_adt_only {
+                self.has_identity_only_raw_ptrs = true;
+            } else {
+                self.needs_weakmap_box
+                    .extend(self.identity_map_key_ptrs.boxed_defs.iter().copied());
+                self.boxed.merge(self.identity_map_key_ptrs);
+            }
+        }
+
         // Per-ADT identity-free plain-struct pruning is sound under Tier A (`!eff_non_rc_raw_alloc`),
-        // including `RawAllocReach::RcOnly`: unsized-tail `RcInner`/`ArcInner` ADTs are already in
-        // `needs_weakmap_box` and retained in `boxed_defs`, while `plain_box_only` (which rewrites
-        // global `__rt.box` to skip `_boxes` entirely) still requires `!raw_alloc_reachable`.
+        // including `RawAllocReach::RcOnly`: unsized-tail `RcInner`/`ArcInner` ADTs and any
+        // principal-scoped `dyn_unref` concrete ADTs are already in `needs_weakmap_box` and
+        // retained in `boxed_defs`, while `plain_box_only` (which rewrites global `__rt.box` to
+        // skip `_boxes` entirely) still requires `!raw_alloc_reachable && !has_identity_only_raw_ptrs`.
         let can_prune_identity_free_defs = typed_heap_enabled
             && !eff_non_rc_raw_alloc
             && byte_views.elide_scale_scalar()
             && !has_fallback_fn
-            && !self.any_dyn_unref
+            && !self.any_opaque_dyn_unref
             && !any_observed_zst_erasure
             && !self.boxed.all_adts_boxed
             && !self.boxed.all_non_adt_boxed
@@ -542,20 +693,24 @@ impl BoxScanAcc {
             self.boxed
                 .boxed_defs
                 .retain(|def| self.needs_weakmap_box.contains(def));
-            if !raw_alloc_reachable && self.boxed.boxed_defs.is_empty() {
+            if !raw_alloc_reachable
+                && !self.has_identity_only_raw_ptrs
+                && self.boxed.boxed_defs.is_empty()
+            {
                 plain_box_only = true;
             }
         }
         let any_boxed = self.boxed.any_boxed();
         if debug_enabled() {
             eprintln!(
-                "[heap.box] any_boxed={} plain_box_only={} all_adts={} all_non_adt={} boxed_defs={} dyn_unref={} zst_obs={} weakmap_defs={}",
+                "[heap.box] any_boxed={} plain_box_only={} all_adts={} all_non_adt={} boxed_defs={} dyn_unref={} dyn_unref_principals={} zst_obs={} weakmap_defs={}",
                 any_boxed,
                 plain_box_only,
                 self.boxed.all_adts_boxed,
                 self.boxed.all_non_adt_boxed,
                 self.boxed.boxed_defs.len(),
-                self.any_dyn_unref,
+                any_dyn_unref,
+                self.dyn_unref_principals.len(),
                 any_observed_zst_erasure,
                 self.needs_weakmap_box.len(),
             );

@@ -2468,6 +2468,34 @@ mod w9b_tests {
             .with_drop(mires_object::jir::types::DropKind::Structural);
         interns.types.insert(opt_d);
 
+        let host_hm_ty = TypeId(8);
+        interns.types.insert(TypeDescriptor {
+            id: host_hm_ty,
+            name: None,
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 10,
+                    local_hash: 8,
+                },
+                args: vec![ref_str, u32_ty],
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: s_hm,
+                    fields: IndexVec::new(),
+                    meta: StructMeta {
+                        boundary_kind: StructBoundaryKind::HostHashMap,
+                        ..StructMeta::default()
+                    },
+                },
+            },
+            layout: LayoutFacts::sized(24, NonZeroU64::new(8).unwrap()),
+            js: JsFacts {
+                is_indirect: true,
+                needs_clone: true,
+                ..JsFacts::plain(host_hm_ty)
+            },
+        });
         let adaptive_meta = NativeMapMeta {
             map_ty: hm_ty,
             key_ty: ref_str,
@@ -2483,6 +2511,15 @@ mod w9b_tests {
             &interns.types,
             &interns,
             adaptive_meta
+        ));
+        // Range-elided `checks_hash_capacity: false` on a `StdHashMap` MUST remain AdaptiveStrMap!
+        assert!(crate::lower::semantic_ops::map::is_adaptive_str_map_meta(
+            &interns.types,
+            &interns,
+            NativeMapMeta {
+                checks_hash_capacity: false,
+                ..adaptive_meta
+            }
         ));
 
         let lower_func = |name: &str, sig: Signature, func: mires_jir_ssa::repr::Func| {
@@ -2532,9 +2569,10 @@ mod w9b_tests {
             jsast::stmt_to_string(&lowered.decl)
         };
 
-        // 1. DeadViaMoves on non-adaptive JsMap (`checks_hash_capacity = false`): Insert -> Move -> Drop::None
+        // 1. DeadViaMoves on non-adaptive HostHashMap (`host_hm_ty`): Insert -> Move -> Drop::None
         //    must emit direct `.set(` with zero `.get(`!
         let plain_meta = NativeMapMeta {
+            map_ty: host_hm_ty,
             checks_hash_capacity: false,
             ..adaptive_meta
         };
@@ -2543,11 +2581,11 @@ mod w9b_tests {
                 parameters: 3,
                 ..AbiSignature::default()
             },
-            arguments: vec![hm_ty, ref_str, u32_ty],
+            arguments: vec![host_hm_ty, ref_str, u32_ty],
             result: unit_ty,
         };
         let mut b = FuncBuilder::new(item_id(10), sig_ins.clone());
-        let p_m = b.param(hm_ty, O);
+        let p_m = b.param(host_hm_ty, O);
         let p_k = b.param(ref_str, O);
         let p_v = b.param(u32_ty, O);
         let r0 = b.op(
@@ -2880,10 +2918,42 @@ mod w9b_tests {
                 ..JsFacts::plain(hm_ty)
             },
         });
+        let host_hm_ty = TypeId(9);
+        interns.types.insert(TypeDescriptor {
+            id: host_hm_ty,
+            name: None,
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 9,
+                },
+                args: vec![ref_str, u32_ty],
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: s_hm,
+                    fields: IndexVec::new(),
+                    meta: StructMeta {
+                        boundary_kind: StructBoundaryKind::HostHashMap,
+                        ..StructMeta::default()
+                    },
+                },
+            },
+            layout: LayoutFacts::sized(24, NonZeroU64::new(8).unwrap()),
+            js: JsFacts {
+                is_indirect: true,
+                ..JsFacts::plain(host_hm_ty)
+            },
+        });
 
         let build_slot_fn = |name: &str, checks_hash_capacity: bool| -> String {
+            let map_ty = if checks_hash_capacity {
+                hm_ty
+            } else {
+                host_hm_ty
+            };
             let meta = NativeMapMeta {
-                map_ty: hm_ty,
+                map_ty,
                 key_ty: ref_str,
                 storage: NativeMapStorage::JsMap {
                     val_ty: u32_ty,
@@ -2898,11 +2968,11 @@ mod w9b_tests {
                     parameters: 2,
                     ..AbiSignature::default()
                 },
-                arguments: vec![hm_ty, ref_str],
+                arguments: vec![map_ty, ref_str],
                 result: mut_u32_ty,
             };
             let mut b = FuncBuilder::new(item_id(21), sig.clone());
-            let p_m = b.param(hm_ty, O);
+            let p_m = b.param(map_ty, O);
             let p_k = b.param(ref_str, O);
             let slot = b.op(
                 FuncBuilder::ENTRY,

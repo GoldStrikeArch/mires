@@ -886,9 +886,34 @@ fn emit_inline_borrow_stmts(
     (stmts, result_expr)
 }
 
-/// Lowers `mires.host.boxref` / `mires.host.boxmut` in statement position without allocating a
-/// throwaway JS arrow closure: readonly shared borrows inline the validity check directly;
-/// general shared and mutable borrows emit an inline `try { ... } catch { restore; throw; }`.
+/// Whether `callee_name` is proven read-only and non-reentrant with respect to `HostBox`
+/// (either via whole-program `readonly_callees` or a pure stdlib `rc_cell_ops` borrow/deref op).
+fn is_readonly_shared_callee(cx: &JsCx<'_>, callee_name: &str) -> bool {
+    if cx
+        .plans
+        .readonly_callees
+        .is_some_and(|ro| ro.contains(callee_name))
+    {
+        return true;
+    }
+    cx.plans
+        .repr
+        .rc_cell_ops
+        .and_then(|ops| ops.get(callee_name))
+        .is_some_and(|inline| {
+            matches!(
+                inline.op,
+                mires_object::jir::semantic::StandardOperation::RefCellBorrow
+                    | mires_object::jir::semantic::StandardOperation::RefCellRefDeref
+                    | mires_object::jir::semantic::StandardOperation::RcDeref
+                    | mires_object::jir::semantic::StandardOperation::RcClone
+            )
+        })
+}
+
+/// Lowers `mires.host.boxref` / `mires.host.boxmut` without allocating a throwaway JS arrow
+/// closure: readonly shared borrows inline the validity check directly; general shared and
+/// mutable borrows emit an inline `try { ... } catch { restore; throw; }`.
 pub(super) fn lower_borrow_stmt(
     cx: &mut JsCx<'_>,
     op: &Op,
@@ -896,25 +921,31 @@ pub(super) fn lower_borrow_stmt(
     args: &[ValueId],
 ) -> Res<super::call::Lowered> {
     let prep = prepare_box_borrow(cx, kind, args)?;
+    let is_inline = op.result.is_some_and(|r| cx.is_inline(r));
+    let is_zst_result = op.result.is_some_and(|r| cx.is_zst_value(r));
     let is_readonly_shared = kind == BoxBorrowKind::Shared
         && prep.drop_info.is_none()
         && matches!(
             prep.callee.as_ref(),
-            Expr::Ident(name)
-                if cx
-                    .plans
-                    .readonly_callees
-                    .is_some_and(|ro| ro.contains(name.as_str()))
+            Expr::Ident(name) if is_readonly_shared_callee(cx, name.as_str())
         );
     if is_readonly_shared {
-        return Ok(super::call::Lowered::value(lower_readonly_shared_borrow(
-            cx, prep,
-        )));
+        let expr = lower_readonly_shared_borrow(cx, prep);
+        if is_zst_result {
+            let stmts = vec![jsast::expr_stmt(expr)];
+            return Ok(if is_inline {
+                super::call::Lowered::Value(stmts, jsast::undefined())
+            } else {
+                super::call::Lowered::Done(stmts)
+            });
+        }
+        return Ok(super::call::Lowered::value(expr));
     }
-    let want_result = op.result.is_some();
+    let want_result = op.result.is_some() && !is_zst_result;
     let (stmts, res) = emit_inline_borrow_stmts(cx, kind, prep, want_result);
     Ok(match res {
         Some(expr) => super::call::Lowered::Value(stmts, expr),
+        None if is_inline => super::call::Lowered::Value(stmts, jsast::undefined()),
         None => super::call::Lowered::Done(stmts),
     })
 }
@@ -934,11 +965,7 @@ fn lower_box_borrow(cx: &mut JsCx<'_>, kind: BoxBorrowKind, args: &[ValueId]) ->
         && prep.drop_info.is_none()
         && matches!(
             prep.callee.as_ref(),
-            Expr::Ident(name)
-                if cx
-                    .plans
-                    .readonly_callees
-                    .is_some_and(|ro| ro.contains(name.as_str()))
+            Expr::Ident(name) if is_readonly_shared_callee(cx, name.as_str())
         );
     if is_readonly_shared {
         return Ok(lower_readonly_shared_borrow(cx, prep));
@@ -4435,6 +4462,222 @@ console.log("RAW_TO_FROM_JS_OK");
         assert_eq!(
             String::from_utf8_lossy(&out.stdout).trim(),
             "once:ok1,once:err1,fn:ok2,fn:err2,once:fail_once,fn:fail_fn"
+        );
+    }
+
+    #[test]
+    fn inline_single_use_box_ref_and_box_mut_execute_in_node_without_closure() {
+        use mires_jir_ssa::repr::RCallee;
+        use mires_object::jir::semantic::{Body, BodySemantic, FnBody};
+        use test_node::Node;
+
+        use crate::lower::js::host::EMPTY_DROP_GLUE;
+
+        const RUNTIME: &str = include_str!("../../../../runtime/shim.js");
+
+        let mut interns = build_interns();
+        let sym_box_ref = interns.intern_str("mires.host.boxref");
+        let sym_box_mut = interns.intern_str("mires.host.boxmut");
+
+        const CL_REF_I32: TypeId = TypeId(185);
+        const CL_MUT_UNIT: TypeId = TypeId(186);
+
+        let cl_ref_def = def(801);
+        let cl_mut_def = def(802);
+        interns.intern_type(base_desc(
+            CL_REF_I32,
+            TypeKind::Closure {
+                def: cl_ref_def,
+                upvars: vec![I32],
+                fn_pointer_shim: None,
+            },
+            true,
+            false,
+            false,
+        ));
+        interns.intern_type(base_desc(
+            CL_MUT_UNIT,
+            TypeKind::Closure {
+                def: cl_mut_def,
+                upvars: vec![I32],
+                fn_pointer_shim: None,
+            },
+            true,
+            false,
+            false,
+        ));
+
+        let mut items = ItemIndex::new();
+        items.insert(
+            ItemId {
+                definition: cl_ref_def,
+                instantiation: CL_REF_I32.0,
+            },
+            ItemEntry {
+                name: "cl_ref_read".to_owned(),
+                params: Some(2),
+                result: Some(I32),
+                arguments: vec![CL_REF_I32, TUPLE_REF_I32],
+                caller_location: false,
+                caller_location_def: None,
+                is_core: false,
+                is_zst_closure_receiver: false,
+                standard: None,
+            },
+        );
+        items.insert(
+            ItemId {
+                definition: cl_mut_def,
+                instantiation: CL_MUT_UNIT.0,
+            },
+            ItemEntry {
+                name: "cl_mut_add".to_owned(),
+                params: Some(2),
+                result: Some(UNIT),
+                arguments: vec![CL_MUT_UNIT, TUPLE_REF_I32],
+                caller_location: false,
+                caller_location_def: None,
+                is_core: false,
+                is_zst_closure_receiver: false,
+                standard: None,
+            },
+        );
+
+        // Function with single-use `BoxMut` (returning ZST `()`) followed by single-use `BoxRef`
+        // (returning `i32`, directly returned so `plan.inline` marks BOTH results single-use!).
+        let mut b = FuncBuilder::new(
+            item(800),
+            Signature {
+                arguments: vec![BOX_I32, CL_MUT_UNIT, CL_REF_I32],
+                result: I32,
+                abi: AbiSignature {
+                    parameters: 3,
+                    ..AbiSignature::default()
+                },
+            },
+        );
+        let p_box = b.param(BOX_I32, NO_ORIGIN);
+        let p_mut_cl = b.param(CL_MUT_UNIT, NO_ORIGIN);
+        let p_ref_cl = b.param(CL_REF_I32, NO_ORIGIN);
+        let e = FuncBuilder::ENTRY;
+        let _mut_zst = b.op(
+            e,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: item(810),
+                    link_name: sym_box_mut,
+                },
+                args: vec![p_box, p_mut_cl],
+                semantic: CallSemantic::Host(HostPayload::Marker {
+                    section: sym_box_mut,
+                    def: def(810),
+                    helpers: Vec::new(),
+                }),
+                track_caller: CallerLocation::None,
+            },
+            UNIT,
+            NO_ORIGIN,
+        );
+        let ref_val = b.op(
+            e,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: item(811),
+                    link_name: sym_box_ref,
+                },
+                args: vec![p_box, p_ref_cl],
+                semantic: CallSemantic::Host(HostPayload::Marker {
+                    section: sym_box_ref,
+                    def: def(811),
+                    helpers: Vec::new(),
+                }),
+                track_caller: CallerLocation::None,
+            },
+            I32,
+            NO_ORIGIN,
+        );
+        b.terminate(e, RTerm::Return(Some(ref_val)));
+        let func = b.finish();
+
+        let body = Body::Function(FnBody {
+            item: func.item,
+            locals: mires_object::index_vec::IndexVec::new(),
+            blocks: mires_object::index_vec::IndexVec::new(),
+            semantic: BodySemantic::Ordinary,
+            signature: func.sig.clone(),
+        });
+        let js_name = crate::item::JsName::new("single_use_borrow".to_owned());
+        let summary = crate::jir::summary::ItemSummary::synthetic_available(js_name.clone(), None);
+        let opts = Opts::default()
+            .with_optimizer(crate::opts::OptimizerConfig::on())
+            .with_profile(Some(crate::opts::Profile::ReleaseSpeed));
+        let vtables = crate::lower::js::unsize::VtableIndex::new();
+        let plans = WholeProgramPlans {
+            items: &items,
+            drop_glue: EMPTY_DROP_GLUE,
+            vtables: &vtables,
+            ..WholeProgramPlans::default()
+        };
+        let input_l = crate::lower::LowerInput {
+            name: &js_name,
+            summary: &summary,
+            body: crate::item::BodyRef::Decoded(&body),
+            origins: None,
+            interns: &interns,
+            table: &interns.types,
+            opts: &opts,
+            call_retargets: crate::lower::EMPTY_CALL_RETARGETS,
+            str_repr: crate::lower::StrWireRepr::Bytes,
+            origin_object: None,
+            plans: &plans,
+            ascii: None,
+        };
+        let verified = func
+            .into_verified::<crate::jir::repr::AnyStage>(input_l.table)
+            .expect("valid func");
+        let js = jsast::stmt_to_string(
+            &crate::lower::lower_func_probe(&input_l, &verified)
+                .expect("lower")
+                .decl,
+        );
+        assert!(
+            !js.contains("=>") && !js.contains("box_ref("),
+            "single-use inlined BoxRef/BoxMut must inline borrow guard without arrow closures:\n{js}"
+        );
+        assert!(
+            js.contains("try {") && js.contains("catch ("),
+            "single-use inlined BoxRef/BoxMut must emit inline try/catch borrow guard:\n{js}"
+        );
+
+        let program = format!(
+            "{RUNTIME}\n\
+             {js}\n\
+             function cl_mut_add(env, r) {{\n\
+               if (env.throwNow) throw new Error('mut_boom');\n\
+               r.$b[r.$o] += env.delta;\n\
+             }}\n\
+             function cl_ref_read(env, r) {{\n\
+               if (env.throwNow) throw new Error('ref_boom');\n\
+               if (env.reenter) __rt.box_mut(env.reenter, () => {{}});\n\
+               return r.$b[r.$o] + env.bias;\n\
+             }}\n\
+             const b = __rt.box_new(10);\n\
+             if (single_use_borrow(b, {{ delta: 7 }}, {{ bias: 3 }}) !== 20) throw new Error('bad sum');\n\
+             if (b.$b !== 0 || b.$v !== 17) throw new Error('bad final box state');\n\
+             let boom = false;\n\
+             try {{ single_use_borrow(b, {{ delta: 1, throwNow: true }}, {{ bias: 0 }}); }} catch (e) {{ boom = e.message === 'mut_boom'; }}\n\
+             if (!boom || b.$b !== 0) throw new Error('mut unwind did not release borrow');\n\
+             let conflict = false;\n\
+             try {{ single_use_borrow(b, {{ delta: 0 }}, {{ bias: 0, reenter: b }}); }} catch (e) {{ conflict = true; }}\n\
+             if (!conflict || b.$b !== 0) throw new Error('reentrant mut during shared ref must throw and restore $b');\n\
+             console.log('ok');\n"
+        );
+        let out = test_node::run(Node::Stdin(&program)).expect("node run");
+        assert!(
+            out.status.success(),
+            "node failed:\nstdout: {}\nstderr: {}\njs:\n{js}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
         );
     }
 }

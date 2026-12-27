@@ -193,7 +193,8 @@ fn disqualify_global_boxes_for_pointee_def<'a>(
 }
 
 /// Peels transparent single-field wrappers (e.g. `NonNull<T>`, `Unique<T>`, `ManuallyDrop<*mut T>`)
-/// down to a raw pointer or reference pointee without EVER crossing `Box<T, Global>`.
+/// and `TypeKind::Pattern` (`pattern_type!(*const T is !null)` inside `NonNull<T>`) down to a
+/// raw pointer or reference pointee without EVER crossing `Box<T, Global>`.
 fn peel_non_box_ptr_pointee(table: &TypeTable, mut ty: TypeId) -> Option<TypeId> {
     for _ in 0..16 {
         if is_global_box_ty(table, ty) {
@@ -202,6 +203,12 @@ fn peel_non_box_ptr_pointee(table: &TypeTable, mut ty: TypeId) -> Option<TypeId>
         match table.get(ty).map(|d| &d.kind)? {
             TypeKind::RawPointer { pointee, .. } | TypeKind::Reference { pointee, .. } => {
                 return Some(*pointee);
+            }
+            TypeKind::Pattern(base) => {
+                if *base == ty {
+                    return None;
+                }
+                ty = *base;
             }
             _ => {
                 let tf = table.transparent_field(ty)?;
@@ -215,8 +222,9 @@ fn peel_non_box_ptr_pointee(table: &TypeTable, mut ty: TypeId) -> Option<TypeId>
     None
 }
 
-/// Peels single-non-ZST-field transparent wrappers (`ManuallyDrop`, `UnsafeCell`, `Cell`) and
-/// single-payload unions (`MaybeUninit<T>`) without EVER crossing `Box<T, Global>`.
+/// Peels single-non-ZST-field transparent wrappers (`ManuallyDrop`, `UnsafeCell`, `Cell`),
+/// `TypeKind::Pattern`, and single-payload unions (`MaybeUninit<T>`) without EVER crossing
+/// `Box<T, Global>`.
 fn peel_non_box_layout_wrapper(table: &TypeTable, mut ty: TypeId) -> TypeId {
     for _ in 0..16 {
         if is_global_box_ty(table, ty) {
@@ -232,6 +240,13 @@ fn peel_non_box_layout_wrapper(table: &TypeTable, mut ty: TypeId) -> TypeId {
         let Some(desc) = table.get(ty) else {
             return ty;
         };
+        if let TypeKind::Pattern(base) = &desc.kind {
+            if *base != ty && !is_global_box_ty(table, *base) {
+                ty = *base;
+                continue;
+            }
+            return ty;
+        }
         if let TypeKind::Adt {
             kind: AdtKind::Union { fields, .. },
             ..
@@ -1258,16 +1273,324 @@ fn is_self_box_dealloc_cast(
     })
 }
 
-/// Returns the `Box<T, Global>` type when `(root, path)` terminates with `Proj::Deref` directly
-/// dereferencing a `Box<T, Global>` (naming the whole pointee `*b`).
-fn whole_box_deref_path_ty(
+/// Maximum forwarding hop depth allowed in an `ElaborateBoxDerefs` raw-pointer chain, strictly
+/// below `lower/js/place/walk.rs::is_unboxed_box_deref`'s 8-hop backward trace bound so every
+/// admitted deref/reborrow/store-through is guaranteed to recognize its unboxed `Box<T, Global>`.
+const MAX_ELABORATED_BOX_DEREF_HOPS: u8 = 6;
+
+/// Returns `true` iff `start` (the `Unique<T>` / `*const T` / `*mut T` raw pointer extracted from
+/// `box_ty = Box<T, Global>` by rustc's `ElaborateBoxDerefs` MIR pass) stays strictly within safe
+/// same-pointee deref/reborrow/store-through/layout-query operations on `T` and NEVER escapes as
+/// a raw pointer, integer cast, punning transmute, raw view, comparison, offset, call argument,
+/// terminator/block argument, or custom deallocation.
+///
+/// Fails closed on any unsupported use, non-`Baseline` carrier, ZST field projection through the
+/// dereferenced box, or hop depth exceeding [`MAX_ELABORATED_BOX_DEREF_HOPS`].
+fn is_safe_elaborated_box_deref_chain(
+    func: &Func,
+    table: &TypeTable,
+    interns: &Interns,
+    start: ValueId,
+    box_ty: TypeId,
+    initial_depth: u8,
+) -> bool {
+    let Some(box_pt) = value::pointee_of(table, box_ty) else {
+        return false;
+    };
+    let peeled_pt = table.peeled(box_pt);
+    if table.is_zst(box_pt) || table.is_zst(peeled_pt) {
+        return false;
+    }
+    let Some(start_ty) = func.ty(start) else {
+        return false;
+    };
+    if is_global_box_ty(table, start_ty)
+        || !value::is_raw(table, start_ty)
+        || value::pointee_of(table, start_ty).map(|p| table.peeled(p)) != Some(peeled_pt)
+    {
+        return false;
+    }
+
+    let mut queue: Vec<(ValueId, u8)> = vec![(start, initial_depth)];
+    let mut seen: BTreeSet<ValueId> = BTreeSet::new();
+    let mut saw_deref = false;
+    while let Some((cur, depth)) = queue.pop() {
+        if depth > MAX_ELABORATED_BOX_DEREF_HOPS {
+            return false;
+        }
+        if !seen.insert(cur) {
+            continue;
+        }
+        if !func
+            .values
+            .get(cur)
+            .is_some_and(|d| d.carrier == Carrier::Baseline)
+        {
+            return false;
+        }
+        for block in &func.blocks {
+            let mut term_used = false;
+            block.term.for_each_use(|u| {
+                if u == cur {
+                    term_used = true;
+                }
+            });
+            if term_used {
+                return false;
+            }
+            for op in block.all_ops() {
+                let mut used = false;
+                op.kind.for_each_use(|u| {
+                    if u == cur {
+                        used = true;
+                    }
+                });
+                if !used {
+                    continue;
+                }
+                match &op.kind {
+                    OpKind::Copy(src) | OpKind::Move(src) if *src == cur => {
+                        let Some(next) = op.result else {
+                            return false;
+                        };
+                        queue.push((next, depth + 1));
+                    }
+                    OpKind::Field {
+                        base,
+                        variant: None,
+                        field: 0,
+                    } if *base == cur => {
+                        let (Some(next), Some(base_ty)) = (op.result, func.ty(*base)) else {
+                            return false;
+                        };
+                        let Some(next_ty) = func.ty(next) else {
+                            return false;
+                        };
+                        let transparent = table
+                            .field(base_ty, None, FieldIdx(0))
+                            .is_some_and(|fd| matches!(fd.key, FieldKey::Transparent));
+                        if !transparent
+                            || is_global_box_ty(table, next_ty)
+                            || !value::is_raw(table, next_ty)
+                            || value::pointee_of(table, next_ty).map(|p| table.peeled(p))
+                                != Some(peeled_pt)
+                        {
+                            return false;
+                        }
+                        queue.push((next, depth + 1));
+                    }
+                    OpKind::Cast {
+                        kind: CastKind::Subtype | CastKind::PtrToPtr | CastKind::Transmute,
+                        v,
+                        from,
+                        to,
+                    } if *v == cur => {
+                        let Some(next) = op.result else {
+                            return false;
+                        };
+                        if is_global_box_ty(table, *to)
+                            || !value::is_raw(table, *from)
+                            || !value::is_raw(table, *to)
+                            || value::pointee_of(table, *from).map(|p| table.peeled(p))
+                                != Some(peeled_pt)
+                            || value::pointee_of(table, *to).map(|p| table.peeled(p))
+                                != Some(peeled_pt)
+                        {
+                            return false;
+                        }
+                        queue.push((next, depth + 1));
+                    }
+                    OpKind::Deref(ptr) if *ptr == cur => {
+                        saw_deref = true;
+                    }
+                    OpKind::StoreThrough { ptr, v } if *ptr == cur && *v != cur => {
+                        saw_deref = true;
+                    }
+                    OpKind::BorrowView {
+                        root: Root::Value(r),
+                        path,
+                        ..
+                    } if *r == cur
+                        && path.first() == Some(&Proj::Deref)
+                        && !super::boxes::path_uses_value(path, cur) =>
+                    {
+                        if path[1..]
+                            .iter()
+                            .any(|p| matches!(p, Proj::Field { ty, .. } if table.is_zst(*ty)))
+                        {
+                            return false;
+                        }
+                        saw_deref = true;
+                    }
+                    OpKind::Drop {
+                        root: Root::Value(r),
+                        path,
+                        glue: DropGlue::None,
+                    } if *r == cur && path.is_empty() => {}
+                    OpKind::Intrinsic { name, args, .. }
+                        if args.len() == 1
+                            && args[0] == cur
+                            && matches!(
+                                interns.str(*name),
+                                Some("size_of_val" | "align_of_val" | "min_align_of_val")
+                            ) =>
+                    {
+                        saw_deref = true;
+                    }
+                    _ => return false,
+                }
+            }
+        }
+    }
+    saw_deref
+}
+
+/// Verifies a `BorrowView { root, path: [..., Proj::Field { field: 0 }] }` targeting transparent
+/// field 0 (`Unique<T>`) of `box_ty = Box<T, Global>` is only read via `OpKind::Deref` into a
+/// safe [`is_safe_elaborated_box_deref_chain`], never escaping as `&Unique<T>` / `&mut Unique<T>`.
+fn is_safe_elaborated_box_field_borrow(
+    func: &Func,
+    table: &TypeTable,
+    interns: &Interns,
+    borrow_res: ValueId,
+    box_ty: TypeId,
+) -> bool {
+    let mut queue: Vec<(ValueId, u8)> = vec![(borrow_res, 0)];
+    let mut seen: BTreeSet<ValueId> = BTreeSet::new();
+    while let Some((cur, depth)) = queue.pop() {
+        if depth > 3 {
+            return false;
+        }
+        if !seen.insert(cur) {
+            continue;
+        }
+        if !func
+            .values
+            .get(cur)
+            .is_some_and(|d| d.carrier == Carrier::Baseline)
+        {
+            return false;
+        }
+        for block in &func.blocks {
+            let mut term_used = false;
+            block.term.for_each_use(|u| {
+                if u == cur {
+                    term_used = true;
+                }
+            });
+            if term_used {
+                return false;
+            }
+            for op in block.all_ops() {
+                let mut used = false;
+                op.kind.for_each_use(|u| {
+                    if u == cur {
+                        used = true;
+                    }
+                });
+                if !used {
+                    continue;
+                }
+                match &op.kind {
+                    OpKind::Copy(src)
+                    | OpKind::Move(src)
+                    | OpKind::Cast {
+                        kind: CastKind::Subtype,
+                        v: src,
+                        ..
+                    } if *src == cur => {
+                        let Some(next) = op.result else {
+                            return false;
+                        };
+                        queue.push((next, depth + 1));
+                    }
+                    OpKind::Deref(ptr) if *ptr == cur => {
+                        let Some(deref_res) = op.result else {
+                            return false;
+                        };
+                        if !is_safe_elaborated_box_deref_chain(
+                            func,
+                            table,
+                            interns,
+                            deref_res,
+                            box_ty,
+                            depth + 2,
+                        ) {
+                            return false;
+                        }
+                    }
+                    OpKind::Drop {
+                        root: Root::Value(r),
+                        path,
+                        glue: DropGlue::None,
+                    } if *r == cur && path.is_empty() => {}
+                    _ => return false,
+                }
+            }
+        }
+    }
+    true
+}
+
+/// Returns the `Box<T, Global>` type when `(root, path)` terminates with `Proj::Field { field: 0 }`
+/// projecting transparent field 0 (`Unique<T>`) of a `Box<T, Global>`.
+fn box_transparent_field0_borrow_ty(
     func: &Func,
     table: &TypeTable,
     root: Root,
     path: &[Proj],
 ) -> Option<TypeId> {
+    if !matches!(path.last(), Some(Proj::Field { field: 0, .. })) {
+        return None;
+    }
+    let mut cur_ty = func.root_ty(root)?;
+    for (idx, proj) in path.iter().enumerate() {
+        let is_last = idx + 1 == path.len();
+        match proj {
+            Proj::Deref => cur_ty = value::pointee_of(table, cur_ty)?,
+            Proj::Field { field, ty } => {
+                if is_last {
+                    return (*field == 0
+                        && is_global_box_ty(table, cur_ty)
+                        && table
+                            .field(cur_ty, None, FieldIdx(0))
+                            .is_some_and(|fd| matches!(fd.key, FieldKey::Transparent)))
+                    .then_some(cur_ty);
+                }
+                cur_ty = *ty;
+            }
+            Proj::Downcast { .. } | Proj::Subslice { .. } => {}
+            Proj::Index(_) | Proj::ConstantIndex { .. } => {
+                let Some(TypeKind::Array { element, .. } | TypeKind::Slice(element)) =
+                    table.get(table.peeled(cur_ty)).map(|d| &d.kind)
+                else {
+                    return None;
+                };
+                cur_ty = *element;
+            }
+        }
+    }
+    None
+}
+
+/// Returns the `Box<T, Global>` type when `(root, path)` terminates with `Proj::Deref` directly
+/// dereferencing a `Box<T, Global>` (naming the whole pointee `*b`).
+fn whole_box_deref_path_ty(
+    func: &Func,
+    table: &TypeTable,
+    defs: &HashMap<ValueId, &Op>,
+    root: Root,
+    path: &[Proj],
+) -> Option<TypeId> {
     if !matches!(path.last(), Some(Proj::Deref)) {
         return None;
+    }
+    if path.len() == 1 {
+        if let Root::Value(v) = root {
+            if let Some(box_ty) = whole_box_raw_ptr_ty(func, table, defs, v) {
+                return Some(box_ty);
+            }
+        }
     }
     let mut cur_ty = func.root_ty(root)?;
     for (idx, proj) in path.iter().enumerate() {
@@ -1294,15 +1617,105 @@ fn whole_box_deref_path_ty(
     None
 }
 
+/// Traces `ptr` backward through `ElaborateBoxDerefs` raw-pointer projections (`Field(box, 0)`,
+/// `Deref(BorrowView([..., Field(0)]))`, and same-pointee raw `Cast`s) to its originating
+/// `Box<T, Global>` type.
+fn whole_box_raw_ptr_ty(
+    func: &Func,
+    table: &TypeTable,
+    defs: &HashMap<ValueId, &Op>,
+    mut ptr: ValueId,
+) -> Option<TypeId> {
+    let start_pt = func
+        .ty(ptr)
+        .and_then(|t| value::pointee_of(table, t))
+        .map(|p| table.peeled(p));
+    for _ in 0..8 {
+        if let Some(ty) = func.ty(ptr) {
+            if is_global_box_ty(table, ty)
+                && value::pointee_of(table, ty).map(|p| table.peeled(p)) == start_pt
+            {
+                return Some(ty);
+            }
+        }
+        let op = defs.get(&ptr)?;
+        match &op.kind {
+            OpKind::Copy(src)
+            | OpKind::Move(src)
+            | OpKind::Cast {
+                kind: CastKind::Subtype,
+                v: src,
+                ..
+            } => ptr = *src,
+            OpKind::Cast {
+                kind: CastKind::PtrToPtr | CastKind::Transmute,
+                v: src,
+                from,
+                to,
+            } if value::is_raw(table, *from)
+                && value::is_raw(table, *to)
+                && value::pointee_of(table, *from).map(|p| table.peeled(p)) == start_pt
+                && value::pointee_of(table, *to).map(|p| table.peeled(p)) == start_pt =>
+            {
+                ptr = *src;
+            }
+            OpKind::Field {
+                base: src,
+                variant: None,
+                field: 0,
+            } if func.ty(*src).is_some_and(|src_ty| {
+                table
+                    .field(src_ty, None, FieldIdx(0))
+                    .is_some_and(|fd| matches!(fd.key, FieldKey::Transparent))
+            }) =>
+            {
+                ptr = *src;
+            }
+            OpKind::Deref(ref_v) => {
+                let mut r = *ref_v;
+                for _ in 0..4 {
+                    let Some(r_op) = defs.get(&r) else {
+                        break;
+                    };
+                    match &r_op.kind {
+                        OpKind::Copy(s)
+                        | OpKind::Move(s)
+                        | OpKind::Cast {
+                            kind: CastKind::Subtype,
+                            v: s,
+                            ..
+                        } => r = *s,
+                        OpKind::BorrowView { root, path, .. } => {
+                            return box_transparent_field0_borrow_ty(func, table, *root, path)
+                                .filter(|&bt| {
+                                    value::pointee_of(table, bt).map(|p| table.peeled(p))
+                                        == start_pt
+                                });
+                        }
+                        _ => break,
+                    }
+                }
+                return None;
+            }
+            _ => return None,
+        }
+    }
+    None
+}
+
 /// Returns `Some(box_ty)` when `ptr` directly names a whole `*b` place for `Box<T, Global>`
-/// (either `ptr` itself has type `Box<T, Global>` or traces through `Copy`/`Move`/`Subtype` to
-/// a `BorrowView` whose final projection is `Proj::Deref` of `Box<T, Global>`).
+/// (either `ptr` itself has type `Box<T, Global>`, traces through an `ElaborateBoxDerefs` chain
+/// to `Box<T, Global>`, or traces through `Copy`/`Move`/`Subtype` to a `BorrowView` whose final
+/// projection is `Proj::Deref` of `Box<T, Global>`).
 fn whole_box_pointee_ptr_ty(
     func: &Func,
     table: &TypeTable,
     defs: &HashMap<ValueId, &Op>,
     mut ptr: ValueId,
 ) -> Option<TypeId> {
+    if let Some(box_ty) = whole_box_raw_ptr_ty(func, table, defs, ptr) {
+        return Some(box_ty);
+    }
     for _ in 0..8 {
         if let Some(ty) = func.ty(ptr) {
             if is_global_box_ty(table, ty) {
@@ -1319,7 +1732,7 @@ fn whole_box_pointee_ptr_ty(
                 ..
             } => ptr = *src,
             OpKind::BorrowView { root, path, .. } => {
-                return whole_box_deref_path_ty(func, table, *root, path);
+                return whole_box_deref_path_ty(func, table, defs, *root, path);
             }
             _ => return None,
         }
@@ -1724,6 +2137,10 @@ fn scan_raw_view_for_unboxed_boxes<'t>(
     }
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "single exhaustive OpKind match auditing unboxed-Box legality and ElaborateBoxDerefs chains"
+)]
 fn scan_op_for_unboxed_boxes<'t>(
     op: &mires_jir_ssa::repr::Op,
     ctx: &FuncScanCtx<'_, 't>,
@@ -1801,7 +2218,30 @@ fn scan_op_for_unboxed_boxes<'t>(
             }
         }
         OpKind::Host { args, .. } => disq_args_and_res(args, op.result, out),
-        OpKind::Field { base, .. } | OpKind::SetField { base, .. } => {
+        OpKind::Field {
+            base,
+            variant,
+            field,
+        } => {
+            if let Some(base_ty) = func.ty(*base) {
+                let safe_elaborated_deref = variant.is_none()
+                    && *field == 0
+                    && is_global_box_ty(table, base_ty)
+                    && table
+                        .field(base_ty, None, FieldIdx(0))
+                        .is_some_and(|fd| matches!(fd.key, FieldKey::Transparent))
+                    && op.result.is_some_and(|r| {
+                        is_safe_elaborated_box_deref_chain(func, table, interns, r, base_ty, 1)
+                    });
+                if !safe_elaborated_deref {
+                    disq_if_box(base_ty, out.disqualified);
+                    if let Some(pt) = value::pointee_of(table, base_ty) {
+                        disq_if_box(pt, out.disqualified);
+                    }
+                }
+            }
+        }
+        OpKind::SetField { base, .. } => {
             if let Some(base_ty) = func.ty(*base) {
                 disq_if_box(base_ty, out.disqualified);
                 if let Some(pt) = value::pointee_of(table, base_ty) {
@@ -1835,7 +2275,7 @@ fn scan_op_for_unboxed_boxes<'t>(
         OpKind::BorrowView { root, path, .. } => {
             if let Some(mut cur_ty) = func.root_ty(*root) {
                 let mut derefed_boxes: Vec<TypeId> = Vec::new();
-                for proj in path {
+                for (proj_idx, proj) in path.iter().enumerate() {
                     match proj {
                         Proj::Deref => {
                             if is_global_box_ty(table, cur_ty) && Some(cur_ty) != self_box {
@@ -1846,8 +2286,21 @@ fn scan_op_for_unboxed_boxes<'t>(
                             };
                             cur_ty = pt;
                         }
-                        Proj::Field { ty, .. } => {
-                            disq_if_box(cur_ty, out.disqualified);
+                        Proj::Field { field, ty } => {
+                            let safe_elaborated_field0 = proj_idx + 1 == path.len()
+                                && *field == 0
+                                && is_global_box_ty(table, cur_ty)
+                                && table
+                                    .field(cur_ty, None, FieldIdx(0))
+                                    .is_some_and(|fd| matches!(fd.key, FieldKey::Transparent))
+                                && op.result.is_some_and(|r| {
+                                    is_safe_elaborated_box_field_borrow(
+                                        func, table, interns, r, cur_ty,
+                                    )
+                                });
+                            if !safe_elaborated_field0 {
+                                disq_if_box(cur_ty, out.disqualified);
+                            }
                             if !derefed_boxes.is_empty() && table.is_zst(*ty) {
                                 out.disqualified.extend(derefed_boxes.iter().copied());
                             }
@@ -3712,5 +4165,753 @@ mod tests {
             !bad.contains(&t_box_node) && !bad.contains(&t_box_child),
             "unknown intrinsic on *mut Node must fail closed and disqualify both Box<Node> and embedded Box<Child>: got {bad:?}"
         );
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "verifies TypeKind::Pattern NonNull peeling and ElaborateBoxDerefs positive chains plus fail-closed raw escapes"
+    )]
+    fn pattern_nonnull_peeling_and_elaborate_box_derefs_positive_and_fail_closed() {
+        use mires_jir_ssa::repr::FuncBuilder;
+        use mires_object::index_vec::IndexVec;
+        use mires_object::jir::origin::{CallerLocation, OriginId};
+        use mires_object::jir::semantic::{AbiSignature, BinaryOp, ItemId, Signature};
+        use mires_object::jir::types::{
+            FieldDescriptor, FieldKey, HeapAllocator, JsFacts, JsShape, LayoutFacts, NominalAbi,
+            PinnedBoundary, StructCandidate, StructMeta, TransparentField, TypeDescriptor,
+        };
+
+        let mut interns = Interns::new();
+        let s_node = interns.intern_str("Node");
+        let s_val = interns.intern_str("val");
+        let s_zst = interns.intern_str("zst");
+        let s_ptr = interns.intern_str("pointer");
+        let s_nonnull = interns.intern_str("NonNull");
+        let s_unique = interns.intern_str("Unique");
+        let s_box = interns.intern_str("Box");
+        let s_box_new = interns.intern_str("alloc$boxed$Box$new");
+        let s_escape_fn = interns.intern_str("user$escape_raw_ptr");
+        let s_align_of_val = interns.intern_str("align_of_val");
+
+        let t_unit = TypeId(1);
+        let t_u32 = TypeId(2);
+        let t_u8 = TypeId(3);
+        let t_usize = TypeId(4);
+        let t_bool = TypeId(5);
+        let t_node = TypeId(10);
+        let t_const_node = TypeId(11);
+        let t_mut_node = TypeId(12);
+        let t_pat_const_node = TypeId(13);
+        let t_nonnull_node = TypeId(14);
+        let t_unique_node = TypeId(15);
+        let t_box_node = TypeId(16);
+        let t_ref_node = TypeId(17);
+        let t_ref_box_node = TypeId(18);
+        let t_ref_unique_node = TypeId(19);
+        let t_const_u8 = TypeId(20);
+        let t_ref_u32 = TypeId(21);
+        let t_ref_unit = TypeId(22);
+
+        let nz1 = NonZeroU64::new(1).expect("nz");
+        let nz4 = NonZeroU64::new(4).expect("nz");
+        let nz8 = NonZeroU64::new(8).expect("nz");
+
+        interns.types.insert(TypeDescriptor {
+            id: t_unit,
+            name: None,
+            kind: TypeKind::Tuple(vec![]),
+            layout: LayoutFacts::sized(0, nz1),
+            js: JsFacts::plain(t_unit),
+        });
+        interns.types.insert(TypeDescriptor {
+            id: t_u32,
+            name: None,
+            kind: TypeKind::Integer {
+                signed: false,
+                width: IntWidth::W32,
+            },
+            layout: LayoutFacts::sized(4, nz4),
+            js: JsFacts::plain(t_u32),
+        });
+        interns.types.insert(TypeDescriptor {
+            id: t_u8,
+            name: None,
+            kind: TypeKind::Integer {
+                signed: false,
+                width: IntWidth::W8,
+            },
+            layout: LayoutFacts::sized(1, nz1),
+            js: JsFacts::plain(t_u8),
+        });
+        interns.types.insert(TypeDescriptor {
+            id: t_usize,
+            name: None,
+            kind: TypeKind::Integer {
+                signed: false,
+                width: IntWidth::W32,
+            },
+            layout: LayoutFacts::sized(4, nz4),
+            js: JsFacts::plain(t_usize),
+        });
+        interns.types.insert(TypeDescriptor {
+            id: t_bool,
+            name: None,
+            kind: TypeKind::Bool,
+            layout: LayoutFacts::sized(1, nz1),
+            js: JsFacts::plain(t_bool),
+        });
+        let mut node_fields = IndexVec::new();
+        node_fields.push(FieldDescriptor {
+            key: FieldKey::Name(s_val),
+            ty: t_u32,
+            offset: 0,
+        });
+        node_fields.push(FieldDescriptor {
+            key: FieldKey::Name(s_zst),
+            ty: t_unit,
+            offset: 4,
+        });
+        interns.types.insert(TypeDescriptor {
+            id: t_node,
+            name: Some(s_node),
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 100,
+                },
+                args: vec![],
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: s_node,
+                    fields: node_fields,
+                    meta: StructMeta::default(),
+                },
+            },
+            layout: LayoutFacts::sized(4, nz4),
+            js: JsFacts {
+                is_indirect: true,
+                needs_clone: true,
+                shape: JsShape::Plain,
+                ..JsFacts::plain(t_node)
+            },
+        });
+        interns.types.insert(TypeDescriptor {
+            id: t_const_node,
+            name: None,
+            kind: TypeKind::RawPointer {
+                pointee: t_node,
+                mutable: false,
+            },
+            layout: LayoutFacts::sized(8, nz8),
+            js: JsFacts::plain(t_const_node),
+        });
+        interns.types.insert(TypeDescriptor {
+            id: t_mut_node,
+            name: None,
+            kind: TypeKind::RawPointer {
+                pointee: t_node,
+                mutable: true,
+            },
+            layout: LayoutFacts::sized(8, nz8),
+            js: JsFacts::plain(t_mut_node),
+        });
+        // `pattern_type!(*const Node is !null)` inside `NonNull<Node>` on nightly-2026-12-14.
+        interns.types.insert(TypeDescriptor {
+            id: t_pat_const_node,
+            name: None,
+            kind: TypeKind::Pattern(t_const_node),
+            layout: LayoutFacts::sized(8, nz8),
+            js: JsFacts {
+                peeled: t_const_node,
+                ..JsFacts::plain(t_pat_const_node)
+            },
+        });
+        let mut nn_fields = IndexVec::new();
+        nn_fields.push(FieldDescriptor {
+            key: FieldKey::Name(s_ptr),
+            ty: t_pat_const_node,
+            offset: 0,
+        });
+        interns.types.insert(TypeDescriptor {
+            id: t_nonnull_node,
+            name: Some(s_nonnull),
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 2,
+                    local_hash: 200,
+                },
+                args: vec![t_node],
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: s_nonnull,
+                    fields: nn_fields,
+                    meta: StructMeta::default(),
+                },
+            },
+            layout: LayoutFacts::sized(8, nz8),
+            js: JsFacts {
+                peeled: t_const_node,
+                transparent: Some(TransparentField {
+                    field: FieldIdx(0),
+                    ty: t_pat_const_node,
+                }),
+                ..JsFacts::plain(t_nonnull_node)
+            },
+        });
+        let mut uniq_fields = IndexVec::new();
+        uniq_fields.push(FieldDescriptor {
+            key: FieldKey::Name(s_ptr),
+            ty: t_nonnull_node,
+            offset: 0,
+        });
+        interns.types.insert(TypeDescriptor {
+            id: t_unique_node,
+            name: Some(s_unique),
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 2,
+                    local_hash: 201,
+                },
+                args: vec![t_node],
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: s_unique,
+                    fields: uniq_fields,
+                    meta: StructMeta::default(),
+                },
+            },
+            layout: LayoutFacts::sized(8, nz8),
+            js: JsFacts {
+                peeled: t_const_node,
+                transparent: Some(TransparentField {
+                    field: FieldIdx(0),
+                    ty: t_nonnull_node,
+                }),
+                ..JsFacts::plain(t_unique_node)
+            },
+        });
+        let mut box_fields = IndexVec::new();
+        box_fields.push(FieldDescriptor {
+            key: FieldKey::Index(0),
+            ty: t_unique_node,
+            offset: 0,
+        });
+        interns.types.insert(TypeDescriptor {
+            id: t_box_node,
+            name: Some(s_box),
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 3,
+                    local_hash: 300,
+                },
+                args: vec![t_node],
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: s_box,
+                    fields: box_fields,
+                    meta: StructMeta {
+                        candidate: StructCandidate::Box(HeapAllocator::Global),
+                        ..StructMeta::default()
+                    },
+                },
+            },
+            layout: LayoutFacts::sized(8, nz8),
+            js: JsFacts {
+                peeled: t_const_node,
+                transparent: Some(TransparentField {
+                    field: FieldIdx(0),
+                    ty: t_unique_node,
+                }),
+                ..JsFacts::plain(t_box_node)
+            },
+        });
+        interns.types.insert(TypeDescriptor {
+            id: t_ref_node,
+            name: None,
+            kind: TypeKind::Reference {
+                pointee: t_node,
+                mutable: false,
+            },
+            layout: LayoutFacts::sized(8, nz8),
+            js: JsFacts::plain(t_ref_node),
+        });
+        interns.types.insert(TypeDescriptor {
+            id: t_ref_box_node,
+            name: None,
+            kind: TypeKind::Reference {
+                pointee: t_box_node,
+                mutable: false,
+            },
+            layout: LayoutFacts::sized(8, nz8),
+            js: JsFacts::plain(t_ref_box_node),
+        });
+        interns.types.insert(TypeDescriptor {
+            id: t_ref_unique_node,
+            name: None,
+            kind: TypeKind::Reference {
+                pointee: t_unique_node,
+                mutable: false,
+            },
+            layout: LayoutFacts::sized(8, nz8),
+            js: JsFacts::plain(t_ref_unique_node),
+        });
+        interns.types.insert(TypeDescriptor {
+            id: t_const_u8,
+            name: None,
+            kind: TypeKind::RawPointer {
+                pointee: t_u8,
+                mutable: false,
+            },
+            layout: LayoutFacts::sized(8, nz8),
+            js: JsFacts::plain(t_const_u8),
+        });
+        interns.types.insert(TypeDescriptor {
+            id: t_ref_u32,
+            name: None,
+            kind: TypeKind::Reference {
+                pointee: t_u32,
+                mutable: false,
+            },
+            layout: LayoutFacts::sized(8, nz8),
+            js: JsFacts::plain(t_ref_u32),
+        });
+        interns.types.insert(TypeDescriptor {
+            id: t_ref_unit,
+            name: None,
+            kind: TypeKind::Reference {
+                pointee: t_unit,
+                mutable: false,
+            },
+            layout: LayoutFacts::sized(8, nz8),
+            js: JsFacts::plain(t_ref_unit),
+        });
+
+        // 1. Direct unit checks for `TypeKind::Pattern` peeling in `NonNull`/`Unique`.
+        assert_eq!(
+            peel_non_box_ptr_pointee(&interns.types, t_nonnull_node),
+            Some(t_node)
+        );
+        assert_eq!(
+            peel_non_box_ptr_pointee(&interns.types, t_unique_node),
+            Some(t_node)
+        );
+        assert_eq!(
+            peel_non_box_ptr_pointee(&interns.types, t_box_node),
+            None,
+            "peel_non_box_ptr_pointee must never cross Box<T, Global>"
+        );
+        assert_eq!(
+            peel_non_box_layout_wrapper(&interns.types, t_pat_const_node),
+            t_const_node
+        );
+        assert!(is_safe_non_punning_box_transmute(
+            &interns.types,
+            t_unique_node,
+            t_const_node
+        ));
+        assert!(is_safe_non_punning_box_transmute(
+            &interns.types,
+            t_nonnull_node,
+            t_mut_node
+        ));
+        assert!(
+            !is_safe_non_punning_box_transmute(&interns.types, t_unique_node, t_const_u8),
+            "punning Unique<Node> -> *const u8 must fail closed"
+        );
+        assert!(
+            !is_safe_non_punning_box_transmute(&interns.types, t_box_node, t_const_node),
+            "Box<Node> -> *const Node must fail closed in is_safe_non_punning_box_transmute"
+        );
+
+        #[derive(Clone, Copy)]
+        enum Case {
+            SafeFieldTransmuteDeref,
+            SafeRefBoxField0Borrow,
+            FailRawEscapeCall,
+            FailPtrToInt,
+            FailPtrEq,
+            FailPunningCast,
+            FailRefTransmute,
+            FailRawViewDeref,
+            FailZstFieldBorrow,
+            FailCrossBlockPhi,
+            FailMoveAndOverwrite,
+        }
+
+        let run_case = |case: Case| -> BTreeSet<TypeId> {
+            let mut b = FuncBuilder::new(
+                ItemId {
+                    definition: DefinitionId {
+                        crate_id: 1,
+                        local_hash: 500,
+                    },
+                    instantiation: 0,
+                },
+                Signature {
+                    arguments: vec![t_ref_box_node, t_node],
+                    result: t_unit,
+                    abi: AbiSignature {
+                        parameters: 2,
+                        ..AbiSignature::default()
+                    },
+                },
+            );
+            let e = FuncBuilder::ENTRY;
+            let p_ref_box = b.param(t_ref_box_node, OriginId(0));
+            let p_new_node = b.param(t_node, OriginId(0));
+            let bx = b.op(
+                e,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: ItemId {
+                            definition: DefinitionId {
+                                crate_id: 3,
+                                local_hash: 301,
+                            },
+                            instantiation: 0,
+                        },
+                        link_name: s_box_new,
+                    },
+                    args: vec![],
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Standard(StandardOperation::BoxNew),
+                },
+                t_box_node,
+                OriginId(0),
+            );
+            let u = b.op(
+                e,
+                OpKind::Field {
+                    base: bx,
+                    variant: None,
+                    field: 0,
+                },
+                t_unique_node,
+                OriginId(0),
+            );
+            let p = b.op(
+                e,
+                OpKind::Cast {
+                    kind: CastKind::Transmute,
+                    v: u,
+                    from: t_unique_node,
+                    to: t_mut_node,
+                },
+                t_mut_node,
+                OriginId(0),
+            );
+            match case {
+                Case::SafeFieldTransmuteDeref => {
+                    let r_val = b.op(
+                        e,
+                        OpKind::BorrowView {
+                            root: Root::Value(p),
+                            path: vec![
+                                Proj::Deref,
+                                Proj::Field {
+                                    field: 0,
+                                    ty: t_u32,
+                                },
+                            ],
+                            mutable: false,
+                        },
+                        t_ref_u32,
+                        OriginId(0),
+                    );
+                    let _ = b.op(e, OpKind::Deref(r_val), t_u32, OriginId(0));
+                    let _ = b.op(
+                        e,
+                        OpKind::Intrinsic {
+                            name: s_align_of_val,
+                            types: vec![t_node],
+                            args: vec![p],
+                            track_caller: CallerLocation::None,
+                            fallback: None,
+                        },
+                        t_usize,
+                        OriginId(0),
+                    );
+                    b.effect(
+                        e,
+                        OpKind::StoreThrough {
+                            ptr: p,
+                            v: p_new_node,
+                        },
+                        OriginId(0),
+                    );
+                    b.terminate(e, RTerm::Return(None));
+                }
+                Case::SafeRefBoxField0Borrow => {
+                    // Also borrow `(*p_ref_box).0` via BorrowView([Deref, Field(0)]) -> Deref -> Transmute -> BorrowView([Deref]).
+                    let _ = b.op(e, OpKind::Deref(p), t_node, OriginId(0));
+                    let ref_u = b.op(
+                        e,
+                        OpKind::BorrowView {
+                            root: Root::Value(p_ref_box),
+                            path: vec![
+                                Proj::Deref,
+                                Proj::Field {
+                                    field: 0,
+                                    ty: t_unique_node,
+                                },
+                            ],
+                            mutable: false,
+                        },
+                        t_ref_unique_node,
+                        OriginId(0),
+                    );
+                    let u2 = b.op(e, OpKind::Deref(ref_u), t_unique_node, OriginId(0));
+                    let p2 = b.op(
+                        e,
+                        OpKind::Cast {
+                            kind: CastKind::Transmute,
+                            v: u2,
+                            from: t_unique_node,
+                            to: t_const_node,
+                        },
+                        t_const_node,
+                        OriginId(0),
+                    );
+                    let _ = b.op(
+                        e,
+                        OpKind::BorrowView {
+                            root: Root::Value(p2),
+                            path: vec![Proj::Deref],
+                            mutable: false,
+                        },
+                        t_ref_node,
+                        OriginId(0),
+                    );
+                    b.terminate(e, RTerm::Return(None));
+                }
+                Case::FailRawEscapeCall => {
+                    b.effect(
+                        e,
+                        OpKind::Call {
+                            callee: RCallee::Direct {
+                                item: ItemId {
+                                    definition: DefinitionId {
+                                        crate_id: 1,
+                                        local_hash: 501,
+                                    },
+                                    instantiation: 0,
+                                },
+                                link_name: s_escape_fn,
+                            },
+                            args: vec![p],
+                            track_caller: CallerLocation::None,
+                            semantic: CallSemantic::Ordinary,
+                        },
+                        OriginId(0),
+                    );
+                    b.terminate(e, RTerm::Return(None));
+                }
+                Case::FailPtrToInt => {
+                    let _ = b.op(
+                        e,
+                        OpKind::Cast {
+                            kind: CastKind::PointerExposeProvenance,
+                            v: p,
+                            from: t_mut_node,
+                            to: t_usize,
+                        },
+                        t_usize,
+                        OriginId(0),
+                    );
+                    b.terminate(e, RTerm::Return(None));
+                }
+                Case::FailPtrEq => {
+                    let _ = b.op(
+                        e,
+                        OpKind::Binary {
+                            op: BinaryOp::Eq,
+                            l: p,
+                            r: p,
+                            ty: t_mut_node,
+                        },
+                        t_bool,
+                        OriginId(0),
+                    );
+                    b.terminate(e, RTerm::Return(None));
+                }
+                Case::FailPunningCast => {
+                    let _ = b.op(
+                        e,
+                        OpKind::Cast {
+                            kind: CastKind::PtrToPtr,
+                            v: p,
+                            from: t_mut_node,
+                            to: t_const_u8,
+                        },
+                        t_const_u8,
+                        OriginId(0),
+                    );
+                    b.terminate(e, RTerm::Return(None));
+                }
+                Case::FailRefTransmute => {
+                    let _ = b.op(
+                        e,
+                        OpKind::Cast {
+                            kind: CastKind::Transmute,
+                            v: p,
+                            from: t_mut_node,
+                            to: t_ref_node,
+                        },
+                        t_ref_node,
+                        OriginId(0),
+                    );
+                    b.terminate(e, RTerm::Return(None));
+                }
+                Case::FailRawViewDeref => {
+                    let _ = b.op(
+                        e,
+                        OpKind::RawView {
+                            root: Root::Value(p),
+                            path: vec![Proj::Deref],
+                            mutable: false,
+                        },
+                        t_const_node,
+                        OriginId(0),
+                    );
+                    b.terminate(e, RTerm::Return(None));
+                }
+                Case::FailZstFieldBorrow => {
+                    let _ = b.op(
+                        e,
+                        OpKind::BorrowView {
+                            root: Root::Value(p),
+                            path: vec![
+                                Proj::Deref,
+                                Proj::Field {
+                                    field: 1,
+                                    ty: t_unit,
+                                },
+                            ],
+                            mutable: false,
+                        },
+                        t_ref_unit,
+                        OriginId(0),
+                    );
+                    b.terminate(e, RTerm::Return(None));
+                }
+                Case::FailCrossBlockPhi => {
+                    let bb1 = b.block();
+                    let phi = b.block_param(bb1, t_mut_node, OriginId(0));
+                    b.terminate(
+                        e,
+                        RTerm::Goto(mires_jir_ssa::repr::BlockTarget {
+                            block: bb1,
+                            args: vec![p],
+                        }),
+                    );
+                    let _ = b.op(bb1, OpKind::Deref(phi), t_node, OriginId(0));
+                    b.terminate(bb1, RTerm::Return(None));
+                }
+                Case::FailMoveAndOverwrite => {
+                    // Both escaping whole-value move (`old = *p`) AND whole overwrite (`*p = new_node`)
+                    // via `ElaborateBoxDerefs` must still trigger `disqualify_moved_and_overwritten_boxes`.
+                    let old = b.op(e, OpKind::Deref(p), t_node, OriginId(0));
+                    b.effect(
+                        e,
+                        OpKind::StoreThrough {
+                            ptr: p,
+                            v: p_new_node,
+                        },
+                        OriginId(0),
+                    );
+                    b.effect(
+                        e,
+                        OpKind::Call {
+                            callee: RCallee::Direct {
+                                item: ItemId {
+                                    definition: DefinitionId {
+                                        crate_id: 1,
+                                        local_hash: 502,
+                                    },
+                                    instantiation: 0,
+                                },
+                                link_name: s_escape_fn,
+                            },
+                            args: vec![old],
+                            track_caller: CallerLocation::None,
+                            semantic: CallSemantic::Ordinary,
+                        },
+                        OriginId(0),
+                    );
+                    b.terminate(e, RTerm::Return(None));
+                }
+            }
+            let func = b.finish();
+            let dummy_item = LinkItem {
+                name: mires_object::item::JsName::new("test_elaborate_box_derefs".to_owned()),
+                kind: mires_object::item::ItemKind::Fn,
+                js: String::new(),
+                refs: BTreeSet::new(),
+                zombies: Vec::new(),
+                linkage: mires_object::object::Linkage::fixed(mires_object::item::JsName::new(
+                    "test_elaborate_box_derefs".to_owned(),
+                )),
+                debug_path: String::new(),
+                crate_name: "user".to_owned(),
+                synthesized: None,
+                map: Default::default(),
+                dts: None,
+                optimization: Default::default(),
+                allocator_provider: Default::default(),
+                jir: crate::item::LinkJir::Synthesized,
+            };
+            let mut candidates = BTreeMap::new();
+            let mut disqualified = BTreeSet::new();
+            let mut cache = EmbeddedGlobalBoxCache::default();
+            let mut out = UnboxedBoxScanOut {
+                candidates: &mut candidates,
+                disqualified: &mut disqualified,
+                cache: &mut cache,
+            };
+            scan_func_for_unboxed_boxes_cached(
+                &dummy_item,
+                &func,
+                &interns.types,
+                &interns,
+                None,
+                &mut out,
+            );
+            solve_unboxed_box_types(
+                &candidates,
+                &super::super::TrackedSet::from_parts(false, disqualified),
+                &super::super::TrackedSet::empty(),
+                &BTreeSet::new(),
+            )
+        };
+
+        assert!(
+            run_case(Case::SafeFieldTransmuteDeref).contains(&t_box_node),
+            "safe ElaborateBoxDerefs Field(box, 0) -> Transmute(*mut Node) -> BorrowView/align_of_val/StoreThrough must preserve unboxing"
+        );
+        assert!(
+            run_case(Case::SafeRefBoxField0Borrow).contains(&t_box_node),
+            "safe ElaborateBoxDerefs BorrowView(&Box, [Deref, Field(0)]) -> Deref -> Transmute -> BorrowView([Deref]) must preserve unboxing"
+        );
+        for (label, case) in [
+            ("raw escape call", Case::FailRawEscapeCall),
+            ("ptr-to-int expose provenance", Case::FailPtrToInt),
+            ("pointer equality", Case::FailPtrEq),
+            ("punning ptr cast", Case::FailPunningCast),
+            ("direct transmute to &Node", Case::FailRefTransmute),
+            ("RawView([Deref])", Case::FailRawViewDeref),
+            ("ZST field borrow through deref", Case::FailZstFieldBorrow),
+            ("cross-block phi escape", Case::FailCrossBlockPhi),
+            ("move-out + whole overwrite", Case::FailMoveAndOverwrite),
+        ] {
+            assert!(
+                !run_case(case).contains(&t_box_node),
+                "{label} MUST fail closed and disqualify Box<Node>"
+            );
+        }
     }
 }

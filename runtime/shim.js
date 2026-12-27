@@ -15433,10 +15433,13 @@ globalThis.__rt.rc_dead_cell = () =>
   _rc_dead_cell || (_rc_dead_cell = Object.freeze({ $rc: 0, $wc: 0, $v: void 0 }));
 
 
+const _map_empty_slice = Object.freeze({ $b: Object.freeze([]), $o: 0, $l: 0 });
+
 // mires::collections restricts keys through MapKey. Rust owns each Option<V>
 // entry so it can move out the old value on replacement or removal. Snapshot
 // the keys before iteration so later changes cannot mutate the returned slice.
 globalThis.__rt.map_keys = (m) => {
+  if (m.size === 0) return _map_empty_slice;
   const keys = Array.from(m.keys());
   return { $b: keys, $o: 0, $l: keys.length };
 };
@@ -15445,6 +15448,7 @@ globalThis.__rt.map_keys = (m) => {
 // entries in the same insertion order as `map_keys`, eliminating per-entry
 // `Map.has`/`Map.get` lookups during `HashMap::iter`.
 globalThis.__rt.map_values = (m) => {
+  if (m.size === 0) return _map_empty_slice;
   const vals = Array.from(m.values());
   return { $b: vals, $o: 0, $l: vals.length };
 };

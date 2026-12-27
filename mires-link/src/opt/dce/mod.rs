@@ -1290,6 +1290,20 @@ fn run_dce_round_folds(
             round |= ctx.cache.record_ops(ctx.cfg.record(collapsed), 0);
         }
         let p = ctx.cache.presence(func, table);
+        if p.has(OpPresence::SWITCH)
+            && p.has(OpPresence::NON_ENTRY_PARAMS)
+            && p.has(OpPresence::SCALAR_CONST | OpPresence::ENUM_CTOR)
+        {
+            let folded = const_fold::fold_two_arm_const_params(func, table, ctx.cfg, ctx.cache);
+            if matches!(folded, CfgMutation::CfgChanged) {
+                cfg_mutated = true;
+            }
+            round |= ctx.cache.record_ops(
+                ctx.cfg.record(folded),
+                OpPresence::SCALAR_CONST | OpPresence::COPY | OpPresence::SWITCH,
+            );
+        }
+        let p = ctx.cache.presence(func, table);
         if p.has(OpPresence::SWITCH) {
             let collapsed =
                 switch_collapse::collapse_identical_switches(func, table, interns, ctx.cfg);
