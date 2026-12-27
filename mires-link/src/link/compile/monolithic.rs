@@ -1953,13 +1953,7 @@ impl<'a> PhaseB1Opt<'a> {
             }
         }
         abi_excluded.extend(self.stage_b1.str_region.abi_excluded_ids());
-        if self.core.indexes.heap().native_string_enabled()
-            && !self.core.indexes.fat_str()
-            && !matches!(
-                self.stage_b1.str_region.host_str_mask(),
-                crate::plan::bstr_abi::HostStrMask::None
-            )
-        {
+        if self.core.indexes.heap().native_string_enabled() && !self.core.indexes.fat_str() {
             crate::analysis::host_str_region::collect_str_join_abi_excluded_ids(
                 self.stage_b1
                     .world

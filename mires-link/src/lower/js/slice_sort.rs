@@ -336,6 +336,52 @@ enum Tier1UndefPolicy {
 struct Tier1Native3Way {
     ord: OrderingCmpRepr,
     guard_undef: bool,
+    /// Whether numeric JS TypedArrays (`Int8`/`Uint8`/`Uint8Clamped`/`Int16`/`Uint16`/`Int32`/
+    /// `Uint32`/`Float32`/`Float64`) may use ES2019+ spec-stable `TypedArray.prototype.sort(cmp)`
+    /// (never enabled on ES2018, `panic=unwind`, indirect elements, `BigInt64Array`/`BigUint64Array`,
+    /// or `DataView`).
+    allow_typed_array: bool,
+}
+
+/// Whether `elem_ty` (peeling transparent wrappers) is a direct numeric scalar whose slice backing
+/// buffer may be a numeric JS TypedArray (`Int8`/`Uint8`/`Int16`/`Uint16`/`Int32`/`Uint32`/
+/// `Float32`/`Float64`) — excluding `BigInt` (`i64`/`u64`/`i128`/`u128`), `bool`, and non-scalars.
+fn is_numeric_typed_array_elem(
+    table: &mires_object::jir::types::TypeTable,
+    elem_ty: mires_object::jir::types::TypeId,
+) -> bool {
+    use mires_object::jir::types::{FloatWidth, IntWidth, PinnedBoundary, TypeKind};
+
+    let Some(outer) = table.get(elem_ty) else {
+        return false;
+    };
+    if !outer.layout.is_sized()
+        || outer.layout.is_zst()
+        || outer.js.is_indirect
+        || outer.js.crosses_transparent_union
+        || outer.boundary() != PinnedBoundary::None
+    {
+        return false;
+    }
+    let Some(peeled) = table.get(table.peeled(elem_ty)) else {
+        return false;
+    };
+    if !peeled.layout.is_sized()
+        || peeled.layout.is_zst()
+        || peeled.js.is_indirect
+        || peeled.js.crosses_transparent_union
+        || peeled.boundary() != PinnedBoundary::None
+    {
+        return false;
+    }
+    matches!(
+        peeled.kind,
+        TypeKind::Integer {
+            width: IntWidth::W8 | IntWidth::W16 | IntWidth::W32,
+            ..
+        } | TypeKind::Float(FloatWidth::F32 | FloatWidth::F64)
+            | TypeKind::Char
+    )
 }
 
 fn elem_tier1_undef_policy(
@@ -1451,6 +1497,9 @@ pub(super) fn try_lower_slice_sort_verified(
             Some(Tier1Native3Way {
                 ord,
                 guard_undef: undef_policy == Tier1UndefPolicy::RuntimeUndefGuard,
+                allow_typed_array: !is_indirect
+                    && undef_policy == Tier1UndefPolicy::ProvablyDefined
+                    && is_numeric_typed_array_elem(input.table, sig.elem_ty),
             })
         }
         _ => None,
@@ -1893,10 +1942,73 @@ impl<'a> SortEmit<'a> {
             sub_body
         };
 
-        jsast::if_(
-            is_arr,
-            vec![jsast::if_else(is_full, full_body, else_branch)],
-        )
+        let arr_body = vec![jsast::if_else(is_full.clone(), full_body, else_branch)];
+        if !tier1.allow_typed_array {
+            return jsast::if_(is_arr, arr_body);
+        }
+
+        // ES2019+ spec-stable `TypedArray.prototype.sort(cmp3way)` for numeric TypedArrays
+        // (strictly gated on `EcmaTarget::Es2020 | Latest` + `panic=abort` via `native_3way`):
+        // excludes `DataView` (`BYTES_PER_ELEMENT > 0`) and `BigInt64Array`/`BigUint64Array`
+        // (`typeof _sb[0] === "number"`), sorting full buffers in place and sub-slices via
+        // zero-copy `_sb.subarray(_so, _so + _sl).sort(...)` with zero element buffer copies.
+        let is_num_ta = jsast::binary(
+            BinOp::And,
+            jsast::binary(
+                BinOp::And,
+                jsast::method_call(id("ArrayBuffer"), "isView", vec![id("_sb")]),
+                jsast::binary(
+                    BinOp::Gt,
+                    jsast::member(id("_sb"), "BYTES_PER_ELEMENT"),
+                    jsast::num(0.0),
+                ),
+            ),
+            jsast::binary(
+                BinOp::StrictEq,
+                jsast::unary(
+                    jsast::UnOp::TypeOf,
+                    jsast::index(id("_sb"), jsast::num(0.0)),
+                ),
+                jsast::string("number"),
+            ),
+        );
+        let ta_view = jsast::cond(
+            is_full,
+            id("_sb"),
+            jsast::method_call(
+                id("_sb"),
+                "subarray",
+                vec![id("_so"), jsast::binary(BinOp::Add, id("_so"), id("_sl"))],
+            ),
+        );
+        let mut ta_body = if pass_direct_elem {
+            if self.capture_params.is_empty() && ord.equal == 0.0 {
+                vec![jsast::expr_stmt(jsast::method_call(
+                    ta_view,
+                    "sort",
+                    vec![id(self.cmp_name)],
+                ))]
+            } else {
+                vec![
+                    jsast::function(
+                        "_sf3",
+                        vec!["_sx".to_owned(), "_sy".to_owned()],
+                        vec![jsast::ret(self.cmp_3way_expr(id("_sx"), id("_sy"), ord))],
+                    ),
+                    jsast::expr_stmt(jsast::method_call(ta_view, "sort", vec![id("_sf3")])),
+                ]
+            }
+        } else {
+            let mut stmts = vec![jsast::const_("_sv", ta_view)];
+            stmts.extend(build_sort_stmts("_sv", "_sf3"));
+            stmts
+        };
+        if self.emit_dw {
+            ta_body.push(self.post_invariant_check());
+        }
+        ta_body.push(jsast::ret_void());
+
+        jsast::if_else(is_arr, arr_body, vec![jsast::if_(is_num_ta, ta_body)])
     }
 
     fn entry_bounds_check(&self) -> Stmt {
@@ -5277,6 +5389,7 @@ mod tests {
                     equal: 0.0,
                 },
                 guard_undef: false,
+                allow_typed_array: false,
             },
             true,
         ));
@@ -5293,6 +5406,7 @@ mod tests {
                     equal: 0.0,
                 },
                 guard_undef: false,
+                allow_typed_array: false,
             },
             true,
         ));
@@ -6922,6 +7036,7 @@ mod tests {
             Some(Tier1Native3Way {
                 ord,
                 guard_undef: true,
+                allow_typed_array: false,
             }),
         );
         let decl = jsast::function("sort_handles", vec!["_v".to_owned()], stmts);
@@ -7026,6 +7141,7 @@ mod tests {
             Some(Tier1Native3Way {
                 ord,
                 guard_undef: false,
+                allow_typed_array: false,
             }),
             false,
         );
@@ -7041,6 +7157,7 @@ mod tests {
             Some(Tier1Native3Way {
                 ord,
                 guard_undef: false,
+                allow_typed_array: false,
             }),
             false,
         );
@@ -7062,6 +7179,7 @@ mod tests {
             Some(Tier1Native3Way {
                 ord,
                 guard_undef: false,
+                allow_typed_array: false,
             }),
             false,
         );
@@ -7153,6 +7271,862 @@ mod tests {
             String::from_utf8_lossy(&out.stdout),
             String::from_utf8_lossy(&out.stderr),
             script
+        );
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "verifies TypedArray.prototype.sort(cmp) stability, bounds, ES2018 guard, and BigInt/DataView fallback in Node"
+    )]
+    fn wave9a_typed_array_native_3way_sort_es2020_stability_bounds_and_es2018_guard() {
+        use crate::analysis::heap::addr_free::AddrFreeRefParams;
+        use crate::analysis::heap::HeapPlan;
+        use crate::lower::ActiveAbi;
+        use crate::plan::abi_flat::{AbiPlan, FlatParam, FlatReturnMode, FlatSig};
+        use mires_object::jir::types::{
+            AdtKind, EnumMeta, EnumTagLayout, FloatWidth, IntFacts, IntWidth, VariantDescriptor,
+            WireEnumRepr,
+        };
+        use mires_object::opts::{EcmaTarget, Profile};
+
+        let opts_es2020 = Opts::default()
+            .with_optimized()
+            .with_profile(Some(Profile::ReleaseSpeed))
+            .with_ecma_target(EcmaTarget::Es2020);
+        let opts_es2018 = Opts::default()
+            .with_optimized()
+            .with_profile(Some(Profile::ReleaseSpeed))
+            .with_ecma_target(EcmaTarget::Es2018);
+
+        let build_typed_elem_case = |sort_name: &str,
+                                     cmp_name: &str,
+                                     elem_desc: TypeDescriptor,
+                                     extra_inner: Option<TypeDescriptor>,
+                                     direct_value: bool,
+                                     opts: &Opts,
+                                     track_panic_unwind: bool|
+         -> LoweredItem {
+            let mut interns = Interns::new();
+            let t_unit = TypeId(0);
+            let t_elem = elem_desc.id;
+            let t_slice = TypeId(10);
+            let t_mut_slice = TypeId(11);
+            let t_cap = TypeId(12);
+            let t_ord = TypeId(13);
+            interns.intern_type(TypeDescriptor {
+                id: t_unit,
+                name: None,
+                kind: TypeKind::Tuple(Vec::new()),
+                layout: LayoutFacts::zst(),
+                js: JsFacts::plain(t_unit),
+            });
+            if let Some(inner) = extra_inner {
+                interns.intern_type(inner);
+            }
+            interns.intern_type(elem_desc);
+            interns.intern_type(TypeDescriptor {
+                id: t_slice,
+                name: None,
+                kind: TypeKind::Slice(t_elem),
+                layout: LayoutFacts::unsized_layout(0, std::num::NonZeroU64::new(4).unwrap()),
+                js: JsFacts::plain(t_slice),
+            });
+            interns.intern_type(TypeDescriptor {
+                id: t_mut_slice,
+                name: None,
+                kind: TypeKind::Reference {
+                    pointee: t_slice,
+                    mutable: true,
+                },
+                layout: LayoutFacts::sized(8, std::num::NonZeroU64::new(4).unwrap()),
+                js: JsFacts::plain(t_mut_slice),
+            });
+            interns.intern_type(TypeDescriptor {
+                id: t_cap,
+                name: None,
+                kind: TypeKind::Integer {
+                    signed: false,
+                    width: IntWidth::W32,
+                },
+                layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
+                js: JsFacts {
+                    shape: JsShape::Int(IntFacts {
+                        signed: false,
+                        width: IntWidth::W32,
+                    }),
+                    ..JsFacts::plain(t_cap)
+                },
+            });
+            let less_n = interns.intern_str("Less");
+            let eq_n = interns.intern_str("Equal");
+            let gt_n = interns.intern_str("Greater");
+            let ord_n = interns.intern_str("Ordering");
+            let mk_v = |name, discr| VariantDescriptor {
+                name,
+                logical_discr: discr,
+                fields: IndexVec::new(),
+            };
+            interns.intern_type(TypeDescriptor {
+                id: t_ord,
+                name: Some(ord_n),
+                kind: TypeKind::Adt {
+                    def: DefinitionId {
+                        crate_id: 1,
+                        local_hash: 990,
+                    },
+                    args: Vec::new(),
+                    abi: NominalAbi::Rust,
+                    boundary: PinnedBoundary::None,
+                    kind: AdtKind::Enum {
+                        variants: IndexVec::from(vec![
+                            mk_v(less_n, -1),
+                            mk_v(eq_n, 0),
+                            mk_v(gt_n, 1),
+                        ]),
+                        tag_layout: EnumTagLayout::Direct(IntWidth::W8),
+                        result_ok_variant: None,
+                        tag_key: None,
+                        meta: EnumMeta::default(),
+                    },
+                },
+                layout: LayoutFacts::sized(1, std::num::NonZeroU64::MIN),
+                js: JsFacts {
+                    shape: JsShape::Enum(WireEnumRepr::Number {
+                        width: IntWidth::W8,
+                        signed: true,
+                    }),
+                    ..JsFacts::plain(t_ord)
+                },
+            });
+
+            let cmp_item = ItemId {
+                definition: DefinitionId {
+                    crate_id: 0,
+                    local_hash: 9100,
+                },
+                instantiation: 0,
+            };
+            let sort_item = ItemId {
+                definition: DefinitionId {
+                    crate_id: 0,
+                    local_hash: 9101,
+                },
+                instantiation: 0,
+            };
+            let cmp_sym = interns.intern_str(cmp_name);
+            let sort_sig = Signature {
+                arguments: vec![t_mut_slice, t_cap],
+                result: t_unit,
+                abi: AbiSignature {
+                    parameters: 2,
+                    ..AbiSignature::default()
+                },
+            };
+            let mut b = FuncBuilder::new(sort_item, sort_sig.clone());
+            let entry = FuncBuilder::ENTRY;
+            let _slice_p = b.param(t_mut_slice, OriginId(0));
+            let cap_p = b.param(t_cap, OriginId(0));
+            let dummy_a = b.op(
+                entry,
+                OpKind::Const(mires_object::jir::semantic::ConstTree::Scalar {
+                    bits: 0,
+                    width: IntWidth::W32,
+                }),
+                t_elem,
+                OriginId(0),
+            );
+            let dummy_b = b.op(
+                entry,
+                OpKind::Const(mires_object::jir::semantic::ConstTree::Scalar {
+                    bits: 1,
+                    width: IntWidth::W32,
+                }),
+                t_elem,
+                OriginId(0),
+            );
+            let _c = b.op(
+                entry,
+                OpKind::Call {
+                    callee: crate::jir::repr::RCallee::Direct {
+                        item: cmp_item,
+                        link_name: cmp_sym,
+                    },
+                    args: vec![cap_p, dummy_a, dummy_b],
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Standard(StandardOperation::SliceSortCmp),
+                },
+                t_ord,
+                OriginId(0),
+            );
+            b.terminate(entry, RTerm::Return(None));
+            let func = b.finish();
+
+            let mut abi_plan = AbiPlan::default();
+            if direct_value {
+                let cmp_flat = FlatSig::from_parts(
+                    vec![
+                        None,
+                        Some(FlatParam::scalar_ref(t_elem, false, false)),
+                        Some(FlatParam::scalar_ref(t_elem, false, false)),
+                    ],
+                    FlatReturnMode::Canonical,
+                );
+                abi_plan.insert_test_target(cmp_item, JsName::new(cmp_name.to_owned()), cmp_flat);
+            }
+            let mut af = AddrFreeRefParams::default();
+            af.no_addr_no_ret
+                .insert(JsName::new(cmp_name.to_owned()), (1u64 << 1) | (1u64 << 2));
+            let heap = HeapPlan::default()
+                .with_no_boxes()
+                .with_addr_free_ref_params(af.into());
+            let items: ItemIndex = BTreeMap::new();
+            let drop_glue = DropGlueIndex::default();
+            let vtables = VtableIndex::default();
+            let call_retargets = CallRetargets::default();
+            let plans = WholeProgramPlans {
+                items: &items,
+                drop_glue: &drop_glue,
+                vtables: &vtables,
+                heap: &heap,
+                track_panic_unwind,
+                ..WholeProgramPlans::default()
+            };
+            let name = JsName::new(sort_name.to_owned());
+            let summary = ItemSummary::synthetic_available(name.clone(), Some(sort_item))
+                .with_abi(Some(sort_sig.abi));
+            let body = Body::Function(mires_object::jir::semantic::FnBody {
+                item: sort_item,
+                signature: sort_sig,
+                locals: IndexVec::new(),
+                blocks: IndexVec::new(),
+                semantic: BodySemantic::Standard(StandardOperation::SliceSort),
+            });
+            let input = LowerInput {
+                name: &name,
+                summary: &summary,
+                body: crate::item::BodyRef::Decoded(&body),
+                origins: None,
+                origin_object: None,
+                interns: &interns,
+                table: &interns.types,
+                opts,
+                plans: &plans,
+                call_retargets: &call_retargets,
+                str_repr: crate::lower::StrWireRepr::Bytes,
+                ascii: None,
+            };
+            let phase = LoweringPhase::Final {
+                abi: direct_value.then(|| ActiveAbi::new(&abi_plan)),
+                bigints: None,
+            };
+            try_lower_slice_sort(&input, &func, phase, None)
+                .expect("lower ok")
+                .expect("lowered")
+        };
+
+        let u32_desc = TypeDescriptor {
+            id: TypeId(1),
+            name: None,
+            kind: TypeKind::Integer {
+                signed: false,
+                width: IntWidth::W32,
+            },
+            layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
+            js: JsFacts {
+                shape: JsShape::Int(IntFacts {
+                    signed: false,
+                    width: IntWidth::W32,
+                }),
+                ..JsFacts::plain(TypeId(1))
+            },
+        };
+        let f64_desc = TypeDescriptor {
+            id: TypeId(2),
+            name: None,
+            kind: TypeKind::Float(FloatWidth::F64),
+            layout: LayoutFacts::sized(8, std::num::NonZeroU64::new(8).unwrap()),
+            js: JsFacts::plain(TypeId(2)),
+        };
+        let i64_desc = TypeDescriptor {
+            id: TypeId(3),
+            name: None,
+            kind: TypeKind::Integer {
+                signed: true,
+                width: IntWidth::W64,
+            },
+            layout: LayoutFacts::sized(8, std::num::NonZeroU64::new(8).unwrap()),
+            js: JsFacts::plain(TypeId(3)),
+        };
+        let bool_desc = TypeDescriptor {
+            id: TypeId(4),
+            name: None,
+            kind: TypeKind::Bool,
+            layout: LayoutFacts::sized(1, std::num::NonZeroU64::MIN),
+            js: JsFacts::plain(TypeId(4)),
+        };
+
+        // 1. Positive: ES2020 + panic=abort emits TypedArray.prototype.sort(cmp) for u32 & f64.
+        let sort_u32_dv = build_typed_elem_case(
+            "sort_u32_dv",
+            "cmp_u32_dv",
+            u32_desc.clone(),
+            None,
+            true,
+            &opts_es2020,
+            false,
+        );
+        let sort_u32_canon = build_typed_elem_case(
+            "sort_u32_canon",
+            "cmp_u32_canon",
+            u32_desc.clone(),
+            None,
+            false,
+            &opts_es2020,
+            false,
+        );
+        let sort_f64_dv = build_typed_elem_case(
+            "sort_f64_dv",
+            "cmp_f64_dv",
+            f64_desc,
+            None,
+            true,
+            &opts_es2020,
+            false,
+        );
+        let js_u32_dv = jsast::stmt_to_string(&sort_u32_dv.decl);
+        let js_u32_canon = jsast::stmt_to_string(&sort_u32_canon.decl);
+        let js_f64_dv = jsast::stmt_to_string(&sort_f64_dv.decl);
+        for (label, js) in [
+            ("u32_dv", &js_u32_dv),
+            ("u32_canon", &js_u32_canon),
+            ("f64_dv", &js_f64_dv),
+        ] {
+            assert!(
+                js.contains("ArrayBuffer.isView(_sb)")
+                    && js.contains("_sb.BYTES_PER_ELEMENT > 0")
+                    && js.contains("typeof _sb[0] === \"number\"")
+                    && js.contains(".subarray(_so, _so + _sl)"),
+                "{label} on ES2020 must emit numeric TypedArray.prototype.sort fast path:\n{js}"
+            );
+        }
+
+        // 2. Fail-closed: ES2018, panic=unwind, i64 (BigInt), and bool NEVER emit TypedArray sort.
+        let sort_es2018 = build_typed_elem_case(
+            "sort_u32_es2018",
+            "cmp_u32_dv",
+            u32_desc.clone(),
+            None,
+            true,
+            &opts_es2018,
+            false,
+        );
+        let js_es2018 = jsast::stmt_to_string(&sort_es2018.decl);
+        assert!(
+            !js_es2018.contains("ArrayBuffer.isView") && !js_es2018.contains(".sort("),
+            "ES2018 must fail closed without TypedArray.prototype.sort:\n{js_es2018}"
+        );
+        let sort_unwind = build_typed_elem_case(
+            "sort_u32_unwind",
+            "cmp_u32_dv",
+            u32_desc,
+            None,
+            true,
+            &opts_es2020,
+            true,
+        );
+        let js_unwind = jsast::stmt_to_string(&sort_unwind.decl);
+        assert!(
+            !js_unwind.contains("ArrayBuffer.isView") && !js_unwind.contains(".sort("),
+            "panic=unwind must fail closed without TypedArray.prototype.sort:\n{js_unwind}"
+        );
+        let sort_i64 = build_typed_elem_case(
+            "sort_i64_dv",
+            "cmp_i64",
+            i64_desc,
+            None,
+            false,
+            &opts_es2020,
+            false,
+        );
+        let js_i64 = jsast::stmt_to_string(&sort_i64.decl);
+        assert!(
+            !js_i64.contains("typeof _sb[0] === \"number\"") && !js_i64.contains(".subarray("),
+            "i64 (BigInt) must not emit numeric TypedArray.prototype.sort:\n{js_i64}"
+        );
+        let sort_bool = build_typed_elem_case(
+            "sort_bool_dv",
+            "cmp_bool",
+            bool_desc,
+            None,
+            true,
+            &opts_es2020,
+            false,
+        );
+        let js_bool = jsast::stmt_to_string(&sort_bool.decl);
+        assert!(
+            !js_bool.contains("typeof _sb[0] === \"number\"") && !js_bool.contains(".subarray("),
+            "bool must not emit numeric TypedArray.prototype.sort:\n{js_bool}"
+        );
+
+        // 3. Dynamic witness emits post_invariant_check on all 3 Tier-1 branches (full Array,
+        //    sub-slice Array, numeric TypedArray).
+        let ord = OrderingCmpRepr {
+            less: -1.0,
+            equal: 0.0,
+        };
+        let dw_emit = SortEmit {
+            cmp_name: "cmp3",
+            capture_params: &[],
+            capture_is_zst: &[],
+            cmp_kind: SliceSortCmpKind::Ordering(ord),
+            emit_dw: true,
+            bounds_msg: "bounds",
+            invariant_msg: "post_inv_marker",
+        };
+        let dw_js = jsast::stmt_to_string(&dw_emit.tier1_native_3way_if(
+            true,
+            Tier1Native3Way {
+                ord,
+                guard_undef: false,
+                allow_typed_array: true,
+            },
+            false,
+        ));
+        assert_eq!(
+            dw_js.matches("post_inv_marker").count(),
+            4,
+            "expected post_invariant_check on full Array, already-sorted sub-slice, sub-slice Array, and TypedArray branches:\n{dw_js}"
+        );
+
+        for decl in [&sort_u32_dv.decl, &sort_u32_canon.decl, &sort_f64_dv.decl] {
+            crate::lower::js::verify_ast::verify_decl(
+                decl,
+                &crate::lower::js::verify_ast::VerifyConfig::default(),
+            )
+            .expect("TypedArray slice_sort AST must verify");
+        }
+
+        // 4. Execute in Node: verify stability, full vs sub-slice zero-copy subarray, bounds,
+        //    -0.0/+0.0 bit preservation on Float64Array, BigInt64Array fallback, and throw safety.
+        let script = format!(
+            "'use strict';\n\
+             const assert = require('node:assert/strict');\n\
+             const TypedArrayProto = Object.getPrototypeOf(Uint32Array.prototype);\n\
+             const origTaSort = TypedArrayProto.sort;\n\
+             const origTaSubarray = TypedArrayProto.subarray;\n\
+             const origArrSort = Array.prototype.sort;\n\
+             let taSortCalls = 0, subarrayCalls = 0, arrSortCalls = 0, cmpCalls = 0;\n\
+             let throwOnCall = -1;\n\
+             TypedArrayProto.sort = function(fn) {{ taSortCalls++; return origTaSort.call(this, fn); }};\n\
+             TypedArrayProto.subarray = function(...a) {{ subarrayCalls++; return origTaSubarray.apply(this, a); }};\n\
+             Array.prototype.sort = function(fn) {{ arrSortCalls++; return origArrSort.call(this, fn); }};\n\
+             // Key table: multiple distinct u32 indices share the same key (k = idx % 7) so\n\
+             // stability is directly observable on the sorted index order!\n\
+             function cmp_u32_dv(mod, a, b) {{\n\
+               cmpCalls++;\n\
+               if (throwOnCall > 0 && cmpCalls === throwOnCall) throw new Error('cmp_boom');\n\
+               const ka = a % mod, kb = b % mod;\n\
+               return ka < kb ? -1 : ka > kb ? 1 : 0;\n\
+             }}\n\
+             function cmp_u32_canon(mod, a, b) {{\n\
+               return cmp_u32_dv(mod, a.$b[a.$o], b.$b[b.$o]);\n\
+             }}\n\
+             function cmp_f64_dv(_cap, a, b) {{\n\
+               const ka = Math.abs(a), kb = Math.abs(b);\n\
+               return ka < kb ? -1 : ka > kb ? 1 : 0;\n\
+             }}\n\
+             {js_u32_dv}\n{js_u32_canon}\n{js_f64_dv}\n\
+             function checkStableMod(buf, off, len, mod, label) {{\n\
+               for (let i = 1; i < len; i++) {{\n\
+                 const p = buf[off + i - 1], c = buf[off + i];\n\
+                 const kp = p % mod, kc = c % mod;\n\
+                 assert(kp < kc || (kp === kc && p > c), label + ' unstable at ' + i + ': ' + p + ',' + c);\n\
+               }}\n\
+             }}\n\
+             // 4a. len=0 and len=1 are pure no-ops.\n\
+             for (const len of [0, 1]) {{\n\
+               const b = new Uint32Array([42, 7]);\n\
+               taSortCalls = subarrayCalls = arrSortCalls = cmpCalls = 0;\n\
+               sort_u32_dv({{ $b: b, $o: 0, $l: len }}, 7);\n\
+               assert.strictEqual(taSortCalls, 0);\n\
+               assert.strictEqual(subarrayCalls, 0);\n\
+               assert.strictEqual(cmpCalls, 0);\n\
+             }}\n\
+             // 4b. Full Uint32Array (len=40, descending values so equal keys must stay descending):\n\
+             const full = Uint32Array.from({{ length: 40 }}, (_, i) => 100 - i);\n\
+             taSortCalls = subarrayCalls = arrSortCalls = 0;\n\
+             sort_u32_dv({{ $b: full, $o: 0, $l: 40 }}, 7);\n\
+             assert.strictEqual(taSortCalls, 1, 'full Uint32Array len=40 must use TypedArray.prototype.sort');\n\
+             assert.strictEqual(subarrayCalls, 0, 'full Uint32Array must sort in-place without subarray()');\n\
+             assert.strictEqual(arrSortCalls, 0);\n\
+             checkStableMod(full, 0, 40, 7, 'u32_full');\n\
+             // 4c. Sub-slice Uint32Array (o=5, l=40 inside len=52): uses subarray(5, 45).sort, outer untouched.\n\
+             const sub = Uint32Array.from({{ length: 52 }}, (_, i) => i < 5 ? 900 + i : i >= 45 ? 800 + i : 100 - (i - 5));\n\
+             const headSnap = Array.from(sub.slice(0, 5));\n\
+             const tailSnap = Array.from(sub.slice(45));\n\
+             taSortCalls = subarrayCalls = arrSortCalls = 0;\n\
+             sort_u32_dv({{ $b: sub, $o: 5, $l: 40 }}, 7);\n\
+             assert.strictEqual(taSortCalls, 1);\n\
+             assert.strictEqual(subarrayCalls, 1);\n\
+             assert.strictEqual(arrSortCalls, 0);\n\
+             assert.deepStrictEqual(Array.from(sub.slice(0, 5)), headSnap);\n\
+             assert.deepStrictEqual(Array.from(sub.slice(45)), tailSnap);\n\
+             checkStableMod(sub, 5, 40, 7, 'u32_sub');\n\
+             // 4d. Canonical direct Uint32Array sub-slice (len=36, o=3).\n\
+             const csub = Uint32Array.from({{ length: 42 }}, (_, i) => i < 3 ? 777 : i >= 39 ? 888 : 100 - (i - 3));\n\
+             taSortCalls = subarrayCalls = arrSortCalls = 0;\n\
+             sort_u32_canon({{ $b: csub, $o: 3, $l: 36 }}, 5);\n\
+             assert.strictEqual(taSortCalls, 1);\n\
+             assert.strictEqual(subarrayCalls, 1);\n\
+             assert.strictEqual(csub[0], 777); assert.strictEqual(csub[2], 777);\n\
+             assert.strictEqual(csub[39], 888); assert.strictEqual(csub[41], 888);\n\
+             checkStableMod(csub, 3, 36, 5, 'u32_canon_sub');\n\
+             // 4e. Float64Array preserves stability and -0.0 vs +0.0 order under |x| comparator.\n\
+             const fbuf = new Float64Array(32);\n\
+             for (let i = 0; i < 32; i++) fbuf[i] = i === 10 ? -0.0 : i === 20 ? 0.0 : (i % 2 === 0 ? -(32 - i) : (32 - i));\n\
+             taSortCalls = subarrayCalls = 0;\n\
+             sort_f64_dv({{ $b: fbuf, $o: 0, $l: 32 }}, 0);\n\
+             assert.strictEqual(taSortCalls, 1);\n\
+             assert.strictEqual(subarrayCalls, 0);\n\
+             assert(Object.is(fbuf[0], -0.0), 'stability must keep -0.0 before +0.0');\n\
+             assert(Object.is(fbuf[1], 0.0));\n\
+             // 4f. Runtime BigInt64Array guard: typeof _sb[0] !== 'number' skips TypedArray.prototype.sort.\n\
+             const bi = BigInt64Array.from({{ length: 30 }}, (_, i) => BigInt(30 - i));\n\
+             taSortCalls = 0;\n\
+             try {{\n\
+               // Our u32 comparator uses `% mod` which throws TypeError on BigInt ONLY if Tier-2 runs it;\n\
+               // the key assertion is that taSortCalls stays 0 (the numeric TypedArray branch is skipped).\n\
+               sort_u32_dv({{ $b: bi, $o: 0, $l: 30 }}, 7);\n\
+             }} catch (_e) {{}}\n\
+             assert.strictEqual(taSortCalls, 0, 'BigInt64Array must NOT enter numeric TypedArray.prototype.sort');\n\
+             // 4g. Comparator throw propagates cleanly out of TypedArray.prototype.sort.\n\
+             const tbuf = Uint32Array.from({{ length: 32 }}, (_, i) => 32 - i);\n\
+             cmpCalls = 0; throwOnCall = 5;\n\
+             assert.throws(() => sort_u32_dv({{ $b: tbuf, $o: 0, $l: 32 }}, 7), /cmp_boom/);\n"
+        );
+        let out = test_node::run(test_node::Node::Stdin(&script)).expect("spawn node");
+        assert!(
+            out.status.success(),
+            "Node execution failed:\nstdout: {}\nstderr: {}\nscript:\n{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr),
+            script
+        );
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "verifies DirectValue lowering for HostHandle/Opaque and UnsafeCell fail-closed guard"
+    )]
+    fn wave9a_slice_sort_direct_value_for_host_handle_and_unsafe_cell_guard() {
+        use crate::analysis::heap::HeapPlan;
+        use crate::lower::ActiveAbi;
+        use crate::plan::abi_flat::{AbiPlan, FlatParam, FlatReturnMode, FlatSig};
+        use mires_object::jir::types::{
+            AdtKind, EnumMeta, EnumTagLayout, IntFacts, IntWidth, StructBoundaryKind,
+            VariantDescriptor, WireEnumRepr,
+        };
+        use mires_object::opts::{EcmaTarget, Profile};
+
+        let opts_speed = Opts::default()
+            .with_optimized()
+            .with_profile(Some(Profile::ReleaseSpeed))
+            .with_ecma_target(EcmaTarget::Es2020);
+        let clean_heap = HeapPlan::default().with_no_boxes();
+
+        let build_host_case = |mutable: bool, with_unsafe_cell: bool| -> Option<LoweredItem> {
+            let mut interns = Interns::new();
+            let t_unit = TypeId(0);
+            let t_ucell = TypeId(1);
+            let t_dom = TypeId(2);
+            let t_slice = TypeId(3);
+            let t_mut_slice = TypeId(4);
+            let t_cap = TypeId(5);
+            let t_ord = TypeId(6);
+            let s_dom = interns.intern_str("DomElement");
+            let s_ucell = interns.intern_str("UnsafeCell");
+            let s_inner = interns.intern_str("inner");
+            interns.intern_type(TypeDescriptor {
+                id: t_unit,
+                name: None,
+                kind: TypeKind::Tuple(Vec::new()),
+                layout: LayoutFacts::zst(),
+                js: JsFacts::plain(t_unit),
+            });
+            interns.intern_type(TypeDescriptor {
+                id: t_ucell,
+                name: Some(s_ucell),
+                kind: TypeKind::Adt {
+                    def: DefinitionId {
+                        crate_id: 1,
+                        local_hash: 9200,
+                    },
+                    args: Vec::new(),
+                    abi: NominalAbi::Rust,
+                    boundary: PinnedBoundary::None,
+                    kind: AdtKind::Struct {
+                        name: s_ucell,
+                        fields: IndexVec::new(),
+                        meta: StructMeta::default(),
+                    },
+                },
+                layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
+                js: JsFacts::plain(t_ucell),
+            });
+            let dom_fields = if with_unsafe_cell {
+                IndexVec::from(vec![FieldDescriptor {
+                    key: FieldKey::Name(s_inner),
+                    ty: t_ucell,
+                    offset: 0,
+                }])
+            } else {
+                IndexVec::new()
+            };
+            interns.intern_type(TypeDescriptor {
+                id: t_dom,
+                name: Some(s_dom),
+                kind: TypeKind::Adt {
+                    def: DefinitionId {
+                        crate_id: 2,
+                        local_hash: 9201,
+                    },
+                    args: Vec::new(),
+                    abi: NominalAbi::Rust,
+                    boundary: PinnedBoundary::Host,
+                    kind: AdtKind::Struct {
+                        name: s_dom,
+                        fields: dom_fields,
+                        meta: StructMeta {
+                            boundary_kind: StructBoundaryKind::Opaque,
+                            ..StructMeta::default()
+                        },
+                    },
+                },
+                layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
+                js: JsFacts {
+                    is_indirect: false,
+                    ..JsFacts::plain(t_dom)
+                },
+            });
+            interns.intern_type(TypeDescriptor {
+                id: t_slice,
+                name: None,
+                kind: TypeKind::Slice(t_dom),
+                layout: LayoutFacts::unsized_layout(0, std::num::NonZeroU64::new(4).unwrap()),
+                js: JsFacts::plain(t_slice),
+            });
+            interns.intern_type(TypeDescriptor {
+                id: t_mut_slice,
+                name: None,
+                kind: TypeKind::Reference {
+                    pointee: t_slice,
+                    mutable: true,
+                },
+                layout: LayoutFacts::sized(8, std::num::NonZeroU64::new(4).unwrap()),
+                js: JsFacts::plain(t_mut_slice),
+            });
+            interns.intern_type(TypeDescriptor {
+                id: t_cap,
+                name: None,
+                kind: TypeKind::Integer {
+                    signed: false,
+                    width: IntWidth::W32,
+                },
+                layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
+                js: JsFacts {
+                    shape: JsShape::Int(IntFacts {
+                        signed: false,
+                        width: IntWidth::W32,
+                    }),
+                    ..JsFacts::plain(t_cap)
+                },
+            });
+            let less_n = interns.intern_str("Less");
+            let eq_n = interns.intern_str("Equal");
+            let gt_n = interns.intern_str("Greater");
+            let ord_n = interns.intern_str("Ordering");
+            let mk_v = |name, discr| VariantDescriptor {
+                name,
+                logical_discr: discr,
+                fields: IndexVec::new(),
+            };
+            interns.intern_type(TypeDescriptor {
+                id: t_ord,
+                name: Some(ord_n),
+                kind: TypeKind::Adt {
+                    def: DefinitionId {
+                        crate_id: 1,
+                        local_hash: 9202,
+                    },
+                    args: Vec::new(),
+                    abi: NominalAbi::Rust,
+                    boundary: PinnedBoundary::None,
+                    kind: AdtKind::Enum {
+                        variants: IndexVec::from(vec![
+                            mk_v(less_n, -1),
+                            mk_v(eq_n, 0),
+                            mk_v(gt_n, 1),
+                        ]),
+                        tag_layout: EnumTagLayout::Direct(IntWidth::W8),
+                        result_ok_variant: None,
+                        tag_key: None,
+                        meta: EnumMeta::default(),
+                    },
+                },
+                layout: LayoutFacts::sized(1, std::num::NonZeroU64::MIN),
+                js: JsFacts {
+                    shape: JsShape::Enum(WireEnumRepr::Number {
+                        width: IntWidth::W8,
+                        signed: true,
+                    }),
+                    ..JsFacts::plain(t_ord)
+                },
+            });
+
+            let cmp_item = ItemId {
+                definition: DefinitionId {
+                    crate_id: 0,
+                    local_hash: 9210,
+                },
+                instantiation: 0,
+            };
+            let sort_item = ItemId {
+                definition: DefinitionId {
+                    crate_id: 0,
+                    local_hash: 9211,
+                },
+                instantiation: 0,
+            };
+            let cmp_sym = interns.intern_str("cmp_dom_direct");
+            let sort_sig = Signature {
+                arguments: vec![t_mut_slice, t_cap],
+                result: t_unit,
+                abi: AbiSignature {
+                    parameters: 2,
+                    ..AbiSignature::default()
+                },
+            };
+            let mut b = FuncBuilder::new(sort_item, sort_sig.clone());
+            let entry = FuncBuilder::ENTRY;
+            let _slice_p = b.param(t_mut_slice, OriginId(0));
+            let cap_p = b.param(t_cap, OriginId(0));
+            let dummy_a = b.op(
+                entry,
+                OpKind::Aggregate {
+                    ty: t_dom,
+                    variant: 0,
+                    active_field: None,
+                    fields: Vec::new(),
+                },
+                t_dom,
+                OriginId(0),
+            );
+            let dummy_b = b.op(
+                entry,
+                OpKind::Aggregate {
+                    ty: t_dom,
+                    variant: 0,
+                    active_field: None,
+                    fields: Vec::new(),
+                },
+                t_dom,
+                OriginId(0),
+            );
+            let _c = b.op(
+                entry,
+                OpKind::Call {
+                    callee: crate::jir::repr::RCallee::Direct {
+                        item: cmp_item,
+                        link_name: cmp_sym,
+                    },
+                    args: vec![cap_p, dummy_a, dummy_b],
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Standard(StandardOperation::SliceSortCmp),
+                },
+                t_ord,
+                OriginId(0),
+            );
+            b.terminate(entry, RTerm::Return(None));
+            let func = b.finish();
+
+            let mut abi_plan = AbiPlan::default();
+            let cmp_flat = FlatSig::from_parts(
+                vec![
+                    None,
+                    Some(FlatParam::direct_ref(t_dom, mutable)),
+                    Some(FlatParam::direct_ref(t_dom, mutable)),
+                ],
+                FlatReturnMode::Canonical,
+            );
+            abi_plan.insert_test_target(
+                cmp_item,
+                JsName::new("cmp_dom_direct".to_owned()),
+                cmp_flat,
+            );
+
+            let items: ItemIndex = BTreeMap::new();
+            let drop_glue = DropGlueIndex::default();
+            let vtables = VtableIndex::default();
+            let call_retargets = CallRetargets::default();
+            let plans = WholeProgramPlans {
+                items: &items,
+                drop_glue: &drop_glue,
+                vtables: &vtables,
+                heap: &clean_heap,
+                ..WholeProgramPlans::default()
+            };
+            let name = JsName::new("sort_dom_direct".to_owned());
+            let summary = ItemSummary::synthetic_available(name.clone(), Some(sort_item))
+                .with_abi(Some(sort_sig.abi));
+            let body = Body::Function(mires_object::jir::semantic::FnBody {
+                item: sort_item,
+                signature: sort_sig,
+                locals: IndexVec::new(),
+                blocks: IndexVec::new(),
+                semantic: BodySemantic::Standard(StandardOperation::SliceSort),
+            });
+            let input = LowerInput {
+                name: &name,
+                summary: &summary,
+                body: crate::item::BodyRef::Decoded(&body),
+                origins: None,
+                origin_object: None,
+                interns: &interns,
+                table: &interns.types,
+                opts: &opts_speed,
+                plans: &plans,
+                call_retargets: &call_retargets,
+                str_repr: crate::lower::StrWireRepr::Bytes,
+                ascii: None,
+            };
+            let phase = LoweringPhase::Final {
+                abi: Some(ActiveAbi::new(&abi_plan)),
+                bigints: None,
+            };
+            try_lower_slice_sort(&input, &func, phase, None).expect("lower ok")
+        };
+
+        let ok_dom = build_host_case(false, false)
+            .expect("Shared DirectRef HostHandle/Opaque comparator must lower to DirectValue");
+        let ok_js = jsast::stmt_to_string(&ok_dom.decl);
+        assert!(
+            ok_js.contains("_sb.sort(_sf1)")
+                && ok_js.contains("return cmp_dom_direct(_is_less, _sx, _sy);")
+                && (ok_js.contains("=== undefined") || ok_js.contains("=== void 0"))
+                && !ok_js.contains("_sba")
+                && !ok_js.contains("_sra")
+                && !ok_js.contains("ArrayBuffer.isView"),
+            "HostHandle DirectValue sort must eliminate scratch slots while retaining undefined guard:\n{ok_js}"
+        );
+        assert!(
+            build_host_case(true, false).is_none(),
+            "SOUNDNESS: mutable DirectRef HostHandle comparator must fail closed"
+        );
+        assert!(
+            build_host_case(false, true).is_none(),
+            "SOUNDNESS: UnsafeCell-containing HostHandle must fail closed"
         );
     }
 }

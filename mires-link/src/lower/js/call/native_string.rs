@@ -20,6 +20,7 @@ struct EncodeUtf16LayoutKeys {
 
 /// Separator operand source for `lower_str_slice_join_body`.
 enum StrJoinSep {
+    Empty,
     StrVal(ValueId),
     ByteSliceVal(ValueId),
 }
@@ -1061,9 +1062,10 @@ impl JsCx<'_> {
         }
     }
 
-    /// Lowers authenticated `alloc::slice::Join::join` (`&[String]` / `&[&str]`) and fused
-    /// `NativeStrFromVec(alloc::str::join_generic_copy(slice, sep))` directly in JS under
-    /// `HostUtf16` mode, avoiding raw UTF-8 byte allocation and `TextEncoder`/`TextDecoder` churn.
+    /// Lowers authenticated `alloc::slice::Join::join`, `alloc::slice::Concat::concat`
+    /// (`&[String]` / `&[&str]`), and fused `NativeStrFromVec(alloc::str::join_generic_copy(slice,
+    /// sep))` directly in JS under both `HostUtf16` and `Bytes` (`NativeString`) modes, avoiding
+    /// intermediate UTF-8 `Vec<u8>` buffer copies and `TextEncoder`/`TextDecoder` churn.
     pub(super) fn try_lower_str_slice_join_call(
         &mut self,
         op: &mires_jir_ssa::repr::Op,
@@ -1078,11 +1080,7 @@ impl JsCx<'_> {
         use mires_jir_ssa::repr::{OpKind, RCallee};
         use mires_object::jir::semantic::{CallSemantic, CastKind};
 
-        if !self.is_host_utf16()
-            || !self.heap().native_string_enabled()
-            || self.is_fat_str()
-            || track_caller.is_tracked()
-        {
+        if !self.heap().native_string_enabled() || self.is_fat_str() || track_caller.is_tracked() {
             return Ok(None);
         }
         // Case 1: Fused `NativeStrFromVec(join_generic_copy_result)` — the operand already holds
@@ -1161,14 +1159,14 @@ impl JsCx<'_> {
         else {
             return Ok(None);
         };
-        let [slice_v, sep_v] = args else {
-            return Ok(None);
-        };
-        match kind {
-            StrJoinKind::SliceJoinStr { elem } => {
+        match (kind, args) {
+            (StrJoinKind::SliceConcatStr { elem }, [slice_v]) => {
+                self.lower_str_slice_join_body(*slice_v, StrJoinSep::Empty, elem, true)
+            }
+            (StrJoinKind::SliceJoinStr { elem }, [slice_v, sep_v]) => {
                 self.lower_str_slice_join_body(*slice_v, StrJoinSep::StrVal(*sep_v), elem, true)
             }
-            StrJoinKind::JoinGenericCopyBytes { elem } => {
+            (StrJoinKind::JoinGenericCopyBytes { elem }, [slice_v, sep_v]) => {
                 let Some(res_v) = op.result else {
                     return Ok(None);
                 };
@@ -1183,6 +1181,7 @@ impl JsCx<'_> {
                 };
                 self.lower_str_slice_join_body(*slice_v, sep, elem, false)
             }
+            _ => Ok(None),
         }
     }
 
@@ -1258,6 +1257,7 @@ impl JsCx<'_> {
         let sl_expr = self.expr_of(slice_v)?;
         let sl = self.bind_atom(&mut setup, sl_expr).into_expr();
         let sep_mode = match sep {
+            StrJoinSep::Empty => SepMode::ConstLit(String::new()),
             StrJoinSep::StrVal(sep_v) => {
                 if let Some(lit) = self.const_utf8_str(sep_v) {
                     SepMode::ConstLit(lit.to_owned())
@@ -1292,13 +1292,20 @@ impl JsCx<'_> {
         let first_elem = elem_str(jsast::index(b_id.clone(), o_id.clone()));
 
         let mut multi_stmts = Vec::new();
+        let is_host_utf16 = self.is_host_utf16();
         let sep_in_loop: Option<jsast::Expr> = match sep_mode {
             SepMode::ConstLit(s) if s.is_empty() => None,
-            SepMode::ConstLit(s) => Some(jsast::string(s)),
+            SepMode::ConstLit(s) => {
+                if is_host_utf16 {
+                    Some(jsast::string(s))
+                } else {
+                    Some(jsast::string(crate::lower::bstr::byte_string(&s)))
+                }
+            }
             SepMode::StrExpr(e) => Some(e),
             SepMode::ByteSliceExpr(raw) => {
-                // Decode `&[u8]` separator only when `n > 1`, with a zero-allocation fast path
-                // for empty and single-byte ASCII separators (`" "`, `","`, `"\n"`, ...).
+                // Convert `&[u8]` separator only when `n > 1`, with a zero-allocation fast path
+                // for empty and single-byte separators (`" "`, `","`, `"\n"`, ...).
                 let sb = ptr::slot_buf(raw.clone());
                 let so = ptr::slot_off(raw.clone());
                 let slen = ptr::slot_len(raw);
@@ -1309,24 +1316,31 @@ impl JsCx<'_> {
                 multi_stmts.push(bind_so);
                 multi_stmts.push(bind_sl);
                 let first_byte = jsast::index(sb_id.clone(), so_id.clone());
-                let is_single_ascii = jsast::binary(
-                    jsast::BinOp::And,
-                    jsast::binary(jsast::BinOp::StrictEq, sl_id.clone(), jsast::num(1)),
-                    jsast::binary(jsast::BinOp::Lt, first_byte.clone(), jsast::num(128)),
+                let single_char = jsast::method_call(
+                    jsast::id("String"),
+                    "fromCharCode",
+                    vec![first_byte.clone()],
                 );
-                let ascii_char =
-                    jsast::method_call(jsast::id("String"), "fromCharCode", vec![first_byte]);
-                let full_decode = shim_call(
-                    ShimHelper::BstrOut,
-                    vec![shim_call(
-                        ShimHelper::BstrOf,
-                        vec![sb_id, so_id, sl_id.clone()],
-                    )],
-                );
+                let bstr_bytes = shim_call(ShimHelper::BstrOf, vec![sb_id, so_id, sl_id.clone()]);
+                let (is_single_fast, full_sep) = if is_host_utf16 {
+                    (
+                        jsast::binary(
+                            jsast::BinOp::And,
+                            jsast::binary(jsast::BinOp::StrictEq, sl_id.clone(), jsast::num(1)),
+                            jsast::binary(jsast::BinOp::Lt, first_byte, jsast::num(128)),
+                        ),
+                        shim_call(ShimHelper::BstrOut, vec![bstr_bytes]),
+                    )
+                } else {
+                    (
+                        jsast::binary(jsast::BinOp::StrictEq, sl_id.clone(), jsast::num(1)),
+                        bstr_bytes,
+                    )
+                };
                 let decoded = jsast::cond(
                     jsast::binary(jsast::BinOp::StrictEq, sl_id, jsast::num(0)),
                     jsast::string(""),
-                    jsast::cond(is_single_ascii, ascii_char, full_decode),
+                    jsast::cond(is_single_fast, single_char, full_sep),
                 );
                 let (bind_sep, sep_id) = self.temp(decoded);
                 multi_stmts.push(bind_sep);
@@ -1687,12 +1701,13 @@ impl JsCx<'_> {
             }
             return Ok(None);
         };
-        // Fused fast path: when `s.encode_utf16()` is consumed solely by `VecFromEncodeUtf16` or
-        // `VecExtendEncodeUtf16` (in either `Bytes` or `HostUtf16` mode), elide iterator
-        // allocation completely.
-        if self.heap().native_vec_enabled()
-            && !self.is_fat_str()
-            && self.encode_utf16_consumed_only_by_vec_op(result)
+        // Fused fast path: when `s.encode_utf16()` is consumed solely by `VecFromEncodeUtf16`,
+        // `VecExtendEncodeUtf16`, or `EncodeUtf16Count` (in either `Bytes` or `HostUtf16` mode),
+        // elide iterator object allocation completely.
+        if !self.is_fat_str()
+            && ((self.heap().native_vec_enabled()
+                && self.encode_utf16_consumed_only_by_vec_op(result))
+                || self.encode_utf16_consumed_only_by_count(result))
         {
             return Ok(Some(Lowered::value(jsast::undefined())));
         }
@@ -1793,10 +1808,10 @@ impl JsCx<'_> {
         ) else {
             return Ok(None);
         };
-        let (decl_r, r_name) = self.temp_var(none_val);
-        setup.push(decl_r);
+        let r_name = self.alloc_temp();
+        setup.push(jsast::Stmt::Let(r_name.clone(), None));
         let r_id = jsast::id(r_name.clone());
-        setup.push(jsast::if_(
+        setup.push(jsast::if_else(
             jsast::binary(
                 jsast::BinOp::Lt,
                 i_id.clone(),
@@ -1811,8 +1826,12 @@ impl JsCx<'_> {
                         jsast::num(0),
                     ),
                 ),
-                jsast::assign_stmt(jsast::AssignTarget::ident(r_name), some_val),
+                jsast::assign_stmt(jsast::AssignTarget::ident(r_name.clone()), some_val),
             ],
+            vec![jsast::assign_stmt(
+                jsast::AssignTarget::ident(r_name),
+                none_val,
+            )],
         ));
         Ok(Some(Lowered::Value(setup, r_id)))
     }
@@ -1878,6 +1897,25 @@ impl JsCx<'_> {
         let [iter_v] = args else {
             return Ok(None);
         };
+        if !self.is_fat_str() {
+            if let Some(s_v) = self.direct_encode_utf16_str_arg_for_count(*iter_v) {
+                let mut setup = Vec::new();
+                let s_expr = self.expr_of(s_v)?;
+                if self.is_host_utf16()
+                    || self.is_known_ascii_str_val(s_v)
+                    || matches!(&s_expr, jsast::Expr::Str(lit) if lit.is_ascii())
+                {
+                    return Ok(Some(Lowered::Value(setup, jsast::member(s_expr, "length"))));
+                }
+                let s_id = self.bind_atom(&mut setup, s_expr).into_expr();
+                let count = jsast::cond(
+                    shim_call(ShimHelper::BstrIsAscii, vec![s_id.clone()]),
+                    jsast::member(s_id.clone(), "length"),
+                    jsast::member(shim_call(ShimHelper::BstrOut, vec![s_id]), "length"),
+                );
+                return Ok(Some(Lowered::Value(setup, count)));
+            }
+        }
         if !self.can_intercept_encode_utf16(*iter_v) {
             return Ok(None);
         }
@@ -2971,6 +3009,94 @@ impl JsCx<'_> {
             }
         }
         false
+    }
+
+    fn encode_utf16_consumed_only_by_count(&self, iter_val: ValueId) -> bool {
+        if !self.is_host_utf16() && !self.heap().native_string_enabled() {
+            return false;
+        }
+        let mut cur = iter_val;
+        for _ in 0..8 {
+            let mut single_op: Option<&mires_jir_ssa::repr::Op> = None;
+            let mut uses = 0usize;
+            for block in self.func.blocks.iter() {
+                for op in block.all_ops() {
+                    let mut op_uses = 0usize;
+                    op.kind.for_each_use(|u| {
+                        if u == cur {
+                            op_uses += 1;
+                        }
+                    });
+                    if op_uses > 0 {
+                        uses += op_uses;
+                        single_op = Some(op);
+                    }
+                }
+                let mut term_uses = 0usize;
+                block.term.for_each_use(|u| {
+                    if u == cur {
+                        term_uses += 1;
+                    }
+                });
+                uses += term_uses;
+            }
+            if uses != 1 {
+                return false;
+            }
+            let Some(op) = single_op else {
+                return false;
+            };
+            match &op.kind {
+                mires_jir_ssa::repr::OpKind::Move(src) if *src == cur => {
+                    let Some(next) = op.result else {
+                        return false;
+                    };
+                    cur = next;
+                }
+                mires_jir_ssa::repr::OpKind::Call {
+                    callee,
+                    args,
+                    semantic:
+                        mires_object::jir::semantic::CallSemantic::Standard(
+                            StandardOperation::EncodeUtf16Count,
+                        ),
+                    ..
+                } => {
+                    return args.as_slice() == [cur] && !self.direct_call_uses_flat_result(callee);
+                }
+                _ => return false,
+            }
+        }
+        false
+    }
+
+    /// If `iter_v` originates directly from a `StrEncodeUtf16(s_v)` call whose result is consumed
+    /// exclusively by `EncodeUtf16Count`, returns `Some(s_v)`.
+    fn direct_encode_utf16_str_arg_for_count(&self, iter_v: ValueId) -> Option<ValueId> {
+        let mut cur = iter_v;
+        for _ in 0..8 {
+            let def = self
+                .func
+                .blocks
+                .iter()
+                .flat_map(|b| b.all_ops())
+                .find(|op| op.result == Some(cur))?;
+            match &def.kind {
+                mires_jir_ssa::repr::OpKind::Move(src) => cur = *src,
+                mires_jir_ssa::repr::OpKind::Call {
+                    semantic:
+                        mires_object::jir::semantic::CallSemantic::Standard(
+                            StandardOperation::StrEncodeUtf16,
+                        ),
+                    args,
+                    ..
+                } if args.len() == 1 && self.encode_utf16_consumed_only_by_count(cur) => {
+                    return Some(args[0]);
+                }
+                _ => return None,
+            }
+        }
+        None
     }
 
     /// If `iter_v` originates directly from a `StrEncodeUtf16(s_v)` call whose result is consumed
@@ -6043,14 +6169,20 @@ mod tests {
         let t_slice_rstr = TypeId(19);
         let t_ref_slice_rstr = TypeId(20);
 
-        interns.intern_type(mk_td(
+        let mut d_u8 = mk_td(
             t_u8,
             TypeKind::Integer {
                 signed: false,
                 width: IntWidth::W8,
             },
             false,
-        ));
+        );
+        d_u8.js.shape =
+            mires_object::jir::types::JsShape::Int(mires_object::jir::types::IntFacts {
+                signed: false,
+                width: IntWidth::W8,
+            });
+        interns.intern_type(d_u8);
         let mut d_str = mk_td(t_str, TypeKind::Str, true);
         d_str.layout = LayoutFacts::unsized_layout(0, std::num::NonZeroU64::new(1).unwrap());
         interns.intern_type(d_str);
@@ -6157,9 +6289,10 @@ mod tests {
             link_name,
         };
 
-        let lower_fn = |name: &str,
-                        func: mires_jir_ssa::repr::Func,
-                        str_repr: crate::lower::StrWireRepr|
+        let lower_fn_with = |name: &str,
+                             func: mires_jir_ssa::repr::Func,
+                             str_repr: crate::lower::StrWireRepr,
+                             fat_str: bool|
          -> String {
             let body = Body::Function(FnBody {
                 item: func.item,
@@ -6175,9 +6308,10 @@ mod tests {
                 .with_profile(Some(crate::opts::Profile::ReleaseSpeed));
             let items = crate::lower::js::host::ItemIndex::new();
             let vtables = crate::lower::js::unsize::VtableIndex::new();
-            let heap = crate::analysis::heap::HeapPlan::default()
+            let mut heap = crate::analysis::heap::HeapPlan::default()
                 .with_native_string(true)
                 .with_native_vec(true);
+            heap.set_fat_str(fat_str);
             let plans = crate::lower::WholeProgramPlans {
                 items: &items,
                 drop_glue: crate::lower::js::host::EMPTY_DROP_GLUE,
@@ -6209,6 +6343,10 @@ mod tests {
                     .decl,
             )
         };
+        let lower_fn = |name: &str,
+                        func: mires_jir_ssa::repr::Func,
+                        str_repr: crate::lower::StrWireRepr|
+         -> String { lower_fn_with(name, func, str_repr, false) };
 
         // 1. Direct `<[&str] as Join<&str>>::join`
         let f_join_rstr = {
@@ -6408,6 +6546,94 @@ mod tests {
             b.finish()
         };
 
+        // Directly exercise `try_lower_str_slice_join_call` in `Bytes` mode (independent of the
+        // outer `call/mod.rs` dispatch gate) and run the emitted JS in Node.js to prove exact
+        // Latin-1 UTF-8 byte-string semantics for Join::join and fused join_generic_copy.
+        let lower_join_direct = |name: &str,
+                                 func: &mires_jir_ssa::repr::Func,
+                                 str_repr: crate::lower::StrWireRepr,
+                                 fat_str: bool|
+         -> Option<String> {
+            let opts = crate::opts::Opts::default()
+                .with_optimizer(crate::opts::OptimizerConfig::on())
+                .with_profile(Some(crate::opts::Profile::ReleaseSpeed));
+            let mut plan =
+                crate::lower::fuse::plan_raw(func, None, &interns.types, &interns, &opts);
+            for v in std::mem::take(&mut plan.inline) {
+                plan.names.entry(v).or_insert_with(|| format!("$v{}", v.0));
+            }
+            let summary = ItemSummary::synthetic_available(JsName::from(name), None);
+            let items = host::ItemIndex::new();
+            let vtables = unsize::VtableIndex::new();
+            let mut heap = HeapPlan::default()
+                .with_native_string(true)
+                .with_native_vec(true);
+            heap.set_fat_str(fat_str);
+            let plans = crate::lower::WholeProgramPlans {
+                items: &items,
+                drop_glue: host::EMPTY_DROP_GLUE,
+                vtables: &vtables,
+                heap: &heap,
+                track_panic_unwind: false,
+                ..crate::lower::WholeProgramPlans::default()
+            };
+            let mut cx = crate::lower::js::JsCx::for_test(
+                func,
+                &plan,
+                &interns.types,
+                &interns,
+                &opts,
+                &summary,
+                crate::lower::js::TestLowerConfig {
+                    plans: &plans,
+                    str_repr,
+                    ..crate::lower::js::TestLowerConfig::default()
+                },
+            );
+            let params: Vec<String> = func
+                .params()
+                .iter()
+                .map(|&p| match cx.expr_of(p).expect("param expr") {
+                    jsast::Expr::Ident(id) => id,
+                    other => panic!("expected ident param, got {other:?}"),
+                })
+                .collect();
+            let mut body_stmts = Vec::new();
+            let mut last_expr = None;
+            for op in func.blocks[mires_jir_ssa::repr::RBlockId(0)].all_ops() {
+                if let OpKind::Call {
+                    callee,
+                    args,
+                    track_caller,
+                    semantic,
+                } = &op.kind
+                {
+                    let Some(super::Lowered::Value(setup, expr)) = cx
+                        .try_lower_str_slice_join_call(op, callee, args, *track_caller, semantic)
+                        .expect("try_lower_str_slice_join_call")
+                    else {
+                        return None;
+                    };
+                    body_stmts.extend(setup);
+                    if let Some(res) = op.result {
+                        if let jsast::Expr::Ident(id) = cx.expr_of(res).expect("res expr") {
+                            body_stmts.push(jsast::Stmt::Let(id.clone(), Some(expr)));
+                            last_expr = Some(jsast::id(id));
+                        } else {
+                            last_expr = Some(expr);
+                        }
+                    }
+                }
+            }
+            body_stmts.push(jsast::Stmt::Return(last_expr));
+            let decl = jsast::Stmt::FunctionDecl {
+                name: name.to_owned(),
+                params,
+                body: body_stmts,
+            };
+            Some(jsast::stmt_to_string(&decl))
+        };
+
         let js_rstr = lower_fn(
             "join_rstr",
             f_join_rstr.clone(),
@@ -6415,35 +6641,82 @@ mod tests {
         );
         let js_const = lower_fn(
             "join_const",
-            f_fused_const,
+            f_fused_const.clone(),
             crate::lower::StrWireRepr::HostUtf16,
         );
         let js_dyn = lower_fn(
             "join_dyn",
-            f_fused_dyn,
+            f_fused_dyn.clone(),
             crate::lower::StrWireRepr::HostUtf16,
         );
         let js_cast = lower_fn(
             "join_cast",
-            f_fused_cast,
+            f_fused_cast.clone(),
             crate::lower::StrWireRepr::HostUtf16,
         );
-        let js_bytes = lower_fn("join_bytes", f_join_rstr, crate::lower::StrWireRepr::Bytes);
+        let js_bytes_rstr = lower_join_direct(
+            "join_bytes_rstr",
+            &f_join_rstr,
+            crate::lower::StrWireRepr::Bytes,
+            false,
+        )
+        .expect("join_bytes_rstr must intercept in Bytes mode");
+        let js_bytes_const = lower_join_direct(
+            "join_bytes_const",
+            &f_fused_const,
+            crate::lower::StrWireRepr::Bytes,
+            false,
+        )
+        .expect("join_bytes_const must intercept in Bytes mode");
+        let js_bytes_dyn = lower_join_direct(
+            "join_bytes_dyn",
+            &f_fused_dyn,
+            crate::lower::StrWireRepr::Bytes,
+            false,
+        )
+        .expect("join_bytes_dyn must intercept in Bytes mode");
+        let js_bytes_cast = lower_join_direct(
+            "join_bytes_cast",
+            &f_fused_cast,
+            crate::lower::StrWireRepr::Bytes,
+            false,
+        )
+        .expect("join_bytes_cast must intercept in Bytes mode");
+        assert!(
+            lower_join_direct(
+                "join_fat",
+                &f_join_rstr,
+                crate::lower::StrWireRepr::FatSlice,
+                true,
+            )
+            .is_none(),
+            "fat_str mode must fail closed in try_lower_str_slice_join_call"
+        );
+        let js_fat_str = lower_fn_with(
+            "join_fat",
+            f_join_rstr,
+            crate::lower::StrWireRepr::FatSlice,
+            true,
+        );
 
         for (label, js) in [
             ("join_rstr", &js_rstr),
             ("join_const", &js_const),
             ("join_dyn", &js_dyn),
             ("join_cast", &js_cast),
+            ("join_bytes_rstr", &js_bytes_rstr),
+            ("join_bytes_const", &js_bytes_const),
+            ("join_bytes_dyn", &js_bytes_dyn),
+            ("join_bytes_cast", &js_bytes_cast),
         ] {
             assert!(
                 !js.contains("join_generic_copy") && !js.contains("impl_7_join"),
-                "{label} must intercept StrJoin in HostUtf16 mode:\n{js}"
+                "{label} must intercept StrJoin in both HostUtf16 and Bytes modes:\n{js}"
             );
         }
         assert!(
-            js_bytes.contains("impl_7_join"),
-            "Bytes mode must fail closed and keep normal call:\n{js_bytes}"
+            js_fat_str.contains("impl_7_join"),
+            "fat_str mode must fail closed and keep normal call:\n{js_fat_str}"
         );
 
         let script = format!(
@@ -6452,11 +6725,17 @@ mod tests {
              {js_const}\n\
              {js_dyn}\n\
              {js_cast}\n\
+             {js_bytes_rstr}\n\
+             {js_bytes_const}\n\
+             {js_bytes_dyn}\n\
+             {js_bytes_cast}\n\
              const enc = new TextEncoder();\n\
              const bs = (s) => {{ const a = enc.encode(s); return {{ $b: a, $o: 0, $l: a.length }}; }};\n\
              const ss = (arr, o = 0, l = arr.length - o) => ({{ $b: arr.map(s => ({{ s }})), $o: o, $l: l }});\n\
              const rs = (arr, o = 0, l = arr.length - o) => ({{ $b: arr, $o: o, $l: l }});\n\
-             // Empty, single, multi, non-zero offset, Unicode/surrogate elements & separator\n\
+             const bss = (arr, o = 0, l = arr.length - o) => ({{ $b: arr.map(s => ({{ s: __rt.bstr_in(s) }})), $o: o, $l: l }});\n\
+             const brs = (arr, o = 0, l = arr.length - o) => ({{ $b: arr.map(s => __rt.bstr_in(s)), $o: o, $l: l }});\n\
+             // Empty, single, multi, non-zero offset, Unicode/surrogate elements & separator (HostUtf16)\n\
              if (join_rstr(rs([]), ' ').s !== '') throw new Error('empty rstr');\n\
              if (join_rstr(rs(['solo']), '—😀—').s !== 'solo') throw new Error('single rstr');\n\
              if (join_rstr(rs(['x', 'héllo', '🚀', '世界', 'y'], 1, 3), '—😀—').s !== 'héllo—😀—🚀—😀—世界') throw new Error('offset unicode rstr');\n\
@@ -6469,6 +6748,14 @@ mod tests {
              if (join_dyn(ss(['a', 'b', 'c']), bs(',')).s !== 'a,b,c') throw new Error('1-byte ascii dyn sep');\n\
              if (join_dyn(ss(['a', '😀', 'z']), bs('—😀—')).s !== 'a—😀—😀—😀—z') throw new Error('utf8 emoji dyn sep');\n\
              if (join_cast(ss(['x', 'y', 'z']), '::').s !== 'x::y::z') throw new Error('cast sep');\n\
+             // Exact UTF-8 Latin-1 byte-string semantics in Bytes mode\n\
+             if (__rt.bstr_out(join_bytes_rstr(brs([]), __rt.bstr_in(' ')).s) !== '') throw new Error('bytes empty rstr');\n\
+             if (__rt.bstr_out(join_bytes_rstr(brs(['x', 'héllo', '🚀', '世界', 'y'], 1, 3), __rt.bstr_in('—😀—')).s) !== 'héllo—😀—🚀—😀—世界') throw new Error('bytes offset unicode rstr');\n\
+             if (__rt.bstr_out(join_bytes_const(bss(['p', 'a', 'b', 'c', 'q'], 1, 3)).s) !== 'a b c') throw new Error('bytes offset const');\n\
+             if (__rt.bstr_out(join_bytes_dyn(bss(['a', 'b', 'c']), bs('')).s) !== 'abc') throw new Error('bytes empty dyn sep');\n\
+             if (__rt.bstr_out(join_bytes_dyn(bss(['a', 'b', 'c']), bs(',')).s) !== 'a,b,c') throw new Error('bytes 1-byte dyn sep');\n\
+             if (__rt.bstr_out(join_bytes_dyn(bss(['a', '😀', 'z']), bs('—😀—')).s) !== 'a—😀—😀—😀—z') throw new Error('bytes utf8 emoji dyn sep');\n\
+             if (__rt.bstr_out(join_bytes_cast(bss(['x', '😀', 'z']), __rt.bstr_in('::')).s) !== 'x::😀::z') throw new Error('bytes cast sep');\n\
              console.log('ok');\n"
         );
         let node = std::process::Command::new("node")
@@ -6969,6 +7256,574 @@ mod tests {
         assert!(
             node.status.success(),
             "node failed:\nstderr: {}\njs_host:\n{js_host}\njs_bytes:\n{js_bytes}",
+            String::from_utf8_lossy(&node.stderr)
+        );
+        assert!(
+            js_host.contains("} else {") && js_bytes.contains("} else {"),
+            "EncodeUtf16Next must emit if/else without pre-allocating dead None:\n{js_host}"
+        );
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "lowers 1-arg Concat::concat and fused/unfused encode_utf16().count() in HostUtf16 and Bytes modes and runs in Node"
+    )]
+    fn str_slice_concat_and_fused_encode_utf16_count_run_in_node_and_fail_closed() {
+        use crate::opts::{OptimizerConfig, Opts, Profile};
+        use mires_jir_ssa::repr::{FuncBuilder, OpKind, RCallee, RTerm};
+        use mires_jsast::jsast;
+        use mires_object::index_vec::IndexVec;
+        use mires_object::jir::interns::Interns;
+        use mires_object::jir::origin::{CallerLocation, OriginId};
+        use mires_object::jir::semantic::{
+            AbiSignature, Body, BodySemantic, CallSemantic, DefinitionId, FnBody, ItemId,
+            Signature, StandardOperation,
+        };
+        use mires_object::jir::types::{
+            AdtKind, FieldDescriptor, FieldKey, IntFacts, IntWidth, JsFacts, JsShape, LayoutFacts,
+            NominalAbi, PinnedBoundary, PointerForm, StructCandidate, StructMeta, TypeDescriptor,
+            TypeId, TypeKind,
+        };
+
+        const RUNTIME: &str = include_str!("../../../../../runtime/shim.js");
+
+        let mut interns = Interns::new();
+        let sym_string = interns.intern_str("String");
+        let sym_vec = interns.intern_str("vec");
+        let sym_chars = interns.intern_str("chars");
+        let sym_extra = interns.intern_str("extra");
+        let sym_enc = interns.intern_str("EncodeUtf16");
+        let sym_s = interns.intern_str("s");
+        let sym_start = interns.intern_str("start");
+        let sym_end = interns.intern_str("end");
+        let sym_concat_rstr = interns.intern_str("alloc$slice$impl_7_concat$h0123456789abcdef");
+        let sym_concat_str = interns.intern_str("alloc$str$impl_2_concat$hfedcba9876543210");
+        let sym_str_enc = interns.intern_str("core$str$encode_utf16");
+        let sym_enc_cnt = interns.intern_str("core$str$EncodeUtf16$count");
+        let sym_enc_hint = interns.intern_str("core$str$EncodeUtf16$size_hint");
+
+        let mk_td = |id: TypeId, kind: TypeKind, indirect: bool| TypeDescriptor {
+            id,
+            name: None,
+            kind,
+            layout: LayoutFacts::sized(8, std::num::NonZeroU64::new(8).unwrap()),
+            js: JsFacts {
+                is_indirect: indirect,
+                ..JsFacts::plain(id)
+            },
+        };
+
+        let t_str = TypeId(1);
+        let t_ref_str = TypeId(2);
+        let t_string = TypeId(3);
+        let t_slice_rstr = TypeId(4);
+        let t_ref_slice_rstr = TypeId(5);
+        let t_slice_string = TypeId(6);
+        let t_ref_slice_string = TypeId(7);
+        let t_usize = TypeId(8);
+        let t_u16 = TypeId(9);
+        let t_chars = TypeId(10);
+        let t_enc = TypeId(11);
+        let t_ref_enc = TypeId(12);
+
+        interns.intern_type(mk_td(t_str, TypeKind::Str, true));
+        let mut d_ref_str = mk_td(
+            t_ref_str,
+            TypeKind::Reference {
+                pointee: t_str,
+                mutable: false,
+            },
+            false,
+        );
+        d_ref_str.js.shape = JsShape::Pointer(PointerForm::Str);
+        interns.intern_type(d_ref_str);
+        interns.intern_type(mk_td(
+            t_string,
+            TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 2,
+                    local_hash: 1,
+                },
+                args: Vec::new(),
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: sym_string,
+                    fields: IndexVec::from(vec![FieldDescriptor {
+                        key: FieldKey::Name(sym_vec),
+                        ty: t_usize,
+                        offset: 0,
+                    }]),
+                    meta: StructMeta {
+                        candidate: StructCandidate::String,
+                        ..StructMeta::default()
+                    },
+                },
+            },
+            true,
+        ));
+        interns.intern_type(mk_td(t_slice_rstr, TypeKind::Slice(t_ref_str), true));
+        let mut d_ref_slice_rstr = mk_td(
+            t_ref_slice_rstr,
+            TypeKind::Reference {
+                pointee: t_slice_rstr,
+                mutable: false,
+            },
+            false,
+        );
+        d_ref_slice_rstr.js.shape = JsShape::Pointer(PointerForm::FatSlice);
+        interns.intern_type(d_ref_slice_rstr);
+        interns.intern_type(mk_td(t_slice_string, TypeKind::Slice(t_string), true));
+        let mut d_ref_slice_string = mk_td(
+            t_ref_slice_string,
+            TypeKind::Reference {
+                pointee: t_slice_string,
+                mutable: false,
+            },
+            false,
+        );
+        d_ref_slice_string.js.shape = JsShape::Pointer(PointerForm::FatSlice);
+        interns.intern_type(d_ref_slice_string);
+
+        let mut d_usize = mk_td(
+            t_usize,
+            TypeKind::Integer {
+                signed: false,
+                width: IntWidth::W32,
+            },
+            false,
+        );
+        d_usize.js.shape = JsShape::Int(IntFacts {
+            signed: false,
+            width: IntWidth::W32,
+        });
+        interns.intern_type(d_usize);
+        let mut d_u16 = mk_td(
+            t_u16,
+            TypeKind::Integer {
+                signed: false,
+                width: IntWidth::W16,
+            },
+            false,
+        );
+        d_u16.js.shape = JsShape::Int(IntFacts {
+            signed: false,
+            width: IntWidth::W16,
+        });
+        interns.intern_type(d_u16);
+        interns.intern_type(mk_td(
+            t_chars,
+            TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 10,
+                },
+                args: Vec::new(),
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: sym_chars,
+                    fields: IndexVec::from(vec![
+                        FieldDescriptor {
+                            key: FieldKey::Name(sym_s),
+                            ty: t_ref_str,
+                            offset: 0,
+                        },
+                        FieldDescriptor {
+                            key: FieldKey::Name(sym_start),
+                            ty: t_usize,
+                            offset: 8,
+                        },
+                        FieldDescriptor {
+                            key: FieldKey::Name(sym_end),
+                            ty: t_usize,
+                            offset: 12,
+                        },
+                    ]),
+                    meta: StructMeta::default(),
+                },
+            },
+            true,
+        ));
+        interns.intern_type(mk_td(
+            t_enc,
+            TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 11,
+                },
+                args: Vec::new(),
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: sym_enc,
+                    fields: IndexVec::from(vec![
+                        FieldDescriptor {
+                            key: FieldKey::Name(sym_chars),
+                            ty: t_chars,
+                            offset: 0,
+                        },
+                        FieldDescriptor {
+                            key: FieldKey::Name(sym_extra),
+                            ty: t_u16,
+                            offset: 16,
+                        },
+                    ]),
+                    meta: StructMeta::default(),
+                },
+            },
+            true,
+        ));
+        let mut d_ref_enc = mk_td(
+            t_ref_enc,
+            TypeKind::Reference {
+                pointee: t_enc,
+                mutable: false,
+            },
+            false,
+        );
+        d_ref_enc.js.shape = JsShape::Pointer(PointerForm::Thin);
+        interns.intern_type(d_ref_enc);
+
+        let mk_item = |h: u64| ItemId {
+            definition: DefinitionId {
+                crate_id: 9,
+                local_hash: h,
+            },
+            instantiation: 0,
+        };
+
+        let mk_concat = |h: u64, arg_ty: TypeId, link_name| {
+            let mut b = FuncBuilder::new(
+                mk_item(h),
+                Signature {
+                    arguments: vec![arg_ty],
+                    result: t_string,
+                    abi: AbiSignature {
+                        parameters: 1,
+                        ..AbiSignature::default()
+                    },
+                },
+            );
+            let sl = b.param(arg_ty, OriginId(0));
+            let res = b.op(
+                FuncBuilder::ENTRY,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: ItemId {
+                            definition: DefinitionId {
+                                crate_id: 2,
+                                local_hash: h + 100,
+                            },
+                            instantiation: 0,
+                        },
+                        link_name,
+                    },
+                    args: vec![sl],
+                    semantic: CallSemantic::Ordinary,
+                    track_caller: CallerLocation::None,
+                },
+                t_string,
+                OriginId(0),
+            );
+            b.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(res)));
+            b.finish()
+        };
+
+        let f_concat_rstr = mk_concat(301, t_ref_slice_rstr, sym_concat_rstr);
+        let f_concat_string = mk_concat(302, t_ref_slice_string, sym_concat_str);
+
+        let mk_count = |h: u64, extra_use: bool| {
+            let mut b = FuncBuilder::new(
+                mk_item(h),
+                Signature {
+                    arguments: vec![t_ref_str],
+                    result: t_usize,
+                    abi: AbiSignature {
+                        parameters: 1,
+                        ..AbiSignature::default()
+                    },
+                },
+            );
+            let s = b.param(t_ref_str, OriginId(0));
+            let iter = b.op(
+                FuncBuilder::ENTRY,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: mk_item(400),
+                        link_name: sym_str_enc,
+                    },
+                    args: vec![s],
+                    semantic: CallSemantic::Standard(StandardOperation::StrEncodeUtf16),
+                    track_caller: CallerLocation::None,
+                },
+                t_enc,
+                OriginId(0),
+            );
+            if extra_use {
+                let _ = b.op(
+                    FuncBuilder::ENTRY,
+                    OpKind::Call {
+                        callee: RCallee::Direct {
+                            item: mk_item(401),
+                            link_name: sym_enc_hint,
+                        },
+                        args: vec![iter],
+                        semantic: CallSemantic::Ordinary,
+                        track_caller: CallerLocation::None,
+                    },
+                    t_usize,
+                    OriginId(0),
+                );
+            }
+            let cnt = b.op(
+                FuncBuilder::ENTRY,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: mk_item(402),
+                        link_name: sym_enc_cnt,
+                    },
+                    args: vec![iter],
+                    semantic: CallSemantic::Standard(StandardOperation::EncodeUtf16Count),
+                    track_caller: CallerLocation::None,
+                },
+                t_usize,
+                OriginId(0),
+            );
+            b.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(cnt)));
+            b.finish()
+        };
+
+        let f_fused_cnt = mk_count(303, false);
+        let f_unfused_cnt = mk_count(304, true);
+
+        let lower_one = |name: &str,
+                         func: &mires_jir_ssa::repr::Func,
+                         str_repr: crate::lower::StrWireRepr,
+                         fat_str: bool| {
+            let body = Body::Function(FnBody {
+                item: func.item,
+                locals: IndexVec::new(),
+                blocks: IndexVec::new(),
+                semantic: BodySemantic::Ordinary,
+                signature: func.sig.clone(),
+            });
+            let js_name = crate::item::JsName::new(name.to_owned());
+            let summary =
+                crate::jir::summary::ItemSummary::synthetic_available(js_name.clone(), None);
+            let opts = Opts::default()
+                .with_optimizer(OptimizerConfig::on())
+                .with_profile(Some(Profile::ReleaseSpeed));
+            let items = crate::lower::js::host::ItemIndex::new();
+            let vtables = crate::lower::js::unsize::VtableIndex::new();
+            let heap = crate::analysis::heap::HeapPlan::default().with_native_string(!fat_str);
+            let plans = crate::lower::WholeProgramPlans {
+                items: &items,
+                drop_glue: crate::lower::js::host::EMPTY_DROP_GLUE,
+                vtables: &vtables,
+                heap: &heap,
+                ..crate::lower::WholeProgramPlans::default()
+            };
+            let input = crate::lower::LowerInput {
+                name: &js_name,
+                summary: &summary,
+                body: crate::item::BodyRef::Decoded(&body),
+                origins: None,
+                interns: &interns,
+                table: &interns.types,
+                opts: &opts,
+                call_retargets: crate::lower::EMPTY_CALL_RETARGETS,
+                str_repr,
+                origin_object: None,
+                plans: &plans,
+                ascii: None,
+            };
+            let verified = func
+                .clone()
+                .into_verified::<crate::jir::repr::AnyStage>(input.table)
+                .expect("valid func");
+            jsast::stmt_to_string(
+                &crate::lower::lower_func_probe(&input, &verified)
+                    .expect("lower")
+                    .decl,
+            )
+        };
+
+        let lower_concat_direct = |name: &str,
+                                   func: &mires_jir_ssa::repr::Func,
+                                   str_repr: crate::lower::StrWireRepr,
+                                   fat_str: bool|
+         -> Option<String> {
+            let opts = Opts::default()
+                .with_optimizer(OptimizerConfig::on())
+                .with_profile(Some(Profile::ReleaseSpeed));
+            let mut plan =
+                crate::lower::fuse::plan_raw(func, None, &interns.types, &interns, &opts);
+            for v in std::mem::take(&mut plan.inline) {
+                plan.names.entry(v).or_insert_with(|| format!("$v{}", v.0));
+            }
+            let summary = ItemSummary::synthetic_available(JsName::from(name), None);
+            let items = host::ItemIndex::new();
+            let vtables = unsize::VtableIndex::new();
+            let mut heap = HeapPlan::default().with_native_string(true);
+            heap.set_fat_str(fat_str);
+            let plans = crate::lower::WholeProgramPlans {
+                items: &items,
+                drop_glue: host::EMPTY_DROP_GLUE,
+                vtables: &vtables,
+                heap: &heap,
+                ..crate::lower::WholeProgramPlans::default()
+            };
+            let mut cx = crate::lower::js::JsCx::for_test(
+                func,
+                &plan,
+                &interns.types,
+                &interns,
+                &opts,
+                &summary,
+                crate::lower::js::TestLowerConfig {
+                    plans: &plans,
+                    str_repr,
+                    ..crate::lower::js::TestLowerConfig::default()
+                },
+            );
+            let params: Vec<String> = func
+                .params()
+                .iter()
+                .map(|&p| match cx.expr_of(p).expect("param expr") {
+                    jsast::Expr::Ident(id) => id,
+                    other => panic!("expected ident param, got {other:?}"),
+                })
+                .collect();
+            let op = func.blocks[mires_jir_ssa::repr::RBlockId(0)]
+                .all_ops()
+                .next()
+                .expect("call op");
+            let OpKind::Call {
+                callee,
+                args,
+                track_caller,
+                semantic,
+            } = &op.kind
+            else {
+                panic!("expected call");
+            };
+            let Some(super::Lowered::Value(mut body_stmts, expr)) = cx
+                .try_lower_str_slice_join_call(op, callee, args, *track_caller, semantic)
+                .expect("try_lower_str_slice_join_call")
+            else {
+                return None;
+            };
+            body_stmts.push(jsast::Stmt::Return(Some(expr)));
+            Some(jsast::stmt_to_string(&jsast::Stmt::FunctionDecl {
+                name: name.to_owned(),
+                params,
+                body: body_stmts,
+            }))
+        };
+
+        let js_cat_rstr_h = lower_one(
+            "cat_rstr_h",
+            &f_concat_rstr,
+            crate::lower::StrWireRepr::HostUtf16,
+            false,
+        );
+        let js_cat_str_b = lower_concat_direct(
+            "cat_str_b",
+            &f_concat_string,
+            crate::lower::StrWireRepr::Bytes,
+            false,
+        )
+        .expect("Concat::concat must intercept in Bytes mode");
+        assert!(
+            lower_concat_direct(
+                "cat_fat_direct",
+                &f_concat_rstr,
+                crate::lower::StrWireRepr::FatSlice,
+                true,
+            )
+            .is_none(),
+            "fat_str mode must fail closed on direct Bytes Concat::concat"
+        );
+        let js_cat_fat = lower_one(
+            "cat_fat",
+            &f_concat_rstr,
+            crate::lower::StrWireRepr::FatSlice,
+            true,
+        );
+        assert!(
+            !js_cat_rstr_h.contains("impl_7_concat") && !js_cat_str_b.contains("impl_2_concat"),
+            "Concat::concat must intercept inline in HostUtf16 and Bytes:\n{js_cat_rstr_h}\n{js_cat_str_b}"
+        );
+        assert!(
+            js_cat_fat.contains("impl_7_concat"),
+            "fat_str mode must fail closed on Concat::concat:\n{js_cat_fat}"
+        );
+
+        let js_cnt_h = lower_one(
+            "cnt_h",
+            &f_fused_cnt,
+            crate::lower::StrWireRepr::HostUtf16,
+            false,
+        );
+        let js_cnt_b = lower_one(
+            "cnt_b",
+            &f_fused_cnt,
+            crate::lower::StrWireRepr::Bytes,
+            false,
+        );
+        let js_cnt_unfused = lower_one(
+            "cnt_unfused",
+            &f_unfused_cnt,
+            crate::lower::StrWireRepr::Bytes,
+            false,
+        );
+        assert!(
+            js_cnt_h.contains(".length")
+                && !js_cnt_h.contains("chars:")
+                && !js_cnt_h.contains("bstr_out"),
+            "HostUtf16 fused encode_utf16().count() must emit direct .length:\n{js_cnt_h}"
+        );
+        assert!(
+            js_cnt_b.contains("_bstr_is_ascii")
+                && js_cnt_b.contains("bstr_out")
+                && !js_cnt_b.contains("chars:"),
+            "Bytes fused encode_utf16().count() must fast-path ASCII without iterator allocation:\n{js_cnt_b}"
+        );
+        assert!(
+            js_cnt_unfused.contains("chars:") || js_cnt_unfused.contains("core$str$encode_utf16"),
+            "multi-use EncodeUtf16 must fail closed and NOT elide iterator:\n{js_cnt_unfused}"
+        );
+
+        let script = format!(
+            "{RUNTIME}\n\
+             {js_cat_rstr_h}\n\
+             {js_cat_str_b}\n\
+             {js_cnt_h}\n\
+             {js_cnt_b}\n\
+             const rs = (arr, o = 0, l = arr.length - o) => ({{ $b: arr, $o: o, $l: l }});\n\
+             const bss = (arr, o = 0, l = arr.length - o) => ({{ $b: arr.map(s => ({{ s: __rt.bstr_in(s) }})), $o: o, $l: l }});\n\
+             if (cat_rstr_h(rs([])).s !== '') throw new Error('empty cat');\n\
+             if (cat_rstr_h(rs(['x', 'héllo', '🚀', '世界', 'y'], 1, 3)).s !== 'héllo🚀世界') throw new Error('host cat');\n\
+             const oneArr = [{{ s: __rt.bstr_in('solo') }}];\n\
+             const oneOut = cat_str_b({{ $b: oneArr, $o: 0, $l: 1 }});\n\
+             if (__rt.bstr_out(oneOut.s) !== 'solo' || oneOut === oneArr[0]) throw new Error('bytes single fresh');\n\
+             if (__rt.bstr_out(cat_str_b(bss(['p', 'héllo', '🚀', '世界', 'q'], 1, 3)).s) !== 'héllo🚀世界') throw new Error('bytes cat');\n\
+             for (const [s, expected] of [['', 0], ['hello', 5], ['café', 4], ['世界', 2], ['🚀', 2], ['a😀b世界', 6]]) {{\n\
+               if (cnt_h(s) !== expected) throw new Error('cnt_h ' + s);\n\
+               if (cnt_b(__rt.bstr_in(s)) !== expected) throw new Error('cnt_b ' + s);\n\
+             }}\n\
+             console.log('ok');\n"
+        );
+        let node = std::process::Command::new("node")
+            .arg("-e")
+            .arg(&script)
+            .output()
+            .expect("node execution");
+        assert!(
+            node.status.success(),
+            "node failed:\nstderr: {}\njs_cnt_b:\n{js_cnt_b}",
             String::from_utf8_lossy(&node.stderr)
         );
     }

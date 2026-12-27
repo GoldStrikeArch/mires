@@ -89,6 +89,73 @@ impl PartitionPhaseOState {
         })
     }
 
+    fn part_scope_uses_type_id(&self, table: &BTreeMap<JsName, LinkItem>) -> bool {
+        self.part_scope.iter().any(|name| {
+            let thin_has_tid = table
+                .get(name)
+                .and_then(|it| it.jir.summary())
+                .and_then(|s| s.thin())
+                .is_some_and(|t| {
+                    t.flags
+                        .contains(crate::jir::summary::ThinFlags::HAS_TYPE_ID)
+                });
+            thin_has_tid
+                || self
+                    .funcs
+                    .get(name)
+                    .and_then(|r| r.as_ref().ok())
+                    .zip(
+                        self.interns
+                            .get(name)
+                            .map(Arc::as_ref)
+                            .or_else(|| table.get(name).and_then(|it| it.jir.interns())),
+                    )
+                    .is_some_and(|(func, interns)| partition::func_uses_type_id(func, interns))
+        })
+    }
+
+    /// Runs `type_id_fold` with whole-program live vtable metadata and copy-on-write `self.interns`
+    /// so cross-CGU `dyn core::any::Any::type_id == TypeId::of::<T>()` comparisons fold to
+    /// `OpKind::VtableEq` even when `vt_T` is an undecoded `ThinSummaryKind::Vtable` or not yet
+    /// interned in the caller's string table.
+    ///
+    /// Runs strictly AFTER `prune_drops` (which verifies against immutable `table` interns).
+    fn run_partition_type_id_vtable_fold(&mut self, cfg: &PhaseOConfig<'_>) -> bool {
+        if !self.part_scope_uses_type_id(cfg.table) {
+            return false;
+        }
+        let live_vtables: BTreeSet<JsName> = cfg
+            .env
+            .vtables
+            .values()
+            .map(|name| JsName::new(name.clone()))
+            .collect();
+        let may_split_fstr_vtables = cfg.plan.fat_str()
+            || cfg.plan.b1_plan.passes().is_some_and(
+                crate::link::thin_lto::stage1::WholeProgramB1Passes::may_run_fat_region,
+            )
+            || cfg.plan.str_prov.is_fat_decoupled();
+        let touched = crate::opt::type_id_fold::fold_const_type_id_branches_with_interns(
+            cfg.table,
+            &self.part_scope,
+            &mut self.interns,
+            &mut self.funcs,
+            crate::opt::type_id_fold::AnyVtableFoldConfig {
+                may_split_fstr_vtables,
+                live_vtables: Some(&live_vtables),
+                items: Some(cfg.env.items),
+            },
+        );
+        let mut own_changed = false;
+        for name in touched {
+            if self.own_fn_set.contains(&name) {
+                self.dce_items.insert(name);
+                own_changed = true;
+            }
+        }
+        own_changed
+    }
+
     fn run_pre_inline_passes(
         &mut self,
         slice: &ThinLtoPartitionSlice,
@@ -105,24 +172,8 @@ impl PartitionPhaseOState {
         let run_dce = passes.ssa_dce();
 
         // 1. Partition-local `type_id_fold` (always-on soundness floor, scoped strictly to `part_scope`).
-        let any_type_id = self.part_scope.iter().any(|name| {
-            let thin_has_tid = table
-                .get(name)
-                .and_then(|it| it.jir.summary())
-                .and_then(|s| s.thin())
-                .is_some_and(|t| {
-                    t.flags
-                        .contains(crate::jir::summary::ThinFlags::HAS_TYPE_ID)
-                });
-            thin_has_tid
-                || self
-                    .funcs
-                    .get(name)
-                    .and_then(|r| r.as_ref().ok())
-                    .zip(table.get(name).and_then(|it| it.jir.interns()))
-                    .is_some_and(|(func, interns)| partition::func_uses_type_id(func, interns))
-        });
-        if any_type_id {
+        //    Runs without mutating `self.interns` before `prune_drops` (which verifies against `table` interns).
+        if self.part_scope_uses_type_id(table) {
             crate::opt::type_id_fold::fold_const_type_id_branches(
                 table,
                 &self.part_scope,
@@ -160,6 +211,13 @@ impl PartitionPhaseOState {
                     self.dce_items.insert(name);
                 }
             }
+        }
+
+        // 2b. Cross-CGU `Any::type_id` -> `OpKind::VtableEq` folding with whole-program live
+        //     vtable summaries and copy-on-write `self.interns` (every subsequent pass reads
+        //     `self.interns`).
+        if env.opts.is_optimized() {
+            let _ = self.run_partition_type_id_vtable_fold(cfg);
         }
 
         // 3. Pre-inline `prune_invoke` and single-threaded atomic `Ordering` switch collapse on
@@ -270,7 +328,15 @@ impl PartitionPhaseOState {
                 0
             };
 
-            let mut pruned_post_inline = false;
+            // Fold any `Any::type_id == TypeId::of::<T>()` pairs exposed by inlining
+            // `Any::is` / `Any::downcast_ref` / `TypeId::of`.
+            let post_inline_tid_folded = if env.opts.is_optimized() && round_inline_applied > 0 {
+                self.run_partition_type_id_vtable_fold(cfg)
+            } else {
+                false
+            };
+
+            let mut pruned_post_inline = post_inline_tid_folded;
             if run_dce
                 && (round_inline_applied > 0 || (round == 0 && self.devirt_stats.applied > 0))
                 && self.any_own_invoke()
@@ -286,7 +352,7 @@ impl PartitionPhaseOState {
                 );
                 self.witnesses_recorded += pruned.witnesses_recorded;
                 self.witnesses_failed += pruned.witnesses_failed;
-                pruned_post_inline = pruned.modified > 0;
+                pruned_post_inline |= pruned.modified > 0;
             }
 
             let mut round_devirt_applied = 0u32;

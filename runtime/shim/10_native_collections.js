@@ -1483,19 +1483,33 @@ globalThis.__rt.bt_next = (it) => {
   const fi = it.fi, n = fn[top], i = fi[top], out = globalThis.__rt._bt_r;
   out[0] = n; out[1] = i;
   const bn = it.bn, btop = bn.length - 1;
+  if (n.c === null) {
+    const nxt = i + 1;
+    if (bn[btop] !== n) {
+      if (it.rem > 0) it.rem--;
+      if (nxt < n.k.length) fi[top] = nxt;
+      else { fn.pop(); fi.pop(); }
+      return true;
+    }
+    if (i < it.bi[btop]) {
+      if (it.rem > 0) it.rem--;
+      fi[top] = nxt;
+      return true;
+    }
+    fn.length = fi.length = bn.length = it.bi.length = 0;
+    if (it.rem > 0) it.rem = 0;
+    return true;
+  }
   if (bn[btop] === n && it.bi[btop] === i) {
     fn.length = fi.length = bn.length = it.bi.length = 0;
     if (it.rem > 0) it.rem = 0;
     return true;
   }
   if (it.rem > 0) it.rem--;
-  if (n.c !== null) {
-    const ch = n.c[i + 1];
-    if (i + 1 < n.k.length) fi[top] = i + 1;
-    else { fn.pop(); fi.pop(); }
-    globalThis.__rt._bt_left(ch, fn, fi);
-  } else if (i + 1 < n.k.length) fi[top] = i + 1;
+  const ch = n.c[i + 1];
+  if (i + 1 < n.k.length) fi[top] = i + 1;
   else { fn.pop(); fi.pop(); }
+  globalThis.__rt._bt_left(ch, fn, fi);
   return true;
 };
 
@@ -1505,19 +1519,32 @@ globalThis.__rt.bt_next_back = (it) => {
   const bi = it.bi, n = bn[top], i = bi[top], out = globalThis.__rt._bt_r;
   out[0] = n; out[1] = i;
   const fn = it.fn, ftop = fn.length - 1;
+  if (n.c === null) {
+    if (fn[ftop] !== n) {
+      if (it.rem > 0) it.rem--;
+      if (i > 0) bi[top] = i - 1;
+      else { bn.pop(); bi.pop(); }
+      return true;
+    }
+    if (i > it.fi[ftop]) {
+      if (it.rem > 0) it.rem--;
+      bi[top] = i - 1;
+      return true;
+    }
+    fn.length = it.fi.length = bn.length = bi.length = 0;
+    if (it.rem > 0) it.rem = 0;
+    return true;
+  }
   if (fn[ftop] === n && it.fi[ftop] === i) {
     fn.length = it.fi.length = bn.length = bi.length = 0;
     if (it.rem > 0) it.rem = 0;
     return true;
   }
   if (it.rem > 0) it.rem--;
-  if (n.c !== null) {
-    const ch = n.c[i];
-    if (i > 0) bi[top] = i - 1;
-    else { bn.pop(); bi.pop(); }
-    globalThis.__rt._bt_right(ch, bn, bi);
-  } else if (i > 0) bi[top] = i - 1;
+  const ch = n.c[i];
+  if (i > 0) bi[top] = i - 1;
   else { bn.pop(); bi.pop(); }
+  globalThis.__rt._bt_right(ch, bn, bi);
   return true;
 };
 

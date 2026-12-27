@@ -6575,13 +6575,17 @@ fn collect_const_smi_vecs<'a>(
     }
 }
 
-/// Identifies `Vec<i32, Global>` / `Vec<u32, Global>` types stored by value inside either:
+/// Identifies `Vec<i32, Global>` / `Vec<u32, Global>` (and transparent 32-bit integer newtype)
+/// types stored by value as dynamic sub-collections inside:
 /// 1. An `Rc<T>` / `Arc<T>` shared-ownership wrapper (directly or transitively by value), OR
 /// 2. A recursive user ADT (`struct`/`enum` whose field graph reaches its own `DefinitionId`
-///    through pointers/containers, e.g., persistent trees/lists/chunks).
+///    through pointers/containers, e.g., persistent trees/lists/chunks), OR
+/// 3. A map container value (`HashMap<K, V>` / `BTreeMap<K, V>` value type `args[1]`, e.g.,
+///    `HashMap<usize, Vec<usize>>` per-bucket index lists), OR
+/// 4. An outer `Vec<E>` element (`args[0]`, e.g., `Vec<Vec<usize>>` or `Vec<(Term, Vec<FieldId>)>`).
 ///
-/// Bulk top-level or flat non-recursive numeric `Vec<i32>` / `Vec<u32>` containers are excluded
-/// and stay on `Int32Array` / `Uint32Array`.
+/// Bulk top-level or bulk-filled (`vec![x; n]` / `resize`) numeric `Vec<i32>` / `Vec<u32>`
+/// containers are excluded or disqualified during scanning and stay on `Int32Array` / `Uint32Array`.
 pub(super) fn collect_adt_contained_smi_vecs(
     table: &TypeTable,
     interns: &Interns,
@@ -6610,6 +6614,42 @@ pub(super) fn collect_adt_contained_smi_vecs(
                 if let Some(&inner) = args.first() {
                     table.visit_types(
                         inner,
+                        mires_object::jir::types::TypeWalk::ByValue,
+                        &mut |cur| {
+                            if let Some(vec_ty) = smi_i32_u32_vec_ty(table, interns, cur) {
+                                out.insert(vec_ty);
+                            }
+                        },
+                    );
+                }
+            }
+            continue;
+        }
+        if matches!(
+            desc.boundary_kind(),
+            BoundaryKind::StdHashMap | BoundaryKind::HostHashMap | BoundaryKind::BTreeMap
+        ) || desc.candidate() == RepresentationCandidate::BTreeMap
+        {
+            if let TypeKind::Adt { args, .. } = &desc.kind {
+                if let Some(&val_ty) = args.get(1) {
+                    table.visit_types(
+                        val_ty,
+                        mires_object::jir::types::TypeWalk::ByValue,
+                        &mut |cur| {
+                            if let Some(vec_ty) = smi_i32_u32_vec_ty(table, interns, cur) {
+                                out.insert(vec_ty);
+                            }
+                        },
+                    );
+                }
+            }
+            continue;
+        }
+        if desc.candidate() == RepresentationCandidate::Vec {
+            if let TypeKind::Adt { args, .. } = &desc.kind {
+                if let Some(&elem_ty) = args.first() {
+                    table.visit_types(
+                        elem_ty,
                         mires_object::jir::types::TypeWalk::ByValue,
                         &mut |cur| {
                             if let Some(vec_ty) = smi_i32_u32_vec_ty(table, interns, cur) {
@@ -6844,8 +6884,14 @@ pub(super) fn scan_func_for_smi_arr_vecs_cached<'a>(
                                 {
                                     if native_vec_op_disqualifies_packed_or_smi(
                                         func, table, interns, op.result, *std_op, args, peeled_vec,
-                                    ) {
+                                    ) || *std_op == SO::NativeVecFromElemZeroed
+                                    {
                                         disqualified.insert(peeled_vec);
+                                    } else if matches!(
+                                        std_op,
+                                        SO::NativeVecPush | SO::NativeVecPushMut
+                                    ) {
+                                        cloned.insert(peeled_vec);
                                     }
                                 }
                             }
@@ -6856,6 +6902,36 @@ pub(super) fn scan_func_for_smi_arr_vecs_cached<'a>(
                                 if let Some(peeled_vec) = smi_i32_u32_vec_ty(table, interns, vec_ty)
                                 {
                                     cloned.insert(peeled_vec);
+                                }
+                            }
+                        } else if matches!(
+                            std_op,
+                            SO::VecInsert | SO::VecRemove | SO::VecSwapRemove
+                        ) {
+                            if let Some(arg_ty) = args.first().and_then(|&a| func.ty(a)) {
+                                if let Some(vec_ty) = value::pointee_of(table, arg_ty) {
+                                    if let Some(peeled_vec) =
+                                        smi_i32_u32_vec_ty(table, interns, vec_ty)
+                                    {
+                                        cloned.insert(peeled_vec);
+                                    }
+                                }
+                            }
+                        } else if *std_op == SO::VecFromElem {
+                            if let Some(res_ty) = op.result.and_then(|r| func.ty(r)) {
+                                if let Some(peeled_vec) = smi_i32_u32_vec_ty(table, interns, res_ty)
+                                {
+                                    disqualified.insert(peeled_vec);
+                                }
+                            }
+                        } else if *std_op == SO::VecResize {
+                            if let Some(arg_ty) = args.first().and_then(|&a| func.ty(a)) {
+                                if let Some(vec_ty) = value::pointee_of(table, arg_ty) {
+                                    if let Some(peeled_vec) =
+                                        smi_i32_u32_vec_ty(table, interns, vec_ty)
+                                    {
+                                        disqualified.insert(peeled_vec);
+                                    }
                                 }
                             }
                         } else if *std_op == SO::VecCapacity {
@@ -9713,6 +9789,341 @@ mod packed_drop_loop_tests {
         assert!(
             !host_payload_cannot_forge_dyn(&interns, &block_payload),
             "SOUNDNESS: HostPayload::Block MUST fail closed"
+        );
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "constructs synthetic map-value, nested-Vec, bulk-zeroed, and u8 Vec descriptors to test 32-bit SMI Array promotion and fail-closed TypedArray guards"
+    )]
+    fn map_value_and_nested_vec_32bit_ints_promote_while_bulk_and_u8_stay_typed_array() {
+        use crate::item::{ItemKind, Linkage};
+        use mires_jir_ssa::repr::FuncBuilder;
+        use mires_object::index_vec::IndexVec;
+        use mires_object::jir::origin::{CallerLocation, OriginId};
+        use mires_object::jir::semantic::{
+            AbiSignature, Body, BodySemantic, CallSemantic, FnBody, ItemId, Signature,
+            StandardOperation as SO,
+        };
+        use mires_object::jir::types::{
+            FieldDescriptor, FieldKey, HeapAllocator, IntWidth, JsFacts, LayoutFacts, NominalAbi,
+            PinnedBoundary, StructBoundaryKind, StructCandidate, StructMeta, TypeDescriptor,
+        };
+        use std::sync::Arc;
+
+        let mut interns = Interns::new();
+        let nz4 = std::num::NonZeroU64::new(4).unwrap();
+        let nz1 = std::num::NonZeroU64::new(1).unwrap();
+        let s_vec = interns.intern_str("Vec");
+        let s_map = interns.intern_str("HashMap");
+        let s_line = interns.intern_str("BufferLine");
+        let s_data = interns.intern_str("data");
+        let s_op = interns.intern_str("vec_op");
+
+        let t_unit = TypeId(1);
+        let t_usize = TypeId(2);
+        let t_u32 = TypeId(3);
+        let t_u8 = TypeId(4);
+        let t_vec_usize = TypeId(5);
+        let t_mut_vec_usize = TypeId(6);
+        let t_vec_u32 = TypeId(7);
+        let t_mut_vec_u32 = TypeId(8);
+        let t_vec_u8 = TypeId(9);
+        let t_mut_vec_u8 = TypeId(10);
+        let t_map_lanes = TypeId(11);
+        let t_line = TypeId(12);
+        let t_vec_lines = TypeId(13);
+        let t_map_bytes = TypeId(14);
+
+        let vec_def = DefinitionId {
+            crate_id: 2,
+            local_hash: 1,
+        };
+        let map_def = DefinitionId {
+            crate_id: 3,
+            local_hash: 2,
+        };
+        let line_def = DefinitionId {
+            crate_id: 1,
+            local_hash: 3,
+        };
+
+        interns.types.insert(TypeDescriptor {
+            id: t_unit,
+            name: None,
+            kind: TypeKind::Tuple(Vec::new()),
+            layout: LayoutFacts::sized(0, nz1),
+            js: JsFacts::plain(t_unit),
+        });
+        for (id, width, size, align) in [
+            (t_usize, IntWidth::W32, 4, nz4),
+            (t_u32, IntWidth::W32, 4, nz4),
+            (t_u8, IntWidth::W8, 1, nz1),
+        ] {
+            interns.types.insert(TypeDescriptor {
+                id,
+                name: None,
+                kind: TypeKind::Integer {
+                    signed: false,
+                    width,
+                },
+                layout: LayoutFacts::sized(size, align),
+                js: JsFacts::plain(id),
+            });
+        }
+        for (vid, mid, elem) in [
+            (t_vec_usize, t_mut_vec_usize, t_usize),
+            (t_vec_u32, t_mut_vec_u32, t_u32),
+            (t_vec_u8, t_mut_vec_u8, t_u8),
+        ] {
+            interns.types.insert(TypeDescriptor {
+                id: vid,
+                name: None,
+                kind: TypeKind::Adt {
+                    def: vec_def,
+                    args: vec![elem],
+                    abi: NominalAbi::Rust,
+                    boundary: PinnedBoundary::None,
+                    kind: AdtKind::Struct {
+                        name: s_vec,
+                        fields: IndexVec::new(),
+                        meta: StructMeta {
+                            candidate: StructCandidate::Vec(HeapAllocator::Global),
+                            boundary_kind: StructBoundaryKind::Vec(HeapAllocator::Global),
+                            ..StructMeta::default()
+                        },
+                    },
+                },
+                layout: LayoutFacts::sized(12, nz4),
+                js: JsFacts {
+                    is_indirect: true,
+                    ..JsFacts::plain(vid)
+                },
+            });
+            interns.types.insert(TypeDescriptor {
+                id: mid,
+                name: None,
+                kind: TypeKind::Reference {
+                    pointee: vid,
+                    mutable: true,
+                },
+                layout: LayoutFacts::sized(4, nz4),
+                js: JsFacts::plain(mid),
+            });
+        }
+        // `HashMap<usize, Vec<usize>>` and `HashMap<usize, Vec<u8>>`.
+        for (mid, val_ty) in [(t_map_lanes, t_vec_usize), (t_map_bytes, t_vec_u8)] {
+            interns.types.insert(TypeDescriptor {
+                id: mid,
+                name: None,
+                kind: TypeKind::Adt {
+                    def: map_def,
+                    args: vec![t_usize, val_ty],
+                    abi: NominalAbi::Rust,
+                    boundary: PinnedBoundary::None,
+                    kind: AdtKind::Struct {
+                        name: s_map,
+                        fields: IndexVec::new(),
+                        meta: StructMeta {
+                            boundary_kind: StructBoundaryKind::StdHashMap,
+                            ..StructMeta::default()
+                        },
+                    },
+                },
+                layout: LayoutFacts::sized(24, nz4),
+                js: JsFacts {
+                    is_indirect: true,
+                    ..JsFacts::plain(mid)
+                },
+            });
+        }
+        // `Vec<BufferLine { data: Vec<u32> }>`.
+        let mut line_fields = IndexVec::new();
+        line_fields.push(FieldDescriptor {
+            key: FieldKey::Name(s_data),
+            ty: t_vec_u32,
+            offset: 0,
+        });
+        interns.types.insert(TypeDescriptor {
+            id: t_line,
+            name: None,
+            kind: TypeKind::Adt {
+                def: line_def,
+                args: vec![],
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: s_line,
+                    fields: line_fields,
+                    meta: StructMeta::default(),
+                },
+            },
+            layout: LayoutFacts::sized(12, nz4),
+            js: JsFacts {
+                is_indirect: true,
+                ..JsFacts::plain(t_line)
+            },
+        });
+        interns.types.insert(TypeDescriptor {
+            id: t_vec_lines,
+            name: None,
+            kind: TypeKind::Adt {
+                def: vec_def,
+                args: vec![t_line],
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: s_vec,
+                    fields: IndexVec::new(),
+                    meta: StructMeta {
+                        candidate: StructCandidate::Vec(HeapAllocator::Global),
+                        boundary_kind: StructBoundaryKind::Vec(HeapAllocator::Global),
+                        ..StructMeta::default()
+                    },
+                },
+            },
+            layout: LayoutFacts::sized(12, nz4),
+            js: JsFacts {
+                is_indirect: true,
+                ..JsFacts::plain(t_vec_lines)
+            },
+        });
+
+        let mut adt_contained = BTreeSet::new();
+        collect_adt_contained_smi_vecs(&interns.types, &interns, &mut adt_contained);
+        assert!(
+            adt_contained.contains(&t_vec_usize),
+            "HashMap<usize, Vec<usize>> value Vec must be collected for SMI evaluation"
+        );
+        assert!(
+            adt_contained.contains(&t_vec_u32),
+            "Vec<BufferLine {{ data: Vec<u32> }}> nested Vec must be collected for SMI evaluation"
+        );
+        assert!(
+            !adt_contained.contains(&t_vec_u8),
+            "Vec<u8> must NEVER enter smi_arr_adt_contained (stays Uint8Array)"
+        );
+
+        let fn_item = ItemId {
+            definition: DefinitionId {
+                crate_id: 1,
+                local_hash: 99,
+            },
+            instantiation: 0,
+        };
+        let mut b = FuncBuilder::new(
+            fn_item,
+            Signature {
+                arguments: vec![t_mut_vec_usize, t_usize, t_mut_vec_u32, t_u32],
+                result: t_unit,
+                abi: AbiSignature {
+                    parameters: 4,
+                    ..AbiSignature::default()
+                },
+            },
+        );
+        let r_lanes = b.param(t_mut_vec_usize, OriginId(0));
+        let p_idx = b.param(t_usize, OriginId(0));
+        let r_line = b.param(t_mut_vec_u32, OriginId(0));
+        let p_u32 = b.param(t_u32, OriginId(0));
+        let e = FuncBuilder::ENTRY;
+        let mk_callee = |h: u64| RCallee::Direct {
+            item: ItemId {
+                definition: DefinitionId {
+                    crate_id: 2,
+                    local_hash: h,
+                },
+                instantiation: 0,
+            },
+            link_name: s_op,
+        };
+        // Dynamic lane bucket: insert + push (NO bulk resize/from_elem).
+        b.effect(
+            e,
+            OpKind::Call {
+                callee: mk_callee(10),
+                args: vec![r_lanes, p_idx, p_idx],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Standard(SO::VecInsert),
+            },
+            OriginId(0),
+        );
+        // Bulk buffer line: vec![0; n] (`NativeVecFromElemZeroed`) + resize + push -> MUST stay Uint32Array!
+        let _bulk = b.op(
+            e,
+            OpKind::Call {
+                callee: mk_callee(11),
+                args: vec![p_idx],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Standard(SO::NativeVecFromElemZeroed),
+            },
+            t_vec_u32,
+            OriginId(0),
+        );
+        b.effect(
+            e,
+            OpKind::Call {
+                callee: mk_callee(12),
+                args: vec![r_line, p_u32],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Standard(SO::NativeVecPush),
+            },
+            OriginId(0),
+        );
+        b.terminate(e, RTerm::Return(None));
+        let func = b.finish();
+        let link_item = LinkItem {
+            name: JsName::new("test_fn".to_owned()),
+            kind: ItemKind::Fn,
+            js: String::new(),
+            refs: BTreeSet::new(),
+            zombies: Vec::new(),
+            linkage: Linkage::internal(),
+            debug_path: String::new(),
+            crate_name: "test".to_owned(),
+            synthesized: None,
+            map: crate::item::ItemMap::default(),
+            dts: None,
+            optimization: Default::default(),
+            allocator_provider: Default::default(),
+            jir: crate::item::LinkJir::from_decoded(
+                crate::jir::summary::ItemSummary::synthetic_available(
+                    JsName::from("test_fn"),
+                    Some(fn_item),
+                ),
+                Body::Function(FnBody {
+                    item: fn_item,
+                    locals: IndexVec::new(),
+                    blocks: IndexVec::new(),
+                    semantic: BodySemantic::Ordinary,
+                    signature: func.sig.clone(),
+                }),
+                crate::jir::origin::OriginTable::empty(mires_object::jir::interns::StrId(0)),
+                Arc::new(interns.clone()),
+            ),
+        };
+        let mut promoted = BTreeSet::new();
+        let mut disq = BTreeSet::new();
+        let mut cache = EmbeddedSmiVecCache::default();
+        scan_func_for_smi_arr_vecs_cached(
+            &link_item,
+            &func,
+            &interns.types,
+            &interns,
+            &mut promoted,
+            &mut disq,
+            &mut cache,
+        );
+        assert!(
+            adt_contained.contains(&t_vec_usize)
+                && promoted.contains(&t_vec_usize)
+                && !disq.contains(&t_vec_usize),
+            "HashMap<usize, Vec<usize>> with VecInsert must promote to SMI array"
+        );
+        assert!(
+            disq.contains(&t_vec_u32),
+            "FAIL-CLOSED: bulk-initialized Vec<u32> (NativeVecFromElemZeroed) must stay Uint32Array"
         );
     }
 }

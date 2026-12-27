@@ -19,6 +19,7 @@
 //!    unreachable transmutes/callees while keeping every reachable invalid cast fail-closed.
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::sync::Arc;
 
 use mires_jir_ssa::repr::{
     Carrier, CellId, Dominators, Func, FuncStage, Op, OpKind, RBlockId, RCallee, RTerm, Root,
@@ -158,12 +159,86 @@ fn func_mentions_type_id(
     false
 }
 
+/// Configuration governing `dyn core::any::Any::type_id` -> `OpKind::VtableEq` folding.
+#[derive(Clone, Copy)]
+pub(crate) struct AnyVtableFoldConfig<'a> {
+    /// Whether `fat_region` (`$fstr` vtable cloning) may still run (or global `fat_str` is
+    /// active). When `false`, no `$fstr` vtable split can occur, so `&str`-carrying concrete
+    /// types and undecoded `ThinSummaryKind::Vtable` items retain a single unique `dyn Any`
+    /// vtable.
+    pub(crate) may_split_fstr_vtables: bool,
+    /// Whole-program live vtable set when `live` is scoped to a partition's function set
+    /// (`ThinLTO` Phase O). When `None`, falls back to checking `live.contains(name)`.
+    pub(crate) live_vtables: Option<&'a BTreeSet<JsName>>,
+    /// Whole-program `ItemIndex` for authenticating `core` crate IDs when `core` items in
+    /// `table` are `SummaryOnly`/`Encoded` under ThinLTO.
+    pub(crate) items: Option<&'a crate::lower::js::host::ItemIndex>,
+}
+
+impl Default for AnyVtableFoldConfig<'_> {
+    fn default() -> Self {
+        Self {
+            may_split_fstr_vtables: true,
+            live_vtables: None,
+            items: None,
+        }
+    }
+}
+
+/// Lazily clones a function's [`Interns`] only when a cross-CGU `VtableEq` rewrite needs to
+/// intern a vtable symbol absent from the caller's original string table.
+struct CowInterns<'a> {
+    base: &'a Interns,
+    owned: Option<Interns>,
+    allow_mutate: bool,
+}
+
+impl<'a> CowInterns<'a> {
+    const fn new(base: &'a Interns, allow_mutate: bool) -> Self {
+        Self {
+            base,
+            owned: None,
+            allow_mutate,
+        }
+    }
+
+    fn as_ref(&self) -> &Interns {
+        self.owned.as_ref().unwrap_or(self.base)
+    }
+
+    fn resolve_or_intern_str(&mut self, s: &str) -> Option<mires_object::jir::interns::StrId> {
+        if let Some(id) = self.as_ref().str_id(s) {
+            return Some(id);
+        }
+        if !self.allow_mutate {
+            return None;
+        }
+        let ins = self.owned.get_or_insert_with(|| self.base.clone());
+        Some(ins.intern_str(s))
+    }
+
+    fn into_owned(self) -> Option<Interns> {
+        self.owned
+    }
+}
+
+fn resolve_func_interns<'a>(
+    name: &JsName,
+    table: &'a BTreeMap<JsName, LinkItem>,
+    part_interns: Option<&'a BTreeMap<JsName, Arc<Interns>>>,
+) -> Option<&'a Interns> {
+    part_interns
+        .and_then(|map| map.get(name).map(Arc::as_ref))
+        .or_else(|| table.get(name).and_then(|it| it.jir.interns()))
+}
+
 /// Fast-path scan: returns `true` only if at least one live function mentions a `TypeId` constant,
 /// intrinsic, or `core` `TypeId` comparison helper.
 fn program_uses_type_id<S>(
     table: &BTreeMap<JsName, LinkItem>,
     live: &BTreeSet<JsName>,
     funcs: &BTreeMap<JsName, Result<VerifiedFunc<S>, crate::jir::decline::Decline>>,
+    part_interns: Option<&BTreeMap<JsName, Arc<Interns>>>,
 ) -> bool {
     let empty_tid = BTreeMap::new();
     let empty_bool = BTreeMap::new();
@@ -171,7 +246,7 @@ fn program_uses_type_id<S>(
         let Some(Ok(func)) = funcs.get(name) else {
             continue;
         };
-        let Some(interns) = table.get(name).and_then(|it| it.jir.interns()) else {
+        let Some(interns) = resolve_func_interns(name, table, part_interns) else {
             continue;
         };
         if func_mentions_type_id(func, table, interns, &empty_tid, &empty_bool) {
@@ -255,42 +330,65 @@ const ANY_TYPE_ID_VTABLE_SLOT: u32 = 3;
 /// `auth_core` + `RefCell*` lang/diagnostic items) and verifying either a vtable whose sole method
 /// is `core::any::Any::type_id` in an authenticated `core` crate or a `TypeDescriptor` in an
 /// authenticated `core` crate named `"dyn core::any::Any"` (or `"dyn core::any::Any + ..."`).
-fn authenticate_core_any_principals(table: &BTreeMap<JsName, LinkItem>) -> BTreeSet<DefinitionId> {
+fn is_auth_core_refcell_op(op: StandardOperation) -> bool {
+    matches!(
+        op,
+        StandardOperation::RefCellNew
+            | StandardOperation::RefCellBorrow
+            | StandardOperation::RefCellBorrowMut
+            | StandardOperation::RefCellIntoInner
+            | StandardOperation::RefCellGetMut
+            | StandardOperation::RefCellReplace
+            | StandardOperation::RefCellRefDeref
+            | StandardOperation::RefCellRefMutDeref
+            | StandardOperation::RefCellRefMutDerefMut
+    )
+}
+
+fn authenticate_core_any_principals(
+    table: &BTreeMap<JsName, LinkItem>,
+    extra_items: Option<&crate::lower::js::host::ItemIndex>,
+    part_interns: Option<&BTreeMap<JsName, Arc<Interns>>>,
+) -> BTreeSet<DefinitionId> {
     let std_idx = crate::analysis::std_index::StdCrateIndex::discover(table);
     let mut auth_core = std_idx.auth_core;
     let mut seen_tables: HashSet<TypeTableKey<'_>> = HashSet::new();
 
+    if let Some(items) = extra_items {
+        for (item_id, entry) in items {
+            if entry.standard.is_some_and(|op| {
+                crate::analysis::std_index::is_core_std_op(op) || is_auth_core_refcell_op(op)
+            }) {
+                auth_core.insert(item_id.definition.crate_id);
+            }
+        }
+    }
+
     for item in table.values() {
         if let Some(body_ref) = item.jir.body_ref() {
             if let Some(BodySemantic::Standard(op)) = body_ref.semantic() {
-                if matches!(
-                    op,
-                    StandardOperation::RefCellNew
-                        | StandardOperation::RefCellBorrow
-                        | StandardOperation::RefCellBorrowMut
-                        | StandardOperation::RefCellIntoInner
-                        | StandardOperation::RefCellGetMut
-                        | StandardOperation::RefCellReplace
-                        | StandardOperation::RefCellRefDeref
-                        | StandardOperation::RefCellRefMutDeref
-                        | StandardOperation::RefCellRefMutDerefMut
-                ) {
+                if is_auth_core_refcell_op(op) {
                     auth_core.insert(body_ref.item().definition.crate_id);
                 }
             }
         }
-        if let Some(interns) = item.jir.interns() {
-            if seen_tables.insert(TypeTableKey::new(&interns.types)) {
-                for desc in interns.types.iter() {
-                    if matches!(
-                        desc.candidate(),
-                        RepresentationCandidate::RefCell
-                            | RepresentationCandidate::RefCellRef
-                            | RepresentationCandidate::RefCellRefMut
-                    ) {
-                        if let TypeKind::Adt { def, .. } = desc.kind {
-                            auth_core.insert(def.crate_id);
-                        }
+    }
+    let all_interns = table.values().filter_map(|item| item.jir.interns()).chain(
+        part_interns
+            .into_iter()
+            .flat_map(|map| map.values().map(Arc::as_ref)),
+    );
+    for interns in all_interns {
+        if seen_tables.insert(TypeTableKey::new(&interns.types)) {
+            for desc in interns.types.iter() {
+                if matches!(
+                    desc.candidate(),
+                    RepresentationCandidate::RefCell
+                        | RepresentationCandidate::RefCellRef
+                        | RepresentationCandidate::RefCellRefMut
+                ) {
+                    if let TypeKind::Adt { def, .. } = desc.kind {
+                        auth_core.insert(def.crate_id);
                     }
                 }
             }
@@ -336,6 +434,13 @@ fn authenticate_core_any_principals(table: &BTreeMap<JsName, LinkItem>) -> BTree
                 }
             }
         }
+    }
+    let all_interns = table.values().filter_map(|item| item.jir.interns()).chain(
+        part_interns
+            .into_iter()
+            .flat_map(|map| map.values().map(Arc::as_ref)),
+    );
+    for interns in all_interns {
         if seen_name_tables.insert(TypeTableKey::new(&interns.types)) {
             for desc in interns.types.iter() {
                 if let TypeKind::Dynamic {
@@ -430,12 +535,16 @@ fn ty_may_carry_str(table: &TypeTable, ty: TypeId) -> bool {
 /// name whenever it is provably unsplit by `fat_region` and uniquely inhabits `(concrete_ty, Any)`.
 ///
 /// Fails closed (omits the entry or returns empty) on any opaque vtable, duplicate vtable for the
-/// same `(concrete_ty, principal)`, `$fstr` clone, or `&str`-carrying concrete type. Never folds
-/// missing vtables to `false` so ThinLTO partition-local `live` subsets stay sound.
+/// same `(concrete_ty, principal)`, `$fstr` clone, or (when `cfg.may_split_fstr_vtables` is true)
+/// `&str`-carrying concrete type or undecoded thin vtable. When `!cfg.may_split_fstr_vtables`,
+/// neither `fat_region` nor `host_str_region` can clone `dyn Any` vtables, so `&str`-carrying
+/// concrete types and single-method `ThinSummaryKind::Vtable` summaries stay eligible. Never folds
+/// missing vtables to `false` so ThinLTO partition-local subsets stay sound.
 fn collect_unique_any_vtables(
     table: &BTreeMap<JsName, LinkItem>,
     live: &BTreeSet<JsName>,
     any_principals: &BTreeSet<DefinitionId>,
+    cfg: AnyVtableFoldConfig<'_>,
 ) -> BTreeMap<(TypeId, DefinitionId), JsName> {
     if any_principals.is_empty() {
         return BTreeMap::new();
@@ -444,7 +553,23 @@ fn collect_unique_any_vtables(
         Unique(JsName),
         Ambiguous,
     }
+    let live_vts = cfg.live_vtables.unwrap_or(live);
     let mut entries: BTreeMap<(TypeId, DefinitionId), Slot> = BTreeMap::new();
+    let mut record = |key: (TypeId, DefinitionId), name: &JsName, eligible: bool| {
+        if !eligible {
+            entries.insert(key, Slot::Ambiguous);
+            return;
+        }
+        match entries.get(&key) {
+            None => {
+                entries.insert(key, Slot::Unique(name.clone()));
+            }
+            Some(Slot::Unique(prev)) if prev == name => {}
+            Some(_) => {
+                entries.insert(key, Slot::Ambiguous);
+            }
+        }
+    };
     for (name, item) in table {
         if item.kind != ItemKind::Vtable {
             continue;
@@ -453,35 +578,32 @@ fn collect_unique_any_vtables(
             let Some(def) = vt.trait_ref.filter(|d| any_principals.contains(d)) else {
                 continue;
             };
-            let key = (vt.concrete, def);
-            let eligible = !name.as_str().ends_with("$fstr")
-                && live.contains(name)
-                && vt.methods.len() == 1
-                && matches!(vt.methods[0], VtableMethod::Method(_))
-                && item
+            let str_ok = !cfg.may_split_fstr_vtables
+                || item
                     .jir
                     .interns()
                     .is_some_and(|ins| !ty_may_carry_str(&ins.types, vt.concrete));
-            if !eligible {
-                entries.insert(key, Slot::Ambiguous);
-                continue;
-            }
-            match entries.get(&key) {
-                None => {
-                    entries.insert(key, Slot::Unique(name.clone()));
-                }
-                Some(Slot::Unique(prev)) if prev == name => {}
-                Some(_) => {
-                    entries.insert(key, Slot::Ambiguous);
-                }
-            }
+            let eligible = !name.as_str().ends_with("$fstr")
+                && live_vts.contains(name)
+                && vt.methods.len() == 1
+                && matches!(vt.methods[0], VtableMethod::Method(_))
+                && str_ok;
+            record((vt.concrete, def), name, eligible);
         } else if let Some(ThinSummaryKind::Vtable(fact)) =
             item.jir.summary().and_then(|s| s.thin()).map(|t| &t.kind)
         {
             if let Some(def) = fact.trait_ref.filter(|d| any_principals.contains(d)) {
-                // Undecoded thin vtable: cannot prove `!ty_may_carry_str` or single-method layout;
-                // mark ambiguous so we fail closed for this `(concrete, principal)`.
-                entries.insert((fact.concrete, def), Slot::Ambiguous);
+                // When `fat_region` cannot run (`!may_split_fstr_vtables`), `ThinVtableFact`
+                // already carries exact `(concrete, trait_ref, methods)` so a single-method live
+                // `Any` vtable stays `Unique(name)` across ThinLTO partitions. When `fat_region`
+                // may run, fail closed to `Ambiguous` because `!ty_may_carry_str` cannot be proven
+                // without decoded types.
+                let eligible = !cfg.may_split_fstr_vtables
+                    && !name.as_str().ends_with("$fstr")
+                    && live_vts.contains(name)
+                    && fact.methods.len() == 1
+                    && fact.methods[0].is_some();
+                record((fact.concrete, def), name, eligible);
             }
         } else {
             // Opaque vtable without decoded body or thin summary: fail closed globally.
@@ -628,7 +750,7 @@ fn match_dyn_any_type_id_call(
     }
     let fat_ok = func.values.get(fat).is_some_and(|def| {
         def.carrier == Carrier::Baseline
-            && table.pointee(def.ty).is_some_and(|pt| {
+            && table.pointee(table.peeled(def.ty)).is_some_and(|pt| {
                 matches!(
                     table.get(table.peeled(pt)).map(|d| &d.kind),
                     Some(TypeKind::Dynamic {
@@ -1207,12 +1329,12 @@ fn value_dominates_op(
 }
 
 /// Checks whether a `TypeId` comparison op compares `<dyn core::any::Any>::type_id(fat)` against a
-/// compile-time constant `TypeId::of::<T>()` whose unique `dyn core::any::Any` vtable is already
-/// interned in `interns`, allowing an exact rewrite to `OpKind::VtableEq { fat, vtable }` (or its
-/// boolean negation for `PartialEq::ne`).
+/// compile-time constant `TypeId::of::<T>()` whose unique `dyn core::any::Any` vtable is resolved
+/// (or lazily interned when `interns` allows copy-on-write mutation), allowing an exact rewrite to
+/// `OpKind::VtableEq { fat, vtable }` (or its boolean negation for `PartialEq::ne`).
 #[expect(
     clippy::too_many_arguments,
-    reason = "reads immutable pass maps, dominance tables, and op location to validate VtableEq rewrite"
+    reason = "reads pass maps, dominance tables, and op location to validate VtableEq rewrite"
 )]
 fn try_fold_op_to_vtable_eq(
     func: &Func,
@@ -1220,7 +1342,7 @@ fn try_fold_op_to_vtable_eq(
     blk_id: RBlockId,
     op_idx: usize,
     table: &BTreeMap<JsName, LinkItem>,
-    interns: &Interns,
+    interns: &mut CowInterns<'_>,
     facts: &LocalFacts,
     any_vtables: &BTreeMap<(TypeId, DefinitionId), JsName>,
     doms: &Dominators,
@@ -1234,7 +1356,8 @@ fn try_fold_op_to_vtable_eq(
     if res_def.carrier != Carrier::Baseline {
         return None;
     }
-    let ty_table = &interns.types;
+    let ins_ref = interns.as_ref();
+    let ty_table = &ins_ref.types;
     if !matches!(
         ty_table.get(ty_table.peeled(res_def.ty)).map(|d| &d.kind),
         Some(TypeKind::Bool)
@@ -1245,7 +1368,7 @@ fn try_fold_op_to_vtable_eq(
     let (origin, const_ty, negated) =
         match &op.kind {
             OpKind::Intrinsic { name, args, .. }
-                if interns.str(*name) == Some("type_id_eq") && args.len() == 2 =>
+                if ins_ref.str(*name) == Some("type_id_eq") && args.len() == 2 =>
             {
                 match (
                     facts.val_any_tid.get(&args[0]),
@@ -1265,7 +1388,7 @@ fn try_fold_op_to_vtable_eq(
                 args,
                 ..
             } if args.len() == 2 => {
-                let callee_name = interns.str(*link_name)?;
+                let callee_name = ins_ref.str(*link_name)?;
                 match classify_core_type_id_cmp(semantic, table, callee_name)? {
                     CoreTypeIdCmp::ValEq => match (
                         facts.val_any_tid.get(&args[0]),
@@ -1303,10 +1426,10 @@ fn try_fold_op_to_vtable_eq(
         };
 
     let vt_name = any_vtables.get(&(const_ty, origin.principal))?;
-    let vt_sym = interns.str_id(vt_name.as_str())?;
     if !value_dominates_op(doms, def_locs, origin.fat, blk_id, op_idx) {
         return None;
     }
+    let vt_sym = interns.resolve_or_intern_str(vt_name.as_str())?;
     Some(VtableEqFold {
         fat: origin.fat,
         vtable: vt_sym,
@@ -1507,25 +1630,26 @@ fn cleanup_dead_any_type_id_calls(func: &mut Func, replaced_calls: &BTreeSet<Val
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "per-function TypeId folding worker receiving immutable whole-program summary tables"
+    reason = "per-function TypeId folding worker receiving whole-program summary tables and CoW interns"
 )]
 fn fold_function(
     func: &mut Func,
     table: &BTreeMap<JsName, LinkItem>,
-    interns: &Interns,
+    interns: &mut CowInterns<'_>,
     const_type_id_fns: &BTreeMap<JsName, (TypeId, u128)>,
     const_bool_fns: &BTreeMap<JsName, bool>,
     const_int_fns: &BTreeMap<JsName, (u128, IntWidth)>,
     any_principals: &BTreeSet<DefinitionId>,
     any_vtables: &BTreeMap<(TypeId, DefinitionId), JsName>,
     mentions_tid: bool,
-) -> bool {
+) -> (bool, usize) {
     let mut any_changed = false;
     let mut pruned_cfg = false;
+    let mut vtable_eq_folds = 0usize;
     for _ in 0..4 {
         let facts = collect_local_facts(
             func,
-            interns,
+            interns.as_ref(),
             const_type_id_fns,
             const_bool_fns,
             const_int_fns,
@@ -1546,7 +1670,7 @@ fn fold_function(
                 if let Some(const_tree) = try_fold_op(
                     &func.blocks[blk_id].plain_ops[op_idx],
                     table,
-                    interns,
+                    interns.as_ref(),
                     &facts,
                     const_bool_fns,
                 ) {
@@ -1600,6 +1724,7 @@ fn fold_function(
                     };
                 }
                 replaced_any_calls.insert(fold.call_result);
+                vtable_eq_folds += 1;
                 round_changed = true;
             }
 
@@ -1610,7 +1735,9 @@ fn fold_function(
             }
             let invoke_idx = func.blocks[blk_id].plain_ops.len();
             let invoke_action = if let RTerm::Invoke { op, .. } = &func.blocks[blk_id].term {
-                if let Some(const_tree) = try_fold_op(op, table, interns, &facts, const_bool_fns) {
+                if let Some(const_tree) =
+                    try_fold_op(op, table, interns.as_ref(), &facts, const_bool_fns)
+                {
                     Some(InvokeAction::FoldConst(const_tree))
                 } else if let (Some(doms), Some(def_locs)) = (&doms, &def_locs) {
                     if let Some(fold) = try_fold_op_to_vtable_eq(
@@ -1628,7 +1755,7 @@ fn fold_function(
                         Some(InvokeAction::FoldVtableEq(fold))
                     } else if is_pure_summary_op(
                         op,
-                        interns,
+                        interns.as_ref(),
                         const_type_id_fns,
                         const_bool_fns,
                         const_int_fns,
@@ -1639,7 +1766,7 @@ fn fold_function(
                     }
                 } else if is_pure_summary_op(
                     op,
-                    interns,
+                    interns.as_ref(),
                     const_type_id_fns,
                     const_bool_fns,
                     const_int_fns,
@@ -1686,6 +1813,7 @@ fn fold_function(
                             }
                             func.blocks[blk_id].plain_ops.push(op);
                             replaced_any_calls.insert(fold.call_result);
+                            vtable_eq_folds += 1;
                         }
                         InvokeAction::PromotePure => {
                             func.blocks[blk_id].plain_ops.push(op);
@@ -1700,17 +1828,18 @@ fn fold_function(
             round_changed |= cleanup_dead_any_type_id_calls(func, &replaced_any_calls);
         }
         if round_changed {
-            pruned_cfg |= dce::prune_constant_cfg(func, &interns.types);
+            pruned_cfg |= dce::prune_constant_cfg(func, &interns.as_ref().types);
             any_changed = true;
         } else {
             break;
         }
     }
-    if mentions_tid {
+    let changed = if mentions_tid {
         any_changed
     } else {
         pruned_cfg
-    }
+    };
+    (changed, vtable_eq_folds)
 }
 
 /// Always-on Stage A pass folding compile-time `TypeId::of` and pure 0-arg scalar metadata
@@ -1720,12 +1849,48 @@ pub(crate) fn fold_const_type_id_branches<S: FuncStage>(
     live: &BTreeSet<JsName>,
     funcs: &mut BTreeMap<JsName, Result<VerifiedFunc<S>, crate::jir::decline::Decline>>,
 ) {
-    if !program_uses_type_id(table, live, funcs) {
-        return;
+    let _ =
+        fold_const_type_id_branches_impl(table, live, None, funcs, AnyVtableFoldConfig::default());
+}
+
+/// ThinLTO / mutable-interns entry point for [`fold_const_type_id_branches`], supporting
+/// cross-partition `ThinSummaryKind::Vtable` resolution, `!may_split_fstr_vtables` string-carrying
+/// `dyn Any` vtables, and transactional copy-on-write interning of cross-CGU vtable symbols.
+///
+/// Returns the set of functions modified in `funcs`.
+pub(crate) fn fold_const_type_id_branches_with_interns<S: FuncStage>(
+    table: &BTreeMap<JsName, LinkItem>,
+    live: &BTreeSet<JsName>,
+    part_interns: &mut BTreeMap<JsName, Arc<Interns>>,
+    funcs: &mut BTreeMap<JsName, Result<VerifiedFunc<S>, crate::jir::decline::Decline>>,
+    cfg: AnyVtableFoldConfig<'_>,
+) -> BTreeSet<JsName> {
+    fold_const_type_id_branches_impl(table, live, Some(part_interns), funcs, cfg)
+}
+
+fn fold_const_type_id_branches_impl<S: FuncStage>(
+    table: &BTreeMap<JsName, LinkItem>,
+    live: &BTreeSet<JsName>,
+    mut part_interns: Option<&mut BTreeMap<JsName, Arc<Interns>>>,
+    funcs: &mut BTreeMap<JsName, Result<VerifiedFunc<S>, crate::jir::decline::Decline>>,
+    cfg: AnyVtableFoldConfig<'_>,
+) -> BTreeSet<JsName> {
+    if !program_uses_type_id(table, live, funcs, part_interns.as_deref()) {
+        return BTreeSet::new();
     }
     let debug = crate::env::knob_enabled(crate::env::EnvKnob::TypeIdDebug);
-    let any_principals = authenticate_core_any_principals(table);
-    let any_vtables = collect_unique_any_vtables(table, live, &any_principals);
+    let any_principals =
+        authenticate_core_any_principals(table, cfg.items, part_interns.as_deref());
+    let any_vtables = collect_unique_any_vtables(table, live, &any_principals, cfg);
+    if debug {
+        eprintln!(
+            "[type_id_fold] any_principals={} any_vtables={} may_split_fstr={} mut_interns={}",
+            any_principals.len(),
+            any_vtables.len(),
+            cfg.may_split_fstr_vtables,
+            part_interns.is_some(),
+        );
+    }
     let mut const_type_id_fns: BTreeMap<JsName, (TypeId, u128)> = BTreeMap::new();
     let mut const_bool_fns: BTreeMap<JsName, bool> = BTreeMap::new();
     let mut const_int_fns: BTreeMap<JsName, (u128, IntWidth)> = BTreeMap::new();
@@ -1746,7 +1911,7 @@ pub(crate) fn fold_const_type_id_branches<S: FuncStage>(
             if !func.params().is_empty() {
                 continue;
             }
-            let Some(interns) = table.get(name).and_then(|it| it.jir.interns()) else {
+            let Some(interns) = resolve_func_interns(name, table, part_interns.as_deref()) else {
                 continue;
             };
             let allow_bool = touched_fns.contains(name)
@@ -1789,11 +1954,12 @@ pub(crate) fn fold_const_type_id_branches<S: FuncStage>(
         }
 
         let mut any_fn_changed = false;
+        let allow_intern_mutation = part_interns.is_some();
         for name in live {
-            let Some(interns) = table.get(name).and_then(|it| it.jir.interns()) else {
+            let Some(cur) = funcs.get(name).and_then(|r| r.as_ref().ok()) else {
                 continue;
             };
-            let Some(Ok(cur)) = funcs.get(name) else {
+            let Some(interns) = resolve_func_interns(name, table, part_interns.as_deref()) else {
                 continue;
             };
             let (mentions_tid, foldable) = func_mentions_foldable(
@@ -1808,31 +1974,46 @@ pub(crate) fn fold_const_type_id_branches<S: FuncStage>(
             if !foldable {
                 continue;
             }
-            if let Ok((verified, ())) = cur.clone().try_apply_checked_with_interns(
-                interns,
-                (),
-                |candidate, ()| {
-                    if fold_function(
-                        candidate,
-                        table,
-                        interns,
-                        &const_type_id_fns,
-                        &const_bool_fns,
-                        &const_int_fns,
-                        &any_principals,
-                        &any_vtables,
-                        mentions_tid,
-                    ) {
-                        Ok(())
-                    } else {
-                        Err(())
-                    }
+            let mut candidate = cur.as_func().clone();
+            let mut cow_interns = CowInterns::new(interns, allow_intern_mutation);
+            let (changed, vtable_eq_folds) = fold_function(
+                &mut candidate,
+                table,
+                &mut cow_interns,
+                &const_type_id_fns,
+                &const_bool_fns,
+                &const_int_fns,
+                &any_principals,
+                &any_vtables,
+                mentions_tid,
+            );
+            if !changed {
+                continue;
+            }
+            let verified_res = cur.clone().try_apply_checked_with_interns(
+                cow_interns.as_ref(),
+                candidate,
+                |dst, src| {
+                    *dst = src;
+                    Ok(())
                 },
                 |_| (),
-            ) {
+            );
+            if let Ok((verified, ())) = verified_res {
+                if let (Some(updated_ins), Some(out_interns)) =
+                    (cow_interns.into_owned(), part_interns.as_deref_mut())
+                {
+                    out_interns.insert(name.clone(), Arc::new(updated_ins));
+                }
                 if debug {
                     let path = table.get(name).map_or("", |it| it.debug_path.as_str());
-                    eprintln!("[type_id_fold] r{round} folded {path}");
+                    if vtable_eq_folds > 0 {
+                        eprintln!(
+                            "[type_id_fold] r{round} folded {path} (vtable_eq={vtable_eq_folds})"
+                        );
+                    } else {
+                        eprintln!("[type_id_fold] r{round} folded {path}");
+                    }
                 }
                 funcs.insert(name.clone(), Ok(verified));
                 touched_fns.insert(name.clone());
@@ -1845,6 +2026,7 @@ pub(crate) fn fold_const_type_id_branches<S: FuncStage>(
             break;
         }
     }
+    touched_fns
 }
 
 #[cfg(test)]
@@ -3173,5 +3355,420 @@ mod tests {
                 "{name} MUST keep the virtual Any::type_id call"
             );
         }
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "covers !fat_str string-carrying Any vtables, ThinSummaryKind::Vtable cross-partition folding, transactional CoW interns, and fail-closed negatives"
+    )]
+    fn thin_lto_cross_cgu_and_non_fat_str_any_vtables_fold_and_fail_closed() {
+        use mires_object::jir::semantic::{Body, DirectItemRef, VtableBody, VtableMethod};
+        use mires_object::jir::summary::{ThinFlags, ThinSummary, ThinSummaryKind, ThinVtableFact};
+        use mires_object::jir::types::{AdtKind, FieldDescriptor, FieldKey, StructMeta};
+
+        const CORE_CRATE: u64 = 7;
+        const USER_CRATE: u64 = 99;
+        const ANY_DEF: DefinitionId = DefinitionId {
+            crate_id: CORE_CRATE,
+            local_hash: 1,
+        };
+        const STR_TY: TypeId = TypeId(2);
+        const REF_STR_TY: TypeId = TypeId(3);
+        const BOOL_TY: TypeId = TypeId(4);
+        const TID_TY: TypeId = TypeId(5);
+        const DYN_ANY_TY: TypeId = TypeId(6);
+        const REF_DYN_ANY_TY: TypeId = TypeId(7);
+        const HAS_STR_TY: TypeId = TypeId(10);
+        const THIN_OK_TY: TypeId = TypeId(11);
+        const THIN_DUP_TY: TypeId = TypeId(12);
+        const THIN_DEAD_TY: TypeId = TypeId(13);
+        const THIN_FSTR_TY: TypeId = TypeId(14);
+        const THIN_MULTI_TY: TypeId = TypeId(15);
+
+        let item_id = |crate_id, h| ItemId {
+            definition: DefinitionId {
+                crate_id,
+                local_hash: h,
+            },
+            instantiation: u128::from(h),
+        };
+        let sig = |arguments: Vec<TypeId>, result| {
+            let parameters = u16::try_from(arguments.len()).unwrap();
+            Signature {
+                arguments,
+                result,
+                abi: AbiSignature {
+                    parameters,
+                    ..AbiSignature::default()
+                },
+            }
+        };
+
+        let make_interns = || {
+            let mut interns = Interns::default();
+            let s_dyn_any = interns.intern_str("dyn core::any::Any");
+            let s_has_str = interns.intern_str("HasStr");
+            let s_f0 = interns.intern_str("s");
+            interns.intern_type(base_desc(STR_TY, TypeKind::Str, 0));
+            interns.intern_type(ref_desc(REF_STR_TY, STR_TY));
+            interns.intern_type(base_desc(BOOL_TY, TypeKind::Bool, 1));
+            let mut tid_desc = base_desc(TID_TY, TypeKind::Tuple(vec![]), 16);
+            tid_desc.js.is_indirect = true;
+            interns.intern_type(tid_desc);
+            let mut dyn_any = TypeDescriptor {
+                id: DYN_ANY_TY,
+                name: Some(s_dyn_any),
+                kind: TypeKind::Dynamic {
+                    principal: Some(ANY_DEF),
+                    auto: Vec::new(),
+                },
+                layout: LayoutFacts::unsized_layout(0, std::num::NonZeroU64::MIN),
+                js: JsFacts::plain(DYN_ANY_TY),
+            };
+            dyn_any.js.is_indirect = true;
+            interns.intern_type(dyn_any);
+            let mut ref_dyn = base_desc(
+                REF_DYN_ANY_TY,
+                TypeKind::Reference {
+                    pointee: DYN_ANY_TY,
+                    mutable: false,
+                },
+                8,
+            );
+            ref_dyn.js.shape = JsShape::Pointer(PointerForm::FatDyn);
+            interns.intern_type(ref_dyn);
+            interns.intern_type(base_desc(
+                HAS_STR_TY,
+                TypeKind::Adt {
+                    def: DefinitionId {
+                        crate_id: USER_CRATE,
+                        local_hash: 10,
+                    },
+                    args: Vec::new(),
+                    abi: mires_object::jir::types::NominalAbi::Rust,
+                    boundary: mires_object::jir::types::PinnedBoundary::None,
+                    kind: AdtKind::Struct {
+                        name: s_has_str,
+                        fields: mires_object::index_vec::IndexVec::from(vec![FieldDescriptor {
+                            key: FieldKey::Name(s_f0),
+                            ty: REF_STR_TY,
+                            offset: 0,
+                        }]),
+                        meta: StructMeta::default(),
+                    },
+                },
+                8,
+            ));
+            for ty in [
+                THIN_OK_TY,
+                THIN_DUP_TY,
+                THIN_DEAD_TY,
+                THIN_FSTR_TY,
+                THIN_MULTI_TY,
+            ] {
+                interns.intern_type(int_desc(ty, false, 32));
+            }
+            interns
+        };
+
+        let mk_decoded_vt = |name: &str, concrete: TypeId, h: u64| {
+            let mut ins = make_interns();
+            let m_sym = ins.intern_str("core_any_type_id");
+            let ins_arc = Arc::new(ins);
+            let body = Body::Vtable(VtableBody {
+                item: item_id(CORE_CRATE, h),
+                concrete,
+                trait_ref: Some(ANY_DEF),
+                drop_in_place: None,
+                size: 8,
+                align: std::num::NonZeroU64::new(4).unwrap(),
+                methods: vec![VtableMethod::Method(DirectItemRef {
+                    item: item_id(CORE_CRATE, h + 100),
+                    link_name: m_sym,
+                })],
+            });
+            let mut it = mk_item(name, "core", "vtable::Any", (*ins_arc).clone());
+            it.kind = ItemKind::Vtable;
+            it.jir = LinkJir::from_decoded(
+                crate::jir::summary::ItemSummary::synthetic_available(
+                    JsName::from(name),
+                    Some(body.item()),
+                )
+                .with_kind(ItemKind::Vtable),
+                body,
+                crate::jir::origin::OriginTable::empty(mires_object::jir::interns::StrId(0)),
+                ins_arc,
+            );
+            it
+        };
+
+        let mk_thin_vt = |name: &str, concrete: TypeId, methods: Vec<Option<JsName>>, h: u64| {
+            let summary = crate::jir::summary::ItemSummary::synthetic_available(
+                JsName::from(name),
+                Some(item_id(CORE_CRATE, h)),
+            )
+            .with_kind(ItemKind::Vtable)
+            .with_thin(Some(ThinSummary::new(
+                ThinFlags::EMPTY,
+                0,
+                ThinSummaryKind::Vtable(ThinVtableFact {
+                    concrete,
+                    trait_ref: Some(ANY_DEF),
+                    methods,
+                }),
+            )));
+            let mut it = mk_item(name, "user", &format!("vtable::{name}"), Interns::default());
+            it.kind = ItemKind::Vtable;
+            it.jir = LinkJir::SummaryOnly {
+                summary: Box::new(summary),
+                linked_interns: None,
+            };
+            it
+        };
+
+        let mk_check_fn = |h: u64, const_ty: TypeId| {
+            let mut ins = make_interns();
+            let s_eq = ins.intern_str("type_id_eq");
+            let mut b =
+                FuncBuilder::new(item_id(USER_CRATE, h), sig(vec![REF_DYN_ANY_TY], BOOL_TY));
+            let p_fat = b.param(REF_DYN_ANY_TY, NO_ORIGIN);
+            let v_tid = b.op(
+                FuncBuilder::ENTRY,
+                OpKind::Call {
+                    callee: RCallee::Virtual {
+                        slot: 3,
+                        receiver: DYN_ANY_TY,
+                    },
+                    args: vec![p_fat],
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Ordinary,
+                },
+                TID_TY,
+                NO_ORIGIN,
+            );
+            let v_c = b.op(
+                FuncBuilder::ENTRY,
+                OpKind::Const(type_id_const(const_ty)),
+                TID_TY,
+                NO_ORIGIN,
+            );
+            let v_eq = b.op(
+                FuncBuilder::ENTRY,
+                OpKind::Intrinsic {
+                    name: s_eq,
+                    types: vec![],
+                    fallback: None,
+                    args: vec![v_tid, v_c],
+                    track_caller: CallerLocation::None,
+                },
+                BOOL_TY,
+                NO_ORIGIN,
+            );
+            b.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(v_eq)));
+            (ins, b.finish())
+        };
+
+        let mut table = BTreeMap::new();
+        table.insert(
+            JsName::from("vt_has_str"),
+            mk_decoded_vt("vt_has_str", HAS_STR_TY, 1),
+        );
+        table.insert(
+            JsName::from("vt_thin_ok"),
+            mk_thin_vt(
+                "vt_thin_ok",
+                THIN_OK_TY,
+                vec![Some(JsName::from("tid_m"))],
+                2,
+            ),
+        );
+        table.insert(
+            JsName::from("vt_thin_dup_1"),
+            mk_thin_vt(
+                "vt_thin_dup_1",
+                THIN_DUP_TY,
+                vec![Some(JsName::from("tid_m"))],
+                3,
+            ),
+        );
+        table.insert(
+            JsName::from("vt_thin_dup_2"),
+            mk_thin_vt(
+                "vt_thin_dup_2",
+                THIN_DUP_TY,
+                vec![Some(JsName::from("tid_m"))],
+                4,
+            ),
+        );
+        table.insert(
+            JsName::from("vt_thin_dead"),
+            mk_thin_vt(
+                "vt_thin_dead",
+                THIN_DEAD_TY,
+                vec![Some(JsName::from("tid_m"))],
+                5,
+            ),
+        );
+        table.insert(
+            JsName::from("vt_thin_fstr$fstr"),
+            mk_thin_vt(
+                "vt_thin_fstr$fstr",
+                THIN_FSTR_TY,
+                vec![Some(JsName::from("tid_m"))],
+                6,
+            ),
+        );
+        table.insert(
+            JsName::from("vt_thin_multi"),
+            mk_thin_vt(
+                "vt_thin_multi",
+                THIN_MULTI_TY,
+                vec![Some(JsName::from("m0")), Some(JsName::from("m1"))],
+                7,
+            ),
+        );
+
+        // Authenticate `CORE_CRATE` exclusively via `ItemIndex` (simulating ThinLTO where core
+        // std-op functions are `SummaryOnly` in another partition).
+        let mut item_index = crate::lower::js::host::ItemIndex::new();
+        item_index.insert(
+            item_id(CORE_CRATE, 500),
+            crate::lower::js::host::ItemEntry {
+                name: "core_tid_eq".to_owned(),
+                params: Some(2),
+                result: Some(BOOL_TY),
+                arguments: vec![TID_TY, TID_TY],
+                caller_location: false,
+                caller_location_def: None,
+                is_core: true,
+                is_zst_closure_receiver: false,
+                standard: Some(StandardOperation::TypeIdEq),
+            },
+        );
+
+        let fn_cases = [
+            ("check_has_str", HAS_STR_TY, 20),
+            ("check_thin_ok", THIN_OK_TY, 21),
+            ("check_thin_dup", THIN_DUP_TY, 22),
+            ("check_thin_dead", THIN_DEAD_TY, 23),
+            ("check_thin_fstr", THIN_FSTR_TY, 24),
+            ("check_thin_multi", THIN_MULTI_TY, 25),
+        ];
+        let mut part_scope = BTreeSet::new();
+        let mut base_funcs = BTreeMap::new();
+        for (name, const_ty, h) in fn_cases {
+            let (ins, func) = mk_check_fn(h, const_ty);
+            assert!(
+                ins.str_id("vt_has_str").is_none() && ins.str_id("vt_thin_ok").is_none(),
+                "caller interns must initially lack cross-CGU vtable symbols"
+            );
+            table.insert(JsName::from(name), mk_item(name, "user", name, ins));
+            let verified = func
+                .into_verified_with_interns::<mires_jir_ssa::repr::PreAbi>(
+                    table[name].jir.interns().unwrap(),
+                )
+                .expect("verifies");
+            part_scope.insert(JsName::from(name));
+            base_funcs.insert(JsName::from(name), Ok(verified));
+        }
+        // `live_vtables` contains all live vtables EXCEPT `vt_thin_dead`. Notice `part_scope`
+        // contains ONLY functions (matching ThinLTO `phase_o.rs`).
+        let live_vtables: BTreeSet<JsName> = [
+            "vt_has_str",
+            "vt_thin_ok",
+            "vt_thin_dup_1",
+            "vt_thin_dup_2",
+            "vt_thin_fstr$fstr",
+            "vt_thin_multi",
+        ]
+        .into_iter()
+        .map(JsName::from)
+        .collect();
+
+        // 1. `!may_split_fstr_vtables` with CoW `part_interns`:
+        //    BOTH `check_has_str` (string-carrying concrete type) AND `check_thin_ok` (undecoded
+        //    cross-partition `ThinSummaryKind::Vtable`, uninterned in caller) fold to `VtableEq`!
+        let mut funcs_non_fat = base_funcs.clone();
+        let mut part_interns = BTreeMap::new();
+        let touched = fold_const_type_id_branches_with_interns(
+            &table,
+            &part_scope,
+            &mut part_interns,
+            &mut funcs_non_fat,
+            AnyVtableFoldConfig {
+                may_split_fstr_vtables: false,
+                live_vtables: Some(&live_vtables),
+                items: Some(&item_index),
+            },
+        );
+        for (name, expected_vt) in [
+            ("check_has_str", "vt_has_str"),
+            ("check_thin_ok", "vt_thin_ok"),
+        ] {
+            assert!(touched.contains(name), "{name} must be reported touched");
+            let updated_ins = part_interns
+                .get(name)
+                .expect("cross-CGU vtable symbol must be lazily interned into part_interns");
+            let f = funcs_non_fat.get(name).unwrap().as_ref().unwrap();
+            let has_expected = f.blocks.iter().flat_map(|b| b.all_ops()).any(|op| {
+                matches!(
+                    op.kind,
+                    OpKind::VtableEq { vtable, .. } if updated_ins.str(vtable) == Some(expected_vt)
+                )
+            });
+            let has_virtual = f.blocks.iter().flat_map(|b| b.all_ops()).any(|op| {
+                matches!(
+                    op.kind,
+                    OpKind::Call {
+                        callee: RCallee::Virtual { .. },
+                        ..
+                    }
+                )
+            });
+            assert!(
+                has_expected && !has_virtual,
+                "{name} must fold to VtableEq({expected_vt}) with dead virtual call removed"
+            );
+        }
+        // Fail-closed negatives under `!may_split_fstr_vtables`:
+        for neg in [
+            "check_thin_dup",
+            "check_thin_dead",
+            "check_thin_fstr",
+            "check_thin_multi",
+        ] {
+            let f = funcs_non_fat.get(neg).unwrap().as_ref().unwrap();
+            let has_vt_eq = f
+                .blocks
+                .iter()
+                .flat_map(|b| b.all_ops())
+                .any(|op| matches!(op.kind, OpKind::VtableEq { .. }));
+            assert!(!has_vt_eq, "{neg} MUST fail closed and NOT emit VtableEq");
+            assert!(
+                !part_interns.contains_key(neg),
+                "unchanged {neg} must not allocate cloned interns"
+            );
+        }
+
+        // 2. `may_split_fstr_vtables = true`: BOTH `check_has_str` and `check_thin_ok` MUST fail
+        //    closed because `fat_region` may split `$fstr` vtables!
+        let mut funcs_fat = base_funcs;
+        let mut fat_interns = BTreeMap::new();
+        let touched_fat = fold_const_type_id_branches_with_interns(
+            &table,
+            &part_scope,
+            &mut fat_interns,
+            &mut funcs_fat,
+            AnyVtableFoldConfig {
+                may_split_fstr_vtables: true,
+                live_vtables: Some(&live_vtables),
+                items: Some(&item_index),
+            },
+        );
+        assert!(
+            touched_fat.is_empty() && fat_interns.is_empty(),
+            "may_split_fstr_vtables=true MUST fail closed on &str-carrying and thin vtables"
+        );
     }
 }

@@ -673,6 +673,378 @@ fn is_tiny_index_arm(stmts: &[Stmt]) -> bool {
         })
 }
 
+#[derive(Clone, Debug)]
+enum UnswitchFact {
+    /// Exact pure boolean condition expression `expr` has known JS truthiness `truthy`.
+    ExactCond { expr: Expr, truthy: bool },
+    /// Local `id` is strictly equal (`is_eq == true`) or not strictly equal (`is_eq == false`)
+    /// to non-NaN primitive constant `prim` (`Null | Bool | Num | Undefined`).
+    IdentPrimCmp { id: String, prim: Expr, is_eq: bool },
+    /// Local `id` has known JS truthiness `truthy` (valid only in boolean contexts).
+    IdentTruthy { id: String, truthy: bool },
+}
+
+fn is_const_prim_expr(expr: &Expr) -> bool {
+    matches!(
+        expr,
+        Expr::Null | Expr::Bool(_) | Expr::Num(_) | Expr::Undefined
+    )
+}
+
+fn same_js_prim(a: &Expr, b: &Expr) -> bool {
+    match (a, b) {
+        (Expr::Null, Expr::Null) | (Expr::Undefined, Expr::Undefined) => true,
+        (Expr::Bool(x), Expr::Bool(y)) => x == y,
+        // Matches JS `===` (`-0.0 === +0.0` is true, `NaN === NaN` is false).
+        (Expr::Num(x), Expr::Num(y)) => x == y,
+        _ => false,
+    }
+}
+
+fn extract_unswitch_facts(guard: &Expr, branch_truthy: bool, out: &mut Vec<UnswitchFact>) {
+    out.push(UnswitchFact::ExactCond {
+        expr: guard.clone(),
+        truthy: branch_truthy,
+    });
+    match guard {
+        Expr::Ident(id) => {
+            out.push(UnswitchFact::IdentTruthy {
+                id: id.clone(),
+                truthy: branch_truthy,
+            });
+        }
+        Expr::Unary(UnOp::Not, inner) => {
+            extract_unswitch_facts(inner, !branch_truthy, out);
+        }
+        Expr::Binary(BinOp::And, l, r) if branch_truthy => {
+            extract_unswitch_facts(l, true, out);
+            extract_unswitch_facts(r, true, out);
+        }
+        Expr::Binary(BinOp::Or, l, r) if !branch_truthy => {
+            extract_unswitch_facts(l, false, out);
+            extract_unswitch_facts(r, false, out);
+        }
+        Expr::Binary(op @ (BinOp::StrictEq | BinOp::StrictNe), l, r) => {
+            let pair = match (l.as_ref(), r.as_ref()) {
+                (Expr::Ident(id), rhs) if is_const_prim_expr(rhs) => Some((id, rhs)),
+                (lhs, Expr::Ident(id)) if is_const_prim_expr(lhs) => Some((id, lhs)),
+                _ => None,
+            };
+            if let Some((id, prim)) = pair {
+                if matches!(prim, Expr::Num(n) if n.is_nan()) {
+                    return;
+                }
+                let eq_when_true = *op == BinOp::StrictEq;
+                let is_eq = if branch_truthy {
+                    eq_when_true
+                } else {
+                    !eq_when_true
+                };
+                out.push(UnswitchFact::IdentPrimCmp {
+                    id: id.clone(),
+                    prim: prim.clone(),
+                    is_eq,
+                });
+                if is_eq {
+                    let truthy = match prim {
+                        Expr::Null | Expr::Undefined | Expr::Bool(false) => false,
+                        Expr::Bool(true) => true,
+                        Expr::Num(n) => *n != 0.0 && !n.is_nan(),
+                        _ => return,
+                    };
+                    out.push(UnswitchFact::IdentTruthy {
+                        id: id.clone(),
+                        truthy,
+                    });
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn eval_unswitch_bool(expr: &Expr, facts: &[UnswitchFact]) -> Option<bool> {
+    if expr_has_side_effect(expr) {
+        return None;
+    }
+    match expr {
+        Expr::Bool(b) => return Some(*b),
+        Expr::Null | Expr::Undefined => return Some(false),
+        Expr::Num(n) => return Some(*n != 0.0 && !n.is_nan()),
+        _ => {}
+    }
+    for fact in facts {
+        if let UnswitchFact::ExactCond { expr: fe, truthy } = fact {
+            if fe == expr {
+                return Some(*truthy);
+            }
+        }
+    }
+    match expr {
+        Expr::Ident(id) => facts.iter().find_map(|f| match f {
+            UnswitchFact::IdentTruthy { id: fid, truthy } if fid == id => Some(*truthy),
+            _ => None,
+        }),
+        Expr::Unary(UnOp::Not, inner) => eval_unswitch_bool(inner, facts).map(|b| !b),
+        Expr::Binary(BinOp::And, l, r) => match eval_unswitch_bool(l, facts) {
+            Some(false) => Some(false),
+            Some(true) => eval_unswitch_bool(r, facts),
+            None => None,
+        },
+        Expr::Binary(BinOp::Or, l, r) => match eval_unswitch_bool(l, facts) {
+            Some(true) => Some(true),
+            Some(false) => eval_unswitch_bool(r, facts),
+            None => None,
+        },
+        Expr::Binary(op @ (BinOp::StrictEq | BinOp::StrictNe), l, r) => {
+            let (id, prim) = match (l.as_ref(), r.as_ref()) {
+                (Expr::Ident(id), rhs) if is_const_prim_expr(rhs) => (id, rhs),
+                (lhs, Expr::Ident(id)) if is_const_prim_expr(lhs) => (id, lhs),
+                _ => return None,
+            };
+            let is_strict_eq = *op == BinOp::StrictEq;
+            for fact in facts {
+                let UnswitchFact::IdentPrimCmp {
+                    id: fid,
+                    prim: fprim,
+                    is_eq,
+                } = fact
+                else {
+                    continue;
+                };
+                if fid != id {
+                    continue;
+                }
+                if same_js_prim(prim, fprim) {
+                    return Some(if is_strict_eq { *is_eq } else { !*is_eq });
+                }
+                if *is_eq {
+                    // `id === fprim` (non-NaN) and `fprim !== prim` => `id === prim` is false.
+                    return Some(!is_strict_eq);
+                }
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+fn is_boolean_valued_expr(expr: &Expr) -> bool {
+    matches!(
+        expr,
+        Expr::Bool(_)
+            | Expr::Unary(UnOp::Not, _)
+            | Expr::Binary(
+                BinOp::StrictEq
+                    | BinOp::StrictNe
+                    | BinOp::Lt
+                    | BinOp::Le
+                    | BinOp::Gt
+                    | BinOp::Ge
+                    | BinOp::Instanceof,
+                _,
+                _,
+            )
+    )
+}
+
+fn specialize_expr_with_facts(expr: &mut Expr, facts: &[UnswitchFact]) {
+    if matches!(expr, Expr::Arrow(..)) {
+        return;
+    }
+    match expr {
+        Expr::Unary(_, inner) | Expr::Member(inner, _) => {
+            specialize_expr_with_facts(inner, facts);
+        }
+        Expr::Binary(_, l, r) | Expr::Index(l, r) => {
+            specialize_expr_with_facts(l, facts);
+            specialize_expr_with_facts(r, facts);
+        }
+        Expr::Cond(c, t, e) => {
+            specialize_expr_with_facts(c, facts);
+            specialize_expr_with_facts(t, facts);
+            specialize_expr_with_facts(e, facts);
+        }
+        Expr::Assign(target, rhs) | Expr::CompoundAssign(_, target, rhs) => {
+            match target {
+                AssignTarget::Ident(_) => {}
+                AssignTarget::Member { object, .. } => specialize_expr_with_facts(object, facts),
+                AssignTarget::Index(obj, idx) => {
+                    specialize_expr_with_facts(obj, facts);
+                    specialize_expr_with_facts(idx, facts);
+                }
+            }
+            specialize_expr_with_facts(rhs, facts);
+        }
+        Expr::Call(callee, args) | Expr::New(callee, args) => {
+            specialize_expr_with_facts(callee, facts);
+            for arg in args {
+                match arg {
+                    ArgOrElem::Value(e) | ArgOrElem::Spread(e) => {
+                        specialize_expr_with_facts(e, facts);
+                    }
+                }
+            }
+        }
+        Expr::Array(elems) => {
+            for el in elems {
+                match el {
+                    ArgOrElem::Value(e) | ArgOrElem::Spread(e) => {
+                        specialize_expr_with_facts(e, facts);
+                    }
+                }
+            }
+        }
+        Expr::Object(entries) => {
+            for (_, v) in entries {
+                specialize_expr_with_facts(v, facts);
+            }
+        }
+        Expr::Seq(items) => {
+            for item in items {
+                specialize_expr_with_facts(item, facts);
+            }
+        }
+        _ => {}
+    }
+
+    match expr {
+        Expr::Cond(c, t, e) => {
+            if let Some(b) = eval_unswitch_bool(c, facts) {
+                let live = if b {
+                    std::mem::replace(t.as_mut(), Expr::Undefined)
+                } else {
+                    std::mem::replace(e.as_mut(), Expr::Undefined)
+                };
+                *expr = live;
+            }
+        }
+        Expr::Unary(UnOp::Not, inner) => {
+            if let Some(b) = eval_unswitch_bool(inner, facts) {
+                *expr = Expr::Bool(!b);
+            }
+        }
+        Expr::Binary(BinOp::StrictEq | BinOp::StrictNe, _, _) => {
+            if let Some(b) = eval_unswitch_bool(expr, facts) {
+                *expr = Expr::Bool(b);
+            }
+        }
+        Expr::Binary(BinOp::And, l, r) => match eval_unswitch_bool(l, facts) {
+            Some(true) => {
+                *expr = std::mem::replace(r.as_mut(), Expr::Undefined);
+            }
+            Some(false) if is_boolean_valued_expr(l) => {
+                *expr = Expr::Bool(false);
+            }
+            _ => {}
+        },
+        Expr::Binary(BinOp::Or, l, r) => match eval_unswitch_bool(l, facts) {
+            Some(false) => {
+                *expr = std::mem::replace(r.as_mut(), Expr::Undefined);
+            }
+            Some(true) if is_boolean_valued_expr(l) => {
+                *expr = Expr::Bool(true);
+            }
+            _ => {}
+        },
+        _ => {}
+    }
+}
+
+fn specialize_stmts_with_facts(stmts: &mut Vec<Stmt>, facts: &[UnswitchFact]) {
+    let mut i = 0usize;
+    while i < stmts.len() {
+        match &mut stmts[i] {
+            Stmt::FunctionDecl { .. } => {}
+            Stmt::ExprStmt(e) | Stmt::Throw(e) | Stmt::Const(_, e) => {
+                specialize_expr_with_facts(e, facts);
+            }
+            Stmt::Let(_, Some(e)) | Stmt::Return(Some(e)) => {
+                specialize_expr_with_facts(e, facts);
+            }
+            Stmt::Lets(decls) => {
+                for (_, init) in decls {
+                    if let Some(e) = init {
+                        specialize_expr_with_facts(e, facts);
+                    }
+                }
+            }
+            Stmt::If(cond, then_b, else_b) => {
+                specialize_expr_with_facts(cond, facts);
+                if let Some(b) = eval_unswitch_bool(cond, facts) {
+                    let mut live = if b {
+                        std::mem::take(then_b)
+                    } else {
+                        else_b.take().unwrap_or_default()
+                    };
+                    specialize_stmts_with_facts(&mut live, facts);
+                    if live.is_empty() {
+                        stmts.remove(i);
+                        continue;
+                    }
+                    if stmts_have_top_level_lexical_decl(&live) {
+                        stmts[i] = Stmt::Block(live);
+                        i += 1;
+                    } else {
+                        let step = live.len();
+                        stmts.splice(i..=i, live);
+                        i += step;
+                    }
+                    continue;
+                }
+                specialize_stmts_with_facts(then_b, facts);
+                if let Some(eb) = else_b {
+                    specialize_stmts_with_facts(eb, facts);
+                    if eb.is_empty() {
+                        *else_b = None;
+                    }
+                }
+            }
+            Stmt::Block(b) | Stmt::LoopForever(b) => {
+                specialize_stmts_with_facts(b, facts);
+            }
+            Stmt::While(cond, b) => {
+                specialize_expr_with_facts(cond, facts);
+                if eval_unswitch_bool(cond, facts) == Some(false) {
+                    stmts.remove(i);
+                    continue;
+                }
+                specialize_stmts_with_facts(b, facts);
+            }
+            Stmt::Labeled(_, inner) => match inner.as_mut() {
+                Stmt::Block(b) | Stmt::LoopForever(b) => {
+                    specialize_stmts_with_facts(b, facts);
+                }
+                Stmt::While(cond, b) => {
+                    specialize_expr_with_facts(cond, facts);
+                    specialize_stmts_with_facts(b, facts);
+                }
+                other => {
+                    let mut tmp = vec![std::mem::replace(other, Stmt::Block(Vec::new()))];
+                    specialize_stmts_with_facts(&mut tmp, facts);
+                    *other = if tmp.len() == 1 {
+                        tmp.pop().unwrap()
+                    } else {
+                        Stmt::Block(tmp)
+                    };
+                }
+            },
+            Stmt::Switch(disc, cases) => {
+                specialize_expr_with_facts(disc, facts);
+                for case in cases {
+                    specialize_stmts_with_facts(case.body_mut(), facts);
+                }
+            }
+            Stmt::TryCatch { body, handler, .. } => {
+                specialize_stmts_with_facts(body, facts);
+                specialize_stmts_with_facts(handler, facts);
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+}
+
 fn try_unswitch_loop_stmt(stmt: &Stmt, local_names: &HashSet<String>) -> Option<Stmt> {
     let (label, cond_opt, body) = match stmt {
         Stmt::While(c, b) => (None, Some(c), b),
@@ -692,9 +1064,12 @@ fn try_unswitch_loop_stmt(stmt: &Stmt, local_names: &HashSet<String>) -> Option<
     }
 
     let mut assigned_in_loop: HashSet<String> = HashSet::new();
-    visit_local_writes_stmts(body, |ident, _, _| {
+    let write_res = visit_local_writes_stmts(body, |ident, _, _| {
         assigned_in_loop.insert(ident.to_owned());
     });
+    if write_res.has_raw {
+        return None;
+    }
     if let Some(c) = cond_opt {
         if expr_has_side_effect(c) {
             return None;
@@ -758,13 +1133,20 @@ fn try_unswitch_loop_stmt(stmt: &Stmt, local_names: &HashSet<String>) -> Option<
     };
     let else_arm = else_opt.clone().unwrap_or_default();
 
-    let rebuild_loop = |replacement_arm: Vec<Stmt>| -> Stmt {
+    let rebuild_loop = |replacement_arm: Vec<Stmt>, facts: Option<&[UnswitchFact]>| -> Stmt {
         let mut new_body = Vec::with_capacity(body.len() + replacement_arm.len());
         new_body.extend_from_slice(&body[..if_idx]);
         new_body.extend(replacement_arm);
         new_body.extend_from_slice(&body[if_idx + 1..]);
-        let core = match cond_opt {
-            Some(c) => Stmt::While(c.clone(), new_body),
+        let mut new_cond = cond_opt.cloned();
+        if let Some(f) = facts {
+            if let Some(ref mut c) = new_cond {
+                specialize_expr_with_facts(c, f);
+            }
+            specialize_stmts_with_facts(&mut new_body, f);
+        }
+        let core = match new_cond {
+            Some(c) => Stmt::While(c, new_body),
             None => Stmt::LoopForever(new_body),
         };
         match label {
@@ -775,8 +1157,12 @@ fn try_unswitch_loop_stmt(stmt: &Stmt, local_names: &HashSet<String>) -> Option<
 
     match guard_kind {
         InvariantGuard::PureLocal => {
-            let then_loop = rebuild_loop(then_arm.clone());
-            let else_loop = rebuild_loop(else_arm);
+            let mut then_facts = Vec::new();
+            let mut else_facts = Vec::new();
+            extract_unswitch_facts(guard, true, &mut then_facts);
+            extract_unswitch_facts(guard, false, &mut else_facts);
+            let then_loop = rebuild_loop(then_arm.clone(), Some(&then_facts));
+            let else_loop = rebuild_loop(else_arm, Some(&else_facts));
             Some(Stmt::If(
                 guard.clone(),
                 vec![then_loop],
@@ -792,7 +1178,7 @@ fn try_unswitch_loop_stmt(stmt: &Stmt, local_names: &HashSet<String>) -> Option<
             } else {
                 then_arm.clone()
             };
-            let fast_loop = rebuild_loop(fast_arm);
+            let fast_loop = rebuild_loop(fast_arm, None);
             Some(Stmt::If(
                 fast_cond,
                 vec![fast_loop],
@@ -5135,6 +5521,254 @@ function touch_ext(ext, i) {{ touched += i + 1; }}
         assert!(
             out.status.success(),
             "Node Tier-1 MapSizeFastPath parity failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    #[test]
+    fn post_unswitch_constant_folds_repeated_guards_and_preserves_semantics_in_node() {
+        // 1. Positive (`rgl` `stop_position` shape): outer loop unswitches `if (o === 0)` and
+        //    folds repeated `if (o === 0)`, `if (o !== 0)`, `o === 0 ? a : b`, and `if (o === 1)`
+        //    (the latter folds ONLY inside `o === 0`, NOT inside `else`!).
+        let mk_rgl = |name: &str| Stmt::FunctionDecl {
+            name: name.to_owned(),
+            params: vec!["arr".to_owned(), "n".to_owned(), "o".to_owned()],
+            body: vec![
+                jsast::lets(vec![
+                    ("i".to_owned(), Some(jsast::num(0.0))),
+                    ("acc".to_owned(), Some(jsast::num(0.0))),
+                    ("step".to_owned(), None),
+                    ("w".to_owned(), None),
+                ]),
+                Stmt::While(
+                    jsast::binary(BinOp::Lt, jsast::id("i"), jsast::id("n")),
+                    vec![
+                        Stmt::If(
+                            jsast::binary(BinOp::StrictEq, jsast::id("o"), jsast::num(0.0)),
+                            vec![jsast::assign_stmt(
+                                AssignTarget::ident("step"),
+                                jsast::index(jsast::id("arr"), jsast::id("i")),
+                            )],
+                            Some(vec![jsast::assign_stmt(
+                                AssignTarget::ident("step"),
+                                jsast::binary(
+                                    BinOp::Add,
+                                    jsast::index(jsast::id("arr"), jsast::id("i")),
+                                    jsast::num(10.0),
+                                ),
+                            )]),
+                        ),
+                        // Repeated `o === 0` check #2:
+                        Stmt::If(
+                            jsast::binary(BinOp::StrictEq, jsast::id("o"), jsast::num(0.0)),
+                            vec![jsast::assign_stmt(
+                                AssignTarget::ident("acc"),
+                                jsast::binary(BinOp::Add, jsast::id("acc"), jsast::id("step")),
+                            )],
+                            Some(vec![jsast::assign_stmt(
+                                AssignTarget::ident("acc"),
+                                jsast::binary(
+                                    BinOp::Add,
+                                    jsast::id("acc"),
+                                    jsast::binary(BinOp::Mul, jsast::id("step"), jsast::num(2.0)),
+                                ),
+                            )]),
+                        ),
+                        // Repeated `o !== 0` check #3:
+                        Stmt::If(
+                            jsast::binary(BinOp::StrictNe, jsast::id("o"), jsast::num(0.0)),
+                            vec![jsast::assign_stmt(
+                                AssignTarget::ident("acc"),
+                                jsast::binary(BinOp::Add, jsast::id("acc"), jsast::num(1.0)),
+                            )],
+                            None,
+                        ),
+                        // Ternary `o === 0 ? 3 : 7` + distinct constant `o === 1`:
+                        jsast::assign_stmt(
+                            AssignTarget::ident("w"),
+                            jsast::cond(
+                                jsast::binary(BinOp::StrictEq, jsast::id("o"), jsast::num(0.0)),
+                                jsast::num(3.0),
+                                jsast::num(7.0),
+                            ),
+                        ),
+                        Stmt::If(
+                            jsast::binary(BinOp::StrictEq, jsast::id("o"), jsast::num(1.0)),
+                            vec![jsast::assign_stmt(
+                                AssignTarget::ident("w"),
+                                jsast::binary(BinOp::Add, jsast::id("w"), jsast::num(100.0)),
+                            )],
+                            None,
+                        ),
+                        jsast::assign_stmt(
+                            AssignTarget::ident("acc"),
+                            jsast::binary(BinOp::Add, jsast::id("acc"), jsast::id("w")),
+                        ),
+                        jsast::assign_stmt(
+                            AssignTarget::ident("i"),
+                            jsast::binary(BinOp::Add, jsast::id("i"), jsast::num(1.0)),
+                        ),
+                    ],
+                ),
+                Stmt::Return(Some(jsast::id("acc"))),
+            ],
+        };
+
+        let orig_rgl = mk_rgl("orig_rgl");
+        let mut opt_rgl = mk_rgl("opt_rgl");
+        run_loop_opt(&mut opt_rgl);
+        let opt_rgl_js = jsast::stmt_to_string(&opt_rgl);
+        assert_eq!(
+            opt_rgl_js.matches("o === 0").count(),
+            1,
+            "o === 0 must appear ONLY once (at the outer unswitched guard):\n{opt_rgl_js}"
+        );
+        assert!(
+            !opt_rgl_js.contains("o !== 0"),
+            "o !== 0 must be completely folded inside both specialized loops:\n{opt_rgl_js}"
+        );
+        assert_eq!(
+            opt_rgl_js.matches("o === 1").count(),
+            1,
+            "o === 1 must fold away in the `o === 0` arm and remain ONLY in the `else` arm:\n{opt_rgl_js}"
+        );
+
+        // 2. Positive: bare ident `if (flag)` folds boolean contexts (`if (flag)`, `flag ? ...`)
+        //    without corrupting value-context uses `last = flag` (where `flag` may be `42`, not `true`).
+        let mk_flag = |name: &str| Stmt::FunctionDecl {
+            name: name.to_owned(),
+            params: vec!["arr".to_owned(), "n".to_owned(), "flag".to_owned()],
+            body: vec![
+                jsast::lets(vec![
+                    ("i".to_owned(), Some(jsast::num(0.0))),
+                    ("acc".to_owned(), Some(jsast::num(0.0))),
+                    ("last".to_owned(), Some(jsast::num(0.0))),
+                    ("tmp".to_owned(), None),
+                ]),
+                Stmt::While(
+                    jsast::binary(BinOp::Lt, jsast::id("i"), jsast::id("n")),
+                    vec![
+                        Stmt::If(
+                            jsast::id("flag"),
+                            vec![jsast::assign_stmt(
+                                AssignTarget::ident("tmp"),
+                                jsast::index(jsast::id("arr"), jsast::id("i")),
+                            )],
+                            Some(vec![jsast::assign_stmt(
+                                AssignTarget::ident("tmp"),
+                                jsast::num(5.0),
+                            )]),
+                        ),
+                        Stmt::If(
+                            jsast::unary(UnOp::Not, jsast::id("flag")),
+                            vec![jsast::assign_stmt(
+                                AssignTarget::ident("acc"),
+                                jsast::binary(BinOp::Add, jsast::id("acc"), jsast::num(1.0)),
+                            )],
+                            None,
+                        ),
+                        jsast::assign_stmt(AssignTarget::ident("last"), jsast::id("flag")),
+                        jsast::assign_stmt(
+                            AssignTarget::ident("acc"),
+                            jsast::binary(BinOp::Add, jsast::id("acc"), jsast::id("tmp")),
+                        ),
+                        jsast::assign_stmt(
+                            AssignTarget::ident("i"),
+                            jsast::binary(BinOp::Add, jsast::id("i"), jsast::num(1.0)),
+                        ),
+                    ],
+                ),
+                Stmt::Return(Some(jsast::array(vec![
+                    jsast::id("acc"),
+                    jsast::id("last"),
+                ]))),
+            ],
+        };
+        let orig_flag = mk_flag("orig_flag");
+        let mut opt_flag = mk_flag("opt_flag");
+        run_loop_opt(&mut opt_flag);
+        let opt_flag_js = jsast::stmt_to_string(&opt_flag);
+        assert!(
+            !opt_flag_js.contains("!flag") && opt_flag_js.contains("last = flag;"),
+            "bare ident `flag` must fold `!flag` while preserving value-position `last = flag`:\n{opt_flag_js}"
+        );
+
+        // 3. Negative (fail-closed): `o` reassigned inside the loop MUST NOT unswitch or fold!
+        let mut neg_mut = Stmt::FunctionDecl {
+            name: "neg_mut_o".to_owned(),
+            params: vec!["arr".to_owned(), "n".to_owned(), "o".to_owned()],
+            body: vec![
+                jsast::lets(vec![
+                    ("i".to_owned(), Some(jsast::num(0.0))),
+                    ("step".to_owned(), Some(jsast::num(0.0))),
+                ]),
+                Stmt::While(
+                    jsast::binary(BinOp::Lt, jsast::id("i"), jsast::id("n")),
+                    vec![
+                        Stmt::If(
+                            jsast::binary(BinOp::StrictEq, jsast::id("o"), jsast::num(0.0)),
+                            vec![jsast::assign_stmt(
+                                AssignTarget::ident("step"),
+                                jsast::index(jsast::id("arr"), jsast::id("i")),
+                            )],
+                            Some(vec![jsast::assign_stmt(
+                                AssignTarget::ident("step"),
+                                jsast::num(1.0),
+                            )]),
+                        ),
+                        jsast::assign_stmt(
+                            AssignTarget::ident("o"),
+                            jsast::binary(BinOp::Add, jsast::id("o"), jsast::num(1.0)),
+                        ),
+                        jsast::assign_stmt(
+                            AssignTarget::ident("i"),
+                            jsast::binary(BinOp::Add, jsast::id("i"), jsast::num(1.0)),
+                        ),
+                    ],
+                ),
+                Stmt::Return(Some(jsast::id("step"))),
+            ],
+        };
+        run_loop_opt(&mut neg_mut);
+        let neg_mut_js = jsast::stmt_to_string(&neg_mut);
+        assert_eq!(
+            neg_mut_js.matches("while").count(),
+            1,
+            "mutated guard variable `o` MUST NOT unswitch:\n{neg_mut_js}"
+        );
+
+        let script = format!(
+            r#"
+{orig_rgl_js}
+{opt_rgl_js}
+{orig_flag_js}
+{opt_flag_js}
+for (const arr of [[1, 2, 3, 4], []]) {{
+  for (const o of [0, 1, 2, -0, null]) {{
+    const r1 = orig_rgl(arr, arr.length, o);
+    const r2 = opt_rgl(arr, arr.length, o);
+    if (r1 !== r2) throw new Error(`rgl mismatch for o=${{o}}: ${{r1}} vs ${{r2}}`);
+  }}
+  for (const flag of [42, 0, "", "yes", true, false, null]) {{
+    const f1 = orig_flag(arr, arr.length, flag);
+    const f2 = opt_flag(arr, arr.length, flag);
+    if (f1[0] !== f2[0] || f1[1] !== f2[1]) {{
+      throw new Error(`flag mismatch for flag=${{flag}}: ${{f1}} vs ${{f2}}`);
+    }}
+  }}
+}}
+"#,
+            orig_rgl_js = jsast::stmt_to_string(&orig_rgl),
+            orig_flag_js = jsast::stmt_to_string(&orig_flag),
+        );
+        let out = std::process::Command::new("node")
+            .arg("-e")
+            .arg(&script)
+            .output()
+            .expect("node must run");
+        assert!(
+            out.status.success(),
+            "Node post-unswitch constant-fold parity failed: {}",
             String::from_utf8_lossy(&out.stderr)
         );
     }

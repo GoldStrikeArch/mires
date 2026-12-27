@@ -253,15 +253,15 @@ const _bstr_utf8_to_latin1 =
     ? (s) => Buffer.from(s, "utf8").toString("latin1")
     : null;
 
-// _bstr_is_ascii(s): fast non-RegExp ASCII predicate. Short strings (`< 16`
-// code units) and `Buffer`-free environments use a 4x-unrolled `charCodeAt`
-// bitwise-OR loop that V8 TurboFan inlines directly into callers without
-// RegExp or Node C++ FFI stub overhead; medium/longer strings (`>= 16`) use
+// _bstr_is_ascii(s): fast non-RegExp ASCII predicate. Short/medium strings
+// (`< 128` code units) and `Buffer`-free environments use a 4x-unrolled
+// `charCodeAt` bitwise-OR loop that V8 TurboFan inlines directly into callers
+// without RegExp or Node C++ FFI stub overhead; longer strings (`>= 128`) use
 // `Buffer.byteLength(s) === s.length` when `Buffer` is available (exact for all
 // UTF-16 including lone surrogates).
 globalThis.__rt._bstr_is_ascii = (s) => {
   const n = s.length;
-  if (n >= 16 && _bstr_is_ascii_buf !== null) return _bstr_is_ascii_buf(s);
+  if (n >= 128 && _bstr_is_ascii_buf !== null) return _bstr_is_ascii_buf(s);
   let i = 0;
   for (; i + 3 < n; i += 4) {
     if (
@@ -289,14 +289,14 @@ const _bstr_is_ascii_buf =
 //   with zero allocation.
 // - Short ASCII strings containing convertible letters finish the ASCII check and
 //   delegate to native `s.toLowerCase()` / `s.toUpperCase()`.
-// - Medium/long strings (`>= 16`) use `Buffer.byteLength` SIMD ASCII check when
+// - Long strings (`>= 128`) use `Buffer.byteLength` SIMD ASCII check when
 //   available (faster than a JS `charCodeAt` loop + `toLowerCase()`).
 // - Any non-ASCII byte (`> 127`) bails out immediately to `bstr_out` -> Unicode
 //   case fold -> `bstr_in`.
 globalThis.__rt.bstr_to_lowercase = (s) => {
   const n = s.length;
   if (n === 0) return "";
-  if (n >= 16 && _bstr_is_ascii_buf !== null) {
+  if (n >= 128 && _bstr_is_ascii_buf !== null) {
     return _bstr_is_ascii_buf(s)
       ? s.toLowerCase()
       : globalThis.__rt.bstr_in(globalThis.__rt.bstr_out(s).toLowerCase());
@@ -355,7 +355,7 @@ globalThis.__rt.bstr_to_lowercase = (s) => {
 globalThis.__rt.bstr_to_uppercase = (s) => {
   const n = s.length;
   if (n === 0) return "";
-  if (n >= 16 && _bstr_is_ascii_buf !== null) {
+  if (n >= 128 && _bstr_is_ascii_buf !== null) {
     return _bstr_is_ascii_buf(s)
       ? s.toUpperCase()
       : globalThis.__rt.bstr_in(globalThis.__rt.bstr_out(s).toUpperCase());
@@ -414,7 +414,7 @@ globalThis.__rt.bstr_to_uppercase = (s) => {
 globalThis.__rt._bstr_is_ascii_range = (s, off, len) => {
   if (len === 0) return true;
   if (off === 0 && len === s.length) return globalThis.__rt._bstr_is_ascii(s);
-  if (len > 32 && _bstr_is_ascii_buf !== null) {
+  if (len >= 128 && _bstr_is_ascii_buf !== null) {
     return _bstr_is_ascii_buf(s.slice(off, off + len));
   }
   let i = off;

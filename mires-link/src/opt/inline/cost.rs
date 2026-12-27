@@ -6,9 +6,10 @@ use crate::item::JsName;
 use crate::jir::repr::Func;
 
 use super::eligibility::{
-    callee_has_entry_early_exit, callee_has_fast_exit_closure_path, callee_has_loop,
-    callee_is_inline_leaf, callee_is_single_call_wrapper, callee_is_tiny_for_recursive_caller,
-    callee_is_tiny_sole_mutual_helper, callee_total_ops, Criterion,
+    callee_cold_block_hot_bytes, callee_has_entry_early_exit, callee_has_fast_exit_closure_path,
+    callee_has_loop, callee_is_inline_leaf, callee_is_single_call_wrapper,
+    callee_is_tiny_for_recursive_caller, callee_is_tiny_sole_mutual_helper, callee_total_ops,
+    Criterion,
 };
 use super::{
     is_speed_tiny_exempt, InlineDecline, Site, BUDGET_FLOOR, MIN_SITE_CHARGE,
@@ -87,9 +88,10 @@ pub(super) fn speed_recursive_caller_cap(
     callee_func: &Func,
     callee_bytes: u64,
 ) -> u64 {
+    let hot_bytes = callee_cold_block_hot_bytes(callee_func, callee_bytes);
     if in_loop
-        && ((!callee_has_loop(callee_func) && callee_bytes <= SPEED_LOOP_ACYCLIC_HELPER_FOOTPRINT)
-            || is_compact_single_loop_leaf(callee_func, callee_bytes))
+        && ((!callee_has_loop(callee_func) && hot_bytes <= SPEED_LOOP_ACYCLIC_HELPER_FOOTPRINT)
+            || is_compact_single_loop_leaf(callee_func, hot_bytes))
     {
         SPEED_RECURSIVE_LOOP_CALLER_CAP
     } else {
@@ -318,9 +320,10 @@ pub(super) fn is_speed_small_in_loop_leaf(
     callee_func: &Func,
     callee_bytes: u64,
 ) -> bool {
+    let hot_bytes = callee_cold_block_hot_bytes(callee_func, callee_bytes);
     flags.has(SiteFlags::IN_LOOP)
         && !flags.has(SiteFlags::COLD_DIVERGING)
-        && callee_bytes <= SPEED_SMALL_IN_LOOP_LEAF_FOOTPRINT
+        && hot_bytes <= SPEED_SMALL_IN_LOOP_LEAF_FOOTPRINT
         && !callee_has_loop(callee_func)
         && callee_is_inline_leaf(callee_func)
 }
@@ -341,6 +344,27 @@ pub(super) fn is_speed_loop_consumed_agg_ctor(
         && !callee_has_loop(callee)
         && callee_bytes <= SPEED_LOOP_AGG_CTOR_MAX_BYTES
         && caller_bytes <= SPEED_CALLER_CAP
+}
+
+/// Whether `callee` is a compact 0-loop acyclic inline leaf (`<= 512 B` hot footprint) with a
+/// loop-free, call-free entry early-exit fast path (e.g. an ASCII fast-path character classifier
+/// with a cold Unicode branch, or a fast-`Ok` / cold-`Err(format!(...))` validator) called from a
+/// compact non-recursive caller (`<= SPEED_EARLY_EXIT_SINGLE_LOOP_CALLER_CAP`) outside cold sites.
+pub(super) fn is_speed_early_exit_acyclic_leaf(
+    flags: SiteFlags,
+    callee: &Func,
+    callee_bytes: u64,
+    caller_bytes: u64,
+) -> bool {
+    let hot_bytes = callee_cold_block_hot_bytes(callee, callee_bytes);
+    !flags.has(SiteFlags::CALLER_RECURSIVE)
+        && !flags.has(SiteFlags::COLD_DIVERGING)
+        && !flags.has(SiteFlags::COLD_FALLBACK_SITE)
+        && hot_bytes <= 512
+        && caller_bytes <= SPEED_EARLY_EXIT_SINGLE_LOOP_CALLER_CAP
+        && !callee_has_loop(callee)
+        && callee_is_inline_leaf(callee)
+        && callee_has_entry_early_exit(callee)
 }
 
 /// Whether `callee` is a compact single-loop inline leaf (`<= SPEED_EARLY_EXIT_SINGLE_LOOP_MAX_BYTES`,
@@ -457,15 +481,16 @@ pub(super) fn is_speed_hot_loop_callee(
     {
         return false;
     }
+    let hot_bytes = callee_cold_block_hot_bytes(callee_func, callee_bytes);
     let callee_is_leaf = callee_is_inline_leaf(callee_func);
     (callee_is_leaf
-        && (callee_bytes <= SPEED_LOOP_CALLEE_FOOTPRINT
-            || (callee_bytes <= SPEED_SINGLE_LOOP_LEAF_IN_LOOP_FOOTPRINT
+        && (hot_bytes <= SPEED_LOOP_CALLEE_FOOTPRINT
+            || (hot_bytes <= SPEED_SINGLE_LOOP_LEAF_IN_LOOP_FOOTPRINT
                 && callee_loop_shape(callee_func) == (1, 1))))
         || (callee_has_multi_ret
-            && ((callee_is_leaf && callee_bytes <= SPEED_MULTI_RET_LOOP_FOOTPRINT)
+            && ((callee_is_leaf && hot_bytes <= SPEED_MULTI_RET_LOOP_FOOTPRINT)
                 || (callee_is_single_call_wrapper(callee_func)
-                    && callee_bytes <= SPEED_MULTI_RET_WRAPPER_FOOTPRINT)))
+                    && hot_bytes <= SPEED_MULTI_RET_WRAPPER_FOOTPRINT)))
 }
 
 /// Maximum caller JS byte size treated as a small hot helper for V8 TurboFan's
@@ -743,6 +768,9 @@ impl CostModel {
             is_speed_loop_consumed_agg_ctor(f, q.callee_func, q.callee_bytes, q.caller_bytes);
         let early_exit_single_loop_leaf =
             is_speed_early_exit_single_loop_leaf(f, q.callee_func, q.callee_bytes, q.caller_bytes);
+        let early_exit_acyclic_leaf =
+            is_speed_early_exit_acyclic_leaf(f, q.callee_func, q.callee_bytes, q.caller_bytes);
+        let hot_callee_bytes = callee_cold_block_hot_bytes(q.callee_func, q.callee_bytes);
         let const_arg_single_loop_leaf =
             is_speed_const_arg_single_loop_leaf(f, q.callee_func, q.callee_bytes, q.caller_bytes);
         let fast_exit_closure_helper =
@@ -782,10 +810,10 @@ impl CostModel {
                 ));
         let speed_tiny_leaf = speed_tiny_exempt
             || (callee_is_leaf
-                && (q.callee_bytes <= 180
+                && (hot_callee_bytes <= 180
                     || ((q.callee_func.sig.abi.inline.wants_inline()
                         || f.has(SiteFlags::HAS_TRACK_CALLER))
-                        && q.callee_bytes <= 384)));
+                        && hot_callee_bytes <= 384)));
         let rec_caller_cap = if fast_exit_closure_helper {
             speed_fast_exit_closure_recursive_cap(is_sole)
         } else {
@@ -794,10 +822,10 @@ impl CostModel {
         let loop_acyclic_helper = in_loop
             && !cold_branch_multi_loop
             && !callee_has_loop(q.callee_func)
-            && q.callee_bytes <= SPEED_LOOP_ACYCLIC_HELPER_FOOTPRINT;
+            && hot_callee_bytes <= SPEED_LOOP_ACYCLIC_HELPER_FOOTPRINT;
         let compact_single_loop_leaf = in_loop
             && !cold_branch_multi_loop
-            && is_compact_single_loop_leaf(q.callee_func, q.callee_bytes);
+            && is_compact_single_loop_leaf(q.callee_func, hot_callee_bytes);
         let speed_sole_loop = (is_sole
             && ((in_loop
                 && !cold_branch_multi_loop
@@ -827,6 +855,7 @@ impl CostModel {
             || fast_exit_closure_helper
             || loop_consumed_agg_ctor
             || early_exit_single_loop_leaf
+            || early_exit_acyclic_leaf
             || const_arg_single_loop_leaf
             || repr_sole_exempt
             || flat_mutator_exempt;
@@ -3501,5 +3530,192 @@ mod tests {
                 .err(),
             Some(InlineDecline::CostRejected)
         );
+    }
+
+    #[test]
+    fn wave9a_cold_block_discount_and_early_exit_acyclic_leaf_fail_closed() {
+        use crate::jir::interns::StrId;
+        use crate::jir::origin::CallerLocation;
+        use crate::jir::repr::{BlockTarget, OpKind, RCallee, SwitchCase};
+        use crate::jir::semantic::{CallSemantic, StandardOperation};
+
+        let ty = TypeId(1);
+        let mk_item = |h: u64| ItemId {
+            definition: DefinitionId {
+                crate_id: 9,
+                local_hash: h,
+            },
+            instantiation: 0,
+        };
+        let mk_validator = |hash: u64, with_cold_fmt: bool| -> Func {
+            let mut b = FuncBuilder::new(
+                mk_item(hash),
+                Signature {
+                    abi: AbiSignature {
+                        parameters: 1,
+                        spread: None,
+                        caller_location: false,
+                        inline: InlineHint::None,
+                    },
+                    arguments: vec![ty],
+                    result: ty,
+                },
+            );
+            let p = b.param(ty, OriginId(0));
+            let bb_ok = b.block();
+            let bb_err0 = b.block();
+            let bb_err1 = b.block();
+            b.terminate(
+                FuncBuilder::ENTRY,
+                RTerm::Switch {
+                    scrut: p,
+                    scrut_ty: ty,
+                    cases: vec![SwitchCase::bare(0, bb_ok)],
+                    default: BlockTarget::bare(bb_err0),
+                },
+            );
+            let ok_v = b.op(
+                bb_ok,
+                OpKind::Aggregate {
+                    ty,
+                    variant: 0,
+                    active_field: None,
+                    fields: vec![p],
+                },
+                ty,
+                OriginId(0),
+            );
+            b.terminate(bb_ok, RTerm::Return(Some(ok_v)));
+
+            let mut cur = p;
+            for _ in 0..8 {
+                cur = b.op(bb_err0, OpKind::Copy(cur), ty, OriginId(0));
+            }
+            if with_cold_fmt {
+                cur = b.op(
+                    bb_err0,
+                    OpKind::Call {
+                        callee: RCallee::Direct {
+                            item: mk_item(500),
+                            link_name: StrId(0),
+                        },
+                        args: vec![cur],
+                        semantic: CallSemantic::Standard(StandardOperation::FormatArgsToString),
+                        track_caller: CallerLocation::None,
+                    },
+                    ty,
+                    OriginId(0),
+                );
+            }
+            b.terminate(bb_err0, RTerm::Goto(BlockTarget::bare(bb_err1)));
+            let err_v = b.op(
+                bb_err1,
+                OpKind::Aggregate {
+                    ty,
+                    variant: 1,
+                    active_field: None,
+                    fields: vec![cur],
+                },
+                ty,
+                OriginId(0),
+            );
+            b.terminate(bb_err1, RTerm::Return(Some(err_v)));
+            b.finish()
+        };
+
+        let cold_fmt_validator = mk_validator(601, true);
+        let plain_validator = mk_validator(602, false);
+
+        // Cold Err(format!) validator at 750 B discounts below 320 B and qualifies as both
+        // small-in-loop leaf and early-exit acyclic leaf (budget-free under SpeedFirst).
+        assert!(
+            callee_cold_block_hot_bytes(&cold_fmt_validator, 750) <= 320,
+            "cold Err(format!) blocks must discount 750 B callee below 320 B"
+        );
+        assert!(is_speed_small_in_loop_leaf(
+            SiteFlags::default().with_if(SiteFlags::IN_LOOP, true),
+            &cold_fmt_validator,
+            750
+        ));
+        assert!(!is_speed_small_in_loop_leaf(
+            SiteFlags::default().with_if(SiteFlags::IN_LOOP, true),
+            &plain_validator,
+            750
+        ));
+        assert!(is_speed_early_exit_acyclic_leaf(
+            SiteFlags::default(),
+            &cold_fmt_validator,
+            750,
+            1_500
+        ));
+        assert!(!is_speed_early_exit_acyclic_leaf(
+            SiteFlags::default(),
+            &plain_validator,
+            750,
+            1_500
+        ));
+
+        let mut spent_speed = CostModel::new(CostPolicy::SpeedFirst, 0);
+        spent_speed.growth = spent_speed.budget as i64 + 1;
+        let caller = JsName::new("replace_range".to_owned());
+        let site = Site {
+            block: RBlockId(0),
+            op: 0,
+            callee: JsName::new("check_content".to_owned()),
+            has_track_caller: false,
+            host_boundary: false,
+        };
+        let input = SiteCostInput {
+            caller: &caller,
+            site: &site,
+            criterion: Criterion::SmallCallee,
+            flags: SiteFlags::default(),
+            limit: spent_speed.caller_limit(1_500),
+            bytes: 1_500,
+            after: 2_250,
+            callee_bytes: 750,
+            removed: 0,
+            callee_func: &cold_fmt_validator,
+        };
+        assert!(
+            spent_speed.evaluate_site(&input).is_ok(),
+            "discounted cold-Err(format!) early-exit acyclic leaf must inline budget-free under SpeedFirst"
+        );
+
+        // Fail-closed negatives:
+        assert_eq!(
+            spent_speed
+                .evaluate_site(&SiteCostInput {
+                    callee_func: &plain_validator,
+                    ..input
+                })
+                .err(),
+            Some(InlineDecline::CostRejected),
+            "undiscounted 750 B non-fmt callee must fail closed when budget is spent"
+        );
+        assert!(!is_speed_early_exit_acyclic_leaf(
+            SiteFlags::default().with_if(SiteFlags::CALLER_RECURSIVE, true),
+            &cold_fmt_validator,
+            750,
+            1_500
+        ));
+        assert!(!is_speed_early_exit_acyclic_leaf(
+            SiteFlags::default().with_if(SiteFlags::COLD_FALLBACK_SITE, true),
+            &cold_fmt_validator,
+            750,
+            1_500
+        ));
+        assert!(!is_speed_early_exit_acyclic_leaf(
+            SiteFlags::default().with_if(SiteFlags::COLD_DIVERGING, true),
+            &cold_fmt_validator,
+            750,
+            1_500
+        ));
+        assert!(!is_speed_early_exit_acyclic_leaf(
+            SiteFlags::default(),
+            &cold_fmt_validator,
+            750,
+            SPEED_EARLY_EXIT_SINGLE_LOOP_CALLER_CAP + 1
+        ));
     }
 }

@@ -706,19 +706,110 @@ fn emit_hybrid_btree_iter_op(
                 ShimHelper::BtNext
             };
             let v_zst = kv.v_desc.layout.is_zst();
-            let mut stmts = vec![
-                jsast::if_(
-                    jsast::unary(
-                        jsast::UnOp::Not,
-                        emit_rt_call(helpers, step_helper, vec![receiver()]),
-                    ),
-                    vec![jsast::ret(none_expr(cx, none_idx)?)],
-                ),
-                jsast::const_("$nn", bt_res(helpers, 0)),
-                jsast::const_("$ni", bt_res(helpers, 1)),
-            ];
+            let it = receiver();
+            let (cur_n_prop, cur_i_prop, opp_n_prop, opp_i_prop) = if reverse {
+                ("bn", "bi", "fn", "fi")
+            } else {
+                ("fn", "fi", "bn", "bi")
+            };
+            let cur_n = jsast::id("$cn");
+            let cur_top = jsast::id("$ct");
+            let cur_i = jsast::id("$ci");
+            let opp_n = jsast::id("$on");
+            let opp_top = jsast::id("$ot");
             let nn = jsast::id("$nn");
             let ni = jsast::id("$ni");
+            let opp_node_diff = jsast::binary(
+                BinOp::StrictNe,
+                jsast::index(opp_n, opp_top.clone()),
+                nn.clone(),
+            );
+            let within_leaf = if reverse {
+                jsast::cond(
+                    opp_node_diff,
+                    jsast::binary(BinOp::Gt, ni.clone(), jsast::num(0)),
+                    jsast::binary(
+                        BinOp::Gt,
+                        ni.clone(),
+                        jsast::index(jsast::member(it.clone(), opp_i_prop), opp_top),
+                    ),
+                )
+            } else {
+                jsast::cond(
+                    opp_node_diff,
+                    jsast::binary(
+                        BinOp::Lt,
+                        jsast::binary(BinOp::Add, ni.clone(), jsast::num(1)),
+                        jsast::member(jsast::member(nn.clone(), "k"), "length"),
+                    ),
+                    jsast::binary(
+                        BinOp::Lt,
+                        ni.clone(),
+                        jsast::index(jsast::member(it.clone(), opp_i_prop), opp_top),
+                    ),
+                )
+            };
+            let fast_cond = jsast::binary(
+                BinOp::And,
+                jsast::binary(
+                    BinOp::StrictEq,
+                    jsast::member(nn.clone(), "c"),
+                    jsast::null(),
+                ),
+                within_leaf,
+            );
+            let next_idx = if reverse {
+                jsast::binary(BinOp::Sub, ni.clone(), jsast::num(1))
+            } else {
+                jsast::binary(BinOp::Add, ni.clone(), jsast::num(1))
+            };
+            let fast_body = vec![
+                jsast::assign_stmt(
+                    jsast::AssignTarget::index(cur_i.clone(), cur_top.clone()),
+                    next_idx,
+                ),
+                jsast::if_(
+                    jsast::binary(BinOp::Gt, jsast::member(it.clone(), "rem"), jsast::num(0)),
+                    vec![jsast::expr_stmt(jsast::compound_assign(
+                        CompoundOp::Sub,
+                        jsast::AssignTarget::member(it.clone(), "rem"),
+                        jsast::num(1),
+                    ))],
+                ),
+            ];
+            let slow_body = vec![jsast::expr_stmt(emit_rt_call(
+                helpers,
+                step_helper,
+                vec![it.clone()],
+            ))];
+            let mut stmts = vec![
+                jsast::const_("$cn", jsast::member(it.clone(), cur_n_prop)),
+                jsast::const_(
+                    "$ct",
+                    jsast::binary(
+                        BinOp::Sub,
+                        jsast::member(cur_n.clone(), "length"),
+                        jsast::num(1),
+                    ),
+                ),
+                jsast::if_(
+                    jsast::binary(BinOp::Lt, cur_top.clone(), jsast::num(0)),
+                    vec![jsast::ret(none_expr(cx, none_idx)?)],
+                ),
+                jsast::const_("$nn", jsast::index(cur_n, cur_top.clone())),
+                jsast::const_("$ci", jsast::member(it.clone(), cur_i_prop)),
+                jsast::const_("$ni", jsast::index(cur_i, cur_top)),
+                jsast::const_("$on", jsast::member(it, opp_n_prop)),
+                jsast::const_(
+                    "$ot",
+                    jsast::binary(
+                        BinOp::Sub,
+                        jsast::member(jsast::id("$on"), "length"),
+                        jsast::num(1),
+                    ),
+                ),
+                jsast::if_else(fast_cond, fast_body, slow_body),
+            ];
             let payload = match family {
                 IterFamily::Iter => jsast::array(vec![
                     bt_key_ref(nn.clone(), ni.clone(), cfg.preserve_key),
@@ -1524,4 +1615,303 @@ pub(in super::super) fn lower_default(
         helpers,
         refs,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::jir::interns::Interns;
+    use crate::jir::semantic::{AbiSignature, DefinitionId, Signature};
+    use crate::jir::types::{
+        EnumBoundaryKind, EnumMeta, FieldDescriptor, FieldKey, IntFacts, IntWidth, JsFacts,
+        JsShape, LayoutFacts, StructBoundaryKind, StructMeta, TypeDescriptor, VariantDescriptor,
+        WireEnumRepr,
+    };
+    use mires_object::index_vec::IndexVec;
+    use test_node::Node;
+
+    const RUNTIME: &str = include_str!("../../../../../runtime/shim.js");
+
+    fn mk_desc(id: u128, kind: TypeKind, size: u64, is_indirect: bool) -> TypeDescriptor {
+        let tid = TypeId(id);
+        let shape = match kind {
+            TypeKind::Integer { signed, width } => JsShape::Int(IntFacts { signed, width }),
+            _ => JsShape::Plain,
+        };
+        let mut js = JsFacts::plain(tid);
+        js.is_indirect = is_indirect;
+        js.needs_clone = is_indirect;
+        js.shape = shape;
+        TypeDescriptor {
+            id: tid,
+            name: None,
+            kind,
+            layout: LayoutFacts::sized(size, std::num::NonZeroU64::new(size.max(1)).unwrap()),
+            js,
+        }
+    }
+
+    #[test]
+    fn hybrid_btree_iter_next_and_next_back_fast_leaf_run_execute_in_node() {
+        let mut interns = Interns::new();
+        let s_none = interns.intern_str("None");
+        let s_some = interns.intern_str("Some");
+        let s_iter = interns.intern_str("Iter");
+        let s_drop_val = interns.intern_str("DropVal");
+
+        let t_u32 = TypeId(1);
+        let t_val = TypeId(2);
+        let t_iter = TypeId(3);
+        let t_mut_iter = TypeId(4);
+        let t_ref_k = TypeId(5);
+        let t_ref_v = TypeId(6);
+        let t_pair = TypeId(7);
+        let t_opt_pair = TypeId(8);
+
+        interns.types.insert(mk_desc(
+            1,
+            TypeKind::Integer {
+                signed: false,
+                width: IntWidth::W32,
+            },
+            4,
+            false,
+        ));
+        let mut val_desc = mk_desc(
+            2,
+            TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 2,
+                    local_hash: 20,
+                },
+                args: Vec::new(),
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: s_drop_val,
+                    fields: IndexVec::from(vec![FieldDescriptor {
+                        key: FieldKey::Index(0),
+                        ty: t_u32,
+                        offset: 0,
+                    }]),
+                    meta: StructMeta::default(),
+                },
+            },
+            4,
+            true,
+        );
+        val_desc.layout.drop = mires_object::jir::types::DropKind::Own;
+        interns.types.insert(val_desc);
+        interns.types.insert(mk_desc(
+            3,
+            TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 30,
+                },
+                args: vec![t_u32, t_val],
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: s_iter,
+                    fields: IndexVec::new(),
+                    meta: StructMeta {
+                        boundary_kind: StructBoundaryKind::None,
+                        ..StructMeta::default()
+                    },
+                },
+            },
+            16,
+            true,
+        ));
+        interns.types.insert(mk_desc(
+            4,
+            TypeKind::Reference {
+                mutable: true,
+                pointee: t_iter,
+            },
+            4,
+            false,
+        ));
+        interns.types.insert(mk_desc(
+            5,
+            TypeKind::Reference {
+                mutable: false,
+                pointee: t_u32,
+            },
+            4,
+            false,
+        ));
+        interns.types.insert(mk_desc(
+            6,
+            TypeKind::Reference {
+                mutable: false,
+                pointee: t_val,
+            },
+            4,
+            false,
+        ));
+        interns
+            .types
+            .insert(mk_desc(7, TypeKind::Tuple(vec![t_ref_k, t_ref_v]), 8, true));
+        let mut opt_desc = mk_desc(
+            8,
+            TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 80,
+                },
+                args: vec![t_pair],
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Enum {
+                    tag_layout: mires_object::jir::types::EnumTagLayout::None,
+                    result_ok_variant: None,
+                    tag_key: None,
+                    variants: IndexVec::from(vec![
+                        VariantDescriptor {
+                            name: s_none,
+                            logical_discr: 0,
+                            fields: IndexVec::new(),
+                        },
+                        VariantDescriptor {
+                            name: s_some,
+                            logical_discr: 1,
+                            fields: IndexVec::from(vec![FieldDescriptor {
+                                key: FieldKey::Index(0),
+                                ty: t_pair,
+                                offset: 0,
+                            }]),
+                        },
+                    ]),
+                    meta: EnumMeta {
+                        boundary_kind: EnumBoundaryKind::Option,
+                        structural_eq: false,
+                    },
+                },
+            },
+            8,
+            true,
+        );
+        opt_desc.js.shape = JsShape::Enum(WireEnumRepr::Tag { fieldless: false });
+        interns.types.insert(opt_desc);
+
+        let sig = Signature {
+            abi: AbiSignature {
+                parameters: 1,
+                ..AbiSignature::default()
+            },
+            arguments: vec![t_mut_iter],
+            result: t_opt_pair,
+        };
+        let cfg = MapLowerConfig {
+            str_repr: crate::lower::StrWireRepr::Bytes,
+            preserve_key: false,
+        };
+
+        let emit_fn = |op: StandardOperation, fn_name: &str| {
+            let cx = LowerCx {
+                table: &interns.types,
+                interns: &interns,
+                sig: &sig,
+                semantic: BodySemantic::Standard(op),
+                str_repr: crate::lower::StrWireRepr::Bytes,
+                element_glue: None,
+                native_string_enabled: false,
+                native_vec_enabled: false,
+                utf16_str_enabled: false,
+            };
+            let mut helpers = BTreeSet::new();
+            let mut refs = BTreeSet::new();
+            let stmts = emit_hybrid_btree_iter_op(&cx, op, cfg, &mut helpers, &mut refs)
+                .expect("emit hybrid btree iter next");
+            assert!(
+                !helpers.contains(&ShimHelper::BtRes),
+                "{fn_name} should read $nn/$ni directly without global _bt_r"
+            );
+            let decl = jsast::function(fn_name, vec!["$native0".to_owned()], stmts);
+            jsast::stmt_to_string(&decl)
+        };
+
+        let next_js = emit_fn(StandardOperation::BTreeMapIterNext, "bt_it_next");
+        let next_back_js = emit_fn(StandardOperation::BTreeMapIterNextBack, "bt_it_nb");
+        assert!(next_js.contains("$nn.c === null") && next_js.contains("__rt.bt_next("));
+        assert!(
+            next_back_js.contains("$nn.c === null") && next_back_js.contains("__rt.bt_next_back(")
+        );
+
+        // Execute against real `runtime/shim.js` on empty, single-leaf, multi-level (120 keys),
+        // double-ended interleaved iteration, `bt_range`, and polluted `Object.prototype`.
+        let script = format!(
+            "{RUNTIME}\n\
+             const assert = require('node:assert/strict');\n\
+             Object.prototype.c = 'POISON';\n\
+             Object.prototype.rem = 999;\n\
+             {next_js}\n\
+             {next_back_js}\n\
+             function drainFwd(it) {{\n\
+               const out = [];\n\
+               for (;;) {{\n\
+                 const r = bt_it_next(it);\n\
+                 if (r.TAG === 'None') break;\n\
+                 out.push([r._0[0].$b[r._0[0].$o], r._0[1]._0]);\n\
+               }}\n\
+               return out;\n\
+             }}\n\
+             function drainBwd(it) {{\n\
+               const out = [];\n\
+               for (;;) {{\n\
+                 const r = bt_it_nb(it);\n\
+                 if (r.TAG === 'None') break;\n\
+                 out.push([r._0[0].$b[r._0[0].$o], r._0[1]._0]);\n\
+               }}\n\
+               return out;\n\
+             }}\n\
+             // 1. Empty map\n\
+             const m0 = __rt.bt_new(false);\n\
+             assert.deepStrictEqual(drainFwd(__rt.bt_iter(m0)), []);\n\
+             assert.deepStrictEqual(drainBwd(__rt.bt_iter(m0)), []);\n\
+             // 2. Single-leaf (12 keys)\n\
+             const m1 = __rt.bt_new(false);\n\
+             for (let k = 0; k < 12; k++) __rt.bt_set(m1, k * 2, {{ _0: k * 10 }}, null);\n\
+             assert.strictEqual(m1.r.c, null);\n\
+             const exp1 = Array.from({{ length: 12 }}, (_, k) => [k * 2, k * 10]);\n\
+             assert.deepStrictEqual(drainFwd(__rt.bt_iter(m1)), exp1);\n\
+             assert.deepStrictEqual(drainBwd(__rt.bt_iter(m1)), exp1.slice().reverse());\n\
+             // 3. Multi-level B-Tree (120 keys) crossing internal nodes and rightmost leaf\n\
+             const m2 = __rt.bt_new(false);\n\
+             for (let k = 0; k < 120; k++) __rt.bt_set(m2, k, {{ _0: k + 1000 }}, null);\n\
+             assert.notStrictEqual(m2.r.c, null);\n\
+             const exp2 = Array.from({{ length: 120 }}, (_, k) => [k, k + 1000]);\n\
+             assert.deepStrictEqual(drainFwd(__rt.bt_iter(m2)), exp2);\n\
+             assert.deepStrictEqual(drainBwd(__rt.bt_iter(m2)), exp2.slice().reverse());\n\
+             // 4. Interleaved next() + next_back() across multi-level tree\n\
+             const itMix = __rt.bt_iter(m2);\n\
+             const front = [], back = [];\n\
+             for (let step = 0; step < 120; step++) {{\n\
+               const r = (step & 1) === 0 ? bt_it_next(itMix) : bt_it_nb(itMix);\n\
+               assert.strictEqual(r.TAG, 'Some');\n\
+               const pair = [r._0[0].$b[r._0[0].$o], r._0[1]._0];\n\
+               if ((step & 1) === 0) front.push(pair); else back.push(pair);\n\
+             }}\n\
+             assert.strictEqual(bt_it_next(itMix).TAG, 'None');\n\
+             assert.strictEqual(bt_it_nb(itMix).TAG, 'None');\n\
+             assert.strictEqual(itMix.rem, 0);\n\
+             assert.deepStrictEqual(front.concat(back.reverse()), exp2);\n\
+             // 5. Range iterator (rem === -1 across leaves, mid-leaf bounds)\n\
+             const itRng = __rt.bt_range(m2, 17, 1, 83, 2, null);\n\
+             assert.strictEqual(itRng.rem, -1);\n\
+             const gotRng = drainFwd(itRng);\n\
+             assert.strictEqual(itRng.rem, -1);\n\
+             assert.deepStrictEqual(gotRng, exp2.slice(17, 83));\n\
+             delete Object.prototype.c;\n\
+             delete Object.prototype.rem;\n"
+        );
+        let out = test_node::run(Node::Stdin(&script)).expect("node");
+        assert!(
+            out.status.success(),
+            "hybrid btree fast leaf-run Node execution failed:\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
 }

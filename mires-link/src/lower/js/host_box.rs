@@ -1,7 +1,9 @@
 //! Direct GC'd JS object box lowering (`mires.host.box*` markers for `mires::HostBox<T>`).
 
+use std::collections::BTreeSet;
 use std::fmt;
 
+use crate::item::JsName;
 use crate::jir::decline::OpClass;
 use mires_jir_ssa::repr::{Op, OpKind, ValueId};
 use mires_jsast::jsast::{self, BinOp, Expr};
@@ -15,6 +17,77 @@ use mires_object::jir::types::{
 use mires_runtime::rt_helper::ShimHelper;
 
 use super::{decline, value, JsCx, Res};
+
+/// Typed namespace prefixes encoded inside `WholeProgramPlans::readonly_callees` for
+/// `HostBox`-specific interprocedural facts (`SharedSafe`, `MutSafe`, `NoopDropGlue`,
+/// `IdentityMarshal`). Every prefix starts with `#hb:`, which is not a valid JS identifier
+/// and therefore can never match `Expr::Ident` lookups in `loop_opt` or `post_opt`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum HostBoxStreamlineKey {
+    /// Callee has no transitive `BoxMut`/`BoxTake`/`BoxDrop`/`box_replace` or opaque call
+    /// (safe to streamline `HostIntrinsic::BoxRef`, skipping `$b += 1 / -= 1` and `try/catch`).
+    SharedSafe,
+    /// Callee has no transitive `HostBox` borrow/take/drop/val/alive or opaque call
+    /// (safe to streamline `HostIntrinsic::BoxMut`, skipping `$b = -1 / = 0` and `try/catch`).
+    MutSafe,
+    /// Drop glue proven to execute zero observable effects, unwinds, or aborts (safe to omit
+    /// `FinalizationRegistry` registration and post-borrow drop calls).
+    NoopDropGlue,
+    /// `BodySemantic::JsMarshalFromJs` intrinsic proven to lower to `function ($p0) { return $p0; }`.
+    IdentityMarshal,
+}
+
+impl HostBoxStreamlineKey {
+    const ROOT_PREFIX: &'static str = "#hb:";
+    const SHARED_PREFIX: &'static str = "#hb:ref:";
+    const MUT_PREFIX: &'static str = "#hb:mut:";
+    const NOOP_DROP_PREFIX: &'static str = "#hb:nd:";
+    const IDENTITY_MARSHAL_PREFIX: &'static str = "#hb:id:";
+
+    const fn prefix(self) -> &'static str {
+        match self {
+            Self::SharedSafe => Self::SHARED_PREFIX,
+            Self::MutSafe => Self::MUT_PREFIX,
+            Self::NoopDropGlue => Self::NOOP_DROP_PREFIX,
+            Self::IdentityMarshal => Self::IDENTITY_MARSHAL_PREFIX,
+        }
+    }
+
+    #[must_use]
+    pub(crate) fn encode(self, callee: &str) -> JsName {
+        let prefix = self.prefix();
+        let mut out = String::with_capacity(prefix.len() + callee.len());
+        out.push_str(prefix);
+        out.push_str(callee);
+        JsName::new(out)
+    }
+
+    #[inline]
+    #[must_use]
+    pub(crate) fn has_any_encoded(set: &BTreeSet<JsName>) -> bool {
+        // ASCII `#` (35) sorts strictly before all valid JS identifiers (`$`, `A..Z`, `_`, `a..z`).
+        set.first()
+            .is_some_and(|first| first.as_str().starts_with(Self::ROOT_PREFIX))
+    }
+
+    #[must_use]
+    pub(crate) fn contains(self, set: &BTreeSet<JsName>, callee: &str) -> bool {
+        if !Self::has_any_encoded(set) {
+            return false;
+        }
+        set.contains(self.encode(callee).as_str())
+    }
+
+    /// Extracts the underlying callee link name if `entry` is any encoded [`Self`] key.
+    #[must_use]
+    pub(crate) fn decode_callee(entry: &str) -> Option<&str> {
+        entry
+            .strip_prefix(Self::SHARED_PREFIX)
+            .or_else(|| entry.strip_prefix(Self::MUT_PREFIX))
+            .or_else(|| entry.strip_prefix(Self::NOOP_DROP_PREFIX))
+            .or_else(|| entry.strip_prefix(Self::IDENTITY_MARSHAL_PREFIX))
+    }
+}
 
 /// Mutability of a `HostBox` borrow marker (`mires.host.boxref` vs `mires.host.boxmut`).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -496,7 +569,7 @@ fn lower_box_new(cx: &mut JsCx<'_>, args: &[ValueId]) -> Res<Expr> {
             let val_ty = cx.ty_of(*val)?;
             let val_expr = cx.expr_of(*val)?;
             let mut rt_args = vec![val_expr];
-            if let Some(drop_cb) = box_drop_callback(cx, val_ty)? {
+            if let Some(drop_cb) = box_drop_callback(cx, val_ty, Some(*val))? {
                 rt_args.push(drop_cb);
             }
             Ok(jsast::rt_call(ShimHelper::BoxNew.name(), rt_args))
@@ -506,7 +579,7 @@ fn lower_box_new(cx: &mut JsCx<'_>, args: &[ValueId]) -> Res<Expr> {
             let val_expr = cx.expr_of(*val)?;
             let prev_expr = cx.expr_of(*prev)?;
             let mut rt_args = vec![prev_expr, val_expr];
-            if let Some(drop_cb) = box_drop_callback(cx, val_ty)? {
+            if let Some(drop_cb) = box_drop_callback(cx, val_ty, Some(*val))? {
                 rt_args.push(drop_cb);
             }
             Ok(jsast::rt_call(ShimHelper::BoxReplace.name(), rt_args))
@@ -519,11 +592,11 @@ fn lower_box_new(cx: &mut JsCx<'_>, args: &[ValueId]) -> Res<Expr> {
 }
 
 /// Builds the optional `($v) => drop_glue(ref_of_v)` callback for `mires.host.boxnew`, returning
-/// `Ok(None)` when `val_ty` has no observable drop effect (including native `String` / `Vec`,
-/// committed `rcfree` `Rc`/`Arc`, and plain structs/enums/closures with no-op drop under the
-/// active `HeapPlan` / `rcfree` plans).
-fn box_drop_callback(cx: &JsCx<'_>, val_ty: TypeId) -> Res<Option<Expr>> {
-    if !super::host::needs_observable_drop(cx, val_ty) {
+/// `Ok(None)` when `val` / `val_ty` has no observable drop effect (including native `String` /
+/// `Vec`, committed `rcfree` `Rc`/`Arc`, proven no-op drop glues, and value-sensitive local
+/// drop-free aggregates/unsized trait objects under the active plans).
+fn box_drop_callback(cx: &JsCx<'_>, val_ty: TypeId, val: Option<ValueId>) -> Res<Option<Expr>> {
+    if !super::host::needs_observable_drop_val(cx, val_ty, val) {
         return Ok(None);
     }
     let peeled = cx.table.peeled(val_ty);
@@ -570,7 +643,7 @@ struct BorrowClosureDrop {
 
 fn borrow_closure_drop(cx: &JsCx<'_>, closure: ValueId) -> Res<Option<BorrowClosureDrop>> {
     let closure_ty = cx.ty_of(closure)?;
-    if !super::host::needs_observable_drop(cx, closure_ty) {
+    if !super::host::needs_observable_drop_val(cx, closure_ty, Some(closure)) {
         return Ok(None);
     }
     let peeled = cx.table.peeled(closure_ty);
@@ -703,7 +776,11 @@ fn ref_of_box_cell(cx: &JsCx<'_>, inner_ty: TypeId, cell: Expr) -> Expr {
     }
 }
 
-fn lower_readonly_shared_borrow(cx: &mut JsCx<'_>, mut prep: PreparedBoxBorrow) -> Expr {
+fn lower_streamlined_borrow(
+    cx: &mut JsCx<'_>,
+    kind: BoxBorrowKind,
+    mut prep: PreparedBoxBorrow,
+) -> Expr {
     let mut seq_steps: Vec<Expr> = Vec::new();
     if let Some(setup_expr) = prep.setup {
         seq_steps.push(setup_expr);
@@ -717,6 +794,12 @@ fn lower_readonly_shared_borrow(cx: &mut JsCx<'_>, mut prep: PreparedBoxBorrow) 
         }
     };
     let borrow_prop = ptr::prop(c_expr.clone(), PtrProp::Buf);
+    let state_ok = match kind {
+        BoxBorrowKind::Shared => jsast::binary(BinOp::Ge, borrow_prop.clone(), jsast::num(0.0)),
+        BoxBorrowKind::Mutable => {
+            jsast::binary(BinOp::StrictEq, borrow_prop.clone(), jsast::num(0.0))
+        }
+    };
     let valid_cell = jsast::binary(
         BinOp::And,
         c_expr.clone(),
@@ -724,13 +807,19 @@ fn lower_readonly_shared_borrow(cx: &mut JsCx<'_>, mut prep: PreparedBoxBorrow) 
             BinOp::And,
             jsast::binary(
                 BinOp::StrictEq,
-                jsast::unary(jsast::UnOp::TypeOf, borrow_prop.clone()),
+                jsast::unary(jsast::UnOp::TypeOf, borrow_prop),
                 jsast::string("number"),
             ),
-            jsast::binary(BinOp::Ge, borrow_prop, jsast::num(0.0)),
+            state_ok,
         ),
     );
-    let err_call = jsast::rt_call(ShimHelper::BoxVal.name(), vec![c_expr.clone()]);
+    let err_call = match kind {
+        BoxBorrowKind::Shared => jsast::rt_call(ShimHelper::BoxVal.name(), vec![c_expr.clone()]),
+        BoxBorrowKind::Mutable => jsast::rt_call(
+            ShimHelper::BoxMut.name(),
+            vec![c_expr.clone(), jsast::undefined()],
+        ),
+    };
     let validated_ref = if cx.table.is_zst(prep.inner_ty) {
         jsast::cond(
             valid_cell,
@@ -886,34 +975,52 @@ fn emit_inline_borrow_stmts(
     (stmts, result_expr)
 }
 
-/// Whether `callee_name` is proven read-only and non-reentrant with respect to `HostBox`
-/// (either via whole-program `readonly_callees` or a pure stdlib `rc_cell_ops` borrow/deref op).
-fn is_readonly_shared_callee(cx: &JsCx<'_>, callee_name: &str) -> bool {
-    if cx
-        .plans
-        .readonly_callees
-        .is_some_and(|ro| ro.contains(callee_name))
-    {
-        return true;
+/// Whether `callee_name` is proven non-reentrant with respect to `HostBox` for a borrow of `kind`:
+/// - `Shared`: no transitive `BoxMut`/`BoxTake`/`BoxDrop`/`box_replace` or opaque call
+///   (`SharedSafe`/`MutSafe`, whole-program `readonly_callees`, or non-reentrant `rc_cell_ops`).
+/// - `Mutable`: no transitive `HostBox` borrow/take/drop/val/alive or opaque call (`MutSafe`).
+fn is_streamlined_borrow_callee(cx: &JsCx<'_>, kind: BoxBorrowKind, callee_name: &str) -> bool {
+    match kind {
+        BoxBorrowKind::Shared => {
+            if cx.plans.readonly_callees.is_some_and(|ro| {
+                ro.contains(callee_name)
+                    || HostBoxStreamlineKey::SharedSafe.contains(ro, callee_name)
+                    || HostBoxStreamlineKey::MutSafe.contains(ro, callee_name)
+            }) {
+                return true;
+            }
+            cx.plans
+                .repr
+                .rc_cell_ops
+                .and_then(|ops| ops.get(callee_name))
+                .is_some_and(|inline| {
+                    matches!(
+                        inline.op,
+                        mires_object::jir::semantic::StandardOperation::RefCellBorrow
+                            | mires_object::jir::semantic::StandardOperation::RefCellRefDeref
+                            | mires_object::jir::semantic::StandardOperation::RefCellBorrowMut
+                            | mires_object::jir::semantic::StandardOperation::RefCellRefMutDeref
+                            | mires_object::jir::semantic::StandardOperation::RefCellRefMutDerefMut
+                            | mires_object::jir::semantic::StandardOperation::RefCellReplace
+                            | mires_object::jir::semantic::StandardOperation::RefCellGetMut
+                            | mires_object::jir::semantic::StandardOperation::RefCellNew
+                            | mires_object::jir::semantic::StandardOperation::RefCellIntoInner
+                            | mires_object::jir::semantic::StandardOperation::RcDeref
+                            | mires_object::jir::semantic::StandardOperation::RcClone
+                            | mires_object::jir::semantic::StandardOperation::RcNew
+                    )
+                })
+        }
+        BoxBorrowKind::Mutable => cx
+            .plans
+            .readonly_callees
+            .is_some_and(|ro| HostBoxStreamlineKey::MutSafe.contains(ro, callee_name)),
     }
-    cx.plans
-        .repr
-        .rc_cell_ops
-        .and_then(|ops| ops.get(callee_name))
-        .is_some_and(|inline| {
-            matches!(
-                inline.op,
-                mires_object::jir::semantic::StandardOperation::RefCellBorrow
-                    | mires_object::jir::semantic::StandardOperation::RefCellRefDeref
-                    | mires_object::jir::semantic::StandardOperation::RcDeref
-                    | mires_object::jir::semantic::StandardOperation::RcClone
-            )
-        })
 }
 
 /// Lowers `mires.host.boxref` / `mires.host.boxmut` without allocating a throwaway JS arrow
-/// closure: readonly shared borrows inline the validity check directly; general shared and
-/// mutable borrows emit an inline `try { ... } catch { restore; throw; }`.
+/// closure: non-reentrant borrows inline the validity check directly without `$b` mutation or
+/// `try/catch`; general shared and mutable borrows emit an inline `try { ... } catch { restore; throw; }`.
 pub(super) fn lower_borrow_stmt(
     cx: &mut JsCx<'_>,
     op: &Op,
@@ -923,14 +1030,13 @@ pub(super) fn lower_borrow_stmt(
     let prep = prepare_box_borrow(cx, kind, args)?;
     let is_inline = op.result.is_some_and(|r| cx.is_inline(r));
     let is_zst_result = op.result.is_some_and(|r| cx.is_zst_value(r));
-    let is_readonly_shared = kind == BoxBorrowKind::Shared
-        && prep.drop_info.is_none()
+    let is_streamlined = prep.drop_info.is_none()
         && matches!(
             prep.callee.as_ref(),
-            Expr::Ident(name) if is_readonly_shared_callee(cx, name.as_str())
+            Expr::Ident(name) if is_streamlined_borrow_callee(cx, kind, name.as_str())
         );
-    if is_readonly_shared {
-        let expr = lower_readonly_shared_borrow(cx, prep);
+    if is_streamlined {
+        let expr = lower_streamlined_borrow(cx, kind, prep);
         if is_zst_result {
             let stmts = vec![jsast::expr_stmt(expr)];
             return Ok(if is_inline {
@@ -954,21 +1060,19 @@ pub(super) fn lower_borrow_stmt(
 /// expression position.
 fn lower_box_borrow(cx: &mut JsCx<'_>, kind: BoxBorrowKind, args: &[ValueId]) -> Res<Expr> {
     let mut prep = prepare_box_borrow(cx, kind, args)?;
-    // Fast path for non-reentrant shared borrows (`HostIntrinsic::BoxRef`): when the direct
-    // closure/fn callee is proven read-only (`cx.plans.readonly_callees`) and needs no drop, it
-    // makes no heap writes, no host/HostBox calls, and cannot re-enter `box_mut`/`box_take`/
-    // `box_drop` or observe `cell.$b`. Inline the exact validity check (`c && typeof c.$b ===
-    // "number" && c.$b >= 0`) and call `callee(env?, ref_of_cell)` directly — zero arrow
-    // allocation, zero `try/catch`, zero `__rt.box_ref` overhead, while delegating invalid/taken/
-    // mut-borrowed handles to `__rt.box_val(c)` for bit-identical error types and messages.
-    let is_readonly_shared = kind == BoxBorrowKind::Shared
-        && prep.drop_info.is_none()
+    // Fast path for non-reentrant borrows: when the direct closure/fn callee is proven safe for
+    // `kind` (`SharedSafe` / `MutSafe` / `readonly_callees`) and needs no drop, it cannot observe
+    // `cell.$b` or violate borrow rules. Inline the exact validity check and call
+    // `callee(env?, ref_of_cell)` directly — zero arrow allocation, zero `try/catch`, zero
+    // `$b` counter traffic, delegating invalid/taken/borrow-conflict handles to `__rt.box_val` /
+    // `__rt.box_mut` for bit-identical error types and messages.
+    let is_streamlined = prep.drop_info.is_none()
         && matches!(
             prep.callee.as_ref(),
-            Expr::Ident(name) if is_readonly_shared_callee(cx, name.as_str())
+            Expr::Ident(name) if is_streamlined_borrow_callee(cx, kind, name.as_str())
         );
-    if is_readonly_shared {
-        return Ok(lower_readonly_shared_borrow(cx, prep));
+    if is_streamlined {
+        return Ok(lower_streamlined_borrow(cx, kind, prep));
     }
     if prep.drop_info.is_some() {
         let (mut stmts, res) = emit_inline_borrow_stmts(cx, kind, prep, true);
@@ -4677,6 +4781,332 @@ console.log("RAW_TO_FROM_JS_OK");
             out.status.success(),
             "node failed:\nstdout: {}\nstderr: {}\njs:\n{js}",
             String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "end-to-end fixture verifying SharedSafe, MutSafe, NoopDropGlue lowering and Node runtime execution"
+    )]
+    fn streamlined_box_ref_box_mut_reentrancy_keys_and_noop_box_new_execute_in_node() {
+        use std::sync::Arc;
+        use test_node::Node;
+
+        let mut interns = build_interns();
+        let s_boxref = interns.intern_str("mires.host.boxref");
+        let s_boxmut = interns.intern_str("mires.host.boxmut");
+        let s_boxnew = interns.intern_str("mires.host.boxnew");
+        let s_marker = interns.intern_str("host_box_marker");
+
+        let t_u32 = TypeId(990);
+        let t_ref_u32 = TypeId(991);
+        let t_mut_u32 = TypeId(992);
+        let t_box = TypeId(993);
+        let t_cl_shared = TypeId(994);
+        let t_cl_mut = TypeId(995);
+        let t_noop_val = TypeId(996);
+        let t_real_val = TypeId(997);
+
+        let d_cl_shared = def(994);
+        let d_cl_mut = def(995);
+
+        interns.intern_type(base_desc(
+            t_u32,
+            TypeKind::Integer {
+                signed: false,
+                width: mires_object::jir::types::IntWidth::W32,
+            },
+            false,
+            false,
+            false,
+        ));
+        interns.intern_type(base_desc(
+            t_ref_u32,
+            TypeKind::Reference {
+                mutable: false,
+                pointee: t_u32,
+            },
+            false,
+            false,
+            false,
+        ));
+        interns.intern_type(base_desc(
+            t_mut_u32,
+            TypeKind::Reference {
+                mutable: true,
+                pointee: t_u32,
+            },
+            false,
+            false,
+            false,
+        ));
+        let s_host_box = interns.intern_str("HostBox");
+        interns.intern_type(base_desc(
+            t_box,
+            TypeKind::Adt {
+                def: def(993),
+                args: vec![t_u32],
+                abi: mires_object::jir::types::NominalAbi::Transparent,
+                boundary: mires_object::jir::types::PinnedBoundary::Host,
+                kind: AdtKind::Struct {
+                    name: s_host_box,
+                    fields: mires_object::index_vec::IndexVec::new(),
+                    meta: mires_object::jir::types::StructMeta::default(),
+                },
+            },
+            false,
+            false,
+            false,
+        ));
+        interns.intern_type(base_desc(
+            t_cl_shared,
+            TypeKind::Closure {
+                def: d_cl_shared,
+                upvars: Vec::new(),
+                fn_pointer_shim: None,
+            },
+            false,
+            false,
+            true,
+        ));
+        interns.intern_type(base_desc(
+            t_cl_mut,
+            TypeKind::Closure {
+                def: d_cl_mut,
+                upvars: Vec::new(),
+                fn_pointer_shim: None,
+            },
+            false,
+            false,
+            true,
+        ));
+        let mut d_noop_val = base_desc(t_noop_val, TypeKind::Tuple(vec![t_u32]), true, true, false);
+        d_noop_val.layout.drop = mires_object::jir::types::DropKind::Own;
+        interns.intern_type(d_noop_val);
+        let mut d_real_val = base_desc(t_real_val, TypeKind::Tuple(vec![t_u32]), true, true, false);
+        d_real_val.layout.drop = mires_object::jir::types::DropKind::Own;
+        interns.intern_type(d_real_val);
+
+        let mut items = ItemIndex::new();
+        items.insert(
+            ItemId {
+                definition: d_cl_shared,
+                instantiation: t_cl_shared.0,
+            },
+            ItemEntry {
+                name: "shared_only_cl".to_owned(),
+                params: Some(2),
+                caller_location: false,
+                caller_location_def: None,
+                is_core: false,
+                is_zst_closure_receiver: true,
+                standard: None,
+                arguments: vec![t_cl_shared, t_ref_u32],
+                result: Some(t_u32),
+            },
+        );
+        items.insert(
+            ItemId {
+                definition: d_cl_mut,
+                instantiation: t_cl_mut.0,
+            },
+            ItemEntry {
+                name: "mut_safe_cl".to_owned(),
+                params: Some(2),
+                caller_location: false,
+                caller_location_def: None,
+                is_core: false,
+                is_zst_closure_receiver: true,
+                standard: None,
+                arguments: vec![t_cl_mut, t_mut_u32],
+                result: Some(t_u32),
+            },
+        );
+        let mut drop_glue = DropGlueIndex::new();
+        drop_glue.insert(t_noop_val, "drop_noop_box".to_owned());
+        drop_glue.insert(t_real_val, "drop_real_box".to_owned());
+
+        let ro_callees = Arc::new(BTreeSet::from([
+            HostBoxStreamlineKey::SharedSafe.encode("shared_only_cl"),
+            HostBoxStreamlineKey::SharedSafe.encode("mut_safe_cl"),
+            HostBoxStreamlineKey::MutSafe.encode("mut_safe_cl"),
+            HostBoxStreamlineKey::NoopDropGlue.encode("drop_noop_box"),
+        ]));
+        let plans = WholeProgramPlans {
+            items: &items,
+            drop_glue: &drop_glue,
+            readonly_callees: Some(&ro_callees),
+            ..WholeProgramPlans::default()
+        };
+
+        let mut b = FuncBuilder::new(
+            item(999),
+            Signature {
+                abi: AbiSignature {
+                    parameters: 3,
+                    spread: None,
+                    caller_location: false,
+                    inline: InlineHint::None,
+                },
+                arguments: vec![t_box, t_noop_val, t_real_val],
+                result: t_u32,
+            },
+        );
+        let e = FuncBuilder::ENTRY;
+        let p_cell = b.param(t_box, NO_ORIGIN);
+        let p_noop = b.param(t_noop_val, NO_ORIGIN);
+        let p_real = b.param(t_real_val, NO_ORIGIN);
+        let v_cl_shared = b.op(
+            e,
+            OpKind::Const(mires_object::jir::semantic::ConstTree::Unit),
+            t_cl_shared,
+            NO_ORIGIN,
+        );
+        let v_cl_mut = b.op(
+            e,
+            OpKind::Const(mires_object::jir::semantic::ConstTree::Unit),
+            t_cl_mut,
+            NO_ORIGIN,
+        );
+        let mk_call = |h: u64, section, args| OpKind::Call {
+            callee: crate::jir::repr::RCallee::Direct {
+                item: item(h),
+                link_name: s_marker,
+            },
+            args,
+            track_caller: CallerLocation::None,
+            semantic: CallSemantic::Host(HostPayload::Marker {
+                section,
+                def: def(h),
+                helpers: Vec::new(),
+            }),
+        };
+        let r_ref_shared = b.op(
+            e,
+            mk_call(1001, s_boxref, vec![p_cell, v_cl_shared]),
+            t_u32,
+            NO_ORIGIN,
+        );
+        let _r_mut_safe = b.op(
+            e,
+            mk_call(1002, s_boxmut, vec![p_cell, v_cl_mut]),
+            t_u32,
+            NO_ORIGIN,
+        );
+        let _r_mut_failclosed = b.op(
+            e,
+            mk_call(1003, s_boxmut, vec![p_cell, v_cl_shared]),
+            t_u32,
+            NO_ORIGIN,
+        );
+        let _r_box_noop = b.op(e, mk_call(1004, s_boxnew, vec![p_noop]), t_box, NO_ORIGIN);
+        let _r_box_real = b.op(e, mk_call(1005, s_boxnew, vec![p_real]), t_box, NO_ORIGIN);
+        b.terminate(e, RTerm::Return(Some(r_ref_shared)));
+        let func = b.finish();
+        let mut plan = Plan::default();
+        plan.names.insert(p_cell, "cell".to_owned());
+        plan.names.insert(p_noop, "v_noop".to_owned());
+        plan.names.insert(p_real, "v_real".to_owned());
+
+        let opts = Opts::default().with_optimizer(crate::opts::OptimizerConfig::on());
+        let summary = empty_summary();
+        let mut cx = JsCx::for_test(
+            &func,
+            &plan,
+            &interns.types,
+            &interns,
+            &opts,
+            &summary,
+            TestLowerConfig {
+                plans: &plans,
+                ..TestLowerConfig::default()
+            },
+        );
+        let ops = &func.blocks[e].plain_ops;
+        // 1. BoxRef with SharedSafe streamlines (no try/catch, no $b++/$b--).
+        let crate::lower::js::call::Lowered::Value(pre_ref, expr_ref) =
+            crate::lower::js::host::lower_call_lowered(&mut cx, &ops[2]).unwrap()
+        else {
+            panic!("expected streamlined BoxRef");
+        };
+        assert!(pre_ref.is_empty());
+        let js_ref = jsast::expr_to_string(&expr_ref);
+        assert!(
+            !js_ref.contains("try")
+                && js_ref.contains("shared_only_cl(")
+                && js_ref.contains("__rt.box_val("),
+            "SharedSafe BoxRef must streamline without try/catch: {js_ref}"
+        );
+
+        // 2. BoxMut with MutSafe streamlines (checks $b === 0, delegates error to __rt.box_mut, no try/catch).
+        let crate::lower::js::call::Lowered::Value(pre_mut, expr_mut) =
+            crate::lower::js::host::lower_call_lowered(&mut cx, &ops[3]).unwrap()
+        else {
+            panic!("expected streamlined BoxMut");
+        };
+        assert!(pre_mut.is_empty());
+        let js_mut_safe = jsast::expr_to_string(&expr_mut);
+        assert!(
+            !js_mut_safe.contains("try")
+                && js_mut_safe.contains("mut_safe_cl(")
+                && js_mut_safe.contains("=== 0")
+                && js_mut_safe.contains("__rt.box_mut("),
+            "MutSafe BoxMut must streamline without try/catch: {js_mut_safe}"
+        );
+
+        // 3. BoxMut with ONLY SharedSafe (NOT MutSafe) MUST fail closed and emit try/catch + $b = -1/0.
+        let crate::lower::js::call::Lowered::Value(pre_fc, _) =
+            crate::lower::js::host::lower_call_lowered(&mut cx, &ops[4]).unwrap()
+        else {
+            panic!("expected fail-closed BoxMut");
+        };
+        let js_mut_fc = jsast::program_to_string(&pre_fc);
+        assert!(
+            js_mut_fc.contains("try {") && js_mut_fc.contains("= -1") && js_mut_fc.contains("= 0"),
+            "SharedSafe-only BoxMut MUST fail closed with try/catch and $b = -1/0:\n{js_mut_fc}"
+        );
+
+        // 4. BoxNew with NoopDropGlue omits drop callback (skips FinalizationRegistry); real drop keeps it.
+        let js_new_noop = jsast::expr_to_string(&lower_call(&mut cx, &ops[5]).unwrap());
+        let js_new_real = jsast::expr_to_string(&lower_call(&mut cx, &ops[6]).unwrap());
+        assert_eq!(js_new_noop, "__rt.box_new(v_noop)");
+        assert_eq!(
+            js_new_real,
+            "__rt.box_new(v_real, ($v) => drop_real_box($v))"
+        );
+
+        // 5. Execute streamlined BoxRef and BoxMut in Node against real runtime/shim.js.
+        let script = format!(
+            "{RUNTIME}\n\
+             const assert = require('node:assert/strict');\n\
+             function shared_only_cl(_env, r) {{ return r.$b[r.$o] + 1; }}\n\
+             function mut_safe_cl(_env, r) {{ r.$b[r.$o] += 5; return r.$b[r.$o]; }}\n\
+             function do_ref(cell) {{ return {js_ref}; }}\n\
+             function do_mut(cell) {{ return {js_mut_safe}; }}\n\
+             const b = __rt.box_new(10);\n\
+             assert.strictEqual(do_ref(b), 11);\n\
+             assert.strictEqual(b.$b, 0);\n\
+             assert.strictEqual(do_mut(b), 15);\n\
+             assert.strictEqual(b.$b, 0);\n\
+             assert.strictEqual(b.$v, 15);\n\
+             assert.throws(() => do_ref(null), TypeError);\n\
+             assert.throws(() => do_mut(null), TypeError);\n\
+             b.$b = 1;\n\
+             assert.strictEqual(do_ref(b), 16);\n\
+             assert.throws(() => do_mut(b), /already borrowed/);\n\
+             b.$b = -1;\n\
+             assert.throws(() => do_ref(b), /already mutably borrowed/);\n\
+             assert.throws(() => do_mut(b), /already borrowed/);\n\
+             b.$b = -2;\n\
+             assert.throws(() => do_ref(b), /taken or dropped/);\n\
+             assert.throws(() => do_mut(b), /taken or dropped/);\n"
+        );
+        let out = test_node::run(Node::Stdin(&script)).expect("node");
+        assert!(
+            out.status.success(),
+            "streamlined BoxRef/BoxMut Node execution failed:\n{}",
             String::from_utf8_lossy(&out.stderr)
         );
     }

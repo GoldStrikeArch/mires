@@ -520,8 +520,7 @@ impl<'a> JsCx<'a> {
                 ))
             }
             OpKind::Cast { kind, v, from, to } => {
-                if self.is_host_utf16()
-                    && self.heap().native_string_enabled()
+                if self.heap().native_string_enabled()
                     && !self.is_fat_str()
                     && matches!(
                         kind,
@@ -539,11 +538,12 @@ impl<'a> JsCx<'a> {
                     .is_some_and(|&join_item| {
                         self.abi_plan()
                             .is_none_or(|abi| abi.call_signature(join_item).is_none())
-                    }) || crate::analysis::host_str_region::is_elided_fresh_chars_len_cast(
-                        self.func,
-                        self.interns,
-                        result,
-                    ))
+                    }) || (self.is_host_utf16()
+                        && crate::analysis::host_str_region::is_elided_fresh_chars_len_cast(
+                            self.func,
+                            self.interns,
+                            result,
+                        )))
                 {
                     Ok(jsast::undefined())
                 } else if let Some(super::super::ptr::PtrToIntRootPlan::AlignMask {
@@ -1016,15 +1016,30 @@ impl<'a> JsCx<'a> {
                     continue;
                 }
                 if let OpKind::SetField { base, v: rhs, .. } = &op.kind {
-                    if *base == v && *rhs != v && !self.table.needs_clone(self.func.values[*rhs].ty)
-                    {
-                        continue;
+                    if *base == v && *rhs != v {
+                        let rhs_ty = self.func.values[*rhs].ty;
+                        let rhs_safe = !self.table.needs_clone(rhs_ty)
+                            || (self.non_scalar_use_count(*rhs) == 1
+                                && self
+                                    .fresh_owned_source_origin(
+                                        *rhs,
+                                        &mut fresh_cache,
+                                        0,
+                                        &mut Vec::new(),
+                                    )
+                                    .is_some_and(|rhs_origin| {
+                                        rhs_origin == bb
+                                            || !self.can_reach_without(bb, bb, rhs_origin)
+                                    }));
+                        if rhs_safe {
+                            continue;
+                        }
                     }
                 }
                 if let OpKind::BorrowView {
                     root: Root::Value(r),
                     path,
-                    mutable: false,
+                    ..
                 } = &op.kind
                 {
                     if *r == v
@@ -1155,12 +1170,48 @@ impl<'a> JsCx<'a> {
         count
     }
 
+    /// Returns `true` iff `target` is reachable from `from`'s successors without entering `stop`.
+    fn can_reach_without(
+        &self,
+        from: mires_jir_ssa::repr::RBlockId,
+        target: mires_jir_ssa::repr::RBlockId,
+        stop: mires_jir_ssa::repr::RBlockId,
+    ) -> bool {
+        let n_blocks = self.func.blocks.len();
+        let mut seen = vec![false; n_blocks];
+        let mut work: Vec<mires_jir_ssa::repr::RBlockId> = Vec::new();
+        for succ in self.func.blocks[from].term.successors() {
+            let si = succ.0 as usize;
+            if succ != stop && si < n_blocks && !seen[si] {
+                if succ == target {
+                    return true;
+                }
+                seen[si] = true;
+                work.push(succ);
+            }
+        }
+        while let Some(cur) = work.pop() {
+            for succ in self.func.blocks[cur].term.successors() {
+                let si = succ.0 as usize;
+                if succ != stop && si < n_blocks && !seen[si] {
+                    if succ == target {
+                        return true;
+                    }
+                    seen[si] = true;
+                    work.push(succ);
+                }
+            }
+        }
+        false
+    }
+
     /// Returns `Some(origin_bb)` when `v` is provably a freshly owned baseline value originating
     /// in `origin_bb` (move-only `needs_drop` entry parameter, `Copy`, `Call`/`Invoke` returning a
-    /// fresh owned/container type, `read_via_copy`/`volatile_load`, disjoint `Aggregate` of fresh
-    /// fields, `Repeat` of non-clone, `Move`/`Transmute` of single-use fresh, disjoint `Field` of
-    /// fresh aggregate, or non-loop merge block param whose incoming edges are all single-use
-    /// fresh). Fails closed (`None`) on cycles, depth overflow, or unverified sources.
+    /// fresh owned/container type, `read_via_copy`/`volatile_load`, moved `Vec::into_iter()`
+    /// element `Deref`, disjoint `Aggregate` of fresh fields, `Repeat` of non-clone,
+    /// `Move`/`Transmute` of single-use fresh, disjoint `Field` of fresh aggregate, or merge block
+    /// param whose every incoming edge passes a single-use fresh value recreated before re-entry).
+    /// Fails closed (`None`) on cycles, depth overflow, or unverified sources.
     fn fresh_owned_source_origin(
         &self,
         v: ValueId,
@@ -1210,43 +1261,35 @@ impl<'a> JsCx<'a> {
             for (bb, block) in self.func.blocks.iter_enumerated() {
                 if bb.0 != 0 {
                     if let Some(pos) = block.params.iter().position(|&p| p == v) {
-                        // Acyclic merge block parameter: fail closed if `bb` can reach itself.
-                        let n_blocks = self.func.blocks.len();
-                        let mut seen = vec![false; n_blocks];
-                        let mut work: Vec<RBlockId> = block.term.successors();
-                        for &s in &work {
-                            if (s.0 as usize) < n_blocks {
-                                seen[s.0 as usize] = true;
-                            }
-                        }
-                        while let Some(cur) = work.pop() {
-                            if cur == bb {
-                                return None;
-                            }
-                            for succ in self.func.blocks[cur].term.successors() {
-                                if (succ.0 as usize) < n_blocks && !seen[succ.0 as usize] {
-                                    seen[succ.0 as usize] = true;
-                                    work.push(succ);
-                                }
-                            }
-                        }
+                        // Merge block parameter (including loop-body merges): every incoming edge
+                        // `pred_bb -> bb` must pass a single-use fresh value whose `arg_origin`
+                        // separates `bb` from `pred_bb`, so re-entering `bb` always re-executes a
+                        // fresh definition on whichever edge is taken.
                         let mut incoming = 0usize;
-                        for pred_blk in &self.func.blocks {
+                        for (pred_bb, pred_blk) in self.func.blocks.iter_enumerated() {
                             for (target, args) in pred_blk.term.edges() {
                                 if target != bb {
                                     continue;
                                 }
                                 incoming += 1;
+                                if pred_bb == bb {
+                                    return None;
+                                }
                                 let &arg = args.get(pos)?;
                                 if arg == v || self.non_scalar_use_count(arg) != 1 {
                                     return None;
                                 }
-                                self.fresh_owned_source_origin(
+                                let arg_origin = self.fresh_owned_source_origin(
                                     arg,
                                     fresh_cache,
                                     depth + 1,
                                     visiting,
                                 )?;
+                                if arg_origin == bb
+                                    || self.can_reach_without(bb, pred_bb, arg_origin)
+                                {
+                                    return None;
+                                }
                             }
                         }
                         return (incoming > 0).then_some(bb);
@@ -1256,23 +1299,18 @@ impl<'a> JsCx<'a> {
                     if op.result != Some(v) {
                         continue;
                     }
-                    let owned = match &op.kind {
-                        OpKind::Copy(_) => true,
+                    return match &op.kind {
+                        OpKind::Copy(_) => Some(bb),
                         OpKind::Move(inner)
                         | OpKind::Cast {
                             kind: CastKind::Transmute,
                             v: inner,
                             ..
                         } => {
-                            self.non_scalar_use_count(*inner) == 1
-                                && self
-                                    .fresh_owned_source_origin(
-                                        *inner,
-                                        fresh_cache,
-                                        depth + 1,
-                                        visiting,
-                                    )
-                                    .is_some()
+                            if self.non_scalar_use_count(*inner) != 1 {
+                                return None;
+                            }
+                            self.fresh_owned_source_origin(*inner, fresh_cache, depth + 1, visiting)
                         }
                         OpKind::Field {
                             base,
@@ -1280,43 +1318,47 @@ impl<'a> JsCx<'a> {
                             field,
                         } => {
                             let base_ty = self.func.values[*base].ty;
-                            crate::opt::copy_elide::is_disjoint_field_aggregate_ty(
+                            if !crate::opt::copy_elide::is_disjoint_field_aggregate_ty(
                                 self.table, base_ty,
-                            ) && self.base_has_disjoint_field_use(*base, *variant, *field, v)
-                                && self
-                                    .fresh_owned_source_origin(
-                                        *base,
-                                        fresh_cache,
-                                        depth + 1,
-                                        visiting,
-                                    )
-                                    .is_some()
+                            ) || !self.base_has_disjoint_field_use(*base, *variant, *field, v)
+                            {
+                                return None;
+                            }
+                            self.fresh_owned_source_origin(*base, fresh_cache, depth + 1, visiting)
                         }
                         OpKind::Aggregate {
                             active_field: None,
                             fields,
                             ..
                         } => {
-                            crate::opt::copy_elide::is_disjoint_field_aggregate_ty(self.table, ty)
-                                && fields.iter().all(|&f| {
-                                    let fty = self.func.values[f].ty;
-                                    if !self.table.needs_clone(fty) || self.table.is_zst(fty) {
-                                        return true;
-                                    }
-                                    self.non_scalar_use_count(f) == 1
-                                        && self
-                                            .fresh_owned_source_origin(
-                                                f,
-                                                fresh_cache,
-                                                depth + 1,
-                                                visiting,
-                                            )
-                                            .is_some()
-                                })
+                            if !crate::opt::copy_elide::is_disjoint_field_aggregate_ty(
+                                self.table, ty,
+                            ) {
+                                return None;
+                            }
+                            for &f in fields {
+                                let fty = self.func.values[f].ty;
+                                if !self.table.needs_clone(fty) || self.table.is_zst(fty) {
+                                    continue;
+                                }
+                                if self.non_scalar_use_count(f) != 1 {
+                                    return None;
+                                }
+                                let f_origin = self.fresh_owned_source_origin(
+                                    f,
+                                    fresh_cache,
+                                    depth + 1,
+                                    visiting,
+                                )?;
+                                if f_origin != bb && self.can_reach_without(bb, bb, f_origin) {
+                                    return None;
+                                }
+                            }
+                            Some(bb)
                         }
                         OpKind::Repeat { v: elem, .. } => {
                             let ety = self.func.values[*elem].ty;
-                            !self.table.needs_clone(ety) || self.table.is_zst(ety)
+                            (!self.table.needs_clone(ety) || self.table.is_zst(ety)).then_some(bb)
                         }
                         OpKind::Call {
                             callee:
@@ -1325,14 +1367,24 @@ impl<'a> JsCx<'a> {
                                 | RCallee::Virtual { .. },
                             semantic: CallSemantic::Ordinary | CallSemantic::Standard(_),
                             ..
-                        } => fresh_cache.is_fresh_owned_or_container_ty(self.table, ty),
+                        } => fresh_cache
+                            .is_fresh_owned_or_container_ty(self.table, ty)
+                            .then_some(bb),
                         OpKind::Intrinsic { name, .. } => matches!(
                             self.interns.str(*name),
-                            Some("read_via_copy" | "volatile_load" | "unaligned_volatile_load")
-                        ),
-                        _ => false,
+                            Some(
+                                "read"
+                                    | "read_via_copy"
+                                    | "volatile_load"
+                                    | "unaligned_volatile_load"
+                            )
+                        )
+                        .then_some(bb),
+                        OpKind::Deref(elem_ptr) => {
+                            self.vec_into_iter_moved_elem_origin(v, *elem_ptr, ty, bb)
+                        }
+                        _ => None,
                     };
-                    return owned.then_some(bb);
                 }
                 if let RTerm::Invoke { op, normal, unwind } = &block.term {
                     if op.result == Some(v) {
@@ -1357,6 +1409,781 @@ impl<'a> JsCx<'a> {
         })();
         visiting.pop();
         result
+    }
+
+    /// Structural match for `alloc::vec::into_iter::IntoIter<T, Global>` yielding `elem_ty`
+    /// (requires `needs_drop()` and exact fields `buf`, `cap`, `pos`, `end`, so `slice::Iter` and
+    /// unrelated iterators never match). Returns `Some((buf_field, pos_field, end_field))`.
+    fn vec_into_iter_fields(&self, iter_ty: TypeId, elem_ty: TypeId) -> Option<(u32, u32, u32)> {
+        let peeled = self.table.peeled(iter_ty);
+        let desc = self.table.get(peeled)?;
+        if !desc.layout.needs_drop() {
+            return None;
+        }
+        let TypeKind::Adt {
+            args,
+            kind: AdtKind::Struct { name, fields, .. },
+            ..
+        } = &desc.kind
+        else {
+            return None;
+        };
+        if self.interns.str(*name) != Some("IntoIter") {
+            return None;
+        }
+        if args.first().copied().map(|a| self.table.peeled(a)) != Some(self.table.peeled(elem_ty)) {
+            return None;
+        }
+        let mut buf_f = None;
+        let mut pos_f = None;
+        let mut end_f = None;
+        let mut has_cap = false;
+        for (idx, field) in fields.iter().enumerate() {
+            let mires_object::jir::types::FieldKey::Name(sym) = field.key else {
+                continue;
+            };
+            match self.interns.str(sym) {
+                Some("buf") => buf_f = Some(idx as u32),
+                Some("pos") => pos_f = Some(idx as u32),
+                Some("end") => end_f = Some(idx as u32),
+                Some("cap") => has_cap = true,
+                _ => {}
+            }
+        }
+        has_cap.then_some((buf_f?, pos_f?, end_f?))
+    }
+
+    /// Fail-closed verifier for `v = OpKind::Deref(elem_ptr)` loading a moved-out element from a
+    /// uniquely owned `Vec::into_iter()` buffer slot whose cursor strictly advances (`+ 1` per
+    /// iteration, bounded by `end`) so each element slot is read at most once.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "audits IntoIter ownership, non-escape of iterator and buffer, and strict monotonic +1 cursor progression"
+    )]
+    fn vec_into_iter_moved_elem_origin(
+        &self,
+        deref_val: ValueId,
+        elem_ptr: ValueId,
+        elem_ty: TypeId,
+        deref_bb: mires_jir_ssa::repr::RBlockId,
+    ) -> Option<mires_jir_ssa::repr::RBlockId> {
+        use mires_jir_ssa::repr::{Proj, RBlockId, RCallee, RTerm};
+        use mires_object::jir::semantic::{BinaryOp, CallSemantic, CastKind, ConstTree, DropGlue};
+
+        let find_op = |val: ValueId| -> Option<(RBlockId, usize, &Op)> {
+            for (bb, block) in self.func.blocks.iter_enumerated() {
+                for (oi, op) in block.plain_ops.iter().enumerate() {
+                    if op.result == Some(val) {
+                        return Some((bb, oi, op));
+                    }
+                }
+            }
+            None
+        };
+
+        let peel_ptr = |mut cur: ValueId| -> ValueId {
+            for _ in 0..8 {
+                let Some((_, _, op)) = find_op(cur) else {
+                    break;
+                };
+                match &op.kind {
+                    OpKind::Copy(s) | OpKind::Move(s) => cur = *s,
+                    OpKind::Cast {
+                        kind:
+                            CastKind::PtrToPtr
+                            | CastKind::PointerCoercion
+                            | CastKind::Subtype
+                            | CastKind::Transmute,
+                        v: s,
+                        ..
+                    } => cur = *s,
+                    OpKind::Field {
+                        base,
+                        variant: None,
+                        field,
+                    } if self
+                        .table
+                        .transparent_field(self.func.values[*base].ty)
+                        .is_some_and(|tf| tf.field.0 == *field) =>
+                    {
+                        cur = *base;
+                    }
+                    _ => break,
+                }
+            }
+            cur
+        };
+
+        let peel_int = |mut cur: ValueId| -> ValueId {
+            for _ in 0..6 {
+                let Some((_, _, op)) = find_op(cur) else {
+                    break;
+                };
+                match &op.kind {
+                    OpKind::Copy(s) | OpKind::Move(s) => cur = *s,
+                    _ => break,
+                }
+            }
+            cur
+        };
+
+        let is_const_pos = |val: ValueId, want: u128| -> bool {
+            let p = peel_int(val);
+            matches!(
+                find_op(p).map(|(_, _, op)| &op.kind),
+                Some(OpKind::Const(ConstTree::Scalar { bits, .. })) if *bits == want
+            )
+        };
+
+        let is_add_const_ge_1 = |val: ValueId, base_idx: ValueId| -> bool {
+            let p = peel_int(val);
+            let add_pair = match find_op(p).map(|(_, _, op)| &op.kind) {
+                Some(OpKind::Binary {
+                    op: BinaryOp::Add | BinaryOp::AddUnchecked,
+                    l,
+                    r,
+                    ..
+                }) => Some((*l, *r)),
+                Some(OpKind::Field {
+                    base,
+                    variant: None,
+                    field: 0,
+                }) => match find_op(peel_int(*base)).map(|(_, _, op)| &op.kind) {
+                    Some(OpKind::Binary {
+                        op: BinaryOp::AddWithOverflow,
+                        l,
+                        r,
+                        ..
+                    }) => Some((*l, *r)),
+                    _ => None,
+                },
+                _ => None,
+            };
+            let Some((l, r)) = add_pair else {
+                return false;
+            };
+            let (lp, rp) = (peel_int(l), peel_int(r));
+            let const_ge_1 = |c: ValueId| -> bool {
+                matches!(
+                    find_op(c).map(|(_, _, op)| &op.kind),
+                    Some(OpKind::Const(ConstTree::Scalar { bits, .. })) if *bits >= 1
+                )
+            };
+            (lp == base_idx && const_ge_1(rp)) || (rp == base_idx && const_ge_1(lp))
+        };
+
+        let ptr_p = peel_ptr(elem_ptr);
+        let (_, _, offset_op) = find_op(ptr_p)?;
+        let (raw_buf, raw_idx) = match &offset_op.kind {
+            OpKind::Binary {
+                op: BinaryOp::Offset,
+                l,
+                r,
+                ..
+            } => (*l, *r),
+            OpKind::Intrinsic { name, args, .. }
+                if matches!(self.interns.str(*name), Some("offset" | "arith_offset"))
+                    && args.len() == 2 =>
+            {
+                (args[0], args[1])
+            }
+            OpKind::RawView {
+                root: Root::Value(b),
+                path,
+                ..
+            }
+            | OpKind::BorrowView {
+                root: Root::Value(b),
+                path,
+                ..
+            } if matches!(path.as_slice(), [Proj::Index(_)]) => {
+                let Proj::Index(i) = path[0] else {
+                    return None;
+                };
+                (*b, i)
+            }
+            _ => return None,
+        };
+
+        let buf_src = peel_ptr(raw_buf);
+        let idx_val = peel_int(raw_idx);
+
+        // Verify `buf_src` derives exclusively from an owned `IntoIter<T, Global>` cell or value
+        // that never escapes and whose buffer is only dereferenced at this single site.
+        enum IterSource {
+            Cell {
+                cell: mires_jir_ssa::repr::CellId,
+                buf_f: u32,
+                pos_f: u32,
+                end_f: u32,
+            },
+            Val {
+                iter_val: ValueId,
+                buf_f: u32,
+            },
+        }
+
+        let iter_source = match find_op(buf_src).map(|(_, _, op)| &op.kind)? {
+            OpKind::Field {
+                base,
+                variant: None,
+                field,
+            } => {
+                let base_ty = self.func.values[*base].ty;
+                let (buf_f, pos_f, end_f) = self.vec_into_iter_fields(base_ty, elem_ty)?;
+                if *field != buf_f {
+                    return None;
+                }
+                if let Some((_, _, load_op)) = find_op(*base) {
+                    if let OpKind::CellLoad(cell) = load_op.kind {
+                        IterSource::Cell {
+                            cell,
+                            buf_f,
+                            pos_f,
+                            end_f,
+                        }
+                    } else {
+                        IterSource::Val {
+                            iter_val: *base,
+                            buf_f,
+                        }
+                    }
+                } else {
+                    IterSource::Val {
+                        iter_val: *base,
+                        buf_f,
+                    }
+                }
+            }
+            OpKind::Deref(buf_ptr) => {
+                let bp = peel_ptr(*buf_ptr);
+                let (_, _, bv_op) = find_op(bp)?;
+                let (Root::Cell(cell), path) = (match &bv_op.kind {
+                    OpKind::BorrowView { root, path, .. } | OpKind::RawView { root, path, .. } => {
+                        (root, path)
+                    }
+                    _ => return None,
+                }) else {
+                    return None;
+                };
+                let cell_ty = self.func.cells.get(*cell)?.ty;
+                let (buf_f, pos_f, end_f) = self.vec_into_iter_fields(cell_ty, elem_ty)?;
+                if !matches!(path.first(), Some(Proj::Field { field, .. }) if *field == buf_f) {
+                    return None;
+                }
+                IterSource::Cell {
+                    cell: *cell,
+                    buf_f,
+                    pos_f,
+                    end_f,
+                }
+            }
+            _ => return None,
+        };
+
+        let is_owned_iter_init = |val: ValueId| -> bool {
+            let vty = self.func.values[val].ty;
+            if self.vec_into_iter_fields(vty, elem_ty).is_none() {
+                return false;
+            }
+            if self.func.blocks[RBlockId(0)].params.contains(&val) {
+                return !self
+                    .func
+                    .blocks
+                    .iter()
+                    .any(|b| b.term.successors().contains(&RBlockId(0)));
+            }
+            for block in &self.func.blocks {
+                for op in &block.plain_ops {
+                    if op.result != Some(val) {
+                        continue;
+                    }
+                    return matches!(
+                        &op.kind,
+                        OpKind::Call {
+                            callee: RCallee::Direct { .. }
+                                | RCallee::Indirect { .. }
+                                | RCallee::Virtual { .. },
+                            semantic: CallSemantic::Ordinary | CallSemantic::Standard(_),
+                            ..
+                        }
+                    );
+                }
+                if let RTerm::Invoke { op, normal, unwind } = &block.term {
+                    if op.result == Some(val) {
+                        return normal.block != unwind.block
+                            && matches!(
+                                &op.kind,
+                                OpKind::Call {
+                                    callee: RCallee::Direct { .. }
+                                        | RCallee::Indirect { .. }
+                                        | RCallee::Virtual { .. },
+                                    semantic: CallSemantic::Ordinary | CallSemantic::Standard(_),
+                                    ..
+                                }
+                            );
+                    }
+                }
+            }
+            false
+        };
+
+        // Track every SSA value derived from `buf` to verify it is only dereferenced at `deref_val`.
+        let mut buf_seeds: std::collections::BTreeSet<ValueId> = std::collections::BTreeSet::new();
+        buf_seeds.insert(buf_src);
+        let mut pos_read_vals: std::collections::BTreeSet<ValueId> =
+            std::collections::BTreeSet::new();
+        let mut pos_write_sites: Vec<(RBlockId, ValueId)> = Vec::new();
+        let mut end_vals: std::collections::BTreeSet<ValueId> = std::collections::BTreeSet::new();
+
+        match iter_source {
+            IterSource::Cell {
+                cell,
+                buf_f,
+                pos_f,
+                end_f,
+            } => {
+                let mut store_count = 0usize;
+                for (bb, block) in self.func.blocks.iter_enumerated() {
+                    for op in &block.plain_ops {
+                        match &op.kind {
+                            OpKind::CellAlloc(c) if *c == cell => {}
+                            OpKind::Drop {
+                                root: Root::Cell(c),
+                                ..
+                            } if *c == cell => {}
+                            OpKind::CellStore { cell: c, v: init } if *c == cell => {
+                                store_count += 1;
+                                if store_count > 1
+                                    || !is_owned_iter_init(*init)
+                                    || self.non_scalar_use_count(*init) != 1
+                                {
+                                    return None;
+                                }
+                            }
+                            OpKind::CellLoad(c) if *c == cell => {
+                                let loaded = op.result?;
+                                // Every use of `loaded` must be a direct field read or no-op drop.
+                                for ub in &self.func.blocks {
+                                    for uop in &ub.plain_ops {
+                                        let mut uses = false;
+                                        uop.kind.for_each_use(|u| {
+                                            if u == loaded {
+                                                uses = true;
+                                            }
+                                        });
+                                        if !uses || Self::is_noop_val_drop(uop, loaded) {
+                                            continue;
+                                        }
+                                        let OpKind::Field {
+                                            base,
+                                            variant: None,
+                                            field,
+                                        } = uop.kind
+                                        else {
+                                            return None;
+                                        };
+                                        if base != loaded {
+                                            return None;
+                                        }
+                                        if let Some(fres) = uop.result {
+                                            if field == buf_f {
+                                                buf_seeds.insert(fres);
+                                            } else if field == pos_f {
+                                                pos_read_vals.insert(fres);
+                                            } else if field == end_f {
+                                                end_vals.insert(fres);
+                                            }
+                                        }
+                                    }
+                                    if ub.invoke_op().is_some_and(|io| {
+                                        let mut u = false;
+                                        io.kind.for_each_use(|x| u |= x == loaded);
+                                        u
+                                    }) {
+                                        return None;
+                                    }
+                                    let mut tu = false;
+                                    ub.term.for_each_use(|x| tu |= x == loaded);
+                                    if tu {
+                                        return None;
+                                    }
+                                }
+                            }
+                            OpKind::BorrowView {
+                                root: Root::Cell(c),
+                                path,
+                                mutable,
+                            }
+                            | OpKind::RawView {
+                                root: Root::Cell(c),
+                                path,
+                                mutable,
+                            } if *c == cell => {
+                                let bv_res = op.result?;
+                                let Some(Proj::Field { field, .. }) = path.first() else {
+                                    return None;
+                                };
+                                for (ubb, ub) in self.func.blocks.iter_enumerated() {
+                                    for uop in &ub.plain_ops {
+                                        let mut uses = false;
+                                        uop.kind.for_each_use(|u| {
+                                            if u == bv_res {
+                                                uses = true;
+                                            }
+                                        });
+                                        if !uses || Self::is_noop_val_drop(uop, bv_res) {
+                                            continue;
+                                        }
+                                        match &uop.kind {
+                                            OpKind::Deref(p) if *p == bv_res => {
+                                                if let Some(dres) = uop.result {
+                                                    if *field == buf_f {
+                                                        buf_seeds.insert(dres);
+                                                    } else if *field == pos_f {
+                                                        pos_read_vals.insert(dres);
+                                                    } else if *field == end_f {
+                                                        end_vals.insert(dres);
+                                                    }
+                                                }
+                                            }
+                                            OpKind::StoreThrough { ptr, v: rhs }
+                                                if *ptr == bv_res
+                                                    && *rhs != bv_res
+                                                    && *mutable
+                                                    && *field == pos_f
+                                                    && path.len() == 1 =>
+                                            {
+                                                pos_write_sites.push((ubb, *rhs));
+                                            }
+                                            _ => return None,
+                                        }
+                                    }
+                                    if ub.invoke_op().is_some_and(|io| {
+                                        let mut u = false;
+                                        io.kind.for_each_use(|x| u |= x == bv_res);
+                                        u
+                                    }) {
+                                        return None;
+                                    }
+                                    let mut tu = false;
+                                    ub.term.for_each_use(|x| tu |= x == bv_res);
+                                    if tu {
+                                        return None;
+                                    }
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    if let Some(inv_op) = block.invoke_op() {
+                        if matches!(
+                            &inv_op.kind,
+                            OpKind::Drop {
+                                root: Root::Cell(c),
+                                ..
+                            } if *c == cell
+                        ) {
+                            // Dropping remaining unyielded elements on unwind/exit is safe.
+                        } else if matches!(
+                            &inv_op.kind,
+                            OpKind::BorrowView { root: Root::Cell(c), .. }
+                                | OpKind::RawView { root: Root::Cell(c), .. }
+                                | OpKind::CellLoad(c)
+                                | OpKind::CellStore { cell: c, .. }
+                                if *c == cell
+                        ) {
+                            return None;
+                        }
+                    }
+                    let _ = bb;
+                }
+                if store_count != 1 {
+                    return None;
+                }
+            }
+            IterSource::Val { iter_val, buf_f } => {
+                if !is_owned_iter_init(iter_val) {
+                    return None;
+                }
+                for block in &self.func.blocks {
+                    for op in &block.plain_ops {
+                        let mut uses = false;
+                        op.kind.for_each_use(|u| {
+                            if u == iter_val {
+                                uses = true;
+                            }
+                        });
+                        if !uses {
+                            continue;
+                        }
+                        if matches!(
+                            &op.kind,
+                            OpKind::Drop {
+                                root: Root::Value(r),
+                                path,
+                                ..
+                            } if *r == iter_val && path.is_empty()
+                        ) {
+                            continue;
+                        }
+                        let OpKind::Field {
+                            base,
+                            variant: None,
+                            field,
+                        } = op.kind
+                        else {
+                            return None;
+                        };
+                        if base != iter_val {
+                            return None;
+                        }
+                        if field == buf_f {
+                            if let Some(fres) = op.result {
+                                buf_seeds.insert(fres);
+                            }
+                        }
+                    }
+                    if let Some(inv_op) = block.invoke_op() {
+                        let mut uses = false;
+                        inv_op.kind.for_each_use(|u| {
+                            if u == iter_val {
+                                uses = true;
+                            }
+                        });
+                        if uses
+                            && !matches!(
+                                &inv_op.kind,
+                                OpKind::Drop {
+                                    root: Root::Value(r),
+                                    path,
+                                    ..
+                                } if *r == iter_val && path.is_empty()
+                            )
+                        {
+                            return None;
+                        }
+                    }
+                    let mut tu = false;
+                    block.term.for_each_use(|u| tu |= u == iter_val);
+                    if tu {
+                        return None;
+                    }
+                }
+            }
+        }
+
+        // Verify `buf_seeds` (and all derived pointers/casts/offsets) never escape and are ONLY
+        // dereferenced by `deref_val`.
+        let mut seen_buf: std::collections::BTreeSet<ValueId> = buf_seeds.clone();
+        let mut queue: std::collections::VecDeque<ValueId> = buf_seeds.into_iter().collect();
+        let mut deref_count = 0usize;
+        while let Some(cur) = queue.pop_front() {
+            for block in &self.func.blocks {
+                for op in &block.plain_ops {
+                    let mut uses = false;
+                    op.kind.for_each_use(|u| {
+                        if u == cur {
+                            uses = true;
+                        }
+                    });
+                    if !uses || Self::is_noop_val_drop(op, cur) {
+                        continue;
+                    }
+                    match &op.kind {
+                        OpKind::Deref(p) if *p == cur && op.result == Some(deref_val) => {
+                            deref_count += 1;
+                        }
+                        OpKind::Copy(x) | OpKind::Move(x) if *x == cur => {
+                            let r = op.result?;
+                            if seen_buf.insert(r) {
+                                queue.push_back(r);
+                            }
+                        }
+                        OpKind::Field {
+                            base,
+                            variant: None,
+                            field,
+                        } if *base == cur
+                            && self
+                                .table
+                                .transparent_field(self.func.values[*base].ty)
+                                .is_some_and(|tf| tf.field.0 == *field) =>
+                        {
+                            let r = op.result?;
+                            if seen_buf.insert(r) {
+                                queue.push_back(r);
+                            }
+                        }
+                        OpKind::Cast {
+                            kind:
+                                CastKind::PtrToPtr
+                                | CastKind::PointerCoercion
+                                | CastKind::Subtype
+                                | CastKind::Transmute,
+                            v: x,
+                            ..
+                        } if *x == cur => {
+                            let r = op.result?;
+                            if seen_buf.insert(r) {
+                                queue.push_back(r);
+                            }
+                        }
+                        OpKind::Binary {
+                            op: BinaryOp::Offset,
+                            l,
+                            r,
+                            ..
+                        } if *l == cur && *r != cur => {
+                            let res = op.result?;
+                            if seen_buf.insert(res) {
+                                queue.push_back(res);
+                            }
+                        }
+                        OpKind::Intrinsic { name, args, .. }
+                            if matches!(
+                                self.interns.str(*name),
+                                Some("offset" | "arith_offset")
+                            ) && args.len() == 2
+                                && args[0] == cur
+                                && args[1] != cur =>
+                        {
+                            let res = op.result?;
+                            if seen_buf.insert(res) {
+                                queue.push_back(res);
+                            }
+                        }
+                        OpKind::RawView {
+                            root: Root::Value(b),
+                            path,
+                            ..
+                        }
+                        | OpKind::BorrowView {
+                            root: Root::Value(b),
+                            path,
+                            ..
+                        } if *b == cur
+                            && !path
+                                .iter()
+                                .any(|p| matches!(p, Proj::Index(i) if *i == cur)) =>
+                        {
+                            let res = op.result?;
+                            if seen_buf.insert(res) {
+                                queue.push_back(res);
+                            }
+                        }
+                        OpKind::Drop {
+                            root: Root::Value(r),
+                            glue: DropGlue::None,
+                            ..
+                        } if *r == cur => {}
+                        _ => return None,
+                    }
+                }
+                if block.invoke_op().is_some_and(|io| {
+                    let mut u = false;
+                    io.kind.for_each_use(|x| u |= x == cur);
+                    u
+                }) {
+                    return None;
+                }
+                let mut tu = false;
+                block.term.for_each_use(|x| tu |= x == cur);
+                if tu {
+                    return None;
+                }
+            }
+        }
+        if deref_count != 1 {
+            return None;
+        }
+
+        // Verify strict monotonic cursor progression (`pos` advances by `>= 1` per iteration with
+        // an upper-bound exit guard so no element slot can ever be read twice).
+        // Form A: `idx_val` is a loop-header block parameter `pos` incremented on every backedge.
+        for (hdr, blk) in self.func.blocks.iter_enumerated() {
+            if hdr.0 == 0 {
+                continue;
+            }
+            let Some(pos) = blk.params.iter().position(|&p| p == idx_val) else {
+                continue;
+            };
+            if self.can_reach_without(deref_bb, deref_bb, hdr) {
+                return None;
+            }
+            let mut saw_outside = false;
+            let mut saw_back = false;
+            for (pred_bb, pred_blk) in self.func.blocks.iter_enumerated() {
+                let is_in_loop =
+                    pred_bb == hdr || self.can_reach_without(hdr, pred_bb, RBlockId(0));
+                for (target, args) in pred_blk.term.edges() {
+                    if target != hdr {
+                        continue;
+                    }
+                    let &arg = args.get(pos)?;
+                    if is_in_loop {
+                        if !is_add_const_ge_1(arg, idx_val) {
+                            return None;
+                        }
+                        saw_back = true;
+                    } else {
+                        if !is_const_pos(arg, 0) {
+                            return None;
+                        }
+                        saw_outside = true;
+                    }
+                }
+            }
+            // Require a loop-exit guard comparing `idx_val` in `hdr` so `idx_val` cannot wrap.
+            let has_exit_guard = matches!(
+                &blk.term,
+                RTerm::Switch { scrut, .. }
+                    if matches!(
+                        find_op(peel_int(*scrut)).map(|(_, _, op)| &op.kind),
+                        Some(OpKind::Binary {
+                            op: BinaryOp::Eq | BinaryOp::Ne | BinaryOp::Lt | BinaryOp::Ge,
+                            l,
+                            r,
+                            ..
+                        }) if peel_int(*l) == idx_val || peel_int(*r) == idx_val
+                    )
+            );
+            if saw_outside && saw_back && has_exit_guard {
+                return Some(deref_bb);
+            }
+            return None;
+        }
+
+        // Form B: `idx_val` was loaded from `iter_cell.pos` and `iter_cell.pos` has a single
+        // unconditional `idx_val + 1` write dominating every re-entry into `deref_bb`, guarded by
+        // an exit check against `end`.
+        if pos_read_vals.contains(&idx_val) && pos_write_sites.len() == 1 {
+            let (step_bb, written_val) = pos_write_sites[0];
+            if is_add_const_ge_1(written_val, idx_val)
+                && !self.can_reach_without(deref_bb, deref_bb, step_bb)
+            {
+                let (pos_bb, _, _) = find_op(idx_val)?;
+                let has_exit_guard = matches!(
+                    &self.func.blocks[pos_bb].term,
+                    RTerm::Switch { scrut, .. }
+                        if matches!(
+                            find_op(peel_int(*scrut)).map(|(_, _, op)| &op.kind),
+                            Some(OpKind::Binary {
+                                op: BinaryOp::Eq | BinaryOp::Ne | BinaryOp::Lt | BinaryOp::Ge,
+                                l,
+                                r,
+                                ..
+                            }) if (peel_int(*l) == idx_val && end_vals.contains(&peel_int(*r)))
+                                || (peel_int(*r) == idx_val && end_vals.contains(&peel_int(*l)))
+                        )
+                );
+                if has_exit_guard {
+                    return Some(deref_bb);
+                }
+            }
+        }
+
+        None
     }
 
     /// Returns `true` iff every use of `base` across `self.func` is either `field_res = Field(base,
@@ -1467,18 +2294,22 @@ impl<'a> JsCx<'a> {
 
         // Audit every `CellStore { cell, v: stored }`: require >= 1 store, and every stored value
         // must be uniquely freshly owned with no other escaping uses (only `CellStore(cell, s)`
-        // and pure scalar observations).
+        // and pure scalar observations) and recreated before any loop re-executes `store_bb`.
         let mut store_count = 0usize;
-        for block in &self.func.blocks {
+        for (store_bb, block) in self.func.blocks.iter_enumerated() {
             for op in &block.plain_ops {
                 if let OpKind::CellStore { cell: c, v: stored } = op.kind {
                     if c != cell {
                         continue;
                     }
                     store_count += 1;
-                    if self
-                        .fresh_owned_source_origin(stored, fresh_cache, 0, &mut Vec::new())
-                        .is_none()
+                    let Some(stored_origin) =
+                        self.fresh_owned_source_origin(stored, fresh_cache, 0, &mut Vec::new())
+                    else {
+                        return false;
+                    };
+                    if stored_origin != store_bb
+                        && self.can_reach_without(store_bb, store_bb, stored_origin)
                     {
                         return false;
                     }
@@ -11828,5 +12659,1230 @@ mod tests {
             "HostUtf16 fresh Chars aggregate Node test failed:\n{}",
             String::from_utf8_lossy(&out.stderr)
         );
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "verifies same-iteration loop merge phi, mutable BorrowView, Vec::into_iter() moved element Deref, and 4 fail-closed aliasing/loop-carried negatives"
+    )]
+    fn dead_source_copy_elides_loop_merge_and_vec_into_iter_and_fails_closed() {
+        use crate::analysis::heap::HeapPlan;
+        use crate::opts::{Opts, Profile};
+        use mires_jir_ssa::repr::{
+            BlockTarget, FuncBuilder, OpKind, Proj, RCallee, RTerm, Root, SwitchCase,
+        };
+        use mires_object::index_vec::IndexVec;
+        use mires_object::item::{ItemSummary, JsName};
+        use mires_object::jir::interns::Interns;
+        use mires_object::jir::origin::{CallerLocation, OriginId};
+        use mires_object::jir::semantic::{
+            AbiSignature, BinaryOp, Body, BodySemantic, CallSemantic, ConstTree, DefinitionId,
+            DropGlue, FnBody, ItemId, Signature, TypeId,
+        };
+        use mires_object::jir::types::{
+            AdtKind, DropKind, FieldDescriptor, FieldKey, HeapAllocator, IntFacts, IntWidth,
+            JsFacts, JsShape, LayoutFacts, NominalAbi, PinnedBoundary, PointerForm,
+            StructCandidate, StructMeta, TypeDescriptor, TypeKind,
+        };
+        use std::num::NonZeroU64;
+
+        let origin = OriginId(0);
+        let mut interns = Interns::new();
+        let s_value = interns.intern_str("value");
+        let s_issues = interns.intern_str("issues");
+        let s_into_iter = interns.intern_str("IntoIter");
+        let s_slice_iter = interns.intern_str("Iter");
+        let s_buf = interns.intern_str("buf");
+        let s_cap = interns.intern_str("cap");
+        let s_pos = interns.intern_str("pos");
+        let s_end = interns.intern_str("end");
+        let s_next_issue = interns.intern_str("next_issue");
+        let s_mutate = interns.intern_str("mutate_vec");
+        let s_push_issue = interns.intern_str("push_issue");
+        let s_make_copy = interns.intern_str("make_copy");
+
+        let t_unit = TypeId(1);
+        let t_u32 = TypeId(2);
+        let t_bool = TypeId(3);
+        let t_vec = TypeId(4);
+        let t_issue = TypeId(5);
+        let t_mut_vec = TypeId(6);
+        let t_ptr_issue = TypeId(7);
+        let t_into_iter = TypeId(8);
+        let t_slice_iter = TypeId(9);
+        let t_copy_pair = TypeId(10);
+        let t_mut_u32 = TypeId(11);
+        let t_mut_into_iter = TypeId(12);
+
+        let sized = |b: u64| LayoutFacts::sized(b, NonZeroU64::new(4).unwrap());
+        let def = |h: u64| DefinitionId {
+            crate_id: 3,
+            local_hash: h,
+        };
+
+        interns.types.insert(TypeDescriptor {
+            id: t_unit,
+            name: None,
+            kind: TypeKind::Tuple(Vec::new()),
+            layout: LayoutFacts::zst(),
+            js: JsFacts::plain(t_unit),
+        });
+        interns.types.insert(TypeDescriptor {
+            id: t_u32,
+            name: None,
+            kind: TypeKind::Integer {
+                signed: false,
+                width: IntWidth::W32,
+            },
+            layout: sized(4),
+            js: JsFacts {
+                shape: JsShape::Int(IntFacts {
+                    signed: false,
+                    width: IntWidth::W32,
+                }),
+                ..JsFacts::plain(t_u32)
+            },
+        });
+        interns.types.insert(TypeDescriptor {
+            id: t_bool,
+            name: None,
+            kind: TypeKind::Bool,
+            layout: LayoutFacts::sized(1, NonZeroU64::new(1).unwrap()),
+            js: JsFacts::plain(t_bool),
+        });
+        let mut vec_layout = sized(12);
+        vec_layout.drop = DropKind::Own;
+        interns.types.insert(TypeDescriptor {
+            id: t_vec,
+            name: None,
+            kind: TypeKind::Adt {
+                def: def(1),
+                args: vec![t_u32],
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: s_issues,
+                    fields: IndexVec::new(),
+                    meta: StructMeta {
+                        candidate: StructCandidate::Vec(HeapAllocator::Global),
+                        ..StructMeta::default()
+                    },
+                },
+            },
+            layout: vec_layout,
+            js: JsFacts {
+                is_indirect: true,
+                needs_clone: true,
+                ..JsFacts::plain(t_vec)
+            },
+        });
+        let mut issue_layout = sized(16);
+        issue_layout.drop = DropKind::Structural;
+        interns.types.insert(TypeDescriptor {
+            id: t_issue,
+            name: None,
+            kind: TypeKind::Adt {
+                def: def(2),
+                args: Vec::new(),
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: s_value,
+                    fields: IndexVec::from(vec![
+                        FieldDescriptor {
+                            key: FieldKey::Name(s_value),
+                            ty: t_u32,
+                            offset: 0,
+                        },
+                        FieldDescriptor {
+                            key: FieldKey::Name(s_issues),
+                            ty: t_vec,
+                            offset: 4,
+                        },
+                    ]),
+                    meta: StructMeta::default(),
+                },
+            },
+            layout: issue_layout,
+            js: JsFacts {
+                is_indirect: true,
+                needs_clone: true,
+                ..JsFacts::plain(t_issue)
+            },
+        });
+        interns.types.insert(TypeDescriptor {
+            id: t_mut_vec,
+            name: None,
+            kind: TypeKind::Reference {
+                pointee: t_vec,
+                mutable: true,
+            },
+            layout: sized(4),
+            js: JsFacts {
+                shape: JsShape::Pointer(PointerForm::Thin),
+                ..JsFacts::plain(t_mut_vec)
+            },
+        });
+        interns.types.insert(TypeDescriptor {
+            id: t_ptr_issue,
+            name: None,
+            kind: TypeKind::RawPointer {
+                pointee: t_issue,
+                mutable: true,
+            },
+            layout: sized(4),
+            js: JsFacts {
+                shape: JsShape::Pointer(PointerForm::Thin),
+                ..JsFacts::plain(t_ptr_issue)
+            },
+        });
+        let mut into_iter_layout = sized(16);
+        into_iter_layout.drop = DropKind::Own;
+        interns.types.insert(TypeDescriptor {
+            id: t_into_iter,
+            name: Some(s_into_iter),
+            kind: TypeKind::Adt {
+                def: def(3),
+                args: vec![t_issue],
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: s_into_iter,
+                    fields: IndexVec::from(vec![
+                        FieldDescriptor {
+                            key: FieldKey::Name(s_buf),
+                            ty: t_ptr_issue,
+                            offset: 0,
+                        },
+                        FieldDescriptor {
+                            key: FieldKey::Name(s_cap),
+                            ty: t_u32,
+                            offset: 4,
+                        },
+                        FieldDescriptor {
+                            key: FieldKey::Name(s_pos),
+                            ty: t_u32,
+                            offset: 8,
+                        },
+                        FieldDescriptor {
+                            key: FieldKey::Name(s_end),
+                            ty: t_u32,
+                            offset: 12,
+                        },
+                    ]),
+                    meta: StructMeta::default(),
+                },
+            },
+            layout: into_iter_layout,
+            js: JsFacts {
+                is_indirect: true,
+                ..JsFacts::plain(t_into_iter)
+            },
+        });
+        interns.types.insert(TypeDescriptor {
+            id: t_slice_iter,
+            name: Some(s_slice_iter),
+            kind: TypeKind::Adt {
+                def: def(4),
+                args: vec![t_issue],
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: s_slice_iter,
+                    fields: IndexVec::from(vec![
+                        FieldDescriptor {
+                            key: FieldKey::Name(s_buf),
+                            ty: t_ptr_issue,
+                            offset: 0,
+                        },
+                        FieldDescriptor {
+                            key: FieldKey::Name(s_cap),
+                            ty: t_u32,
+                            offset: 4,
+                        },
+                        FieldDescriptor {
+                            key: FieldKey::Name(s_pos),
+                            ty: t_u32,
+                            offset: 8,
+                        },
+                        FieldDescriptor {
+                            key: FieldKey::Name(s_end),
+                            ty: t_u32,
+                            offset: 12,
+                        },
+                    ]),
+                    meta: StructMeta::default(),
+                },
+            },
+            layout: sized(16),
+            js: JsFacts {
+                is_indirect: true,
+                ..JsFacts::plain(t_slice_iter)
+            },
+        });
+        interns.types.insert(TypeDescriptor {
+            id: t_copy_pair,
+            name: None,
+            kind: TypeKind::Adt {
+                def: def(5),
+                args: Vec::new(),
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: s_value,
+                    fields: IndexVec::from(vec![
+                        FieldDescriptor {
+                            key: FieldKey::Name(s_value),
+                            ty: t_u32,
+                            offset: 0,
+                        },
+                        FieldDescriptor {
+                            key: FieldKey::Name(s_issues),
+                            ty: t_u32,
+                            offset: 4,
+                        },
+                    ]),
+                    meta: StructMeta::default(),
+                },
+            },
+            layout: sized(8),
+            js: JsFacts {
+                is_indirect: true,
+                needs_clone: true,
+                ..JsFacts::plain(t_copy_pair)
+            },
+        });
+        interns.types.insert(TypeDescriptor {
+            id: t_mut_u32,
+            name: None,
+            kind: TypeKind::Reference {
+                pointee: t_u32,
+                mutable: true,
+            },
+            layout: sized(4),
+            js: JsFacts {
+                shape: JsShape::Pointer(PointerForm::Thin),
+                ..JsFacts::plain(t_mut_u32)
+            },
+        });
+        interns.types.insert(TypeDescriptor {
+            id: t_mut_into_iter,
+            name: None,
+            kind: TypeKind::Reference {
+                pointee: t_into_iter,
+                mutable: true,
+            },
+            layout: sized(4),
+            js: JsFacts {
+                shape: JsShape::Pointer(PointerForm::Thin),
+                ..JsFacts::plain(t_mut_into_iter)
+            },
+        });
+
+        let lower_js = |name: &str, func: mires_jir_ssa::repr::Func| -> String {
+            let items = host::ItemIndex::new();
+            let vtables = unsize::VtableIndex::new();
+            let heap = HeapPlan::default().with_native_vec(true);
+            let opts = Opts::default()
+                .with_optimizer(OptimizerConfig::on())
+                .with_profile(Some(Profile::ReleaseSpeed));
+            let plans = crate::lower::WholeProgramPlans {
+                items: &items,
+                drop_glue: host::EMPTY_DROP_GLUE,
+                vtables: &vtables,
+                heap: &heap,
+                ..crate::lower::WholeProgramPlans::default()
+            };
+            let fn_name = JsName::new(name.to_owned());
+            let summary = ItemSummary::synthetic_available(fn_name.clone(), Some(func.item))
+                .with_abi(Some(func.sig.abi));
+            let body = Body::Function(FnBody {
+                item: func.item,
+                signature: func.sig.clone(),
+                locals: IndexVec::new(),
+                blocks: IndexVec::new(),
+                semantic: BodySemantic::Ordinary,
+            });
+            let input = LowerInput {
+                name: &fn_name,
+                summary: &summary,
+                body: crate::item::BodyRef::Decoded(&body),
+                origins: None,
+                origin_object: None,
+                interns: &interns,
+                table: &interns.types,
+                opts: &opts,
+                plans: &plans,
+                str_repr: crate::lower::StrWireRepr::Bytes,
+                call_retargets: crate::lower::EMPTY_CALL_RETARGETS,
+                ascii: None,
+            };
+            let verified = func
+                .into_verified::<mires_jir_ssa::repr::PreAbi>(&interns.types)
+                .expect("func verifies");
+            let lowered = crate::lower::lower_func_probe(&input, &verified).expect("lowers");
+            jsast::stmt_to_string(&lowered.decl)
+        };
+
+        // 1. Positive: loop-body merge `BlockParam` + mutable `BorrowView(&mut issue.issues)` +
+        //    `Copy(issue)` -> `out.push` must elide deep clone completely!
+        {
+            let mut b = FuncBuilder::new(
+                ItemId {
+                    definition: def(10),
+                    instantiation: 0,
+                },
+                Signature {
+                    abi: AbiSignature {
+                        parameters: 2,
+                        ..AbiSignature::default()
+                    },
+                    arguments: vec![t_u32, t_bool],
+                    result: t_unit,
+                },
+            );
+            let e = FuncBuilder::ENTRY;
+            let n = b.param(t_u32, origin);
+            let flag = b.param(t_bool, origin);
+            let hdr = b.block();
+            let arm_a = b.block();
+            let arm_b = b.block();
+            let merge = b.block();
+            let exit = b.block();
+            let p_issue = b.block_param(merge, t_issue, origin);
+            b.terminate(e, RTerm::Goto(BlockTarget::bare(hdr)));
+            b.terminate(
+                hdr,
+                RTerm::Switch {
+                    scrut: n,
+                    scrut_ty: t_u32,
+                    cases: vec![SwitchCase::bare(0, exit)],
+                    default: BlockTarget::bare(arm_a),
+                },
+            );
+            let a_issue = b.op(
+                arm_a,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: ItemId {
+                            definition: def(11),
+                            instantiation: 0,
+                        },
+                        link_name: s_next_issue,
+                    },
+                    args: Vec::new(),
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Ordinary,
+                },
+                t_issue,
+                origin,
+            );
+            b.terminate(
+                arm_a,
+                RTerm::Switch {
+                    scrut: flag,
+                    scrut_ty: t_bool,
+                    cases: vec![SwitchCase::bare(0, arm_b)],
+                    default: BlockTarget::new(merge, vec![a_issue]),
+                },
+            );
+            let b_issue = b.op(
+                arm_b,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: ItemId {
+                            definition: def(12),
+                            instantiation: 0,
+                        },
+                        link_name: s_next_issue,
+                    },
+                    args: Vec::new(),
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Ordinary,
+                },
+                t_issue,
+                origin,
+            );
+            b.terminate(arm_b, RTerm::Goto(BlockTarget::new(merge, vec![b_issue])));
+            let r_mut = b.op(
+                merge,
+                OpKind::BorrowView {
+                    root: Root::Value(p_issue),
+                    path: vec![Proj::Field {
+                        field: 1,
+                        ty: t_vec,
+                    }],
+                    mutable: true,
+                },
+                t_mut_vec,
+                origin,
+            );
+            let _mut = b.op(
+                merge,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: ItemId {
+                            definition: def(13),
+                            instantiation: 0,
+                        },
+                        link_name: s_mutate,
+                    },
+                    args: vec![r_mut],
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Ordinary,
+                },
+                t_unit,
+                origin,
+            );
+            let copied = b.op(merge, OpKind::Copy(p_issue), t_issue, origin);
+            let _push = b.op(
+                merge,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: ItemId {
+                            definition: def(14),
+                            instantiation: 0,
+                        },
+                        link_name: s_push_issue,
+                    },
+                    args: vec![copied],
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Ordinary,
+                },
+                t_unit,
+                origin,
+            );
+            b.terminate(merge, RTerm::Goto(BlockTarget::bare(hdr)));
+            b.terminate(exit, RTerm::Return(None));
+
+            let js = lower_js("loop_merge_mut_borrow_elide", b.finish());
+            assert!(
+                !js.contains("issues:"),
+                "same-iteration loop merge phi + dead mut BorrowView must elide deep clone:\n{js}"
+            );
+        }
+
+        // 2. Positive: owned `Vec::into_iter()` moved element via `OpKind::Deref(offset(buf, pos))`
+        //    (Form A: SSA loop-header IV `pos` starting at 0, incremented by +1, guarded by `pos < end`)
+        //    AND Form B (`IntoIter` cell with monotonic `iter.pos = pos + 1`).
+        for use_cell_pos in [false, true] {
+            let mut b = FuncBuilder::new(
+                ItemId {
+                    definition: def(20 + u64::from(use_cell_pos)),
+                    instantiation: 0,
+                },
+                Signature {
+                    abi: AbiSignature {
+                        parameters: 1,
+                        ..AbiSignature::default()
+                    },
+                    arguments: vec![t_into_iter],
+                    result: t_unit,
+                },
+            );
+            let e = FuncBuilder::ENTRY;
+            let iter_param = b.param(t_into_iter, origin);
+            let c0 = b.op(
+                e,
+                OpKind::Const(ConstTree::Scalar {
+                    bits: 0,
+                    width: IntWidth::W32,
+                }),
+                t_u32,
+                origin,
+            );
+            let c1 = b.op(
+                e,
+                OpKind::Const(ConstTree::Scalar {
+                    bits: 1,
+                    width: IntWidth::W32,
+                }),
+                t_u32,
+                origin,
+            );
+            let hdr = b.block();
+            let body = b.block();
+            let exit = b.block();
+
+            if !use_cell_pos {
+                let buf = b.op(
+                    e,
+                    OpKind::Field {
+                        base: iter_param,
+                        variant: None,
+                        field: 0,
+                    },
+                    t_ptr_issue,
+                    origin,
+                );
+                let end = b.op(
+                    e,
+                    OpKind::Field {
+                        base: iter_param,
+                        variant: None,
+                        field: 3,
+                    },
+                    t_u32,
+                    origin,
+                );
+                let pos = b.block_param(hdr, t_u32, origin);
+                b.terminate(e, RTerm::Goto(BlockTarget::new(hdr, vec![c0])));
+                let cond = b.op(
+                    hdr,
+                    OpKind::Binary {
+                        op: BinaryOp::Lt,
+                        l: pos,
+                        r: end,
+                        ty: t_u32,
+                    },
+                    t_bool,
+                    origin,
+                );
+                b.terminate(
+                    hdr,
+                    RTerm::Switch {
+                        scrut: cond,
+                        scrut_ty: t_bool,
+                        cases: vec![SwitchCase::bare(0, exit)],
+                        default: BlockTarget::bare(body),
+                    },
+                );
+                let elem_ptr = b.op(
+                    body,
+                    OpKind::Binary {
+                        op: BinaryOp::Offset,
+                        l: buf,
+                        r: pos,
+                        ty: t_ptr_issue,
+                    },
+                    t_ptr_issue,
+                    origin,
+                );
+                let elem = b.op(body, OpKind::Deref(elem_ptr), t_issue, origin);
+                let copied = b.op(body, OpKind::Copy(elem), t_issue, origin);
+                let _push = b.op(
+                    body,
+                    OpKind::Call {
+                        callee: RCallee::Direct {
+                            item: ItemId {
+                                definition: def(22),
+                                instantiation: 0,
+                            },
+                            link_name: s_push_issue,
+                        },
+                        args: vec![copied],
+                        track_caller: CallerLocation::None,
+                        semantic: CallSemantic::Ordinary,
+                    },
+                    t_unit,
+                    origin,
+                );
+                let next_pos = b.op(
+                    body,
+                    OpKind::Binary {
+                        op: BinaryOp::Add,
+                        l: pos,
+                        r: c1,
+                        ty: t_u32,
+                    },
+                    t_u32,
+                    origin,
+                );
+                b.terminate(body, RTerm::Goto(BlockTarget::new(hdr, vec![next_pos])));
+                b.effect(
+                    exit,
+                    OpKind::Drop {
+                        root: Root::Value(iter_param),
+                        path: Vec::new(),
+                        glue: DropGlue::None,
+                    },
+                    origin,
+                );
+                b.terminate(exit, RTerm::Return(None));
+            } else {
+                let iter_cell = b.cell(t_into_iter, false, origin);
+                b.effect(e, OpKind::CellAlloc(iter_cell), origin);
+                b.effect(
+                    e,
+                    OpKind::CellStore {
+                        cell: iter_cell,
+                        v: iter_param,
+                    },
+                    origin,
+                );
+                b.terminate(e, RTerm::Goto(BlockTarget::bare(hdr)));
+                let p_ref = b.op(
+                    hdr,
+                    OpKind::BorrowView {
+                        root: Root::Cell(iter_cell),
+                        path: vec![Proj::Field {
+                            field: 2,
+                            ty: t_u32,
+                        }],
+                        mutable: false,
+                    },
+                    t_mut_u32,
+                    origin,
+                );
+                let pos = b.op(hdr, OpKind::Deref(p_ref), t_u32, origin);
+                let e_ref = b.op(
+                    hdr,
+                    OpKind::BorrowView {
+                        root: Root::Cell(iter_cell),
+                        path: vec![Proj::Field {
+                            field: 3,
+                            ty: t_u32,
+                        }],
+                        mutable: false,
+                    },
+                    t_mut_u32,
+                    origin,
+                );
+                let end = b.op(hdr, OpKind::Deref(e_ref), t_u32, origin);
+                let cond = b.op(
+                    hdr,
+                    OpKind::Binary {
+                        op: BinaryOp::Eq,
+                        l: pos,
+                        r: end,
+                        ty: t_u32,
+                    },
+                    t_bool,
+                    origin,
+                );
+                b.terminate(
+                    hdr,
+                    RTerm::Switch {
+                        scrut: cond,
+                        scrut_ty: t_bool,
+                        cases: vec![SwitchCase::bare(1, exit)],
+                        default: BlockTarget::bare(body),
+                    },
+                );
+                let next_pos = b.op(
+                    body,
+                    OpKind::Binary {
+                        op: BinaryOp::Add,
+                        l: pos,
+                        r: c1,
+                        ty: t_u32,
+                    },
+                    t_u32,
+                    origin,
+                );
+                let p_mut = b.op(
+                    body,
+                    OpKind::BorrowView {
+                        root: Root::Cell(iter_cell),
+                        path: vec![Proj::Field {
+                            field: 2,
+                            ty: t_u32,
+                        }],
+                        mutable: true,
+                    },
+                    t_mut_u32,
+                    origin,
+                );
+                b.effect(
+                    body,
+                    OpKind::StoreThrough {
+                        ptr: p_mut,
+                        v: next_pos,
+                    },
+                    origin,
+                );
+                let iter_ld = b.op(body, OpKind::CellLoad(iter_cell), t_into_iter, origin);
+                let buf = b.op(
+                    body,
+                    OpKind::Field {
+                        base: iter_ld,
+                        variant: None,
+                        field: 0,
+                    },
+                    t_ptr_issue,
+                    origin,
+                );
+                let elem_ptr = b.op(
+                    body,
+                    OpKind::Binary {
+                        op: BinaryOp::Offset,
+                        l: buf,
+                        r: pos,
+                        ty: t_ptr_issue,
+                    },
+                    t_ptr_issue,
+                    origin,
+                );
+                let elem = b.op(body, OpKind::Deref(elem_ptr), t_issue, origin);
+                let copied = b.op(body, OpKind::Copy(elem), t_issue, origin);
+                let _push = b.op(
+                    body,
+                    OpKind::Call {
+                        callee: RCallee::Direct {
+                            item: ItemId {
+                                definition: def(23),
+                                instantiation: 0,
+                            },
+                            link_name: s_push_issue,
+                        },
+                        args: vec![copied],
+                        track_caller: CallerLocation::None,
+                        semantic: CallSemantic::Ordinary,
+                    },
+                    t_unit,
+                    origin,
+                );
+                b.terminate(body, RTerm::Goto(BlockTarget::bare(hdr)));
+                b.effect(
+                    exit,
+                    OpKind::Drop {
+                        root: Root::Cell(iter_cell),
+                        path: Vec::new(),
+                        glue: DropGlue::None,
+                    },
+                    origin,
+                );
+                b.terminate(exit, RTerm::Return(None));
+            }
+
+            let js = lower_js(
+                if use_cell_pos {
+                    "into_iter_cell_elide"
+                } else {
+                    "into_iter_iv_elide"
+                },
+                b.finish(),
+            );
+            assert!(
+                !js.contains("issues:"),
+                "owned IntoIter moved element (use_cell_pos={use_cell_pos}) must elide clone:\n{js}"
+            );
+        }
+
+        // 3. Negative (fail-closed): `Copy` pair created in `ENTRY` outside loop and passed into
+        //    loop-body merge `BlockParam` -> reused across iterations -> MUST keep structural clone!
+        {
+            let mut b = FuncBuilder::new(
+                ItemId {
+                    definition: def(30),
+                    instantiation: 0,
+                },
+                Signature {
+                    abi: AbiSignature {
+                        parameters: 1,
+                        ..AbiSignature::default()
+                    },
+                    arguments: vec![t_u32],
+                    result: t_unit,
+                },
+            );
+            let e = FuncBuilder::ENTRY;
+            let n = b.param(t_u32, origin);
+            let outer_pair = b.op(
+                e,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: ItemId {
+                            definition: def(31),
+                            instantiation: 0,
+                        },
+                        link_name: s_make_copy,
+                    },
+                    args: Vec::new(),
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Ordinary,
+                },
+                t_copy_pair,
+                origin,
+            );
+            let hdr = b.block();
+            let arm = b.block();
+            let merge = b.block();
+            let exit = b.block();
+            let p_pair = b.block_param(merge, t_copy_pair, origin);
+            b.terminate(e, RTerm::Goto(BlockTarget::bare(hdr)));
+            b.terminate(
+                hdr,
+                RTerm::Switch {
+                    scrut: n,
+                    scrut_ty: t_u32,
+                    cases: vec![SwitchCase::bare(0, exit)],
+                    default: BlockTarget::bare(arm),
+                },
+            );
+            b.terminate(arm, RTerm::Goto(BlockTarget::new(merge, vec![outer_pair])));
+            let copied = b.op(merge, OpKind::Copy(p_pair), t_copy_pair, origin);
+            let _push = b.op(
+                merge,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: ItemId {
+                            definition: def(32),
+                            instantiation: 0,
+                        },
+                        link_name: s_push_issue,
+                    },
+                    args: vec![copied],
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Ordinary,
+                },
+                t_unit,
+                origin,
+            );
+            b.terminate(merge, RTerm::Goto(BlockTarget::bare(hdr)));
+            b.terminate(exit, RTerm::Return(None));
+
+            let js = lower_js("fail_closed_outer_entry_loop_merge", b.finish());
+            assert!(
+                js.contains("issues:"),
+                "SOUNDNESS: ENTRY-defined Copy value merged inside loop MUST keep clone:\n{js}"
+            );
+        }
+
+        // 4. Negative (fail-closed): `Copy` pair created in `ENTRY` and stored into loop `CellStore`
+        //    -> reused across iterations -> MUST keep structural clone!
+        {
+            let mut b = FuncBuilder::new(
+                ItemId {
+                    definition: def(33),
+                    instantiation: 0,
+                },
+                Signature {
+                    abi: AbiSignature {
+                        parameters: 1,
+                        ..AbiSignature::default()
+                    },
+                    arguments: vec![t_u32],
+                    result: t_unit,
+                },
+            );
+            let e = FuncBuilder::ENTRY;
+            let n = b.param(t_u32, origin);
+            let cell = b.cell(t_copy_pair, false, origin);
+            b.effect(e, OpKind::CellAlloc(cell), origin);
+            let outer_pair = b.op(
+                e,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: ItemId {
+                            definition: def(34),
+                            instantiation: 0,
+                        },
+                        link_name: s_make_copy,
+                    },
+                    args: Vec::new(),
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Ordinary,
+                },
+                t_copy_pair,
+                origin,
+            );
+            let hdr = b.block();
+            let body = b.block();
+            let exit = b.block();
+            b.terminate(e, RTerm::Goto(BlockTarget::bare(hdr)));
+            b.terminate(
+                hdr,
+                RTerm::Switch {
+                    scrut: n,
+                    scrut_ty: t_u32,
+                    cases: vec![SwitchCase::bare(0, exit)],
+                    default: BlockTarget::bare(body),
+                },
+            );
+            b.effect(
+                body,
+                OpKind::CellStore {
+                    cell,
+                    v: outer_pair,
+                },
+                origin,
+            );
+            let loaded = b.op(body, OpKind::CellLoad(cell), t_copy_pair, origin);
+            let copied = b.op(body, OpKind::Copy(loaded), t_copy_pair, origin);
+            let _push = b.op(
+                body,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: ItemId {
+                            definition: def(35),
+                            instantiation: 0,
+                        },
+                        link_name: s_push_issue,
+                    },
+                    args: vec![copied],
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Ordinary,
+                },
+                t_unit,
+                origin,
+            );
+            b.terminate(body, RTerm::Goto(BlockTarget::bare(hdr)));
+            b.terminate(exit, RTerm::Return(None));
+
+            let js = lower_js("fail_closed_outer_entry_cell_store", b.finish());
+            assert!(
+                js.contains("issues:"),
+                "SOUNDNESS: ENTRY-defined Copy value stored in loop CellStore MUST keep clone:\n{js}"
+            );
+        }
+
+        // 5. Negative (fail-closed): mutable `BorrowView(&mut issue.issues)` used AFTER `Copy(issue)`
+        //    MUST keep structural clone!
+        {
+            let mut b = FuncBuilder::new(
+                ItemId {
+                    definition: def(36),
+                    instantiation: 0,
+                },
+                Signature {
+                    abi: AbiSignature {
+                        parameters: 1,
+                        ..AbiSignature::default()
+                    },
+                    arguments: vec![t_u32],
+                    result: t_unit,
+                },
+            );
+            let e = FuncBuilder::ENTRY;
+            let n = b.param(t_u32, origin);
+            let hdr = b.block();
+            let body = b.block();
+            let exit = b.block();
+            b.terminate(e, RTerm::Goto(BlockTarget::bare(hdr)));
+            b.terminate(
+                hdr,
+                RTerm::Switch {
+                    scrut: n,
+                    scrut_ty: t_u32,
+                    cases: vec![SwitchCase::bare(0, exit)],
+                    default: BlockTarget::bare(body),
+                },
+            );
+            let fresh = b.op(
+                body,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: ItemId {
+                            definition: def(37),
+                            instantiation: 0,
+                        },
+                        link_name: s_next_issue,
+                    },
+                    args: Vec::new(),
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Ordinary,
+                },
+                t_issue,
+                origin,
+            );
+            let r_mut = b.op(
+                body,
+                OpKind::BorrowView {
+                    root: Root::Value(fresh),
+                    path: vec![Proj::Field {
+                        field: 1,
+                        ty: t_vec,
+                    }],
+                    mutable: true,
+                },
+                t_mut_vec,
+                origin,
+            );
+            let copied = b.op(body, OpKind::Copy(fresh), t_issue, origin);
+            let _push = b.op(
+                body,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: ItemId {
+                            definition: def(38),
+                            instantiation: 0,
+                        },
+                        link_name: s_push_issue,
+                    },
+                    args: vec![copied],
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Ordinary,
+                },
+                t_unit,
+                origin,
+            );
+            let _after_mut = b.op(
+                body,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: ItemId {
+                            definition: def(39),
+                            instantiation: 0,
+                        },
+                        link_name: s_mutate,
+                    },
+                    args: vec![r_mut],
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Ordinary,
+                },
+                t_unit,
+                origin,
+            );
+            b.terminate(body, RTerm::Goto(BlockTarget::bare(hdr)));
+            b.terminate(exit, RTerm::Return(None));
+
+            let js = lower_js("fail_closed_surviving_mut_borrow", b.finish());
+            assert!(
+                js.contains("issues:"),
+                "SOUNDNESS: mutable BorrowView used after Copy MUST keep structural clone:\n{js}"
+            );
+        }
+
+        // 6. Negative (fail-closed): non-owned `slice::Iter` (`!needs_drop`) OR non-monotonic `pos`
+        //    (re-reading same slot `pos`) MUST keep structural clone!
+        for non_monotonic in [false, true] {
+            let iter_ty = if non_monotonic {
+                t_into_iter
+            } else {
+                t_slice_iter
+            };
+            let mut b = FuncBuilder::new(
+                ItemId {
+                    definition: def(40 + u64::from(non_monotonic)),
+                    instantiation: 0,
+                },
+                Signature {
+                    abi: AbiSignature {
+                        parameters: 1,
+                        ..AbiSignature::default()
+                    },
+                    arguments: vec![iter_ty],
+                    result: t_unit,
+                },
+            );
+            let e = FuncBuilder::ENTRY;
+            let iter_param = b.param(iter_ty, origin);
+            let c0 = b.op(
+                e,
+                OpKind::Const(ConstTree::Scalar {
+                    bits: 0,
+                    width: IntWidth::W32,
+                }),
+                t_u32,
+                origin,
+            );
+            let c1 = b.op(
+                e,
+                OpKind::Const(ConstTree::Scalar {
+                    bits: 1,
+                    width: IntWidth::W32,
+                }),
+                t_u32,
+                origin,
+            );
+            let buf = b.op(
+                e,
+                OpKind::Field {
+                    base: iter_param,
+                    variant: None,
+                    field: 0,
+                },
+                t_ptr_issue,
+                origin,
+            );
+            let end = b.op(
+                e,
+                OpKind::Field {
+                    base: iter_param,
+                    variant: None,
+                    field: 3,
+                },
+                t_u32,
+                origin,
+            );
+            let hdr = b.block();
+            let body = b.block();
+            let exit = b.block();
+            let pos = b.block_param(hdr, t_u32, origin);
+            b.terminate(e, RTerm::Goto(BlockTarget::new(hdr, vec![c0])));
+            let cond = b.op(
+                hdr,
+                OpKind::Binary {
+                    op: BinaryOp::Lt,
+                    l: pos,
+                    r: end,
+                    ty: t_u32,
+                },
+                t_bool,
+                origin,
+            );
+            b.terminate(
+                hdr,
+                RTerm::Switch {
+                    scrut: cond,
+                    scrut_ty: t_bool,
+                    cases: vec![SwitchCase::bare(0, exit)],
+                    default: BlockTarget::bare(body),
+                },
+            );
+            let elem_ptr = b.op(
+                body,
+                OpKind::Binary {
+                    op: BinaryOp::Offset,
+                    l: buf,
+                    r: pos,
+                    ty: t_ptr_issue,
+                },
+                t_ptr_issue,
+                origin,
+            );
+            let elem = b.op(body, OpKind::Deref(elem_ptr), t_issue, origin);
+            let copied = b.op(body, OpKind::Copy(elem), t_issue, origin);
+            let _push = b.op(
+                body,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: ItemId {
+                            definition: def(42),
+                            instantiation: 0,
+                        },
+                        link_name: s_push_issue,
+                    },
+                    args: vec![copied],
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Ordinary,
+                },
+                t_unit,
+                origin,
+            );
+            let next_pos = if non_monotonic {
+                pos
+            } else {
+                b.op(
+                    body,
+                    OpKind::Binary {
+                        op: BinaryOp::Add,
+                        l: pos,
+                        r: c1,
+                        ty: t_u32,
+                    },
+                    t_u32,
+                    origin,
+                )
+            };
+            b.terminate(body, RTerm::Goto(BlockTarget::new(hdr, vec![next_pos])));
+            b.terminate(exit, RTerm::Return(None));
+
+            let js = lower_js(
+                if non_monotonic {
+                    "fail_closed_non_monotonic_into_iter"
+                } else {
+                    "fail_closed_borrowed_slice_iter"
+                },
+                b.finish(),
+            );
+            assert!(
+                js.contains("issues:"),
+                "SOUNDNESS: non_monotonic={non_monotonic} / borrowed slice::Iter MUST keep clone:\n{js}"
+            );
+        }
+        let _ = t_mut_into_iter;
     }
 }

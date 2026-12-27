@@ -54,8 +54,8 @@ use mires_object::jir::semantic::{
     BodySemantic, CallSemantic, CastKind, ConstTree, DefinitionId, DropGlue, StandardOperation,
 };
 use mires_object::jir::types::{
-    AdtKind, BoundaryKind, FloatWidth, IntWidth, RepresentationCandidate, TypeId, TypeKind,
-    TypeTable,
+    AdtKind, AllocatorIdentity, BoundaryKind, FloatWidth, IntWidth, RepresentationCandidate,
+    TypeId, TypeKind, TypeTable,
 };
 use mires_object::object::ItemKind;
 
@@ -1617,21 +1617,67 @@ impl HeapPlan {
                 return true;
             }
             let cur_desc = table.get(cur);
-            if let Some(TypeKind::Adt { def, .. }) = cur_desc.map(|d| &d.kind) {
-                if self.boxed_defs.contains(def) || self.raw_field_projected_defs.contains(def) {
-                    return true;
-                }
-            }
             let Some(peeled_desc) = table.get(peeled) else {
                 return true;
             };
+            // Only indirect slot-pointee types can ever have a `_boxes` entry or require
+            // parent-slot `_track_field` / `_track_elem` metadata on themselves (lockstep with
+            // `boxes::BoxedSet::record`). Checking unparameterized `DefinitionId` on direct,
+            // niche-specialized, or transparent monomorphizations (e.g. `NullNiche Option<Rc<T>>`,
+            // `Option<Box<T>>`, `SentinelNiche Option<u32>`, `Cell<u32>`, `Box<T, Global>`)
+            // would falsely taint unrelated wrappers whenever another indirect instantiation of
+            // the same generic ADT (`Option<BigStruct>`, `Box<T, CustomAlloc>`) is boxed.
+            let is_slot_indirect =
+                table.is_indirect(peeled) && value::is_slot_pointee(table, peeled);
+            if is_slot_indirect {
+                if let Some(TypeKind::Adt { def, .. }) = cur_desc.map(|d| &d.kind) {
+                    if self.boxed_defs.contains(def) || self.raw_field_projected_defs.contains(def)
+                    {
+                        return true;
+                    }
+                }
+            }
+            let bk = cur_desc.map_or(peeled_desc.boundary_kind(), |d| d.boundary_kind());
+            let cand = cur_desc.map_or(peeled_desc.candidate(), |d| d.candidate());
+            // `Box<T, A>` owns an independent heap allocation for `T`, never an inline sub-object
+            // of the enclosing struct (including when `Box<T, Global>` peels to `*const T` or is
+            // unboxed). Check before `peeled_desc` because `Box<T, Global>` peels to `RawPointer`.
+            // For custom allocators `A`, retain the allocator field `args[1]`.
+            if cand == RepresentationCandidate::Box {
+                let alloc = cur_desc.map_or(peeled_desc.allocator(), |d| d.allocator());
+                if alloc == AllocatorIdentity::Global {
+                    continue;
+                }
+                let args = cur_desc
+                    .and_then(|d| match &d.kind {
+                        TypeKind::Adt { args, .. } => Some(args),
+                        _ => None,
+                    })
+                    .or(match &peeled_desc.kind {
+                        TypeKind::Adt { args, .. } => Some(args),
+                        _ => None,
+                    });
+                let Some(args) = args else {
+                    return true;
+                };
+                if let Some(&alloc_ty) = args.get(1) {
+                    stack.push(alloc_ty);
+                    continue;
+                }
+                return true;
+            }
+            if self.is_native_rc_ty(table, cur) || self.is_native_weak_ty(table, cur) {
+                continue;
+            }
             match &peeled_desc.kind {
                 TypeKind::Adt {
                     kind: AdtKind::Opaque,
                     ..
                 } => return true,
                 TypeKind::Adt { def, args, .. } => {
-                    if self.boxed_defs.contains(def) || self.raw_field_projected_defs.contains(def)
+                    if is_slot_indirect
+                        && (self.boxed_defs.contains(def)
+                            || self.raw_field_projected_defs.contains(def))
                     {
                         return true;
                     }
@@ -1641,14 +1687,10 @@ impl HeapPlan {
                     // `_track_field` on a native JS `Map`/`Set` pollutes its hidden class with an
                     // own Symbol property. Retain public `BuildHasher` / custom allocator type
                     // args in case an uncommitted container's `hasher()`/`allocator()` is boxed.
-                    let bk = cur_desc.map_or(peeled_desc.boundary_kind(), |d| d.boundary_kind());
-                    let cand = cur_desc.map_or(peeled_desc.candidate(), |d| d.candidate());
                     if matches!(bk, BoundaryKind::HostHashMap | BoundaryKind::HostHashSet)
                         || (cand == RepresentationCandidate::String && self.native_string_enabled())
                         || (cand == RepresentationCandidate::Vec
                             && self.is_native_vec_ty(table, cur))
-                        || self.is_native_rc_ty(table, cur)
-                        || self.is_native_weak_ty(table, cur)
                     {
                         continue;
                     }
@@ -5910,6 +5952,323 @@ mod w9_heap_tests {
         assert!(
             !check(&build_fn(t_mut_vec_u8, t_u8, false), t_vec_u8),
             "Vec<u8> must stay Uint8Array"
+        );
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "builds synthetic Box<T, Global>, custom-allocator Box, niche Option, and indirect Option descriptors to test field box tracking positive and fail-closed cases"
+    )]
+    fn field_box_tracking_skips_global_box_and_direct_option_and_fails_closed() {
+        use mires_object::index_vec::IndexVec;
+        use mires_object::jir::interns::StrId;
+        use mires_object::jir::types::{
+            EnumBoundaryKind, EnumMeta, EnumTagLayout, FieldDescriptor, FieldKey, HeapAllocator,
+            IntWidth, JsFacts, LayoutFacts, NominalAbi, PinnedBoundary, PointerForm,
+            StructBoundaryKind, StructCandidate, StructMeta, TransparentField, TypeDescriptor,
+            VariantDescriptor,
+        };
+
+        let mut interns = Interns::new();
+        let nz4 = std::num::NonZeroU64::new(4).unwrap();
+        let schema_def = DefinitionId {
+            crate_id: 1,
+            local_hash: 100,
+        };
+        let option_def = DefinitionId {
+            crate_id: 2,
+            local_hash: 200,
+        };
+        let box_def = DefinitionId {
+            crate_id: 3,
+            local_hash: 300,
+        };
+        let custom_alloc_def = DefinitionId {
+            crate_id: 1,
+            local_hash: 400,
+        };
+        let def_enum_def = DefinitionId {
+            crate_id: 1,
+            local_hash: 500,
+        };
+        let parent_def = DefinitionId {
+            crate_id: 1,
+            local_hash: 600,
+        };
+
+        let t_u32 = TypeId(1);
+        let t_schema = TypeId(2);
+        let t_raw_schema = TypeId(3);
+        let t_box_schema_global = TypeId(4);
+        let t_opt_box_niche = TypeId(5);
+        let t_def_enum = TypeId(6);
+        let t_opt_schema_niche = TypeId(7);
+        let t_parent_opt_boxed = TypeId(8);
+        let t_opt_u32_indirect = TypeId(9);
+        let t_parent_opt_indirect = TypeId(10);
+        let t_custom_alloc = TypeId(11);
+        let t_box_custom_alloc = TypeId(12);
+        let t_parent_custom_box = TypeId(13);
+
+        let s_schema = interns.intern_str("Schema");
+        let s_box = interns.intern_str("Box");
+        let s_def = interns.intern_str("Def");
+        let s_parent = interns.intern_str("Parent");
+        let s_alloc = interns.intern_str("CustomAlloc");
+        let s_none = interns.intern_str("None");
+        let s_some = interns.intern_str("Some");
+        let f_val = interns.intern_str("val");
+        let f_ptr = interns.intern_str("ptr");
+        let f_alloc = interns.intern_str("alloc");
+
+        interns.types.insert(TypeDescriptor {
+            id: t_u32,
+            name: None,
+            kind: TypeKind::Integer {
+                signed: false,
+                width: IntWidth::W32,
+            },
+            layout: LayoutFacts::sized(4, nz4),
+            js: JsFacts::plain(t_u32),
+        });
+        let mk_struct = |id: TypeId,
+                         def: DefinitionId,
+                         name: StrId,
+                         args: Vec<TypeId>,
+                         fields: Vec<(StrId, TypeId)>,
+                         meta: StructMeta,
+                         is_indirect: bool,
+                         peeled: TypeId,
+                         transparent: Option<TransparentField>| {
+            let mut fvec = IndexVec::new();
+            for (k, ty) in fields {
+                fvec.push(FieldDescriptor {
+                    key: FieldKey::Name(k),
+                    ty,
+                    offset: 0,
+                });
+            }
+            TypeDescriptor {
+                id,
+                name: None,
+                kind: TypeKind::Adt {
+                    def,
+                    args,
+                    abi: NominalAbi::Rust,
+                    boundary: PinnedBoundary::None,
+                    kind: AdtKind::Struct {
+                        name,
+                        fields: fvec,
+                        meta,
+                    },
+                },
+                layout: LayoutFacts::sized(4, nz4),
+                js: JsFacts {
+                    is_indirect,
+                    peeled,
+                    transparent,
+                    ..JsFacts::plain(id)
+                },
+            }
+        };
+        let mk_option = |id: TypeId, payload: TypeId, is_indirect: bool| {
+            let mut variants = IndexVec::new();
+            variants.push(VariantDescriptor {
+                name: s_none,
+                logical_discr: 0,
+                fields: IndexVec::new(),
+            });
+            let mut some_fields = IndexVec::new();
+            some_fields.push(FieldDescriptor {
+                key: FieldKey::Index(0),
+                ty: payload,
+                offset: 0,
+            });
+            variants.push(VariantDescriptor {
+                name: s_some,
+                logical_discr: 1,
+                fields: some_fields,
+            });
+            TypeDescriptor {
+                id,
+                name: None,
+                kind: TypeKind::Adt {
+                    def: option_def,
+                    args: vec![payload],
+                    abi: NominalAbi::Rust,
+                    boundary: PinnedBoundary::None,
+                    kind: AdtKind::Enum {
+                        variants,
+                        tag_layout: EnumTagLayout::None,
+                        result_ok_variant: None,
+                        tag_key: None,
+                        meta: EnumMeta {
+                            boundary_kind: EnumBoundaryKind::Option,
+                            ..EnumMeta::default()
+                        },
+                    },
+                },
+                layout: LayoutFacts::sized(4, nz4),
+                js: JsFacts {
+                    is_indirect,
+                    ..JsFacts::plain(id)
+                },
+            }
+        };
+
+        interns.types.insert(mk_struct(
+            t_schema,
+            schema_def,
+            s_schema,
+            vec![],
+            vec![(f_val, t_u32)],
+            StructMeta::default(),
+            true,
+            t_schema,
+            None,
+        ));
+        interns.types.insert(TypeDescriptor {
+            id: t_raw_schema,
+            name: None,
+            kind: TypeKind::RawPointer {
+                pointee: t_schema,
+                mutable: false,
+            },
+            layout: LayoutFacts::sized(4, nz4),
+            js: JsFacts {
+                shape: mires_object::jir::types::JsShape::Pointer(PointerForm::Slot),
+                ..JsFacts::plain(t_raw_schema)
+            },
+        });
+        // `Box<Schema, Global>` peels transparently to `*const Schema` (`!is_indirect`).
+        interns.types.insert(mk_struct(
+            t_box_schema_global,
+            box_def,
+            s_box,
+            vec![t_schema],
+            vec![(f_ptr, t_raw_schema)],
+            StructMeta {
+                candidate: StructCandidate::Box(HeapAllocator::Global),
+                boundary_kind: StructBoundaryKind::Box(HeapAllocator::Global),
+                ..StructMeta::default()
+            },
+            false,
+            t_raw_schema,
+            Some(TransparentField {
+                field: mires_object::jir::types::FieldIdx(0),
+                ty: t_raw_schema,
+            }),
+        ));
+        // Direct NullNiche `Option<Box<Schema, Global>>` (`!is_indirect`).
+        interns
+            .types
+            .insert(mk_option(t_opt_box_niche, t_box_schema_global, false));
+        // `Def` holding `Option<Box<Schema, Global>>`.
+        interns.types.insert(mk_struct(
+            t_def_enum,
+            def_enum_def,
+            s_def,
+            vec![],
+            vec![(f_val, t_opt_box_niche)],
+            StructMeta::default(),
+            true,
+            t_def_enum,
+            None,
+        ));
+        // Direct NullNiche `Option<Schema>` (payload `Schema` IS indirect & boxed).
+        interns
+            .types
+            .insert(mk_option(t_opt_schema_niche, t_schema, false));
+        interns.types.insert(mk_struct(
+            t_parent_opt_boxed,
+            parent_def,
+            s_parent,
+            vec![],
+            vec![(f_val, t_opt_schema_niche)],
+            StructMeta::default(),
+            true,
+            t_parent_opt_boxed,
+            None,
+        ));
+        // Indirect `Option<u32>` (`is_indirect == true`).
+        interns
+            .types
+            .insert(mk_option(t_opt_u32_indirect, t_u32, true));
+        interns.types.insert(mk_struct(
+            t_parent_opt_indirect,
+            parent_def,
+            s_parent,
+            vec![],
+            vec![(f_val, t_opt_u32_indirect)],
+            StructMeta::default(),
+            true,
+            t_parent_opt_indirect,
+            None,
+        ));
+        // `Box<u32, CustomAlloc>` where `CustomAlloc` IS boxed.
+        interns.types.insert(mk_struct(
+            t_custom_alloc,
+            custom_alloc_def,
+            s_alloc,
+            vec![],
+            vec![(f_val, t_u32)],
+            StructMeta::default(),
+            true,
+            t_custom_alloc,
+            None,
+        ));
+        interns.types.insert(mk_struct(
+            t_box_custom_alloc,
+            box_def,
+            s_box,
+            vec![t_u32, t_custom_alloc],
+            vec![(f_ptr, t_raw_schema), (f_alloc, t_custom_alloc)],
+            StructMeta {
+                candidate: StructCandidate::Box(HeapAllocator::Custom),
+                boundary_kind: StructBoundaryKind::Box(HeapAllocator::Custom),
+                ..StructMeta::default()
+            },
+            true,
+            t_box_custom_alloc,
+            None,
+        ));
+        interns.types.insert(mk_struct(
+            t_parent_custom_box,
+            parent_def,
+            s_parent,
+            vec![],
+            vec![(f_val, t_box_custom_alloc)],
+            StructMeta::default(),
+            true,
+            t_parent_custom_box,
+            None,
+        ));
+
+        let plan = HeapPlan {
+            boxed_defs: TrackedSet::from_parts(
+                false,
+                BTreeSet::from([schema_def, option_def, custom_alloc_def]),
+            ),
+            boxed_non_adt_keys: TrackedSet::empty(),
+            ..HeapPlan::default()
+        };
+
+        assert!(
+            !plan.ty_needs_field_box_tracking(&interns.types, t_def_enum),
+            "Def holding direct NullNiche Option<Box<BoxedSchema, Global>> must NOT need field box tracking"
+        );
+        assert!(
+            plan.ty_needs_field_box_tracking(&interns.types, t_parent_opt_boxed),
+            "FAIL-CLOSED: direct NullNiche Option<BoxedSchema> MUST still descend into boxed payload Schema"
+        );
+        assert!(
+            plan.ty_needs_field_box_tracking(&interns.types, t_parent_opt_indirect),
+            "FAIL-CLOSED: indirect Option<u32> MUST still be tracked when Option def is in boxed_defs"
+        );
+        assert!(
+            plan.ty_needs_field_box_tracking(&interns.types, t_parent_custom_box),
+            "FAIL-CLOSED: Box<T, BoxedCustomAlloc> MUST still track embedded custom allocator arg"
         );
     }
 }

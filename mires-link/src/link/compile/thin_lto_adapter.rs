@@ -570,11 +570,1238 @@ fn compute_thin_lto_b1_effects(
     )
 }
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+struct HostBoxEffects {
+    /// May transitively execute `box_ref`, `box_val`, or `box_alive` (observes `$b < 0`,
+    /// harmless inside an outer `BoxRef` where `$b >= 0`, but observable inside an outer `BoxMut`).
+    may_shared_box: bool,
+    /// May transitively execute `box_mut`, `box_take`, `box_drop`, `box_replace`, or any
+    /// opaque/external/JS/virtual/indirect call that could mutate or inspect `HostBox.$b`.
+    may_mut_or_opaque: bool,
+}
+
+impl HostBoxEffects {
+    const NONE: Self = Self {
+        may_shared_box: false,
+        may_mut_or_opaque: false,
+    };
+    const OPAQUE: Self = Self {
+        may_shared_box: true,
+        may_mut_or_opaque: true,
+    };
+}
+
+fn is_pure_noop_drop_op(
+    op: &crate::jir::repr::Op,
+    interns: &crate::jir::Interns,
+    noop: &BTreeSet<JsName>,
+) -> bool {
+    use crate::jir::repr::{OpKind, RCallee};
+    use crate::jir::semantic::DropGlue;
+
+    match &op.kind {
+        OpKind::Const(_)
+        | OpKind::Copy(_)
+        | OpKind::Move(_)
+        | OpKind::Aggregate { .. }
+        | OpKind::Repeat { .. }
+        | OpKind::Field { .. }
+        | OpKind::Discriminant(_)
+        | OpKind::CellAlloc(_)
+        | OpKind::CellLoad(_)
+        | OpKind::CellStore { .. }
+        | OpKind::BorrowView { .. }
+        | OpKind::RawView { .. }
+        | OpKind::SliceView { .. }
+        | OpKind::Deref(_)
+        | OpKind::Binary { .. }
+        | OpKind::Unary { .. }
+        | OpKind::Cast { .. }
+        | OpKind::SpillRead(_)
+        | OpKind::VtableEq { .. } => true,
+        OpKind::Drop {
+            glue: DropGlue::None,
+            ..
+        } => true,
+        OpKind::Drop {
+            glue: DropGlue::Direct(target),
+            ..
+        } => interns
+            .str(target.link_name)
+            .is_some_and(|sym| noop.contains(sym)),
+        OpKind::Call {
+            callee: RCallee::Nop,
+            ..
+        } => true,
+        OpKind::Call {
+            callee: RCallee::Direct { link_name, .. },
+            semantic,
+            ..
+        } if semantic.host_payload().is_none() => interns
+            .str(*link_name)
+            .is_some_and(|sym| noop.contains(sym)),
+        _ => false,
+    }
+}
+
+/// Computes the set of drop-glue / container-drop functions proven to have zero observable
+/// effects, unwinds, or aborts across the whole ThinLTO program.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "needs whole-program table, funcs, effects, repr, soa, and per-group heap plans"
+)]
+fn compute_thin_lto_noop_drop_glues(
+    table: &BTreeMap<JsName, LinkItem>,
+    funcs: &BTreeMap<JsName, Result<VerifiedFunc<AbiRewritten>, Decline>>,
+    effects: Option<&EffectsSummaries>,
+    repr: &ReprOutcome,
+    soa: Option<&SoaPlan>,
+    default_heap: &HeapPlan,
+    item_to_group: &BTreeMap<JsName, GroupIdx>,
+    group_heaps: &IndexVec<GroupIdx, Option<HeapPlan>>,
+) -> BTreeSet<JsName> {
+    use crate::jir::repr::RTerm;
+    use crate::jir::semantic::{BodySemantic, StandardOperation};
+    use crate::jir::types::RepresentationCandidate;
+
+    let mut noop: BTreeSet<JsName> = repr.noop_drop_glues.clone();
+    for (name, body) in &repr.bodies {
+        if body.statements.is_empty() {
+            noop.insert(name.clone());
+        }
+    }
+    let mut candidate_glues: Vec<JsName> = Vec::new();
+    for (name, item) in table {
+        if soa.is_some_and(|s| !s.is_empty() && s.is_noop_drop_fn(name)) {
+            noop.insert(name.clone());
+            continue;
+        }
+        let Some(body_ref) = item.jir.body_ref() else {
+            continue;
+        };
+        let Some(semantic) = body_ref.semantic() else {
+            continue;
+        };
+        let heap = item_to_group
+            .get(name)
+            .and_then(|&g| group_heaps[g].as_ref())
+            .unwrap_or(default_heap);
+        match semantic {
+            BodySemantic::DropGlue { ty, .. } => {
+                if !repr.bodies.contains_key(name)
+                    && effects
+                        .and_then(|e| e.usable(name))
+                        .is_some_and(crate::analysis::effects::Summary::is_deletable_when_unused)
+                {
+                    noop.insert(name.clone());
+                    continue;
+                }
+                if let Some(interns) = item.jir.interns() {
+                    let no_vec_heap;
+                    let eff_heap = if heap.non_rc_raw_alloc_reachable() && heap.native_vec_enabled()
+                    {
+                        no_vec_heap = heap.without_native_vec();
+                        &no_vec_heap
+                    } else {
+                        heap
+                    };
+                    let is_noop_str = heap.native_string_enabled()
+                        && interns
+                            .types
+                            .get(ty)
+                            .is_some_and(|d| d.candidate() == RepresentationCandidate::String);
+                    let is_noop_unboxed_box = crate::analysis::heap::is_drop_free_unboxed_box_ty(
+                        &interns.types,
+                        ty,
+                        heap,
+                    );
+                    let is_noop_ty = !crate::analysis::heap::ty_effectively_needs_drop_for_heap(
+                        &interns.types,
+                        ty,
+                        eff_heap,
+                        &repr.committed_rcfree_types,
+                    );
+                    if is_noop_str || is_noop_unboxed_box || is_noop_ty {
+                        noop.insert(name.clone());
+                        continue;
+                    }
+                }
+                if !repr.bodies.contains_key(name)
+                    && !noop.contains(name)
+                    && funcs.get(name).is_some_and(Result::is_ok)
+                {
+                    candidate_glues.push(name.clone());
+                }
+            }
+            BodySemantic::StdContainerDrop | BodySemantic::Standard(StandardOperation::BoxDrop) => {
+                if let (Some(sig), Some(interns)) = (body_ref.fn_signature(), item.jir.interns()) {
+                    if interns.types.is_zst(sig.result) {
+                        if let [arg0] = sig.arguments.as_slice() {
+                            if let Some(pt) =
+                                crate::lower::js::value::pointee_of(&interns.types, *arg0)
+                            {
+                                if heap.is_unboxed_box_ty(&interns.types, pt) {
+                                    noop.insert(name.clone());
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    loop {
+        let mut changed = false;
+        candidate_glues.retain(|name| {
+            let Some(Ok(vf)) = funcs.get(name) else {
+                return false;
+            };
+            let Some(interns) = table.get(name).and_then(|it| it.jir.interns()) else {
+                return false;
+            };
+            let is_noop = vf.blocks.iter().all(|block| {
+                !matches!(block.term, RTerm::Throw(_))
+                    && block
+                        .all_ops()
+                        .all(|op| is_pure_noop_drop_op(op, interns, &noop))
+            });
+            if is_noop {
+                noop.insert(name.clone());
+                changed = true;
+                false
+            } else {
+                true
+            }
+        });
+        if !changed {
+            break;
+        }
+    }
+    noop
+}
+
+/// Identifies `BodySemantic::JsMarshalFromJs` items whose lowered JS body is the pure identity
+/// `function ($p0) { return $p0; }` under the active `Opts::boundary_checks()`, `HeapPlan`, and
+/// `StrWireRepr`.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "matches lower_js_marshal_from_js inputs (table, live, heap, str_region, opts)"
+)]
+fn compute_thin_lto_identity_marshals(
+    table: &BTreeMap<JsName, LinkItem>,
+    live: &BTreeSet<JsName>,
+    miss_groups: &IndexVec<GroupIdx, crate::link::thin_lto::stage2::ThinLtoMissGroup>,
+    item_to_group: &BTreeMap<JsName, GroupIdx>,
+    group_heaps: &IndexVec<GroupIdx, Option<HeapPlan>>,
+    default_heap: &HeapPlan,
+    str_region: &InstalledStrRegion,
+    opts: &Opts,
+) -> BTreeSet<JsName> {
+    use crate::jir::semantic::BodySemantic;
+    use crate::lower::js::export_boundary::BoundaryCx;
+
+    let mut out = BTreeSet::new();
+    let boundary_checks = opts.boundary_checks();
+    for name in live {
+        let Some(item) = table.get(name) else {
+            continue;
+        };
+        let Some(body_ref) = item.jir.body_ref() else {
+            continue;
+        };
+        if body_ref.semantic() != Some(BodySemantic::JsMarshalFromJs) {
+            continue;
+        }
+        let Some(sig) = body_ref.fn_signature() else {
+            continue;
+        };
+        if sig.arguments.len() != 1 {
+            continue;
+        }
+        let Some(interns) = item.jir.interns() else {
+            continue;
+        };
+        let g = item_to_group.get(name).copied();
+        let heap = g
+            .and_then(|gi| group_heaps[gi].as_ref())
+            .unwrap_or(default_heap);
+        let abi_plan = g.and_then(|gi| miss_groups[gi].abi.plan());
+        let str_repr = str_region.str_repr_for(name, abi_plan);
+        let boundary = BoundaryCx {
+            table: &interns.types,
+            interns,
+            heap,
+            str_repr,
+        };
+        if crate::lower::js::host::is_identity_marshal_from_js_body(
+            &boundary,
+            sig.result,
+            boundary_checks,
+        ) {
+            out.insert(name.clone());
+        }
+    }
+    out
+}
+
+fn is_safe_host_box_intrinsic(name: &str) -> bool {
+    matches!(
+        name,
+        "abort"
+            | "unreachable"
+            | "assume"
+            | "likely"
+            | "unlikely"
+            | "cold_path"
+            | "black_box"
+            | "forget"
+            | "transmute"
+            | "size_of"
+            | "align_of"
+            | "min_align_of"
+            | "size_of_val"
+            | "min_align_of_val"
+            | "needs_drop"
+            | "type_id"
+            | "type_name"
+            | "caller_location"
+            | "discriminant_value"
+            | "variant_count"
+            | "assert_inhabited"
+            | "assert_zero_valid"
+            | "assert_mem_uninitialized_valid"
+            | "copy"
+            | "copy_nonoverlapping"
+            | "write_bytes"
+            | "raw_eq"
+            | "compare_bytes"
+            | "arith_offset"
+            | "offset"
+            | "ptr_offset_from"
+            | "ptr_offset_from_unsigned"
+            | "ptr_guaranteed_cmp"
+            | "ctlz"
+            | "ctlz_nonzero"
+            | "cttz"
+            | "cttz_nonzero"
+            | "ctpop"
+            | "bswap"
+            | "bitreverse"
+            | "rotate_left"
+            | "rotate_right"
+            | "exact_div"
+            | "wrapping_add"
+            | "wrapping_sub"
+            | "wrapping_mul"
+            | "saturating_add"
+            | "saturating_sub"
+            | "integer_min"
+            | "integer_max"
+            | "unchecked_add"
+            | "unchecked_sub"
+            | "unchecked_mul"
+            | "unchecked_div"
+            | "unchecked_rem"
+            | "unchecked_shl"
+            | "unchecked_shr"
+            | "disjoint_bitor"
+            | "add_with_overflow"
+            | "sub_with_overflow"
+            | "mul_with_overflow"
+            | "minimumf32"
+            | "maximumf32"
+            | "minimumf64"
+            | "maximumf64"
+            | "minimum_number_nsz_f32"
+            | "maximum_number_nsz_f32"
+            | "minimum_number_nsz_f64"
+            | "maximum_number_nsz_f64"
+            | "fabsf32"
+            | "fabsf64"
+            | "copysignf32"
+            | "copysignf64"
+            | "sqrtf32"
+            | "sqrtf64"
+            | "floorf32"
+            | "floorf64"
+            | "ceilf32"
+            | "ceilf64"
+            | "truncf32"
+            | "truncf64"
+            | "roundf32"
+            | "roundf64"
+            | "round_ties_even_f32"
+            | "round_ties_even_f64"
+            | "sinf32"
+            | "sinf64"
+            | "cosf32"
+            | "cosf64"
+            | "expf32"
+            | "expf64"
+            | "exp2f32"
+            | "exp2f64"
+            | "logf32"
+            | "logf64"
+            | "log2f32"
+            | "log2f64"
+            | "log10f32"
+            | "log10f64"
+            | "powf32"
+            | "powf64"
+            | "powif32"
+            | "powif64"
+            | "fmaf32"
+            | "fmaf64"
+            | "fmuladdf32"
+            | "fmuladdf64"
+            | "fadd_fast"
+            | "fsub_fast"
+            | "fmul_fast"
+            | "fdiv_fast"
+            | "frem_fast"
+            | "fadd_algebraic"
+            | "fsub_algebraic"
+            | "fmul_algebraic"
+            | "fdiv_algebraic"
+            | "frem_algebraic"
+            | "float_to_int_unchecked"
+            | "select_unpredictable"
+    )
+}
+
+fn is_safe_host_box_sysroot_runtime(name: &str) -> bool {
+    matches!(
+        name,
+        "js_abort"
+            | "js_panic_error"
+            | "_cap_overflow"
+            | "js_unwind_depth"
+            | "js_set_unwind_depth"
+            | "js_now_ms"
+            | "js_epoch_ms"
+            | "js_eprint_str"
+            | "js_log_i32"
+            | "js_log_i64"
+            | "js_log_f64"
+            | "js_log_bool"
+            | "js_log_str"
+            | "sb_new"
+            | "sb_push"
+            | "sb_push_char"
+            | "sb_take"
+            | "js_getrandom_bytes"
+            | "host_str_to_lowercase"
+            | "host_str_to_uppercase"
+    )
+}
+
+fn is_safe_host_box_standard_op(op: crate::jir::semantic::StandardOperation) -> bool {
+    use crate::jir::semantic::StandardOperation as S;
+    matches!(
+        op,
+        S::VecNew
+            | S::VecWithCapacity
+            | S::VecLen
+            | S::VecIsEmpty
+            | S::VecCapacity
+            | S::VecAsSlice
+            | S::VecAsMutSlice
+            | S::VecPush
+            | S::VecPushMut
+            | S::VecReserve
+            | S::VecReserveExact
+            | S::NativeVecNew
+            | S::NativeVecWithCapacity
+            | S::NativeVecCapacity
+            | S::NativeVecAsPtr
+            | S::NativeVecAsMutPtr
+            | S::NativeVecAsSlice
+            | S::NativeVecAsMutSlice
+            | S::NativeVecPush
+            | S::NativeVecPushMut
+            | S::NativeVecReserve
+            | S::NativeVecReserveExact
+            | S::NativeVecTryReserve
+            | S::NativeVecTryReserveExact
+            | S::NativeVecShrinkTo
+            | S::NativeVecTryShrinkTo
+            | S::NativeVecGrowOne
+            | S::StringNew
+            | S::StringWithCapacity
+            | S::StringLen
+            | S::StringCapacity
+            | S::StringAsStr
+            | S::StringPush
+            | S::StringPushStr
+            | S::StringClear
+            | S::NativeStrNew
+            | S::NativeStrWithCapacity
+            | S::NativeStrFromStr
+            | S::NativeStrLen
+            | S::NativeStrCapacity
+            | S::NativeStrAsStr
+            | S::NativeStrPush
+            | S::NativeStrPushStr
+            | S::NativeStrReserve
+            | S::NativeStrShrinkTo
+            | S::NativeStrClear
+            | S::NativeStrTruncate
+            | S::NativeStrPop
+            | S::StrLen
+            | S::StrIsCharBoundary
+            | S::StrIsAscii
+            | S::SliceIsAscii
+            | S::StrByteAt
+            | S::StrSliceUnchecked
+            | S::StrEq
+            | S::StrCmp
+            | S::StrPartialCmp
+            | S::StrStartsWith
+            | S::StrEndsWith
+            | S::StrContains
+            | S::BstrEq
+            | S::BstrCmp
+            | S::BstrStartsWith
+            | S::BstrEndsWith
+            | S::BstrContains
+            | S::BoxNew
+            | S::RcNew
+            | S::RcClone
+            | S::RcDeref
+            | S::RcStrongCount
+            | S::RcPtrEq
+            | S::RcSameAlloc
+            | S::NativeRcNew
+            | S::NativeRcClone
+            | S::NativeRcDeref
+            | S::NativeRcStrongCount
+            | S::NativeRcWeakCount
+            | S::NativeRcDowngrade
+            | S::NativeRcGetMutUnchecked
+            | S::NativeRcIsUnique
+            | S::NativeRcAsPtr
+            | S::NativeRcIncStrong
+            | S::NativeWeakNew
+            | S::NativeWeakClone
+            | S::NativeWeakUpgrade
+            | S::NativeWeakStrongCount
+            | S::NativeWeakWeakCount
+            | S::NativeWeakPtrEq
+            | S::NativeWeakAsPtr
+            | S::RefCellNew
+            | S::RefCellBorrow
+            | S::RefCellBorrowMut
+            | S::RefCellRefDeref
+            | S::RefCellRefMutDeref
+            | S::RefCellRefMutDerefMut
+            | S::RefCellGetMut
+            | S::RefCellReplace
+            | S::RefCellIntoInner
+            | S::CellSwap
+            | S::BTreeMapLen
+            | S::BTreeMapIsEmpty
+            | S::TypeIdEq
+            | S::TypeIdPartialEq
+            | S::TypeIdPartialNe
+    )
+}
+
+fn is_safe_native_body_rt_helper(prop: &str) -> bool {
+    if prop.starts_with("box_")
+        || prop.starts_with("cb_")
+        || prop.starts_with("host_")
+        || matches!(prop, "settled" | "js_catch_unwind" | "_drop_fr")
+    {
+        return false;
+    }
+    prop.starts_with("bt_")
+        || prop.starts_with("_bt_")
+        || prop.starts_with("hm_")
+        || prop.starts_with("hs_")
+        || prop.starts_with("t1_")
+        || prop.starts_with("_t1_")
+        || prop.starts_with("nv_")
+        || prop.starts_with("_nv_")
+        || prop.starts_with("bstr_")
+        || prop.starts_with("_bstr_")
+        || prop.starts_with("utf8_")
+        || prop.starts_with("utf16_")
+        || prop.starts_with("rc_")
+        || prop.starts_with("cell_")
+        || matches!(
+            prop,
+            "js_panic_error"
+                | "js_abort"
+                | "_cap_overflow"
+                | "_set_prop"
+                | "shallow_clone"
+                | "deep_clone"
+                | "_blk_get"
+                | "_boxes"
+                | "alloc_obj"
+                | "slot"
+                | "unwrap_or_abort"
+                | "map_keys"
+                | "map_values"
+        )
+}
+
+fn is_js_builtin_ident(id: &str) -> bool {
+    matches!(
+        id,
+        "__rt"
+            | "globalThis"
+            | "Map"
+            | "Set"
+            | "Array"
+            | "Object"
+            | "Math"
+            | "Number"
+            | "String"
+            | "BigInt"
+            | "Boolean"
+            | "Error"
+            | "TypeError"
+            | "RangeError"
+            | "Uint8Array"
+            | "Int8Array"
+            | "Uint16Array"
+            | "Int16Array"
+            | "Uint32Array"
+            | "Int32Array"
+            | "Float32Array"
+            | "Float64Array"
+            | "Reflect"
+            | "Symbol"
+            | "undefined"
+            | "NaN"
+            | "Infinity"
+    )
+}
+
+fn is_safe_native_body_method(prop: &str) -> bool {
+    matches!(
+        prop,
+        "get"
+            | "set"
+            | "has"
+            | "delete"
+            | "add"
+            | "clear"
+            | "keys"
+            | "values"
+            | "entries"
+            | "push"
+            | "pop"
+            | "shift"
+            | "unshift"
+            | "slice"
+            | "splice"
+            | "fill"
+            | "copyWithin"
+            | "subarray"
+            | "indexOf"
+            | "includes"
+            | "from"
+            | "isArray"
+            | "is"
+            | "defineProperty"
+            | "create"
+            | "charCodeAt"
+            | "startsWith"
+            | "endsWith"
+            | "toLowerCase"
+            | "toUpperCase"
+            | "trim"
+            | "repeat"
+            | "next"
+            | "min"
+            | "max"
+            | "floor"
+            | "ceil"
+            | "imul"
+            | "clz32"
+            | "fround"
+            | "trunc"
+    )
+}
+
+fn scan_native_body_host_box(
+    body: &crate::plan::native_types::NativeBody,
+    table: &BTreeMap<JsName, LinkItem>,
+) -> (HostBoxEffects, BTreeSet<JsName>) {
+    use mires_jsast::jsast::{visit_bindings, walk_expr, walk_stmt, Expr, Stmt, Visit};
+
+    let mut locals: HashSet<String> = body.parameters.iter().cloned().collect();
+    for stmt in &body.statements {
+        visit_bindings(stmt, &mut |name| {
+            locals.insert(name.to_owned());
+        });
+    }
+
+    struct Scanner<'a> {
+        locals: &'a HashSet<String>,
+        table: &'a BTreeMap<JsName, LinkItem>,
+        eff: HostBoxEffects,
+        edges: BTreeSet<JsName>,
+    }
+
+    impl Visit for Scanner<'_> {
+        fn visit_stmt(&mut self, stmt: &Stmt) {
+            if self.eff.may_mut_or_opaque {
+                return;
+            }
+            walk_stmt(self, stmt);
+        }
+
+        fn visit_expr(&mut self, expr: &Expr) {
+            if self.eff.may_mut_or_opaque {
+                return;
+            }
+            match expr {
+                Expr::Raw(_) => {
+                    self.eff = HostBoxEffects::OPAQUE;
+                    return;
+                }
+                Expr::Call(callee, args) | Expr::New(callee, args) => {
+                    let callee_safe = match callee.as_ref() {
+                        Expr::Ident(id) => {
+                            if self.locals.contains(id) {
+                                false
+                            } else if is_js_builtin_ident(id) {
+                                true
+                            } else {
+                                self.edges.insert(JsName::new(id.clone()));
+                                true
+                            }
+                        }
+                        Expr::Member(base, prop) => {
+                            let is_rt = matches!(base.as_ref(), Expr::Ident(b) if b == "__rt")
+                                || matches!(
+                                    base.as_ref(),
+                                    Expr::Member(g, r)
+                                        if matches!(g.as_ref(), Expr::Ident(gn) if gn == "globalThis")
+                                            && r == "__rt"
+                                );
+                            if is_rt {
+                                is_safe_native_body_rt_helper(prop)
+                            } else {
+                                self.visit_expr(base);
+                                is_safe_native_body_method(prop)
+                            }
+                        }
+                        Expr::Arrow(_, _) => {
+                            self.visit_expr(callee);
+                            true
+                        }
+                        _ => false,
+                    };
+                    if !callee_safe {
+                        self.eff = HostBoxEffects::OPAQUE;
+                        return;
+                    }
+                    for arg in args {
+                        match arg {
+                            jsast::ArgOrElem::Value(e) | jsast::ArgOrElem::Spread(e) => {
+                                self.visit_expr(e);
+                            }
+                        }
+                    }
+                    return;
+                }
+                Expr::Ident(id) => {
+                    if !self.locals.contains(id)
+                        && !is_js_builtin_ident(id)
+                        && !self.table.get(id.as_str()).is_some_and(|it| {
+                            matches!(
+                                it.kind,
+                                mires_object::item::ItemKind::Static
+                                    | mires_object::item::ItemKind::Const
+                            )
+                        })
+                    {
+                        self.edges.insert(JsName::new(id.clone()));
+                    }
+                    return;
+                }
+                _ => {}
+            }
+            walk_expr(self, expr);
+        }
+    }
+
+    let mut scanner = Scanner {
+        locals: &locals,
+        table,
+        eff: HostBoxEffects::NONE,
+        edges: BTreeSet::new(),
+    };
+    for stmt in &body.statements {
+        scanner.visit_stmt(stmt);
+    }
+    (scanner.eff, scanner.edges)
+}
+
+/// Computes interprocedural `HostBox`-reentrancy summaries (`SharedSafe` / `MutSafe`) over all
+/// offered functions, `repr.bodies`, `repr.rc_cell_ops`, `noop_drop_glues`, and `identity_marshals`.
+///
+/// Strictly fail-closed: any opaque host call, `js!{}` block, `BoxMut`/`BoxTake`/`BoxDrop`/
+/// `box_replace`, virtual call, indirect fn-pointer call, custom allocator, or unresolved callee
+/// sets `may_mut_or_opaque = true`.
+#[expect(
+    clippy::too_many_lines,
+    reason = "exhaustive fail-closed OpKind/HostIntrinsic/RCallee transfer plus reverse-BFS fixpoint"
+)]
+fn compute_thin_lto_host_box_effects(
+    table: &BTreeMap<JsName, LinkItem>,
+    funcs: &BTreeMap<JsName, Result<VerifiedFunc<AbiRewritten>, Decline>>,
+    effects: Option<&EffectsSummaries>,
+    repr: &ReprOutcome,
+    noop_drop_glues: &BTreeSet<JsName>,
+    identity_marshals: &BTreeSet<JsName>,
+) -> BTreeMap<JsName, HostBoxEffects> {
+    use crate::jir::repr::{OpKind, RCallee};
+    use crate::jir::semantic::{BodySemantic, CallSemantic, DropGlue, HostPayload, ItemId, TypeId};
+    use crate::jir::types::TypeKind;
+    use mires_marker_abi::host::{HostIntrinsic, HOST_PREFIX, MAP_PREFIX};
+
+    let has_custom_allocator = table.values().any(|item| {
+        matches!(
+            item.allocator_provider,
+            mires_object::item::AllocatorProvider::Custom
+                | mires_object::item::AllocatorProvider::Conflict
+        )
+    });
+
+    let mut by_item: BTreeMap<ItemId, Vec<JsName>> = BTreeMap::new();
+    let mut drop_glue_by_ty: BTreeMap<TypeId, JsName> = BTreeMap::new();
+    for (name, item) in table {
+        if let Some(body_ref) = item.jir.body_ref() {
+            if body_ref.is_function() {
+                by_item
+                    .entry(body_ref.item())
+                    .or_default()
+                    .push(name.clone());
+                if let Some(BodySemantic::DropGlue { ty, .. }) = body_ref.semantic() {
+                    drop_glue_by_ty.entry(ty).or_insert_with(|| name.clone());
+                }
+            }
+        }
+    }
+
+    let mut local_eff: BTreeMap<JsName, HostBoxEffects> = BTreeMap::new();
+    let mut edges: BTreeMap<JsName, BTreeSet<JsName>> = BTreeMap::new();
+
+    for name in noop_drop_glues {
+        local_eff.insert(name.clone(), HostBoxEffects::NONE);
+    }
+    for name in identity_marshals {
+        local_eff
+            .entry(name.clone())
+            .or_insert(HostBoxEffects::NONE);
+    }
+    for (name, body) in &repr.bodies {
+        if local_eff.contains_key(name) {
+            continue;
+        }
+        let (eff, body_edges) = scan_native_body_host_box(body, table);
+        local_eff.insert(name.clone(), eff);
+        if !body_edges.is_empty() {
+            edges.insert(name.clone(), body_edges);
+        }
+    }
+    for (name, inline) in &repr.rc_cell_ops {
+        if local_eff.contains_key(name) {
+            continue;
+        }
+        let safe = is_safe_host_box_standard_op(inline.op)
+            || (inline.op == crate::jir::semantic::StandardOperation::RcDrop
+                && inline
+                    .rc_payload
+                    .as_ref()
+                    .is_some_and(crate::plan::rc_cell::RcPayloadKind::is_rcfree));
+        local_eff.insert(
+            name.clone(),
+            if safe {
+                HostBoxEffects::NONE
+            } else {
+                HostBoxEffects::OPAQUE
+            },
+        );
+    }
+
+    for (name, res) in funcs {
+        if local_eff.contains_key(name) {
+            continue;
+        }
+        let Ok(vf) = res else {
+            local_eff.insert(name.clone(), HostBoxEffects::OPAQUE);
+            continue;
+        };
+        // A function already proven `Purity != Effect` by `effects.rs` (untouched by `repr`)
+        // makes zero host calls, zero `HostBox` calls, and zero unclosed indirect/virtual calls.
+        if !repr.touched.contains(name)
+            && effects
+                .and_then(|e| e.usable(name))
+                .is_some_and(|s| s.purity != crate::analysis::effects::Purity::Effect)
+        {
+            local_eff.insert(name.clone(), HostBoxEffects::NONE);
+            continue;
+        }
+        let Some(interns) = table.get(name).and_then(|it| it.jir.interns()) else {
+            local_eff.insert(name.clone(), HostBoxEffects::OPAQUE);
+            continue;
+        };
+        let types = &interns.types;
+        let func = vf.as_func();
+        let mut eff = HostBoxEffects::NONE;
+        let mut fn_edges: BTreeSet<JsName> = BTreeSet::new();
+
+        'blocks: for block in &func.blocks {
+            for op in block.all_ops() {
+                if eff.may_mut_or_opaque {
+                    break 'blocks;
+                }
+                match &op.kind {
+                    OpKind::Const(_)
+                    | OpKind::Copy(_)
+                    | OpKind::Move(_)
+                    | OpKind::Aggregate { .. }
+                    | OpKind::Repeat { .. }
+                    | OpKind::Field { .. }
+                    | OpKind::SetField { .. }
+                    | OpKind::Discriminant(_)
+                    | OpKind::SetDiscriminant { .. }
+                    | OpKind::CellAlloc(_)
+                    | OpKind::CellLoad(_)
+                    | OpKind::CellStore { .. }
+                    | OpKind::BorrowView { .. }
+                    | OpKind::RawView { .. }
+                    | OpKind::SliceView { .. }
+                    | OpKind::Deref(_)
+                    | OpKind::StoreThrough { .. }
+                    | OpKind::Binary { .. }
+                    | OpKind::Unary { .. }
+                    | OpKind::Cast { .. }
+                    | OpKind::Assert { .. }
+                    | OpKind::SpillRead(_)
+                    | OpKind::SpillWrite { .. }
+                    | OpKind::NativeMap(_)
+                    | OpKind::VtableEq { .. } => {}
+                    OpKind::Host { .. } => {
+                        eff = HostBoxEffects::OPAQUE;
+                    }
+                    OpKind::Intrinsic {
+                        name: intr_name,
+                        fallback,
+                        ..
+                    } => {
+                        let intr = interns.str(*intr_name);
+                        if intr.is_some_and(is_safe_host_box_intrinsic) {
+                            // Pure compiler intrinsic.
+                        } else if let Some(target) = fallback {
+                            if let Some(sym) = interns.str(target.link_name) {
+                                fn_edges.insert(JsName::new(sym.to_owned()));
+                            } else {
+                                eff = HostBoxEffects::OPAQUE;
+                            }
+                        } else {
+                            eff = HostBoxEffects::OPAQUE;
+                        }
+                    }
+                    OpKind::Drop { glue, .. } => match glue {
+                        DropGlue::None => {}
+                        DropGlue::Direct(target) => match interns.str(target.link_name) {
+                            Some(sym) if noop_drop_glues.contains(sym) => {}
+                            Some(sym) => {
+                                fn_edges.insert(JsName::new(sym.to_owned()));
+                            }
+                            None => eff = HostBoxEffects::OPAQUE,
+                        },
+                        DropGlue::Dynamic => eff = HostBoxEffects::OPAQUE,
+                    },
+                    OpKind::Call {
+                        callee,
+                        args,
+                        semantic,
+                        ..
+                    } => {
+                        // 1. Host payload or host/map marker link name.
+                        let host_marker = match semantic.host_payload() {
+                            Some(HostPayload::Extern(_)) => {
+                                if crate::analysis::effects::classify_pure_js_string_op(
+                                    func, types, interns, semantic, args, op.result,
+                                )
+                                .is_none()
+                                {
+                                    eff = HostBoxEffects::OPAQUE;
+                                }
+                                continue;
+                            }
+                            Some(HostPayload::Block(_)) => {
+                                eff = HostBoxEffects::OPAQUE;
+                                continue;
+                            }
+                            Some(HostPayload::Map { .. }) => continue,
+                            Some(HostPayload::Marker { section, .. }) => interns
+                                .str(*section)
+                                .and_then(|s| s.strip_prefix(HOST_PREFIX))
+                                .map(HostIntrinsic::from_host_marker),
+                            None => {
+                                if let RCallee::Direct { link_name, .. } = callee {
+                                    if let Some(sym) = interns.str(*link_name) {
+                                        if sym.starts_with(MAP_PREFIX) {
+                                            continue;
+                                        }
+                                        sym.strip_prefix(HOST_PREFIX)
+                                            .map(HostIntrinsic::from_host_marker)
+                                    } else {
+                                        None
+                                    }
+                                } else {
+                                    None
+                                }
+                            }
+                        };
+                        if let Some(maybe_intrinsic) = host_marker {
+                            match maybe_intrinsic {
+                                Some(HostIntrinsic::BoxRef) => {
+                                    eff.may_shared_box = true;
+                                    // Trace nested `BoxRef` closure body and closure drop glue.
+                                    let Some(&cl_val) = args.get(1) else {
+                                        eff = HostBoxEffects::OPAQUE;
+                                        continue;
+                                    };
+                                    let Some(cl_ty) = func.ty(cl_val) else {
+                                        eff = HostBoxEffects::OPAQUE;
+                                        continue;
+                                    };
+                                    let peeled = types.peeled(cl_ty);
+                                    let def_id = match types.get(peeled).map(|d| &d.kind) {
+                                        Some(
+                                            TypeKind::Closure { def, .. }
+                                            | TypeKind::FnDef { def, .. },
+                                        ) => *def,
+                                        _ => {
+                                            eff = HostBoxEffects::OPAQUE;
+                                            continue;
+                                        }
+                                    };
+                                    let item_id = ItemId {
+                                        definition: def_id,
+                                        instantiation: peeled.0,
+                                    };
+                                    match by_item.get(&item_id) {
+                                        Some(targets) if !targets.is_empty() => {
+                                            for t in targets {
+                                                fn_edges.insert(t.clone());
+                                            }
+                                        }
+                                        _ => {
+                                            eff = HostBoxEffects::OPAQUE;
+                                            continue;
+                                        }
+                                    }
+                                    if types.get(cl_ty).is_some_and(|d| d.layout.needs_drop()) {
+                                        match drop_glue_by_ty
+                                            .get(&cl_ty)
+                                            .or_else(|| drop_glue_by_ty.get(&peeled))
+                                        {
+                                            Some(g) if noop_drop_glues.contains(g) => {}
+                                            Some(g) => {
+                                                fn_edges.insert(g.clone());
+                                            }
+                                            None => eff = HostBoxEffects::OPAQUE,
+                                        }
+                                    }
+                                }
+                                Some(HostIntrinsic::BoxVal | HostIntrinsic::BoxAlive) => {
+                                    eff.may_shared_box = true;
+                                }
+                                Some(HostIntrinsic::BoxNew) => {
+                                    // 1-arg `box_new` allocates a fresh cell; 2-arg `box_replace`
+                                    // inspects `prev.$b !== 0`.
+                                    if args.len() != 1 {
+                                        eff = HostBoxEffects::OPAQUE;
+                                    }
+                                }
+                                Some(
+                                    HostIntrinsic::RawToJs
+                                    | HostIntrinsic::RawFromJs
+                                    | HostIntrinsic::OpaqueToJs
+                                    | HostIntrinsic::OpaqueFromJs
+                                    | HostIntrinsic::Erase
+                                    | HostIntrinsic::Read
+                                    | HostIntrinsic::Undefined
+                                    | HostIntrinsic::Null
+                                    | HostIntrinsic::IsNull
+                                    | HostIntrinsic::IsUndefined
+                                    | HostIntrinsic::IsBoolean
+                                    | HostIntrinsic::IsNumber
+                                    | HostIntrinsic::IsString
+                                    | HostIntrinsic::IsBigInt
+                                    | HostIntrinsic::IsFunction
+                                    | HostIntrinsic::IsObject
+                                    | HostIntrinsic::IsError
+                                    | HostIntrinsic::ObjLit
+                                    | HostIntrinsic::ArrLit
+                                    | HostIntrinsic::NoMemo
+                                    | HostIntrinsic::VecArr
+                                    | HostIntrinsic::BadRead
+                                    | HostIntrinsic::Throw
+                                    | HostIntrinsic::Abort
+                                    | HostIntrinsic::Callback0
+                                    | HostIntrinsic::Callback1
+                                    | HostIntrinsic::Callback2
+                                    | HostIntrinsic::Callback3
+                                    | HostIntrinsic::Callback4
+                                    | HostIntrinsic::CallbackMut
+                                    | HostIntrinsic::CallbackOnce
+                                    | HostIntrinsic::CallbackDisposable
+                                    | HostIntrinsic::Task
+                                    | HostIntrinsic::Map(_),
+                                ) => {}
+                                _ => eff = HostBoxEffects::OPAQUE,
+                            }
+                            continue;
+                        }
+
+                        // 2. Non-host Rust/runtime calls.
+                        if matches!(semantic, CallSemantic::GlobalAllocator) {
+                            if has_custom_allocator {
+                                eff = HostBoxEffects::OPAQUE;
+                            }
+                            continue;
+                        }
+                        if let CallSemantic::Standard(std_op) = semantic {
+                            if !has_custom_allocator && is_safe_host_box_standard_op(*std_op) {
+                                continue;
+                            }
+                        }
+                        match callee {
+                            RCallee::Nop => {}
+                            RCallee::Direct { link_name, .. } => match interns.str(*link_name) {
+                                Some(sym)
+                                    if noop_drop_glues.contains(sym)
+                                        || identity_marshals.contains(sym) => {}
+                                Some(sym) => {
+                                    fn_edges.insert(JsName::new(sym.to_owned()));
+                                }
+                                None => eff = HostBoxEffects::OPAQUE,
+                            },
+                            RCallee::Runtime {
+                                member,
+                                sysroot: true,
+                            } => {
+                                if !interns
+                                    .str(*member)
+                                    .is_some_and(is_safe_host_box_sysroot_runtime)
+                                {
+                                    eff = HostBoxEffects::OPAQUE;
+                                }
+                            }
+                            RCallee::Indirect { .. }
+                            | RCallee::Virtual { .. }
+                            | RCallee::Foreign { .. }
+                            | RCallee::Runtime { sysroot: false, .. } => {
+                                eff = HostBoxEffects::OPAQUE;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        local_eff.insert(name.clone(), eff);
+        if !fn_edges.is_empty() {
+            edges.insert(name.clone(), fn_edges);
+        }
+    }
+
+    // Build reverse adjacency (`callers[callee]`) and fail closed whenever an edge targets a
+    // symbol absent from `local_eff` (e.g., an external/unoffered function).
+    let mut callers: BTreeMap<JsName, Vec<JsName>> = BTreeMap::new();
+    for (caller, targets) in &edges {
+        let mut missing_target = false;
+        for target in targets {
+            if local_eff.contains_key(target) {
+                callers
+                    .entry(target.clone())
+                    .or_default()
+                    .push(caller.clone());
+            } else {
+                missing_target = true;
+            }
+        }
+        if missing_target {
+            if let Some(entry) = local_eff.get_mut(caller) {
+                *entry = HostBoxEffects::OPAQUE;
+            }
+        }
+    }
+
+    // Iterative reverse-BFS propagation for `may_mut_or_opaque` and `may_shared_box`.
+    let mut mut_queue: Vec<JsName> = local_eff
+        .iter()
+        .filter(|(_, v)| v.may_mut_or_opaque)
+        .map(|(k, _)| k.clone())
+        .collect();
+    while let Some(node) = mut_queue.pop() {
+        if let Some(cs) = callers.get(&node) {
+            for caller in cs {
+                if let Some(entry) = local_eff.get_mut(caller) {
+                    if !entry.may_mut_or_opaque {
+                        entry.may_mut_or_opaque = true;
+                        mut_queue.push(caller.clone());
+                    }
+                }
+            }
+        }
+    }
+
+    let mut shared_queue: Vec<JsName> = local_eff
+        .iter()
+        .filter(|(_, v)| v.may_shared_box)
+        .map(|(k, _)| k.clone())
+        .collect();
+    while let Some(node) = shared_queue.pop() {
+        if let Some(cs) = callers.get(&node) {
+            for caller in cs {
+                if let Some(entry) = local_eff.get_mut(caller) {
+                    if !entry.may_shared_box {
+                        entry.may_shared_box = true;
+                        shared_queue.push(caller.clone());
+                    }
+                }
+            }
+        }
+    }
+
+    local_eff
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "assembles readonly_callees plus typed HostBox streamlining, no-op drop glue, and identity marshal summaries"
+)]
 fn build_thin_lto_readonly_callees(
+    table: &BTreeMap<JsName, LinkItem>,
+    funcs: &BTreeMap<JsName, Result<VerifiedFunc<AbiRewritten>, Decline>>,
+    live: &BTreeSet<JsName>,
     effects: Option<&EffectsSummaries>,
     repr: &crate::plan::native_types::ReprOutcome,
+    soa: Option<&SoaPlan>,
     miss_groups: &IndexVec<GroupIdx, crate::link::thin_lto::stage2::ThinLtoMissGroup>,
+    item_to_group: &BTreeMap<JsName, GroupIdx>,
+    group_heaps: &IndexVec<GroupIdx, Option<HeapPlan>>,
+    default_heap: &HeapPlan,
+    str_region: &InstalledStrRegion,
+    opts: &Opts,
 ) -> Option<Arc<BTreeSet<JsName>>> {
+    use crate::lower::js::host_box::HostBoxStreamlineKey;
+
     effects.map(|effects| {
         let mut set = BTreeSet::new();
         for (name, state) in effects.iter() {
@@ -587,11 +1814,66 @@ fn build_thin_lto_readonly_callees(
                 set.insert(name.clone());
             }
         }
+
+        let noop_drop_glues = compute_thin_lto_noop_drop_glues(
+            table,
+            funcs,
+            Some(effects),
+            repr,
+            soa,
+            default_heap,
+            item_to_group,
+            group_heaps,
+        );
+        let identity_marshals = compute_thin_lto_identity_marshals(
+            table,
+            live,
+            miss_groups,
+            item_to_group,
+            group_heaps,
+            default_heap,
+            str_region,
+            opts,
+        );
+        let host_box_eff = compute_thin_lto_host_box_effects(
+            table,
+            funcs,
+            Some(effects),
+            repr,
+            &noop_drop_glues,
+            &identity_marshals,
+        );
+
+        for name in &noop_drop_glues {
+            set.insert(HostBoxStreamlineKey::NoopDropGlue.encode(name.as_str()));
+        }
+        for name in &identity_marshals {
+            set.insert(HostBoxStreamlineKey::IdentityMarshal.encode(name.as_str()));
+        }
+        for (name, eff) in &host_box_eff {
+            if !eff.may_mut_or_opaque {
+                set.insert(HostBoxStreamlineKey::SharedSafe.encode(name.as_str()));
+                if !eff.may_shared_box {
+                    set.insert(HostBoxStreamlineKey::MutSafe.encode(name.as_str()));
+                }
+            }
+        }
+
         for group in miss_groups {
             if let Some(plan) = group.abi.plan() {
                 for (clone, source) in plan.clones() {
                     if set.contains(source) {
                         set.insert(clone.clone());
+                    }
+                    for key in [
+                        HostBoxStreamlineKey::SharedSafe,
+                        HostBoxStreamlineKey::MutSafe,
+                        HostBoxStreamlineKey::NoopDropGlue,
+                        HostBoxStreamlineKey::IdentityMarshal,
+                    ] {
+                        if key.contains(&set, source.as_str()) {
+                            set.insert(key.encode(clone.as_str()));
+                        }
                     }
                 }
             }
@@ -610,7 +1892,13 @@ fn filter_readonly_callees_after_rollback(
         } else {
             let filtered: BTreeSet<JsName> = ro
                 .iter()
-                .filter(|name| !removed_clones.contains(*name))
+                .filter(|name| {
+                    let base = crate::lower::js::host_box::HostBoxStreamlineKey::decode_callee(
+                        name.as_str(),
+                    )
+                    .unwrap_or(name.as_str());
+                    !removed_clones.contains(base)
+                })
                 .cloned()
                 .collect();
             Arc::new(filtered)
@@ -1354,8 +2642,20 @@ impl<'a> ThinLtoBatchCx<'a> {
                     compute_thin_lto_b1_effects(self.table, &funcs, self.env.track_panic_unwind)
                 })
             });
-            let readonly_callees =
-                build_thin_lto_readonly_callees(effects.as_ref(), self.repr, &self.miss_groups);
+            let readonly_callees = build_thin_lto_readonly_callees(
+                self.table,
+                &funcs,
+                self.live,
+                effects.as_ref(),
+                self.repr,
+                Some(self.soa),
+                &self.miss_groups,
+                &self.item_to_group,
+                &self.group_heaps,
+                self.env.heap,
+                self.str_region,
+                opts,
+            );
             let vtable_pics = (whole_program_b1
                 && matches!(
                     opts.profile(),
@@ -2563,4 +3863,442 @@ fn lower_thin_lto_batch(
         AfterPrepare::Retry(retry) => cx.resolve_preparation_retry(*retry),
     };
     installable.install(&mut cx)
+}
+
+#[cfg(test)]
+mod host_box_reentrancy_tests {
+    use super::*;
+    use crate::jir::interns::Interns;
+    use crate::jir::origin::{CallerLocation, OriginTable};
+    use crate::jir::repr::{FuncBuilder, OpKind, RCallee, RTerm};
+    use crate::jir::semantic::{
+        AbiSignature, Body, BodySemantic, CallSemantic, ConstTree, DefinitionId, DirectItemRef,
+        DropGlue, FnBody, HostPayload, InlineHint, ItemId, Signature, StandardOperation, TypeId,
+    };
+    use crate::jir::types::{JsFacts, LayoutFacts, TypeDescriptor, TypeKind};
+    use crate::lower::js::host_box::HostBoxStreamlineKey;
+    use crate::lower::plan::NO_ORIGIN;
+    use mires_object::item::{AllocatorProvider, ItemKind, LinkItem, LinkJir, Linkage};
+    use mires_object::jir::summary::ItemSummary;
+
+    fn mk_def(n: u64) -> DefinitionId {
+        DefinitionId {
+            crate_id: 1,
+            local_hash: n,
+        }
+    }
+
+    fn mk_item(n: u64) -> ItemId {
+        ItemId {
+            definition: mk_def(n),
+            instantiation: u128::from(n),
+        }
+    }
+
+    fn mk_ty(id: u128, kind: TypeKind) -> TypeDescriptor {
+        let tid = TypeId(id);
+        let layout = match &kind {
+            TypeKind::Tuple(fields) if fields.is_empty() => {
+                LayoutFacts::sized(0, std::num::NonZeroU64::new(1).unwrap())
+            }
+            _ => LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
+        };
+        TypeDescriptor {
+            id: tid,
+            name: None,
+            kind,
+            layout,
+            js: JsFacts::plain(tid),
+        }
+    }
+
+    fn insert_fn(
+        table: &mut BTreeMap<JsName, LinkItem>,
+        funcs: &mut BTreeMap<JsName, Result<VerifiedFunc<AbiRewritten>, Decline>>,
+        name: &str,
+        semantic: BodySemantic,
+        path_str: crate::jir::interns::StrId,
+        interns: Arc<Interns>,
+        func: Func,
+    ) {
+        let js_name = JsName::new(name.to_owned());
+        let body = Body::Function(FnBody {
+            item: func.item,
+            semantic,
+            signature: func.sig.clone(),
+            locals: Default::default(),
+            blocks: Default::default(),
+        });
+        let vf = func
+            .into_verified::<PreAbi>(&interns.types)
+            .expect("valid test func")
+            .into_abi_rewritten_unchanged();
+        funcs.insert(js_name.clone(), Ok(vf));
+        let item = LinkItem {
+            name: js_name.clone(),
+            kind: ItemKind::Fn,
+            js: String::new(),
+            refs: BTreeSet::new(),
+            zombies: Vec::new(),
+            linkage: Linkage::Internal,
+            debug_path: String::new(),
+            crate_name: "test".to_owned(),
+            map: Default::default(),
+            dts: None,
+            optimization: Default::default(),
+            allocator_provider: AllocatorProvider::Default,
+            synthesized: None,
+            jir: LinkJir::from_decoded(
+                ItemSummary::synthetic_available(js_name.clone(), None),
+                body,
+                OriginTable::empty(path_str),
+                interns,
+            ),
+        };
+        table.insert(js_name, item);
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "end-to-end interprocedural fixture covering direct, transitive, nested BoxRef, drop-glue, and opaque HostBox effects"
+    )]
+    fn host_box_reentrancy_and_noop_drop_glue_summaries_are_sound_and_precise() {
+        const UNIT: TypeId = TypeId(1);
+        const U32: TypeId = TypeId(2);
+        const CL_SAFE: TypeId = TypeId(3);
+        const CL_MUT: TypeId = TypeId(4);
+        const DROP_TY: TypeId = TypeId(5);
+
+        let mut interns = Interns::new();
+        interns.intern_type(mk_ty(1, TypeKind::Tuple(Vec::new())));
+        interns.intern_type(mk_ty(
+            2,
+            TypeKind::Integer {
+                signed: false,
+                width: crate::jir::types::IntWidth::W32,
+            },
+        ));
+        interns.intern_type(mk_ty(
+            3,
+            TypeKind::Closure {
+                def: mk_def(30),
+                upvars: Vec::new(),
+                fn_pointer_shim: None,
+            },
+        ));
+        interns.intern_type(mk_ty(
+            4,
+            TypeKind::Closure {
+                def: mk_def(40),
+                upvars: Vec::new(),
+                fn_pointer_shim: None,
+            },
+        ));
+        let mut drop_desc = mk_ty(5, TypeKind::Tuple(vec![U32]));
+        drop_desc.layout.drop = mires_object::jir::types::DropKind::Own;
+        interns.intern_type(drop_desc);
+        let s_boxref = interns.intern_str("mires.host.boxref");
+        let s_boxmut = interns.intern_str("mires.host.boxmut");
+        let s_marker = interns.intern_str("host_marker");
+        let s_refcell_bm = interns.intern_str("refcell_borrow_mut");
+        let s_inner_noop = interns.intern_str("drop_leaf_noop");
+        let s_inner_real = interns.intern_str("drop_leaf_real");
+        let s_path = interns.intern_str("test::item");
+        let interns = Arc::new(interns);
+
+        let mut table = BTreeMap::new();
+        let mut funcs = BTreeMap::new();
+        let mut repr = ReprOutcome::default();
+        repr.noop_drop_glues
+            .insert(JsName::new("drop_leaf_noop".to_owned()));
+
+        let sig0 = Signature {
+            abi: AbiSignature {
+                parameters: 0,
+                spread: None,
+                caller_location: false,
+                inline: InlineHint::None,
+            },
+            arguments: Vec::new(),
+            result: UNIT,
+        };
+
+        // 1. Transitive no-op DropGlue calling only `drop_leaf_noop`.
+        let mut b = FuncBuilder::new(mk_item(10), sig0.clone());
+        let cell = b.cell(UNIT, true, NO_ORIGIN);
+        b.effect(FuncBuilder::ENTRY, OpKind::CellAlloc(cell), NO_ORIGIN);
+        b.effect(
+            FuncBuilder::ENTRY,
+            OpKind::Drop {
+                root: crate::jir::repr::Root::Cell(cell),
+                path: Vec::new(),
+                glue: DropGlue::Direct(DirectItemRef {
+                    item: mk_item(11),
+                    link_name: s_inner_noop,
+                }),
+            },
+            NO_ORIGIN,
+        );
+        b.terminate(FuncBuilder::ENTRY, RTerm::Return(None));
+        insert_fn(
+            &mut table,
+            &mut funcs,
+            "drop_composite_noop",
+            BodySemantic::DropGlue {
+                ty: DROP_TY,
+                loop_bound: mires_object::jir::DropGlueLoop::General,
+            },
+            s_path,
+            Arc::clone(&interns),
+            b.finish(),
+        );
+
+        // 2. Non-noop DropGlue calling `drop_leaf_real` (unknown/real drop) -> must NOT enter noop set.
+        let mut b = FuncBuilder::new(mk_item(12), sig0.clone());
+        let cell = b.cell(UNIT, true, NO_ORIGIN);
+        b.effect(FuncBuilder::ENTRY, OpKind::CellAlloc(cell), NO_ORIGIN);
+        b.effect(
+            FuncBuilder::ENTRY,
+            OpKind::Drop {
+                root: crate::jir::repr::Root::Cell(cell),
+                path: Vec::new(),
+                glue: DropGlue::Direct(DirectItemRef {
+                    item: mk_item(13),
+                    link_name: s_inner_real,
+                }),
+            },
+            NO_ORIGIN,
+        );
+        b.terminate(FuncBuilder::ENTRY, RTerm::Return(None));
+        insert_fn(
+            &mut table,
+            &mut funcs,
+            "drop_composite_real",
+            BodySemantic::DropGlue {
+                ty: DROP_TY,
+                loop_bound: mires_object::jir::DropGlueLoop::General,
+            },
+            s_path,
+            Arc::clone(&interns),
+            b.finish(),
+        );
+
+        // 3. Closure mutating RefCell (no HostBox, no opaque calls) -> BOTH SharedSafe AND MutSafe!
+        let mut b = FuncBuilder::new(
+            ItemId {
+                definition: mk_def(30),
+                instantiation: CL_SAFE.0,
+            },
+            sig0.clone(),
+        );
+        b.effect(
+            FuncBuilder::ENTRY,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: mk_item(31),
+                    link_name: s_refcell_bm,
+                },
+                args: Vec::new(),
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Standard(StandardOperation::RefCellBorrowMut),
+            },
+            NO_ORIGIN,
+        );
+        b.terminate(FuncBuilder::ENTRY, RTerm::Return(None));
+        insert_fn(
+            &mut table,
+            &mut funcs,
+            "fn_mutates_refcell",
+            BodySemantic::Ordinary,
+            s_path,
+            Arc::clone(&interns),
+            b.finish(),
+        );
+
+        // 4. Closure calling `BoxMut` -> NEITHER SharedSafe NOR MutSafe.
+        let mut b = FuncBuilder::new(
+            ItemId {
+                definition: mk_def(40),
+                instantiation: CL_MUT.0,
+            },
+            sig0.clone(),
+        );
+        let c0 = b.op(
+            FuncBuilder::ENTRY,
+            OpKind::Const(ConstTree::Unit),
+            U32,
+            NO_ORIGIN,
+        );
+        let c1 = b.op(
+            FuncBuilder::ENTRY,
+            OpKind::Const(ConstTree::Unit),
+            CL_SAFE,
+            NO_ORIGIN,
+        );
+        b.effect(
+            FuncBuilder::ENTRY,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: mk_item(41),
+                    link_name: s_marker,
+                },
+                args: vec![c0, c1],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Host(HostPayload::Marker {
+                    section: s_boxmut,
+                    def: mk_def(41),
+                    helpers: Vec::new(),
+                }),
+            },
+            NO_ORIGIN,
+        );
+        b.terminate(FuncBuilder::ENTRY, RTerm::Return(None));
+        insert_fn(
+            &mut table,
+            &mut funcs,
+            "fn_calls_boxmut",
+            BodySemantic::Ordinary,
+            s_path,
+            Arc::clone(&interns),
+            b.finish(),
+        );
+
+        // 5. Function calling nested `BoxRef` with `fn_mutates_refcell` -> SharedSafe, NOT MutSafe!
+        let mut b = FuncBuilder::new(mk_item(50), sig0.clone());
+        let c0 = b.op(
+            FuncBuilder::ENTRY,
+            OpKind::Const(ConstTree::Unit),
+            U32,
+            NO_ORIGIN,
+        );
+        let cl = b.op(
+            FuncBuilder::ENTRY,
+            OpKind::Const(ConstTree::Unit),
+            CL_SAFE,
+            NO_ORIGIN,
+        );
+        b.effect(
+            FuncBuilder::ENTRY,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: mk_item(51),
+                    link_name: s_marker,
+                },
+                args: vec![c0, cl],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Host(HostPayload::Marker {
+                    section: s_boxref,
+                    def: mk_def(51),
+                    helpers: Vec::new(),
+                }),
+            },
+            NO_ORIGIN,
+        );
+        b.terminate(FuncBuilder::ENTRY, RTerm::Return(None));
+        insert_fn(
+            &mut table,
+            &mut funcs,
+            "fn_nested_boxref_safe",
+            BodySemantic::Ordinary,
+            s_path,
+            Arc::clone(&interns),
+            b.finish(),
+        );
+
+        // 6. Function calling nested `BoxRef` whose inner closure calls `BoxMut` -> OPAQUE!
+        let mut b = FuncBuilder::new(mk_item(60), sig0);
+        let c0 = b.op(
+            FuncBuilder::ENTRY,
+            OpKind::Const(ConstTree::Unit),
+            U32,
+            NO_ORIGIN,
+        );
+        let cl = b.op(
+            FuncBuilder::ENTRY,
+            OpKind::Const(ConstTree::Unit),
+            CL_MUT,
+            NO_ORIGIN,
+        );
+        b.effect(
+            FuncBuilder::ENTRY,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: mk_item(61),
+                    link_name: s_marker,
+                },
+                args: vec![c0, cl],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Host(HostPayload::Marker {
+                    section: s_boxref,
+                    def: mk_def(61),
+                    helpers: Vec::new(),
+                }),
+            },
+            NO_ORIGIN,
+        );
+        b.terminate(FuncBuilder::ENTRY, RTerm::Return(None));
+        insert_fn(
+            &mut table,
+            &mut funcs,
+            "fn_nested_boxref_reenters_mut",
+            BodySemantic::Ordinary,
+            s_path,
+            Arc::clone(&interns),
+            b.finish(),
+        );
+
+        let empty_groups: IndexVec<GroupIdx, Option<HeapPlan>> = IndexVec::new();
+        let item_to_group = BTreeMap::new();
+        let noop_glues = compute_thin_lto_noop_drop_glues(
+            &table,
+            &funcs,
+            None,
+            &repr,
+            None,
+            &crate::analysis::heap::DEFAULT_HEAP_PLAN,
+            &item_to_group,
+            &empty_groups,
+        );
+        assert!(noop_glues.contains("drop_composite_noop"));
+        assert!(!noop_glues.contains("drop_composite_real"));
+
+        let eff = compute_thin_lto_host_box_effects(
+            &table,
+            &funcs,
+            None,
+            &repr,
+            &noop_glues,
+            &BTreeSet::new(),
+        );
+        assert_eq!(eff.get("fn_mutates_refcell"), Some(&HostBoxEffects::NONE));
+        assert_eq!(
+            eff.get("fn_nested_boxref_safe"),
+            Some(&HostBoxEffects {
+                may_shared_box: true,
+                may_mut_or_opaque: false,
+            })
+        );
+        assert!(eff["fn_calls_boxmut"].may_mut_or_opaque);
+        assert!(
+            eff["fn_nested_boxref_reenters_mut"].may_mut_or_opaque,
+            "nested BoxRef calling BoxMut inside its closure MUST taint outer caller"
+        );
+
+        // Verify rollback filter removes both plain and `#hb:*` encoded keys for removed clones.
+        let ro = Arc::new(BTreeSet::from([
+            JsName::new("keep_fn".to_owned()),
+            JsName::new("dead_clone".to_owned()),
+            HostBoxStreamlineKey::SharedSafe.encode("keep_fn"),
+            HostBoxStreamlineKey::MutSafe.encode("dead_clone"),
+            HostBoxStreamlineKey::NoopDropGlue.encode("dead_clone"),
+        ]));
+        let removed = BTreeSet::from([JsName::new("dead_clone".to_owned())]);
+        let filtered = filter_readonly_callees_after_rollback(Some(&ro), &removed).unwrap();
+        assert!(filtered.contains("keep_fn"));
+        assert!(HostBoxStreamlineKey::SharedSafe.contains(&filtered, "keep_fn"));
+        assert!(!filtered.contains("dead_clone"));
+        assert!(!HostBoxStreamlineKey::MutSafe.contains(&filtered, "dead_clone"));
+        assert!(!HostBoxStreamlineKey::NoopDropGlue.contains(&filtered, "dead_clone"));
+    }
 }

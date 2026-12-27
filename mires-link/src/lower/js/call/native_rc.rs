@@ -2328,6 +2328,29 @@ impl JsCx<'_> {
         Ok(Some(Lowered::Value(prelude, out)))
     }
 
+    fn is_incoming_param_ref(&self, mut v: ValueId) -> bool {
+        let params = self.func.params();
+        for _ in 0..8 {
+            if params.contains(&v) {
+                return true;
+            }
+            let Some(op) = self.def_of(v) else {
+                return false;
+            };
+            match &op.kind {
+                OpKind::Copy(inner)
+                | OpKind::Move(inner)
+                | OpKind::Cast {
+                    kind: CastKind::Subtype,
+                    v: inner,
+                    ..
+                } if *inner != v => v = *inner,
+                _ => return false,
+            }
+        }
+        false
+    }
+
     fn lower_native_rc_drop(&mut self, args: &[ValueId]) -> Res<Option<Lowered>> {
         let [recv] = args else {
             return Ok(None);
@@ -2365,13 +2388,30 @@ impl JsCx<'_> {
             });
         if large_intrusive_gc_clear && !in_rc_drop_impl {
             if let Some((rc_glue, pass_by_value)) = self.resolve_canonical_rc_drop_glue(rc_ty) {
-                let r_ref = self.bind_ident_or_temp(r_expr, &mut stmts);
-                let c_id = self
-                    .bind_ident_or_temp(self.unwrap_native_rc_ref_bound(rc_ty, &r_ref), &mut stmts);
-                let call_arg = if pass_by_value && !self.table.is_indirect(rc_ty) {
-                    c_id.clone()
+                let direct_rc = !self.table.is_indirect(rc_ty);
+                let keep_caller_slot =
+                    !direct_rc || (!pass_by_value && self.is_incoming_param_ref(*recv));
+                let (c_id, call_arg) = if keep_caller_slot {
+                    let r_ref = self.bind_ident_or_temp(r_expr, &mut stmts);
+                    let c_id = self.bind_ident_or_temp(
+                        self.unwrap_native_rc_ref_bound(rc_ty, &r_ref),
+                        &mut stmts,
+                    );
+                    (c_id, r_ref)
                 } else {
-                    r_ref
+                    // Never pass a local `&mut Rc<T>` slot (`{ $b: e, $o: 0 }`) into the cold
+                    // `DropGlue(Rc<T>)` call: escaping `e` blocks `slot_deref` and
+                    // `unbox_single_slot_cell_arrays`, forcing `e = [rc]` heap allocations on
+                    // every function entry. Read the cell carrier once and materialize
+                    // `{ $b: [c], $o: 0 }` strictly inside the cold `$rc === 1` branch.
+                    let carrier = self.unwrap_native_rc_ref(rc_ty, r_expr, &mut stmts);
+                    let c_id = self.bind_ident_or_temp(carrier, &mut stmts);
+                    let arg = if pass_by_value {
+                        c_id.clone()
+                    } else {
+                        ptr::slot(jsast::array(vec![c_id.clone()]), jsast::num(0))
+                    };
+                    (c_id, arg)
                 };
                 stmts.push(jsast::if_else(
                     jsast::binary(
@@ -8641,6 +8681,8 @@ mod tests {
             "all-primitive struct must have 0 GC-holding fields"
         );
 
+        let s_take_rc = interns.intern_str("take_rc_big");
+
         let mk_item = |h: u64| ItemId {
             definition: DefinitionId {
                 crate_id: 7,
@@ -8986,6 +9028,197 @@ mod tests {
             BodySemantic::Ordinary,
             &plans_obs,
         );
+        // Boxed local cell `e = [rc]` (from a call/clone, not a param cell) borrowed by
+        // `drop_inline` (`BorrowView(Root::Cell)` + `NativeRcDrop`) must NOT escape `e` into
+        // `drop_rc_big({ $b: e, $o: 0 })`: `fn_opt` + `post_opt` (`slot_deref` +
+        // `unbox_single_slot_cell_arrays`) must unbox `e` completely so the hot `$rc > 1` path
+        // does ZERO `[rc]` or `{ $b, $o }` heap allocations.
+        let f_local_cell_drop_big = {
+            let mut b = FuncBuilder::new(
+                mk_item(612),
+                Signature {
+                    arguments: vec![rc_big_ty],
+                    result: u32_ty,
+                    abi: AbiSignature {
+                        parameters: 1,
+                        ..AbiSignature::default()
+                    },
+                },
+            );
+            let e = FuncBuilder::ENTRY;
+            let p = b.param(rc_big_ty, O);
+            let local_rc = b.op(
+                e,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: mk_item(503),
+                        link_name: s_take_rc,
+                    },
+                    args: vec![p],
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Ordinary,
+                },
+                rc_big_ty,
+                O,
+            );
+            let cell = b.cell(rc_big_ty, true, O);
+            b.effect(e, OpKind::CellAlloc(cell), O);
+            b.effect(e, OpKind::CellStore { cell, v: local_rc }, O);
+            let r_deref = b.op(
+                e,
+                OpKind::BorrowView {
+                    root: Root::Cell(cell),
+                    path: Vec::new(),
+                    mutable: false,
+                },
+                mut_rc_big_ty,
+                O,
+            );
+            let d = b.op(
+                e,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: mk_item(502),
+                        link_name: s_hook,
+                    },
+                    args: vec![r_deref],
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Standard(StandardOperation::NativeRcDeref),
+                },
+                big_struct_ty,
+                O,
+            );
+            let field_val = b.op(
+                e,
+                OpKind::Field {
+                    base: d,
+                    variant: None,
+                    field: 0,
+                },
+                u32_ty,
+                O,
+            );
+            let r_drop = b.op(
+                e,
+                OpKind::BorrowView {
+                    root: Root::Cell(cell),
+                    path: Vec::new(),
+                    mutable: true,
+                },
+                mut_rc_big_ty,
+                O,
+            );
+            b.effect(
+                e,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: mk_item(501),
+                        link_name: s_hook,
+                    },
+                    args: vec![r_drop],
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Standard(StandardOperation::NativeRcDrop),
+                },
+                O,
+            );
+            b.terminate(e, RTerm::Return(Some(field_val)));
+            b.finish()
+        };
+        let js_local_cell_drop_big = lower_one(
+            "local_cell_native_rc_drop_big",
+            f_local_cell_drop_big,
+            BodySemantic::Ordinary,
+            &plans_obs,
+        );
+        // Unfused multi-use `BorrowView(Root::Cell)` shared across `NativeRcDeref` + `NativeRcDrop`
+        // must also unbox the local cell completely.
+        let f_local_cell_shared_borrow_drop = {
+            let mut b = FuncBuilder::new(
+                mk_item(613),
+                Signature {
+                    arguments: vec![rc_big_ty],
+                    result: u32_ty,
+                    abi: AbiSignature {
+                        parameters: 1,
+                        ..AbiSignature::default()
+                    },
+                },
+            );
+            let e = FuncBuilder::ENTRY;
+            let p = b.param(rc_big_ty, O);
+            let local_rc = b.op(
+                e,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: mk_item(503),
+                        link_name: s_take_rc,
+                    },
+                    args: vec![p],
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Ordinary,
+                },
+                rc_big_ty,
+                O,
+            );
+            let cell = b.cell(rc_big_ty, true, O);
+            b.effect(e, OpKind::CellAlloc(cell), O);
+            b.effect(e, OpKind::CellStore { cell, v: local_rc }, O);
+            let r_shared = b.op(
+                e,
+                OpKind::BorrowView {
+                    root: Root::Cell(cell),
+                    path: Vec::new(),
+                    mutable: true,
+                },
+                mut_rc_big_ty,
+                O,
+            );
+            let d = b.op(
+                e,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: mk_item(502),
+                        link_name: s_hook,
+                    },
+                    args: vec![r_shared],
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Standard(StandardOperation::NativeRcDeref),
+                },
+                big_struct_ty,
+                O,
+            );
+            let field_val = b.op(
+                e,
+                OpKind::Field {
+                    base: d,
+                    variant: None,
+                    field: 0,
+                },
+                u32_ty,
+                O,
+            );
+            b.effect(
+                e,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: mk_item(501),
+                        link_name: s_hook,
+                    },
+                    args: vec![r_shared],
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Standard(StandardOperation::NativeRcDrop),
+                },
+                O,
+            );
+            b.terminate(e, RTerm::Return(Some(field_val)));
+            b.finish()
+        };
+        let js_local_cell_shared_borrow_drop = lower_one(
+            "local_cell_shared_borrow_drop_big",
+            f_local_cell_shared_borrow_drop,
+            BodySemantic::Ordinary,
+            &plans_obs,
+        );
         let mut items_with_rc_drop_self = items.clone();
         items_with_rc_drop_self.insert(
             mk_item(611),
@@ -9130,6 +9363,27 @@ mod tests {
                 && !js_call_drop_big.contains(".gc_obj = undefined"),
             "ordinary NativeRcDrop call must delegate directly to drop_rc_big without re-boxing slot:\n{js_call_drop_big}"
         );
+        for (label, js_local) in [
+            ("fused local cell drop", &js_local_cell_drop_big),
+            (
+                "unfused shared borrow drop",
+                &js_local_cell_shared_borrow_drop,
+            ),
+        ] {
+            let before_if = js_local
+                .split("if (")
+                .next()
+                .expect("cold drop branch must exist");
+            assert!(
+                !before_if.contains('[') && !before_if.contains("$b:"),
+                "{label} MUST unbox local cell with ZERO array/slot allocation on hot path:\n{js_local}"
+            );
+            assert!(
+                js_local.contains("drop_rc_big({ $b: [")
+                    && !js_local.contains(".gc_obj = undefined"),
+                "{label} MUST delegate cold $rc === 1 path to drop_rc_big via cold-only slot:\n{js_local}"
+            );
+        }
         assert!(
             !js_rc_drop_self.contains("drop_rc_big(")
                 && js_rc_drop_self.contains("drop_big_payload("),
@@ -9144,9 +9398,10 @@ mod tests {
              function drop_big_payload(x) {{ assert.strictEqual(x.$rc, 0); bigDrops++; }}\n\
              function drop_small_payload(x) {{ assert.strictEqual(x.$rc, 0); smallDrops++; }}\n\
              function drop_prim_payload(x) {{ assert.strictEqual(x.$rc, 0); primDrops++; }}\n\
+             function take_rc_big(x) {{ return x; }}\n\
              {js_canon_rc_big}\n{js_inline_big}\n{js_inline_opt_big}\n\
              {js_inline_small}\n{js_inline_prim}\n{js_inline_big_unobs}\n\
-             {js_call_drop_big}\n\
+             {js_call_drop_big}\n{js_local_cell_drop_big}\n{js_local_cell_shared_borrow_drop}\n\
              const mkBig = (rc, wc) => ({{ $rc: rc, $wc: wc, p_u32: 7, p_f64: 3.5, p_bool: true, p_char: 65, p_fl: 1, p_opt_u32: 99, gc_obj: {{ v: 1 }}, gc_cell: {{ value: true }}, gc_opt: {{ v: 2 }}, gc_opaque: {{ dom: 1 }}, gc_str: 'hello', gc_errbox: {{ e: 1 }} }});\n\
              // Hot path ($rc = 2 -> 1): does not drop or clear\n\
              const b1 = mkBig(2, 2);\n\
@@ -9222,7 +9477,27 @@ mod tests {
              const bUnobs = mkBig(1, 1);\n\
              inline_drop_big_unobs(bUnobs);\n\
              assert.strictEqual(bUnobs.$rc, 0);\n\
-             assert.strictEqual(bigDrops, 5);\n"
+             assert.strictEqual(bigDrops, 5);\n\
+             // Unboxed local-cell NativeRcDrop (fused + shared-borrow): hot + cold paths\n\
+             const bLocal1 = mkBig(2, 2);\n\
+             assert.strictEqual(local_cell_native_rc_drop_big(bLocal1), 7);\n\
+             assert.strictEqual(bLocal1.$rc, 1);\n\
+             assert.strictEqual(bigDrops, 5);\n\
+             assert.strictEqual(local_cell_native_rc_drop_big(bLocal1), 7);\n\
+             assert.strictEqual(bLocal1.$rc, 0);\n\
+             assert.strictEqual(bLocal1.$wc, 1);\n\
+             assert.strictEqual(bigDrops, 6);\n\
+             assert.strictEqual(bLocal1.gc_obj, undefined);\n\
+             assert.strictEqual(bLocal1.p_u32, 7);\n\
+             const bLocal2 = mkBig(2, 2);\n\
+             assert.strictEqual(local_cell_shared_borrow_drop_big(bLocal2), 7);\n\
+             assert.strictEqual(bLocal2.$rc, 1);\n\
+             assert.strictEqual(bigDrops, 6);\n\
+             assert.strictEqual(local_cell_shared_borrow_drop_big(bLocal2), 7);\n\
+             assert.strictEqual(bLocal2.$rc, 0);\n\
+             assert.strictEqual(bLocal2.$wc, 1);\n\
+             assert.strictEqual(bigDrops, 7);\n\
+             assert.strictEqual(bLocal2.gc_obj, undefined);\n"
         );
         let out = test_node::run(test_node::Node::Stdin(&script)).expect("node");
         assert!(

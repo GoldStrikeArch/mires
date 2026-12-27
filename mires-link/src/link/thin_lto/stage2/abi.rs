@@ -95,10 +95,7 @@ pub(super) fn plan_and_screen_miss_partitions(
         Some(set)
     };
 
-    let str_join_excluded: BTreeSet<ItemId> = if env.heap.native_string_enabled()
-        && !env.fat_str
-        && !matches!(host_str, crate::plan::bstr_abi::HostStrMask::None)
-    {
+    let str_join_excluded: BTreeSet<ItemId> = if env.heap.native_string_enabled() && !env.fat_str {
         let mut set = BTreeSet::new();
         crate::analysis::host_str_region::collect_str_join_abi_excluded_ids(
             live.iter().filter_map(|name| table.get(name)),

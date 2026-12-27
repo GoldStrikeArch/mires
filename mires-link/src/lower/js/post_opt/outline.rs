@@ -3430,41 +3430,60 @@ fn try_outline_straight_line_run(
     Some(parent_stmts)
 }
 
-/// Minimum statement count and compact JS size for an unconditionally-throwing `if` branch to be
-/// outlined into a cold helper under `ReleaseSpeed`. Requiring `>= 4` statements avoids outlining
-/// compact 1-2 statement `slice_index_fail(...); throw $ur();` calls whose pre-minification debug
-/// names inflate byte estimates, while still outlining bulky multi-statement `panic_fmt` setups.
+/// Minimum statement count and compact JS size for an unconditionally-throwing or cold
+/// error-returning `if` branch (or post-early-return cold error tail) to be outlined into a cold
+/// helper under `ReleaseSpeed`. Requiring `>= 4` statements avoids outlining compact 1-2 statement
+/// `slice_index_fail(...); throw $ur();` calls whose pre-minification debug names inflate byte
+/// estimates, while still outlining bulky multi-statement `panic_fmt` and `Err(format!(...))`
+/// error-construction paths.
 const COLD_PANIC_MIN_STMTS: usize = 4;
 const COLD_PANIC_MIN_BYTES: usize = 180;
+const COLD_ERR_RET_MIN_BYTES: usize = 200;
 const MAX_COLD_OUTLINE_PARAMS: usize = 6;
 
-fn has_cold_throw_if(stmts: &[Stmt]) -> bool {
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum ColdBranchExit {
+    Throw,
+    ErrorReturn,
+}
+
+fn has_cold_outline_candidate(stmts: &[Stmt]) -> bool {
+    if stmts.len() > COLD_PANIC_MIN_STMTS
+        && matches!(stmts.last(), Some(Stmt::Return(Some(_))))
+        && stmts[..stmts.len() - COLD_PANIC_MIN_STMTS].iter().any(
+            |s| matches!(s, Stmt::If(_, tb, None) if matches!(tb.last(), Some(Stmt::Return(_)))),
+        )
+    {
+        return true;
+    }
     for stmt in stmts {
         match stmt {
             Stmt::If(_, tb, eb) => {
-                if matches!(tb.last(), Some(Stmt::Throw(_)))
-                    || eb
-                        .as_ref()
-                        .is_some_and(|e| matches!(e.last(), Some(Stmt::Throw(_))))
+                if matches!(tb.last(), Some(Stmt::Throw(_) | Stmt::Return(Some(_))))
+                    || eb.as_ref().is_some_and(|e| {
+                        matches!(e.last(), Some(Stmt::Throw(_) | Stmt::Return(Some(_))))
+                    })
                 {
                     return true;
                 }
-                if has_cold_throw_if(tb) || eb.as_ref().is_some_and(|e| has_cold_throw_if(e)) {
+                if has_cold_outline_candidate(tb)
+                    || eb.as_ref().is_some_and(|e| has_cold_outline_candidate(e))
+                {
                     return true;
                 }
             }
             Stmt::Block(inner) | Stmt::While(_, inner) | Stmt::LoopForever(inner) => {
-                if has_cold_throw_if(inner) {
+                if has_cold_outline_candidate(inner) {
                     return true;
                 }
             }
             Stmt::Labeled(_, inner) => {
-                if has_cold_throw_if(std::slice::from_ref(inner.as_ref())) {
+                if has_cold_outline_candidate(std::slice::from_ref(inner.as_ref())) {
                     return true;
                 }
             }
             Stmt::Switch(_, cases) => {
-                if cases.iter().any(|c| has_cold_throw_if(c.body())) {
+                if cases.iter().any(|c| has_cold_outline_candidate(c.body())) {
                     return true;
                 }
             }
@@ -3475,9 +3494,35 @@ fn has_cold_throw_if(stmts: &[Stmt]) -> bool {
     false
 }
 
-fn cold_branch_is_outline_safe(stmts: &[Stmt]) -> bool {
+fn expr_is_outline_safe(expr: &Expr) -> bool {
+    struct ExprSafetyCheck {
+        ok: bool,
+    }
+    impl Visit for ExprSafetyCheck {
+        fn visit_expr(&mut self, expr: &Expr) {
+            if !self.ok {
+                return;
+            }
+            match expr {
+                Expr::Arrow(..) | Expr::Raw(_) => {
+                    self.ok = false;
+                }
+                Expr::Ident(id) if id == "arguments" || id == "this" => {
+                    self.ok = false;
+                }
+                _ => jsast::walk_expr(self, expr),
+            }
+        }
+    }
+    let mut check = ExprSafetyCheck { ok: true };
+    check.visit_expr(expr);
+    check.ok
+}
+
+fn cold_branch_is_outline_safe(stmts: &[Stmt], reject_loops: bool) -> bool {
     struct SafetyCheck {
         ok: bool,
+        reject_loops: bool,
     }
     impl Visit for SafetyCheck {
         fn visit_stmt(&mut self, stmt: &Stmt) {
@@ -3493,6 +3538,9 @@ fn cold_branch_is_outline_safe(stmts: &[Stmt]) -> bool {
                 | Stmt::Let(_, _)
                 | Stmt::Lets(_)
                 | Stmt::Const(_, _) => {
+                    self.ok = false;
+                }
+                Stmt::While(_, _) | Stmt::LoopForever(_) if self.reject_loops => {
                     self.ok = false;
                 }
                 _ => jsast::walk_stmt(self, stmt),
@@ -3513,9 +3561,92 @@ fn cold_branch_is_outline_safe(stmts: &[Stmt]) -> bool {
             }
         }
     }
-    let mut check = SafetyCheck { ok: true };
+    let mut check = SafetyCheck {
+        ok: true,
+        reject_loops,
+    };
     check.visit_stmts(stmts);
     check.ok
+}
+
+fn expr_is_result_err_ctor(expr: &Expr) -> bool {
+    match expr {
+        Expr::New(callee, _) => matches!(
+            callee.as_ref(),
+            Expr::Ident(id) if id == "$er" || id.starts_with("$er$")
+        ),
+        Expr::Object(props) => props
+            .iter()
+            .any(|(k, v)| k == "TAG" && matches!(v, Expr::Str(tag) if tag == "Err")),
+        _ => false,
+    }
+}
+
+fn is_fmt_helper_ident(name: &str) -> bool {
+    name.starts_with("alloc$fmt$")
+        || name.starts_with("core$fmt$")
+        || name.contains("$fmt$format")
+        || name.contains("$fmt$Arguments$")
+}
+
+/// Returns `true` when `stmts` (ending in `Stmt::Return(Some(ret_expr))`) exhibits an explicit
+/// cold error-construction signature: contains at least one function call AND either constructs a
+/// `Result::Err` JS wrapper (`new $er(...)` or `{ TAG: "Err", ... }`, directly or via the
+/// returned local) or invokes a `core::fmt` / `alloc::fmt` formatting helper.
+fn is_cold_error_return_branch(stmts: &[Stmt]) -> bool {
+    let Some(Stmt::Return(Some(ret_expr))) = stmts.last() else {
+        return false;
+    };
+    struct SignalScan<'a> {
+        has_call: bool,
+        has_fmt_call: bool,
+        has_err_ctor: bool,
+        ret_ident: Option<&'a str>,
+    }
+    impl Visit for SignalScan<'_> {
+        fn visit_stmt(&mut self, stmt: &Stmt) {
+            if let Stmt::ExprStmt(Expr::Assign(AssignTarget::Ident(lhs), rhs)) = stmt {
+                if self.ret_ident.is_some_and(|r| r == lhs.as_str()) && expr_is_result_err_ctor(rhs)
+                {
+                    self.has_err_ctor = true;
+                }
+            }
+            jsast::walk_stmt(self, stmt);
+        }
+        fn visit_expr(&mut self, expr: &Expr) {
+            match expr {
+                Expr::Call(callee, _) => {
+                    self.has_call = true;
+                    match callee.as_ref() {
+                        Expr::Ident(id) if is_fmt_helper_ident(id) => {
+                            self.has_fmt_call = true;
+                        }
+                        Expr::Member(_, prop) if prop.starts_with("fmt_") => {
+                            self.has_fmt_call = true;
+                        }
+                        _ => {}
+                    }
+                }
+                _ if expr_is_result_err_ctor(expr) => {
+                    self.has_err_ctor = true;
+                }
+                _ => {}
+            }
+            jsast::walk_expr(self, expr);
+        }
+    }
+    let ret_ident = match ret_expr {
+        Expr::Ident(id) => Some(id.as_str()),
+        _ => None,
+    };
+    let mut scan = SignalScan {
+        has_call: false,
+        has_fmt_call: false,
+        has_err_ctor: expr_is_result_err_ctor(ret_expr),
+        ret_ident,
+    };
+    scan.visit_stmts(stmts);
+    scan.has_call && (scan.has_err_ctor || scan.has_fmt_call)
 }
 
 struct ColdOutlineCx<'a> {
@@ -3530,22 +3661,47 @@ struct ColdOutlineCx<'a> {
     removed_from_parent: &'a mut HashSet<String>,
 }
 
-fn try_outline_cold_branch(branch: &mut Vec<Stmt>, ctx: &mut ColdOutlineCx<'_>) {
-    if branch.len() < COLD_PANIC_MIN_STMTS || !matches!(branch.last(), Some(Stmt::Throw(_))) {
-        return;
+fn try_outline_cold_slice(
+    stmts: &[Stmt],
+    exit: ColdBranchExit,
+    ctx: &mut ColdOutlineCx<'_>,
+) -> Option<(JsName, Vec<Expr>, Vec<String>)> {
+    if stmts.len() < COLD_PANIC_MIN_STMTS {
+        return None;
     }
-    if !estimate_stmts_bytes_reaches(branch, COLD_PANIC_MIN_BYTES) {
-        return;
+    let min_bytes = match exit {
+        ColdBranchExit::Throw => COLD_PANIC_MIN_BYTES,
+        ColdBranchExit::ErrorReturn => COLD_ERR_RET_MIN_BYTES,
+    };
+    if !estimate_stmts_bytes_reaches(stmts, min_bytes) {
+        return None;
     }
-    if !cold_branch_is_outline_safe(branch) {
-        return;
+    match exit {
+        ColdBranchExit::Throw => {
+            if !matches!(stmts.last(), Some(Stmt::Throw(_)))
+                || !cold_branch_is_outline_safe(stmts, false)
+            {
+                return None;
+            }
+        }
+        ColdBranchExit::ErrorReturn => {
+            let Some(Stmt::Return(Some(ret_expr))) = stmts.last() else {
+                return None;
+            };
+            if !cold_branch_is_outline_safe(&stmts[..stmts.len() - 1], true)
+                || !expr_is_outline_safe(ret_expr)
+                || !is_cold_error_return_branch(stmts)
+            {
+                return None;
+            }
+        }
     }
-    let branch_mentions = tally_ident_mentions(branch);
-    if has_live_in_scratch_global(branch, &branch_mentions, ctx.local_names, ctx.spills) {
-        return;
+    let branch_mentions = tally_ident_mentions(stmts);
+    if has_live_in_scratch_global(stmts, &branch_mentions, ctx.local_names, ctx.spills) {
+        return None;
     }
     let mut written: HashSet<String> = HashSet::new();
-    visit_local_writes_stmts(branch, |name, _, _| {
+    visit_local_writes_stmts(stmts, |name, _, _| {
         if ctx.local_names.contains(name) {
             written.insert(name.to_owned());
         }
@@ -3556,12 +3712,12 @@ fn try_outline_cold_branch(branch: &mut Vec<Stmt>, ctx: &mut ColdOutlineCx<'_>) 
             || !ctx.uninit_locals.contains(w)
             || ctx.removed_from_parent.contains(w)
         {
-            return;
+            return None;
         }
         let bm = branch_mentions.get(w).copied().unwrap_or(0);
         let fm = ctx.fn_mentions.get(w).copied().unwrap_or(0);
         if bm == 0 || bm != fm {
-            return;
+            return None;
         }
         exclusive_locals.push(w.clone());
     }
@@ -3571,13 +3727,13 @@ fn try_outline_cold_branch(branch: &mut Vec<Stmt>, ctx: &mut ColdOutlineCx<'_>) 
     for name in branch_mentions.keys() {
         if ctx.local_names.contains(name) && !written.contains(name) {
             if ctx.removed_from_parent.contains(name) {
-                return;
+                return None;
             }
             read_params.insert(name.clone());
         }
     }
     if read_params.len() > MAX_COLD_OUTLINE_PARAMS {
-        return;
+        return None;
     }
 
     let helper_name = loop {
@@ -3588,28 +3744,73 @@ fn try_outline_cold_branch(branch: &mut Vec<Stmt>, ctx: &mut ColdOutlineCx<'_>) 
         }
     };
 
+    let params: Vec<String> = read_params.iter().cloned().collect();
+    let args: Vec<Expr> = read_params.iter().map(|n| jsast::id(n.clone())).collect();
     let mut helper_body =
-        Vec::with_capacity(branch.len() + usize::from(!exclusive_locals.is_empty()));
+        Vec::with_capacity(stmts.len() + usize::from(!exclusive_locals.is_empty()));
     if !exclusive_locals.is_empty() {
         let decls = exclusive_locals.iter().map(|n| (n.clone(), None)).collect();
         helper_body.push(Stmt::Lets(decls));
     }
-    helper_body.append(branch);
-
-    let params: Vec<String> = read_params.iter().cloned().collect();
-    let args: Vec<Expr> = read_params.iter().map(|n| jsast::id(n.clone())).collect();
+    helper_body.extend_from_slice(stmts);
     let helper_expr = Expr::Arrow(params, ArrowBody::Block(helper_body));
     ctx.hoisted_consts.insert(helper_name.clone(), helper_expr);
+    Some((helper_name, args, exclusive_locals))
+}
+
+fn try_outline_cold_branch(branch: &mut Vec<Stmt>, ctx: &mut ColdOutlineCx<'_>) {
+    let exit = match branch.last() {
+        Some(Stmt::Throw(_)) => ColdBranchExit::Throw,
+        Some(Stmt::Return(Some(_))) => ColdBranchExit::ErrorReturn,
+        _ => return,
+    };
+    let Some((helper_name, args, exclusive_locals)) = try_outline_cold_slice(branch, exit, ctx)
+    else {
+        return;
+    };
     for excl in exclusive_locals {
         ctx.removed_from_parent.insert(excl);
     }
-    *branch = vec![Stmt::Throw(jsast::call(
-        jsast::id(helper_name.as_str()),
-        args,
-    ))];
+    let call = jsast::call(jsast::id(helper_name.as_str()), args);
+    *branch = vec![match exit {
+        ColdBranchExit::Throw => Stmt::Throw(call),
+        ColdBranchExit::ErrorReturn => Stmt::Return(Some(call)),
+    }];
 }
 
-fn visit_blocks_for_cold_panics(stmts: &mut [Stmt], ctx: &mut ColdOutlineCx<'_>) {
+fn try_outline_cold_error_return_tail(stmts: &mut Vec<Stmt>, ctx: &mut ColdOutlineCx<'_>) {
+    if stmts.len() < COLD_PANIC_MIN_STMTS + 1
+        || !matches!(stmts.last(), Some(Stmt::Return(Some(_))))
+    {
+        return;
+    }
+    let max_guard_idx = stmts.len() - COLD_PANIC_MIN_STMTS;
+    let Some(guard_idx) = (0..max_guard_idx).rev().find(|&idx| {
+        matches!(
+            &stmts[idx],
+            Stmt::If(_, tb, None) if matches!(tb.last(), Some(Stmt::Return(_)))
+        )
+    }) else {
+        return;
+    };
+    let tail_start = guard_idx + 1;
+    let Some((helper_name, args, exclusive_locals)) =
+        try_outline_cold_slice(&stmts[tail_start..], ColdBranchExit::ErrorReturn, ctx)
+    else {
+        return;
+    };
+    for excl in exclusive_locals {
+        ctx.removed_from_parent.insert(excl);
+    }
+    stmts.truncate(tail_start);
+    stmts.push(Stmt::Return(Some(jsast::call(
+        jsast::id(helper_name.as_str()),
+        args,
+    ))));
+}
+
+fn visit_blocks_for_cold_panics(stmts: &mut Vec<Stmt>, ctx: &mut ColdOutlineCx<'_>) {
+    try_outline_cold_error_return_tail(stmts, ctx);
     for stmt in stmts.iter_mut() {
         match stmt {
             Stmt::If(_, tb, eb) => {
@@ -3624,7 +3825,7 @@ fn visit_blocks_for_cold_panics(stmts: &mut [Stmt], ctx: &mut ColdOutlineCx<'_>)
                 visit_blocks_for_cold_panics(inner, ctx);
             }
             Stmt::Labeled(_, inner) => {
-                visit_blocks_for_cold_panics(std::slice::from_mut(inner.as_mut()), ctx);
+                visit_stmt_for_cold_panics(inner.as_mut(), ctx);
             }
             Stmt::Switch(_, cases) => {
                 for c in cases.iter_mut() {
@@ -3637,6 +3838,30 @@ fn visit_blocks_for_cold_panics(stmts: &mut [Stmt], ctx: &mut ColdOutlineCx<'_>)
     }
 }
 
+fn visit_stmt_for_cold_panics(stmt: &mut Stmt, ctx: &mut ColdOutlineCx<'_>) {
+    match stmt {
+        Stmt::If(_, tb, eb) => {
+            try_outline_cold_branch(tb, ctx);
+            visit_blocks_for_cold_panics(tb, ctx);
+            if let Some(else_stmts) = eb {
+                try_outline_cold_branch(else_stmts, ctx);
+                visit_blocks_for_cold_panics(else_stmts, ctx);
+            }
+        }
+        Stmt::Block(inner) | Stmt::While(_, inner) | Stmt::LoopForever(inner) => {
+            visit_blocks_for_cold_panics(inner, ctx);
+        }
+        Stmt::Labeled(_, inner) => visit_stmt_for_cold_panics(inner.as_mut(), ctx),
+        Stmt::Switch(_, cases) => {
+            for c in cases.iter_mut() {
+                visit_blocks_for_cold_panics(c.body_mut(), ctx);
+            }
+        }
+        Stmt::TryCatch { .. } => {}
+        _ => {}
+    }
+}
+
 fn outline_cold_panic_branches(
     decl: &mut Stmt,
     fn_name: &str,
@@ -3646,7 +3871,7 @@ fn outline_cold_panic_branches(
     let Stmt::FunctionDecl { params, body, .. } = decl else {
         return;
     };
-    if !has_cold_throw_if(body) {
+    if !has_cold_outline_candidate(body) {
         return;
     }
     let (local_names, uninit_locals) = collect_fn_locals(params, body);
@@ -4346,6 +4571,226 @@ mod tests {
         assert!(
             hoisted_spill.is_empty(),
             "cold throw branch reading live-in $r1 must not outline"
+        );
+    }
+
+    #[test]
+    fn outlines_cold_err_return_branches_and_tails_with_fail_closed_guards() {
+        let cold_fmt_err_stmts = |ret_expr: Expr| {
+            vec![
+                jsast::assign_stmt(
+                    AssignTarget::ident("msg"),
+                    jsast::call(jsast::id("to_string_helper"), vec![jsast::id("content")]),
+                ),
+                jsast::assign_stmt(
+                    AssignTarget::ident("cut"),
+                    jsast::call(
+                        jsast::id("cut_preview_helper"),
+                        vec![jsast::id("msg"), jsast::num(0.0), jsast::num(50.0)],
+                    ),
+                ),
+                jsast::assign_stmt(
+                    AssignTarget::ident("args"),
+                    jsast::array(vec![
+                        jsast::call(
+                            jsast::id("core$fmt$Argument$new_display"),
+                            vec![jsast::id("name")],
+                        ),
+                        jsast::call(
+                            jsast::id("core$fmt$Argument$new_display"),
+                            vec![jsast::id("cut")],
+                        ),
+                    ]),
+                ),
+                jsast::assign_stmt(
+                    AssignTarget::ident("formatted"),
+                    jsast::call(
+                        jsast::id("alloc$fmt$format$h0123456789abcdef"),
+                        vec![jsast::id("$hc_fmt_template_0"), jsast::id("args")],
+                    ),
+                ),
+                Stmt::Return(Some(ret_expr)),
+            ]
+        };
+
+        // 1. Shape A: `if (!valid) { ... alloc$fmt$format(...); return new $er(formatted); }`
+        let mut shape_a = Stmt::FunctionDecl {
+            name: "check_shape_a".to_owned(),
+            params: vec!["valid".to_owned(), "name".to_owned(), "content".to_owned()],
+            body: vec![
+                jsast::lets(vec![
+                    ("msg".to_owned(), None),
+                    ("cut".to_owned(), None),
+                    ("args".to_owned(), None),
+                    ("formatted".to_owned(), None),
+                ]),
+                Stmt::If(
+                    jsast::unary(UnOp::Not, jsast::id("valid")),
+                    cold_fmt_err_stmts(Expr::New(
+                        Box::new(jsast::id("$er")),
+                        vec![mires_jsast::jsast::ArgOrElem::Value(jsast::id("formatted"))],
+                    )),
+                    None,
+                ),
+                Stmt::Return(Some(Expr::Undefined)),
+            ],
+        };
+        let mut hoisted_a = BTreeMap::new();
+        outline_large_switch_arms(&mut shape_a, "check_shape_a", &mut hoisted_a);
+        assert_eq!(
+            hoisted_a.len(),
+            1,
+            "Shape A cold Err(format!) branch must outline"
+        );
+        let js_a = jsast::stmt_to_string(&shape_a);
+        assert!(
+            js_a.contains("return $ol_cold_check_shape_a_0(content, name)"),
+            "Shape A parent must return cold helper call:\n{js_a}"
+        );
+        assert!(
+            !js_a.contains("let msg"),
+            "Shape A exclusive error temps must move out of parent:\n{js_a}"
+        );
+        verify_outlined(&shape_a, &hoisted_a);
+
+        // 2. Shape B: `if (valid) { return null; } <bulky cold Err(format!) tail>`
+        let mut body_b = vec![
+            jsast::lets(vec![
+                ("msg".to_owned(), None),
+                ("cut".to_owned(), None),
+                ("args".to_owned(), None),
+                ("formatted".to_owned(), None),
+            ]),
+            Stmt::If(
+                jsast::id("valid"),
+                vec![Stmt::Return(Some(Expr::Null))],
+                None,
+            ),
+        ];
+        body_b.extend(cold_fmt_err_stmts(jsast::call(
+            jsast::id("make_range_err"),
+            vec![jsast::id("formatted")],
+        )));
+        let mut shape_b = Stmt::FunctionDecl {
+            name: "check_shape_b".to_owned(),
+            params: vec!["valid".to_owned(), "name".to_owned(), "content".to_owned()],
+            body: body_b,
+        };
+        let mut hoisted_b = BTreeMap::new();
+        outline_large_switch_arms(&mut shape_b, "check_shape_b", &mut hoisted_b);
+        assert_eq!(
+            hoisted_b.len(),
+            1,
+            "Shape B post-early-return cold Err(format!) tail must outline"
+        );
+        let js_b = jsast::stmt_to_string(&shape_b);
+        assert!(
+            js_b.contains("return $ol_cold_check_shape_b_0(content, name)"),
+            "Shape B parent must return cold helper call:\n{js_b}"
+        );
+        verify_outlined(&shape_b, &hoisted_b);
+
+        // 3. Fail-closed: hot loop tail after early return MUST NOT outline.
+        let mut hot_loop_fn = Stmt::FunctionDecl {
+            name: "hot_loop_tail".to_owned(),
+            params: vec!["n".to_owned(), "name".to_owned(), "content".to_owned()],
+            body: vec![
+                jsast::lets(vec![
+                    ("acc".to_owned(), None),
+                    ("msg".to_owned(), None),
+                    ("cut".to_owned(), None),
+                    ("formatted".to_owned(), None),
+                ]),
+                Stmt::If(
+                    jsast::binary(BinOp::StrictEq, jsast::id("n"), jsast::num(0.0)),
+                    vec![Stmt::Return(Some(Expr::Null))],
+                    None,
+                ),
+                Stmt::While(
+                    jsast::binary(BinOp::Gt, jsast::id("n"), jsast::num(0.0)),
+                    vec![jsast::assign_stmt(
+                        AssignTarget::ident("acc"),
+                        jsast::id("n"),
+                    )],
+                ),
+                jsast::assign_stmt(
+                    AssignTarget::ident("msg"),
+                    jsast::call(jsast::id("to_string_helper"), vec![jsast::id("content")]),
+                ),
+                jsast::assign_stmt(
+                    AssignTarget::ident("cut"),
+                    jsast::call(jsast::id("cut_preview_helper"), vec![jsast::id("msg")]),
+                ),
+                jsast::assign_stmt(
+                    AssignTarget::ident("formatted"),
+                    jsast::call(
+                        jsast::id("alloc$fmt$format$h0123456789abcdef"),
+                        vec![jsast::id("name"), jsast::id("cut")],
+                    ),
+                ),
+                Stmt::Return(Some(Expr::New(
+                    Box::new(jsast::id("$er")),
+                    vec![mires_jsast::jsast::ArgOrElem::Value(jsast::id("formatted"))],
+                ))),
+            ],
+        };
+        let mut hoisted_loop = BTreeMap::new();
+        outline_large_switch_arms(&mut hot_loop_fn, "hot_loop_tail", &mut hoisted_loop);
+        assert!(
+            hoisted_loop.is_empty(),
+            "tail containing a loop MUST fail closed and not outline"
+        );
+
+        // 4. Fail-closed: non-error/non-fmt return branch MUST NOT outline.
+        let mut non_err = Stmt::FunctionDecl {
+            name: "compute_val".to_owned(),
+            params: vec!["ok".to_owned(), "a".to_owned(), "b".to_owned()],
+            body: vec![
+                jsast::lets(vec![
+                    ("t1".to_owned(), None),
+                    ("t2".to_owned(), None),
+                    ("t3".to_owned(), None),
+                ]),
+                Stmt::If(
+                    jsast::id("ok"),
+                    vec![
+                        jsast::assign_stmt(
+                            AssignTarget::ident("t1"),
+                            jsast::call(jsast::id("compute_step_one_long"), vec![jsast::id("a")]),
+                        ),
+                        jsast::assign_stmt(
+                            AssignTarget::ident("t2"),
+                            jsast::call(
+                                jsast::id("compute_step_two_long"),
+                                vec![jsast::id("t1"), jsast::id("b")],
+                            ),
+                        ),
+                        jsast::assign_stmt(
+                            AssignTarget::ident("t3"),
+                            jsast::call(
+                                jsast::id("compute_step_three_very_long_helper_name"),
+                                vec![jsast::id("t2"), jsast::id("a"), jsast::id("b")],
+                            ),
+                        ),
+                        jsast::assign_stmt(
+                            AssignTarget::ident("t3"),
+                            jsast::call(
+                                jsast::id("compute_step_four_very_long_helper_name"),
+                                vec![jsast::id("t3"), jsast::id("a"), jsast::id("b")],
+                            ),
+                        ),
+                        Stmt::Return(Some(jsast::id("t3"))),
+                    ],
+                    None,
+                ),
+                Stmt::Return(Some(jsast::num(0.0))),
+            ],
+        };
+        let mut hoisted_non_err = BTreeMap::new();
+        outline_large_switch_arms(&mut non_err, "compute_val", &mut hoisted_non_err);
+        assert!(
+            hoisted_non_err.is_empty(),
+            "regular non-Err/non-fmt return branch MUST NOT outline"
         );
     }
 }

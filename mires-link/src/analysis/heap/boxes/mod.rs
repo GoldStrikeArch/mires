@@ -105,6 +105,8 @@ impl AdtInlineEmbeds {
                     | BoundaryKind::StdHashSet
                     | BoundaryKind::HostHashMap
                     | BoundaryKind::HostHashSet
+                    | BoundaryKind::BTreeMap
+                    | BoundaryKind::BTreeSet
             ) {
                 return;
             }
@@ -859,12 +861,13 @@ impl BoxScanAcc {
         // Map-key-only immutable `from_ref(&T)`: every concrete type unsized to a principal in
         // `self.dyn_unref_principals` is already merged into `self.boxed` above. When an indirect
         // ADT `T` in `identity_map_key_ptrs` is not in `self.boxed` / `self.needs_weakmap_box`,
-        // cannot be inline-embedded inside any remaining boxed ADT (or inside any other ADT in
-        // `identity_map_key_ptrs`), and no opaque/wildcard/non-ADT box hazard exists, no parent
-        // struct `Outer` can ever have its address compared against `&Outer.t` or overwrite `T`
-        // through a boxed parent slot, so `_track_field`/`_track_elem` is unnecessary for `T`
-        // (while keeping `plain_box_only = false` so `__rt.box(x)` preserves object identity).
-        // Otherwise fail closed and merge the conflicting entries into `boxed`.
+        // cannot be inline-embedded inside any remaining boxed ADT, boxed array element, boxed
+        // non-ADT key, `raw_field_projected` ADT, or peer `identity_map_key_ptrs` ADT, and no
+        // opaque/wildcard box hazard exists, no parent container can ever have its address
+        // compared against `&Parent.t` or overwrite `T` through a boxed parent slot, so
+        // `_track_field`/`_track_elem` is unnecessary for `T` (while keeping
+        // `plain_box_only = false` so `__rt.box(x)` preserves object identity). Otherwise fail
+        // closed and merge the conflicting entries into `boxed`.
         if !self.identity_map_key_ptrs.is_empty() {
             let env_clean = !self.any_opaque_dyn_unref
                 && !any_observed_zst_erasure
@@ -872,8 +875,6 @@ impl BoxScanAcc {
                 && !self.boxed.all_adts_boxed
                 && !self.boxed.all_non_adt_boxed
                 && !self.boxed.all_arrays_boxed
-                && self.boxed.boxed_non_adt_keys.is_empty()
-                && self.boxed.boxed_array_elems.is_empty()
                 && !self.identity_map_key_ptrs.all_adts_boxed
                 && !self.identity_map_key_ptrs.all_non_adt_boxed
                 && !self.identity_map_key_ptrs.all_arrays_boxed
@@ -883,13 +884,25 @@ impl BoxScanAcc {
                 let id_defs = std::mem::take(&mut self.identity_map_key_ptrs.boxed_defs);
                 let mut elided_any = false;
                 for &t_def in &id_defs {
-                    let conflicts_with_boxed = self.boxed.boxed_defs.contains(&t_def)
-                        || self.needs_weakmap_box.contains(&t_def)
-                        || self
-                            .boxed
-                            .boxed_defs
-                            .iter()
-                            .any(|&u_def| self.adt_inline_embeds.may_embed(u_def, t_def));
+                    let conflicts_with_boxed =
+                        self.boxed.boxed_defs.contains(&t_def)
+                            || self.needs_weakmap_box.contains(&t_def)
+                            || self
+                                .boxed
+                                .boxed_defs
+                                .iter()
+                                .any(|&u_def| self.adt_inline_embeds.may_embed(u_def, t_def))
+                            || self
+                                .raw_field_projected
+                                .boxed_defs
+                                .iter()
+                                .any(|&u_def| self.adt_inline_embeds.may_embed(u_def, t_def))
+                            || self.boxed.boxed_array_elems.iter().any(|elem| {
+                                elem_key_may_embed(&self.adt_inline_embeds, elem, t_def)
+                            })
+                            || self.boxed.boxed_non_adt_keys.iter().any(|key| {
+                                non_adt_key_may_embed(&self.adt_inline_embeds, key, t_def)
+                            });
                     let conflicts_with_peer = id_defs.len() > 1
                         && id_defs.iter().any(|&other| {
                             other != t_def
@@ -958,6 +971,48 @@ impl BoxScanAcc {
     }
 }
 
+/// Fail-closed check whether a boxed array element key can inline-embed `target`.
+fn elem_key_may_embed(
+    embeds: &AdtInlineEmbeds,
+    elem: &NonAdtElemKey,
+    target: DefinitionId,
+) -> bool {
+    match elem {
+        NonAdtElemKey::Bool
+        | NonAdtElemKey::Char
+        | NonAdtElemKey::Int(..)
+        | NonAdtElemKey::Float(_)
+        | NonAdtElemKey::Str
+        | NonAdtElemKey::Ref
+        | NonAdtElemKey::Raw => false,
+        NonAdtElemKey::Adt(elem_def) => embeds.may_embed(*elem_def, target),
+        NonAdtElemKey::Array(_)
+        | NonAdtElemKey::Slice
+        | NonAdtElemKey::Tuple(_)
+        | NonAdtElemKey::Closure(_)
+        | NonAdtElemKey::Coroutine(_)
+        | NonAdtElemKey::CoroutineClosure(_)
+        | NonAdtElemKey::Other => true,
+    }
+}
+
+/// Fail-closed check whether a boxed non-ADT structural key can inline-embed `target`.
+fn non_adt_key_may_embed(
+    embeds: &AdtInlineEmbeds,
+    key: &NonAdtBoxKey,
+    target: DefinitionId,
+) -> bool {
+    match key {
+        NonAdtBoxKey::Tuple(elems) => elems
+            .iter()
+            .any(|elem| elem_key_may_embed(embeds, elem, target)),
+        NonAdtBoxKey::Closure(_)
+        | NonAdtBoxKey::Coroutine(_)
+        | NonAdtBoxKey::CoroutineClosure(_)
+        | NonAdtBoxKey::Other => true,
+    }
+}
+
 pub(super) struct FinalizedBoxes {
     pub(super) boxed_defs: TrackedSet<DefinitionId>,
     pub(super) boxed_non_adt_keys: TrackedSet<NonAdtBoxKey>,
@@ -966,4 +1021,118 @@ pub(super) struct FinalizedBoxes {
     pub(super) raw_field_projected_non_adt_keys: BTreeSet<NonAdtBoxKey>,
     pub(super) observed_zst_fields: TrackedSet<ZstKey>,
     pub(super) plain_box_only: bool,
+}
+
+#[cfg(test)]
+mod wave9a_map_key_tests {
+    use super::*;
+    use mires_object::jir::types::IntWidth;
+
+    #[test]
+    fn identity_map_key_elides_despite_unrelated_non_adt_and_fails_closed_on_embedding() {
+        let schema_def = DefinitionId {
+            crate_id: 1,
+            local_hash: 10,
+        };
+        let other_def = DefinitionId {
+            crate_id: 1,
+            local_hash: 20,
+        };
+        let wrap_def = DefinitionId {
+            crate_id: 1,
+            local_hash: 30,
+        };
+        let closure_def = DefinitionId {
+            crate_id: 1,
+            local_hash: 40,
+        };
+
+        let mk_ctx = || BoxFinalizeCtx {
+            typed_heap_enabled: true,
+            raw_alloc_reach: RawAllocReach::None,
+            byte_views: ByteViewPlan::proxy_free_elide_scalar(),
+            has_fallback_fn: false,
+        };
+
+        let mk_base = || {
+            let mut acc = BoxScanAcc::default();
+            acc.identity_map_key_ptrs.boxed_defs.insert(schema_def);
+            acc.adt_inline_embeds
+                .known
+                .insert(schema_def, BTreeSet::new());
+            acc.adt_inline_embeds
+                .known
+                .insert(other_def, BTreeSet::new());
+            acc.adt_inline_embeds
+                .known
+                .insert(wrap_def, BTreeSet::from([schema_def]));
+            acc
+        };
+
+        // 1. Positive: unrelated primitive boxed array (`[u8; N]`), unrelated ADT array
+        //    (`[Other; N]`), and unrelated primitive tuple `(u32, &T)` MUST NOT box `Schema`.
+        let mut acc_ok = mk_base();
+        acc_ok
+            .boxed
+            .boxed_array_elems
+            .insert(NonAdtElemKey::Int(false, IntWidth::W8));
+        acc_ok
+            .boxed
+            .boxed_array_elems
+            .insert(NonAdtElemKey::Adt(other_def));
+        acc_ok
+            .boxed
+            .boxed_non_adt_keys
+            .insert(NonAdtBoxKey::Tuple(vec![
+                NonAdtElemKey::Int(false, IntWidth::W32),
+                NonAdtElemKey::Ref,
+                NonAdtElemKey::Adt(other_def),
+            ]));
+        let fin_ok = acc_ok.finalize(mk_ctx());
+        assert!(
+            !fin_ok.boxed_defs.contains(&schema_def),
+            "unrelated primitive/non-embedding array & tuple keys must not force map-key Schema into boxed_defs"
+        );
+        assert!(
+            !fin_ok.plain_box_only,
+            "elided identity_map_key_ptrs must keep plain_box_only = false"
+        );
+
+        // 2. Fail-closed: boxed array of `Schema` or `Wrap(Schema)` MUST box `Schema`.
+        for elem in [NonAdtElemKey::Adt(schema_def), NonAdtElemKey::Adt(wrap_def)] {
+            let mut acc = mk_base();
+            acc.boxed.boxed_array_elems.insert(elem);
+            let fin = acc.finalize(mk_ctx());
+            assert!(
+                fin.boxed_defs.contains(&schema_def),
+                "boxed array element {elem:?} embedding Schema MUST fail closed into boxed_defs"
+            );
+        }
+
+        // 3. Fail-closed: boxed tuple containing `Wrap(Schema)` or boxed closure MUST box `Schema`.
+        for key in [
+            NonAdtBoxKey::Tuple(vec![
+                NonAdtElemKey::Int(false, IntWidth::W32),
+                NonAdtElemKey::Adt(wrap_def),
+            ]),
+            NonAdtBoxKey::Closure(closure_def),
+        ] {
+            let mut acc = mk_base();
+            acc.boxed.boxed_non_adt_keys.insert(key.clone());
+            let fin = acc.finalize(mk_ctx());
+            assert!(
+                fin.boxed_defs.contains(&schema_def),
+                "boxed non-ADT key {key:?} MUST fail closed into boxed_defs"
+            );
+        }
+
+        // 4. Fail-closed: `raw_field_projected` ADT embedding `Schema` MUST box `Schema`.
+        let mut acc_rfp = mk_base();
+        acc_rfp.raw_field_projected.boxed_defs.insert(wrap_def);
+        let fin_rfp = acc_rfp.finalize(mk_ctx());
+        assert!(
+            fin_rfp.boxed_defs.contains(&schema_def),
+            "raw_field_projected Wrap embedding Schema MUST fail closed into boxed_defs"
+        );
+    }
 }

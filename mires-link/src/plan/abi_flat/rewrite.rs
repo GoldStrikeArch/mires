@@ -1889,7 +1889,8 @@ fn try_unbox_scalar_ref_cell(
     if !cell.boxed
         || !(is_flattenable_scalar(types, cell.ty)
             || is_thin_indirect_ref_ty(types, cell.ty)
-            || is_direct_rc_ty(types, cell.ty))
+            || is_direct_rc_ty(types, cell.ty)
+            || super::plan::is_direct_host_handle_ty(types, None, cell.ty))
     {
         return;
     }

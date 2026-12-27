@@ -3444,9 +3444,249 @@ pub(super) fn callee_always_diverges(func: &Func) -> bool {
         .any(|block| matches!(block.term, RTerm::Return(_)))
 }
 
-/// Marks blocks in `func` from which neither any `RTerm::Return` nor any loop block in `looping`
-/// is reachable. Every execution path from such a block is finite, acyclic, and guaranteed to
-/// terminate in `Unreachable` or `Throw` (cold panic/error-formatting paths).
+/// Whether `op` invokes a `core::fmt` / `alloc::fmt` formatting helper (`format!(...)`,
+/// `format_args!(...)`, `write!(s, ...)`).
+fn is_fmt_formatting_op(op: &Op) -> bool {
+    use mires_object::jir::semantic::StandardOperation as SO;
+    matches!(
+        op.kind,
+        OpKind::Call {
+            semantic: CallSemantic::Standard(
+                SO::FormatArgsToString
+                    | SO::FormatArgsNew
+                    | SO::FormatArgumentNewDisplay
+                    | SO::FormatArgumentNewLowerHex
+                    | SO::FormatArgumentNewUpperHex
+                    | SO::StringFmtWriteFmt
+            ),
+            ..
+        }
+    )
+}
+
+/// Resolves the enum variant index returned by `val` when constructed directly as an aggregate
+/// or constant variant of `func.sig.result` (tracing through copies, moves, subtype casts,
+/// single-store local cells, and unanimous block-parameter merges).
+fn return_variant_of_val(func: &Func, start: ValueId, def_ops: &[Option<&Op>]) -> Option<u32> {
+    let mut cur = start;
+    for _ in 0..8 {
+        let op = def_ops.get(cur.0 as usize).copied().flatten()?;
+        match &op.kind {
+            OpKind::Copy(src)
+            | OpKind::Move(src)
+            | OpKind::Cast {
+                kind: CastKind::Subtype,
+                v: src,
+                ..
+            } if *src != cur => cur = *src,
+            OpKind::Aggregate {
+                ty,
+                variant,
+                active_field: None,
+                ..
+            } if *ty == func.sig.result => return Some(*variant),
+            OpKind::Const(ConstTree::Variant { variant, .. }) => return Some(variant.0),
+            OpKind::CellLoad(cell) => {
+                let mut single_val: Option<ValueId> = None;
+                let mut stores = 0usize;
+                let mut bad = false;
+                for blk in &func.blocks {
+                    for cop in blk.all_ops() {
+                        match &cop.kind {
+                            OpKind::CellStore { cell: c, v } if *c == *cell => {
+                                stores += 1;
+                                single_val = Some(*v);
+                            }
+                            OpKind::BorrowView {
+                                root: crate::jir::repr::Root::Cell(c),
+                                mutable: true,
+                                ..
+                            }
+                            | OpKind::RawView {
+                                root: crate::jir::repr::Root::Cell(c),
+                                ..
+                            } if *c == *cell => {
+                                bad = true;
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                if bad || stores != 1 {
+                    return None;
+                }
+                let next = single_val?;
+                if next == cur {
+                    return None;
+                }
+                cur = next;
+            }
+            _ => return None,
+        }
+    }
+    None
+}
+
+/// Identifies cold error-formatting blocks in `Result`-like (`variant 0` = `Ok`, `variant 1` =
+/// `Err`) functions: non-entry, acyclic, loop-free blocks from which every execution path
+/// terminates exclusively in `Return(Err(_))` / `Throw` / `Unreachable` (never reaching any
+/// `Ok` return, unknown return, or loop) AND that sit on a connected error-only path executing a
+/// `core::fmt` / `alloc::fmt` formatting operation, while `ENTRY` has a formatting-free fast path
+/// to an `Ok` return.
+fn cold_error_formatting_blocks(
+    func: &Func,
+    looping: &mires_object::index_vec::IndexVec<RBlockId, bool>,
+) -> Vec<bool> {
+    let n = func.blocks.len();
+    if n < 3 {
+        return vec![false; n];
+    }
+    let mut has_fmt = vec![false; n];
+    let mut any_fmt = false;
+    for (bid, block) in func.blocks.iter_enumerated() {
+        if block.all_ops().any(is_fmt_formatting_op) {
+            has_fmt[bid.0 as usize] = true;
+            any_fmt = true;
+        }
+    }
+    if !any_fmt {
+        return vec![false; n];
+    }
+
+    let mut def_ops: Vec<Option<&Op>> = vec![None; func.values.len()];
+    for block in &func.blocks {
+        for op in block.all_ops() {
+            if let Some(res) = op.result {
+                if let Some(slot) = def_ops.get_mut(res.0 as usize) {
+                    *slot = Some(op);
+                }
+            }
+        }
+    }
+
+    let mut preds: Vec<Vec<usize>> = vec![Vec::new(); n];
+    let mut succs: Vec<Vec<usize>> = vec![Vec::new(); n];
+    let mut ok_returns = vec![false; n];
+    let mut any_ok = false;
+    let mut any_err = false;
+    let mut reaches_non_err = vec![false; n];
+    let mut work: Vec<usize> = Vec::new();
+
+    for (bid, block) in func.blocks.iter_enumerated() {
+        let i = bid.0 as usize;
+        if looping.get(bid).copied().unwrap_or(false) {
+            reaches_non_err[i] = true;
+            work.push(i);
+        }
+        if let RTerm::Return(ret_val) = &block.term {
+            match ret_val.and_then(|v| return_variant_of_val(func, v, &def_ops)) {
+                Some(0) => {
+                    ok_returns[i] = true;
+                    any_ok = true;
+                    if !reaches_non_err[i] {
+                        reaches_non_err[i] = true;
+                        work.push(i);
+                    }
+                }
+                Some(1) => {
+                    any_err = true;
+                }
+                _ => {
+                    if !reaches_non_err[i] {
+                        reaches_non_err[i] = true;
+                        work.push(i);
+                    }
+                }
+            }
+        }
+        for succ in block.term.successors() {
+            let s = succ.0 as usize;
+            if s < n {
+                preds[s].push(i);
+                succs[i].push(s);
+            }
+        }
+    }
+
+    if !any_ok || !any_err {
+        return vec![false; n];
+    }
+
+    // Confirm a formatting-free fast path reaches an `Ok` return from `ENTRY`.
+    let mut fast_ok_reachable = false;
+    if !has_fmt[0] {
+        let mut seen = vec![false; n];
+        let mut stack = vec![0usize];
+        seen[0] = true;
+        while let Some(cur) = stack.pop() {
+            if ok_returns[cur] {
+                fast_ok_reachable = true;
+                break;
+            }
+            for &s in &succs[cur] {
+                if !seen[s] && !has_fmt[s] {
+                    seen[s] = true;
+                    stack.push(s);
+                }
+            }
+        }
+    }
+    if !fast_ok_reachable {
+        return vec![false; n];
+    }
+
+    while let Some(cur) = work.pop() {
+        for &p in &preds[cur] {
+            if !reaches_non_err[p] {
+                reaches_non_err[p] = true;
+                work.push(p);
+            }
+        }
+    }
+
+    // Never mark `ENTRY` as a cold error-formatting block.
+    if !reaches_non_err[0] {
+        return vec![false; n];
+    }
+
+    let mut reaches_fmt = vec![false; n];
+    let mut reached_from_fmt = vec![false; n];
+    let mut bwd_work = Vec::new();
+    let mut fwd_work = Vec::new();
+    for i in 1..n {
+        if !reaches_non_err[i] && has_fmt[i] {
+            reaches_fmt[i] = true;
+            reached_from_fmt[i] = true;
+            bwd_work.push(i);
+            fwd_work.push(i);
+        }
+    }
+    while let Some(cur) = bwd_work.pop() {
+        for &p in &preds[cur] {
+            if p != 0 && !reaches_non_err[p] && !reaches_fmt[p] {
+                reaches_fmt[p] = true;
+                bwd_work.push(p);
+            }
+        }
+    }
+    while let Some(cur) = fwd_work.pop() {
+        for &s in &succs[cur] {
+            if s != 0 && !reaches_non_err[s] && !reached_from_fmt[s] {
+                reached_from_fmt[s] = true;
+                fwd_work.push(s);
+            }
+        }
+    }
+
+    (0..n)
+        .map(|i| i != 0 && !reaches_non_err[i] && (reaches_fmt[i] || reached_from_fmt[i]))
+        .collect()
+}
+
+/// Marks blocks in `func` that are cold: either diverging (from which neither any `RTerm::Return`
+/// nor any loop block in `looping` is reachable — guaranteed to terminate in `Unreachable` or
+/// `Throw`), or cold `Result::Err(format!(...))` error-formatting blocks (guaranteed to terminate
+/// exclusively in `Return(Err(_))` / `Throw` / `Unreachable` along a formatting path).
 pub(super) fn cold_diverging_blocks(
     func: &Func,
     looping: &mires_object::index_vec::IndexVec<RBlockId, bool>,
@@ -3477,12 +3717,55 @@ pub(super) fn cold_diverging_blocks(
             }
         }
     }
+    let cold_err_fmt = cold_error_formatting_blocks(func, looping);
     mires_object::index_vec::IndexVec::from(
         reaches_live
             .into_iter()
-            .map(|live| !live)
+            .zip(cold_err_fmt)
+            .map(|(live, err_fmt)| !live || err_fmt)
             .collect::<Vec<_>>(),
     )
+}
+
+/// Estimates the hot-path byte footprint of `callee` by discounting verified cold blocks
+/// (`cold_diverging_blocks`, i.e., diverging panic blocks and cold `Result::Err(format!(...))`
+/// error-formatting blocks that post-opt outlining extracts into `$ol_cold_*` helpers).
+///
+/// Bounded to callees `<= 2_048 B` and clamped to at least `callee_bytes / 3` so large functions
+/// with a tiny fast path cannot bypass caller size budgets.
+pub(super) fn callee_cold_block_hot_bytes(callee: &Func, callee_bytes: u64) -> u64 {
+    const MAX_DISCOUNT_CALLEE_BYTES: u64 = 2_048;
+    const COLD_STUB_OVERHEAD_BYTES: u64 = 48;
+
+    if callee.blocks.len() < 3 || callee_bytes == 0 || callee_bytes > MAX_DISCOUNT_CALLEE_BYTES {
+        return callee_bytes;
+    }
+    let cfg = Cfg::of(callee);
+    let looping = IndexVec::from(cfg.looping_blocks());
+    let cold = cold_diverging_blocks(callee, &looping);
+    if cold[RBlockId(0)] {
+        return callee_bytes;
+    }
+    let mut hot_weight = 0u64;
+    let mut cold_weight = 0u64;
+    for (bid, block) in callee.blocks.iter_enumerated() {
+        let w = (block.op_count() as u64).saturating_add(1);
+        if cold[bid] {
+            cold_weight = cold_weight.saturating_add(w);
+        } else {
+            hot_weight = hot_weight.saturating_add(w);
+        }
+    }
+    if cold_weight == 0 || hot_weight == 0 {
+        return callee_bytes;
+    }
+    let total = hot_weight.saturating_add(cold_weight);
+    let discounted = callee_bytes
+        .saturating_mul(hot_weight)
+        .checked_div(total)
+        .unwrap_or(callee_bytes)
+        .saturating_add(COLD_STUB_OVERHEAD_BYTES);
+    discounted.max(callee_bytes / 3).min(callee_bytes)
 }
 
 /// Whether `callee` invokes the raw allocator directly (`__rust_alloc`/`__rust_realloc`/
@@ -4101,5 +4384,194 @@ mod cold_leaf_tests {
         assert!(!check_const_arg(Some(5), u32_ty));
         assert!(!check_const_arg(Some((-1i32 as u32) as u128), i32_ty));
         assert!(!check_const_arg(None, u32_ty));
+    }
+
+    #[test]
+    fn wave9a_cold_error_formatting_blocks_and_hot_bytes_discount_fail_closed() {
+        use crate::jir::origin::CallerLocation;
+        use crate::jir::repr::{BlockTarget, SwitchCase};
+        use crate::jir::semantic::StandardOperation;
+
+        let mk_fmt_item = |h: u64| ItemId {
+            definition: DefinitionId {
+                crate_id: 2,
+                local_hash: h,
+            },
+            instantiation: 0,
+        };
+        let build_result_fn =
+            |hash: u64, fmt_on_err: bool, fmt_on_ok: bool, loop_on_err: bool| -> Func {
+                let mut b = mk_builder(hash);
+                let p = b.param(U32, O);
+                let bb_ok = b.block();
+                let bb_err0 = b.block();
+                let bb_err1 = b.block();
+                let bb_err2 = b.block();
+
+                b.terminate(
+                    FuncBuilder::ENTRY,
+                    RTerm::Switch {
+                        scrut: p,
+                        scrut_ty: U32,
+                        cases: vec![SwitchCase::bare(0, bb_ok)],
+                        default: BlockTarget::bare(bb_err0),
+                    },
+                );
+
+                // Fast Ok branch
+                if fmt_on_ok {
+                    b.effect(
+                        bb_ok,
+                        OpKind::Call {
+                            callee: RCallee::Direct {
+                                item: mk_fmt_item(1),
+                                link_name: StrId(0),
+                            },
+                            args: vec![p],
+                            semantic: CallSemantic::Standard(StandardOperation::FormatArgsToString),
+                            track_caller: CallerLocation::None,
+                        },
+                        O,
+                    );
+                }
+                let ok_v = b.op(
+                    bb_ok,
+                    OpKind::Aggregate {
+                        ty: U32,
+                        variant: 0,
+                        active_field: None,
+                        fields: vec![p],
+                    },
+                    U32,
+                    O,
+                );
+                b.terminate(bb_ok, RTerm::Return(Some(ok_v)));
+
+                // Cold Err(format!(...)) branch across 3 blocks with bulky cold ops
+                let mut cur = p;
+                for _ in 0..4 {
+                    cur = b.op(bb_err0, OpKind::Copy(cur), U32, O);
+                }
+                if fmt_on_err {
+                    cur = b.op(
+                        bb_err0,
+                        OpKind::Call {
+                            callee: RCallee::Direct {
+                                item: mk_fmt_item(2),
+                                link_name: StrId(0),
+                            },
+                            args: vec![cur],
+                            semantic: CallSemantic::Standard(
+                                StandardOperation::FormatArgumentNewDisplay,
+                            ),
+                            track_caller: CallerLocation::None,
+                        },
+                        U32,
+                        O,
+                    );
+                }
+                b.terminate(bb_err0, RTerm::Goto(BlockTarget::bare(bb_err1)));
+
+                for _ in 0..4 {
+                    cur = b.op(bb_err1, OpKind::Copy(cur), U32, O);
+                }
+                if fmt_on_err {
+                    cur = b.op(
+                        bb_err1,
+                        OpKind::Call {
+                            callee: RCallee::Direct {
+                                item: mk_fmt_item(3),
+                                link_name: StrId(0),
+                            },
+                            args: vec![cur],
+                            semantic: CallSemantic::Standard(StandardOperation::FormatArgsToString),
+                            track_caller: CallerLocation::None,
+                        },
+                        U32,
+                        O,
+                    );
+                }
+                if loop_on_err {
+                    b.terminate(
+                        bb_err1,
+                        RTerm::Switch {
+                            scrut: p,
+                            scrut_ty: U32,
+                            cases: vec![SwitchCase::bare(1, bb_err0)],
+                            default: BlockTarget::bare(bb_err2),
+                        },
+                    );
+                } else {
+                    b.terminate(bb_err1, RTerm::Goto(BlockTarget::bare(bb_err2)));
+                }
+
+                let err_v = b.op(
+                    bb_err2,
+                    OpKind::Aggregate {
+                        ty: U32,
+                        variant: 1,
+                        active_field: None,
+                        fields: vec![cur],
+                    },
+                    U32,
+                    O,
+                );
+                b.terminate(bb_err2, RTerm::Return(Some(err_v)));
+                b.finish()
+            };
+
+        // Positive: fast Ok + cold Err(format!(...))
+        let f_cold_err = build_result_fn(301, true, false, false);
+        let looping = IndexVec::from(Cfg::of(&f_cold_err).looping_blocks());
+        let cold = cold_diverging_blocks(&f_cold_err, &looping);
+        assert!(!cold[RBlockId(0)], "ENTRY must never be cold");
+        assert!(!cold[RBlockId(1)], "Ok fast path must never be cold");
+        assert!(cold[RBlockId(2)], "Err format prelude block must be cold");
+        assert!(cold[RBlockId(3)], "Err format body block must be cold");
+        assert!(cold[RBlockId(4)], "Err return block must be cold");
+        assert!(
+            callee_is_inline_leaf(&f_cold_err),
+            "calls confined to cold Err(format!) blocks must still qualify as inline leaf"
+        );
+        let hot_bytes = callee_cold_block_hot_bytes(&f_cold_err, 900);
+        assert!(
+            (300..450).contains(&hot_bytes),
+            "expected discounted hot bytes in 300..450 for 900 B callee, got {hot_bytes}"
+        );
+        // Oversized callee (> 2_048 B) fails closed with zero discount.
+        assert_eq!(callee_cold_block_hot_bytes(&f_cold_err, 2_049), 2_049);
+
+        // Negative 1: formatting on Ok path fails closed.
+        let f_fmt_ok = build_result_fn(302, true, true, false);
+        let cold_ok = cold_diverging_blocks(
+            &f_fmt_ok,
+            &IndexVec::from(Cfg::of(&f_fmt_ok).looping_blocks()),
+        );
+        assert!(
+            cold_ok.iter().all(|&c| !c),
+            "formatting on Ok path must fail closed (no cold blocks)"
+        );
+
+        // Negative 2: non-formatting fast Err path fails closed.
+        let f_plain_err = build_result_fn(303, false, false, false);
+        let cold_plain = cold_diverging_blocks(
+            &f_plain_err,
+            &IndexVec::from(Cfg::of(&f_plain_err).looping_blocks()),
+        );
+        assert!(
+            cold_plain.iter().all(|&c| !c),
+            "non-formatting Err path must fail closed"
+        );
+
+        // Negative 3: looping Err path fails closed.
+        let f_loop_err = build_result_fn(304, true, false, true);
+        let cold_loop = cold_diverging_blocks(
+            &f_loop_err,
+            &IndexVec::from(Cfg::of(&f_loop_err).looping_blocks()),
+        );
+        assert!(
+            cold_loop.iter().all(|&c| !c),
+            "looping Err path must fail closed"
+        );
     }
 }
